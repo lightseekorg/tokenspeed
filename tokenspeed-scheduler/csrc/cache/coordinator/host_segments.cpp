@@ -93,7 +93,7 @@ public:
             std::optional<std::uint64_t> epoch;
             for (const auto& entry : next_) {
                 if (entry) {
-                    epoch = std::max(epoch.value_or(0), entry->source.metadata.eviction.last_access_epoch);
+                    epoch = std::max(epoch.value_or(0), entry->epoch);
                 }
             }
             if (!epoch) {
@@ -105,18 +105,18 @@ public:
                 return std::nullopt;
             }
             for (std::size_t i = 0; i < closed_groups_.size(); ++i) {
-                while (next_[i] && next_[i]->source.metadata.eviction.last_access_epoch == *epoch) {
-                    const PrefixCacheIndex::CommonEntry& device = *next_[i];
+                while (next_[i] && next_[i]->epoch == *epoch) {
+                    const Duplicate& duplicate = *next_[i];
                     const bool boundary_key =
-                        device.key->namespace_id == kDefaultCacheNamespaceId && device.key->page_offset >= 0 &&
-                        device.key->page_offset <
+                        duplicate.key->namespace_id == kDefaultCacheNamespaceId && duplicate.key->page_offset >= 0 &&
+                        duplicate.key->page_offset <
                             store_.BlocksPerBoundary(static_cast<std::int32_t>(closed_groups_[i]));
                     const BoundaryTree::Node* node =
-                        boundary_key ? store_.Boundaries().Find(device.key->content_hash) : nullptr;
-                    if (node != nullptr && !device.peer.pinned && eligible(*node)) {
+                        boundary_key ? store_.Boundaries().Find(duplicate.key->content_hash) : nullptr;
+                    if (node != nullptr && eligible(*node)) {
                         batch_.push_back(HostKvDuplicateCandidate{
                             .group_id = store_.Groups()[closed_groups_[i]].Id(),
-                            .location = device.peer.location,
+                            .location = duplicate.host_location,
                             .boundary_tokens = node->boundary_tokens,
                             .device_in_use = pinned_phase_,
                         });
@@ -253,19 +253,28 @@ private:
         return true;
     }
 
-    std::optional<PrefixCacheIndex::CommonEntry> nextEntry(std::size_t i, bool pinned) {
+    // The second pass borrows the key within this plan. Keeping the two
+    // complete snapshots would also keep both session owners alive.
+    struct Duplicate {
+        const CacheKey* key;
+        std::uint64_t epoch;
+        CacheBlockLocation host_location;
+    };
+
+    std::optional<Duplicate> nextEntry(std::size_t i, bool pinned) {
         if (pinned) {
             while (const auto entry = store_.Groups()[closed_groups_[i]].Index().NextCommonRecentEntry(
                        store_.DevicePool(), cursors_[i])) {
-                if (entry->source.pinned) {
-                    return entry;
-                }
-                unpinned_[i].push_back(*entry);
+                if (entry->peer.pinned) continue;
+                const Duplicate copy{entry->key, entry->source.metadata.eviction.last_access_epoch,
+                                     entry->peer.location};
+                if (entry->source.pinned) return copy;
+                unpinned_[i].push_back(copy);
             }
             return std::nullopt;
         }
         // The first pass exhausted the index before reaching this class.
-        // Its borrowed snapshots retain the same order and ownership facts.
+        // The deferred copies remain in Device access order.
         if (next_unpinned_[i] < unpinned_[i].size()) {
             return unpinned_[i][next_unpinned_[i]++];
         }
@@ -290,9 +299,9 @@ private:
     FlatHashMap<const BoundaryTree::Node*, std::uint8_t> device_prefix_backed_{&scratch_};
     FlatHashMap<const BoundaryTree::Node*, std::uint8_t> eligible_nodes_{&scratch_};
     std::vector<PrefixCacheIndex::CommonCursor> cursors_;
-    std::vector<std::vector<PrefixCacheIndex::CommonEntry>> unpinned_;
+    std::vector<std::vector<Duplicate>> unpinned_;
     std::vector<std::size_t> next_unpinned_;
-    std::vector<std::optional<PrefixCacheIndex::CommonEntry>> next_;
+    std::vector<std::optional<Duplicate>> next_;
     std::vector<HostKvDuplicateCandidate> batch_;
     std::size_t batch_index_{0};
     bool pinned_phase_{true};
@@ -650,7 +659,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     }
     ShadowOccupancy shadow{*store_.HostPool(), store_.Groups()};
     // Nothing is evicted while free capacity fits every segment.
-    if (shadow.Fits(block_demands)) {
+    std::int64_t removals_until_fit = shadow.ParentShortfall(block_demands);
+    if (removals_until_fit == 0) {
         return HostPlacementPlan{.num_placed = segments.size()};
     }
     // These snapshots and indexes live for one plan only. Allocate their
@@ -673,7 +683,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         bool required{true};
     };
     std::vector<Victim> victims;
-    std::pmr::unordered_set<CacheBlockLocation, CacheBlockLocationHash> taken{&scratch};
+    FlatHashSet<CacheBlockLocation> taken{&scratch};
     const CheckpointAging aging = history_.CheckpointAgingFor(CacheTier::kHost);
     // Aged checkpoints a taken descendant turned back into leaves.
     std::pmr::unordered_set<const BoundaryTree::Node*> unaged{&scratch};
@@ -693,10 +703,9 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // Per node, how many Host checkpoint boundaries at or under it a victim
     // takes.
     std::pmr::unordered_map<const BoundaryTree::Node*, std::int32_t> taken_checkpoint_boundary_counts{&scratch};
-    // Per node, the victim that took its Host page (its KV entries); a
-    // victim that takes only a node's checkpoints leaves the page and is
-    // not recorded.
-    std::pmr::unordered_map<const BoundaryTree::Node*, std::size_t> victim_index_taking_page{&scratch};
+    // The restore pass needs to know whether a parent page is still
+    // selected. Taking only a node's checkpoints leaves its page in place.
+    FlatHashSet<const BoundaryTree::Node*> pages_taken{&scratch};
     const auto num_remaining_host_checkpoint_boundaries = [&](const BoundaryTree::Node& node) {
         const auto it = taken_checkpoint_boundary_counts.find(&node);
         return node.checkpoint_boundaries_in_subtree[BoundaryTree::kHost] -
@@ -767,6 +776,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     const auto host_entries_of = [&](const BoundaryTree::Node& node) -> const std::pmr::vector<HostEntry>& {
         HostEntries& entries = entries_for(node);
         if (!entries.all_loaded) {
+            // The boundary counts all its indexed Host entries, including State.
+            entries.all.reserve(static_cast<std::size_t>(node.Entries(BoundaryTree::kHost)));
             entries.all = entries.states;
             store_.ForEachBoundaryKey(
                 CacheKey{.content_hash = node.hash}, node.tail_tokens, [&](std::size_t i, const CacheKey& key) {
@@ -1042,17 +1053,17 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
 
     // One joint fit over every segment: victims leave the shadow until
     // every row fits or no candidate is left.
-    std::pmr::unordered_set<const BoundaryTree::Node*> parents_added_as_candidates{&scratch};
+    FlatHashSet<const BoundaryTree::Node*> parents_added_as_candidates{&scratch};
     // Per page above a taken victim, the first of its children the check
     // has not yet found empty of Host entries. The children before it stay
     // empty for the rest of the plan (walked_by_taken_victims and taken
     // only grow), so each check resumes there instead of walking a wide
     // fork's children again for every branch that leaves.
-    std::pmr::unordered_map<const BoundaryTree::Node*, const BoundaryTree::Node*> next_child_to_check{&scratch};
+    FlatHashMap<const BoundaryTree::Node*, const BoundaryTree::Node*> next_child_to_check{&scratch};
     // The nodes a taken victim's walk covered: every Host page under them
     // is taken, so no later walk descends into them again (a chain taken
     // page by page would otherwise be walked once per page).
-    std::pmr::unordered_set<const BoundaryTree::Node*> walked_by_taken_victims{&scratch};
+    FlatHashSet<const BoundaryTree::Node*> walked_by_taken_victims{&scratch};
     bool added_kv_duplicates = false;
     // Demoted checkpoint boundaries (VictimClass::kDemoted) wait for the Host
     // copies of KV a request holds on the Device, and the copies of unheld
@@ -1060,7 +1071,20 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // unheld copy, and a second one takes those once the Host-only cache is
     // next, skipping the held copies the first one took.
     bool unheld_duplicates_deferred = false;
-    while (!shadow.Fits(block_demands)) {
+    const auto fits_after_removals = [&] {
+        if (removals_until_fit == 0) {
+            removals_until_fit = shadow.ParentShortfall(block_demands);
+        }
+        return removals_until_fit == 0;
+    };
+    const auto take_location = [&](std::uint32_t group_id, CacheBlockLocation location) {
+        shadow.Remove(group_id, location);
+        // A single removal can lower the parent shortfall by at most one.
+        if (removals_until_fit > 0) {
+            --removals_until_fit;
+        }
+    };
+    while (!fits_after_removals()) {
         // Descendants taken in this plan can bring an aged checkpoint within
         // the leaf distance, where it ranks by its own use.
         while (!candidates.empty() && candidates.top().aged_distance != 0 &&
@@ -1084,14 +1108,14 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                     deferred = true;
                     return false;
                 }
-                if (taken.insert(duplicate.location).second) {
-                    shadow.Remove(duplicate.group_id, duplicate.location);
+                if (taken.insert(duplicate.location)) {
+                    take_location(duplicate.group_id, duplicate.location);
                     Victim victim;
                     victim.members.emplace_back(duplicate.group_id, duplicate.location);
                     victim.reason = &CacheEvictor::HostEvictionStats::duplicate_kv;
                     victims.push_back(std::move(victim));
                 }
-                return !shadow.Fits(block_demands);
+                return !fits_after_removals();
             });
             added_kv_duplicates = true;
             unheld_duplicates_deferred = deferred;
@@ -1222,11 +1246,11 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             add_candidate(candidate_node);
             continue;
         }
-        walked_by_taken_victims.insert(walked.begin(), walked.end());
+        for (const auto* node : walked) walked_by_taken_victims.insert(node);
         for (const TakenNode& taken_node : taken_nodes) {
             bool takes_checkpoints = false;
             for (const HostEntry& entry : taken_node.entries) {
-                shadow.Remove(entry.group_id, entry.location);
+                take_location(entry.group_id, entry.location);
                 taken.insert(entry.location);
                 victim.members.emplace_back(entry.group_id, entry.location);
                 takes_checkpoints = takes_checkpoints || store_.GroupIsState(entry.group_id);
@@ -1238,7 +1262,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                 }
             }
             if (taken_node.takes_page) {
-                victim_index_taking_page.emplace(taken_node.node, victims.size());
+                pages_taken.insert(taken_node.node);
                 victim.nodes_with_page_taken.push_back(taken_node.node);
             }
         }
@@ -1252,7 +1276,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             num_remaining_host_checkpoint_boundaries(*nearest_untaken_page) == 0 &&
             !parents_added_as_candidates.contains(nearest_untaken_page)) {
             const BoundaryTree::Node*& child =
-                next_child_to_check.try_emplace(nearest_untaken_page, nearest_untaken_page->first_child).first->second;
+                *next_child_to_check.TryEmplace(nearest_untaken_page, nearest_untaken_page->first_child).first;
             for (; child != nullptr; child = child->next_sibling) {
                 if (child->OnHost() && !walked_by_taken_victims.contains(child) &&
                     !untaken_entries_of(*child).empty()) {
@@ -1281,7 +1305,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // gone, or the Host would keep a page without its parent.
     for (std::size_t v = victims.size(); v > 0; --v) {
         Victim& victim = victims[v - 1];
-        if (victim.nearest_untaken_page != nullptr && victim_index_taking_page.contains(victim.nearest_untaken_page)) {
+        if (victim.nearest_untaken_page != nullptr && pages_taken.contains(victim.nearest_untaken_page)) {
             continue;
         }
         for (const auto& [group_id, location] : victim.members) {
@@ -1295,7 +1319,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         }
         victim.required = false;
         for (const BoundaryTree::Node* node : victim.nodes_with_page_taken) {
-            victim_index_taking_page.erase(node);
+            pages_taken.Erase(node);
         }
     }
 
@@ -1859,13 +1883,33 @@ HostCache::HostAllocationBatch HostCache::acquireHostPlacement(const HostPlaceme
                    "a joint Host plan cannot reclaim live Device owners");
     }
     // Evict, then allocate: the fit holds once the victims are gone.
-    for (const auto& [group_id, location, reason] : plan.victims) {
+    BlockPool& host = *store_.HostPool();
+    constexpr std::size_t kPrefetchDistance = 8;
+    for (std::size_t i = 0; i < plan.victims.size(); ++i) {
+        const auto& [group_id, location, reason] = plan.victims[i];
+        if (plan.victims.size() - i > 2 * kPrefetchDistance) {
+            const auto& future = plan.victims[i + 2 * kPrefetchDistance];
+            host.PrefetchRelease(future.location);
+            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, /*slot=*/&future.location,
+                                                                       /*entry=*/nullptr, /*removal=*/nullptr);
+        }
+        if (plan.victims.size() - i > kPrefetchDistance) {
+            const auto& future = plan.victims[i + kPrefetchDistance];
+            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, /*slot=*/nullptr,
+                                                                       /*entry=*/&future.location,
+                                                                       /*removal=*/nullptr);
+        }
+        if (plan.victims.size() - i > kPrefetchDistance / 2) {
+            const auto& future = plan.victims[i + kPrefetchDistance / 2];
+            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, /*slot=*/nullptr, /*entry=*/nullptr,
+                                                                       /*removal=*/&future.location);
+        }
         // A checkpoint takes the other State groups' at its hash along.
-        if (store_.Groups()[group_id].Index().Contains(*store_.HostPool(), location)) {
+        if (store_.Groups()[group_id].Index().Contains(host, location)) {
             FatalCheck(evictor_.EvictHostCachedBlock(group_id, location, reason),
                        "a planned Host victim became pinned");
         }
-        FatalCheck(!store_.HostPool()->IsOccupied(location), "a planned Host victim's block is still occupied");
+        FatalCheck(!host.IsOccupied(location), "a planned Host victim's block is still occupied");
     }
     HostAllocationBatch batch;
     batch.blocks.resize(group_ids.size());
@@ -1880,7 +1924,7 @@ HostCache::HostAllocationBatch HostCache::acquireHostPlacement(const HostPlaceme
                 group_buckets.push_back(buckets[row]);
             }
         }
-        std::vector<CacheBlockRef> blocks = store_.HostPool()->AcquireBlocksInBuckets(group_id, group_buckets);
+        std::vector<CacheBlockRef> blocks = host.AcquireBlocksInBuckets(group_id, group_buckets);
         FatalCheck(blocks.size() == rows.size(), "a planned Host placement did not fit");
         for (std::size_t j = 0; j < rows.size(); ++j) {
             batch.blocks[rows[j]] = std::move(blocks[j]);

@@ -51,7 +51,7 @@ with `SPEC_MODE`:
     `--sampling-backend greedy` and `--speculative-rejection-sample-method synthetic`
     for reproducible throughput measurement.
   * `probabilistic`: runs live probabilistic speculative sampling with
-    `--sampling-backend sonic --enable-speculative-sampling`.
+    `--sampling-backend sonic`.
 
 ## Revisions
 

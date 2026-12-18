@@ -240,6 +240,8 @@ class DeepseekV41DSpark(BaseDrafter):
 
     supports_dp_local_graph: bool = True
     shares_target_embed_head = True
+    # Extend writes context KV. Only decode rows run the proposal head.
+    proposes_on_prefill = False
     supports_speculative_sampling = True
 
     def __init__(
@@ -406,6 +408,11 @@ class DeepseekV41DSpark(BaseDrafter):
     def bind_sampling_backend(self, sampling_backend) -> None:
         if self.runtime_states is None or self.runtime_states.draft_probs is None:
             return
+        from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+        if isinstance(sampling_backend, GreedySamplingBackend):
+            # The distributed Markov argmax supplies the exact point proposal.
+            return
         from tokenspeed.runtime.sampling.backends.flashinfer import (
             FlashInferSamplingBackend,
         )
@@ -414,33 +421,23 @@ class DeepseekV41DSpark(BaseDrafter):
         )
 
         if self.draft_model.mapping.attn.tp_size != 1:
-            raise ValueError("sampled V4.1 DSpark requires attention TP1")
-        if isinstance(sampling_backend, FlashInferSamplingBackend):
-            # flashinfer verifies these drafts adaptively (the packed
-            # token-wise rule) or at fixed width by block or synthetic
-            # verification.
-            if (
-                self.adaptive_verify is None
-                and not sampling_backend.block_verify
-                and sampling_backend.config.synthetic_acceptance_length is None
+            # A sharded Markov head proposes the distributed argmax. Fixed-width
+            # FlashInfer verifies its recorded one-hot rows with the usual rule.
+            if self.adaptive_verify is None and isinstance(
+                sampling_backend, FlashInferSamplingBackend
             ):
-                raise ValueError(
-                    "flashinfer sampled V4.1 DSpark requires adaptive, block, "
-                    "or synthetic verification"
-                )
-        elif isinstance(sampling_backend, SonicSamplingBackend):
-            if self.adaptive_verify is not None:
-                raise ValueError(
-                    "sonic sampled V4.1 DSpark requires fixed-width verification"
-                )
-            if not sampling_backend.config.enable_speculative_sampling:
-                raise ValueError(
-                    "sonic sampled V4.1 DSpark requires enable_speculative_sampling"
-                )
-        else:
+                return
             raise ValueError(
-                "sampled V4.1 DSpark requires adaptive, block, or synthetic "
-                "flashinfer, or fixed-width sonic verification"
+                "For sampled V4.1 DSpark with attention TP > 1, use fixed-width "
+                "FlashInfer verification. Sonic and adaptive FlashInfer require attention TP1."
+            )
+        # Packing changes the target layout only. The Markov walk always
+        # writes every conditional proposal in the fixed-width slot.
+        if not isinstance(
+            sampling_backend, (FlashInferSamplingBackend, SonicSamplingBackend)
+        ):
+            raise ValueError(
+                "sampled V4.1 DSpark requires flashinfer or sonic verification"
             )
         vocab_size = int(self.vocab_size)
         self._sampled_workspace = dspark_sampled_workspace(
@@ -1683,6 +1680,16 @@ class DeepseekV41DSpark(BaseDrafter):
                 next_tokens[num_extends:, 1:],
                 mutate_logits=True,
             )
+            if (
+                self.runtime_states is not None
+                and self.runtime_states.draft_probs is not None
+            ):
+                self.runtime_states.record_point_proposals(
+                    self.input_buffers.state_write_req_pool_indices_buf[
+                        num_extends : base_ctx.bs
+                    ],
+                    next_tokens[num_extends:, 1:],
+                )
         else:
             slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]
             write_slots = self.input_buffers.state_write_req_pool_indices_buf[
@@ -1703,6 +1710,9 @@ class DeepseekV41DSpark(BaseDrafter):
                 self._sampled_workspace,
                 int(self.vocab_size),
                 next_tokens[num_extends:, 1:],
+            )
+            self.runtime_states.record_draft_samples(
+                write_slots, next_tokens[num_extends:, 1:], step=0
             )
         if capture is not None:
             scores = self.model.confidence_logits(

@@ -25,6 +25,7 @@ from typing import Any
 
 from tokenspeed_kernel.platform import pdl_enabled
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 global_server_args_dict: dict = {
@@ -61,7 +62,6 @@ global_server_args_dict: dict = {
     "force_deterministic_rsag": ServerArgs.force_deterministic_rsag,
     "batch_invariant_collectives": ServerArgs.batch_invariant_collectives,
     "numerics": ServerArgs.numerics,
-    "enable_draft_forward_batch_invariant": ServerArgs.enable_draft_forward_batch_invariant,
     "prefill_collective_payload": ServerArgs.prefill_collective_payload,
     "owned_attention_output": ServerArgs.owned_attention_output,
     "dense_fp8_small_m": ServerArgs.dense_fp8_small_m,
@@ -118,6 +118,14 @@ global_server_args_dict: dict = {
 }
 
 
+def dflash_batch_invariant() -> bool:
+    """Limit DFLASH's bitwise forward to its algorithm. DSpark shares the model base."""
+    return (
+        global_server_args_dict["speculative_algorithm"] == "DFLASH"
+        and global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+    )
+
+
 def global_server_args_dict_update(server_args: ServerArgs):
     """Expose native server settings to process-local runtime consumers."""
     pdl_enabled(not server_args.disable_pdl)
@@ -153,7 +161,6 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "force_deterministic_rsag": server_args.force_deterministic_rsag,
             "batch_invariant_collectives": server_args.batch_invariant_collectives,
             "numerics": server_args.numerics,
-            "enable_draft_forward_batch_invariant": server_args.enable_draft_forward_batch_invariant,
             "prefill_collective_payload": server_args.prefill_collective_payload,
             "owned_attention_output": server_args.owned_attention_output,
             "dense_fp8_small_m": server_args.dense_fp8_small_m,

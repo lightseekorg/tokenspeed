@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from test.runtime.sampling.proposal_fixtures import point_proposals
 from unittest.mock import patch
 
 import pytest
@@ -52,7 +53,6 @@ class _BufferBackend(SamplingBackend):
 
 def _config(al, bs, width, device):
     return SamplingBackendConfig(
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         synthetic_acceptance_length=al,
@@ -72,7 +72,6 @@ def test_config_requires_explicit_synthetic_acceptance():
     for length in (None, 2.6):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=length,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             enable_packed_verify=False,
@@ -266,6 +265,7 @@ def test_greedy_verify_and_cuda_graph_replay(al, natural_length):
     target_ids = torch.arange(16, device="cuda") + 80
     if natural_length == 4:
         candidates[:, 1:].copy_(target_ids.reshape(4, 4)[:, :3])
+    info.draft_probs = point_proposals(info.req_pool_indices, candidates, 6, 512)
     logits.scatter_(1, target_ids[:, None], 100.0)
 
     def verify():
@@ -348,6 +348,8 @@ def test_capture_count_does_not_change_synthetic_acceptance_sequence():
     targets = torch.arange(bs * width, device="cuda") % vocab
     logits.scatter_(1, targets[:, None], 100.0)
 
+    info.draft_probs = point_proposals(info.req_pool_indices, candidates, bs + 1, vocab)
+
     def capture(backend):
         def verify():
             return backend.verify(
@@ -414,7 +416,6 @@ def test_sampled_draft_synthetic_verify_and_cuda_graph_replay(monkeypatch, al):
     )
     pool, width, vocab = 6, 4, 512
     config = SamplingBackendConfig(
-        enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
         synthetic_acceptance_length=al,

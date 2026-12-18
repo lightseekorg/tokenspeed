@@ -246,6 +246,14 @@ class NanGuard:
         """Async D2H of this step's flags (order with the copy event)."""
         return self.flags[: self._bs].to("cpu", non_blocking=True)
 
+    def flags_with_invalid_drafts(
+        self, invalid: torch.Tensor, num_extends: int
+    ) -> torch.Tensor:
+        """Bit one marks invalid proposals in the existing result flag vector."""
+        flags = self.flags[: self._bs]
+        flags[num_extends:] |= invalid.to(torch.int32) << 1
+        return flags.to("cpu", non_blocking=True)
+
     def _or_per_request(self, rows: torch.Tensor, ctx: ForwardContext) -> None:
         """OR a per-row bool vector into per-request flags.
 
@@ -267,6 +275,12 @@ class NanGuard:
 
 class _DisabledNanGuard(NanGuard):
     """No-op stand-in so call sites need no enabled-checks."""
+
+    def flags_with_invalid_drafts(
+        self, invalid: torch.Tensor, num_extends: int
+    ) -> torch.Tensor:
+        flags = torch.nn.functional.pad(invalid.to(torch.int32) << 1, (num_extends, 0))
+        return flags.to("cpu", non_blocking=True)
 
     def __init__(self) -> None:  # no buffer
         pass

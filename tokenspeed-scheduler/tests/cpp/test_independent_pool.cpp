@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "cache/coordinator/admission_planner.h"
+#include "cache/coordinator/device_eviction_planner.h"
 #include "cache/coordinator/parent_fit_eviction.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/segmented_location_index.h"
@@ -104,6 +105,56 @@ void ExpectHistoryPages(const ForwardBatch& batch, std::int32_t usable_pages) {
     for (std::int32_t page : pages) {
         EXPECT_GE(page, 1);
         EXPECT_LE(page, usable_pages);
+    }
+}
+
+TEST(IndependentPoolTest, EvictionWatermarkReclaimsMappedBlocksIndependentlyOfSharedParents) {
+    Scheduler scheduler{MixedConfig(/*l1_mapped_host_blocks=*/10)};
+    auto& cache = SchedulerTestAccess::Coordinator(scheduler);
+    auto& device = SchedulerTestAccess::Pool(scheduler);
+    for (int i = 0; i < 10; ++i) {
+        auto block = device.AcquireBlock(kHostGroup);
+        cache.CacheDeviceBlock(block, {.group_id = kHostGroup, .content_hash = ContentHash{std::to_string(i)}}, 0,
+                               CacheBoundaryKind::kChunk, i + 1);
+    }
+    cache.ConfigureEvictionWatermark(std::vector<std::int64_t>(cache.NumGroups(), 1), 0.8, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(device.NumFreeSlots(kHostGroup), 2);
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), 32);
+    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
+}
+
+TEST(IndependentPoolTest, SharedWatermarkBackoffDoesNotDelayMappedReclamation) {
+    BlockPool pool{2, {1, 2, 1}};
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 2, .l1_mapped_host_blocks = 4},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 2}};
+    auto cache = MakeCoordinator(specs, 2, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    // Two unpinned slots would fund group 2's parent if both were in the same parent.
+    auto shared = pool.AcquireBlocks(1, 4);
+    ASSERT_EQ(shared.size(), 4u);
+    for (int i = 0; i < 4; ++i) {
+        cache.CacheDeviceBlock(shared[i], {.group_id = 1, .content_hash = ContentHash{std::to_string(i)}}, 0,
+                               CacheBoundaryKind::kChunk, i + 1);
+        if (shared[i]->Location().slot_index == 0) shared[i].reset();
+    }
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 3>{1, 0, 1}, 0.75, 1.0);
+    // Fail on rounds 1 and 3. Even during the 1- and 3-round delays, the
+    // independent pool must recover its one missing block on every call.
+    int publication = 0;
+    for (int round = 1; round <= 7; ++round) {
+        SCOPED_TRACE(round);
+        if (round == 4) shared.clear();
+        while (pool.NumFreeSlots(kHostGroup) > 0) {
+            auto block = pool.AcquireBlock(kHostGroup);
+            const CacheKey key{.group_id = kHostGroup,
+                               .content_hash = ContentHash{"mapped-" + std::to_string(publication++)}};
+            cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, round);
+        }
+        cache.ReclaimDeviceCapacity();
+        EXPECT_EQ(pool.NumFreeSlots(kHostGroup), 1);
+        EXPECT_EQ(pool.NumEmptyLcmBlocks(), round == 7 ? 1 : 0);
     }
 }
 
@@ -314,9 +365,9 @@ TEST(IndependentPoolTest, RejectsMissingLivePageAndShardedOrNonFullGroups) {
 
 using IndependentVictimMember = std::tuple<std::uint32_t, std::int32_t, std::int32_t, bool, bool>;
 
-class WalkIndependentPlanner final : public AdmissionPlanner {
+class WalkIndependentPlanner final : public DeviceEvictionPlanner {
 public:
-    using AdmissionPlanner::AdmissionPlanner;
+    using DeviceEvictionPlanner::DeviceEvictionPlanner;
 
 protected:
     std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
@@ -325,9 +376,9 @@ protected:
     }
 };
 
-class CountingIndependentPlanner final : public AdmissionPlanner {
+class CountingIndependentPlanner final : public DeviceEvictionPlanner {
 public:
-    using AdmissionPlanner::AdmissionPlanner;
+    using DeviceEvictionPlanner::DeviceEvictionPlanner;
     static inline std::size_t shortcuts = 0;
 
 protected:
@@ -335,7 +386,7 @@ protected:
         std::span<const BlockPlacementDemand> block_demands,
         const AdmissionCandidateConstraints& constraints) const override {
         std::optional<std::vector<VictimCandidate>> through_fit =
-            AdmissionPlanner::candidatesThroughParentFit(block_demands, constraints);
+            DeviceEvictionPlanner::candidatesThroughParentFit(block_demands, constraints);
         shortcuts += through_fit.has_value() ? 1 : 0;
         return through_fit;
     }

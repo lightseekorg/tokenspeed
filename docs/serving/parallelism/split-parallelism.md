@@ -165,14 +165,15 @@ For greedy heads, eligible cross-DP layouts reduce each row's vocabulary
 maximum and global token ID before selecting the owning DP rows. They use
 fused distributed argmax with alternating slot bands when supported, and
 otherwise the packed-key argmax collective, instead of gathering full logits.
-The alternating bands allow consecutive target/draft calls without an extra
-group barrier; calls sharing a state must still be ordered across streams. The
-greedy DSpark draft walk runs each Markov position (bias, add, and argmax) as
-one launch that exchanges candidates through the same slots and band order.
-Returned logits remain vocabulary-sharded and are not a full distribution. Sampled
-draft distributions and consumers requiring full logits keep the vocabulary
-exchange; padded vocabularies, softcapping, and other argmax eligibility
-limits also retain the full-logit fallback.
+Calls sharing a state must be ordered across streams. Returned logits remain
+vocabulary-sharded. Consumers requiring full logits keep the vocabulary
+exchange, as do heads outside the argmax eligibility limits.
+
+Static DSpark uses the proposal sampler at each Markov position. It records
+one-hot probabilities for greedy draws. A head shared across attention DP
+ranks returns full logits to the request owners before the Markov walk.
+Eligible vocabulary-parallel heads within one attention TP group can keep
+both logits and proposal probabilities sharded.
 
 On the decode path the row counts come
 from the per-rank token tables (every rank's logits rows are its decode

@@ -22,8 +22,9 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
+import numpy as np
 import torch
 from tokenspeed_kernel.ops.metadata import (
     PrefillAdmission,
@@ -114,20 +115,23 @@ class RuntimeStates:
         self.future_input_map = torch.empty(
             (req_pool_size + 1, output_length), dtype=torch.int32, device=device
         )
-        # True while ``future_input_map[slot, 1:]`` holds real draft candidates
-        # for the slot's next step: set by the drafter's epilogue after every
-        # forward and by a landed remote prefill's candidates, cleared when an
-        # explicit decode id consumes the row (``write_decode_input_ids``) and
-        # at admission (``reset_states``). The prologue verifies an explicit
-        # id single-token unless this says the candidates beside it are real;
-        # a retraction images it with the row, so a restored request's first
-        # decode is exactly the unretracted step.
+        # The drafter or a remote landing publishes a window. A handoff
+        # consumes its readiness bit, which is part of a retraction image.
+        # A missing chain is valid only for the first context-only bootstrap.
         self.spec_candidates_ready = torch.zeros(
             req_pool_size + 1, dtype=torch.bool, device=device
         )
-        # The drafter's recorded proposal distributions
-        # (--enable-speculative-sampling), see init_draft_probs.
+        # Pool-indexed dense proposals. Sparse walks own a DraftTreeQ instead.
         self.draft_probs: torch.Tensor | None = None
+        # Each q producer records its draw independently of window publication.
+        self.draft_sample_ids: torch.Tensor | None = None
+        # Only a deterministic producer and a greedy verifier can share this representation.
+        self.point_proposals = False
+        self.context_only_prefill = False
+        # A local verifier may already own and snapshot its proposal storage.
+        self.local_draft_mass: (
+            Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
+        ) = None
         self.draft_probs_sentinel: float = 0.0
         # Token id of draft_probs column 0: this rank's shard start when it holds its columns only.
         self.draft_probs_vocab_start: int = 0
@@ -173,14 +177,8 @@ class RuntimeStates:
         With ``shard`` (this rank's vocabulary shard: its first token id and
         its column count) each rank holds the distribution over its own
         columns only, ``[pool + 1, spec_num_tokens, columns]``.
-        Rows start at the sentinel ``reject_threshold + 1``: a slot whose
-        drafter has not recorded this round (fresh admission, PD landing)
-        rejects every candidate and samples its first token from the full
-        target distribution. The last step slot pairs with the bonus token,
-        which has no proposal; it is never read and stays zero. The server
-        args validate the threshold's range (at least 1.0, so no real
-        probability reads as the sentinel, and small enough that ``+ 1.0``
-        is representable in fp32). Returns None.
+        Unwritten rows hold the sentinel ``reject_threshold + 1``. The last
+        row is reserved for the bonus token and stays zero.
         """
         if spec_num_tokens < 1:
             raise ValueError(
@@ -197,6 +195,89 @@ class RuntimeStates:
             device=self.device,
         )
         self.draft_probs[:, -1, :] = 0.0
+        self.init_draft_sample_ids(spec_num_tokens)
+
+    def init_point_proposals(self, spec_num_tokens: int) -> None:
+        """Represent q by its unique nonzero token in each slot and step."""
+        self.init_draft_sample_ids(spec_num_tokens)
+        self.point_proposals = True
+
+    def init_draft_sample_ids(self, spec_num_tokens: int) -> None:
+        pool_size = self.valid_cache_lengths.shape[0]
+        self.draft_sample_ids = torch.full(
+            (pool_size, spec_num_tokens - 1), -1, dtype=torch.int32, device=self.device
+        )
+
+    def context_bootstrap_rows(self, slots: torch.Tensor) -> torch.Tensor:
+        """Only an untouched context-only slot can start with a single target draw."""
+        assert self.context_only_prefill and self.draft_sample_ids is not None
+        return (self.draft_sample_ids.index_select(0, slots) == -1).all(dim=1)
+
+    def consume_draft_samples(self, slots: torch.Tensor) -> None:
+        # -1 marks a fresh slot. A consumed slot (-2) needs a new draw at every
+        # step, even when its previous window contained only the anchor.
+        assert self.draft_sample_ids is not None
+        self.draft_sample_ids.index_fill_(0, slots, -2)
+
+    def record_draft_samples(
+        self, slots: torch.Tensor, tokens: torch.Tensor, *, step: int
+    ) -> None:
+        """Record target-vocabulary IDs after the corresponding q writes."""
+        assert self.draft_sample_ids is not None
+        rows = tokens.unsqueeze(1) if tokens.ndim == 1 else tokens
+        self.draft_sample_ids[slots, step : step + rows.shape[1]] = rows.to(torch.int32)
+
+    def record_point_proposals(
+        self, slots: torch.Tensor, candidates: torch.Tensor
+    ) -> None:
+        """Write deterministic proposals in place, including the padding sink."""
+        assert self.draft_probs is not None
+        table = self.draft_probs[:, :-1]
+        table.index_fill_(0, slots, 0.0)
+        steps = torch.arange(candidates.shape[1], device=slots.device)
+        local = candidates.long() - self.draft_probs_vocab_start
+        # Keep invalid IDs in the draw record for request-level rejection.
+        # On a shard only the owner writes unit mass.
+        column = local.clamp(0, table.shape[-1] - 1)
+        table[slots[:, None], steps, column] = (column == local).float()
+        self.record_draft_samples(slots, candidates, step=0)
+
+    def invalid_draft_rows(
+        self, slots: torch.Tensor, candidates: torch.Tensor
+    ) -> torch.Tensor:
+        """Check each candidate against its producer and selected mass.
+
+        Only the owning shard checks q(x). The executor combines failures
+        across ranks. Advanced indexing reads one value per step directly.
+        """
+        assert self.draft_sample_ids is not None
+        if self.point_proposals:
+            valid = (candidates >= 0) & (candidates < self.vocab_size)
+            valid &= candidates == self.draft_sample_ids.index_select(0, slots)
+            return ~valid.all(dim=1)
+        steps = torch.arange(candidates.shape[1], device=candidates.device)
+        if self.local_draft_mass is not None:
+            mass = self.local_draft_mass(slots, candidates)
+            valid = (mass > 0) & (mass <= 1)
+        elif self.draft_probs is None:
+            q = self.future_draft_q
+            assert q is not None and self.future_parent_map is None
+            lanes = q.pos[slots, 1:].long()
+            safe = lanes.clamp(0, q.q.shape[2] - 1)
+            mass = q.q[slots[:, None], steps, safe]
+            valid = (q.slot[slots, 1:] == steps) & (safe == lanes)
+            valid &= q.q_ids[slots[:, None], steps, safe] == candidates
+            valid &= (mass > 0) & (mass <= 1)
+        else:
+            columns = self.draft_probs.shape[-1]
+            local = candidates.to(torch.int64) - self.draft_probs_vocab_start
+            mass = self.draft_probs[slots[:, None], steps, local.clamp(0, columns - 1)]
+            valid = (mass > 0) & (mass <= 1)
+            if columns != self.vocab_size:
+                valid |= (local < 0) | (local >= columns)
+        valid &= (candidates >= 0) & (candidates < self.vocab_size)
+        valid &= candidates == self.draft_sample_ids.index_select(0, slots)
+        return ~valid.all(dim=1)
 
     def reset_draft_probs(self, pool_indices: torch.Tensor) -> None:
         """Mark ``pool_indices`` as having no recorded proposal.
@@ -210,6 +291,8 @@ class RuntimeStates:
         Tensor-only (index_fill_), so it is stream-ordered without a host
         wait and legal inside a captured graph. Returns None.
         """
+        if self.draft_sample_ids is not None:
+            self.draft_sample_ids.index_fill_(0, pool_indices, -1)
         if self.draft_probs is None:
             return
         self.draft_probs[:, :-1].index_fill_(0, pool_indices, self.draft_probs_sentinel)
@@ -429,6 +512,8 @@ class RuntimeStates:
         ]
         if self.draft_probs is not None:
             rows.append(self.draft_probs[slot])
+        if self.draft_sample_ids is not None:
+            rows.append(self.draft_sample_ids[slot])
         if self.future_parent_map is not None:
             rows.append(self.future_parent_map[slot])
         if self.future_draft_q is not None:
@@ -448,14 +533,10 @@ class RuntimeStates:
     def import_slot_state(
         self, slot: int, src: torch.Tensor, stream, *, admission_id: int
     ) -> None:
-        # The restored row is the request's next-step input in full, and the
-        # imaged ``spec_candidates_ready`` says whether its candidate columns
-        # are real: True after a drafter forward or a landing that shipped
-        # candidates, False for a victim landed without them. The scheduler
-        # hands a restored request its first decode with an explicit
-        # ``decode_input_id`` (no forward of its own is in flight), and the
-        # prologue verifies that id single-token exactly when the bit is
-        # False -- the unretracted step would have done the same.
+        # The scheduler supplies an explicit anchor on restore. The prologue
+        # checks the imaged candidates just as on a remote landing. Missing
+        # chain proposals invalidate the row except on the first context-only
+        # bootstrap. Non-chain rows may verify just the anchor.
         del admission_id
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
         # An image may predate the first stop binding (a remote landing).
@@ -492,16 +573,10 @@ class RuntimeStates:
             self.ngram_needs_seed.index_fill_(0, extend_request_pool_indices, True)
 
     def reset_draft_candidates(self, extend_request_pool_indices: torch.Tensor) -> None:
-        # Runs in the forward's prologue, before this round's drafter records
-        # the rows, so a (re)admitted request verifies its first chain against
-        # the sentinel and never a previous occupant's distributions.
+        # Invalidate the previous occupant's proposals before drafting or landing.
         self.reset_draft_probs(extend_request_pool_indices)
         if self.future_draft_q is not None:
-            # The sparse draft q (sampled trees, the DFlash2 chain) the same
-            # way: slot -1 on every node is "no proposal", so the first verify
-            # checks the drafts against the target's own draw (target-only
-            # rule) instead of a previous occupant's q. A PD landing resets
-            # here too, before its shipped candidates arrive without q.
+            # Reset sparse lane ownership before a new walk or PD landing.
             self.future_draft_q.slot.index_fill_(0, extend_request_pool_indices, -1)
 
     def changed_stop_rows(self, admission_ids, request_pool_indices, stop_criteria):
@@ -665,6 +740,17 @@ class RuntimeStates:
             table.masked_fill_(stopped_rows, -1)
         return tables
 
+    def publish_draft_window(
+        self, slots: torch.Tensor, window: torch.Tensor, *, proposed: bool
+    ) -> None:
+        """Publish to the slots captured before the draft tail released the stream."""
+        ids = window.to(torch.int32)
+        if proposed and self.point_proposals:
+            self.record_draft_samples(slots, ids[:, 1:], step=0)
+        self.future_input_map[slots] = ids
+        if proposed:
+            self.mark_spec_candidates_drafted(slots)
+
     def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:
         """The drafter wrote these slots' next-step rows: their candidates are real.
 
@@ -673,27 +759,112 @@ class RuntimeStates:
         """
         self.spec_candidates_ready.index_fill_(0, req_pool_indices, True)
 
+    def bootstrap_draft_probs(self, slots: torch.Tensor) -> torch.Tensor:
+        """Materialize only completed prompts in global target vocabulary order."""
+        candidates = self.future_input_map[slots, 1:]
+        if self.point_proposals:
+            # Expand only the final Prefill rows. Invalid IDs must reach the
+            # request-level error path without indexing outside the vocabulary.
+            bad = self.invalid_draft_rows(slots, candidates)
+            rows = torch.zeros(
+                (*candidates.shape, self.vocab_size),
+                dtype=torch.float32,
+                device=candidates.device,
+            )
+            columns = candidates.long().clamp_(0, self.vocab_size - 1)
+            rows.scatter_(2, columns.unsqueeze(-1), 1.0)
+        elif self.draft_probs is not None:
+            if self.draft_probs.shape[-1] != self.vocab_size:
+                raise ValueError("PD requires whole vocabulary proposal rows")
+            rows = self.draft_probs[:, :-1].index_select(0, slots)
+            bad = self.invalid_draft_rows(slots, candidates)
+        else:
+            q = self.future_draft_q
+            if q is None or self.future_parent_map is not None:
+                raise ValueError("PD requires a chain proposal table")
+            rows = q.dense_chain(slots, self.vocab_size)
+            # A clamped or duplicate selector ID can change the residual even
+            # when the sampled lane is intact. Check only K IDs at PD export.
+            ids = q.q_ids.index_select(0, slots).sort(dim=-1).values
+            invalid = (ids[..., 0] < 0) | (ids[..., -1] >= self.vocab_size)
+            invalid |= (ids[..., 1:] == ids[..., :-1]).any(dim=-1)
+            bad = self.invalid_draft_rows(slots, candidates) | invalid.any(dim=-1)
+        # Do not let a valid-looking stale distribution acquire fresh IDs on
+        # landing. A zero selected mass fails PD admission for this row only.
+        bad |= ~self.spec_candidates_ready[slots]
+        selected = candidates[:, :1].long().clamp(0, self.vocab_size - 1)
+        first = rows[:, 0]
+        first.scatter_(
+            1, selected, first.gather(1, selected).masked_fill(bad[:, None], 0.0)
+        )
+        return rows
+
     def write_remote_spec_candidate_ids(
-        self, req_pool_idx: int, candidate_ids: list[int]
+        self, req_pool_idx: int, candidate_ids: list[int], draft_probs: bytes | None
     ) -> None:
         width = self.future_input_map.shape[1]
+        if self.local_draft_mass is not None:
+            raise ValueError("A local proposal pool cannot import remote candidates")
         if len(candidate_ids) != width:
             raise RuntimeError(
                 f"remote spec candidate width mismatch: got {len(candidate_ids)}, expected {width}"
             )
+        if width > 1 and self.draft_sample_ids is not None and draft_probs is None:
+            raise ValueError("remote candidates require recorded draft probabilities")
+        if draft_probs is not None:
+            if self.draft_sample_ids is None:
+                raise ValueError("remote draft probabilities require a chain q table")
+            if len(draft_probs) != (width - 1) * self.vocab_size * 4:
+                raise ValueError(
+                    "remote draft probabilities have the wrong byte length"
+                )
+            # The wire always carries full rows. Stage only this rank's columns.
+            rows = np.frombuffer(draft_probs, dtype="<f4").reshape(
+                width - 1, self.vocab_size
+            )
+            if self.point_proposals:
+                # A stochastic proposal cannot be consumed by exact match.
+                # Leave an invalid landing unpublished for per-request isolation.
+                if any(
+                    not 0 <= token < self.vocab_size
+                    or row[token] != 1.0
+                    or np.count_nonzero(row) != 1
+                    for row, token in zip(rows, candidate_ids[1:], strict=True)
+                ):
+                    # N-gram preparation reads the window before the invalid
+                    # request is isolated. Never expose the previous occupant.
+                    self.future_input_map[req_pool_idx].zero_()
+                    self.draft_sample_ids[req_pool_idx].fill_(-2)
+                    self.spec_candidates_ready[req_pool_idx].fill_(False)
+                    return
+            else:
+                start = self.draft_probs_vocab_start
+                columns = (
+                    self.vocab_size
+                    if self.draft_probs is None
+                    else self.draft_probs.shape[2]
+                )
+                staged = torch.empty(
+                    (width - 1, columns), dtype=torch.float32, pin_memory=True
+                )
+                staged.numpy()[:] = rows[:, start : start + columns]
+                if self.draft_probs is not None:
+                    self.draft_probs[req_pool_idx, :-1].copy_(staged, non_blocking=True)
         ids = torch.tensor(
             candidate_ids,
             dtype=torch.int32,
             device="cpu",
             pin_memory=True,
         ).to(self.device, non_blocking=True)
+        if draft_probs is not None:
+            assert self.draft_sample_ids is not None
+            if not self.point_proposals and self.draft_probs is None:
+                assert self.future_draft_q is not None
+                self.future_draft_q.load_chain(
+                    req_pool_idx, staged.to(self.device, non_blocking=True), ids[1:]
+                )
+            self.draft_sample_ids[req_pool_idx].copy_(ids[1:])
         self.future_input_map[req_pool_idx, :width] = ids
         # fill_, not `[req_pool_idx] = True`: assigning a Python scalar stages
         # it through a pageable host tensor, a host sync on the forward thread.
         self.spec_candidates_ready[req_pool_idx].fill_(True)
-        # The candidates come without their draft distribution; the row's
-        # draft_probs still hold the sentinel reset_states wrote when the
-        # remote cache length was seeded, so the first local verify rejects
-        # them at column 1 and samples token 0 from the full target. A sparse
-        # draft q (future_draft_q) row holds slot -1 from the same reset, so
-        # there the first verify checks them by the target-only rule.

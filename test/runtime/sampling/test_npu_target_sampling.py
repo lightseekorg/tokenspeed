@@ -83,7 +83,6 @@ def test_npu_end_to_end_deferred_audit_graph_and_oov(enable_logprobs, dp_sharded
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=bs,
@@ -190,7 +189,6 @@ def test_ascend_full_verify_mega_sampling_2d_and_3d_parity(monkeypatch):
     tp_size, shard = 4, 64  # tp_size * shard = 256 > vocab (padded tail)
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         vocab_size=vocab,

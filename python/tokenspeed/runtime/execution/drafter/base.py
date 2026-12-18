@@ -125,17 +125,19 @@ class BaseDrafter:
     # forwarding without it.
     supports_request_token_history = False
 
-    # Whether this drafter can sample its proposals from a distribution q it
-    # records for verify (--enable-speculative-sampling): the step drafters
-    # sample one token per step from their own logits (dense q), DFlash2
-    # samples its candidate walk (sparse q over the selector's candidates).
-    # Other block drafters propose a whole block greedily and leave this False.
+    # A completed prompt normally produces a candidate window beside the anchor.
+    proposes_on_prefill = True
+    # Sampled proposals must record the distribution used for each draw.
     supports_speculative_sampling = False
     supports_dp_local_graph: bool = False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
-    records_sparse_draft_q = False
+    supports_sparse_draft_q = False
+
+    def supports_point_proposals(self) -> bool:
+        """Whether the drafter can emit deterministic IDs without a dense sampler."""
+        return False
 
     # Whether every sampled proposal comes from ``sample_draft_step`` over the
     # draft model's own head, which can then hand it this rank's vocabulary
@@ -168,8 +170,7 @@ class BaseDrafter:
         self.attn_backend = attn_backend
         self.token_to_kv_pool = token_to_kv_pool
         self.vocab_size = vocab_size
-        # Bound by ``bind_sampling_backend`` under --enable-speculative-sampling;
-        # None keeps the argmax proposal.
+        # Dense chains bind the sampler before the first forward.
         self.draft_sampler: DraftProposalSampler | None = None
         self.decode_overlap: DecodeGraphOverlap | None = None
         self.memory_saver_adapter: TorchMemorySaverAdapter = (
@@ -204,7 +205,7 @@ class BaseDrafter:
 
         Called once by ``ModelExecutor`` after construction. A no-op unless
         the executor allocated ``RuntimeStates.draft_probs``
-        (--enable-speculative-sampling); then the drafter must record the
+        for a dense chain. The drafter must record the
         conditional law of each proposal in the shared pool. Chain drafters
         use ``sample_draft_step``; DSpark records its sequential Markov-head
         draws through the same sampler. Sampling needs the whole
@@ -216,13 +217,13 @@ class BaseDrafter:
                 pool-indexed temperature / top-k / seed scalars.
 
         Raises:
-            ValueError: The flag is on but this drafter proposes greedily.
+            ValueError: The drafter cannot produce a recorded proposal.
         """
         if self.runtime_states is None or self.runtime_states.draft_probs is None:
             return
         if not self.supports_speculative_sampling:
             raise ValueError(
-                "--enable-speculative-sampling needs a chain drafter that samples "
+                "Dense rejection sampling requires a chain drafter that samples "
                 f"one token per step from its own distribution; "
                 f"{type(self).__name__} proposes a whole block greedily"
             )
@@ -630,6 +631,9 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+
+    def supports_point_proposals(self) -> bool:
+        return True
 
     @override
     def on_target_weights_updated(self) -> None:

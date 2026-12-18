@@ -46,7 +46,7 @@
 // source; every write-back row keeps its two ends in one shard's bucket;
 // after every plan no retraction image was refused once planned; and under
 // write-back, after every plan, the blocks evicted for the cache (by
-// admission, stranded suffix or restore) equal the sum of the drain's
+// admission, watermark, stranded suffix or restore) equal the sum of the drain's
 // outcomes, the dead and demoted entries it dropped included. On the P role
 // a plan leaves at most one prefill incomplete, and it runs last, after any
 // whole prompts run beside its chunk, prefill_chunk_yield_tokens or not: the
@@ -139,6 +139,8 @@ struct LoopKnobs {
     // P role only: SchedulerConfig::drop_short_prompt_end_checkpoints, with
     // the in-forward checkpoints on whatever in_forward says.
     bool drop_short_prompt_ends{false};
+    std::optional<double> eviction_watermark;
+    std::optional<double> eviction_fraction;
 };
 
 struct ClosedLoop {
@@ -315,6 +317,8 @@ struct ClosedLoop {
         SchedulerConfig cfg{};
         cfg.role = role;
         cfg.prefix_cache_evict_policy = knobs.eviction_policy;
+        cfg.kv_cache_proactive_eviction_watermark = knobs.eviction_watermark;
+        cfg.kv_cache_proactive_eviction_fraction = knobs.eviction_fraction;
         if (knobs.eviction_policy == "gds") cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
         if (role == Role::kP) {
             cfg.decode_allocation_policy = deferred ? SchedulerConfig::DecodeAllocationPolicy::kDeferred
@@ -681,7 +685,7 @@ struct ClosedLoop {
             throw std::logic_error("round " + std::to_string(round) + ": a planned retraction image was refused");
         }
         if (write_back) {
-            // The blocks evicted for the cache (by admission, stranded suffix
+            // The blocks evicted for the cache (by admission, watermark, stranded suffix
             // or restore, including reusable released inputs) add up to the drain's outcomes: a Host entry
             // already, carried by a store in flight, without Host room,
             // copied, or dropped as dead or as demoted; recopied and
@@ -694,8 +698,9 @@ struct ClosedLoop {
                 outcomes += blocks;
             }
             const std::uint64_t evicted =
-                stats.device_evictions.admission.blocks + stats.device_evictions.stranded_suffix.blocks +
-                stats.device_evictions.restore.blocks + stats.device_evictions.request_reclaim_for_write_back;
+                stats.device_evictions.admission.blocks + stats.device_evictions.watermark.blocks +
+                stats.device_evictions.stranded_suffix.blocks + stats.device_evictions.restore.blocks +
+                stats.device_evictions.request_reclaim_for_write_back;
             // Joint GDS can copy dependencies whose Device copies remain.
             // Every pre-reserved destination must produce exactly one copy;
             // physical removals therefore have a separate counter.
@@ -1007,6 +1012,29 @@ TEST(ClosedLoopRandomTest, GdsHybridPressureKeepsMirroredRanksAndWriteBackConsis
     }
     EXPECT_GT(evicted, 0u);
     EXPECT_GT(rejected, 0u);
+}
+
+TEST(ClosedLoopRandomTest, EvictionWatermarkKeepsHybridRanksAndWriteBackConsistent) {
+    for (const auto* policy : {"lru", "gds"}) {
+        std::uint64_t evicted = 0;
+        for (Role role : {Role::kP, Role::kFused}) {
+            for (unsigned seed = 0; seed < 8; ++seed) {
+                SCOPED_TRACE(::testing::Message() << policy << " seed " << seed << " role " << static_cast<int>(role));
+                ClosedLoop loop(seed, role, /*mirrored_ranks=*/true,
+                                LoopKnobs{.eviction_policy = policy,
+                                          .kv_events = true,
+                                          .eviction_watermark = 0.9,
+                                          .eviction_fraction = 0.5});
+                ASSERT_NO_THROW(loop.Run());
+                for (const auto& scheduler : loop.schedulers) {
+                    EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
+                    EXPECT_TRUE(scheduler->CanClearCache());
+                    evicted += scheduler->GetHostCacheStats().device_evictions.watermark.blocks;
+                }
+            }
+        }
+        EXPECT_GT(evicted, 0u) << policy;
+    }
 }
 
 TEST(ClosedLoopRandomTest, FusedRoleNeverRaisesAndDrains) {

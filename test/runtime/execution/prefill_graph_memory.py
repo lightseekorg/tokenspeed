@@ -200,46 +200,49 @@ def eagle(saver, *, split):
 
 
 def dflash(saver):
-    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from test.runtime.block_draft_test_utils import make_greedy_block
 
-    # Only the model/head/process-group environment is absent. Exercise the
-    # real lazy allocator, including dtype/capacity replacement and retained views.
-    drafter = DFlash.__new__(DFlash)
-    drafter.logits_processor = SimpleNamespace(tp_size=2)
-    drafter.spec_num_tokens = 4
-    drafter.draft_model_runner = SimpleNamespace(memory_saver_adapter=saver)
-    drafter._greedy_gathered_max = drafter._greedy_gathered_ids = None
-    drafter._greedy_gather_cap = 0
+    # Later captures must preserve both the views and the live values of
+    # earlier captures at smaller request counts.
+    width, vocab = 4, 128
     retained, captures = [], []
     for bs, dtype in ((2, torch.int32), (4, torch.int64)):
-        drafter._head_max_bs = bs
-        maximum, ids = drafter._ensure_greedy_gather_buffers(
-            torch.float32, dtype, torch.device("cuda")
-        )
-        retained.extend((maximum[:], ids[:]))
-        with saver.named_region("executor_inputs"):
-            source = torch.zeros_like(maximum)
+        with saver.named_region("runtime_states"):
+            drafter, states, slots = make_greedy_block(
+                "dflash", bs, width, vocab, "cuda"
+            )
+            logits = torch.zeros(
+                width - 1, bs, vocab, dtype=torch.bfloat16, device="cuda"
+            )
+            ids = torch.zeros(bs, width, dtype=dtype, device="cuda")
+            output = torch.empty_like(ids)
+            hidden = logits.new_empty(bs, width, 0)
+        drafter._sample_block(hidden, ids, output, block_logits=logits)
+        retained.extend((states.draft_probs[:, :-1], states.draft_sample_ids, output))
         cap = BreakableCapture(memory_saver_adapter=saver)
         with cap:
-            output = source + maximum + ids
-        captures.append((cap, source, maximum, ids, output))
+            drafter._sample_block(hidden, ids, output, block_logits=logits)
+        captures.append((cap, drafter, slots, logits, ids, output))
 
         def run(cycle):
             results = []
-            for capture, source, maximum, ids, output in captures:
-                source.fill_(cycle + 1)
-                maximum.fill_(cycle + 2)
-                ids.fill_(cycle + 3)
+            for capture, owner, indices, scores, anchors, tokens in captures:
+                state = owner.runtime_states
+                winner = cycle + anchors.shape[0]
+                scores.zero_()
+                scores[:, :, winner].fill_(1)
+                anchors[:, 0].fill_(cycle + 1)
+                tokens.fill_(-1)
+                state.reset_draft_probs(indices)
                 capture.replay()
-                result = output.cpu()
-                assert torch.equal(result, torch.full_like(result, 3 * cycle + 6))
-                results.append(result)
+                assert torch.equal(tokens[:, 0], anchors[:, 0])
+                assert (tokens[:, 1:] == winner).all()
+                assert not state.invalid_draft_rows(indices, tokens[:, 1:]).any()
+                results.extend((tokens.cpu(), state.draft_probs[indices].cpu()))
             return results
 
         sleep_wake(saver, retained, run)
-    print(
-        "PASS DFlash: lazy TP scratch growth, retained views, graph replay, sleep/wake"
-    )
+    print("PASS DFlash proposal records, retained views, graph replay, sleep/wake")
 
 
 def make_prefill(saver, inner, backend):

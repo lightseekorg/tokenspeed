@@ -27,16 +27,13 @@ engine the way ``ts serve`` does (server args, startup's draft config keys,
 the ``llama_eagle4`` draft config check, CUDA graphs) and serves a batch of
 requests:
 
-- ``chain``: static chain, top-k 1, 7 steps, 8 draft tokens, with a forced
-  (synthetic) acceptance length of 4, so rounds commit several draft tokens;
+- ``chain``: EAGLE-Harness chain, top-k 1, 7 steps, 8 draft tokens;
 - ``tree``: static tree, top-k 4, 5 steps, 16 draft tokens;
 - ``harness``: EAGLE-Harness (exec mode 0), top-k 4, 12 steps, 16 draft
   tokens, on synthetic cost data.
 
-Dummy draft and target weights do not agree, so the tree and harness rounds
-accept no draft token; the test checks that every request finishes with all
-its tokens through speculative verify rounds, and that the chain's rounds
-commit the forced length.
+With unrelated dummy weights, acceptance is unpredictable. Each request
+must finish with all its tokens through speculative verify rounds.
 """
 
 from __future__ import annotations
@@ -215,7 +212,7 @@ def _write_harness_cost_data(root: Path) -> None:
     512-token context intervals each (the harness only ranks widths by it)."""
     for bs in (1, 2, 4, 8):
         for model, widths, base in (
-            ("model_llm", [0, 3, 7, 15], 4000.0),
+            ("model_llm", [0, 1, 3, 5, 7, 9, 11, 13, 15], 4000.0),
             ("model_slm", [0, 1, 3], 170.0),
         ):
             path = root / "cost" / f"bs_{bs}" / model
@@ -237,12 +234,10 @@ def _write_harness_cost_data(root: Path) -> None:
 
 # mode: (top-k, steps, draft tokens, EAGLE-Harness)
 _MODES = {
-    "chain": (1, 7, 8, False),
+    "chain": (1, 7, 8, True),
     "tree": (4, 5, 16, False),
     "harness": (4, 12, 16, True),
 }
-# The chain's forced acceptance length (tokens per verify round).
-_CHAIN_ACCEPT_LENGTH = 4
 
 
 @pytest.fixture(scope="module")
@@ -258,6 +253,7 @@ def _engine_args(
     checkpoints: Path, mode: str | None, max_num_seqs: int = _MAX_NUM_SEQS
 ) -> list[str]:
     """``ts serve``'s arguments for ``mode`` (None: no speculative decoding)."""
+    harness = mode is not None and _MODES[mode][3]
     args = [
         "--model",
         str(checkpoints / "target"),
@@ -270,7 +266,7 @@ def _engine_args(
         "--attention-backend",
         "mha",
         "--sampling-backend",
-        "greedy",
+        "triton" if harness else "greedy",
         "--mamba-ssm-dtype",
         "float32",
         "--max-model-len",
@@ -283,7 +279,7 @@ def _engine_args(
     ]
     if mode is None:
         return args
-    topk, steps, draft_tokens, harness = _MODES[mode]
+    topk, steps, draft_tokens, _ = _MODES[mode]
     args += [
         "--speculative-algorithm",
         "EAGLE4",
@@ -296,14 +292,12 @@ def _engine_args(
         "--speculative-num-draft-tokens",
         str(draft_tokens),
     ]
-    if mode == "chain":
-        args += ["--synthetic-acceptance-length", str(_CHAIN_ACCEPT_LENGTH)]
     if harness:
         args += [
             "--speculative-exec-mode",
             "0",
             "--speculative-compute-intensity",
-            "high_intensity",
+            "chain_intensity" if mode == "chain" else "high_intensity",
             "--speculative-data-path",
             str(checkpoints / "harness"),
         ]
@@ -342,11 +336,6 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
         # Every token after the prefill's came from a verify round.
         assert 1 <= result.spec_verify_ct <= _MAX_NEW_TOKENS - 1
         assert result.accept_draft_tokens is not None
-        if mode == "chain":
-            assert (
-                result.spec_verify_ct
-                <= -(-(_MAX_NEW_TOKENS - 1) // _CHAIN_ACCEPT_LENGTH) + 1
-            ), (result.spec_verify_ct, result.accept_draft_tokens)
 
 
 def test_eagle_harness_large_batch_keeps_greedy_outputs(checkpoints: Path, capfd):
