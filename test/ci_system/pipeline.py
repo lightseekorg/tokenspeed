@@ -2111,6 +2111,9 @@ def execute_task(
                     command_results.append(command_result)
                     continue
                 if external_server:
+                    # The multi-node Slurm script tees the server step's
+                    # output into the shared artifacts directory.
+                    server_log_path = repo_root / ".ci-artifacts" / "server.log"
                     with timer.server_wait(attempt):
                         poll_readiness(ready, dry_run)
                     continue
@@ -2201,6 +2204,9 @@ def execute_task(
         for attempt in range(1, max_attempts + 1):
             stages_run = []
             command_results = []
+            # An attempt that fails before its server stage must not report
+            # the previous attempt's server log.
+            server_log_path = None
             eval_score_check = None
             eval_accept_rate = None
             try:

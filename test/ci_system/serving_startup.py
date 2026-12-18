@@ -137,9 +137,10 @@ class TaskTimer:
     ) -> Dict[str, Any]:
         """Return the task's timing fields for result.json.
 
-        Startup spans come from the managed server's log and from every
-        command's output, where servers that tests or serve-only steps start
-        log. Like ``command_results``, they cover the last attempt.
+        Startup spans come from the server's log (the managed server's, or
+        the multi-node server step's teed output) and from every command's
+        output, where servers that tests or serve-only steps start log. Like
+        ``command_results``, they cover the last attempt.
         """
         spans = collect_startup_spans(server_log_path, command_results)
         return {
@@ -183,14 +184,20 @@ def parse_startup_spans(text: str, source: str) -> List[Dict[str, Any]]:
     return spans
 
 
+def _is_number(value: Any, types: tuple[type, ...]) -> bool:
+    return isinstance(value, types) and not isinstance(value, bool)
+
+
 def _is_end_record(record: Dict[str, Any]) -> bool:
     """Whether ``record`` is an end record with the fields the summary reads."""
-    duration_s = record.get("duration_s")
+    jit_compiles = record.get("jit_compiles")
+    jit_compile_s = record.get("jit_compile_s")
     return (
         record.get("event") == "end"
         and isinstance(record.get("phase"), str)
-        and isinstance(duration_s, (int, float))
-        and not isinstance(duration_s, bool)
+        and _is_number(record.get("duration_s"), (int, float))
+        and (jit_compiles is None or _is_number(jit_compiles, (int,)))
+        and (jit_compile_s is None or _is_number(jit_compile_s, (int, float)))
     )
 
 

@@ -110,6 +110,23 @@ def test_parse_skips_glued_fragments_and_keeps_the_whole_record_after_them():
     assert summarize_startup_phases(spans)["kv.build"]["max_duration_s"] == 2.0
 
 
+@pytest.mark.parametrize(
+    "cut_fields",
+    [{"jit_compiles": "ok"}, {"jit_compiles": 1.5}, {"jit_compile_s": "ok"}],
+)
+def test_parse_skips_glued_fragments_with_non_numeric_jit_fields(cut_fields):
+    # A record cut after '"jit_compiles":' and joined to the tail of another
+    # record ('"ok"}') parses as JSON with a string where the count belongs.
+    glued = end_record("graph.capture", 0, 3.0, span_id=7, **cut_fields)
+    whole = end_record("kv.build", 0, 2.0, span_id=5, jit_compiles=4)
+    log = "\n".join([startup_line("", **glued), startup_line("", **whole)])
+
+    spans = parse_startup_spans(log, "server.log")
+
+    assert [span["phase"] for span in spans] == ["kv.build"]
+    assert summarize_startup_phases(spans)["kv.build"]["jit_compiles"] == 4
+
+
 def test_summary_reports_slowest_rank_and_sums_compiles():
     log = "\n".join(
         startup_line("", **record)

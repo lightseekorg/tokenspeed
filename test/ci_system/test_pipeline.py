@@ -1,6 +1,7 @@
 import json
 import re
 import runpy
+import shlex
 import subprocess
 import textwrap
 from contextlib import nullcontext
@@ -2657,11 +2658,33 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _run_timed_eval_task(monkeypatch, tmp_path, *, server_mode, retries=0):
+def _run_timed_eval_task(
+    monkeypatch,
+    tmp_path,
+    *,
+    server_mode,
+    retries=0,
+    install=(),
+    eval_command=None,
+    external_server=False,
+):
     """Run an eval task through a real server process and a real command."""
     (tmp_path / "fake_server.py").write_text(FAKE_SERVER)
     port = _free_port()
-    test_command = (
+    server_command = f"python3 fake_server.py {port} graph.capture {server_mode}"
+    external_process = None
+    if external_server:
+        # Stand in for the multi-node server step, whose output the Slurm
+        # script tees into the shared artifacts directory.
+        server_log = tmp_path / ".ci-artifacts" / "server.log"
+        server_log.parent.mkdir(parents=True)
+        external_process = subprocess.Popen(
+            shlex.split(server_command),
+            cwd=tmp_path,
+            stdout=server_log.open("w"),
+            stderr=subprocess.STDOUT,
+        )
+    test_command = eval_command or (
         "python3 -c \"print('INFO startup_timing "
         '{\\"phase\\":\\"weights.target\\",\\"event\\":\\"end\\",'
         '\\"duration_s\\":4.0,\\"status\\":\\"ok\\"}'
@@ -2672,9 +2695,10 @@ def _run_timed_eval_task(monkeypatch, tmp_path, *, server_mode, retries=0):
         "type": "eval",
         "runner": {"labels": ["gb200-1gpu"]},
         "retries": retries,
+        "install": list(install),
         "server": {
             # The pipeline appends Slurm-only flags; the fake ignores them.
-            "command": f"python3 fake_server.py {port} graph.capture {server_mode}",
+            "command": server_command,
             "ready": {"url": f"http://127.0.0.1:{port}/readiness", "interval": 1},
         },
         "eval": {"command": test_command},
@@ -2690,15 +2714,21 @@ def _run_timed_eval_task(monkeypatch, tmp_path, *, server_mode, retries=0):
     monkeypatch.setattr(pipeline, "get_jit_cache_env", lambda *_: {})
     monkeypatch.setattr(pipeline, "setup_runner", setup_without_manager)
     result_json = tmp_path / "result.json"
-    return_code = pipeline.execute_task(
-        config="task.yaml",
-        runner="gb200-1gpu",
-        work_dir=str(tmp_path),
-        dry_run=False,
-        print_plan=False,
-        result_json=str(result_json),
-        setup_mode="slurm",
-    )
+    try:
+        return_code = pipeline.execute_task(
+            config="task.yaml",
+            runner="gb200-1gpu",
+            work_dir=str(tmp_path),
+            dry_run=False,
+            print_plan=False,
+            result_json=str(result_json),
+            setup_mode="slurm",
+            external_server=external_server,
+        )
+    finally:
+        if external_process is not None:
+            external_process.kill()
+            external_process.wait()
     return return_code, json.loads(result_json.read_text()), captured_env
 
 
@@ -2740,3 +2770,46 @@ def test_serving_startup_keeps_failed_waits_of_every_attempt(monkeypatch, tmp_pa
     ]
     # The failed server still logged the phases it finished.
     assert list(startup["phases"]) == ["graph.capture"]
+
+
+def test_external_server_reads_startup_spans_from_shared_server_log(
+    monkeypatch, tmp_path
+):
+    return_code, result, _ = _run_timed_eval_task(
+        monkeypatch, tmp_path, server_mode="serve", external_server=True
+    )
+
+    assert return_code == 0
+    assert result["server_mode"] == "external"
+    startup = result["serving_startup"]
+    assert [(w["attempt"], w["ready"]) for w in startup["waits"]] == [(1, True)]
+    assert [(s["phase"], s["source"]) for s in startup["spans"]] == [
+        ("graph.capture", "server.log"),
+        ("weights.target", "command_results[0]"),
+    ]
+
+
+def test_attempt_failing_before_server_reports_no_earlier_server_spans(
+    monkeypatch, tmp_path
+):
+    # Install passes once, then fails; eval always fails. Attempt 1 starts
+    # the server and logs its spans; attempt 2 stops at install.
+    install = (
+        'python3 -c "import os, sys; '
+        "sys.exit(1) if os.path.exists('installed') else open('installed', 'w')\""
+    )
+    return_code, result, _ = _run_timed_eval_task(
+        monkeypatch,
+        tmp_path,
+        server_mode="serve",
+        retries=1,
+        install=[install],
+        eval_command="python3 -c 'import sys; sys.exit(1)'",
+    )
+
+    assert return_code == 1
+    assert result["executed_stages"] == ["install"]
+    startup = result["serving_startup"]
+    assert [(w["attempt"], w["ready"]) for w in startup["waits"]] == [(1, True)]
+    assert startup["spans"] == []
+    assert startup["phases"] == {}

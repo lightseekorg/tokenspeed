@@ -722,6 +722,53 @@ def test_render_multinode_gb300_keeps_devices_out_of_client_step():
     subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 
 
+def test_multi_node_client_step_reads_server_output_from_shared_run_dir(
+    tmp_path, monkeypatch
+):
+    script = render_script(
+        Task("test/ci/eval/example.yaml", "example", "eval", "gb200-4gpu", 4, 2),
+        tmp_path / "source.tar",
+        tmp_path / "runs",
+        tmp_path / "cache",
+        "ghcr.io/example/image@sha256:abc",
+    )
+    # The server step logs a line and keeps serving; the client step passes
+    # only once that line reaches server.log in the job's run directory,
+    # which the client container mounts as /workspace/.ci-artifacts.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "srun").write_text(textwrap.dedent("""\
+        #!/bin/bash
+        for arg; do
+          case "$arg" in
+            tokenspeed-server) echo "0: startup_timing {}"; exec sleep 30 ;;
+            tokenspeed-client)
+              for _ in $(seq 100); do
+                grep -q startup_timing "$RUN/server.log" 2>/dev/null && exit 0
+                sleep 0.1
+              done
+              exit 3 ;;
+          esac
+        done
+        exit 0
+        """))
+    (bin_dir / "scontrol").write_text("#!/bin/bash\necho node-1\n")
+    for name in ("srun", "scontrol"):
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("SLURM_JOB_ID", "7")
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node-[1-2]")
+    monkeypatch.setenv("RUN", str(tmp_path / "runs" / "7"))
+
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, timeout=60
+    )
+
+    assert result.returncode == 0, result.stderr
+    # The job log keeps the server output as well.
+    assert "0: startup_timing {}" in result.stdout
+
+
 def test_render_script_orchestrates_multi_node_server_and_head_client():
     script = render_script(
         Task(

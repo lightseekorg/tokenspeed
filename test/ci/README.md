@@ -723,7 +723,9 @@ the readiness probe plus eval/perf stages in the first node's client workspace.
 Keeping the workspaces separate prevents concurrent install stages from writing
 the same source tree. The server command is identical on every node. TokenSpeed derives
 `nnodes`, `node_rank`, and the rendezvous address from the Slurm step
-variables. Do not add those flags to the task's server command. When the
+variables. Do not add those flags to the task's server command. The script
+tees the server step's output into `server.log` in the job's artifact
+directory, where the client step reads its startup spans. When the
 client step exits, the script terminates the server step and removes each
 node's local snapshot.
 
@@ -1090,7 +1092,7 @@ each server, including one a test starts itself, logs its startup phases (see
 | `command_results[].started_at`, `command_results[].duration_s` | Start (UTC) and wall time of each command. |
 | `serving_startup.waits` | One entry per managed-server launch, or per readiness wait for an external server, across all attempts: `attempt`, `started_at`, `duration_s` to readiness or failure, and `ready`. |
 | `serving_startup.phases` | Per startup phase: `spans`, `errors`, `max_duration_s` (slowest rank), `total_duration_s` (all ranks and servers), `jit_compiles` (summed) and `max_jit_compile_s`. |
-| `serving_startup.spans` | Every finished span, with `source` naming `server.log` or the `command_results` entry whose output held it. |
+| `serving_startup.spans` | Every finished span, with `source` naming `server.log` (the managed server's log, or the multi-node server step's output) or the `command_results` entry whose output held it. |
 
 `serving_startup.phases` and `.spans` cover the last attempt, like
 `command_results`.

@@ -744,7 +744,10 @@ srun "${{client_prepare_args[@]}}" \
 {shell_array("server_srun_args", server_srun)}
 server_srun_args+=(--container-mounts="$server_container_mounts")
 {shell_array("server_command", server_command)}
-srun "${{server_srun_args[@]}}" "${{server_command[@]}}" &
+# The client step reads the server's startup spans from server.log, which
+# reaches it through the shared $run mount; tee keeps them in the job log too.
+srun "${{server_srun_args[@]}}" "${{server_command[@]}}" \
+  > >(tee "$run/server.log") 2>&1 &
 server_step_pid=$!
 
 {shell_array("client_srun_args", client_srun)}
