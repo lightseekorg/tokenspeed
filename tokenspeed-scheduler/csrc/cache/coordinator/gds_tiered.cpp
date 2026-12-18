@@ -22,7 +22,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -45,7 +44,6 @@
 #include "cache/coordinator/recovery_route.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "core/profile_span.h"
-#include <spdlog/spdlog.h>
 
 namespace tokenspeed {
 namespace {
@@ -104,10 +102,7 @@ public:
         stats_.watermark = store_.Checkpoints().Watermark();
         stats_.host_watermark = store_.Checkpoints().HostWatermark();
         if (auto* ranker = store_.GdsRanker()) {
-            const auto t0 = std::chrono::steady_clock::now();
             snapshot_ = ranker->CurrentSnapshot();
-            snap_ns_ +=
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         }
     }
 
@@ -177,11 +172,7 @@ public:
         // Deterministic cold-start / turnover sync: if the round-start snapshot exhausted before
         // fitting and there are pending mutations, sync once and consume newly ranked units.
         if (auto* ranker = store_.GdsRanker(); ranker && ranker->HasPendingEvents()) {
-            const auto t0 = std::chrono::steady_clock::now();
             snapshot_ = ranker->SyncAndSnapshot();
-            sync_ns_ +=
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-            ++sync_retries_;
             dev_orphan_cursor_ = 0;
             dev_ranked_cursor_ = 0;
             host_orphan_cursor_ = 0;
@@ -278,29 +269,10 @@ public:
         result->stats = stats_;
         result->trace = std::move(trace_);
         result->stats.committed_plans = 1;
-        const auto finished_at = std::chrono::steady_clock::now();
         result->stats.planning_nanoseconds =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(finished_at - started_).count();
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started_).count();
         result->stats.device_copies_released = result->device_removals.size();
         result->stats.host_copies_reserved = result->host_copies.size();
-        const double total_ms = static_cast<double>(result->stats.planning_nanoseconds) / 1e6;
-        if (total_ms >= 15.0) {
-            static std::atomic<std::int64_t> last_log_sec{0};
-            const auto now_sec =
-                std::chrono::duration_cast<std::chrono::seconds>(finished_at.time_since_epoch()).count();
-            std::int64_t prev = last_log_sec.load(std::memory_order_relaxed);
-            if (now_sec - prev >= 10 && last_log_sec.compare_exchange_strong(prev, now_sec)) {
-                spdlog::debug(
-                    "[GDS slow plan] total={:.2f}ms snap={:.2f}ms sync={:.2f}ms (retries={}) host_fund={:.2f}ms "
-                    "dev_rem={} host_rem={} host_cp={} host_clean={} dev_ranked={} host_backed={} host_ranked={}",
-                    total_ms, static_cast<double>(snap_ns_) / 1e6, static_cast<double>(sync_ns_) / 1e6, sync_retries_,
-                    static_cast<double>(host_fund_ns_) / 1e6, result->device_removals.size(),
-                    result->host_removals.size(), result->host_copies.size(), result->stats.host_clean_copies_released,
-                    snapshot_ ? snapshot_->device_ranked.size() : 0,
-                    snapshot_ ? snapshot_->host_backed_ranked.size() : 0,
-                    snapshot_ ? snapshot_->host_ranked.size() : 0);
-            }
-        }
         return result;
     }
 
@@ -1578,16 +1550,6 @@ private:
         if (!host_plan_) return false;
         if (host_plan_->Fits(host_demand_)) return true;
         if (!snapshot_) return false;
-        const auto fund_t0 = std::chrono::steady_clock::now();
-        struct FundTimer {
-            std::chrono::steady_clock::time_point t0;
-            std::uint64_t& acc;
-            ~FundTimer() {
-                acc += static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
-                        .count());
-            }
-        } fund_timer{fund_t0, host_fund_ns_};
 
         std::int64_t shortfall = host_plan_->ParentShortfall(host_demand_);
         std::size_t removals_at_check = host_removals_.size();
@@ -2103,10 +2065,6 @@ private:
     const AdmissionCandidateConstraints* const constraints_;
     const PublicationPreview* const preview_;
     const std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
-    std::uint64_t snap_ns_{0};
-    std::uint64_t sync_ns_{0};
-    std::uint64_t host_fund_ns_{0};
-    std::uint32_t sync_retries_{0};
 
     std::shared_ptr<const GdsRankSnapshot> snapshot_;
     std::size_t dev_orphan_cursor_{0};

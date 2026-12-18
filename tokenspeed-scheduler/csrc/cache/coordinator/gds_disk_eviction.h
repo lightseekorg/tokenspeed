@@ -54,7 +54,8 @@ namespace tokenspeed {
 //      Disk ancestors and cascading subtree invalidation.
 // 2. Replica-aware two-stage priority:
 //    - kDiskMemBacked (complete State still live on Device or Host; evicting Disk copy causes
-//      zero checkpoint loss) is always ordered strictly before kDiskUnbacked (Disk-only).
+//      zero checkpoint loss; Host-backed Disk KV is O(1) lossless via Host Dominance) is always
+//      ordered strictly before kDiskUnbacked (Disk-only).
 // 3. Deterministic TP8 ordering:
 //    - Min-heap key: (is_unbacked, ordinary, score, sequence, ContentHashLess).
 // 4. Bounded heap growth:
@@ -99,445 +100,18 @@ public:
     std::size_t TrackedLeaves() const noexcept { return versions_.size(); }
 
     // Plans Disk victims for the longest satisfiable prefix of [first_miss, group_ids.size())
-    // using O(|orphans|) true Disk orphans -> kDiskMemBacked (Host-dominance fast path + exact
-    // ResolveBoundaryRecovery verification) -> kDiskUnbacked (all-tier leaf).
-    // Speculative planning never mutates persistent `heap_` or `versions_`; a RAII borrow guard
-    // restores all popped persistent entries on every exit path, and actual commits update
-    // `heap_` / `versions_` via BoundaryTree callbacks.
+    // using O(|orphans|) true Disk orphans -> kDiskMemBacked (State + O(1) Host-backed KV) ->
+    // kDiskUnbacked (all-tier leaf). Never mutates persistent `heap_` or `versions_`.
     void PlanPrefix(const BlockPool& pool, std::span<const std::uint32_t> group_ids,
                     std::span<const std::int32_t> buckets, std::size_t first_miss,
                     const VictimAvoidPredicate& avoid_victim, std::vector<VictimMember>& out_victims,
                     std::vector<std::size_t>& accepted_rows, bool& skipped_any) {
-        if (!store_.UsesGds() || store_.NumStateGroups() == 0 || !store_.EvictionConfig().prefill_cost) {
+        if (!store_.UsesGds() || store_.NumStateGroups() == 0 || !store_.EvictionConfig().prefill_cost ||
+            first_miss >= group_ids.size()) {
             return;
         }
-        if (first_miss >= group_ids.size()) return;
-
-        // RAII borrow guard: guarantees persistent `heap_` never loses valid candidates across
-        // avoid_victim declines, row rollbacks, or Minimize() restorations.
-        std::vector<Entry> borrowed;
-        struct BorrowGuard {
-            std::priority_queue<Entry, std::vector<Entry>, EntryGreater>& heap;
-            const std::unordered_map<ContentHash, std::uint64_t>& versions;
-            std::vector<Entry>& borrowed;
-            ~BorrowGuard() {
-                for (auto& e : borrowed) {
-                    const auto it = versions.find(e.hash);
-                    if (it != versions.end() && it->second == e.version) {
-                        heap.push(std::move(e));
-                    }
-                }
-            }
-        } borrow_guard{heap_, versions_, borrowed};
-
-        const GdsCapacityUnits disk_units{pool, store_.Groups().size()};
-        CacheEvictionPlan plan{pool, store_.Groups()};
-        std::vector<BlockPlacementDemand> demands(store_.Groups().size());
-        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-            demands[g].blocks_by_bucket.assign(static_cast<std::size_t>(store_.Groups()[g].Allocator().ShardCount()),
-                                               0);
-        }
-
-        struct VictimGroup {
-            std::vector<VictimMember> members;
-        };
-        std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> removed_locs;
-        RecoveryOverlay disk_overlay;
-        std::vector<CacheKey> removed_disk_log;
-        std::vector<VictimGroup> planned_groups;
-        std::unordered_set<ContentHash> dropped_ckpts;
-        std::vector<ContentHash> dropped_ckpt_log;
-        std::unordered_map<const BoundaryTree::Node*, std::int32_t> dropped_subtree_delta;
-        std::unordered_set<ContentHash> popped_this_call;
-        std::vector<ContentHash> popped_log;
-        std::priority_queue<Entry, std::vector<Entry>, EntryGreater> local_promoted;
-        std::vector<const BoundaryTree::Node*> partial_mem_backed_nodes;
-
-        auto live_any_subtree = [&](const BoundaryTree::Node& n) -> std::int32_t {
-            const auto it = dropped_subtree_delta.find(&n);
-            const std::int32_t d = (it == dropped_subtree_delta.end()) ? 0 : it->second;
-            return std::max<std::int32_t>(0, n.AnyTierCheckpointsInSubtree() - d);
-        };
-
-        auto mark_planned_drop = [&](const BoundaryTree::Node& n) {
-            if (!dropped_ckpts.insert(n.hash).second) return;
-            dropped_ckpt_log.push_back(n.hash);
-            for (const auto* anc = &n; anc != nullptr; anc = anc->parent) {
-                ++dropped_subtree_delta[anc];
-            }
-        };
-
-        auto try_add_victim_to = [&](VictimGroup& dst, std::uint32_t gid, CacheBlockLocation loc,
-                                     const CacheKey& key) -> bool {
-            if (removed_locs.contains(loc)) return false;
-            if (avoid_victim && avoid_victim(gid, loc)) {
-                skipped_any = true;
-                return false;
-            }
-            removed_locs.insert(loc);
-            if (disk_overlay.removed_disk.insert(key).second) {
-                removed_disk_log.push_back(key);
-            }
-            plan.Remove(gid, loc);
-            dst.members.push_back(VictimMember{gid, loc});
-            return true;
-        };
-
-        auto try_add_victim = [&](std::uint32_t gid, CacheBlockLocation loc, const CacheKey& key) -> bool {
-            VictimGroup single;
-            if (!try_add_victim_to(single, gid, loc, key)) return false;
-            planned_groups.push_back(std::move(single));
-            return true;
-        };
-
-        struct UndoMark {
-            std::size_t groups_size{0};
-            std::size_t removed_disk_size{0};
-            std::size_t dropped_log_size{0};
-            std::size_t popped_log_size{0};
-            std::size_t partial_mem_size{0};
-            std::priority_queue<Entry, std::vector<Entry>, EntryGreater> local_promoted_copy;
-        };
-        auto save_undo = [&]() -> UndoMark {
-            return UndoMark{planned_groups.size(), removed_disk_log.size(),         dropped_ckpt_log.size(),
-                            popped_log.size(),     partial_mem_backed_nodes.size(), local_promoted};
-        };
-        auto rollback_to = [&](const UndoMark& mark) {
-            while (planned_groups.size() > mark.groups_size) {
-                const auto& g = planned_groups.back();
-                for (auto it = g.members.rbegin(); it != g.members.rend(); ++it) {
-                    plan.Restore(it->group_id, it->location);
-                    removed_locs.erase(it->location);
-                }
-                planned_groups.pop_back();
-            }
-            while (removed_disk_log.size() > mark.removed_disk_size) {
-                disk_overlay.removed_disk.erase(removed_disk_log.back());
-                removed_disk_log.pop_back();
-            }
-            while (dropped_ckpt_log.size() > mark.dropped_log_size) {
-                const auto& h = dropped_ckpt_log.back();
-                dropped_ckpts.erase(h);
-                if (const auto* n = store_.Boundaries().Find(h)) {
-                    for (const auto* anc = n; anc != nullptr; anc = anc->parent) {
-                        --dropped_subtree_delta[anc];
-                    }
-                }
-                dropped_ckpt_log.pop_back();
-            }
-            while (popped_log.size() > mark.popped_log_size) {
-                popped_this_call.erase(popped_log.back());
-                popped_log.pop_back();
-            }
-            partial_mem_backed_nodes.resize(mark.partial_mem_size);
-            local_promoted = mark.local_promoted_copy;
-        };
-
-        auto promote_parent_local = [&](const BoundaryTree::Node& leaf_node) {
-            const auto rp = store_.Checkpoints().FindRecoveryPoint(leaf_node.hash);
-            if (!rp || !rp->parent) return;
-            if (dropped_ckpts.contains(*rp->parent)) return;
-            const auto* pnode = store_.Boundaries().Find(*rp->parent);
-            if (!pnode || !hasCompleteDiskState(*pnode)) return;
-            if (auto pe = buildEntry(*pnode, disk_units, &dropped_subtree_delta)) {
-                popped_this_call.erase(pe->hash);
-                local_promoted.push(std::move(*pe));
-            }
-        };
-
-        using PlannedDiskBlock = std::pair<VictimMember, CacheKey>;
-
-        auto is_blocked_victim = [&](std::uint32_t g, const auto& entry) -> bool {
-            if (entry.pinned) return true;
-            if (avoid_victim && avoid_victim(g, entry.location)) {
-                skipped_any = true;
-                return true;
-            }
-            return false;
-        };
-
-        auto collect_disk_state = [&](const BoundaryTree::Node& node, bool abort_on_blocked,
-                                      std::vector<PlannedDiskBlock>& out, bool& state_remains) -> bool {
-            out.clear();
-            for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-                if (!store_.GroupIsState(g)) continue;
-                const CacheKey skey{.group_id = static_cast<std::uint32_t>(g), .content_hash = node.hash};
-                const auto entry = store_.Groups()[g].Index().Inspect(pool, skey);
-                if (!entry || removed_locs.contains(entry->location)) continue;
-                const auto gid = static_cast<std::uint32_t>(g);
-                if (is_blocked_victim(gid, *entry)) {
-                    state_remains = true;
-                    if (abort_on_blocked) return false;
-                    continue;
-                }
-                out.emplace_back(VictimMember{gid, entry->location}, skey);
-            }
-            return true;
-        };
-
-        auto collect_disk_kv_page = [&](const BoundaryTree::Node& p, std::vector<PlannedDiskBlock>& out,
-                                        auto&& extra_check) -> bool {
-            out.clear();
-            bool page_safe = true;
-            CacheKey boundary{.content_hash = p.hash};
-            store_.ForEachBoundaryKey(boundary, p.tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                if (store_.GroupIsState(g) || !page_safe) return;
-                const auto entry = store_.Groups()[g].Index().Inspect(pool, key);
-                if (!entry || removed_locs.contains(entry->location)) return;
-                const auto gid = static_cast<std::uint32_t>(g);
-                if (!extra_check(g, key) || is_blocked_victim(gid, *entry)) {
-                    page_safe = false;
-                    return;
-                }
-                out.emplace_back(VictimMember{gid, entry->location}, key);
-            });
-            return page_safe;
-        };
-
-        // Stage 1: O(|orphans|) true Disk orphans from BoundaryTree's intrusive disk-orphan list
-        // (AnyTierCheckpointsInSubtree() == 0 && OnDisk()). Zero full-table scans when no orphans exist!
-        bool orphans_exhausted = false;
-        auto consume_disk_orphans = [&]() -> bool {
-            if (orphans_exhausted) return false;
-            bool removed_any = false;
-            for (const BoundaryTree::Node* node = store_.Boundaries().FirstDiskOrphan(); node != nullptr;
-                 node = node->next_disk_orphan) {
-                if (live_any_subtree(*node) > 0) continue;
-                CacheKey boundary{.content_hash = node->hash};
-                store_.ForEachBoundaryKey(boundary, node->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                    if (plan.Fits(demands)) return;
-                    const auto entry = store_.Groups()[g].Index().Inspect(pool, key);
-                    if (!entry || entry->pinned || removed_locs.contains(entry->location)) return;
-                    if (try_add_victim(static_cast<std::uint32_t>(g), entry->location, key)) {
-                        removed_any = true;
-                    }
-                });
-                if (plan.Fits(demands)) return true;
-            }
-            orphans_exhausted = true;
-            return removed_any;
-        };
-
-        // Exact subtree route verification for Disk KV pages that lack a Host copy (Device-only
-        // does not dominate Disk unless [0, page] forms a valid Device prefix).
-        auto page_disk_removal_preserves_routes = [&](const BoundaryTree::Node& page_node,
-                                                      const std::vector<PlannedDiskBlock>& page_victims) -> bool {
-            std::vector<CacheKey> inserted;
-            inserted.reserve(page_victims.size());
-            for (const auto& [vm, k] : page_victims) {
-                (void)vm;
-                if (disk_overlay.removed_disk.insert(k).second) inserted.push_back(k);
-            }
-            bool all_preserved = true;
-            std::vector<const BoundaryTree::Node*> stack{&page_node};
-            while (!stack.empty() && all_preserved) {
-                const BoundaryTree::Node* cur = stack.back();
-                stack.pop_back();
-                if (store_.Checkpoints().Contains(cur->hash) && !dropped_ckpts.contains(cur->hash)) {
-                    const auto after = ResolveBoundaryRecovery(store_, *cur, &disk_overlay);
-                    if (!after.Available()) {
-                        for (const auto& k : inserted) disk_overlay.removed_disk.erase(k);
-                        const auto before = ResolveBoundaryRecovery(store_, *cur, &disk_overlay);
-                        for (const auto& k : inserted) disk_overlay.removed_disk.insert(k);
-                        if (before.Available()) {
-                            all_preserved = false;
-                            break;
-                        }
-                    }
-                }
-                for (const BoundaryTree::Node* ch = cur->first_child; ch != nullptr; ch = ch->next_sibling) {
-                    if (live_any_subtree(*ch) > 0) stack.push_back(ch);
-                }
-            }
-            for (const auto& k : inserted) disk_overlay.removed_disk.erase(k);
-            return all_preserved;
-        };
-
-        // Helper: drain remaining lossless Disk KV pages of a kDiskMemBacked checkpoint whose Disk
-        // State was already removed, stopping as soon as `plan.Fits(demands)`.
-        // Tier Dominance Lemma: Host/Promise strictly dominates Disk (O(1) safe); Device-only
-        // requires exact ResolveBoundaryRecovery verification; Disk-only is rejected in O(1).
-        auto drain_mem_backed_kv = [&](const BoundaryTree::Node& node) -> bool {
-            std::vector<PlannedDiskBlock> page_victims;
-            for (const auto* p = &node; p != nullptr; p = p->parent) {
-                if (p != &node && p->HasCheckpoint(BoundaryTree::kDisk)) break;
-                bool needs_exact_check = false;
-                const bool page_safe = collect_disk_kv_page(*p, page_victims, [&](std::size_t g, const CacheKey& key) {
-                    if (keyOnHost(g, key)) return true;
-                    if (!keyOnDevice(g, key)) return false;  // Disk-only: cannot drop in lossless mode.
-                    needs_exact_check = true;
-                    return true;
-                });
-                if (!page_safe) break;
-                if (needs_exact_check && !page_victims.empty() &&
-                    !page_disk_removal_preserves_routes(*p, page_victims)) {
-                    break;
-                }
-                for (const auto& [vm, key] : page_victims) try_add_victim(vm.group_id, vm.location, key);
-                if (plan.Fits(demands)) return true;
-            }
-            return plan.Fits(demands);
-        };
-
-        auto peek_persistent = [&]() -> const Entry* {
-            while (!heap_.empty()) {
-                const Entry& top = heap_.top();
-                const auto vit = versions_.find(top.hash);
-                if (vit == versions_.end() || vit->second != top.version) {
-                    heap_.pop();  // genuinely dead/superseded entry
-                    continue;
-                }
-                if (popped_this_call.contains(top.hash) || dropped_ckpts.contains(top.hash)) {
-                    borrowed.push_back(heap_.top());
-                    heap_.pop();
-                    continue;
-                }
-                return &heap_.top();
-            }
-            return nullptr;
-        };
-
-        auto peek_local = [&]() -> const Entry* {
-            while (!local_promoted.empty()) {
-                const Entry& top = local_promoted.top();
-                if (popped_this_call.contains(top.hash) || dropped_ckpts.contains(top.hash)) {
-                    local_promoted.pop();
-                    continue;
-                }
-                return &local_promoted.top();
-            }
-            return nullptr;
-        };
-
-        auto pop_next_candidate = [&]() -> std::optional<Entry> {
-            const Entry* hp = peek_persistent();
-            const Entry* lp = peek_local();
-            if (hp == nullptr && lp == nullptr) return std::nullopt;
-            Entry chosen;
-            const EntryGreater greater;
-            if (lp != nullptr && (hp == nullptr || greater(*hp, *lp))) {
-                chosen = *lp;
-                local_promoted.pop();
-            } else {
-                chosen = *hp;
-                borrowed.push_back(chosen);
-                heap_.pop();
-            }
-            if (popped_this_call.insert(chosen.hash).second) {
-                popped_log.push_back(chosen.hash);
-            }
-            return chosen;
-        };
-
-        // Stage 2 helper: pop lowest-score eligible GDS Disk leaf (kDiskMemBacked strictly before
-        // kDiskUnbacked) until `plan.Fits(demands)`.
-        auto fit_current_demands = [&]() -> bool {
-            if (plan.Fits(demands)) return true;
-            if (!orphans_exhausted) {
-                consume_disk_orphans();
-                if (plan.Fits(demands)) return true;
-            }
-            for (const auto* pnode : partial_mem_backed_nodes) {
-                if (drain_mem_backed_kv(*pnode)) return true;
-            }
-
-            while (!plan.Fits(demands)) {
-                auto top_opt = pop_next_candidate();
-                if (!top_opt) break;
-                const Entry top = std::move(*top_opt);
-
-                const auto* node = store_.Boundaries().Find(top.hash);
-                if (node == nullptr || !hasCompleteDiskState(*node)) {
-                    continue;
-                }
-
-                // Lazy freshness check against live residency + speculative dropped deltas.
-                auto live = buildEntry(*node, disk_units, &dropped_subtree_delta);
-                if (!live) {
-                    continue;
-                }
-                if (live->is_unbacked != top.is_unbacked || live->ordinary != top.ordinary ||
-                    live->score > top.score + 1e-12) {
-                    popped_this_call.erase(top.hash);
-                    local_promoted.push(std::move(*live));
-                    continue;
-                }
-
-                if (!live->is_unbacked) {
-                    // --- kDiskMemBacked: lossless offload of Disk copy (State first, then safe KV) ---
-                    bool disk_state_remains = false;
-                    std::vector<PlannedDiskBlock> state_victims;
-                    collect_disk_state(*node, /*abort_on_blocked=*/false, state_victims, disk_state_remains);
-                    for (const auto& [vm, skey] : state_victims) try_add_victim(vm.group_id, vm.location, skey);
-                    if (plan.Fits(demands)) {
-                        if (!disk_state_remains) {
-                            partial_mem_backed_nodes.push_back(node);
-                            promote_parent_local(*node);
-                        }
-                        return true;
-                    }
-                    if (!disk_state_remains) {
-                        partial_mem_backed_nodes.push_back(node);
-                        drain_mem_backed_kv(*node);
-                        promote_parent_local(*node);
-                    }
-                } else {
-                    // --- kDiskUnbacked: true all-tier leaf logical Disk eviction ---
-                    if (live_any_subtree(*node) > 1) continue;
-                    std::vector<PlannedDiskBlock> state_victims;
-                    bool state_blocked = false;
-                    if (!collect_disk_state(*node, /*abort_on_blocked=*/true, state_victims, state_blocked) ||
-                        state_victims.empty()) {
-                        continue;
-                    }
-
-                    // Evict Disk State + exclusive Disk KV segment as one atomic group so Minimize()
-                    // never restores a State block while leaving its required KV page evicted.
-                    VictimGroup atomic_leaf;
-                    for (const auto& [vm, skey] : state_victims) {
-                        try_add_victim_to(atomic_leaf, vm.group_id, vm.location, skey);
-                    }
-                    std::vector<PlannedDiskBlock> page_victims;
-                    for (const auto* p = node; p != nullptr && live_any_subtree(*p) <= 1; p = p->parent) {
-                        if (p != node && p->HasCheckpoint(BoundaryTree::kDisk)) break;
-                        if (!collect_disk_kv_page(*p, page_victims,
-                                                  [](std::size_t, const CacheKey&) { return true; })) {
-                            break;
-                        }
-                        for (const auto& [vm, key] : page_victims) {
-                            try_add_victim_to(atomic_leaf, vm.group_id, vm.location, key);
-                        }
-                    }
-                    if (!atomic_leaf.members.empty()) {
-                        planned_groups.push_back(std::move(atomic_leaf));
-                    }
-                    mark_planned_drop(*node);
-                    promote_parent_local(*node);
-                }
-            }
-            return plan.Fits(demands);
-        };
-
-        for (std::size_t row = first_miss; row < group_ids.size(); ++row) {
-            const UndoMark mark = save_undo();
-            auto& bucket_blocks = demands[group_ids[row]].blocks_by_bucket[buckets[row]];
-            ++bucket_blocks;
-            if (fit_current_demands()) {
-                accepted_rows.push_back(row);
-            } else {
-                --bucket_blocks;
-                rollback_to(mark);
-                break;
-            }
-        }
-
-        if (!accepted_rows.empty()) {
-            // Minimize redundant trailing victim groups while preserving atomic kDiskUnbacked segments.
-            planned_groups = plan.Minimize(std::move(planned_groups), demands);
-            for (const auto& s : planned_groups) {
-                for (const auto& vm : s.members) out_victims.push_back(vm);
-            }
-        }
+        PrefixPlanner planner{*this, pool, avoid_victim, skipped_any};
+        planner.Run(group_ids, buckets, first_miss, out_victims, accepted_rows);
     }
 
 private:
@@ -557,6 +131,363 @@ private:
             if (ta != tb) return ta > tb;
             return ContentHashLess(b.hash, a.hash);
         }
+    };
+
+    // Speculative per-call session for PlanPrefix().
+    // Borrows popped entries from `owner_.heap_` and restores live ones on destruction so
+    // failed rows, avoid_victim declines, and Minimize() never lose persistent candidates.
+    class PrefixPlanner {
+    public:
+        PrefixPlanner(GdsDiskEvictionIndex& owner, const BlockPool& pool, const VictimAvoidPredicate& avoid_victim,
+                      bool& skipped_any)
+            : owner_{owner},
+              pool_{pool},
+              avoid_victim_{avoid_victim},
+              skipped_any_{skipped_any},
+              disk_units_{pool, owner.store_.Groups().size()},
+              plan_{pool, owner.store_.Groups()},
+              demands_(owner.store_.Groups().size()),
+              orphan_cursor_{owner.store_.Boundaries().FirstDiskOrphan()} {
+            for (std::size_t g = 0; g < owner_.store_.Groups().size(); ++g) {
+                demands_[g].blocks_by_bucket.assign(
+                    static_cast<std::size_t>(owner_.store_.Groups()[g].Allocator().ShardCount()), 0);
+            }
+        }
+
+        ~PrefixPlanner() {
+            for (auto& e : borrowed_) {
+                const auto it = owner_.versions_.find(e.hash);
+                if (it != owner_.versions_.end() && it->second == e.version) {
+                    owner_.heap_.push(std::move(e));
+                }
+            }
+        }
+
+        void Run(std::span<const std::uint32_t> group_ids, std::span<const std::int32_t> buckets,
+                 std::size_t first_miss, std::vector<VictimMember>& out_victims,
+                 std::vector<std::size_t>& accepted_rows) {
+            for (std::size_t row = first_miss; row < group_ids.size(); ++row) {
+                const std::size_t saved_groups = planned_groups_.size();
+                auto& bucket_blocks = demands_[group_ids[row]].blocks_by_bucket[buckets[row]];
+                ++bucket_blocks;
+                if (fitCurrentDemands()) {
+                    accepted_rows.push_back(row);
+                } else {
+                    --bucket_blocks;
+                    // On failure we break immediately; only `plan_` and `planned_groups_` are
+                    // read afterwards (by Minimize), so restoring those suffices.
+                    while (planned_groups_.size() > saved_groups) {
+                        const auto& g = planned_groups_.back();
+                        for (auto it = g.members.rbegin(); it != g.members.rend(); ++it) {
+                            plan_.Restore(it->group_id, it->location);
+                        }
+                        planned_groups_.pop_back();
+                    }
+                    break;
+                }
+            }
+
+            if (!accepted_rows.empty()) {
+                planned_groups_ = plan_.Minimize(std::move(planned_groups_), demands_);
+                for (const auto& s : planned_groups_) {
+                    for (const auto& vm : s.members) out_victims.push_back(vm);
+                }
+            }
+        }
+
+    private:
+        struct VictimGroup {
+            std::vector<VictimMember> members;
+        };
+
+        std::int32_t liveAnySubtree(const BoundaryTree::Node& n) const {
+            const auto it = dropped_subtree_delta_.find(&n);
+            const std::int32_t d = (it == dropped_subtree_delta_.end()) ? 0 : it->second;
+            return std::max<std::int32_t>(0, n.AnyTierCheckpointsInSubtree() - d);
+        }
+
+        void markPlannedDrop(const BoundaryTree::Node& n) {
+            if (!dropped_ckpts_.insert(n.hash).second) return;
+            for (const auto* anc = &n; anc != nullptr; anc = anc->parent) {
+                ++dropped_subtree_delta_[anc];
+            }
+        }
+
+        void promoteParentLocal(const BoundaryTree::Node& leaf_node) {
+            const auto rp = owner_.store_.Checkpoints().FindRecoveryPoint(leaf_node.hash);
+            if (!rp || !rp->parent || dropped_ckpts_.contains(*rp->parent)) return;
+            const auto* pnode = owner_.store_.Boundaries().Find(*rp->parent);
+            if (!pnode || !owner_.hasCompleteDiskState(*pnode)) return;
+            if (auto pe = owner_.buildEntry(*pnode, disk_units_, &dropped_subtree_delta_)) {
+                popped_this_call_.erase(pe->hash);
+                local_promoted_.push(std::move(*pe));
+            }
+        }
+
+        bool isBlocked(std::uint32_t gid, const auto& entry) {
+            if (entry.pinned) return true;
+            if (avoid_victim_ && avoid_victim_(gid, entry.location)) {
+                skipped_any_ = true;
+                return true;
+            }
+            return false;
+        }
+
+        bool tryAddVictimTo(VictimGroup& dst, std::uint32_t gid, CacheBlockLocation loc) {
+            if (removed_locs_.contains(loc)) return false;
+            if (avoid_victim_ && avoid_victim_(gid, loc)) {
+                skipped_any_ = true;
+                return false;
+            }
+            removed_locs_.insert(loc);
+            plan_.Remove(gid, loc);
+            dst.members.push_back(VictimMember{gid, loc});
+            return true;
+        }
+
+        void tryAddVictim(std::uint32_t gid, CacheBlockLocation loc) {
+            VictimGroup single;
+            if (tryAddVictimTo(single, gid, loc)) {
+                planned_groups_.push_back(std::move(single));
+            }
+        }
+
+        bool collectDiskState(const BoundaryTree::Node& node, bool abort_on_blocked, std::vector<VictimMember>& out,
+                              bool& state_remains) {
+            out.clear();
+            for (std::size_t g = 0; g < owner_.store_.Groups().size(); ++g) {
+                if (!owner_.store_.GroupIsState(g)) continue;
+                const CacheKey skey{.group_id = static_cast<std::uint32_t>(g), .content_hash = node.hash};
+                const auto entry = owner_.store_.Groups()[g].Index().Inspect(pool_, skey);
+                if (!entry || removed_locs_.contains(entry->location)) continue;
+                const auto gid = static_cast<std::uint32_t>(g);
+                if (isBlocked(gid, *entry)) {
+                    state_remains = true;
+                    if (abort_on_blocked) return false;
+                    continue;
+                }
+                out.push_back(VictimMember{gid, entry->location});
+            }
+            return true;
+        }
+
+        template <typename ExtraCheck>
+        bool collectDiskKvPage(const BoundaryTree::Node& p, std::vector<VictimMember>& out, ExtraCheck&& extra_check) {
+            out.clear();
+            bool page_safe = true;
+            CacheKey boundary{.content_hash = p.hash};
+            owner_.store_.ForEachBoundaryKey(boundary, p.tail_tokens, [&](std::size_t g, const CacheKey& key) {
+                if (owner_.store_.GroupIsState(g) || !page_safe) return;
+                const auto entry = owner_.store_.Groups()[g].Index().Inspect(pool_, key);
+                if (!entry || removed_locs_.contains(entry->location)) return;
+                const auto gid = static_cast<std::uint32_t>(g);
+                if (!extra_check(g, key) || isBlocked(gid, *entry)) {
+                    page_safe = false;
+                    return;
+                }
+                out.push_back(VictimMember{gid, entry->location});
+            });
+            return page_safe;
+        }
+
+        // Stage 1: O(|orphans|) true Disk orphans from BoundaryTree's intrusive orphan list.
+        void consumeDiskOrphans() {
+            while (orphan_cursor_ != nullptr && !plan_.Fits(demands_)) {
+                const BoundaryTree::Node* node = orphan_cursor_;
+                if (liveAnySubtree(*node) == 0) {
+                    CacheKey boundary{.content_hash = node->hash};
+                    owner_.store_.ForEachBoundaryKey(
+                        boundary, node->tail_tokens, [&](std::size_t g, const CacheKey& key) {
+                            if (plan_.Fits(demands_)) return;
+                            const auto entry = owner_.store_.Groups()[g].Index().Inspect(pool_, key);
+                            if (!entry || entry->pinned || removed_locs_.contains(entry->location)) return;
+                            tryAddVictim(static_cast<std::uint32_t>(g), entry->location);
+                        });
+                    if (plan_.Fits(demands_)) return;
+                }
+                orphan_cursor_ = node->next_disk_orphan;
+            }
+        }
+
+        // Drains remaining lossless Disk KV pages of the currently active kDiskMemBacked
+        // checkpoint, stopping as soon as `plan_.Fits(demands_)`.
+        // Safe in O(1) when:
+        // - Host/Promise holds a copy (Host strictly dominates Disk for all descendants), OR
+        // - Exclusive to this checkpoint (`liveAnySubtree(*p) <= 1`), on Device, and the
+        //   checkpoint itself is 100% Device-ready (needs no Disk blocks at all).
+        void drainActiveMemBackedKv() {
+            std::vector<VictimMember> page_victims;
+            while (active_kv_cursor_ != nullptr && !plan_.Fits(demands_)) {
+                const BoundaryTree::Node* p = active_kv_cursor_;
+                if (p != active_kv_root_ && p->HasCheckpoint(BoundaryTree::kDisk)) {
+                    active_kv_cursor_ = nullptr;
+                    break;
+                }
+                const bool page_safe = collectDiskKvPage(*p, page_victims, [&](std::size_t g, const CacheKey& key) {
+                    if (owner_.keyOnHost(g, key)) return true;
+                    if (liveAnySubtree(*p) > 1 || !owner_.keyOnDevice(g, key)) return false;
+                    if (!active_kv_device_ready_.has_value()) {
+                        active_kv_device_ready_ = ResolveBoundaryRecovery(owner_.store_, *active_kv_root_).ready;
+                    }
+                    return *active_kv_device_ready_;
+                });
+                if (!page_safe) {
+                    active_kv_cursor_ = nullptr;
+                    break;
+                }
+                for (const auto& vm : page_victims) {
+                    tryAddVictim(vm.group_id, vm.location);
+                }
+                active_kv_cursor_ = p->parent;
+            }
+        }
+
+        const Entry* peekPersistent() {
+            while (!owner_.heap_.empty()) {
+                const Entry& top = owner_.heap_.top();
+                const auto vit = owner_.versions_.find(top.hash);
+                if (vit == owner_.versions_.end() || vit->second != top.version) {
+                    owner_.heap_.pop();  // genuinely dead/superseded entry
+                    continue;
+                }
+                if (popped_this_call_.contains(top.hash) || dropped_ckpts_.contains(top.hash)) {
+                    borrowed_.push_back(owner_.heap_.top());
+                    owner_.heap_.pop();
+                    continue;
+                }
+                return &owner_.heap_.top();
+            }
+            return nullptr;
+        }
+
+        const Entry* peekLocal() {
+            while (!local_promoted_.empty()) {
+                const Entry& top = local_promoted_.top();
+                if (popped_this_call_.contains(top.hash) || dropped_ckpts_.contains(top.hash)) {
+                    local_promoted_.pop();
+                    continue;
+                }
+                return &local_promoted_.top();
+            }
+            return nullptr;
+        }
+
+        std::optional<Entry> popNextCandidate() {
+            const Entry* hp = peekPersistent();
+            const Entry* lp = peekLocal();
+            if (hp == nullptr && lp == nullptr) return std::nullopt;
+            Entry chosen;
+            if (lp != nullptr && (hp == nullptr || EntryGreater{}(*hp, *lp))) {
+                chosen = *lp;
+                local_promoted_.pop();
+            } else {
+                chosen = *hp;
+                borrowed_.push_back(chosen);
+                owner_.heap_.pop();
+            }
+            popped_this_call_.insert(chosen.hash);
+            return chosen;
+        }
+
+        // Stage 2a: lossless offload of kDiskMemBacked (Disk State first, then Host-backed Disk KV).
+        void evictMemBacked(const BoundaryTree::Node& node) {
+            bool disk_state_remains = false;
+            std::vector<VictimMember> state_victims;
+            collectDiskState(node, /*abort_on_blocked=*/false, state_victims, disk_state_remains);
+            for (const auto& vm : state_victims) {
+                tryAddVictim(vm.group_id, vm.location);
+            }
+            if (!disk_state_remains) {
+                active_kv_root_ = &node;
+                active_kv_cursor_ = &node;
+                active_kv_device_ready_.reset();
+                drainActiveMemBackedKv();
+            }
+        }
+
+        // Stage 2b: atomic eviction of a true all-tier leaf kDiskUnbacked checkpoint
+        // (Disk State + exclusive Disk KV segment in one VictimGroup so Minimize() never splits them).
+        void evictUnbackedLeaf(const BoundaryTree::Node& node) {
+            if (liveAnySubtree(node) > 1) return;
+            std::vector<VictimMember> state_victims;
+            bool state_blocked = false;
+            if (!collectDiskState(node, /*abort_on_blocked=*/true, state_victims, state_blocked) ||
+                state_victims.empty()) {
+                return;
+            }
+
+            VictimGroup atomic_leaf;
+            for (const auto& vm : state_victims) {
+                tryAddVictimTo(atomic_leaf, vm.group_id, vm.location);
+            }
+            std::vector<VictimMember> page_victims;
+            for (const auto* p = &node; p != nullptr && liveAnySubtree(*p) <= 1; p = p->parent) {
+                if (p != &node && p->HasCheckpoint(BoundaryTree::kDisk)) break;
+                if (!collectDiskKvPage(*p, page_victims, [](std::size_t, const CacheKey&) { return true; })) {
+                    break;
+                }
+                for (const auto& vm : page_victims) {
+                    tryAddVictimTo(atomic_leaf, vm.group_id, vm.location);
+                }
+            }
+            if (!atomic_leaf.members.empty()) {
+                planned_groups_.push_back(std::move(atomic_leaf));
+            }
+            markPlannedDrop(node);
+            promoteParentLocal(node);
+        }
+
+        bool fitCurrentDemands() {
+            consumeDiskOrphans();
+            drainActiveMemBackedKv();
+
+            while (!plan_.Fits(demands_)) {
+                auto top_opt = popNextCandidate();
+                if (!top_opt) break;
+                const Entry top = std::move(*top_opt);
+
+                const auto* node = owner_.store_.Boundaries().Find(top.hash);
+                if (node == nullptr || !owner_.hasCompleteDiskState(*node)) continue;
+
+                // Lazy freshness check against live residency + speculative dropped deltas.
+                auto live = owner_.buildEntry(*node, disk_units_, &dropped_subtree_delta_);
+                if (!live) continue;
+                if (live->is_unbacked != top.is_unbacked || live->ordinary != top.ordinary ||
+                    live->score > top.score + 1e-12) {
+                    popped_this_call_.erase(top.hash);
+                    local_promoted_.push(std::move(*live));
+                    continue;
+                }
+
+                if (!live->is_unbacked) {
+                    evictMemBacked(*node);
+                } else {
+                    evictUnbackedLeaf(*node);
+                }
+            }
+            return plan_.Fits(demands_);
+        }
+
+        GdsDiskEvictionIndex& owner_;
+        const BlockPool& pool_;
+        const VictimAvoidPredicate& avoid_victim_;
+        bool& skipped_any_;
+        GdsCapacityUnits disk_units_;
+        CacheEvictionPlan plan_;
+        std::vector<BlockPlacementDemand> demands_;
+
+        std::vector<Entry> borrowed_;
+        std::vector<VictimGroup> planned_groups_;
+        std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> removed_locs_;
+        std::unordered_set<ContentHash> dropped_ckpts_;
+        std::unordered_map<const BoundaryTree::Node*, std::int32_t> dropped_subtree_delta_;
+        std::unordered_set<ContentHash> popped_this_call_;
+        std::priority_queue<Entry, std::vector<Entry>, EntryGreater> local_promoted_;
+
+        const BoundaryTree::Node* orphan_cursor_{nullptr};
+        const BoundaryTree::Node* active_kv_root_{nullptr};
+        const BoundaryTree::Node* active_kv_cursor_{nullptr};
+        std::optional<bool> active_kv_device_ready_;
     };
 
     bool hasCompleteDiskState(const BoundaryTree::Node& node) const {
@@ -606,8 +537,7 @@ private:
             return std::max<std::int32_t>(0, n.AnyTierCheckpointsInSubtree() - d);
         };
 
-        const bool mem_backed = hasCompleteMemState(node);
-        const bool is_unbacked = !mem_backed;
+        const bool is_unbacked = !hasCompleteMemState(node);
         if (is_unbacked && live_any(node) > 1) {
             return std::nullopt;
         }
