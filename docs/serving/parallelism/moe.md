@@ -81,7 +81,8 @@ Select the transport with `--all2all-backend`:
   group.
   The construction-selected `KimiLinearMoEDeepEP` keeps this token ownership
   and its projection/shared-expert weight placement in one module.
-  See [Kimi-K3 Hopper PD](../../guides/kimi-k3-hopper-pd.md) for deployment layouts.
+  See [Kimi K3 on Hopper](../../recipes/kimi-k3.md#deploy-on-hopper-with-pd-deepep-and-dspark)
+  for deployment layouts.
 
 For NVIDIA NVFP4 and MXFP4 checkpoints, you can select
 `--moe-backend mega_moe`. It requires `--all2all-backend none` and returns BF16
@@ -204,8 +205,8 @@ dispatch/combine. It requires a MoE backend whose kernels own those legs:
 with BF16 activations, normal and low-latency legs). K3 on Hopper uses the
 Marlin bridge with disjoint TP token slices. Its shared experts and restored
 output stay within each attention-TP group. See the
-[K3 Hopper PD guide](../../guides/kimi-k3-hopper-pd.md) for PP4/TP8/EP8 prefill
-and DP4/TP8/EP32 decode.
+[K3 Hopper PD deployment](../../recipes/kimi-k3.md#deploy-on-hopper-with-pd-deepep-and-dspark)
+for PP4/TP8/EP8 prefill and DP4/TP8/EP32 decode.
 
 The DeepEP capacity remains the explicit server setting (256 by default), with
 no model-name-based sizing in `ModelRunner`. For buffer reservation, geometry,
