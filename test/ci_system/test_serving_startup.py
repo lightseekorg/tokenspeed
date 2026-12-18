@@ -89,6 +89,27 @@ def test_parse_keeps_end_records_from_prefixed_interleaved_output():
     ]
 
 
+def test_parse_skips_glued_fragments_and_keeps_the_whole_record_after_them():
+    whole = end_record("kv.build", 0, 2.0, span_id=5)
+    log = "\n".join(
+        [
+            # Two cut writes that happen to join into valid JSON without a
+            # duration must not reach the summary.
+            'startup_timing {"phase":"a","event":"end","wall_time_ns":1' + "5}",
+            # A cut record followed by a whole one on the same line.
+            'startup_timing {"phase":"graph.capture","event":"en'
+            + startup_line("", **whole),
+        ]
+    )
+
+    spans = parse_startup_spans(log, "server.log")
+
+    assert [(span["phase"], span["duration_s"]) for span in spans] == [
+        ("kv.build", 2.0)
+    ]
+    assert summarize_startup_phases(spans)["kv.build"]["max_duration_s"] == 2.0
+
+
 def test_summary_reports_slowest_rank_and_sums_compiles():
     log = "\n".join(
         startup_line("", **record)

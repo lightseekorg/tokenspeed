@@ -42,9 +42,11 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List
 
 STARTUP_TIMING_ENV = "TOKENSPEED_STARTUP_TIMING"
 
-# The record is the rest of the line after the marker. Log prefixes (rank
-# labels from `srun --label`, timestamps, colors) come before it.
-_STARTUP_RECORD = re.compile(r"startup_timing (\{.*\})")
+# Log prefixes (rank labels from `srun --label`, timestamps, colors) come
+# before the marker. Records are flat JSON objects, so excluding braces stops a
+# match at its own record: a record cut by another write cannot swallow the
+# whole record that follows it on the same line, nor text on later lines.
+_STARTUP_RECORD = re.compile(r"startup_timing (\{[^{}\n]*\})")
 
 # Fields kept from each end record; start records add nothing an end record
 # lacks except the start time, which is end time minus duration.
@@ -163,23 +165,33 @@ def parse_startup_spans(text: str, source: str) -> List[Dict[str, Any]]:
         of the record plus ``source``.
     """
     spans: List[Dict[str, Any]] = []
-    for line in text.splitlines():
-        match = _STARTUP_RECORD.search(line)
-        if match is None:
-            continue
+    for match in _STARTUP_RECORD.finditer(text):
+        # Ranks share one output pipe, so a record can be cut by another
+        # rank's write or by the process being killed mid-line, and two
+        # fragments can even join into valid JSON. Skip any record that is
+        # not a complete end record: one lost span must not drop the task's
+        # other spans or its result.json.
         try:
             record = json.loads(match.group(1))
         except json.JSONDecodeError:
-            # Ranks share one output pipe, so a record can be cut by another
-            # rank's write or by the process being killed mid-line. One lost
-            # span must not drop the task's other spans.
             continue
-        if record.get("event") != "end":
+        if not _is_end_record(record):
             continue
         span = {field: record.get(field) for field in _SPAN_FIELDS}
         span["source"] = source
         spans.append(span)
     return spans
+
+
+def _is_end_record(record: Dict[str, Any]) -> bool:
+    """Whether ``record`` is an end record with the fields the summary reads."""
+    duration_s = record.get("duration_s")
+    return (
+        record.get("event") == "end"
+        and isinstance(record.get("phase"), str)
+        and isinstance(duration_s, (int, float))
+        and not isinstance(duration_s, bool)
+    )
 
 
 def summarize_startup_phases(
