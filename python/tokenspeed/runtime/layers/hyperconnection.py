@@ -38,8 +38,10 @@ from tokenspeed_kernel.ops.residual import (
     gated_residual_prefill_packed_rows,
     pad_gated_residual_projection_weight,
     prepare_gated_residual_up_weight,
-    set_gated_residual_workspace_region,
     try_gated_residual_prefill,
+)
+from tokenspeed_kernel.ops.residual.workspace import (
+    set_gated_residual_workspace_region,
 )
 from torch import nn
 

@@ -33,7 +33,6 @@ from tokenspeed_kernel.ops.activation.triton import (
     moe_finalize_num_warps,
 )
 from tokenspeed_kernel.ops.layernorm.triton import gated_residual_combine_norm_store
-from tokenspeed_kernel.ops.residual.cute_fused import gated_residual_workspace_region
 from tokenspeed_kernel.ops.residual.triton import (
     _launch_projection_epilogue,
     _mhc_mixes_impl,
@@ -41,6 +40,7 @@ from tokenspeed_kernel.ops.residual.triton import (
     _mhc_pre_layer_triton_kernel,
     _mhc_prenorm_gemm_triton,
 )
+from tokenspeed_kernel.ops.residual.workspace import gated_residual_workspace_region
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
