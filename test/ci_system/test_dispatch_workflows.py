@@ -472,7 +472,7 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
         "b200-1gpu",
         "gb200-1gpu",
         "b300-1gpu",
-        "amd-mi35x-1gpu-test",
+        "amd-mi350-1gpu",
     }
     for label in labels:
         executions = Counter()
@@ -534,7 +534,7 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
         "h100-1gpu",
         "b200-1gpu",
         "gb200-1gpu",
-        "amd-mi35x-1gpu-test",
+        "amd-mi350-1gpu",
     }
     for label, parts in partitions.items():
         size = parts[0][1]
@@ -1103,6 +1103,19 @@ def test_only_dedicated_tasks_declare_gb300():
     ]
 
 
+def test_mi35x_tasks_use_the_labels_of_their_gpu_pool():
+    # MI350X pools (amd-mi350-<n>gpu) run eval and unit-test tasks. MI355X
+    # pools (amd-mi355-<n>gpu) run perf tasks only. The old MI350X labels
+    # (amd-mi35x-<n>gpu-test) stay accepted on the runners during the move,
+    # but tasks must not use them.
+    for path in (REPO_ROOT / "test/ci").rglob("*.yaml"):
+        task = load_yaml(path)
+        for label in task["runner"]["labels"]:
+            assert not label.startswith("amd-mi35x-"), (path.name, label)
+            if label.startswith("amd-mi355-"):
+                assert task["type"] == "perf", (path.name, label)
+
+
 def test_kimi_k3_gb300_is_two_node_nightly_tp8():
     task = load_yaml(
         REPO_ROOT / "test/ci/eval/"
@@ -1410,9 +1423,9 @@ def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
     [
         # AMD kernel unit tests share the warm Triton cache; AMD runtime unit
         # tests, NVIDIA unit tests and eval jobs compile into a job-local one.
-        ("ut", "amd-mi35x-1gpu-test", "ut-tokenspeed-kernel", False),
-        ("ut", "amd-mi35x-1gpu-test", "ut-tokenspeed-kernel-part-amd-ops", False),
-        ("ut", "amd-mi35x-1gpu-test", "import-tokenspeed-kernel-mi350", False),
+        ("ut", "amd-mi350-1gpu", "ut-tokenspeed-kernel", False),
+        ("ut", "amd-mi350-1gpu", "ut-tokenspeed-kernel-part-amd-ops", False),
+        ("ut", "amd-mi350-1gpu", "import-tokenspeed-kernel-mi350", False),
         ("ut", "amd-mi355-1gpu", "ut-runtime-1gpu-part-i", True),
         ("ut", "b200-1gpu", "ut-tokenspeed-kernel", True),
         ("eval", "amd-mi355-1gpu", "ut-tokenspeed-kernel", True),

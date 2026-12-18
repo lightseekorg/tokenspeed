@@ -514,7 +514,8 @@ public:
     void RegisterFullBlocks(const BlockPool& pool, std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
                             std::uint64_t access_epoch, std::int32_t first_logical_block,
                             CacheBoundaryKind boundary_kind,
-                            std::vector<std::pair<CacheKey, CacheBlockRef>>* newly_cached, SessionCacheOwner session) {
+                            std::vector<std::pair<CacheKey, CacheBlockRef>>* newly_cached,
+                            const SessionCacheOwner& session) {
         _assert(first_logical_block >= 0, "first_logical_block must be >= 0");
         _assert(blocks.size() == keys.size(), "one key per published block");
         for (std::size_t j = 0; j < keys.size(); ++j) {
@@ -1326,7 +1327,8 @@ public:
     // Pins the probed hits: marks them acquired at access_epoch and returns
     // owning references aligned with probe.hits.
     PrefixMatch AcquireMatched(const BlockPool& pool, std::span<const CacheKey> keys, std::int32_t begin_block,
-                               const GroupPrefixProbe& probe, std::uint64_t access_epoch, SessionCacheOwner session) {
+                               const GroupPrefixProbe& probe, std::uint64_t access_epoch,
+                               const SessionCacheOwner& session) {
         _assert(begin_block >= 0 && static_cast<std::size_t>(begin_block) + probe.hits.size() <= keys.size(),
                 "matched block range is out of bounds");
         PrefixMatch match;
@@ -1370,7 +1372,7 @@ public:
     // Present source blocks refresh matching entries without pinning or inserting them.
     // Reuse by another or untagged owner also clears exclusivity on this tier.
     void TouchExisting(const BlockPool& pool, std::span<const CacheKey> keys, std::span<const CacheBlockRef> blocks,
-                       std::uint64_t access_epoch, SessionCacheOwner session) {
+                       std::uint64_t access_epoch, const SessionCacheOwner& session) {
         _assert(blocks.size() <= keys.size(), "source block span exceeds key span");
         CacheEntries* entries = findCacheEntries(pool);
         if (entries == nullptr) {

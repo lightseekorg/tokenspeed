@@ -1031,6 +1031,7 @@ class ServerArgs:
     dsa_index_k_format: str | None = None
     msa_index_cache_dtype: str | None = None
     indexer_logits_dtype: str = "float32"
+    enable_prefill_throwaway: bool = False
     low_latency_max_num_tokens_per_gpu: int = 256
     max_cudagraph_capture_size: int | None = None
     disable_prefill_graph: bool | None = False
@@ -1703,6 +1704,20 @@ class ServerArgs:
                 self.max_cudagraph_capture_size = 80
             else:
                 self.max_cudagraph_capture_size = 160
+            # A derived cap must not drop explicitly requested sizes.
+            if self.cudagraph_capture_sizes:
+                self.max_cudagraph_capture_size = max(
+                    self.max_cudagraph_capture_size, max(self.cudagraph_capture_sizes)
+                )
+        elif (
+            self.cudagraph_capture_sizes
+            and max(self.cudagraph_capture_sizes) > self.max_cudagraph_capture_size
+        ):
+            raise ValueError(
+                f"--cudagraph-capture-sizes includes {max(self.cudagraph_capture_sizes)}, "
+                f"above --max-cudagraph-capture-size {self.max_cudagraph_capture_size}; "
+                "raise the max or drop the larger sizes."
+            )
 
         # Set max number of sequences.
         if self.max_num_seqs is None:
@@ -6343,7 +6358,9 @@ class ServerArgs:
             metavar="MAX_CUDAGRAPH_CAPTURE_SIZE",
             type=int,
             default=ServerArgs.max_cudagraph_capture_size,
-            help="Set the maximum batch size for CUDA graph capture.",
+            help="Set the maximum batch size for CUDA graph capture. The default "
+            "covers --cudagraph-capture-sizes; an explicit max below one of them "
+            "is an error.",
         )
         parser.add_argument(
             "--cudagraph-capture-sizes",
@@ -6913,6 +6930,13 @@ class ServerArgs:
             default=ServerArgs.msa_index_cache_dtype,
             help="MiniMax index-key cache storage. NVFP4 uses packed E2M1 values "
             "and one E4M3 scale per 16 channels; index queries stay BF16.",
+        )
+        parser.add_argument(
+            "--enable-prefill-throwaway",
+            action="store_true",
+            help="Enable Kimi-K3.1-Pro throwaway top-k for prefill batches where "
+            "any query sees at least 65,536 keys on NVIDIA SM100/103. Disabled by "
+            "default. In disaggregated serving, set only on the prefill worker.",
         )
         parser.add_argument(
             "--indexer-logits-dtype",

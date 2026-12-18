@@ -52,6 +52,24 @@ class TestAttentionBackendChoices:
         ServerArgs.add_cli_args(parser)
         return parser
 
+    @pytest.mark.parametrize(
+        ("flags", "enabled"), [([], False), (["--enable-prefill-throwaway"], True)]
+    )
+    def test_prefill_throwaway_worker_setting(self, flags, enabled):
+        from tokenspeed.runtime.utils.env import (
+            global_server_args_dict,
+            global_server_args_dict_update,
+        )
+
+        previous = global_server_args_dict.copy()
+        try:
+            global_server_args_dict_update(
+                prepare_server_args(["--model", "x", *flags])
+            )
+            assert global_server_args_dict["enable_prefill_throwaway"] is enabled
+        finally:
+            global_server_args_dict.update(previous)
+
     def _action(self, parser: argparse.ArgumentParser, dest: str) -> argparse.Action:
         for action in parser._actions:
             if action.dest == dest:

@@ -57,7 +57,9 @@ use ts_control::{
     batch_log::BatchLogConfig,
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, COMMIT_DELAY_FORWARDS},
-    event_loop::{EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems},
+    event_loop::{
+        async_complete_eligible, EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
+    },
     grammar::{GrammarConfig, Grammars, ReasoningGrammar},
     ingress::{IngressLimits, LogprobServability},
     json_framing::{JsonFraming, MessageBoundary},
@@ -1095,12 +1097,22 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     // when it joined the pool at device build is the loop's; the data plane
     // keeps the handle, for the acknowledgments of the rank's loads.
     let shared_l2_client = shared_l2_handle.get().take_client();
+    // Per-forward completion signals feed only the forward stall check. Keep
+    // them on engines that may commit through async completion; elsewhere the
+    // stream wait and copy behind each forward slow short decode steps.
+    let forward_lane = async_complete_eligible(
+        peer_sharing.is_some(),
+        role,
+        config.dp_ranks.is_some(),
+        config.in_flight_depth,
+    );
     let data_plane = PythonDataPlane::start(
         data_plane,
         peers.streams,
         cache_events,
         replay_retirement,
         shared_l2_handle,
+        forward_lane,
     )
     .map_err(HostError::DataPlane)?;
     let metrics = exporter

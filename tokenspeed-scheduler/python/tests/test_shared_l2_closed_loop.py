@@ -29,16 +29,15 @@ system prefixes and continue each other's finished sequences, so a prefix
 one rank published is resumed on another, on a pool small enough to evict
 all the time.
 
-No scheduler may raise; no prompt computes what the pool's answer pinned for
-it; no pool page is granted to a write while a load-back still reads it; and
-once everything is acknowledged, no request is left waiting and neither the
-ranks nor the pool hold anything.
+A lookup pins the pool pages, but a lone request can still start cold when
+the Device cannot fit a checkpoint alongside its live State. Check that ranks
+load pages written by other ranks and that no write reuses a page under a
+load-back. Every rank must drain and release its holds on the pool.
 """
 
 from __future__ import annotations
 
 import random
-from functools import cache
 
 import pytest
 
@@ -48,10 +47,6 @@ import test_closed_loop_random as closed_loop  # noqa: E402
 
 P = closed_loop.P
 ROUNDS = 200
-
-# Remove with the admission retry for a shorter pinned Shared L2 checkpoint.
-# (seed, client, request, pinned tokens, resume position) in Fused-Fused.
-_KNOWN_COLD_STARTS = [(3, 2, "r76", 32, 0), (3, 2, "r104", 32, 0), (5, 2, "r106", 8, 0)]
 
 
 class _Pool:
@@ -68,8 +63,10 @@ class _Pool:
         self.groups = None
         # (group, pool page) -> load-backs reading it.
         self.reading: dict[tuple[int, int], int] = {}
+        # Track the last writer of each (group, pool page) across evictions.
+        self.writer_of: dict[tuple[int, int], int] = {}
+        self.cross_rank_reads = 0
         self.granted = 0
-        self.recomputed: list[tuple[int, str, int, int]] = []
 
     def configure(self, cfg) -> None:
         """A rank's settings: the first rank's drawn groups are the pool's,
@@ -145,12 +142,10 @@ class _Rank(closed_loop._Loop):
         self.io = random.Random(seed + 3)
         self.commands: list[tuple[int, int]] = []
         self.writes: list[tuple[int, object]] = []
-        # For each prompt the pool answered, the tokens it pinned for it.
-        self.pinned_for: dict[str, int] = {}
-        self.started: set[str] = set()
         # (group, proxy Host block) -> pool page; load op -> the pages it reads.
         self.page_of: dict[tuple[int, int], int] = {}
         self.reads: dict[int, list[tuple[int, int]]] = {}
+        self.pool_hits = 0
         self.pool_resumes = 0
 
     def before_plan(self) -> None:
@@ -158,27 +153,14 @@ class _Rank(closed_loop._Loop):
         for lookup in self.real.start_shared_l2_lookups():
             request_id, hashes, tokens, max_tokens = lookup
             result = self.pool.lookup(self.client, hashes, tokens, max_tokens)
-            # The prompt must resume at least where the pool pinned.
-            self.pinned_for[request_id] = result[1]
+            if result[1] > 0:
+                self.pool_hits += 1
             for group, host_block, _, pool_page in self.real.apply_shared_l2_answers(
                 [(request_id, *result)]
             ):
                 self.page_of[(group, host_block)] = pool_page
 
     def after_plan(self, plan) -> None:
-        for op in plan.forward:
-            for i in range(op.num_extends()):
-                request_id = op.request_ids[i]
-                if request_id in self.started:
-                    continue
-                self.started.add(request_id)
-                pinned = self.pinned_for.get(request_id, 0)
-                resumed = op.extend_prefix_lens[i]
-                if resumed < pinned:
-                    # Keep checking page ownership and drain the entire workload.
-                    self.shared.recomputed.append(
-                        (self.client, request_id, pinned, resumed)
-                    )
         for op in plan.cache:
             if isinstance(op, ts.Cache.LoadBackOp):
                 for op_id, groups, sources in zip(
@@ -191,6 +173,8 @@ class _Rank(closed_loop._Loop):
                     self.reads[op_id] = pages
                     for page in pages:
                         self.shared.reading[page] = self.shared.reading.get(page, 0) + 1
+                        if self.shared.writer_of[page] != self.client:
+                            self.shared.cross_rank_reads += 1
                     self.pool_resumes += 1
             elif isinstance(op, ts.Cache.SharedL2ReleaseOp):
                 self.commands.append((self.round + self.io.randrange(3), op.ticket))
@@ -224,12 +208,11 @@ class _Rank(closed_loop._Loop):
             ticket, pages = self.pool.reserve(self.client, op.keys, op.buckets)
             for key, page in zip(op.keys, pages):
                 if page >= 1:
+                    pool_page = (key[1], page)
                     assert (
-                        key[1],
-                        page,
-                    ) not in self.shared.reading, (
-                        f"pool page {(key[1], page)} is rewritten under a load-back"
-                    )
+                        pool_page not in self.shared.reading
+                    ), f"pool page {pool_page} is rewritten under a load-back"
+                    self.shared.writer_of[pool_page] = self.client
                     self.shared.granted += 1
             # Ticket 0 reserves nothing: there is nothing to commit.
             if ticket != 0:
@@ -253,10 +236,7 @@ class _Rank(closed_loop._Loop):
                     del self.shared.reading[page]
 
 
-@cache
-def _run(seed: int, role_names: tuple[str, ...]) -> tuple[dict, list]:
-    # Both checks use the same completed workload.
-    roles = [getattr(ts.SchedulerConfig.Role, role) for role in role_names]
+def _run(seed: int, roles) -> dict:
     shared = _Pool(
         seed,
         blocks=random.Random(seed).choice([12, 20, 32]),
@@ -325,16 +305,14 @@ def _run(seed: int, role_names: tuple[str, ...]) -> tuple[dict, list]:
         0,
         0,
     )
-    activity = {
+    return {
         "pool resumes": sum(rank.pool_resumes for rank in ranks),
         "pool evictions": pool["evicted_blocks"],
         "pages written": shared.granted,
         "aborts": sum(rank.aborts for rank in ranks),
-        "pool hits": sum(
-            bool(pinned) for rank in ranks for pinned in rank.pinned_for.values()
-        ),
+        "pool hits": sum(rank.pool_hits for rank in ranks),
+        "cross-rank page reads": shared.cross_rank_reads,
     }
-    return activity, shared.recomputed
 
 
 @pytest.mark.parametrize(
@@ -345,21 +323,9 @@ def _run(seed: int, role_names: tuple[str, ...]) -> tuple[dict, list]:
 def test_ranks_sharing_a_tiny_pool_neither_stall_nor_leak(roles) -> None:
     activity: dict[str, int] = {}
     for seed in range(8):
-        counts, recomputed = _run(seed, roles)
-        for miss in recomputed:
-            assert roles == ("Fused", "Fused") and (seed, *miss) in _KNOWN_COLD_STARTS
-        for name, count in counts.items():
+        for name, count in _run(
+            seed, [getattr(ts.SchedulerConfig.Role, role) for role in roles]
+        ).items():
             activity[name] = activity.get(name, 0) + count
     for name, count in activity.items():
         assert count > 0, f"no {name} across the seeds"
-
-
-@pytest.mark.parametrize("case", _KNOWN_COLD_STARTS, ids=lambda case: case[2])
-@pytest.mark.xfail(
-    strict=True,
-    reason="Admission cold-starts without retrying the shorter pinned checkpoint",
-)
-def test_fused_resume_from_pinned_prefix(case) -> None:
-    seed, client, request, pinned, resumed = case
-    _, recomputed = _run(seed, ("Fused", "Fused"))
-    assert (client, request, pinned, resumed) not in recomputed

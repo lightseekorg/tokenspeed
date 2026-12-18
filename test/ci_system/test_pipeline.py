@@ -127,6 +127,8 @@ def test_server_log_wrapper_preserves_server_exit_code(tmp_path):
 def test_amd_runner_prefixes_cover_legacy_and_arc_labels():
     assert is_amd_runner("amd-mi35x-1gpu-test")
     assert is_amd_runner("amd-mi35x-4gpu-test")
+    assert is_amd_runner("amd-mi350-1gpu")
+    assert is_amd_runner("amd-mi350-8gpu")
     assert is_amd_runner("amd-mi355-1gpu-bench")
     assert is_amd_runner("amd-mi350-1gpu-bench")
     assert is_amd_runner("amd-mi350-4gpu-bench")
@@ -140,7 +142,7 @@ def test_cpu_only_runners_are_told_apart_from_gpu_pools():
     # The emulator lane holds no device, so the GPU reclaim run before every
     # other AMD task has nothing to reclaim there.
     assert is_cpu_only_runner("amd-mi45x-cpu-test")
-    assert not is_cpu_only_runner("amd-mi35x-1gpu-test")
+    assert not is_cpu_only_runner("amd-mi350-1gpu")
     assert not is_cpu_only_runner("amd-mi355-1gpu-bench")
 
 
@@ -159,7 +161,7 @@ def test_cpu_only_amd_runner_skips_the_gpu_reclaim(capsys, tmp_path):
 
 def test_amd_gpu_runner_reclaims_stale_vram(capsys, tmp_path):
     pipeline.setup_runner(
-        "amd-mi35x-1gpu-test",
+        "amd-mi350-1gpu",
         {},
         tmp_path,
         dry_run=True,
@@ -171,7 +173,7 @@ def test_amd_gpu_runner_reclaims_stale_vram(capsys, tmp_path):
 
 
 def test_ci_setup_only_refreshes_apt_when_ninja_is_missing(capsys, tmp_path):
-    setup_runner("amd-mi35x-4gpu-test", {}, tmp_path, dry_run=True)
+    setup_runner("amd-mi350-4gpu", {}, tmp_path, dry_run=True)
 
     output = capsys.readouterr().out
     assert "if ! command -v ninja >/dev/null 2>&1; then" in output
@@ -219,7 +221,7 @@ def test_nvidia_runner_groups_split_arm_from_x86():
     assert is_nvidia_arm_runner("gb200-1gpu")
     assert is_nvidia_arm_runner("gb300-4gpu")
     assert not is_nvidia_arm_runner("b200-1gpu")
-    assert not is_nvidia_arm_runner("amd-mi35x-1gpu-test")
+    assert not is_nvidia_arm_runner("amd-mi350-1gpu")
 
     assert runner_matches_group("gb200-1gpu", "nvidia")
     assert runner_matches_group("gb200-1gpu", "nvidia-arm")
@@ -236,8 +238,8 @@ def test_nvidia_runner_groups_split_arm_from_x86():
     assert pipeline.uses_isolated_jit_cache("slurm-gb300-4gpu")
     assert runner_matches_group("b200-1gpu", "nvidia-x86")
     assert runner_matches_group("b300-4gpu", "nvidia-x86")
-    assert not runner_matches_group("amd-mi35x-1gpu-test", "nvidia-arm")
-    assert not runner_matches_group("amd-mi35x-1gpu-test", "nvidia-x86")
+    assert not runner_matches_group("amd-mi350-1gpu", "nvidia-arm")
+    assert not runner_matches_group("amd-mi350-1gpu", "nvidia-x86")
 
 
 def test_nvidia_gpu_cleanup_runner_prefixes_cover_gb200_and_b300():
@@ -253,7 +255,7 @@ def test_nvidia_gpu_cleanup_runner_prefixes_cover_gb200_and_b300():
     assert not should_run_nvidia_gpu_cleanup("gb300-4gpu")
     assert not should_run_nvidia_gpu_cleanup("b200-4gpu")
     assert not should_run_nvidia_gpu_cleanup("h100-1gpu")
-    assert not should_run_nvidia_gpu_cleanup("amd-mi35x-2gpu-test")
+    assert not should_run_nvidia_gpu_cleanup("amd-mi350-2gpu")
     assert not should_run_nvidia_gpu_cleanup("amd-mi355-1gpu-bench")
     assert not should_run_nvidia_gpu_cleanup("amd-mi350-1gpu-bench")
 
@@ -1147,9 +1149,9 @@ def test_resolve_score_threshold_passes_through_range_list():
 
 
 def test_resolve_score_threshold_picks_per_runner_value():
-    threshold = {"b200-2gpu": 0.7, "amd-mi35x-2gpu-test": 0.69}
+    threshold = {"b200-2gpu": 0.7, "amd-mi350-2gpu": 0.69}
     assert resolve_score_threshold_for_runner(threshold, "b200-2gpu") == 0.7
-    assert resolve_score_threshold_for_runner(threshold, "amd-mi35x-2gpu-test") == 0.69
+    assert resolve_score_threshold_for_runner(threshold, "amd-mi350-2gpu") == 0.69
 
 
 def test_resolve_score_threshold_returns_none_for_unknown_runner():
@@ -1165,11 +1167,11 @@ def test_check_eval_score_threshold_uses_per_runner_mapping_pass():
     task = {
         "score_threshold": {
             "b200-2gpu": 0.7,
-            "amd-mi35x-2gpu-test": 0.69,
+            "amd-mi350-2gpu": 0.69,
         }
     }
     check = check_eval_score_threshold(
-        task, _eval_command_results(0.695), ["eval"], "amd-mi35x-2gpu-test"
+        task, _eval_command_results(0.695), ["eval"], "amd-mi350-2gpu"
     )
     assert check is not None
     assert check["passed"] is True
@@ -1180,7 +1182,7 @@ def test_check_eval_score_threshold_uses_per_runner_mapping_fail():
     task = {
         "score_threshold": {
             "b200-2gpu": 0.7,
-            "amd-mi35x-2gpu-test": 0.69,
+            "amd-mi350-2gpu": 0.69,
         }
     }
     check = check_eval_score_threshold(
@@ -2004,9 +2006,9 @@ def test_execute_task_retries_eval_after_command_failure(monkeypatch, tmp_path):
                 "tokenspeed-npu-arm64-8npu",
             ],
         ),
-        ("amd-mi350", ["amd-mi35x-1gpu-test"]),
+        ("amd-mi350", ["amd-mi350-1gpu"]),
         ("amd-mi450", ["amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
-        ("amd", ["amd-mi35x-1gpu-test", "amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
+        ("amd", ["amd-mi350-1gpu", "amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
         ("nvidia", ["h100-1gpu", "gb300-1gpu"]),
         ("nvidia-arm", ["gb300-1gpu"]),
         ("nvidia-x86", ["h100-1gpu"]),
@@ -2026,7 +2028,7 @@ def test_build_matrix_keeps_npu_separate_from_gpu_groups(
                 "tokenspeed-npu-arm64-2npu",
                 "tokenspeed-npu-arm64-4npu",
                 "tokenspeed-npu-arm64-8npu",
-                "amd-mi35x-1gpu-test",
+                "amd-mi350-1gpu",
                 "amd-mi450-1gpu",
                 "amd-mi45x-cpu-test",
                 "h100-1gpu",
