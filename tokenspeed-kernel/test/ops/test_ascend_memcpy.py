@@ -487,3 +487,43 @@ def test_batch_async_noncontiguous_and_int64_numpy_fallback(monkeypatch):
         stream_ptr=0x1,
     )
     assert observed == [([0x1000, 0x3000], [0x5000, 0x6000], [64, 128])]
+
+
+def test_load_ascendcl_is_thread_safe_and_loads_once(monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    mod = _load_ascend_memcpy_module()
+    load_calls = []
+
+    def fake_cdll(name):
+        load_calls.append(name)
+        time.sleep(0.01)
+        return SimpleNamespace(
+            aclrtMemcpyAsync=SimpleNamespace(),
+            aclrtMemcpyBatchAsync=SimpleNamespace(),
+        )
+
+    monkeypatch.setattr(mod.ctypes, "CDLL", fake_cdll)
+    num_threads = 8
+    barrier = threading.Barrier(num_threads)
+    results = [None] * num_threads
+
+    def worker(idx: int) -> None:
+        barrier.wait()
+        results[idx] = mod._load_ascendcl()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(num_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert load_calls == ["libascendcl.so"]
+    assert all(res == results[0] for res in results)
+    assert (
+        results[0][0] is not None
+        and results[0][1] is not None
+        and results[0][2] is not None
+    )

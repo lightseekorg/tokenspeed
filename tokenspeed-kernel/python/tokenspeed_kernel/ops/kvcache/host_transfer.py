@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import os
-import threading
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
@@ -329,12 +328,6 @@ class HostTransferGeometry:
         compare=False,
         hash=False,
     )
-    _cache_lock: threading.Lock = field(
-        default_factory=threading.Lock,
-        repr=False,
-        compare=False,
-        hash=False,
-    )
     _dma_group_cache: dict[tuple, tuple] = field(
         default_factory=dict,
         repr=False,
@@ -347,13 +340,11 @@ class HostTransferGeometry:
     ) -> tuple[_StagedGroupSlice, ...]:
         """Return cached per-group merged Host spans for a geometry slice."""
         key = (int(geometry_offset), int(num_geometry_rows))
-        with self._cache_lock:
-            cached = self._staged_slice_cache.get(key)
-            if cached is not None:
-                return cached
+        cached = self._staged_slice_cache.get(key)
+        if cached is not None:
+            return cached
         if num_geometry_rows <= 0:
-            with self._cache_lock:
-                self._staged_slice_cache[key] = ()
+            self._staged_slice_cache[key] = ()
             return ()
         rows = self.host_rows[
             geometry_offset : geometry_offset + num_geometry_rows
@@ -430,8 +421,7 @@ class HostTransferGeometry:
                 )
             )
         result = tuple(slices)
-        with self._cache_lock:
-            self._staged_slice_cache[key] = result
+        self._staged_slice_cache[key] = result
         return result
 
     def __post_init__(self) -> None:
@@ -736,6 +726,7 @@ class HostTransferWorkspace:
                 device,
                 tuple(buffer.data_ptr() for buffer in device_buffers),
                 host_buffer.data_ptr(),
+                "staged_dma",
             )
             if key != self._backend_key:
                 self._backend_key = key
@@ -1238,10 +1229,9 @@ def _get_dma_group_tables(
     num_geometry_rows: int,
 ):
     key = (geometry_offset, num_geometry_rows)
-    with geometry._cache_lock:
-        cached = geometry._dma_group_cache.get(key)
-        if cached is not None:
-            return cached
+    cached = geometry._dma_group_cache.get(key)
+    if cached is not None:
+        return cached
     rows = geometry.host_rows[
         geometry_offset : geometry_offset + num_geometry_rows
     ].tolist()
@@ -1314,13 +1304,10 @@ def _get_dma_group_tables(
         )
     tables_tuple = tuple(tables)
     cache_limit = max(_MAX_DMA_GROUP_CACHE_ENTRIES, len(geometry.layer_slices) * 2 + 16)
-    with geometry._cache_lock:
-        if (
-            key not in geometry._dma_group_cache
-            and len(geometry._dma_group_cache) >= cache_limit
-        ):
-            geometry._dma_group_cache.pop(next(iter(geometry._dma_group_cache)))
-        geometry._dma_group_cache[key] = tables_tuple
+    cache = geometry._dma_group_cache
+    if key not in cache and len(cache) >= cache_limit:
+        cache.pop(next(iter(cache)), None)
+    cache[key] = tables_tuple
     return tables_tuple
 
 
@@ -1651,7 +1638,9 @@ def _copy_staging_host(
     if len(sizes) == 0:
         return
     if device.type == "npu":
-        ascend_memcpy_batch_async = _get_ascend_memcpy_batch_async()
+        from tokenspeed_kernel.thirdparty.ascend.memcpy import (
+            ascend_memcpy_batch_async,
+        )
 
         staging_base = np.uint64(int(staging.data_ptr()))
         host_base = np.uint64(int(host_buffer.data_ptr()))
@@ -1919,11 +1908,85 @@ def _transfer_staged_dma(
                 )
 
 
+def _range_columns_from_tuples(
+    ranges: Sequence[tuple[int, int, int, int]],
+    *,
+    num_device_buffers: int | None = None,
+) -> _BlockRangeColumns:
+    """Validate and convert raw ``(buf_idx, dev_off, host_off, num_bytes)`` tuples."""
+    if not ranges:
+        return _EMPTY_BLOCK_RANGE_COLUMNS
+    buf_list: list[int] = []
+    dev_list: list[int] = []
+    host_list: list[int] = []
+    size_list: list[int] = []
+    max_dev_end_map: dict[int, int] = {}
+    max_host_end = 0
+    first_buf: int | None = None
+    all_same_buf = True
+    for buf_idx, dev_off, host_off, num_bytes in ranges:
+        if num_device_buffers is not None and not 0 <= buf_idx < num_device_buffers:
+            raise IndexError(f"unknown device buffer {buf_idx}")
+        if dev_off < 0 or host_off < 0 or num_bytes <= 0:
+            raise ValueError(
+                "cache transfer offsets must be non-negative and non-empty"
+            )
+        if first_buf is None:
+            first_buf = buf_idx
+        elif buf_idx != first_buf:
+            all_same_buf = False
+        dev_end = dev_off + num_bytes
+        prev = max_dev_end_map.get(buf_idx)
+        if prev is None or dev_end > prev:
+            max_dev_end_map[buf_idx] = dev_end
+        host_end = host_off + num_bytes
+        if host_end > max_host_end:
+            max_host_end = host_end
+        buf_list.append(buf_idx)
+        dev_list.append(dev_off)
+        host_list.append(host_off)
+        size_list.append(num_bytes)
+
+    overflows_u64 = max_host_end >= (1 << 64) or any(
+        end >= (1 << 64) for end in max_dev_end_map.values()
+    )
+    if overflows_u64:
+        # Upper-bound checks in _validate_ranges use exact Python ints and will
+        # reject these out-of-range offsets before any copy runs.
+        n = len(size_list)
+        buf_ids = np.array(buf_list, dtype=np.int64)
+        dev_offsets = np.zeros(n, dtype=np.uint64)
+        host_offsets = np.zeros(n, dtype=np.uint64)
+        sizes = np.zeros(n, dtype=np.uint64)
+    else:
+        buf_ids = np.array(buf_list, dtype=np.int64)
+        dev_offsets = np.array(dev_list, dtype=np.uint64)
+        host_offsets = np.array(host_list, dtype=np.uint64)
+        sizes = np.array(size_list, dtype=np.uint64)
+    return _BlockRangeColumns(
+        buf_ids=buf_ids,
+        dev_offsets=dev_offsets,
+        host_offsets=host_offsets,
+        sizes=sizes,
+        max_dev_end_by_buf=tuple(sorted(max_dev_end_map.items())),
+        max_host_end=max_host_end,
+        single_buf_idx=first_buf if all_same_buf else None,
+    )
+
+
 def _validate_ranges(
     device_buffers: Sequence[torch.Tensor],
     host_buffer: torch.Tensor,
     ranges: Sequence[tuple[int, int, int, int]] | _BlockRangeColumns,
-) -> None:
+) -> _BlockRangeColumns:
+    """Validate buffers and byte ranges, returning normalized ``_BlockRangeColumns``.
+
+    For ``_BlockRangeColumns`` produced by ``_make_block_ranges``, checking only
+    ``max_dev_end_by_buf`` and ``max_host_end`` is exact because
+    ``build_host_transfer_geometry`` enforces ``device_block_stride_bytes > 0``
+    and ``packing * host_cache_block_bytes <= host_lcm_block_bytes``, making
+    both device and host offsets monotonically non-decreasing in block ID.
+    """
     if (
         host_buffer.device.type != "cpu"
         or host_buffer.dtype != torch.uint8
@@ -1937,73 +2000,24 @@ def _validate_ranges(
     devices = {buffer.device for buffer in device_buffers}
     if len(devices) > 1:
         raise ValueError("device cache buffers must be on one device")
-    if isinstance(ranges, _BlockRangeColumns):
-        num_device_buffers = len(device_buffers)
-        for device_buffer_index, max_device_end in ranges.max_dev_end_by_buf:
-            if not 0 <= device_buffer_index < num_device_buffers:
-                raise IndexError(f"unknown device buffer {device_buffer_index}")
-            device_bytes = (
-                device_buffers[device_buffer_index].numel()
-                * device_buffers[device_buffer_index].element_size()
-            )
-            if max_device_end > device_bytes:
-                raise IndexError("cache transfer range lies outside its device buffer")
-        if ranges.max_host_end > host_buffer.numel():
-            raise IndexError("cache transfer range lies outside Host buffer")
-        return
-    for device_buffer_index, device_offset, host_offset, num_bytes in ranges:
-        if not 0 <= device_buffer_index < len(device_buffers):
+    columns = (
+        ranges
+        if isinstance(ranges, _BlockRangeColumns)
+        else _range_columns_from_tuples(ranges, num_device_buffers=len(device_buffers))
+    )
+    num_device_buffers = len(device_buffers)
+    for device_buffer_index, max_device_end in columns.max_dev_end_by_buf:
+        if not 0 <= device_buffer_index < num_device_buffers:
             raise IndexError(f"unknown device buffer {device_buffer_index}")
-        if device_offset < 0 or host_offset < 0 or num_bytes <= 0:
-            raise ValueError(
-                "cache transfer offsets must be non-negative and non-empty"
-            )
         device_bytes = (
             device_buffers[device_buffer_index].numel()
             * device_buffers[device_buffer_index].element_size()
         )
-        if device_offset + num_bytes > device_bytes:
+        if max_device_end > device_bytes:
             raise IndexError("cache transfer range lies outside its device buffer")
-        if host_offset + num_bytes > host_buffer.numel():
-            raise IndexError("cache transfer range lies outside Host buffer")
-
-
-def _range_columns_from_tuples(
-    ranges: Sequence[tuple[int, int, int, int]],
-) -> _BlockRangeColumns:
-    """Convert raw ``(buf_idx, dev_off, host_off, num_bytes)`` tuples to columns."""
-    if not ranges:
-        return _EMPTY_BLOCK_RANGE_COLUMNS
-    buf_ids = np.array([r[0] for r in ranges], dtype=np.int64)
-    dev_offsets = np.array([r[1] for r in ranges], dtype=np.uint64)
-    host_offsets = np.array([r[2] for r in ranges], dtype=np.uint64)
-    sizes = np.array([r[3] for r in ranges], dtype=np.uint64)
-    first_buf = int(buf_ids[0])
-    single_buf_idx = (
-        first_buf
-        if buf_ids.size == 1
-        or (int(buf_ids.min()) == first_buf and int(buf_ids.max()) == first_buf)
-        else None
-    )
-    max_dev_end_map: dict[int, int] = {}
-    max_host_end = 0
-    for buf_idx, dev_off, host_off, num_bytes in ranges:
-        dev_end = dev_off + num_bytes
-        prev = max_dev_end_map.get(buf_idx)
-        if prev is None or dev_end > prev:
-            max_dev_end_map[buf_idx] = dev_end
-        host_end = host_off + num_bytes
-        if host_end > max_host_end:
-            max_host_end = host_end
-    return _BlockRangeColumns(
-        buf_ids=buf_ids,
-        dev_offsets=dev_offsets,
-        host_offsets=host_offsets,
-        sizes=sizes,
-        max_dev_end_by_buf=tuple(sorted(max_dev_end_map.items())),
-        max_host_end=max_host_end,
-        single_buf_idx=single_buf_idx,
-    )
+    if columns.max_host_end > host_buffer.numel():
+        raise IndexError("cache transfer range lies outside Host buffer")
+    return columns
 
 
 def _coalesce_range_columns(
@@ -2037,17 +2051,7 @@ def _coalesce_range_columns(
     )
 
 
-_ASCEND_MEMCPY_MOD = None
 _MAX_DMA_GROUP_CACHE_ENTRIES = 128
-
-
-def _get_ascend_memcpy_batch_async():
-    global _ASCEND_MEMCPY_MOD
-    if _ASCEND_MEMCPY_MOD is None:
-        from tokenspeed_kernel.thirdparty.ascend import memcpy as _mod
-
-        _ASCEND_MEMCPY_MOD = _mod
-    return _ASCEND_MEMCPY_MOD.ascend_memcpy_batch_async
 
 
 def _transfer_dma(
@@ -2069,7 +2073,10 @@ def _transfer_dma(
     if device_buffers and device_buffers[0].device.type == "npu":
         if not host_buffer.is_pinned():
             raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
-        ascend_memcpy_batch_async = _get_ascend_memcpy_batch_async()
+        from tokenspeed_kernel.thirdparty.ascend.memcpy import (
+            ascend_memcpy_batch_async,
+        )
+
         host_base = np.uint64(int(host_buffer.data_ptr()))
         if coalesced.single_buf_idx is not None:
             dev_addrs = coalesced.dev_offsets + np.uint64(
@@ -2138,12 +2145,12 @@ def _transfer_cache_ranges(
 
     if direction not in ("d2h", "h2d"):
         raise ValueError(f"unknown cache transfer direction {direction!r}")
-    _validate_ranges(device_buffers, host_buffer, ranges)
-    if not ranges:
+    columns = _validate_ranges(device_buffers, host_buffer, ranges)
+    if not columns:
         return
     device_module = torch.get_device_module(device_buffers[0].device)
     with device_module.stream(stream) if stream is not None else nullcontext():
-        _transfer_dma(direction, device_buffers, host_buffer, ranges, stream=stream)
+        _transfer_dma(direction, device_buffers, host_buffer, columns, stream=stream)
 
 
 def wait_layer_ready(flags: torch.Tensor, layer_index: int) -> None:

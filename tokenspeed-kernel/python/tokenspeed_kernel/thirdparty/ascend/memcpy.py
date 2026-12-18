@@ -142,9 +142,9 @@ def _check_acl_error(err, *, op_name: str, detail: str = "") -> None:
 
 def ascend_memcpy_batch_async(
     *,
-    dst_addrs: Sequence[int],
-    src_addrs: Sequence[int],
-    sizes: Sequence[int],
+    dst_addrs: Sequence[int] | np.ndarray,
+    src_addrs: Sequence[int] | np.ndarray,
+    sizes: Sequence[int] | np.ndarray,
     direction: Literal["d2h", "h2d"],
     device_id: int,
     stream_ptr: int,

@@ -2032,6 +2032,10 @@ def test_coalesce_range_columns_merges_only_contiguous_same_buffer_runs():
     ]
     empty = module._coalesce_range_columns(module._range_columns_from_tuples(()))
     assert list(empty) == []
+    with pytest.raises(ValueError, match="non-negative and non-empty"):
+        module._range_columns_from_tuples(((0, -1, 0, 16),))
+    with pytest.raises(ValueError, match="non-negative and non-empty"):
+        module._range_columns_from_tuples(((0, 0, 0, 0),))
 
 
 def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch):
@@ -2079,7 +2083,6 @@ def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch)
         module, "_ascend_stream_and_device", lambda dev, stream: (0, 77)
     )
     monkeypatch.setattr(memcpy, "ascend_memcpy_batch_async", rec_batch)
-    monkeypatch.setattr(module, "_ASCEND_MEMCPY_MOD", memcpy)
 
     host = torch.zeros(256, dtype=torch.uint8)
     ws = module.HostTransferWorkspace()
@@ -2273,7 +2276,6 @@ def test_dma_columnar_path_rejects_negative_and_uint64_wrap_and_scales_deep_cach
         lambda dev: SimpleNamespace(stream=lambda s: nullcontext()),
     )
     monkeypatch.setattr(memcpy, "ascend_memcpy_batch_async", fail_batch)
-    monkeypatch.setattr(module, "_ASCEND_MEMCPY_MOD", memcpy)
 
     with pytest.raises(IndexError, match="outside Host buffer"):
         module.transfer_cache_blocks(
