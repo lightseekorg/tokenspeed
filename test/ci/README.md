@@ -1018,12 +1018,15 @@ This is a manual launcher, not a GitHub Actions runner. Override its defaults
 with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 `TS_CI_CONTAINER_IMAGE`.
 
-Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
-CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
-`.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
-They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
-otherwise caches under the container's discarded home directory and every task
-would compile its kernels cold.
+Slurm containers keep compiled kernels in the shared cache, one directory per
+node (`nodes/<node name>`), so a task reuses what earlier tasks compiled on the
+same node. `FLASHINFER_WORKSPACE_BASE` points there for FlashInfer's C++ and
+CuTe-DSL JIT artifacts (FlashInfer appends `.cache/flashinfer`; `XDG_CACHE_HOME`
+alone does not redirect it), and `TRITON_CACHE_DIR` points to `triton` inside
+it; otherwise Triton caches under the container's discarded home directory.
+Nodes must not share these directories: the cache is on NFS, and when two nodes
+compile the same kernel at once, one rewrites the files the other is reading,
+which fails with `Stale file handle` or a bus error.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.8 by image digest.
 CUDA job setup installs FlashInfer 0.7.8 and cuDNN Frontend 1.34.0 from
