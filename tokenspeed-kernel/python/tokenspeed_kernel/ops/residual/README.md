@@ -88,3 +88,33 @@ DeepGEMM prenorm and TileKernels produce the pre, post and Sinkhorn mix
 coefficients. The layer input uses the preceding sublayer's pre coefficients.
 Its weighted sum rounds to BF16 before RMSNorm. An FP8 projection consumes
 the normalized activation and group-32 UE8M0 scales from the norm kernel.
+
+## Wide residual
+
+Wide residual ops (`wide_residual_init`, `wide_residual_read`,
+`wide_residual_write`, `wide_residual_write_read`, `wide_residual_readout`)
+maintain `num_streams` parallel residual streams packed along the last axis as
+`[..., num_streams * hidden_size]` (typically BF16 streams with FP32 internal
+math).
+
+- `wide_residual_init` repeats `[..., hidden_size]` token embeddings across all
+  `num_streams` streams.
+- `wide_residual_write` updates each stream in FP32 with
+  `(1 - max_forget * sigmoid(-retention_logit_s)) * X_s + 2 * sigmoid(write_logit_s) * U`,
+  optionally adding `extra_update` to `U` in FP32 (for shortcut-MoE
+  routed + shared outputs), and rounds back to `streams.dtype`.
+- `wide_residual_read` and `wide_residual_readout` form
+  `sum_s sigmoid(read_logit_s) * X_s` in FP32. When RMSNorm is applied, the mix
+  rounds to `norm_weight.dtype` before the FP32 variance reduction, and the
+  output is stored in `norm_weight.dtype`. With `norm_weight.dtype ==
+  streams.dtype` this matches unfused `RMSNorm(read(X))`; with mixed dtypes
+  (e.g. BF16 streams, FP32 weight) the fused read rounds and returns in the
+  weight dtype, while the unfused read would round to the stream dtype first.
+- `wide_residual_write_read` fuses one write (with optional `extra_update`) and
+  one or two reads (each with optional RMSNorm) in a single launch, reading the
+  newly written rounded streams.
+
+All row offsets are computed in `int64` before adding tile offsets, and all row
+counts, row strides, `eps`, and `max_forget` values are runtime scalars
+(`do_not_specialize`), so varying batch sizes never trigger Triton
+recompilation.
