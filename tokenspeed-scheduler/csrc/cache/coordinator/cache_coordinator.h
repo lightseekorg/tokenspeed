@@ -96,11 +96,13 @@ public:
     // write_back_evictions and checkpoint_retention_requests have no defaults:
     // a shorter call would convert a pool pointer to bool and silently disable
     // a tier instead of failing to compile. A leaf distance of 0 ranks only
-    // the newest checkpoint on a branch as a leaf.
+    // the newest checkpoint on a branch as a leaf. Pin reuse requires
+    // that no peer can release a Device reference during admission.
     CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                      bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool,
                      bool stream_device_cache_to_host, bool write_back_evictions,
-                     std::int64_t checkpoint_retention_requests, std::int32_t checkpoint_retention_leaf_distance = 0);
+                     std::int64_t checkpoint_retention_requests, std::int32_t checkpoint_retention_leaf_distance,
+                     bool reuse_device_pins);
     // Index entries and recorded write-backs point at the store's boundary
     // tree and at the evictor, so the coordinator stays where it was built,
     // and its destructor drops them before those members go.
@@ -791,5 +793,17 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance = 0);
+                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
+
+// Standalone coordinators have no peer releasing Device references.
+inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
+                                        BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool,
+                                        BlockPool* disk_pool, BlockPool* snapshot_pool,
+                                        bool stream_device_cache_to_host, bool write_back_evictions,
+                                        std::int64_t checkpoint_retention_requests,
+                                        std::int32_t checkpoint_retention_leaf_distance = 0) {
+    return MakeCoordinator(specs, prefix_granularity, pool, enable_l3_storage, host_pool, disk_pool, snapshot_pool,
+                           stream_device_cache_to_host, write_back_evictions, checkpoint_retention_requests,
+                           checkpoint_retention_leaf_distance, /*reuse_device_pins=*/true);
+}
 }  // namespace tokenspeed

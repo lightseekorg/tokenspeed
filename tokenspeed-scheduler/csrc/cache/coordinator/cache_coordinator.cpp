@@ -66,7 +66,7 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
                                    bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                    BlockPool* snapshot_pool, bool stream_device_cache_to_host,
                                    bool write_back_evictions, std::int64_t checkpoint_retention_requests,
-                                   std::int32_t checkpoint_retention_leaf_distance)
+                                   std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
     : store_{std::move(groups),
              prefix_granularity,
              pool,
@@ -74,7 +74,8 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
              disk_pool,
              snapshot_pool,
              write_back_evictions,
-             checkpoint_retention_leaf_distance},
+             checkpoint_retention_leaf_distance,
+             reuse_device_pins},
       stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr},
       write_back_evictions_{write_back_evictions},
       history_{store_.Checkpoints(), checkpoint_retention_requests},
@@ -716,27 +717,23 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
         }
         // A State group's hits count from page 0 (PrefixProbe::Tier).
         const std::int32_t begin_block = GroupIsState(i) ? 0 : floor_tokens / store_.Geometry()[i].BlockGranularity();
-        out.per_group[i] = store_.Groups()[i].Index().AcquireMatched(
-            pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch));
-        if constexpr (Tier == CacheTier::kDevice) {
-            if (store_.HostPool() != nullptr) {
-                store_.Groups()[i].Index().TouchExisting(
-                    *store_.HostPool(), std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks,
-                    access_epoch, SessionForAccess(access_epoch));
+        const BlockPool* refresh = Tier == CacheTier::kDevice ? store_.HostPool() : nullptr;
+        // A continuing decode has no prefix to acquire. A partial tail can
+        // still have its own matches even when the full-page range is empty.
+        if (!probe.per_group[i].hits.empty()) {
+            out.per_group[i] = store_.Groups()[i].Index().AcquireMatchedAndTouch(
+                pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch),
+                refresh);
+            if constexpr (Tier == CacheTier::kDevice) {
+                recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
             }
-            recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
         }
         if (probe.tail && !probe.tail->group_keys[i].empty()) {
             // The tail's blocks follow the full pages in the same table.
-            PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatched(
-                pool, probe.tail->group_keys[i],
-                /*begin_block=*/0, probe.tail->per_group[i], access_epoch, SessionForAccess(access_epoch));
+            PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatchedAndTouch(
+                pool, probe.tail->group_keys[i], /*begin_block=*/0, probe.tail->per_group[i], access_epoch,
+                SessionForAccess(access_epoch), refresh);
             if constexpr (Tier == CacheTier::kDevice) {
-                if (store_.HostPool() != nullptr) {
-                    store_.Groups()[i].Index().TouchExisting(*store_.HostPool(), probe.tail->group_keys[i],
-                                                             tail_match.blocks, access_epoch,
-                                                             SessionForAccess(access_epoch));
-                }
                 recordDeviceHits(probe.tail->group_keys[i], tail_match.blocks);
             }
             out.per_group[i].blocks.insert(out.per_group[i].blocks.end(),
@@ -2019,7 +2016,7 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance) {
+                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins) {
     _assert(!specs.empty(), "MakeCoordinator requires at least one spec");
     _assert(prefix_granularity > 0, "prefix_granularity must be > 0");
     _assert(specs.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
@@ -2059,7 +2056,8 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                             stream_device_cache_to_host,
                             write_back_evictions,
                             checkpoint_retention_requests,
-                            checkpoint_retention_leaf_distance};
+                            checkpoint_retention_leaf_distance,
+                            reuse_device_pins};
 }
 
 }  // namespace tokenspeed

@@ -84,19 +84,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.configs.qwen3_5_config import (
         Qwen3_5MoeTextConfig as Qwen3_5MoeTextConfig,
     )
-    from tokenspeed.runtime.configs.qwen3_asr_config import (
-        Qwen3ASRAudioEncoderConfig as Qwen3ASRAudioEncoderConfig,
-    )
-    from tokenspeed.runtime.configs.qwen3_asr_config import (
-        Qwen3ASRConfig as Qwen3ASRConfig,
-    )
-    from tokenspeed.runtime.configs.qwen3_asr_config import (
-        Qwen3ASRThinkerConfig as Qwen3ASRThinkerConfig,
-    )
     from tokenspeed.runtime.configs.qwen3_config import Qwen3Config as Qwen3Config
-    from tokenspeed.runtime.configs.qwen3_moe_config import (
-        Qwen3MoeConfig as Qwen3MoeConfig,
-    )
     from tokenspeed.runtime.configs.qwen4_exp_config import (
         Qwen4ExpConfig as Qwen4ExpConfig,
     )
@@ -114,13 +102,9 @@ _CONFIG_MODULES = {
     "DeepseekV41Config": "deepseek_v41_config",
     "DeepseekV41TextConfig": "deepseek_v41_config",
     "Qwen3Config": "qwen3_config",
-    "Qwen3MoeConfig": "qwen3_moe_config",
     "Qwen3_5Config": "qwen3_5_config",
     "Qwen3_5MoeConfig": "qwen3_5_config",
     "Qwen3_5MoeTextConfig": "qwen3_5_config",
-    "Qwen3ASRAudioEncoderConfig": "qwen3_asr_config",
-    "Qwen3ASRConfig": "qwen3_asr_config",
-    "Qwen3ASRThinkerConfig": "qwen3_asr_config",
     "Qwen4ExpConfig": "qwen4_exp_config",
     "Qwen4ExpTextConfig": "qwen4_exp_config",
     "Qwen4ExpVisionConfig": "qwen4_exp_config",
