@@ -263,46 +263,18 @@ def test_fp8_head_copy_keeps_the_source_and_its_geometry():
     assert head.weight.dtype == torch.bfloat16 and torch.equal(head.weight, source)
 
 
-def _replicated_head(vocab: int, hidden: int, device: str) -> ReplicatedLinear:
-    """The whole-vocabulary head attention-DP ranks build without LM-head TP."""
-    head = ReplicatedLinear(hidden, vocab, bias=False, params_dtype=torch.bfloat16).to(
-        device
-    )
-    with torch.no_grad():
-        head.weight.copy_(torch.randn_like(head.weight) * 0.05)
-    return head
-
-
-def test_fp8_head_copies_a_replicated_head_whole():
-    torch.manual_seed(5)
-    head = _replicated_head(320, 64, "cpu")
-    source = head.weight.detach().clone()
-    copy = Fp8WeightOnlyLMHead(head)
-    assert copy.weight.dtype == torch.float8_e4m3fn
-    assert copy.weight.shape == head.weight.shape
-    assert isinstance(copy.quant_method, Fp8WeightOnlyLinearMethod)
-    # A replicated head has no vocabulary shards to carry over.
-    assert copy.shard_indices is None
-    dequantized = copy.weight.float() * copy.weight_scale[:, None]
-    torch.testing.assert_close(dequantized, source.float(), rtol=2**-4, atol=1e-6)
-    assert head.weight.dtype == torch.bfloat16 and torch.equal(head.weight, source)
-
-
 def test_fp8_head_copy_refuses_a_head_it_cannot_copy():
-    biased = ReplicatedLinear(64, 320, bias=True, params_dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="bias-free replicated"):
-        Fp8WeightOnlyLMHead(biased)
-    with pytest.raises(ValueError, match="bias-free replicated"):
-        Fp8WeightOnlyLMHead(torch.nn.Linear(64, 320, bias=False))
+    linear = ReplicatedLinear(64, 320, bias=False, params_dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="vocabulary-parallel"):
+        Fp8WeightOnlyLMHead(linear)
     head = _target_head(320, 64, "cpu").float()
     with pytest.raises(ValueError, match="16-bit"):
         Fp8WeightOnlyLMHead(head)
 
 
 @_requires_cuda
-@pytest.mark.parametrize("make_head", [_target_head, _replicated_head])
 def test_draft_projects_through_the_fp8_copy_and_the_target_head_is_unchanged(
-    monkeypatch, make_head
+    monkeypatch,
 ):
     monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
     torch.manual_seed(4)
@@ -319,7 +291,7 @@ def test_draft_projects_through_the_fp8_copy_and_the_target_head_is_unchanged(
     draft = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(
         config, Mapping(rank=0, world_size=1)
     ).cuda()
-    target = make_head(vocab, hidden, "cuda")
+    target = _target_head(vocab, hidden, "cuda")
     source = target.weight.detach().clone()
     embed = torch.nn.Embedding(vocab, hidden, dtype=torch.bfloat16).cuda().weight
     draft.set_embed_and_head_module(embed, target)

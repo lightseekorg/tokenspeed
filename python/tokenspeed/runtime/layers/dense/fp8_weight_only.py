@@ -26,8 +26,6 @@ import torch
 from tokenspeed_kernel.ops.gemm import mv_fp8_weight
 from torch.nn.parameter import Parameter
 
-from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
-from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import LinearMethodBase
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -113,38 +111,27 @@ class Fp8WeightOnlyLinearMethod(LinearMethodBase):
 
 
 class Fp8WeightOnlyLMHead(torch.nn.Module):
-    """A weight-only FP8 copy of a 16-bit, unquantized LM head.
+    """A weight-only FP8 copy of a 16-bit vocabulary-parallel LM head.
 
-    Holds the head rows as E4M3 with one FP32 scale per row
+    Holds this rank's head rows as E4M3 with one FP32 scale per row
     (:func:`quantize_fp8_weight_rows`) and projects through
     :class:`Fp8WeightOnlyLinearMethod`, so a ``LogitsProcessor`` takes it
-    like a quantized head: half the weight bytes. A speculative draft
-    projects through it while the target keeps the 16-bit head it was copied
-    from.
-
-    The source is either a vocabulary-parallel head (this rank's shard; the
-    copy keeps its shard geometry) or a bias-free :class:`ReplicatedLinear`
-    holding the whole vocabulary, the head attention-DP ranks build when the
-    LM head is not tensor parallel.
+    like a quantized head: same vocabulary shard geometry, half the weight
+    bytes. A speculative draft projects through it while the target keeps
+    the 16-bit head it was copied from.
 
     Args:
         head: The 16-bit, unquantized head to copy.
     """
 
-    def __init__(self, head: VocabParallelEmbedding | ReplicatedLinear) -> None:
+    def __init__(self, head: VocabParallelEmbedding) -> None:
         super().__init__()
-        vocab_parallel = isinstance(head, VocabParallelEmbedding) and isinstance(
+        if not isinstance(head, VocabParallelEmbedding) or not isinstance(
             head.quant_method, UnquantizedEmbeddingMethod
-        )
-        replicated = (
-            isinstance(head, ReplicatedLinear)
-            and isinstance(head.quant_method, UnquantizedLinearMethod)
-            and head.bias is None
-        )
-        if not (vocab_parallel or replicated):
+        ):
             raise ValueError(
                 "a weight-only FP8 head copies an unquantized vocabulary-parallel "
-                f"or bias-free replicated head, got {type(head).__name__}"
+                f"head, got {type(head).__name__}"
             )
         if head.weight.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
@@ -156,16 +143,10 @@ class Fp8WeightOnlyLMHead(torch.nn.Module):
         # The source rows a live target update rewrites in place (requantize).
         self.source_weight: torch.Tensor = head.weight.data
         self.quant_method = Fp8WeightOnlyLinearMethod()
-        # The shard geometry the logits processor reads from a
-        # vocabulary-parallel head, as the source has it; None for a
-        # replicated head, which has no shards.
-        self.shard_indices = head.shard_indices if vocab_parallel else None
-        self.num_embeddings_per_partition: int | None = (
-            head.num_embeddings_per_partition if vocab_parallel else None
-        )
-        self.org_vocab_size: int | None = (
-            head.org_vocab_size if vocab_parallel else None
-        )
+        # The shard geometry the logits processor reads, as the source has it.
+        self.shard_indices = head.shard_indices
+        self.num_embeddings_per_partition = head.num_embeddings_per_partition
+        self.org_vocab_size = head.org_vocab_size
 
     def requantize(self) -> None:
         """Re-copy the source head after a live target weight update.
