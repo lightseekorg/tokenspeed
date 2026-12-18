@@ -1074,6 +1074,43 @@ TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
     EXPECT_EQ(tree.RankedDeviceSegments().size(), 2u);
 }
 
+TEST(PrefixCacheIndexDeviceOrderTest, DestroyingAnIndexDetachesOnlyItsRankedDeviceMembers) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BoundaryTree tree{BoundaryTree::Config{.prefix_granularity = 4,
+                                           .closed_blocks_per_page = 1,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = true,
+                                           .has_disk_tier = false,
+                                           .queue_dead_candidates = true},
+                      nullptr};
+    tree.EnableDeviceSegmentRanking(/*reuse_device_pins=*/true);
+    const std::vector<std::string> hashes{"shared"};
+    const auto publication = tree.LinkPublication(CompletedPages{.prefix_hashes = hashes, .first_new_prefix_page = 0});
+    const auto* node = tree.Find(ContentHash{"shared"});
+    ASSERT_NE(node, nullptr);
+    for (const std::uint64_t epoch : {5u, 17u}) {
+        CacheBlockRef held;
+        {
+            PrefixCacheIndex index(kGroupId);
+            index.TrackBoundaries(tree, device, &host, nullptr, /*state=*/false, /*closed=*/true);
+            Cache(index, host, "shared", 1);
+            EXPECT_TRUE(node->DeviceMembers().empty());
+            Cache(index, device, "shared", epoch);
+            index.Invalidate(host);
+            ASSERT_EQ(node->DeviceMembers().size(), 1u);
+            ASSERT_EQ(tree.RankedDeviceSegments().size(), 1u);
+            EXPECT_EQ(tree.RankedDeviceSegments().begin()->first.last_access_epoch, epoch);
+            held = index.Find(device, KeyOf("shared"));
+            ASSERT_TRUE(held);
+        }
+        EXPECT_TRUE(held.unique());
+        EXPECT_TRUE(node->DeviceMembers().empty());
+        EXPECT_TRUE(tree.RankedDeviceSegments().empty());
+    }
+}
+
 TEST(PrefixCacheIndexCommonOrderTest, DeviceHitRefreshesOnlyMatchedPeersWithoutPinningThem) {
     for (const bool paired : {false, true}) {
         SCOPED_TRACE(paired);

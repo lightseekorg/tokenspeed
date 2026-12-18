@@ -719,11 +719,15 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
         // A State group's hits count from page 0 (PrefixProbe::Tier).
         const std::int32_t begin_block = GroupIsState(i) ? 0 : floor_tokens / store_.Geometry()[i].BlockGranularity();
         const BlockPool* refresh = Tier == CacheTier::kDevice ? store_.HostPool() : nullptr;
-        out.per_group[i] =
-            store_.Groups()[i].Index().AcquireMatchedAndTouch(pool, group_keys[i], begin_block, probe.per_group[i],
-                                                              access_epoch, SessionForAccess(access_epoch), refresh);
-        if constexpr (Tier == CacheTier::kDevice) {
-            recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
+        // A continuing decode has no prefix to acquire. A partial tail can
+        // still have its own matches even when the full-page range is empty.
+        if (!probe.per_group[i].hits.empty()) {
+            out.per_group[i] = store_.Groups()[i].Index().AcquireMatchedAndTouch(
+                pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch),
+                refresh);
+            if constexpr (Tier == CacheTier::kDevice) {
+                recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
+            }
         }
         if (probe.tail && !probe.tail->group_keys[i].empty()) {
             // The tail's blocks follow the full pages in the same table.

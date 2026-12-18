@@ -409,6 +409,7 @@ For write-back with only prefix-closed cached groups and up to 32 cached
 blocks per page, evicting any Device block at a boundary removes the same
 subtree. `selectClosedSegments` ranks each boundary by its earliest block
 in LRU order. Request reclaims and lone-request recovery use the block walk.
+Only ranked trees pool segment storage and retain it until teardown.
 Protected hits block ancestors for one admission. After each attempt,
 `BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
 on reuse, and clears the path on removal. Peer exports disable pin reuse
