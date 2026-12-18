@@ -138,7 +138,7 @@ def dsa_quantize_index_query_mxfp4(
     kernel = select_kernel(
         "attention",
         "dsa_quantize_index_query_mxfp4",
-        _attention_format_signature(x=q),
+        attention_format_signature(x=q),
         traits={
             "inputs_aligned": aligned,
             "weights_dtype": None if query_weights is None else query_weights.dtype,
