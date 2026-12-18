@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_dcp_records_supported,
     dsa_decode_dcp_records_workspace_bytes,
     dsa_decode_topk,
+    dsa_index_candidates,
     dsa_prefill_topk,
     dsa_quantize_index_query_mxfp4,
     warmup_dsa_prefill_topk,
@@ -1378,6 +1379,75 @@ class GlmDsaSparseAttentionMixin:
             local, local_lens, gather_dtype
         )
         return gathered[:num_rows], gathered_lens[:num_rows]
+
+    def warmup_prefill_index_topk(
+        self,
+        index_k_cache: torch.Tensor,
+        *,
+        page_size: int,
+        index_k_format: str,
+        activation_dtype: torch.dtype,
+        kvp: bool,
+    ) -> None:
+        """Compile, under kernel warmup, the index top-k of a prefill row with
+        more than ``index_topk`` candidates.
+
+        The startup's extends never exceed ``index_topk`` candidates a row,
+        which select every candidate without scoring, so the prefill top-k's
+        selection plans, and under KVP the candidate scoring's JIT kernels,
+        would otherwise compile in the first longer served prompt. One scratch
+        row scores ``index_topk + 1`` candidates of the null page through the
+        scorers a served prefill calls; the leaves compile every plan they
+        can pick under kernel warmup.
+        """
+        heads = self.indexer.index_n_heads
+        head_dim = self.indexer.index_head_dim
+        keys = self.index_topk + 1
+        device = index_k_cache.device
+        query = torch.zeros((1, heads, head_dim), dtype=activation_dtype, device=device)
+        # The indexer's head weights are a strided view of its key projection.
+        weights = torch.zeros(
+            (1, head_dim + heads), dtype=activation_dtype, device=device
+        )[:, head_dim:]
+        candidate_lens_cpu = torch.full((1,), keys, dtype=torch.int32)
+        self._score_prefill_topk_rows(
+            query=query,
+            max_visible_keys=keys,
+            weights=weights,
+            kv_workspace_slots=torch.zeros(keys, dtype=torch.int64, device=device),
+            row_starts=torch.zeros(1, dtype=torch.int32, device=device),
+            row_ends=candidate_lens_cpu.to(device),
+            candidate_lens_cpu=candidate_lens_cpu,
+            index_k_cache=index_k_cache,
+            page_size=page_size,
+            max_logits_bytes=None,
+            topk=self.index_topk,
+            index_k_format=index_k_format,
+            out=None,
+            lens_out=None,
+        )
+        if not kvp:
+            return
+        q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
+            query, weights, index_k_cache
+        )
+        dsa_index_candidates(
+            q,
+            weights,
+            index_k_cache,
+            torch.zeros((1, -(-keys // page_size)), dtype=torch.int32, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            candidate_lens_cpu.to(device),
+            page_size=page_size,
+            topk=self.index_topk,
+            softmax_scale=softmax_scale,
+            initial_tokens=0,
+            local_tokens=0,
+            solution=None,
+            q_scales=q_scales,
+            index_k_format=index_k_format,
+            logits_dtype=self.indexer_logits_dtype,
+        )
 
     def _score_prefill_topk_rows(
         self,
