@@ -1926,6 +1926,10 @@ V4.1 dense-workspace prefill.
   selections, partial tiles, and lengths outside the selected capacity do not
   read invalid rows.
   Unsupported traits use the portable implementation.
+- On gfx950, an E4M3 (`float8_e4m3fn`) workspace at unit scale takes the
+  FP8-dot kernel of `dense_prefill_fp8.py` at any selected width, for 64 or
+  128 heads, and for a workspace past 2 GiB (64-bit row addresses). It returns
+  no LSE.
 
 #### Algorithm
 
@@ -1961,6 +1965,17 @@ softmax and P stay inside the wave. Rows arrive by TDM gather, with each
 step's indices loaded a step ahead and clamped to a zero-filled row past the
 end. The four partial softmaxes merge once, behind a single barrier, through
 the dead KV tile. Q^T stays in LDS so two workgroups fit on a CU.
+
+The gfx950 FP8-dot kernel (`dense_prefill_fp8.py`, an E4M3 workspace) runs
+one query row and 64 heads a program: 64-key tiles gathered by row id
+straight into LDS with no dequantization stage, E4M3 QK on scaled 16x16x128
+MFMA with unit scales, P quantized to E4M3 for a scaled 32x32x64 PV MFMA, and
+a lazy running max (2**8) that skips most accumulator rescales. BF16 q is
+quantized in the prologue with one E4M3 scale per head. Holes read zeros: a
+masked buffer copy under 2 GiB, a shared zero row past it. A query row, as the
+BF16 kernel copies, would not do: its bytes can be E4M3 NaN codes, and a zero
+P times a NaN V is NaN. Its error against a reference fed the same E4M3 q, K
+and V is bounded by P's rounding.
 
 ### gfx950 DCP decode query gather
 

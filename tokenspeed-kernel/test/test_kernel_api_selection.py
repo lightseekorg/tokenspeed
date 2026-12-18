@@ -2206,6 +2206,23 @@ def _attention_dsv41_dense_prefill_i64() -> object:
     )
 
 
+def _attention_dsv41_dense_prefill_e4m3(width: int, heads: int) -> object:
+    q = torch.empty((1, heads, 512), dtype=torch.bfloat16)
+    kv = torch.empty((width, 512), dtype=torch.float8_e4m3fn)
+    return _attention_dsv41_pkg.dense_prefill(
+        q,
+        kv,
+        torch.arange(width, dtype=torch.int32).unsqueeze(0),
+        torch.tensor([width], dtype=torch.int32),
+        torch.empty((heads,), dtype=torch.float32),
+        512**-0.5,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
+
+
 def _attention_dsa_decode_fp8_dense_rank128_q4(
     dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> object:
@@ -6574,6 +6591,25 @@ _CASES = [
         _attention_dsv41_dense_prefill_short,
         id_suffix="width128",
     ),
+    # An E4M3 workspace takes the FP8-dot kernel at any width.
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "attention",
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_fp8_gfx950",
+        partial(_attention_dsv41_dense_prefill_e4m3, width=640, heads=64),
+        id_suffix="e4m3-width640-h64",
+    ),
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "attention",
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_fp8_gfx950",
+        partial(_attention_dsv41_dense_prefill_e4m3, width=133, heads=128),
+        id_suffix="e4m3-width133-h128",
+    ),
     _case(
         _is_cdna5,
         "cdna5",
@@ -8898,6 +8934,39 @@ def test_dsv41_index_topk_fp8_rows_select_triton(
         registry.clear_cache()
         case.invoke()
         assert calls == [case.expected]
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
+@pytest.mark.parametrize(
+    ("platform_fixture", "heads", "expected"),
+    [
+        ("mi350_platform", 64, True),
+        ("mi350_platform", 128, True),
+        ("mi350_platform", 32, False),
+        ("mi450_platform", 64, False),
+        ("h100_platform", 64, False),
+        ("b200_platform", 128, False),
+    ],
+)
+def test_dsv41_e4m3_prefill_workspace_needs_a_registered_kernel(
+    platform_fixture, heads, expected, request
+):
+    """The runtime gathers an E4M3 prefill workspace only where a kernel
+    takes it: gfx950 at 64 or 128 heads."""
+    registry = KernelRegistry.get()
+    if (
+        expected
+        and registry.get_by_name("gluon_dsv41_dense_prefill_fp8_gfx950") is None
+    ):
+        pytest.skip("the AMD kernel package registers the FP8 prefill kernel")
+    platform = request.getfixturevalue(platform_fixture)
+    host_platform = Platform.get()
+    try:
+        Platform.override(platform)
+        registry.clear_cache()
+        assert _attention_dsv41_pkg.supports_e4m3_prefill_workspace(heads) is expected
     finally:
         Platform.override(host_platform)
         registry.clear_cache()

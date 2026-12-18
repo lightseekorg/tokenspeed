@@ -106,6 +106,66 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s2k-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "100000:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s2k-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "100000:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s2k-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "100000:2048",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.dsv41_cache_gather/s2k-csa2-fp8",
       "comparison_epoch": 1,
       "definition": {
@@ -234,6 +294,66 @@
         "registration": "triton_dsv41_cache_gather",
         "cold_cache": true,
         "seed": 7302
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s8k-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "60000:4096,140000:4096",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s8k-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "60000:4096,140000:4096",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s8k-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "60000:4096,140000:4096",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
       },
       "policy": {
         "max_regression_relative": 0.05,
@@ -376,6 +496,66 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s32k-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "90000:8192,150000:8192,70000:4096,130000:4096,50000:2048,100000:2048,140000:2048,180000:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s32k-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "90000:8192,150000:8192,70000:4096,130000:4096,50000:2048,100000:2048,140000:2048,180000:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s32k-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "90000:8192,150000:8192,70000:4096,130000:4096,50000:2048,100000:2048,140000:2048,180000:2048",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.dsv41_cache_gather/s32k-csa2-fp8",
       "comparison_epoch": 1,
       "definition": {
@@ -456,6 +636,48 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s2k-csa2-shared-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "100000:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8",
+          "selection": "shared"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s2k-csa1-shared-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "100000:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8",
+          "selection": "shared"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.dsv41_dense_prefill/s8k-csa2-shared-bf16",
       "comparison_epoch": 1,
       "definition": {
@@ -496,6 +718,48 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s8k-csa2-shared-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "60000:4096,140000:4096",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8",
+          "selection": "shared"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s8k-csa1-shared-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "60000:4096,140000:4096",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8",
+          "selection": "shared"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.dsv41_dense_prefill/s32k-csa2-shared-bf16",
       "comparison_epoch": 1,
       "definition": {
@@ -527,6 +791,48 @@
           "selection": "shared"
         },
         "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s32k-csa2-shared-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "90000:8192,150000:8192,70000:4096,130000:4096,50000:2048,100000:2048,140000:2048,180000:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8",
+          "selection": "shared"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/s32k-csa1-shared-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "90000:8192,150000:8192,70000:4096,130000:4096,50000:2048,100000:2048,140000:2048,180000:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8",
+          "selection": "shared"
+        },
+        "registration": "gluon_dsv41_dense_prefill_fp8_gfx950",
         "cold_cache": true,
         "seed": 7301
       },
