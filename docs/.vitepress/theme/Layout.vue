@@ -9,7 +9,7 @@ type Crumb = { text: string; link?: string };
 const { theme, page } = useData();
 
 function normalize(link: string) {
-  return link.replace(/(\.md|\.html)$/, "").replace(/\/index$/, "/").replace(/^\/?/, "/");
+  return `/${link}`.replace(/^\/+/, "/").replace(/(\.md|\.html)$/, "").replace(/\/index$/, "/");
 }
 
 function firstLink(item: SidebarItem): string | undefined {
