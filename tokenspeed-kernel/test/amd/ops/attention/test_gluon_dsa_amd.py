@@ -628,7 +628,7 @@ def test_dsa_prefill_topk_fp8_glm52_cases(case: _TopKPrefillCase) -> None:
         page_size,
     )
 
-    workspace_indices, topk_lens = gluon_dsa_prefill_topk_fp8(
+    positions, topk_lens = gluon_dsa_prefill_topk_fp8(
         q,
         weights,
         kv_workspace_slots,
@@ -653,7 +653,7 @@ def test_dsa_prefill_topk_fp8_glm52_cases(case: _TopKPrefillCase) -> None:
     )
 
     _assert_topk_matches(
-        workspace_indices,
+        positions,
         topk_lens,
         expected_indices,
         expected_lens,
@@ -779,7 +779,7 @@ def test_dsa_prefill_topk_fp8_accepts_glm52_bf16_split_weights() -> None:
         page_size,
     )
 
-    workspace_indices, topk_lens = gluon_dsa_prefill_topk_fp8(
+    positions, topk_lens = gluon_dsa_prefill_topk_fp8(
         q,
         weights,
         workspace,
@@ -804,7 +804,7 @@ def test_dsa_prefill_topk_fp8_accepts_glm52_bf16_split_weights() -> None:
     )
 
     _assert_topk_matches(
-        workspace_indices,
+        positions,
         topk_lens,
         expected_indices,
         expected_lens,
@@ -842,6 +842,7 @@ def test_dsa_prefill_topk_keeps_late_values_above_threshold() -> None:
         topk=topk,
         out=out,
         lens_out=lens_out,
+        emit_positions=True,
     )
 
     selected_set = set(out[0].cpu().tolist())
@@ -879,6 +880,7 @@ def test_dsa_prefill_topk_selects_largest_values_on_ragged_rows(cols: int) -> No
         topk=topk,
         out=out,
         lens_out=lens_out,
+        emit_positions=True,
     )
 
     torch.testing.assert_close(
@@ -888,10 +890,10 @@ def test_dsa_prefill_topk_selects_largest_values_on_ragged_rows(cols: int) -> No
         start, end = int(row_starts[row]), int(row_ends[row])
         selected = out[row].long()
         assert torch.unique(selected).numel() == topk
-        assert ((selected >= start) & (selected < end)).all()
+        assert ((selected >= 0) & (selected < end - start)).all()
         expected = torch.topk(logits[row, start:end], topk).values
         torch.testing.assert_close(
-            torch.sort(logits[row, selected], descending=True).values,
+            torch.sort(logits[row, start + selected], descending=True).values,
             expected,
             rtol=0.0,
             atol=0.0,
@@ -914,10 +916,10 @@ def _check_prefill_topk_selection(
         start = int(row_starts[row])
         selected = out[row, : min(length, topk)].long()
         assert torch.unique(selected).numel() == selected.numel()
-        assert ((selected >= start) & (selected < start + length)).all()
+        assert ((selected >= 0) & (selected < length)).all()
         assert (out[row, min(length, topk) :] == -1).all()
         torch.testing.assert_close(
-            torch.sort(logits[row, selected], descending=True).values,
+            torch.sort(logits[row, start + selected], descending=True).values,
             torch.topk(logits[row, start : start + length], min(length, topk)).values,
             rtol=0.0,
             atol=0.0,
@@ -975,6 +977,7 @@ def test_dsa_prefill_sampled_topk_selects_largest_values_on_ragged_rows(
         topk=topk,
         out=out,
         lens_out=lens_out,
+        emit_positions=True,
         compile_only=False,
     )
 
@@ -1016,6 +1019,7 @@ def test_dsa_prefill_sampled_topk_falls_back_when_the_sample_misjudges_the_row(
         topk=topk,
         out=out,
         lens_out=lens_out,
+        emit_positions=True,
         compile_only=False,
     )
 
@@ -1043,6 +1047,7 @@ def test_dsa_prefill_topk_warmup_covers_the_sampled_kernel() -> None:
             topk=topk,
             out=out,
             lens_out=lens_out,
+            emit_positions=True,
             warm_variants=warm_variants,
         )
         _check_prefill_topk_selection(
@@ -1088,13 +1093,14 @@ def test_dsa_prefill_topk_reuses_its_kernels_across_row_tiles() -> None:
             topk=topk,
             out=out[offset:],
             lens_out=lens_out[offset:],
+            emit_positions=True,
             warm_variants=warm_variants,
         )
         assert (lens_out[offset:] == topk).all()
         for row in range(rows):
             start = int(row_starts[offset + row])
             end = int(row_ends[offset + row])
-            expected = torch.topk(logits[row, start:end], topk).indices + start
+            expected = torch.topk(logits[row, start:end], topk).indices
             assert torch.equal(
                 torch.sort(out[offset + row].long()).values,
                 torch.sort(expected).values,
@@ -1165,6 +1171,7 @@ def test_dsa_decode_topk_keeps_late_values_above_threshold() -> None:
         topk=topk,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
     selected_set = set(out[0].cpu().tolist())
@@ -1217,6 +1224,7 @@ def test_dsa_decode_topk_orders_keys_sharing_the_threshold_prefix(
         topk=topk,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
     selected = out[0].long()
@@ -1301,6 +1309,7 @@ def test_dsa_decode_topk_selects_largest_values_on_ragged_rows(
             q_len_per_req=q_len_per_req,
             out=out,
             lens_out=lens_out,
+            emit_positions=False,
         )
         torch.testing.assert_close(
             lens_out.cpu(),
@@ -1475,6 +1484,7 @@ def test_dsa_decode_topk_multi_cta_selects_the_one_block_set(
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
     selections = _check_decode_topk_selection(
         logits, row_lens, out, lens_out, logical_page, q_len_per_req, page_size, topk
@@ -1553,6 +1563,7 @@ def test_dsa_decode_topk_multi_cta_selects_the_exact_set_of_verify_rows() -> Non
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
     selections = _check_decode_topk_selection(
         logits,
@@ -1603,6 +1614,7 @@ def test_dsa_decode_topk_multi_cta_reuses_its_kernels_across_batches() -> None:
                 q_len_per_req=4,
                 out=out,
                 lens_out=lens_out,
+                emit_positions=False,
             )
             _check_decode_topk_selection(
                 logits,
@@ -1789,6 +1801,7 @@ def test_dsa_decode_topk_short_logits_select_largest_values(
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
     _check_decode_topk_selection(
         logits,
@@ -2014,7 +2027,7 @@ def test_dsa_prefill_topk_gluon_long_row_uses_radix_path() -> None:
     row_starts = torch.tensor([0], device=device, dtype=torch.int32)
     row_ends = torch.tensor([seq_len], device=device, dtype=torch.int32)
 
-    workspace_indices, topk_lens = gluon_dsa_prefill_topk_fp8(
+    positions, topk_lens = gluon_dsa_prefill_topk_fp8(
         q,
         weights,
         kv_workspace_slots,
@@ -2029,7 +2042,7 @@ def test_dsa_prefill_topk_gluon_long_row_uses_radix_path() -> None:
     expected = torch.arange(topk, device=device, dtype=torch.int32)
     torch.testing.assert_close(topk_lens.cpu(), torch.tensor([topk], dtype=torch.int32))
     torch.testing.assert_close(
-        torch.sort(workspace_indices[0]).values.cpu(),
+        torch.sort(positions[0]).values.cpu(),
         expected.cpu(),
     )
 

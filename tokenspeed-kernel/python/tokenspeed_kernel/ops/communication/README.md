@@ -21,12 +21,21 @@ rank. Each uses channel 0 of its own buffer's signal pad for its barrier.
 
 ## Token all-gather and reduce-scatter
 
-The NVIDIA Triton token all-gather launches eight CTAs per rank, including
-ranks with zero rows. Reduce-scatter scales from four to 32 CTAs using the
-largest rank's row count. Both collectives need matching grids across ranks
-because each CTA synchronizes with its peers by block index.
-With PDL enabled, both wait for the producer and trigger dependents before
-the entry barrier. Consumers must wait before reading the collective's output.
+The NVIDIA token all-gather multicasts into three rotating buffers. Each CTA
+copies its stripe into the caller's output and resets the consumed words.
+The fused Add3 gather polls each word for arrival. A plain gather can carry
+any bit pattern, so it waits for all writers before reading. Both signal
+progress even on ranks with no rows. The next signal acknowledges the
+previous copy, so reuse needs no layer index or caller lifetime tracking.
+
+In Kimi attention DP, the shared down projection writes directly into the
+TP group's reduce-scatter buffer in both eager execution and CUDA graphs.
+Routed experts communicate on a separate EP group. Eager execution and
+serial graphs combine Add3 with the routed up projection. When a graph
+overlaps that projection with reduce-scatter, the gather performs Add3 in
+FP32 and rounds once to BF16 before multicast. With PDL, the fused gather
+and reduce-scatter trigger dependents at entry. The ordinary gather
+completes before consumers that preload its result.
 
 ## Plain all-reduce through FlashInfer BT
 

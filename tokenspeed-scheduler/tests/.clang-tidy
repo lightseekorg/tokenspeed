@@ -1,0 +1,10 @@
+---
+InheritParentConfig: true
+# Test setup loops often push a few fixtures without reserve(), and many tests
+# pass ExecutionEvent via Scheduler::Advance(std::move(event)) into a const&.
+# Keep both checks active for production code in csrc/ and bindings/.
+Checks: >-
+  -performance-inefficient-vector-operation
+CheckOptions:
+  performance-move-const-arg.CheckMoveToConstRef: false
+...

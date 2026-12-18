@@ -93,9 +93,6 @@ pub struct LogprobServability {
     pub pipeline_parallel: bool,
     /// The engine is one role of a disaggregated deployment.
     pub disaggregated: bool,
-    /// LM-head TP under attention DP: the prompt-logprob chunk loop would
-    /// run the logits exchange a per-rank number of times.
-    pub lm_head_tp_under_dp: bool,
     /// This engine runs the prompt rows (not the PD decode role).
     pub computes_prompt_logprobs: bool,
 }
@@ -194,6 +191,8 @@ pub struct Admission {
     /// Its multimodal inputs, for the data plane, which owns the feature
     /// records: the wire frames of a generate request carrying only them.
     pub multimodal: Option<Vec<bytes::Bytes>>,
+    /// Producer handoff owned by the frontend rank until all readers attach.
+    pub image_shm: Option<std::sync::Arc<crate::image_shm::ImageClaim>>,
     /// EPD: the items whose embeddings an encode node computes (an item
     /// names its encode handshake), which must land before it is scheduled.
     pub embeddings: Vec<EmbeddingItem>,
@@ -412,13 +411,6 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
                 .and_then(|session| session.id.as_ref())
                 .map(|id| format!("Invalid request: session id {id} does not exist"))
         })
-        .or_else(|| {
-            (state.wants_input_logprobs() && limits.logprobs.lm_head_tp_under_dp).then(|| {
-                "Invalid request: prompt logprobs (logprob_start_len) are not available \
-                 with --lm-head-tp-size > 1 under attention DP"
-                    .to_owned()
-            })
-        })
         .or_else(|| too_many_stop_token_ids(&state, &params))
         .or_else(|| {
             (limits.requires_bootstrap && bootstrap.is_none()).then(|| {
@@ -470,6 +462,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         sampling_params: params,
         bootstrap,
         multimodal,
+        image_shm: None,
         embeddings: embeddings.unwrap_or_default(),
         constraint,
     })))
@@ -857,7 +850,6 @@ mod tests {
                 blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
         }
@@ -1478,17 +1470,11 @@ mod tests {
             refused_message(admit(prompt("e", vec![1, 2]), &narrowing).unwrap())
                 .contains("narrows its prefill rows")
         );
-        let lm_head_tp = IngressLimits {
-            logprobs: LogprobServability {
-                lm_head_tp_under_dp: true,
-                ..limits.logprobs.clone()
-            },
-            ..limits.clone()
-        };
-        assert!(
-            refused_message(admit(prompt("f", vec![1, 2]), &lm_head_tp).unwrap())
-                .contains("--lm-head-tp-size")
-        );
+        // Layout-specific prompt chunk coordination belongs to the data plane.
+        assert!(matches!(
+            admit(prompt("f", vec![1, 2]), &limits).unwrap(),
+            Admitted::Run(_)
+        ));
     }
 
     #[test]

@@ -15,8 +15,8 @@ top-p 1, min-p 0, and no penalties. The runner supplies no sampling seed or
 request ID; `generate_request` creates a fresh ID for each request.
 
 The native Engine's common `sample_with_diagnostics` boundary computes the
-cumulative diagnostic for all sampling backends, including the FlashInfer and
-Triton families. After the common NaN audit and grammar-bitmask wait, it copies
+cumulative diagnostic for every sampling backend that supports it, including
+the FlashInfer and Triton families. After the common NaN audit and grammar-bitmask wait, it copies
 target score logits and applies the grammar mask in packed output order.
 It then calls the backend's existing sampling path and scores its final,
 TP-agreed tokens, after a drafter's rewrite of its verify outputs. Backends
@@ -25,7 +25,7 @@ logprob algorithms remain unchanged. A backend only declares
 `_SUPPORTS_OUTPUT_CUMULATIVE_PROBS` once `sample()` and `verify()` return one
 token per score row and write aligned `next_token_logprobs` on every route;
 the engine refuses the diagnostic at startup for a backend that does not
-(every in-tree backend does). Direct backend calls and HTTP frontend
+(of the in-tree backends, only Sonic does not). Direct backend calls and HTTP frontend
 transport are outside this Engine-only boundary.
 
 Chain speculative verification is supported. Every
@@ -261,6 +261,8 @@ configuration (`--engine-config`, `--num-engines`, `--routing`, and
 `--startup-timeout`): otherwise the run is invalid before it submits anything.
 
 ## Results and limits
+
+The following sections describe the output of a run and how to interpret it.
 
 ### Output artifacts
 

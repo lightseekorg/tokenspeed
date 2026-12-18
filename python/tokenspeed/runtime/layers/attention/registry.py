@@ -102,6 +102,7 @@ from tokenspeed.runtime.layers.attention.utils import (
     profile_available_cache_memory_bytes,
     reserve_cache_budget,
 )
+from tokenspeed.runtime.pd.host_peer import cache_arena_pool
 
 logger = logging.getLogger(__name__)
 
@@ -1661,6 +1662,12 @@ def create_attn_components(
         device=config.device,
         enable_memory_saver=enable_memory_saver,
         backup_device_kv=server_args.backup_device_kv,
+        device_pool=cache_arena_pool(
+            disaggregation_mode=server_args.disaggregation_mode,
+            ib_device=server_args.disaggregation_ib_device,
+            enable_memory_saver=enable_memory_saver,
+            device=config.device,
+        ),
     )
     backend, pool = _create_target_components(
         backend=reuse_target_backend,

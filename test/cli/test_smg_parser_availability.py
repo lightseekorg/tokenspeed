@@ -20,23 +20,36 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
-
 import pytest
 
 pytest.importorskip("smg")
+from smg.launch_router import parse_router_args  # noqa: E402
+
+from tokenspeed.cli.serve_smg import (  # noqa: E402
+    _args_with_default_model_parsers,
+    _gateway_args_with_defaults,
+    _smg_parser_args,
+)
 
 
-def test_smg_exposes_deepseek_v41_parsers():
-    proc = subprocess.run(
-        [sys.executable, "-m", "smg", "launch", "--help"],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+def test_smg_accepts_deepseek_parser_names():
+    args = ["--model", "DeepSeek-V4.1"]
+    engine, gateway = _args_with_default_model_parsers(args, args)
+    gateway = _gateway_args_with_defaults(gateway, attn_dp_size=1)
+    parsed = parse_router_args(_smg_parser_args(gateway))
 
-    # serve_smg selects deepseek_v41; the V4.1 GB300 CI gateway uses deepseek_v31.
-    assert "deepseek_v31" in proc.stdout
-    assert "deepseek_v41" in proc.stdout
+    assert "deepseek_v41" in engine
+    assert parsed.reasoning_parser == parsed.tool_call_parser == "deepseek_v4.1"
+    assert parsed.policy == "passthrough"
+
+    # Existing launches can explicitly name Symphony and the V3.1 format.
+    explicit = [
+        "--parser",
+        "symphony",
+        "--reasoning-parser",
+        "deepseek_v31",
+        "--tool-call-parser",
+        "deepseek_v31",
+    ]
+    parsed = parse_router_args(_smg_parser_args(explicit))
+    assert parsed.reasoning_parser == parsed.tool_call_parser == "deepseek_v3.1"

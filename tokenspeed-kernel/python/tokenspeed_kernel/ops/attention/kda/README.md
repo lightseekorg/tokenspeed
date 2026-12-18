@@ -120,13 +120,15 @@ views that meet alignment), `resolve_kda_batched_retained_commit` dispatches to
 a single-launch CuTe DSL fast path (`_cute_dsl/retained_fold.py`) using
 `cdiv(batch, 128)` publisher CTAs plus `layers x heads` four-warp end CTAs
 (compiled with `min_blocks_per_mp` launch-bounds hint 6 for
-`history_capacity <= 16` and 4 for `17..32`). Each end CTA scans 128-row chunks
-using a hardware CTA OR reduction (`bar.red.or`) to skip chunks with no ended
-requests without stopping later chunk scans, collects per-warp ballots only for
-non-empty chunks, stages `(u, k, d)` once per valid ended row and head in shared
-memory, and folds ended rows in record order with per-thread 4x4 register
-subtiles and explicit FP32 FMAs, casting to the state dtype only on the final
-store. Other NVIDIA geometries, unaligned or
+`history_capacity <= 16` on BF16 or `<= 24` on FP32, and 4 otherwise). Each end
+CTA scans 128-row chunks using a hardware CTA OR reduction (`bar.red.or`) to
+skip chunks with no ended requests without stopping later chunk scans, collects
+per-warp ballots only for non-empty chunks, and folds ended rows with
+per-thread 4x4 register subtiles and explicit FP32 FMAs: BF16 state stages
+`(u, k, d)` and preserves exact chronological recurrence, while FP32 state
+stages `u` plus backward-suffix-factored `k_tilde` and cumulative decay `P` in
+`(2 * capacity + 1) * 512 B` of shared memory (`S_out = fma(S0, P, sum u *
+k_tilde)`), overlapping `S0` loads with accumulation. Other NVIDIA geometries, unaligned or
 non-unit-last-stride records, and unsupported architectures fall back to the
 Triton kernel (`layers x min(heads, 16)` end programs backed by the shared 2D
 tiled helper `retained_fold_state_tile`, also accumulating in FP32 in record
@@ -190,9 +192,14 @@ grid-limit, and 16-byte-aligned unit-last-stride record eligibility rules
 (including outer-strided records whose base and outer strides are 16-byte
 aligned), the launch dispatches to the single-launch CuTe DSL fast path on a
 `[batch, splits, layers]` grid (4 warps per CTA, compiled with
-`min_blocks_per_mp` launch-bounds hint 8 for `history_capacity <= 16` and 4 for
-`17..32`, reusing the occupancy-based head `splits` policy). It shares the same per-thread 4x4 register-subtile FP32
-FMA fold core (accumulating in record order and casting on the final store),
+`min_blocks_per_mp` launch-bounds hint 8 for `history_capacity <= 16`, 7 for
+FP32 `17..24`, and 4 otherwise, tightening NVIDIA CuTe DSL head `splits` to
+drop redundant tail CTAs without raising max heads per CTA while leaving Triton
+fallback scheduling unchanged). It shares the same per-thread 4x4
+register-subtile FP32 FMA fold core (exact chronological evaluation for BF16;
+for FP32 state with KDA decays in `[0, 1]`, pure-FP32 backward-suffix factored
+evaluation with reassociated FP32 rounding order and overlapped `S0` loads on
+aligned vector state),
 performs raw-bit page moves whenever `fold_count == 0`, and skips descriptor
 page-count and query-boundary reads on seeded, in-place, non-overflowing rows
 (source and live page indices are still read). Other geometries, unaligned or

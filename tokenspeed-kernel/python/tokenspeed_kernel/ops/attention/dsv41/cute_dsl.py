@@ -26,12 +26,13 @@ the candidate pool during a Reindex pass.
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import CapabilityRequirement, Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 __all__ = [
     "cute_dsl_dsa_index_pack",
+    "cute_dsl_dsa_quantize_index_query_mxfp4",
     "sparse_index_scores",
     "sparse_index_scores_supported",
 ]
@@ -39,6 +40,53 @@ __all__ = [
 _BLOCKS_PER_TILE = 16
 _SUPPORTED = None
 _COMPILED = {}
+
+
+@register_kernel(
+    "attention",
+    "dsa_quantize_index_query_mxfp4",
+    name="cute_dsl_dsa_quantize_index_query_mxfp4",
+    solution="cute_dsl",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0), vendors=frozenset({"nvidia"})
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={
+        "inputs_aligned": frozenset({True}),
+        "weights_dtype": frozenset({None, torch.bfloat16, torch.float32}),
+    },
+    availability=lambda: has_optional_package("cutlass"),
+    priority=Priority.PERFORMANT,
+)
+def cute_dsl_dsa_quantize_index_query_mxfp4(
+    q, *, query_weights, weights_out, softmax_scale
+):
+    """Pack MXFP4 query rows and optionally fold scoring weights in one launch."""
+    from tokenspeed_kernel.ops.attention.dsv41.triton import _validate_fold_weights
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.index import (
+        compile_index_query_pack,
+    )
+
+    tokens, heads, _ = q.shape
+    _, scale = _validate_fold_weights(
+        query_weights,
+        weights_out,
+        softmax_scale,
+        tokens=tokens,
+        heads=heads,
+        device=q.device,
+    )
+    codes = q.new_empty((tokens, heads, 64), dtype=torch.uint8)
+    scales = q.new_empty((tokens, heads), dtype=torch.int32)
+    if tokens and heads:
+        kernel = compile_index_query_pack(
+            heads,
+            query_weights.dtype if query_weights is not None else None,
+            weights_out.dtype if weights_out is not None else None,
+            pdl_enabled(),
+        )
+        kernel(q, query_weights, codes, scales, weights_out, scale)
+    return codes, scales
 
 
 @register_kernel(

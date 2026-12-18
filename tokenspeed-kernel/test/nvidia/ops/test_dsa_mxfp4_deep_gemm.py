@@ -505,6 +505,9 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
         logits_dtype=torch.bfloat16,
     )
     if mode == "prefill":
+        # Two requests share the workspace. Both number their keys from zero.
+        ends[: tokens // 2] -= slots // 2
+        starts[tokens // 2 :] = slots // 2
         reference = deep_gemm.fp8_fp4_mqa_logits(
             (query_values, query_scales),
             keys,
@@ -521,7 +524,7 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
             ends,
             index_k_cache=plane,
             q_scales=q_scales,
-            candidate_lens_cpu=ends.cpu(),
+            candidate_lens_cpu=(ends - starts).cpu(),
             max_logits_bytes=slots * 2 * 2,
             batch_invariant=False,
             slot_order="selection",
@@ -583,11 +586,12 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
             )
     assert reference.dtype == torch.bfloat16
     assert torch.all(counts == topk)
-    assert torch.all((selected >= 0) & (selected < ends[:, None]))
+    visible = (ends - starts)[:, None]
+    assert torch.all((selected >= 0) & (selected < visible))
     ordered = selected.sort(1).values
     assert torch.all(ordered[:, 1:] != ordered[:, :-1])
     reference = reference.masked_fill(
-        torch.arange(reference.shape[1], device="cuda")[None] >= ends[:, None],
+        torch.arange(reference.shape[1], device="cuda")[None] >= visible,
         -float("inf"),
     )
     if mode == "candidates":
@@ -840,6 +844,42 @@ def test_decode_caches_request_rows():
     assert r1 is not None and r2 is not None
     assert r1.data_ptr() == r2.data_ptr()
     assert r1.tolist() == [i // q_len for i in range(rows)]
+
+
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+def test_mxfp4_index_query_pack(weights_dtype):
+    """Query-only packers match the index-K codec for strided projections."""
+    from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_queries
+    from utils import assert_no_cute_compile
+
+    def check(tokens, padding):
+        q = torch.randn(tokens, 32 + padding, 128, device="cuda", dtype=torch.bfloat16)[
+            :, :32
+        ]
+        q[0, 0, :32] = 0
+        q[1, 0, :2] = torch.inf
+        q[0, 0, :8] = torch.tensor(
+            [-0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 6.0], device="cuda"
+        )
+        weights = torch.randn(
+            tokens, 32 + padding, device="cuda", dtype=torch.bfloat16
+        )[:, padding:]
+        expected = pack_index_queries(q)
+        bare = dsa_ops.dsa_quantize_index_query_mxfp4(q)
+        assert torch.equal(bare[0], expected[0])
+        assert torch.equal(bare[1], expected[1])
+        folded = torch.empty((tokens, 32), device="cuda", dtype=weights_dtype)
+        codes, scales = dsa_ops.dsa_quantize_index_query_mxfp4(
+            q, query_weights=weights, weights_out=folded, softmax_scale=_SCALE
+        )
+        assert torch.equal(codes, expected[0])
+        assert torch.equal(scales, expected[1])
+        assert torch.equal(folded, (weights.float() * _SCALE).to(weights_dtype))
+
+    check(1024, 0)
+    with assert_no_cute_compile():
+        check(2, 1)
+        check(1027, 3)
 
 
 @pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])

@@ -383,7 +383,10 @@ def test_startup_profile_restores_real_decode_metadata(fail_measurement):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_startup_profile_replays_the_requested_graph_capacity():
-    from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+    from tokenspeed.runtime.execution.forward_step import (
+        CapturedDecodeGraph,
+        ForwardStepRunner,
+    )
     from tokenspeed.runtime.sampling.backends.base import CUDA_GRAPH_VARIANT_DEFAULT
 
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
@@ -405,7 +408,9 @@ def test_startup_profile_replays_the_requested_graph_capacity():
             if capacity == 8
             else f"{CUDA_GRAPH_VARIANT_DEFAULT}:query6"
         )
-        runner.graphs[(variant, 2)] = graph
+        runner.graphs[(variant, 2)] = CapturedDecodeGraph(
+            graph, (result,), state_commit=None
+        )
     for capacity in [6, 8, 6]:
         graph = runner.decode_graph_for_profile(
             bs=2, query_tokens=capacity, variant=CUDA_GRAPH_VARIANT_DEFAULT

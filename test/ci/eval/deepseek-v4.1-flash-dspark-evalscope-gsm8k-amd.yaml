@@ -13,7 +13,7 @@ model_sources:
   - python/tokenspeed/runtime/models/deepseek_v41_vision.py
 runner:
   labels:
-    - amd-mi35x-4gpu-test
+    - amd-mi350-4gpu
 env:
   CI: "true"
 install:

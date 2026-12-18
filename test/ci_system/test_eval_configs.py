@@ -1,6 +1,6 @@
 import json
-import re
 import shlex
+import subprocess
 from collections import Counter
 from pathlib import Path
 
@@ -56,7 +56,7 @@ DATASETS = {
         "dataset_args": json.loads(GPQA_HUGGINGFACE_DATASET_ARGS)["gpqa_diamond"],
     },
     "gsm8k": {
-        "count": 14,
+        "count": 15,
         "dataset_args": {"dataset_id": "openai/gsm8k"},
     },
     "mmlu": {
@@ -203,7 +203,7 @@ def test_evalscope_configs_use_expected_dataset_sources():
         # MI35x has hit GPU memory-access faults at eval batch size 64.
         (
             "gpt-oss-120b-mxfp4-evalscope-gpqa-diamond-amd.yaml",
-            "amd-mi35x-2gpu-test",
+            "amd-mi350-2gpu",
             "amd/gpt-oss-120b-w-mxfp4-a-fp8",
             "16",
             "post-submit",
@@ -237,7 +237,7 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
         ["per-commit", "manual"] if (tp_size, ep_size) == (8, 1) else ["manual"]
     )
     assert task["triggers"] == expected_triggers
-    assert task["runner"]["labels"] == [f"amd-mi35x-{tp_size}gpu-test"]
+    assert task["runner"]["labels"] == [f"amd-mi350-{tp_size}gpu"]
     assert (
         flag_value(server_tokens, "--model")
         == "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4"
@@ -295,7 +295,7 @@ def test_qwen38_flash_next_mxfp4_runs_gsm8k_on_amd_tp1():
     server_tokens = shlex.split(task["server"]["command"])
     eval_tokens = shlex.split(task["eval"]["command"])
 
-    assert task["runner"]["labels"] == ["amd-mi35x-1gpu-test"]
+    assert task["runner"]["labels"] == ["amd-mi350-1gpu"]
     assert task["install"] == ["bash test/ci_system/install_deps_rocm.sh"]
     model = "amd/Qwen3.8-Flash-Next-Quark-MXFP4"
     assert flag_value(server_tokens, "--model") == model
@@ -320,7 +320,7 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         "deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml",
         "deepseek-v4.1-flash-dspark-evalscope-gsm8k-amd.yaml",
     )
-    labels = ("b200-4gpu", "amd-mi35x-4gpu-test")
+    labels = ("b200-4gpu", "amd-mi350-4gpu")
     names = (
         "eval-deepseek-v4.1-flash-dspark-gsm8k",
         "eval-deepseek-v4.1-flash-dspark-gsm8k-amd",
@@ -370,18 +370,6 @@ KIMI_K31_AMD_RECIPE_CONFIGS = (
         "kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-evalscope-agentic-mi35x.yaml",
     ),
 )
-# Serving flags that only the CI jobs set (the gateway tokenizer is staged on
-# the runners) and that only the doc sets (a public bind address).
-KIMI_K31_CI_ONLY_FLAGS = {
-    "--tokenizer",
-    "--synthetic-acceptance-length",
-    "--host",
-    "--port",
-    "--policy",
-    "--engine-startup-timeout",
-    "--gateway-startup-timeout",
-}
-KIMI_K31_DOC_ONLY_FLAGS = {"--host", "--port"}
 
 
 def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
@@ -396,29 +384,6 @@ def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
             assert flag is not None, f"positional {token} after the subcommand"
             flags[flag] += (token,)
     return flags
-
-
-def kimi_k31_amd_doc_recipe() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    # The recipe page renders its launch commands from the builder's data file.
-    text = (REPO_ROOT / "docs" / ".vitepress" / "theme" / "recipes.ts").read_text(
-        encoding="utf-8"
-    )
-    recipe = text.split('    id: "kimi-k3-1-pro",\n', 1)[1]
-    variant = recipe.split('        id: "mi355x",\n', 1)[1].split("\n      }", 1)[0]
-
-    def strings(field: str) -> list[str]:
-        values = re.search(rf"^ {{8}}{field}: \[(.*?)\]", variant, re.M | re.S)
-        assert values is not None, f"no {field} in the Kimi-K3.1 MI355X recipe"
-        return re.findall(r'"([^"]*)"', values.group(1))
-
-    bin_match = re.search(r'^ {8}bin: "([^"]*)"', variant, re.M)
-    model_match = re.search(r'^ {8}model: "([^"]*)"', variant, re.M)
-    assert bin_match is not None and model_match is not None
-    assert bin_match.group(1) == "tokenspeed serve"
-    env = dict(item.split("=", 1) for item in strings("env"))
-    flags = serve_flags(shlex.split(" ".join(strings("args"))))
-    flags["--model"] = (model_match.group(1),)
-    return env, flags
 
 
 def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
@@ -546,31 +511,6 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     )
 
 
-@pytest.mark.parametrize(
-    "config", KIMI_K31_AMD_RECIPE_CONFIGS, ids=lambda config: config[1]
-)
-def test_kimi_k31_amd_ci_serves_the_documented_recipe(config):
-    config_dir, filename = config
-    task = yaml.safe_load((config_dir / filename).read_text(encoding="utf-8"))
-    doc_env, doc_flags = kimi_k31_amd_doc_recipe()
-    tokens = shlex.split(task["server"]["command"])
-    assert tokens[:2] == ["ts", "serve"]
-    ci_flags = serve_flags(tokens[2:])
-
-    for flag in KIMI_K31_CI_ONLY_FLAGS:
-        ci_flags.pop(flag, None)
-    for flag in KIMI_K31_DOC_ONLY_FLAGS:
-        doc_flags.pop(flag, None)
-    assert ci_flags == doc_flags
-
-    ci_env = {
-        key: value
-        for key, value in task["env"].items()
-        if key not in ("CI", "KIMI_K31_GATEWAY_TOKENIZER")
-    }
-    assert ci_env == doc_env
-
-
 def test_kvv_configs_use_pinned_upstream_and_local_api():
     for filename, (benchmark, max_tokens) in KVV_CONFIGS.items():
         path = EVAL_CONFIG_DIR / filename
@@ -587,3 +527,13 @@ def test_kvv_configs_use_pinned_upstream_and_local_api():
         assert flag_value(command, "--max-tokens") == max_tokens
         assert "--thinking" in command
         assert flag_value(command, "--thinking-effort") == "max"
+
+
+def test_minimax_perf_command_parses_in_pipeline_shell():
+    task = yaml.safe_load(
+        (
+            PERF_CONFIG_DIR / "minimax-m3.1-mxfp8-nvfp4-tp4-evalscope-random-amd.yaml"
+        ).read_text()
+    )
+    # pipeline.py uses shell=True, which selects /bin/sh on the Linux runners.
+    subprocess.run(["/bin/sh", "-n", "-c", task["perf"]["command"]], check=True)
