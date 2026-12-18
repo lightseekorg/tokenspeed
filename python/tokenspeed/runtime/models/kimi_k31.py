@@ -52,6 +52,7 @@ from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl
 from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_dcp_records_workspace_bytes,
+    validate_prefill_throwaway_backend,
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat, LatentKVCache
@@ -438,6 +439,11 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         # Quantized index queries where the platform registers the plane's
         # scorers: mxfp4 over an mxfp4 plane (its only scorers), else FP8.
         index_k_format = global_server_args_dict["dsa_index_k_format"] or "fp8_scaled"
+        self.enable_prefill_throwaway = global_server_args_dict[
+            "enable_prefill_throwaway"
+        ]
+        if self.enable_prefill_throwaway:
+            validate_prefill_throwaway_backend()
         quantized = _scorers_take_quantized_index_queries(
             self.indexer, index_k_format, self.indexer_logits_dtype
         )

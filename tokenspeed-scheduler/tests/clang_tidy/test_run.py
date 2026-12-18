@@ -60,6 +60,12 @@ class SchedulerTidyRunnerTest(unittest.TestCase):
                 [p.name for p in runner.plugin_headers(root)],
                 ["common.h"],
             )
+            self.assertEqual(
+                runner.fixture_check_name(Path("widen_before_multiply_test.cpp")),
+                "tokenspeed-widen-before-multiply",
+            )
+            with self.assertRaises(ValueError):
+                runner.fixture_check_name(Path("ceil_div.cpp"))
 
     def test_build_stamp_tracks_sources_headers_and_toolchain(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

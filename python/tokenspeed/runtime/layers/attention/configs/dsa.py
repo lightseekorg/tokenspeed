@@ -197,8 +197,8 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
     its own sharded arm) on AMD GPUs, and on NVIDIA GPUs whose sparse prefill
     core declares ``row_shard`` (:func:`_dsa_prefill_core_shards_rows`), where
     the arm splits the rows over the group
-    (:func:`dsa_kvp_history_rows_sharded`); other NVIDIA cores and the Ascend
-    leaf keep their KVP prefill. A bitwise envelope keeps the sharded arm too:
+    (:func:`dsa_kvp_history_rows_sharded`). Selective top-k also needs
+    gathered keys when the core attends with local heads. A bitwise envelope keeps the sharded arm too:
     this one attends each row in one pass where the sharded arm merges
     per-owner partials, so it rounds differently."""
     if config.qcp_size > 1 or config.kvp_size == 1:
@@ -210,7 +210,10 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
     platform = current_platform()
     if platform.is_amd:
         return True
-    return platform.is_nvidia and _dsa_prefill_core_shards_rows(config)
+    return platform.is_nvidia and (
+        global_server_args_dict["enable_prefill_throwaway"]
+        or _dsa_prefill_core_shards_rows(config)
+    )
 
 
 def dsa_kvp_history_rows_sharded(config: AttnConfig) -> bool:

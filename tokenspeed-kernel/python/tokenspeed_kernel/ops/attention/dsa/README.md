@@ -33,6 +33,53 @@ the online softmax; unused entries remain `-1`.
 Portable Triton implementations remain the fallback for trait combinations
 without a matching native registration.
 
+## Kimi-K3.1-Pro selective prefill
+
+On SM100/103, `--enable-prefill-throwaway` selects the Kimi H32 prefill
+scorer when any query in the scoring batch sees at least 65,536 keys.
+The decision precedes TP row splitting and applies to the whole batch
+or gathered KVP history group. Each group gathers only its own slots.
+Row-sharded KVP retains the ordinary distributed scorer when gathering
+would exceed the history budget or the per-request workspace.
+Short batches and packed workspaces over
+1,048,576 keys keep the ordinary scorer. Each rank reuses a plan across
+layers for a given tile shape. The scorer returns request-relative positions
+with `-1` padding.
+
+CuTeDSL is the default. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use
+PrimsTS on the following 1,024-row tiles. All other tiles use CuTeDSL.
+
+| Index Q/K | Logits | PrimsTS KV capacity |
+| --- | --- | --- |
+| FP8 | FP32 | 64K through 256K |
+| MXFP4 | BF16 | 128K or above 256K |
+
+The [vendored prefill kernels](../../../thirdparty/flashinfer/throwaway_topk/_vendor/NOTICE)
+use the pinned FlashInfer package without local patches. Aligned full
+tiles bind live queries, scales, weights, causal bounds and output at launch.
+Only partial tiles and unaligned bounds need staging. Gathered K and its
+scales keep the same addresses across layers.
+
+Both MXFP4 backends use 2,048 samples and rank sigma 5. The candidate cap
+is 15 times top-k for 1,024 rows and 24 otherwise. FP8 with FP32 logits
+uses a factor of 8 for long tiles. The plan borrows frozen stream-local
+scratch for any tile whose entire candidate arena fits.
+Capture, a different stream, or insufficient capacity requires a private
+arena. The plan reacquires the same address before each reuse. It never
+grows the shared pool.
+
+FlashInfer accepts up to 1,048,576 contiguous keys. For 64K or more keys,
+FP8 with FP32 logits uses up to 1,024 queries per tile. MXFP4 with BF16
+logits uses up to 2,048 queries at 64K keys and 1,024 above 64K.
+Empty intervals pad partial tiles.
+Only live rows with too few candidates or an overflow require exact recovery.
+
+For diagnostics, set `TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR` and create
+an empty `collect` file there after startup. Each layer counts recovery
+rows per request across tiles and TP or KVP row shards. Four or more rows trigger
+a dump of that request’s Q/K, scales, weights and causal bounds. Keep
+diagnostics disabled for performance measurements.
+
 ## FlashInfer Prims-TS FP8 D576
 
 The default `flashinfer_prims` solution consumes native E4M3 queries and KV
@@ -440,8 +487,9 @@ a last wave of 8-row blocks on at least half the SMs unless the separate path
 needs several scoring launches. It ranks every candidate by score (no forced
 initial or local tokens) and breaks ties at the k-th score in launch order, so
 `batch_invariant` selections and forced selections stay on the separate
-scoring and top-k. The selection is exact up to ties at the k-th score to the
-24 bits of score the kernel ranks.
+scoring and top-k. The gated scan is exact up to ties in the 24-bit
+ranking code. Distinct FP32 scores can share the cutoff code. A tie alone
+does not trigger the FP32 rescan used for invalid counts or scratch overflow.
 
 DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
 On SM100 it flattens these lengths for the vendor API but repeats each
