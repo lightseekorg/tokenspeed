@@ -69,6 +69,9 @@ from tokenspeed.runtime.layers.quantization.utils import (
 from tokenspeed.runtime.model_loader.weight_utils import (
     default_weight_loader as _default_weight_loader,
 )
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin as _AuxCaptureCausalLMMixin,
+)
 from tokenspeed.runtime.models.base import BaseCausalLM as _BaseCausalLM
 from tokenspeed.runtime.models.base import BaseTransformerModel as _BaseTransformerModel
 from tokenspeed.runtime.models.base.decoder_layer import (
@@ -912,9 +915,8 @@ class _RuntimeLongcatModel(_BaseTransformerModel):
         )
 
 
-class LongcatFlashForCausalLM(_BaseCausalLM):
+class LongcatFlashForCausalLM(_AuxCaptureCausalLMMixin, _BaseCausalLM):
     model_cls = _RuntimeLongcatModel
-    supports_aux_capture = True
     # The MoE layers size their slots from the placement and route through
     # its tables; load_weights fills every placed replica.
     supports_expert_placement = True
