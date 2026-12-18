@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.residual import (
@@ -278,13 +280,19 @@ def test_wide_residual_write_preserves_fp32_retention_near_one(device):
     expected = _ref_write(streams, update, write_logit, retention_logit, 0.1)
     assert torch.equal(out, expected)
     assert not torch.equal(out, streams)
-    # NemoChonk init retention (~0.999 at retention_logit=4.6) must also match FP32 ref.
+    # NemoChonk init retention (~0.999 at retention_logit=4.6) rounds to 1.0 in
+    # BF16. With U = -1024 and write scale 1, FP32 retention leaves about -1.02
+    # where retention rounded to BF16 first would leave exactly 0.
     retention_logit_init = torch.full((3,), 4.6, dtype=torch.float32, device=device)
+    update_init = torch.full((4, 256), -1024.0, dtype=torch.bfloat16, device=device)
     out_init = wide_residual_write(
-        streams, update, write_logit, retention_logit_init, 0.1
+        streams, update_init, write_logit, retention_logit_init, 0.1
     )
-    expected_init = _ref_write(streams, update, write_logit, retention_logit_init, 0.1)
+    expected_init = _ref_write(
+        streams, update_init, write_logit, retention_logit_init, 0.1
+    )
     assert torch.equal(out_init, expected_init)
+    assert torch.all(out_init.float() < -1.0)
 
 
 @pytest.mark.parametrize("num_tokens", [0, 1, 7, 17, 64, 513])
@@ -472,6 +480,10 @@ def test_validation_errors(device):
         wide_residual_read(streams, read_logit1, norm_weight=norm_weight1, eps=0.0)
     with pytest.raises(ValueError, match="max_forget"):
         wide_residual_write(streams, update, write_logit, retention_logit, -0.1)
+    with pytest.raises(ValueError, match="max_forget"):
+        wide_residual_write(streams, update, write_logit, retention_logit, 1.5)
+    with pytest.raises(ValueError, match="max_forget"):
+        wide_residual_write(streams, update, write_logit, retention_logit, math.nan)
     with pytest.raises(ValueError, match="read_logit2"):
         wide_residual_write_read(
             streams,
