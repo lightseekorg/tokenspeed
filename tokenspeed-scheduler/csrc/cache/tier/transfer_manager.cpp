@@ -22,12 +22,14 @@
 
 #include <algorithm>
 #include <iterator>
+#include <memory_resource>
 #include <numeric>
 #include <unordered_set>
 #include <utility>
 
 #include <spdlog/spdlog.h>
 
+#include "cache/coordinator/flat_hash_map.h"
 #include "core/profile_span.h"
 #include "utils.h"
 
@@ -308,9 +310,11 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     // A segment publishes at the last ACK it waits for, in drain order,
     // less the members that became dead meanwhile.
     WriteBackStats& eviction_stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kEviction)];
-    for (auto segment = in_flight_segments_.begin(); segment != in_flight_segments_.end();) {
+    auto pending = in_flight_segments_.begin();
+    for (auto segment = pending; segment != in_flight_segments_.end(); ++segment) {
         if (!std::ranges::all_of(segment->stores, &StoreWait::Landed)) {
-            ++segment;
+            if (pending != segment) *pending = std::move(*segment);
+            ++pending;
             continue;
         }
         const std::size_t num_members = segment->segment.members.size();
@@ -319,8 +323,8 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
         eviction_stats.cancelled += num_members - settled.size();
         published.insert(published.end(), std::make_move_iterator(settled.begin()),
                          std::make_move_iterator(settled.end()));
-        segment = in_flight_segments_.erase(segment);
     }
+    in_flight_segments_.erase(pending, in_flight_segments_.end());
     return published;
 }
 
@@ -330,6 +334,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
         return std::nullopt;
     }
     ProfileSpan profile_span{"TierTransferManager::StartEvictionStores"};
+    std::pmr::monotonic_buffer_resource scratch;
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kEviction)];
     // The newest Device access first, recording order among equals: the
     // placement drops whole segments from the back, the oldest first.
@@ -345,7 +350,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
     // The row copying each key. A key recorded twice is copied once: the
     // segments recording it were merged (TakeEvictedSegments), and its later
     // members share that row's block.
-    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> row_of_key;
+    FlatHashMap<const CacheKey*, std::size_t> row_of_key{&scratch};
     for (std::size_t s = 0; s < segments.size(); ++s) {
         const std::size_t first_row = member_of_row.size();
         for (std::size_t m = 0; m < segments[s].members.size(); ++m) {
@@ -363,7 +368,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
                 }
                 continue;
             }
-            if (!row_of_key.try_emplace(member.key, member_of_row.size()).second) {
+            if (!row_of_key.TryEmplace(&member.pending.key(), member_of_row.size()).second) {
                 continue;  // a key's later member, counted with its segment below
             }
             member_of_row.push_back(m);
@@ -387,6 +392,8 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
     std::shared_ptr<const StoreInFlight> in_flight;
     std::vector<CacheTransfer> transfers;
     std::vector<StoreTicket> tickets;
+    transfers.reserve(host_allocation.stats.allocated);
+    tickets.reserve(host_allocation.stats.allocated);
     const auto copy = [&](CacheEvictor::EvictedBlock& member, CacheBlockRef destination) {
         const auto& allocator = coordinator_.Allocator(static_cast<std::int32_t>(member.key.group_id));
         FatalCheck(allocator.BucketOf(member.device_location) == allocator.BucketOf(destination->Location()),
@@ -432,10 +439,11 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
         // A key's later members share the block its row was placed in.
         for (CacheEvictor::EvictedBlock& member : segments[s].members) {
             if (!member.host_block) {
-                const std::size_t row = row_of_key.at(member.key);
-                _assert(row >= row_range.first_row && row < row_range.past_end_row,
+                const std::size_t* row = row_of_key.Find(&member.pending.key());
+                _assert(row != nullptr, "a repeated store key has a placement row");
+                _assert(*row >= row_range.first_row && *row < row_range.past_end_row,
                         "the segments recording a key are merged into one");
-                member.host_block = segments[s].members[member_of_row[row]].host_block;
+                member.host_block = segments[s].members[member_of_row[*row]].host_block;
                 ++stats.in_flight;  // queued twice in this drain
             }
         }
@@ -526,7 +534,11 @@ std::vector<std::unordered_set<std::int32_t>> TierTransferManager::LoadBackDesti
 }
 
 TierTransferManager::InFlightHostBlocks TierTransferManager::inFlightHostBlocks() const {
+    if (write_backs_.empty()) return {};
     InFlightHostBlocks by_key;
+    std::size_t tickets = 0;
+    for (const auto& [op_id, write_back] : write_backs_) tickets += write_back.tickets.size();
+    by_key.reserve(tickets);
     for (const auto& [op_id, write_back] : write_backs_) {
         for (const StoreTicket& ticket : write_back.tickets) {
             // Every drain dedupes against in-flight keys (StartPendingStores

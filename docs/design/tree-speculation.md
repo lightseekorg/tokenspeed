@@ -246,49 +246,15 @@ lanes and nodes are always fully written.
 
 ### Sampled verify keys noise by position
 
-The `triton` sampling backend draws a verify row's target token by Gumbel-max
-keyed by `(seed, position)`. For a tree the key is the position predicted by the node
-(`vc + depth + 1`, with `vc` the pre-forward input frontier), never its row: each node row samples with its request's
-parameters and its offset advanced by its depth, so the token accepted at every
-position is the one plain decoding samples there. Acceptance is the greedy tree
-walk over those draws, accepting a child when it equals its parent's draw.
+FlashInfer and Triton compute the filtered target distribution at each
+node and use `TreeRejectionSampler` to walk the tree. Sampled siblings
+share the parent's recorded conditional distribution. A deterministic child
+is a point proposal. Greedy requests follow the canonical argmax path.
+Triton uses the same recursive rule for top-p-only and mixed batches.
 
-The flashinfer backend instead accepts every tree by recursive rejection
-sampling (`TreeRejectionSampler`), against the draft q that drew a sampled
-node's children (`RuntimeStates.future_draft_q`), exact in distribution rather
-than the plain-decoding draw.
-
-The Triton backend does the same for a sampled tree (`tree.draft_q` set) on the
-routes with an exact filtered distribution
-(no filter, finite top-k with any top-p): each backend computes its own target
-p' (the distribution it samples plain rows from) and hands it to the shared
-sampler.
-
-Its uniforms are keyed by position too, salted apart from the plain stream: a
-node at depth `d` takes lane `i` (its node index) of row
-`max(d - 1, 0)`, the bonus lane `N` of row 0, and the next round's offsets
-start past every row consulted. The same backend's dense chain rule (the step
-drafters' recorded `draft_probs`) keys its accept coin on lane 0 and its
-residual draw on lane 1 of the verified row.
-The Triton backend's chain verify (DFLASH with a DFlash2 draft under
-`--enable-speculative-sampling`) gives up the plain-decoding draw the same way
-for rows that carry a recorded q (`future_draft_q`, chain layout: node `i`
-reads slot `i - 1`): it accepts by rejection sampling against the filtered
-target and resamples from the residual, so the accepted token is an exact
-sample from the same distribution but not the token plain decoding draws there.
-Its random streams stay disjoint: the residual and bonus draws reuse the plain
-stream's position keys, while the walk's draft noise and the accept coins
-use their own salted offsets. Greedy rows, rows without a q (slot `-1`) and
-routes without an exact filtered distribution (top-p only, mixed batches)
-keep the plain-decoding draw.
-
-The `sonic` backend draws every node row the way its `sample` draws
-(`sonic.tree_targets`): Philox noise keyed by the request's offset and the
-node's depth, and penalties counting the tokens of the node's path on top of
-the request's decode counts. The same walk accepts the child holding its
-parent's draw, and the emitted tokens then join the decode counts. Like
-`triton` it reads no draft q, so the tokens it emits are exact samples of the
-target for any tree, and a sampled node is accepted at its target probability.
+The tree's topology and per-parent proposal tables are local to a request
+slot. A linear PD frame cannot represent them. Sonic exposes sampled node
+IDs without the target distributions needed for recursive rejection.
 
 Backends that can do none of these keep `supports_tree_verify = False` and the
 executor refuses tree drafting with them at startup.
@@ -296,7 +262,7 @@ executor refuses tree drafting with them at startup.
 ## Scope
 
 EAGLE3 and EAGLE-style MTP drafters (the `Eagle` drafter; the multi-depth `Mtp`
-drafter refuses trees at startup) and EAGLE4; `greedy`, `triton`, `flashinfer` and `sonic` sampling backends; the `trtllm`
+drafter refuses trees at startup) and EAGLE4; `greedy`, `triton` and `flashinfer` sampling backends; the `trtllm`
 attention backend, the `mha` backend with bf16 KV (or unit-scale FP8 E4M3 KV
 on gfx950, through the Gluon `tree_decode`), or `trtllm_mla` / `tokenspeed_mla` for MLA targets and drafts (no
 KV parallelism), with bf16 or FP8 E4M3 KV in full-history KV cache groups, alone or inside the

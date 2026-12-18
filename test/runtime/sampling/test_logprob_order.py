@@ -130,7 +130,6 @@ def test_flashinfer_backend_reports_blockwise_logprobs(monkeypatch, order, block
     backend = FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="per-request",
             logprob_order=order,
             enable_output_logprobs=True,

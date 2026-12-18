@@ -216,7 +216,7 @@ Engine wheels are released in three ways:
   fails the run unless `replace_nightly` replaces its wheels and refreshes
   their index hashes.
 * With a stable release. The **Biweekly release**
-  ([biweekly releases](../docs/guides/weekly-release.md)) bumps the engine's
+  ([biweekly releases](../docs/operations/weekly-release.md)) bumps the engine's
   base version through a version PR and publishes the engine wheels from
   `release/engine-<version>` to `lightseekorg/whl` and PyPI. TokenSpeed then
   pins `tokenspeed-engine==<version>`. A stable TokenSpeed release builds no

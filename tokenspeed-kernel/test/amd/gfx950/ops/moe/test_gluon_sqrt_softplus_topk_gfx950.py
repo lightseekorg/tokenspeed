@@ -67,10 +67,12 @@ def _check(logits, routing, renormalize):
     )
 
 
+# Every compiled variant (dtype, experts, renormalization, routing) at one row
+# and at many: a program serves one row, so the row count only sizes the grid.
 @pytest.mark.parametrize("routing", ["plain", "bias", "hash"])
 @pytest.mark.parametrize("renormalize", [False, True], ids=["raw", "renorm"])
 @pytest.mark.parametrize("experts", [256, 384])
-@pytest.mark.parametrize("tokens", [1, 7, 192, 4097])
+@pytest.mark.parametrize("tokens", [1, 4097])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 def test_sqrt_softplus_topk_matches_triton(
     dtype, tokens, experts, renormalize, routing

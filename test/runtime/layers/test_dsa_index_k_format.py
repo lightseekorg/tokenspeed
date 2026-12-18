@@ -436,3 +436,114 @@ def test_unknown_plane_dtype_has_no_write_path():
         _pool(plane).set_index_k_buffer(
             0, torch.tensor([0]), torch.zeros(1, HEAD_DIM), write_mask=None
         )
+
+
+def test_prefill_throwaway_rejects_other_targets_but_not_drafts(tmp_path):
+    with pytest.raises(ValueError, match="Kimi-K3.1-Pro"):
+        _model_config(tmp_path, _LLAMA_CONFIG, enable_prefill_throwaway=True)
+    _model_config(
+        tmp_path, _LLAMA_CONFIG, is_draft_worker=True, enable_prefill_throwaway=True
+    )
+
+
+@pytest.mark.parametrize(
+    "change", [{"hidden_size": 4096}, {"index_topk": 1024}, {"index_num_heads": 16}]
+)
+def test_prefill_throwaway_rejects_other_kimi_variants(tmp_path, change):
+    from copy import deepcopy
+    from test.runtime.test_kimi_k31 import _K31_CONFIG_JSON
+
+    config = deepcopy(_K31_CONFIG_JSON)
+    text = config["text_config"]
+    (text if "hidden_size" in change else text["dsa_config"]).update(change)
+    with pytest.raises(ValueError, match="Kimi-K3.1-Pro"):
+        _model_config(tmp_path, config, enable_prefill_throwaway=True)
+
+
+@pytest.mark.parametrize(
+    "vendor,major,minor", [("amd", 9, 5), ("nvidia", 9, 0), ("nvidia", 10, 7)]
+)
+def test_prefill_throwaway_rejects_unsupported_platform(
+    tmp_path, monkeypatch, vendor, major, minor
+):
+    from test.runtime.test_kimi_k31 import _K31_CONFIG_JSON
+
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    platform = replace(
+        current_platform(), vendor=vendor, arch_version=ArchVersion(major, minor)
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.configs.model_config.current_platform", lambda: platform
+    )
+    with pytest.raises(ValueError, match="SM100 or SM103"):
+        _model_config(tmp_path, _K31_CONFIG_JSON, enable_prefill_throwaway=True)
+
+
+@pytest.mark.parametrize(
+    "flags,reason",
+    [
+        ({"dsa_index_k_format": "mxfp4"}, "bfloat16"),
+        ({"dsa_index_k_format": "bf16"}, "fp8_scaled or mxfp4"),
+        ({"indexer_logits_dtype": "bfloat16"}, "float32"),
+        ({"numerics": "rl-bitwise"}, "bitwise"),
+        ({"dsa_slot_order": "sorted"}, "selection"),
+        ({"disaggregation_mode": "decode"}, "decode-only"),
+    ],
+)
+def test_prefill_throwaway_refuses_incompatible_launches(
+    tmp_path, monkeypatch, flags, reason
+):
+    from test.runtime.test_kimi_k31 import _K31_CONFIG_JSON
+
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 0)
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.configs.model_config.current_platform", lambda: platform
+    )
+    with pytest.raises(ValueError, match=reason):
+        _model_config(
+            tmp_path, _K31_CONFIG_JSON, enable_prefill_throwaway=True, **flags
+        )
+
+
+def test_prefill_throwaway_dwdp16_target(tmp_path, monkeypatch):
+    from test.runtime.test_kimi_k31 import _K31_CONFIG_JSON
+
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 3)
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.configs.model_config.current_platform", lambda: platform
+    )
+    config = _model_config(
+        tmp_path,
+        _K31_CONFIG_JSON,
+        enable_prefill_throwaway=True,
+        world_size=16,
+        nnodes=4,
+        nprocs_per_node=4,
+        attn_tp_size=1,
+        data_parallel_size=16,
+        moe_tp_size=1,
+        ep_size=1,
+        moe_weight_sharing_size=16,
+        dense_weight_sharing_size=16,
+        disaggregation_mode="prefill",
+        enforce_eager=True,
+        disable_prefill_graph=True,
+        disable_autotune=True,
+        disable_overlap_schedule=True,
+        max_prefill_tokens=32768,
+        chunked_prefill_size=32768,
+        prefill_chunk_yield_tokens=8192,
+        attention_backend="dsa",
+        dsa_index_k_format="mxfp4",
+        indexer_logits_dtype="bfloat16",
+    )
+    assert config.index_k_format == "mxfp4"

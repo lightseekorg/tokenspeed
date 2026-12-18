@@ -77,7 +77,9 @@ class IrisArchPolicy:
     States select this policy once at construction and pass its wait functions
     as Gluon constexpr arguments, alongside the cache modifiers. Keep full waits
     at read-completion and acquire boundaries, including entry epoch updates.
-    Use store-only waits for payload publication and mailbox reset completion.
+    Use store-only waits for payload publication through plain flag stores and
+    for mailbox reset completion. A release atomic needs no wait: the compiler
+    has every subgroup wait for its own stores before the barrier ahead of it.
     Workgroup barriers and system-scope ordering remain the caller's responsibility.
     """
 
@@ -281,7 +283,6 @@ def _launch_pull_twoshot(
         EXIT_BARRIER=exit_barrier,
         PEER_PAYLOAD_LOAD_CACHE=arch.peer_payload_load,
         PEER_SIGNAL_STORE_CACHE=arch.peer_signal_store,
-        WAIT_STORES=arch.wait_stores,
         **_hc_post_args(hc_post, elements_per_word),
         num_warps=_TWO_SHOT_NUM_SUBGROUPS,
     )
@@ -736,8 +737,8 @@ def iris_pull_oneshot_staged(
 
     local = tl.load(input_ptr + offsets, mask=mask, other=0.0)
     tl.store(input_sym_ptr + slot + offsets, local, mask=mask, cache_modifier=".wt")
-    tl.debug_barrier()
-
+    # The release covers every subgroup's stores: before the barrier ahead of
+    # a release atomic, the compiler has every subgroup wait for its own.
     tl.atomic_xchg(local_ready, epoch, sem="release", scope="sys")
     for peer in tl.static_range(0, WORLD_SIZE):
         if peer != RANK:
@@ -1587,7 +1588,6 @@ def iris_pull_twoshot(
     EXIT_BARRIER: gl.constexpr,
     PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
-    WAIT_STORES: gl.constexpr,
     residual=None,
     post=None,
     comb=None,
@@ -1719,12 +1719,9 @@ def iris_pull_twoshot(
         )
         tile_id += NUM_PROGRAMS
 
-    # Every subgroup stored part of the partition. The barrier the compiler
-    # inserts before the one-thread release does not wait for memory, and the
-    # releasing thread's buffer_wbl2 and s_waitcnt vmcnt(0) cover only its own
-    # subgroup's stores. So each subgroup first waits until its stores reach
-    # L2 (s_waitcnt vmcnt(0) on gfx950).
-    WAIT_STORES()
+    # Every subgroup stored part of the partition. The release covers all of
+    # them: before the barrier ahead of a release atomic, the compiler has
+    # every subgroup wait for its own stores.
     partitions_ready = gl.atomic_add(epoch_ptr, 1, sem="release", scope="sys") + 1
     _iris_sync_rank_epoch(
         ready_flags,

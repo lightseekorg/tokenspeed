@@ -190,6 +190,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
 
     model = SimpleNamespace(
         model=torch.nn.Module(),
+        drafter_impl=None,
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda count: None,
     )
@@ -359,8 +360,8 @@ def _handle(trace, *, fence_l2_transfers_before_forward: bool, **kwargs):
             default_stream=SimpleNamespace(
                 wait_stream=lambda stream: trace.append(("default waits", stream))
             ),
-            write_remote_spec_candidate_ids=lambda idx, ids: trace.append(
-                ("candidates", idx, list(ids))
+            write_remote_spec_candidate_ids=lambda idx, ids, probs: trace.append(
+                ("candidates", idx, list(ids), probs)
             ),
             mark_remote_cache_ready=lambda slot: trace.append(("ready", slot)),
             attn_backend=SimpleNamespace(
@@ -655,11 +656,11 @@ def test_unprofiled_forward_never_reads_profile_metadata(monkeypatch, missing_st
 def test_remote_prefill_landing_writes_both_on_the_device():
     trace: list = []
     _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
-        (7, [11, 12]), 7
+        (7, [11, 12], b"q"), 7
     )
     # The candidates precede the readiness arm: hydration reads the row the
     # candidates were just written into.
-    assert trace == [("candidates", 7, [11, 12]), ("ready", 7)]
+    assert trace == [("candidates", 7, [11, 12], b"q"), ("ready", 7)]
 
 
 def test_a_landing_without_device_work_touches_nothing():
@@ -675,9 +676,9 @@ def test_an_aborted_request_lands_its_candidates_without_arming():
     # moved: the candidates still land, the slot is not armed.
     trace: list = []
     _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
-        (7, [11, 12]), None
+        (7, [11, 12], None), None
     )
-    assert trace == [("candidates", 7, [11, 12])]
+    assert trace == [("candidates", 7, [11, 12], None)]
 
 
 # ----------------------------------------------------------------------
@@ -2675,6 +2676,47 @@ def test_registered_communication_owner_graph_lifetime(monkeypatch, strict_sync_
         "restore",
         "capture",
     ] * 2 + ["dispose", "close"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_prefill_recapture_keeps_layerwise_progress(monkeypatch):
+    from tokenspeed.runtime.execution import device as device_module
+    from tokenspeed.runtime.pd.utils import StepCounter
+
+    counter = StepCounter("cuda", torch.cuda.current_device())
+    executor = _SleepExecutor([])
+    executor.attn_backend = SimpleNamespace(step_counter=counter)
+    executor.model_runner = SimpleNamespace(model=object(), dp_linear_max_tokens=None)
+    executor.release_graphs = lambda: None
+    executor.forget_served_inputs = lambda: None
+
+    def capture_graphs(**kwargs):
+        # Emulate an eager attention break during graph reconstruction.
+        executor.attn_backend.step_counter.record_cache()
+
+    executor.capture_graphs = capture_graphs
+    handle = DeviceHandle(
+        executor,
+        kv_transfer=SimpleNamespace(mode="prefill"),
+        fence_l2_transfers_before_forward=False,
+    )
+    monkeypatch.setattr(device_module, "suspend_nccl_communicators", lambda: None)
+    monkeypatch.setattr(device_module, "resume_nccl_communicators", lambda: None)
+    monkeypatch.setattr(torch.random, "fork_rng", lambda **kw: nullcontext())
+    owner = SimpleNamespace(release=lambda: None, restore=lambda: None)
+    register_comm_lifecycle_owner(owner)
+    try:
+        for expected in (1, 2):
+            counter.record_cache()
+            torch.cuda.synchronize()
+            handle.suspend_nccl()
+            handle.resume_nccl()
+            handle.finish_memory_resume()
+            torch.cuda.synchronize()
+            assert counter.h_ready_cache_step.item() == expected
+            assert counter.d_ready_cache_step.item() == expected
+    finally:
+        unregister_comm_lifecycle_owner(owner)
 
 
 def _projection_handle(trace, record):

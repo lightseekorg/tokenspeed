@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Output logprobs from vocabulary shards, over a real NCCL all-gather.
+"""Vocabulary-sharded sampling with real tensor-parallel collectives.
 
 Each rank hands the triton sampler its raw FP32 head shard of a padded head
 (the vocabulary ends inside the last shard), capped as ``tanh_softcap``
@@ -26,6 +26,8 @@ caps the gathered rows. Tokens, accept lengths and output logprobs must be
 bitwise those of the same sampler on the whole rows the logits processor
 produces (gather, cut to the vocabulary, cap, then the in-place mask),
 eagerly and replayed from a CUDA graph.
+
+Sonic's unfiltered verifier also exercises the head's multicast gather.
 
 Usage:
     python -m pytest test/runtime/distributed/test_vocab_shard_logprobs_nccl.py -v
@@ -113,7 +115,6 @@ def _backend(world_size: int, vocab: int, device):
     return TritonSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="batch",
             logprob_order="torch",
             enable_output_logprobs=True,
@@ -175,14 +176,27 @@ def _sample(backend, case, logits_output, rows, device):
     return sampled.clone(), logits_output.next_token_logprobs.clone()
 
 
-def _verify(backend, case, logits_output, device):
+def _verify_inputs(backend, case, device):
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
+
     req = _prepare(backend, N, device)
-    # Drafts: each row's best token, wrong from the fifth row of request 1.
+    # Sparse point masses keep verification on the shard selection path.
     candidates = case.whole.argmax(dim=-1).view(BS, N).roll(1, dims=1).int()
     candidates[1, 4:] = 0
+    q = DraftTreeQ.zeros(POOL + 1, N - 1, 1, N, device)
+    q.q[req, :, 0] = 1.0
+    q.q_ids[req, :, 0] = candidates[:, 1:]
+    q.slot[req, 1:] = torch.arange(N - 1, dtype=torch.int32, device=device)
+    info = _info(req, case.mask, case.vocab, device)
+    info.draft_q = q
+    return info, candidates
+
+
+def _verify(backend, case, logits_output, device):
+    info, candidates = _verify_inputs(backend, case, device)
     predict, accept_length = backend.verify(
         logits_output,
-        _info(req, case.mask, case.vocab, device),
+        info,
         candidates,
         tree=None,
     )
@@ -229,10 +243,7 @@ def _check_graph(rank, world_size, device, group, **_):
     eager = _verify(
         backend, case, LogitsProcessorOutput(None, vocab_shard=shard), device
     )
-    req = _prepare(backend, N, device)
-    info = _info(req, case.mask, case.vocab, device)
-    candidates = case.whole.argmax(dim=-1).view(BS, N).roll(1, dims=1).int()
-    candidates[1, 4:] = 0
+    info, candidates = _verify_inputs(backend, case, device)
     output = LogitsProcessorOutput(next_token_logits=None, vocab_shard=shard)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -242,6 +253,85 @@ def _check_graph(rank, world_size, device, group, **_):
     assert torch.equal(predict, eager[0])
     assert torch.equal(accept_length, eager[1])
     assert torch.equal(output.next_token_logprobs, eager[2])
+
+
+def _check_sonic_warmup(rank, world_size, device, group):
+    from test.runtime.sampling.test_sonic_vocab_shard import _kernel_test_utils
+
+    from tokenspeed_kernel.ops.communication.triton import (
+        nvidia_rsag_all_gather_kernel_inner,
+    )
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    vocab = 4096
+    tp = dict(tp_rank=rank, tp_size=world_size, tp_group=group)
+    config = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="torch",
+        enable_packed_verify=False,
+        max_bs=BS,
+        max_draft_tokens_per_req=N,
+        max_req_pool_size=POOL,
+        vocab_size=vocab,
+        device=device,
+        tp_group=group,
+        enable_tp_sync=False,
+    )
+    with torch.device(device):
+        head = VocabParallelEmbedding(vocab, 32, params_dtype=torch.bfloat16, **tp)
+        slots = torch.arange(1, BS + 1)
+        candidates = torch.zeros((BS, N), dtype=torch.int32)
+        # Uniform target and proposals must accept every draft, including tail IDs.
+        candidates[:, 1:] = vocab - 1
+        q = torch.full((POOL + 1, N, vocab // world_size), 1.0 / vocab)
+    ids = list(range(1, BS + 1))
+    params = [SamplingParams(temperature=1.0, top_k=-1, seed=i) for i in ids]
+    for dtype in (torch.bfloat16, torch.float32):
+        backend = SonicSamplingBackend(config)
+        processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=vocab),
+            dp_lm_head_tp=False,
+            attn_tp_size=world_size,
+            **tp,
+        )
+        assert processor.keep_sampled_logits_vocab_sharded(
+            head, backend.supports_vocab_shard
+        )
+        logits = torch.zeros((BS * N, vocab // world_size), device=device, dtype=dtype)
+        shard = processor.sampled_vocab_shard(logits, head)
+
+        def warm():
+            backend.warmup_vocab_shard_sampling(
+                shard.rows(slice(0, N)),
+                candidates[:1],
+                draft_q=None,
+                with_vocab_mask=False,
+                draft_probs=q,
+            )
+
+        def verify(bs):
+            backend.prepare_step(ids[:bs], ids[:bs], params[:bs], N)
+            info = _info(slots[:bs], None, vocab, device)
+            info.draft_probs = q
+            output = LogitsProcessorOutput(
+                None, vocab_shard=shard.rows(slice(0, bs * N))
+            )
+            _, lengths = backend.verify(output, info, candidates[:bs], tree=None)
+            assert lengths.tolist() == [N] * bs
+
+        _kernel_test_utils().assert_warmup_covers(
+            [nvidia_rsag_all_gather_kernel_inner], warm, verify, range(1, BS + 1)
+        )
 
 
 def _worker(rank, world_size, port, test_fn, error_dict):
@@ -289,6 +379,12 @@ def test_shard_logprobs_and_tokens_match_whole_rows(world_size):
 
 def test_shard_logprobs_replay_from_a_cuda_graph():
     _run(2, _check_graph)
+
+
+def test_sonic_shard_warmup_covers_unfiltered_gather():
+    if torch.version.hip is not None:
+        pytest.skip("Sonic multicast requires NVIDIA GPUs")
+    _run(2, _check_sonic_warmup)
 
 
 if __name__ == "__main__":

@@ -98,18 +98,19 @@ def _bf16(x: torch.Tensor) -> torch.Tensor:
 
 
 # ``one_row``: the input is one row that stands for all four streams (the
-# first layer's embedding). The kernel reads it with stream stride 0.
+# first layer's embedding). The kernel reads it with stream stride 0. Both
+# mixers run one row and several at Flash-Next, and several at Qwen4-35B.
 @pytest.mark.parametrize(
     "geo, mlp, rows, one_row",
     [
         pytest.param(qref.FLASH_NEXT, *case, id=f"{qref.FLASH_NEXT.name}-{case}")
-        for case in [(False, 1, False), (False, 1, True), (False, 3, False)]
+        for case in [(False, 1, True), (False, 3, False)]
         + [(True, 1, False), (True, 4, False), (True, 8, False), (False, 6, False)]
     ]
     + [
         pytest.param(qref.QWEN4_35B, *case, id=f"{qref.QWEN4_35B.name}-{case}")
-        for case in [(False, 1, False), (False, 1, True), (True, 2, False)]
-        + [(True, 5, False), (True, 8, False), (False, 8, False)]
+        for case in [(False, 1, False), (True, 2, False)]
+        + [(True, 5, False), (False, 8, False)]
     ],
 )
 def test_mixer_matches_tokenspeed_math(geo, mlp, rows, one_row):

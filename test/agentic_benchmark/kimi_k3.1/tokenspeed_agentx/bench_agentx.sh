@@ -48,7 +48,7 @@ export SHARED_L2_OWNER="${SHARED_L2_OWNER:-}"
 RESET_ARGS=(--deployment "$DEPLOYMENT" --gateway "$GATEWAY_URL" --timeout-s "$DRAIN_TIMEOUT")
 case "$DEPLOYMENT" in
     dwdp16_dep16)
-        CONCURRENCIES=(608)
+        CONCURRENCIES=(512)
         : "${SHARED_L2_OWNER:?DWDP16 + DEP16 requires its shared L2 owner}"
         RESET_ARGS+=(--shared-l2-owner "$SHARED_L2_OWNER")
         ;;
