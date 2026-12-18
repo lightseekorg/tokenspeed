@@ -27,7 +27,9 @@ command fixed (verified by test_main_wires_the_fixed_native_command). The
 process-group regression tests drive real process trees: a group member that
 ignores SIGTERM, a leader that exits successfully leaving a child behind, a
 repeated cancellation signal during cleanup, and a suite that cannot be
-launched at all.
+launched at all. Deterministic fault injection covers cancellation before,
+during, and after atomic receipt publication, plus ordinary receipt write
+failure, while retaining real subprocesses and filesystem evidence.
 """
 
 from __future__ import annotations
@@ -870,7 +872,7 @@ def test_build_suite_command_strictly_sets_require_master(tmp_path):
     assert base_env[runner.REQUIRE_MASTER_ENV] == "0"
 
 
-def test_run_validation_success_writes_durable_evidence(tmp_path):
+def test_run_validation_success_writes_complete_evidence(tmp_path):
     overall, output_dir = run_ok_validation(tmp_path, 2)
     assert overall == runner.STATUS_PASSED
     report = read_report(output_dir)
@@ -937,9 +939,180 @@ def test_run_validation_fails_fast_after_a_repeated_failure(tmp_path):
     assert second["status"] == "failed"
     assert second["returncode"] == 101
     assert any("return code 101" in r for r in second["rejection_reasons"])
+    assert (
+        "suite reported 1 failed tests with return code 101"
+        in second["rejection_reasons"]
+    )
+    assert all("zero exit code" not in r for r in second["rejection_reasons"])
     assert not (output_dir / "iteration-003.json").exists()
     # The failed iteration's raw output is still preserved.
     assert "FAILED" in (output_dir / "iteration-002.log").read_text()
+
+
+def test_run_validation_cancellation_before_log_creation_has_no_log_reference(tmp_path):
+    prerequisites, library = make_prerequisites(tmp_path)
+    command = make_command([sys.executable, "-c", OK_BODY], tmp_path, library)
+    config = make_config(tmp_path, 1, 30.0, 2.0, 100000.0)
+
+    def cancel_before_launch(
+        argv: list[str],
+        cwd: str,
+        env: dict[str, str],
+        timeout_seconds: float,
+        terminate_timeout_seconds: float,
+        log_path: Path,
+    ) -> runner.ProcessOutcome:
+        os.kill(os.getpid(), signal.SIGINT)
+        raise AssertionError("cancellation must interrupt before process launch")
+
+    overall = runner.run_validation(
+        config, command, prerequisites, {"cargo": "test"}, cancel_before_launch
+    )
+    assert overall == runner.STATUS_INTERRUPTED
+    output_dir = Path(config.output_dir)
+    report = read_report(output_dir)
+    assert report["overall_status"] == "interrupted"
+    assert report["iterations_completed"] == 0
+    assert report["receipts"] == ["iteration-001.json"]
+    receipt = json.loads((output_dir / "iteration-001.json").read_text())
+    assert receipt["status"] == "interrupted"
+    assert receipt["log_file"] is None
+    assert not (output_dir / "iteration-001.log").exists()
+
+
+def assert_unpublished_receipt_run(
+    overall: str, output_dir: Path, expected_status: str
+) -> None:
+    assert overall == expected_status
+    report = read_report(output_dir)
+    assert report["overall_status"] == expected_status
+    assert report["iterations_completed"] == 0
+    assert report["receipts"] == []
+    assert "test result: ok. 5 passed" in (output_dir / "iteration-001.log").read_text()
+    assert {path.name for path in output_dir.iterdir()} == {
+        "iteration-001.log",
+        "report.json",
+    }
+
+
+def test_run_validation_cancellation_before_receipt_publication_omits_receipt(
+    tmp_path, monkeypatch
+):
+    prerequisites, library = make_prerequisites(tmp_path)
+    command = make_command([sys.executable, "-c", OK_BODY], tmp_path, library)
+    config = make_config(tmp_path, 1, 30.0, 2.0, 100000.0)
+    original_parse = runner.parse_suite_summary
+
+    def cancel_log_parsing(output: str) -> runner.SuiteSummary:
+        # The real suite subprocess has exited and its raw log is complete.
+        assert "test result: ok. 5 passed" in output
+        os.kill(os.getpid(), signal.SIGINT)
+        return original_parse(output)
+
+    monkeypatch.setattr(runner, "parse_suite_summary", cancel_log_parsing)
+    overall = runner.run_validation(
+        config, command, prerequisites, {"cargo": "test"}, runner.run_monitored
+    )
+    assert_unpublished_receipt_run(
+        overall, Path(config.output_dir), runner.STATUS_INTERRUPTED
+    )
+
+
+def test_run_validation_cancellation_during_receipt_write_leaves_no_partial_receipt(
+    tmp_path, monkeypatch
+):
+    prerequisites, library = make_prerequisites(tmp_path)
+    command = make_command([sys.executable, "-c", OK_BODY], tmp_path, library)
+    config = make_config(tmp_path, 1, 30.0, 2.0, 100000.0)
+    original_write_text = Path.write_text
+    injected = False
+
+    def cancel_receipt_write(
+        path: Path, data: str, *args: object, **kwargs: object
+    ) -> None:
+        nonlocal injected
+        if not injected and "iteration-001.json" in path.name:
+            injected = True
+            original_write_text(path, data[:40], *args, **kwargs)
+            raise KeyboardInterrupt("injected cancellation during receipt write")
+        original_write_text(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", cancel_receipt_write)
+    overall = runner.run_validation(
+        config, command, prerequisites, {"cargo": "test"}, runner.run_monitored
+    )
+    assert_unpublished_receipt_run(
+        overall, Path(config.output_dir), runner.STATUS_INTERRUPTED
+    )
+
+
+def test_run_validation_cancellation_after_receipt_rename_registers_complete_receipt(
+    tmp_path, monkeypatch
+):
+    prerequisites, library = make_prerequisites(tmp_path)
+    command = make_command([sys.executable, "-c", OK_BODY], tmp_path, library)
+    config = make_config(tmp_path, 1, 30.0, 2.0, 100000.0)
+    original_replace = os.replace
+
+    def replace_receipt_then_cancel(
+        source: str | Path, destination: str | Path
+    ) -> None:
+        original_replace(source, destination)
+        if Path(destination).name == "iteration-001.json":
+            # Cancellation is after atomic publication but before write_json returns.
+            os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(runner.os, "replace", replace_receipt_then_cancel)
+    overall = runner.run_validation(
+        config, command, prerequisites, {"cargo": "test"}, runner.run_monitored
+    )
+    assert overall == runner.STATUS_INTERRUPTED
+    output_dir = Path(config.output_dir)
+    report = read_report(output_dir)
+    assert report["overall_status"] == "interrupted"
+    assert report["iterations_completed"] == 0
+    assert report["receipts"] == ["iteration-001.json"]
+    receipt = json.loads((output_dir / "iteration-001.json").read_text())
+    assert receipt["status"] == "passed"
+    assert receipt["returncode"] == 0
+    assert "test result: ok. 5 passed" in (output_dir / receipt["log_file"]).read_text()
+    assert {path.name for path in output_dir.iterdir()} == {
+        "iteration-001.json",
+        "iteration-001.log",
+        "report.json",
+    }
+
+
+def test_run_validation_receipt_write_failure_preserves_only_raw_log(
+    tmp_path, monkeypatch
+):
+    prerequisites, library = make_prerequisites(tmp_path)
+    command = make_command([sys.executable, "-c", OK_BODY], tmp_path, library)
+    config = make_config(tmp_path, 1, 30.0, 2.0, 100000.0)
+    original_write_text = Path.write_text
+    injected = False
+
+    def fail_receipt_write(
+        path: Path, data: str, *args: object, **kwargs: object
+    ) -> None:
+        nonlocal injected
+        if not injected and "iteration-001.json" in path.name:
+            injected = True
+            original_write_text(path, data[:40], *args, **kwargs)
+            raise OSError("injected receipt write failure")
+        original_write_text(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_receipt_write)
+    overall = runner.run_validation(
+        config, command, prerequisites, {"cargo": "test"}, runner.run_monitored
+    )
+    assert_unpublished_receipt_run(
+        overall, Path(config.output_dir), runner.STATUS_FAILED
+    )
+    assert (
+        "injected receipt write failure"
+        in read_report(Path(config.output_dir))["stop_reason"]
+    )
 
 
 @pytest.mark.parametrize(

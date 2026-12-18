@@ -38,13 +38,16 @@ of the fixed suite present and ok, and no skip marker. The suite runs with
 ``--nocapture`` so the skip marker the tests print when the native store is
 missing actually reaches the raw log.
 
-Evidence is durable: the raw Rust output of every iteration, one structured
-receipt per iteration and an overall report with the source identity (the
-checked-out commit and its dirty flag resolved from git; an operator label is
-recorded for cross-checking but never trusted as the tested revision), the
-exact command and configuration, resolved package/tool versions, platform and
-timing. Only the environment overrides the runner sets are recorded; the
-process environment is never collected.
+Evidence comprises the raw Rust output of every started iteration, each
+published structured receipt and an overall report with the source identity
+(the checked-out commit and its dirty flag resolved from git; an operator
+label is recorded for cross-checking but never trusted as the tested
+revision), the exact command and configuration, resolved package/tool
+versions, platform and timing. JSON is published by atomic same-directory
+rename, and the report lists an interrupted iteration's receipt only when its
+final path exists. This prevents references to missing or partial JSON; it is
+not a power-loss durability guarantee. Only the environment overrides the
+runner sets are recorded; the process environment is never collected.
 
 The runner fails closed. It refuses to start without the native store
 library and a usable master binary — the suite's tenant and restart tests
@@ -78,7 +81,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import FrameType
-from typing import Callable
+from typing import Callable, TypeAlias
 
 REQUIRE_MASTER_ENV = "MOONCAKE_REQUIRE_MASTER"
 STORE_LIBRARY_ENV = "TS_MOONCAKE_STORE_LIBRARY"
@@ -148,10 +151,11 @@ class UsageError(Exception):
 class NativeSuiteCommand:
     """The fixed suite invocation plus the environment the runner sets.
 
-    argv: the suite command; never a shell string.
-    cwd: the engine workspace the suite runs in.
-    env: the full child environment (inherited plus env_overrides).
-    env_overrides: only the variables this runner sets; recorded as evidence.
+    Attributes:
+        argv: the suite command; never a shell string.
+        cwd: the engine workspace the suite runs in.
+        env: the full child environment (inherited plus env_overrides).
+        env_overrides: only the variables this runner sets; recorded as evidence.
     """
 
     argv: list[str]
@@ -164,16 +168,17 @@ class NativeSuiteCommand:
 class Prerequisites:
     """Resolved native prerequisites; any problem fails the run closed.
 
-    library_path: the store library from TS_MOONCAKE_STORE_LIBRARY, resolved
-        to an absolute path, if usable.
-    master_mode: "external" (MOONCAKE_MASTER names a running master) or
-        "owned" (the suite starts the master binary itself).
-    master_binary: the master executable, resolved to an absolute path.
-        Required in both modes: the tenant and restart tests always start
-        their own master.
-    master_address: the external master address, when master_mode is
-        "external".
-    problems: every unmet prerequisite; empty means the run may start.
+    Attributes:
+        library_path: the store library from TS_MOONCAKE_STORE_LIBRARY,
+            resolved to an absolute path, if usable.
+        master_mode: "external" (MOONCAKE_MASTER names a running master) or
+            "owned" (the suite starts the master binary itself).
+        master_binary: the master executable, resolved to an absolute path.
+            Required in both modes: the tenant and restart tests always start
+            their own master.
+        master_address: the external master address, when master_mode is
+            "external".
+        problems: every unmet prerequisite; empty means the run may start.
     """
 
     library_path: str | None
@@ -187,16 +192,21 @@ class Prerequisites:
 class SuiteSummary:
     """The cargo test summary parsed from one iteration's raw output.
 
-    summaries_seen: how many test-result lines the output carries; exactly
-        one is expected from this single-target suite.
-    running_headers_seen: how many "running N tests" headers the output
-        carries; exactly one is expected.
-    running: the announced test count when exactly one header is present.
-    passed/failed/ignored/measured/filtered_out: the single summary's counts.
-    test_names: every distinct test name the output reports, sorted.
-    ok_test_names: the distinct tests reported ok, sorted.
-    not_ok_tests: "name (status)" entries for tests not reported ok.
-    skip_marker_seen: a test reported skipping the native store.
+    Attributes:
+        summaries_seen: how many test-result lines the output carries; exactly
+            one is expected from this single-target suite.
+        running_headers_seen: how many "running N tests" headers the output
+            carries; exactly one is expected.
+        running: the announced test count when exactly one header is present.
+        passed: the single summary's passed count.
+        failed: the single summary's failed count.
+        ignored: the single summary's ignored count.
+        measured: the single summary's measured count.
+        filtered_out: the single summary's filtered-out count.
+        test_names: every distinct test name the output reports, sorted.
+        ok_test_names: the distinct tests reported ok, sorted.
+        not_ok_tests: "name (status)" entries for tests not reported ok.
+        skip_marker_seen: a test reported skipping the native store.
     """
 
     summaries_seen: int
@@ -217,10 +227,11 @@ class SuiteSummary:
 class ProcessOutcome:
     """The result of one monitored subprocess.
 
-    returncode: the child's exit status; negative for a signal, None only if
-        the child could not be reaped after SIGKILL.
-    timed_out: the child exceeded its timeout and its group was terminated.
-    elapsed_seconds: wall time from spawn to reap.
+    Attributes:
+        returncode: the child's exit status; negative for a signal, None only
+            if the child could not be reaped after SIGKILL.
+        timed_out: the child exceeded its timeout and its group was terminated.
+        elapsed_seconds: wall time from spawn to reap.
     """
 
     returncode: int | None
@@ -232,14 +243,15 @@ class ProcessOutcome:
 class SourceIdentity:
     """What the report may claim about the tested source.
 
-    commit: the checked-out HEAD resolved from git, or "unavailable". On
-        pull_request runs this is the merge commit the checkout produced,
-        not the PR head.
-    dirty: True when the working tree has modifications or untracked files,
-        False when clean, None when git could not determine it.
-    label: the operator's --source-revision label (for example a PR head
-        SHA). Recorded for cross-checking; never trusted as the tested
-        revision.
+    Attributes:
+        commit: the checked-out HEAD resolved from git, or "unavailable". On
+            pull_request runs this is the merge commit the checkout produced,
+            not the PR head.
+        dirty: True when the working tree has modifications or untracked files,
+            False when clean, None when git could not determine it.
+        label: the operator's --source-revision label (for example a PR head
+            SHA). Recorded for cross-checking; never trusted as the tested
+            revision.
     """
 
     commit: str
@@ -251,15 +263,16 @@ class SourceIdentity:
 class ValidationConfig:
     """Operator-supplied run parameters; every behavior choice is explicit.
 
-    iterations: how many isolated suite runs to require.
-    iteration_timeout_seconds: hard bound on one suite run.
-    terminate_timeout_seconds: grace between SIGTERM and SIGKILL of a
-        timed-out or interrupted iteration's process group.
-    wall_clock_budget_seconds: total budget the repetitions must fit with
-        the setup margin.
-    engine_dir: the tokenspeed-engine workspace the suite runs in.
-    output_dir: evidence directory; must be absent or empty.
-    source: the resolved source identity recorded in the report.
+    Attributes:
+        iterations: how many isolated suite runs to require.
+        iteration_timeout_seconds: hard bound on one suite run.
+        terminate_timeout_seconds: grace between SIGTERM and SIGKILL of a
+            timed-out or interrupted iteration's process group.
+        wall_clock_budget_seconds: total budget the repetitions must fit with
+            the setup margin.
+        engine_dir: the tokenspeed-engine workspace the suite runs in.
+        output_dir: evidence directory; must be absent or empty.
+        source: the resolved source identity recorded in the report.
     """
 
     iterations: int
@@ -273,7 +286,7 @@ class ValidationConfig:
 
 # run_monitored's call signature; the runner logic takes it as a parameter so
 # tests drive real small subprocesses without a native store.
-ProcessExecutor = Callable[
+ProcessExecutor: TypeAlias = Callable[
     [list[str], str, dict[str, str], float, float, Path], ProcessOutcome
 ]
 
@@ -516,7 +529,8 @@ def iteration_rejections(
             reasons.append("suite passed zero tests")
         if summary.failed != 0:
             reasons.append(
-                f"suite reported {summary.failed} failed tests with a zero " "exit code"
+                f"suite reported {summary.failed} failed tests with "
+                f"return code {returncode}"
             )
         if summary.ignored != 0:
             reasons.append(f"suite ignored {summary.ignored} tests")
@@ -770,8 +784,14 @@ def prepare_output_dir(output_dir: str) -> Path:
 
 
 def write_json(path: Path, payload: dict) -> None:
-    """Write one evidence file as stable, human-readable JSON."""
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    """Publish stable, human-readable JSON by atomic same-directory rename."""
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    temporary_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        temporary_path.write_text(serialized, encoding="utf-8")
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def resolve_package_version(package: str) -> str:
@@ -873,6 +893,11 @@ def _interrupted_by_signal(signum: int, frame: FrameType | None) -> None:
     raise KeyboardInterrupt(f"received signal {signum}")
 
 
+def _receipt_file_name(iteration: int) -> str:
+    """Return the receipt file name for the 1-based iteration index."""
+    return f"iteration-{iteration:03d}.json"
+
+
 def run_iteration(
     iteration: int,
     config: ValidationConfig,
@@ -893,11 +918,13 @@ def run_iteration(
         (receipt file name, iteration status, rejection reasons).
 
     Raises:
-        KeyboardInterrupt: re-raised after the in-flight iteration's receipt
-            is written with status "interrupted".
+        KeyboardInterrupt: execution cancellation is re-raised after its
+            "interrupted" receipt is published. Later cancellation propagates
+            with the publication state reached, and the caller registers only
+            a receipt whose final path exists.
     """
     log_name = f"iteration-{iteration:03d}.log"
-    receipt_name = f"iteration-{iteration:03d}.json"
+    receipt_name = _receipt_file_name(iteration)
     log_path = output_dir / log_name
     print(
         f"[l3-validation] iteration {iteration}/{config.iterations}: "
@@ -974,7 +1001,7 @@ def run_iteration(
         "timed_out": timed_out,
         "summary": asdict(summary) if summary is not None else None,
         "rejection_reasons": reasons,
-        "log_file": log_name,
+        "log_file": log_name if log_path.is_file() else None,
     }
     write_json(output_dir / receipt_name, receipt)
     detail = f": {'; '.join(reasons)}" if reasons else ""
@@ -1008,8 +1035,9 @@ def run_validation(
     Returns:
         The overall status: "passed", "failed", "timeout" or "interrupted".
         The run stops at the first non-passing iteration; report.json is
-        written in every outcome, including failure, timeout, interrupt and
-        unexpected errors. "passed" is only ever returned and recorded after
+        written during finalization after failure, timeout, interrupt and
+        unexpected errors. Forced termination can prevent finalization.
+        "passed" is only ever returned and recorded after
         every requested iteration completed and passed.
 
     Raises:
@@ -1062,15 +1090,18 @@ def run_validation(
             print(f"[l3-validation] {stop_reason}", flush=True)
         else:
             for iteration in range(1, config.iterations + 1):
+                receipt_path = output_dir / _receipt_file_name(iteration)
                 try:
                     receipt_name, status, reasons = run_iteration(
                         iteration, config, command, output_dir, executor
                     )
+                    receipts.append(receipt_name)
                 except KeyboardInterrupt:
-                    # The interrupted iteration's receipt is already on disk.
-                    receipts.append(f"iteration-{iteration:03d}.json")
+                    # Atomic publication makes the final path proof of a
+                    # complete receipt; cancellation before rename has none.
+                    if receipt_path.name not in receipts and receipt_path.is_file():
+                        receipts.append(receipt_path.name)
                     raise
-                receipts.append(receipt_name)
                 if status == STATUS_PASSED:
                     completed += 1
                     continue
