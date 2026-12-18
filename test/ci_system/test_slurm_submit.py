@@ -1225,6 +1225,27 @@ def test_interrupted_pack_reports_without_waiting(monkeypatch, tmp_path):
     )
 
 
+def test_pack_without_accounting_record_reports_steps_unknown(monkeypatch, tmp_path):
+    # Terminal state came from scontrol because accounting has no row yet.
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.scontrol_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.time.sleep", lambda _seconds: None)
+
+    def fake_run(command, **kwargs):
+        assert command[0] == "sacct"
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("slurm_submit.subprocess.run", fake_run)
+    report = tmp_path / "report"
+    assert not wait_all(make_pack(tmp_path / "runs", 1), tmp_path / "runs", report)
+    row = json.loads((report / "manifest.json").read_text())[0]
+    assert row["detail"].splitlines()[0] == (
+        "Allocation FAILED; task result or exit code missing"
+    )
+
+
 def test_failed_pack_waits_for_delayed_optional_result(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
@@ -1282,9 +1303,9 @@ def test_pack_step_states_maps_named_steps_to_slots(monkeypatch):
         )
 
     monkeypatch.setattr("slurm_submit.subprocess.run", fake_run)
+    # Job 456 has no accounting record yet, so its steps are unknown, not absent.
     assert pack_step_states(["123", "456"]) == {
         "123": {2: {"state": "CANCELLED", "exit_code": "0:15"}},
-        "456": {},
     }
 
 

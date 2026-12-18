@@ -937,8 +937,10 @@ def pack_step_name(slot: int) -> str:
 def pack_step_states(job_ids: list[str]) -> dict[str, dict[int, dict[str, str]]]:
     """Return the accounted container step of each packed slot, by job and slot.
 
-    Every requested job has an entry; a slot is absent when Slurm recorded no
-    step for it, for example because its script failed before `srun`.
+    A job has an entry only when accounting holds a record of it; a job it has
+    not recorded yet is absent, since its steps are unknown. Within a recorded
+    job, a slot is absent when Slurm recorded no step for it, for example
+    because its script failed before `srun`.
     """
     result = subprocess.run(
         [
@@ -953,15 +955,19 @@ def pack_step_states(job_ids: list[str]) -> dict[str, dict[int, dict[str, str]]]
         capture_output=True,
         text=True,
     )
-    steps: dict[str, dict[int, dict[str, str]]] = {job_id: {} for job_id in job_ids}
+    requested = set(job_ids)
+    steps: dict[str, dict[int, dict[str, str]]] = {}
     for line in result.stdout.splitlines():
         fields = line.split("|")
         if len(fields) < 4:
             continue
         job_id = fields[0].split(".", 1)[0]
+        if job_id not in requested:
+            continue
+        job_steps = steps.setdefault(job_id, {})
         match = re.fullmatch(r"tokenspeed-slot-([0-9]+)", fields[1])
-        if job_id in steps and match:
-            steps[job_id][int(match.group(1))] = {
+        if match:
+            job_steps[int(match.group(1))] = {
                 "state": fields[2].split(" ", 1)[0],
                 "exit_code": fields[3],
             }
