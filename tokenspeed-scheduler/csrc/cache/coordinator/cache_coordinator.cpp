@@ -1917,7 +1917,7 @@ std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlotsAfter(st
                 // to that canonical block.
                 CacheBlockRef canonical = store_.Groups()[i].Index().Find(store_.DevicePool(), range.keys[j]);
                 slots.push_back(ImageSlot{.slot_index = slot,
-                                          .block = canonical ? std::move(canonical) : blocks[index],
+                                          .block = canonical ? std::move(canonical) : CacheBlockRef{blocks[index]},
                                           .key = range.keys[j],
                                           .logical_block_index = slot,
                                           .boundary_kind = range.boundary_kind});

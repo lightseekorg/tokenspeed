@@ -514,7 +514,7 @@ TEST(DiskTierTest, AStateCheckpointIsCleanedWithItsHistoryAndPrefetchedWithIt) {
     ASSERT_EQ(cache.HostHitTokens(prompt), 12);
 
     // Cleaning the checkpoint takes the pages under it along.
-    const CacheKey checkpoint = keys.back();
+    const CacheKey& checkpoint = keys.back();
     ASSERT_EQ(checkpoint.group_id, 1u);
     const DiskOperation write = cache.Clean(std::span{&checkpoint, 1});
     EXPECT_EQ(write.group_ids.size(), 4u);
@@ -3268,13 +3268,13 @@ TEST(DiskGdsTest, CleaningVisitorStopsBeforeLaterCandidateExpansion) {
     cache.OnHostOnly(Prompt(4, 1));
     cache.OnHostOnly(Prompt(4, 2));
     std::vector<ContentHash> candidates;
-    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), [&](HostCleaningCandidate candidate) {
+    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), [&](const HostCleaningCandidate& candidate) {
         candidates.push_back(candidate.hash);
         return true;
     });
     ASSERT_EQ(candidates.size(), 2u);
     std::vector<ContentHash> visited;
-    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), [&](HostCleaningCandidate candidate) {
+    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), [&](const HostCleaningCandidate& candidate) {
         visited.push_back(candidate.hash);
         return false;
     });
