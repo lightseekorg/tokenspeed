@@ -381,8 +381,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
     # ---- Prefill graphs (docs/design/unified_path.md, "PLE in the prefill graph")
 
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
-        # Called before (re)capture, under the memory saver's attention-state
-        # region: the index every captured shape reads.
+        # Called before (re)capture: the index every captured shape reads.
         if not self._conv_field_ids:
             return
         device = self.device

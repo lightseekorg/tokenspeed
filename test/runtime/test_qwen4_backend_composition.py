@@ -40,6 +40,9 @@ from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroup
 from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
     Qwen4ExpBackend,
 )
+from tokenspeed.runtime.layers.attention.backends.support import (
+    resolve_cuda_graph_support,
+)
 from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
@@ -52,6 +55,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
 )
 from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
+from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
@@ -132,6 +136,20 @@ def test_composition_uses_local_fields_without_requiring_linear_layers(
     if backend.indexer_backend is not None:
         assert backend.indexer_backend.full_attn_backend is full
         assert backend.indexer_backend.cache_pool is None
+
+
+@pytest.mark.parametrize("enable_memory_saver", [False, True])
+def test_memory_saver_turns_off_prefill_graphs_only(monkeypatch, enable_memory_saver):
+    """Under the memory saver the composite captures no prefill graph, and its
+    decode graphs stay on."""
+    monkeypatch.setitem(
+        global_server_args_dict, "enable_memory_saver", enable_memory_saver
+    )
+    config = _config(is_draft=False, width=4)
+    attention = AttentionBackend(config, config.component(SoftmaxAttnConfig))
+    support = resolve_cuda_graph_support(Qwen4ExpBackend(config, attention, None, None))
+    assert support.prefill_graph is not enable_memory_saver
+    assert support.decode_graph
 
 
 @pytest.mark.parametrize("is_draft", [False, True])

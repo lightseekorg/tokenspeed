@@ -552,8 +552,7 @@ class QSAIndexerBackend(AttentionBackend):
     # ---- Prefill graphs (docs/design/unified_path.md, "QSA in the prefill graph")
 
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
-        # Called before (re)capture, under the memory saver's attention-state
-        # region: the row buffer every captured shape reads.
+        # Called before (re)capture: the row buffer every captured shape reads.
         del max_bs
         device = self.device
         self._prefill_row_storage = QSAPrefillRows(

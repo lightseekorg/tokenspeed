@@ -1152,10 +1152,8 @@ class PrefillGraph:
         narrowing model, the token ladder otherwise) from ``spec``'s trailing
         shapes and dtypes, so every capture's output fits a leading slice; a
         later capture whose outputs differ in count, width, dtype or device is
-        an error. The graphs replay the buffers' addresses, so they live in
-        the persistent region and survive a memory release. Without a memory
-        saver the allocation reuses the blocks the last warmup's outputs just
-        freed and adds nothing a capture's memory observer sees.
+        an error. The last warmup's outputs were just freed, so the allocation
+        reuses their blocks and adds nothing a capture's memory observer sees.
         """
         if spec is None:
             raise ValueError("prefill graph capture needs a warmup to size its outputs")

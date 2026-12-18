@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -471,14 +471,11 @@ class CapacityPrefillBackend(MambaAttnBackend):
             # on the old one keep it.
             widest = max(token_capacity, self._prefill_graph_max_tokens or 0)
             ssm_states = self._state_components(self._state_layer_ids()[0])[1]
-            # Captured scans keep writing here, so it keeps its address
-            # across a memory release, including when a later shape regrows it.
-            with self._retained_storage_region():
-                self._checkpoint_states = torch.empty(
-                    (max(1, widest // interval), *ssm_states.shape[1:]),
-                    dtype=self._prefill_checkpoint_dtype(ssm_states.dtype),
-                    device=self.device,
-                )
+            self._checkpoint_states = torch.empty(
+                (max(1, widest // interval), *ssm_states.shape[1:]),
+                dtype=self._prefill_checkpoint_dtype(ssm_states.dtype),
+                device=self.device,
+            )
         return CapacityCheckpointLayout(
             every_n_tokens=interval,
             states=self._checkpoint_states,
@@ -488,17 +485,6 @@ class CapacityPrefillBackend(MambaAttnBackend):
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
         self._reset_prefill_metadata()
-
-    def _retained_storage_region(self) -> AbstractContextManager[object]:
-        """Memory-saver scope for storage that outlives a forward.
-
-        Retained shapes and the checkpoint scratch are read by captured
-        graphs, so they live in the attention-state region: ``weights``
-        release unmaps them and resume restores their addresses and contents.
-        """
-        return self.cache_pool.arena.memory_saver_adapter.named_region(
-            "attention_state"
-        )
 
     @property
     def prefill_metadata_is_capture_ready(self) -> bool:
@@ -555,7 +541,12 @@ class CapacityPrefillBackend(MambaAttnBackend):
         if actual_bs > bs or (actual_bs != bs and (capture or retained is None)):
             raise ValueError("request padding requires an existing captured capacity")
         # New metadata and scan plans retain allocations; existing plans refresh in place.
-        with self._retained_storage_region() if retained is None else nullcontext():
+        region = (
+            self.cache_pool.arena.memory_saver_adapter.named_region("attention_state")
+            if retained is None
+            else nullcontext()
+        )
+        with region:
             target = prepare_capacity_prefill_metadata(
                 source,
                 token_capacity,

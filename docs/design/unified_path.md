@@ -739,9 +739,7 @@ independently of the inference-mode context that first warms a layout. With the
 memory saver enabled, the executor registers the CPU-backed workspace region
 before warmup. Activation, partials, and epoch buffers for every layout,
 including layouts first reached in eager execution, survive `weights` release
-and resume. Every backend of the gated hyper-connection mix allocates its
-persistent workspaces in the same registered region, including workspaces
-first reached after a resume.
+and resume.
 
 Down and Up reuse one shared-memory operand arena after Down's MMA completion.
 Up uses separate weight and activation rings when their stage counts differ;
@@ -2551,7 +2549,10 @@ tokens before its checkpoint a second time and stores that scan's final state.
 
 Qwen4-Exp's composite passes these seams to its attention child, so its GDN
 layers run inline. On the same shapes the QSA indexer with the full-attention
-layers it selects for, and the PLE layer, run inline too (below).
+layers it selects for, and the PLE layer, run inline too (below). Under
+`--enable-memory-saver` the composite declares no prefill graph
+(`cuda_graph_support`), so these models prefill eagerly. Their decode graphs
+stay on.
 
 ### QSA in the prefill graph
 
@@ -2690,10 +2691,8 @@ and eager execution may still allocate temporary buffers.
 The outer owner holds all captures and outputs in one table keyed by token
 capacity and request capacity; `None` in the request-count position selects
 the ordinary attention-break capture. The backend retains startup metadata for
-the exact shapes that need stable addresses, not graphs or request state, in
-the attention-state memory-saver region, as it does the checkpoint scan
-scratch it grows lazily, so `weights` release and resume keep their addresses
-and contents. Serving forwards never grow this retained table. The outer owner's serial shared-pool
+the exact shapes that need stable addresses, not graphs or request state. Serving
+forwards never grow this retained table. The outer owner's serial shared-pool
 discipline applies to all variants; there is no separate KDA graph pool.
 Before recapture, it releases the old captures and resets retained prefill
 metadata through `init_prefill_graph_state`. Publishing a cache pool also

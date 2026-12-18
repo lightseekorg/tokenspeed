@@ -30,7 +30,9 @@ from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.backends.support import CudaGraphSupport
 from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -72,6 +74,12 @@ class Qwen4ExpBackend(AttentionBackend):
         self.ple_backend = ple_backend
         self.indexer_backend = indexer_backend
         self.uses_logical_qsa_prefill = False
+        # Under --enable-memory-saver this model prefills eagerly: no release
+        # and resume test covers the QSA indexer rows and the PLE index that
+        # its prefill graphs keep. Decode graphs stay on.
+        self.cuda_graph_support = CudaGraphSupport(
+            prefill_graph=not global_server_args_dict["enable_memory_saver"]
+        )
 
     @classmethod
     def from_cache_view(
