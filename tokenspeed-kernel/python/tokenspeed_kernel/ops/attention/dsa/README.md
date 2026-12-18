@@ -1081,3 +1081,33 @@ LSE merge takes those real data tensors and the communication group. Peer
 window addresses and shape offsets are resolved inside the operator; the
 framework never receives a pointer table. Destroy referencing Graphs and drain
 forwards before releasing the resources or their dedicated process group.
+
+## Sparse MQA (`sparse_mqa=True`)
+
+Zero-RoPE sparse multi-query attention (NemoChonk: `head_dim=256`, 1 KV head,
+8/16/32 query heads, `topk=2048`) reuses the DSA selection path by packing
+`[K (256) | V (256)]` into a 512-wide latent row (`kv_lora_rank=512`,
+`qk_rope_head_dim=0`):
+
+* **Target layers (FP8 packed)**: 528-byte uint8 rows written through the
+  attention prologue (`PackedFP8Rows`, `KVCacheFormat.FP8_PACKED`):
+  `[K e4m3 (256) | V e4m3 (256) | 4 fp32 ceil-pow2 scales (one per 128)]`.
+* **MTP draft layer (BF16)**: 1024-byte native BF16 `[K (256) | V (256)]` rows
+  written via `latent_store`.
+* **Indexer**: `quantize_index_query_weights_pow2` quantizes index queries to
+  E4M3 with ceil-pow2 per-head scales and folds `q_scale * softmax_scale` into
+  weights; `deep_gemm_dsa_decode_topk`, `deep_gemm_dsa_prefill_topk`, and
+  `deep_gemm_dsa_index_candidates` accept pre-quantized FP8 queries and pad
+  4-, 8-, or 16-head inputs with zeros to DeepGEMM's 32-head ABI.
+* **Core attention leaves**: callers request the `sparse_mqa` feature on
+  `dsa_decode` / `dsa_prefill` with native `[tokens, heads, 256]` BF16 queries:
+  * **Portable Triton (`triton_dsa_decode` / `triton_dsa_prefill`)**: pads `q`
+    to `[q | 0]` (512 wide), runs `_dsa_packed_kv_kernel` (page-strided zero-copy)
+    or `_dsa_dense_kv_kernel`, and slices the V half `out[..., 256:]`.
+  * **Blackwell SM100/SM103 CuTe DSL (`cute_dsl_dsa_sparse_mqa_decode` /
+    `cute_dsl_dsa_sparse_mqa_prefill`)**: skips the zero half completely using
+    `tcgen05` `F16BF16` UMMA directly on `d=256`, exact register E4M3->BF16
+    pow2 dequantization (or `cp.async` for BF16 MTP rows), overlapped K/V stage
+    prefetch, 64-bit slot addressing, and split-KV across CTAs for small decode
+    batches (`_dsa_merge_splits_kernel`). Static compilation keys hold only
+    `(device, tile_n, is_packed_fp8, return_lse, is_split, enable_pdl)`.

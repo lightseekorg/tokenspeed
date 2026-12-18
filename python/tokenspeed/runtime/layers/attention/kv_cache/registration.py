@@ -69,6 +69,10 @@ _RECIPES.update(
             "tokenspeed.runtime.layers.attention.kv_cache.recipes.dots3_note",
             "Dots3NoteRecipe",
         ),
+        "nemochonk": ImportRef(
+            "tokenspeed.runtime.layers.attention.kv_cache.recipes.nemochonk",
+            "NemoChonkRecipe",
+        ),
     }
 )
 
@@ -108,5 +112,8 @@ _POOL_FACTORIES: dict[str, Callable] = {
     ),
     "deepseek_v41": ImportRef(
         "tokenspeed.runtime.layers.attention.kv_cache.factory", "_deepseek_v41_pool"
+    ),
+    "nemochonk": ImportRef(
+        "tokenspeed.runtime.layers.attention.kv_cache.factory", "_nemochonk_pool"
     ),
 }

@@ -688,3 +688,8 @@ class PagedMLABackend(PagedAttentionBackend):
             yield
         finally:
             self.forward_decode_metadata.num_extends = prev
+
+    def prepare_kv_release(self) -> None:
+        """Drop transient per-step prefill metadata before kv_cache sleep."""
+        self.forward_prefill_metadata = None
+        self.chunked_prefill_metadata = None

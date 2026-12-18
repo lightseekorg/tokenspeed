@@ -3087,7 +3087,7 @@ def test_dsa_decode_projected_value_matches_decode_then_projection(
         "slot_order": "selection",
     }
 
-    latent = dsa_decode(sparse_kv_cache=None, **common_kwargs)
+    latent = dsa_decode(sparse_kv_cache=None, sparse_mqa=False, **common_kwargs)
     expected = mla_project_value(latent, value_weight, gate=gate)
     out = torch.full_like(expected, float("nan"))
     dsa_decode_projected_value(

@@ -1385,3 +1385,156 @@ if _fused_indexer is not None:
             scores,
         )
         return positions, scores
+
+
+_SPARSE_MQA_ARCHS = frozenset({ArchVersion(10, 0), ArchVersion(10, 3)})
+if _ts_supported_arch() and current_platform().arch_version in _SPARSE_MQA_ARCHS:
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.sparse_mqa import (
+        launch_cute_dsl_sparse_mqa,
+    )
+
+    _SPARSE_MQA_CAPABILITY = CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 3),
+        vendors=frozenset({"nvidia"}),
+    )
+    _SPARSE_MQA_SIGNATURES = frozenset(
+        {format_signature(q=dense_tensor_format(torch.bfloat16))}
+    )
+    _SPARSE_MQA_COMMON_TRAITS = {
+        "num_heads": frozenset(range(1, 33)),
+        "head_dim": frozenset({256}),
+        "qk_nope_head_dim": frozenset({256, 512}),
+        "kv_lora_rank": frozenset({512}),
+        "qk_rope_head_dim": frozenset({0}),
+        "page_size": frozenset({64}),
+        "topk": frozenset({512, 1024, 2048}),
+        "has_kv_cache": frozenset({False, True}),
+        "has_sparse_kv_cache": frozenset({False, True}),
+        "topk_layout": frozenset({"global_slots"}),
+        "logit_cap": frozenset({False}),
+        "return_lse": frozenset({False, True}),
+        "sparse_mqa": frozenset({True}),
+    }
+
+    @register_kernel(
+        "attention",
+        "dsa_decode",
+        name="cute_dsl_dsa_sparse_mqa_decode",
+        solution="cute_dsl",
+        features={"sparse_mqa"},
+        capability=_SPARSE_MQA_CAPABILITY,
+        signatures=_SPARSE_MQA_SIGNATURES,
+        traits={
+            **_SPARSE_MQA_COMMON_TRAITS,
+            "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_dsa_sparse_mqa_decode(
+        q: torch.Tensor,
+        kv_cache: torch.Tensor | None,
+        sparse_kv_cache: torch.Tensor | None,
+        topk_slots: torch.Tensor,
+        topk_lens: torch.Tensor | None,
+        max_seqlen_k: int,
+        qk_nope_head_dim: int,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+        softmax_scale: float,
+        page_size: int,
+        q_len_per_req: int = 1,
+        kv_seq_lens: torch.Tensor | None = None,
+        logit_cap: float = 0.0,
+        k_scale: float = 1.0,
+        return_lse: bool = False,
+        out: torch.Tensor | None = None,
+        enable_pdl: bool = False,
+        *,
+        sparse_mqa: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if not sparse_mqa:
+            raise ValueError("cute_dsl_dsa_sparse_mqa requires sparse_mqa=True")
+        del (
+            max_seqlen_k,
+            qk_nope_head_dim,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            page_size,
+            q_len_per_req,
+            kv_seq_lens,
+            logit_cap,
+        )
+        return launch_cute_dsl_sparse_mqa(
+            q=q,
+            kv_cache=kv_cache,
+            sparse_kv_cache=sparse_kv_cache,
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
+            softmax_scale=softmax_scale,
+            k_scale=k_scale,
+            return_lse=return_lse,
+            out=out,
+            enable_pdl=enable_pdl,
+        )
+
+    @register_kernel(
+        "attention",
+        "dsa_prefill",
+        name="cute_dsl_dsa_sparse_mqa_prefill",
+        solution="cute_dsl",
+        features={"sparse_mqa"},
+        capability=_SPARSE_MQA_CAPABILITY,
+        signatures=_SPARSE_MQA_SIGNATURES,
+        traits={
+            **_SPARSE_MQA_COMMON_TRAITS,
+            "q_len": frozenset({1}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_dsa_sparse_mqa_prefill(
+        q: torch.Tensor,
+        kv_cache: torch.Tensor | None,
+        sparse_kv_cache: torch.Tensor | None,
+        topk_slots: torch.Tensor,
+        topk_lens: torch.Tensor | None,
+        max_seqlen_k: int,
+        qk_nope_head_dim: int,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+        softmax_scale: float,
+        page_size: int,
+        q_len_per_req: int = 1,
+        kv_seq_lens: torch.Tensor | None = None,
+        logit_cap: float = 0.0,
+        k_scale: float = 1.0,
+        return_lse: bool = False,
+        out: torch.Tensor | None = None,
+        enable_pdl: bool = False,
+        *,
+        sparse_mqa: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if not sparse_mqa:
+            raise ValueError("cute_dsl_dsa_sparse_mqa requires sparse_mqa=True")
+        del (
+            max_seqlen_k,
+            qk_nope_head_dim,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            page_size,
+            q_len_per_req,
+            kv_seq_lens,
+            logit_cap,
+        )
+        return launch_cute_dsl_sparse_mqa(
+            q=q,
+            kv_cache=kv_cache,
+            sparse_kv_cache=sparse_kv_cache,
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
+            softmax_scale=softmax_scale,
+            k_scale=k_scale,
+            return_lse=return_lse,
+            out=out,
+            enable_pdl=enable_pdl,
+        )

@@ -66,6 +66,7 @@ def _call(q, kv, slots, lengths, *, mode, width, out, lse, k_scale, solution):
         out=out,
         solution=solution,
         slot_order="selection",
+        sparse_mqa=False,
         **kwargs,
     )
 

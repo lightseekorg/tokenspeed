@@ -331,11 +331,12 @@ def test_sorted_slot_order_reaches_the_gluon_cores(tokens: int) -> None:
             value_weight=value_weight, gate=None, out=out, **kwargs
         )
         by_order[slot_order] = (
-            dsa_decode(sparse_kv_cache=None, **kwargs),
+            dsa_decode(sparse_kv_cache=None, sparse_mqa=False, **kwargs),
             out,
             dsa_prefill(
                 sparse_kv_cache=None,
                 override="gluon_dsa_prefill_fp8_dense_gfx950",
+                sparse_mqa=False,
                 **kwargs,
             ),
         )

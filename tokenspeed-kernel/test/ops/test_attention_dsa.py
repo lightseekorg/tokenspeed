@@ -572,6 +572,7 @@ def test_dsa_with_kvcache(
         page_size=64,
         solution=solution,
         slot_order="selection",
+        sparse_mqa=False,
     )
 
     ref = torch_dsa_sparse_attention(
@@ -638,6 +639,7 @@ def test_dsa_decode_dense_kvcache(device: str, q_dtype: torch.dtype, require) ->
         page_size=64,
         solution="triton",
         slot_order="selection",
+        sparse_mqa=False,
     )
 
     ref = torch_dsa_sparse_attention(
@@ -684,6 +686,7 @@ def test_dsa_lse_partials_reconstruct_full_attention(packed, degree):
         return_lse=True,
         solution="triton",
         slot_order="selection",
+        sparse_mqa=False,
     )
     reference, ref_lse = dsa_decode(topk_slots=slots, **kwargs)
     assert reference.dtype == query.dtype
@@ -1457,6 +1460,7 @@ def test_dsa_tensor_core_tiles(
         return_lse=True,
         solution="triton",
         slot_order="selection",
+        sparse_mqa=False,
     )
     supplied_out = torch.empty(
         heads, tokens, rank, device=device, dtype=torch.bfloat16
@@ -1524,6 +1528,7 @@ def test_dsa_batch_shapes_reuse_compilation(device, packed):
             return_lse=True,
             solution="triton",
             slot_order="selection",
+            sparse_mqa=False,
         )
 
     # Warm the bounded power-of-two split variants, then vary batch sizes
@@ -1585,6 +1590,7 @@ def test_dsa_strided_pages_are_read_in_place(dtype, channel_stride, monkeypatch)
             page_size=page_size,
             solution="triton",
             slot_order="selection",
+            sparse_mqa=False,
             return_lse=True,
         )
 
@@ -1706,6 +1712,7 @@ def test_dsa_prefill_dcp_records_match_dispatch(tokens, degree, local_heads):
         sparse_kv_cache=None,
         max_seqlen_k=_RECORDS_PAGES * 64,
         return_lse=True,
+        sparse_mqa=False,
         **kwargs,
     )
     expected = dispatch_dcp_attention_partials(out, lse, degree=degree)

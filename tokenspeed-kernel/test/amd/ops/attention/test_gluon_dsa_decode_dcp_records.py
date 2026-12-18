@@ -146,6 +146,7 @@ def _dispatched(q, kwargs):
         sparse_kv_cache=None,
         max_seqlen_k=PAGES * 64,
         return_lse=True,
+        sparse_mqa=False,
         **kwargs,
     )
     return dispatch_dcp_attention_partials(out, lse, degree=q.shape[0])
@@ -439,6 +440,7 @@ def test_decode_records_compile_once_across_tokens():
             sparse_kv_cache=None,
             max_seqlen_k=PAGES * 64,
             return_lse=True,
+            sparse_mqa=False,
             **kwargs,
         )
 

@@ -319,6 +319,7 @@ def test_projected_decode_core_matches_reference(tokens, heads) -> None:
         page_size=_PAGE,
         q_len_per_req=4,
         slot_order="selection",
+        sparse_mqa=False,
     )
     projected_plain = torch.einsum(
         "thc,hcn->thn", plain.float(), value_weight.float()

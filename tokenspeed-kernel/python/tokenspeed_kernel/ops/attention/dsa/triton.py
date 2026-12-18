@@ -152,7 +152,9 @@ def _dsa_packed_kv_kernel(
     head_dim: tl.constexpr,
     kv_lora_rank: tl.constexpr,
     qk_rope_head_dim: tl.constexpr,
-    row_bytes: tl.constexpr,
+    page_stride,
+    row_stride,
+    PAGE_SIZE: tl.constexpr,
     topk: tl.constexpr,
     softmax_scale,
     NUM_SPLITS: tl.constexpr,
@@ -197,7 +199,10 @@ def _dsa_packed_kv_kernel(
         cols = block_start + tl.arange(0, BLOCK_N)
         slots = tl.load(topk_indices + token * topk + cols, mask=cols < end, other=-1)
         valid = slots >= 0
-        kv_rows = slots.to(tl.int64) * row_bytes
+        slots_i64 = slots.to(tl.int64)
+        kv_rows = (slots_i64 // PAGE_SIZE) * page_stride + (
+            slots_i64 % PAGE_SIZE
+        ) * row_stride
         # Dequantize the gathered rows once; the BF16 latent tile serves as
         # both keys and values.
         latent = tl.load(
@@ -625,6 +630,26 @@ def _launch_dsa_kernel(
     return out, lse
 
 
+def _packed_kv_layout(
+    packed_kv: torch.Tensor,
+) -> tuple[torch.Tensor, tuple[int, int, int]]:
+    """View packed FP8 KV rows as ``[slots, row_bytes]`` or ``[pages, page_size,
+    row_bytes]`` without copying, returning ``(view, (page_stride, row_stride, page_size))``.
+    """
+    if packed_kv.dim() == 4:
+        packed_kv = (
+            packed_kv.squeeze(1) if packed_kv.shape[1] == 1 else packed_kv.squeeze(2)
+        )
+        return packed_kv, (
+            int(packed_kv.stride(0)),
+            int(packed_kv.stride(1)),
+            int(packed_kv.shape[1]),
+        )
+    if packed_kv.dim() == 3 and packed_kv.shape[1] == 1:
+        packed_kv = packed_kv.squeeze(1)
+    return packed_kv, (int(packed_kv.stride(0)), int(packed_kv.stride(0)), 1)
+
+
 def _run_packed_kv(
     q: torch.Tensor,
     packed_kv: torch.Tensor,
@@ -637,6 +662,7 @@ def _run_packed_kv(
     return_lse: bool,
     enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    packed_kv, kv_layout_args = _packed_kv_layout(packed_kv)
     return _launch_dsa_kernel(
         _dsa_packed_kv_kernel,
         q,
@@ -645,7 +671,7 @@ def _run_packed_kv(
             packed_kv.view(torch.float32),
             packed_kv.view(torch.bfloat16),
         ),
-        (int(packed_kv.shape[1]),),
+        kv_layout_args,
         topk_indices,
         topk_lens,
         softmax_scale=softmax_scale,
@@ -822,8 +848,19 @@ def _run_dsa(
     out: torch.Tensor | None,
     return_lse: bool,
     enable_pdl: bool,
+    sparse_mqa: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     q = _flatten_query(q).contiguous()
+    mqa_head_dim = q.shape[-1]
+    if sparse_mqa:
+        if qk_rope_head_dim != 0 or mqa_head_dim * 2 != kv_lora_rank:
+            raise ValueError(
+                f"sparse_mqa expects qk_rope_head_dim=0 and kv_lora_rank=2*head_dim, "
+                f"got qk_rope_head_dim={qk_rope_head_dim}, head_dim={mqa_head_dim}, "
+                f"kv_lora_rank={kv_lora_rank}"
+            )
+        # Pad [q | 0] so the zero-RoPE latent kernel scores q . K and returns [O_K | O_V].
+        q = torch.nn.functional.pad(q, (0, mqa_head_dim))
     topk_slots = topk_slots.contiguous()
     topk_lens = (
         torch.full(
@@ -837,7 +874,7 @@ def _run_dsa(
     if packed_kv_cache is not None:
         result, lse = _run_packed_kv(
             q,
-            _flatten_packed_kv_cache(packed_kv_cache).contiguous(),
+            packed_kv_cache,
             topk_slots,
             topk_lens,
             softmax_scale=softmax_scale,
@@ -859,6 +896,9 @@ def _run_dsa(
             enable_pdl=enable_pdl,
         )
 
+    if sparse_mqa:
+        result = result[..., mqa_head_dim:].contiguous()
+
     if out is not None:
         out.copy_(result.reshape_as(out))
         result = out
@@ -870,6 +910,7 @@ def _run_dsa(
     "dsa_decode",
     name="triton_dsa_decode",
     solution="triton",
+    features={"sparse_mqa"},
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     signatures=frozenset(
         {
@@ -884,7 +925,7 @@ def _run_dsa(
         # no batch_invariant feature, so a bitwise envelope still cannot select
         # it for width > 4.
         "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
-        "qk_nope_head_dim": frozenset({128, 192, 256}),
+        "qk_nope_head_dim": frozenset({128, 192, 256, 512}),
         "kv_lora_rank": frozenset({128, 512}),
         "qk_rope_head_dim": frozenset({0, 64}),
         "page_size": frozenset({64}),
@@ -894,6 +935,7 @@ def _run_dsa(
         "topk_layout": frozenset({"global_slots"}),
         "logit_cap": frozenset({False}),
         "return_lse": frozenset({False, True}),
+        "sparse_mqa": frozenset({False, True}),
     },
     priority=Priority.PORTABLE,
 )
@@ -916,6 +958,8 @@ def triton_dsa_decode(
     return_lse: bool = False,
     out: torch.Tensor | None = None,
     enable_pdl: bool = False,
+    *,
+    sparse_mqa: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     del kv_seq_lens
     return _run_dsa(
@@ -931,6 +975,7 @@ def triton_dsa_decode(
         out=out,
         return_lse=return_lse,
         enable_pdl=enable_pdl,
+        sparse_mqa=sparse_mqa,
     )
 
 
@@ -939,6 +984,7 @@ def triton_dsa_decode(
     "dsa_prefill",
     name="triton_dsa_prefill",
     solution="triton",
+    features={"sparse_mqa"},
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     signatures=frozenset(
         {
@@ -948,7 +994,7 @@ def triton_dsa_decode(
     ),
     traits={
         "q_len": frozenset({1}),
-        "qk_nope_head_dim": frozenset({128, 192, 256}),
+        "qk_nope_head_dim": frozenset({128, 192, 256, 512}),
         "kv_lora_rank": frozenset({128, 512}),
         "qk_rope_head_dim": frozenset({0, 64}),
         "page_size": frozenset({64}),
@@ -958,6 +1004,7 @@ def triton_dsa_decode(
         "topk_layout": frozenset({"global_slots"}),
         "logit_cap": frozenset({False}),
         "return_lse": frozenset({False, True}),
+        "sparse_mqa": frozenset({False, True}),
     },
     priority=Priority.PORTABLE,
 )
@@ -980,6 +1027,8 @@ def triton_dsa_prefill(
     return_lse: bool = False,
     out: torch.Tensor | None = None,
     enable_pdl: bool = False,
+    *,
+    sparse_mqa: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     del kv_seq_lens
     return _run_dsa(
@@ -995,6 +1044,7 @@ def triton_dsa_prefill(
         out=out,
         return_lse=return_lse,
         enable_pdl=enable_pdl,
+        sparse_mqa=sparse_mqa,
     )
 
 
@@ -1089,13 +1139,11 @@ def triton_dsa_plan(
 _TOPK_SIGNATURES = frozenset(
     {
         format_signature(
-            q=dense_tensor_format(torch.bfloat16),
-            weights=dense_tensor_format(torch.float32),
-        ),
-        format_signature(
-            q=dense_tensor_format(torch.bfloat16),
-            weights=dense_tensor_format(torch.bfloat16),
-        ),
+            q=dense_tensor_format(q_dtype),
+            weights=dense_tensor_format(w_dtype),
+        )
+        for q_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        for w_dtype in (torch.float32, torch.bfloat16)
     }
 )
 
@@ -1132,6 +1180,7 @@ def triton_dsa_decode_topk_fp8(
     topk_layout: str = "global_slots",
     block_table_base_offsets: torch.Tensor | None = None,
     index_k_cache: torch.Tensor | None = None,
+    q_scales: torch.Tensor | None = None,
     seq_lens_2d: torch.Tensor | None = None,
     plan: object | None = None,
     out: torch.Tensor | None = None,
@@ -1149,6 +1198,7 @@ def triton_dsa_decode_topk_fp8(
         topk_layout=topk_layout,
         block_table_base_offsets=block_table_base_offsets,
         index_k_cache=index_k_cache,
+        q_scales=q_scales,
         seq_lens_2d=seq_lens_2d,
         plan=plan,
         out=out,
@@ -1184,6 +1234,7 @@ def triton_dsa_prefill_topk_fp8(
     softmax_scale: float,
     index_k_cache: torch.Tensor | None = None,
     page_size: int | None = None,
+    q_scales: torch.Tensor | None = None,
     max_logits_bytes: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
@@ -1200,6 +1251,7 @@ def triton_dsa_prefill_topk_fp8(
         softmax_scale=softmax_scale,
         index_k_cache=index_k_cache,
         page_size=page_size,
+        q_scales=q_scales,
         max_logits_bytes=max_logits_bytes,
         out=out,
         lens_out=lens_out,
@@ -1351,6 +1403,8 @@ def triton_dsa_sharded_index_candidates(
         weights = weights.float() * q_scales * float(softmax_scale)
         q = q.to(torch.bfloat16)
         softmax_scale = 1.0
+    elif q.dtype == torch.float8_e4m3fn:
+        q = q.to(torch.bfloat16)
     elif current_platform().is_nvidia:
         quantized, weights = quantize_index_query_weights(q, weights, softmax_scale)
         q = quantized.to(torch.bfloat16)

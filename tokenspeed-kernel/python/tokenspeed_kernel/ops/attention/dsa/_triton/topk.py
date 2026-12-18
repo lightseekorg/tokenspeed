@@ -1003,6 +1003,140 @@ def quantize_index_query_weights(
     return q_fp8, folded
 
 
+@triton.jit(
+    do_not_specialize=[
+        "softmax_scale",
+        "amax_floor",
+        "q_row_stride",
+        "q_head_stride",
+        "weights_row_stride",
+        "heads",
+    ]
+)
+def _quantize_index_query_weights_pow2_kernel(
+    q_ptr,
+    weights_ptr,
+    q_out_ptr,
+    weights_out_ptr,
+    softmax_scale,
+    amax_floor,
+    q_row_stride,
+    q_head_stride,
+    weights_row_stride,
+    heads,
+    DIM: tl.constexpr,
+    HEADS_PER_PROGRAM: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1) * HEADS_PER_PROGRAM + tl.arange(0, HEADS_PER_PROGRAM)
+    head_mask = head < heads
+    cols = tl.arange(0, DIM)
+    y = tl.load(
+        q_ptr + row * q_row_stride + head[:, None] * q_head_stride + cols[None, :],
+        mask=head_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    # Ceil-pow2 FP32 scale per (token, head).
+    amax = tl.maximum(tl.max(tl.abs(y), axis=1), amax_floor.to(tl.float32))
+    scale = amax / FP8_MAX
+    tl.static_assert(scale.dtype == tl.float32)
+    scale = ((scale.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000).to(
+        tl.float32, bitcast=True
+    )
+    quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+    y_q = tl.clamp(y * quant_scale[:, None], -FP8_MAX, FP8_MAX).to(
+        q_out_ptr.dtype.element_ty
+    )
+    tl.store(
+        q_out_ptr + (row * heads + head[:, None]) * DIM + cols[None, :],
+        y_q,
+        mask=head_mask[:, None],
+    )
+    w = tl.load(weights_ptr + row * weights_row_stride + head, mask=head_mask)
+    tl.store(
+        weights_out_ptr + row * heads + head,
+        w.to(tl.float32) * scale * softmax_scale,
+        mask=head_mask,
+    )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def quantize_index_query_weights_pow2(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    *,
+    amax_floor: float,
+    weights_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize index queries to E4M3 with ceil-pow2 per-(token, head) scales
+    and fold each scale and ``softmax_scale`` into the head weights.
+
+    Matches the NemoChonk indexer quantization:
+    ``scale = ceil_pow2(max(amax, amax_floor) / 448)``,
+    ``q_fp8 = clamp(q / scale, -448, 448).to(e4m3)``, and
+    ``weights_out = weights.float() * scale * softmax_scale``.
+
+    Args:
+        q: ``[tokens, heads, 128]`` BF16/FP16 index queries, unit last stride.
+        weights: ``[tokens, heads]`` head weights, unit last stride.
+        softmax_scale: Score scale folded into weights (``head_dim**-0.5 * heads**-0.5``).
+        amax_floor: Finite non-negative floor on per-head amax.
+        weights_out: Optional contiguous combined-weight output; otherwise FP32.
+
+    Returns:
+        ``[tokens, heads, 128]`` contiguous E4M3 queries and ``[tokens, heads]``
+        contiguous combined weights in ``weights_out``'s dtype, or FP32.
+    """
+    if not (math.isfinite(amax_floor) and amax_floor >= 0.0):
+        raise ValueError(
+            f"amax_floor must be finite and non-negative, got {amax_floor!r}"
+        )
+    tokens, heads, dim = q.shape
+    if dim != 128 or q.stride(-1) != 1 or weights.stride(-1) != 1:
+        raise ValueError("expects [tokens, heads, 128] queries and unit-stride rows")
+    if weights.shape != (tokens, heads):
+        raise ValueError(f"weights must have shape {(tokens, heads)}")
+    q_fp8 = torch.empty(
+        (tokens, heads, dim), dtype=torch.float8_e4m3fn, device=q.device
+    )
+    folded = (
+        torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+        if weights_out is None
+        else weights_out
+    )
+    if tokens:
+        per_program = 1 if tokens * heads <= 4096 else 8
+        enable_pdl = pdl_enabled()
+        _quantize_index_query_weights_pow2_kernel[
+            (tokens, triton.cdiv(heads, per_program))
+        ](
+            q,
+            weights,
+            q_fp8,
+            folded,
+            float(softmax_scale),
+            float(amax_floor),
+            q.stride(0),
+            q.stride(1),
+            weights.stride(0),
+            heads,
+            DIM=dim,
+            HEADS_PER_PROGRAM=per_program,
+            FP8_MAX=float(torch.finfo(torch.float8_e4m3fn).max),
+            ENABLE_PDL=enable_pdl,
+            num_warps=1 if per_program == 1 else 4,
+            num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    return q_fp8, folded
+
+
 @triton.jit
 def _index_k_write_quantize_query_kernel(
     fp8_buf_ptr,
@@ -2277,6 +2411,7 @@ def _triton_dsa_decode_topk_fp8_impl(
     topk_layout: str = "global_slots",
     block_table_base_offsets: torch.Tensor | None = None,
     index_k_cache: torch.Tensor | None = None,
+    q_scales: torch.Tensor | None = None,
     seq_lens_2d: torch.Tensor | None = None,
     plan: object | None = None,
     out: torch.Tensor | None = None,
@@ -2286,6 +2421,10 @@ def _triton_dsa_decode_topk_fp8_impl(
         raise RuntimeError("Triton DSA paged top-k requires packed FP8 index_k_cache")
     if weights.dtype != torch.float32:
         weights = weights.float()
+    if q.dtype == torch.float8_e4m3fn:
+        if q_scales is not None:
+            weights = weights * q_scales.float()
+        q = q.to(torch.bfloat16)
     return dsa_decode_topk_fp8(
         q,
         index_k_cache,
@@ -2314,6 +2453,7 @@ def _triton_dsa_prefill_topk_fp8_impl(
     softmax_scale: float,
     index_k_cache: torch.Tensor | None = None,
     page_size: int | None = None,
+    q_scales: torch.Tensor | None = None,
     max_logits_bytes: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
@@ -2324,6 +2464,10 @@ def _triton_dsa_prefill_topk_fp8_impl(
         )
     if weights.dtype != torch.float32:
         weights = weights.float()
+    if q.dtype == torch.float8_e4m3fn:
+        if q_scales is not None:
+            weights = weights * q_scales.float()
+        q = q.to(torch.bfloat16)
     return dsa_prefill_topk_fp8(
         q,
         index_k_cache,
@@ -2351,5 +2495,6 @@ __all__ = [
     "local_topk_to_global_slots",
     "mark_forced_initial_local_logits",
     "quantize_index_query_weights",
+    "quantize_index_query_weights_pow2",
     "prefill_topk_to_global_slots",
 ]

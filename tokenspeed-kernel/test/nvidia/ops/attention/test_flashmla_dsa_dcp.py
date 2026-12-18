@@ -80,6 +80,7 @@ def test_flashmla_dsa_dcp_partials(phase, q_len, degree):
         return_lse=True,
         solution="flashmla",
         slot_order="selection",
+        sparse_mqa=False,
     )
     if packed:
         kwargs["q_len_per_req"] = q_len
@@ -274,6 +275,7 @@ def test_dsa_dcp_compacted_partials_match_masked(
             return_lse=True,
             solution=solution,
             slot_order="selection",
+            sparse_mqa=False,
         )
         if phase == "decode":
             return dsa_decode(q_len_per_req=q_len, **kwargs)

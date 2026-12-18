@@ -289,12 +289,16 @@ class AttnConfig:
                 self.kv_cache_dtype is torch.bfloat16 and not self.kv_cache_mxfp8
             )
             packed_mxfp8 = self.kv_cache_dtype is torch.uint8 and self.kv_cache_mxfp8
-            if not is_v41 and (
-                not (native_bf16 or packed_mxfp8)
-                or self.kv_cache_quant_method != "none"
+            packed_fp8 = (
+                self.kv_cache_dtype is torch.uint8
+                and self.kv_cache_quant_method == "fp8_packed"
+            )
+            if not is_v41 and not (
+                ((native_bf16 or packed_mxfp8) and self.kv_cache_quant_method == "none")
+                or packed_fp8
             ):
                 raise ValueError(
-                    "query context parallelism requires a bf16 or packed MXFP8 KV cache; got "
+                    "query context parallelism requires a bf16, packed FP8, or packed MXFP8 KV cache; got "
                     f"{self.kv_cache_dtype} (mxfp8={self.kv_cache_mxfp8}, quant "
                     f"method {self.kv_cache_quant_method!r})"
                 )

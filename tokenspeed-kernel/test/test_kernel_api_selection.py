@@ -2132,6 +2132,7 @@ def _attention_dsa_decode() -> object:
     topk_lens = torch.empty((2,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_decode(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=None,
         sparse_kv_cache=sparse_kv_cache,
@@ -2200,6 +2201,7 @@ def _attention_dsa_decode_fp8_dense_rank128_q4(
     topk_lens = torch.empty((8,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_decode(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2228,6 +2230,7 @@ def _attention_dsa_decode_fp8_dense_rank512(
     topk_lens = torch.empty((8,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_decode(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2256,6 +2259,7 @@ def _attention_dsa_decode_fp8_sparse_rank512(
     topk_lens = torch.empty((8,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_decode(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=None,
         sparse_kv_cache=sparse_kv_cache,
@@ -2282,6 +2286,7 @@ def _attention_dsa_decode_glm53_flash_bf16_dense() -> object:
     topk_lens = torch.empty((4,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_decode(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2311,6 +2316,7 @@ def _attention_dsa_prefill() -> object:
     topk_lens = torch.empty((2,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_prefill(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=None,
         sparse_kv_cache=sparse_kv_cache,
@@ -2332,6 +2338,7 @@ def _attention_dsa_prefill_glm53_flash_bf16_dense() -> object:
     topk_lens = torch.empty((1,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_prefill(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2355,6 +2362,7 @@ def _attention_dsa_prefill_glm53_flash_fp8_dense(
     topk_lens = torch.empty((1,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_prefill(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2382,6 +2390,7 @@ def _attention_dsa_prefill_fp8_dense(
     topk_lens = torch.empty((2,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_prefill(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2407,6 +2416,7 @@ def _attention_dsa_decode_fp8_dense_rank128() -> object:
     topk_lens = torch.empty((2,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_decode(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2428,6 +2438,7 @@ def _attention_dsa_prefill_bf16_dense_rank128() -> object:
     topk_lens = torch.empty((2,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_prefill(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2449,6 +2460,7 @@ def _attention_dsa_prefill_fp8_dense_rank128() -> object:
     topk_lens = torch.empty((2,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_prefill(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=kv_cache,
         sparse_kv_cache=None,
@@ -2470,6 +2482,7 @@ def _attention_dsa_prefill_fp8_packed_rank512() -> object:
     topk_lens = torch.empty((2,), dtype=torch.int32)
     return _attention_dsa_pkg.dsa_prefill(
         slot_order="selection",
+        sparse_mqa=False,
         q=q,
         kv_cache=None,
         sparse_kv_cache=sparse_kv_cache,
