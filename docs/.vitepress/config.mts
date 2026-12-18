@@ -110,7 +110,7 @@ export default defineConfig({
             link: "/recipes/nemotron-3-super"
           },
           {
-            text: "Qwen3 dense / Qwen3-30B-A3B",
+            text: "Qwen3-0.6B on Ascend NPU",
             link: "/recipes/qwen3"
           },
           { text: "Qwen3.8", link: "/recipes/qwen3-8" },

@@ -1687,33 +1687,6 @@ export const recipes: Recipe[] = [
     ]
   },
   {
-    id: "qwen3-30b-a3b",
-    family: "Qwen",
-    name: "Qwen3-30B-A3B",
-    page: "qwen3",
-    variants: [
-      {
-        id: "nvidia",
-        platforms: ["gb200", "gb300"],
-        topology: "2 GPUs",
-        weights: "BF16",
-        bin: "tokenspeed serve",
-        model: "Qwen/Qwen3-30B-A3B",
-        args: [
-          "--served-model-name qwen3-30b-a3b",
-          "--tensor-parallel-size 2",
-          "--enable-expert-parallel",
-          "--moe-backend flashinfer_cutlass",
-          "--max-model-len 40960",
-          "--reasoning-parser qwen3",
-          "--host 0.0.0.0",
-          "--port 8000"
-        ],
-        verify: readiness
-      }
-    ]
-  },
-  {
     id: "gpt-oss-120b",
     family: "gpt-oss",
     name: "gpt-oss-120b",
