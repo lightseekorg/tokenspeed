@@ -102,6 +102,10 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     _n32_scale_offset,
     n16_mxfp4_shape,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
+    a_operand_lds_layout,
+    lds_copy_layout,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     _mxfp4_quantize_tile_impl,
     scaled_downcast_layout,
@@ -1772,8 +1776,8 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_gfx950(
 
 @gluon.constexpr_function
 def _stage2_a_smem_layout(dot_a, block_m, row_bytes):
-    """Padded LDS layout of a stage-2 A tile ``[block_m, row_bytes]``: rows
-    copied whole by async copies, read back conflict-free as MFMA operands."""
+    """Padded LDS layout of a stage-2 A tile ``[block_m, row_bytes]`` with rows
+    in order, copied whole by async copies."""
     api = gl.amd.cdna4.compute_efficient_padded_shared_layout(
         dot_a, [block_m, row_bytes], gl.uint8, is_k_contig=True
     )
@@ -1908,19 +1912,23 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
     a_scale_l: gl.constexpr = layouts[3]
     b_scale_l: gl.constexpr = layouts[4]
 
-    # A blocks are contiguous rows of the intermediate: whole 16-byte pieces
-    # per lane, ``I_PK / 16`` lanes a row.
-    copy_l: gl.constexpr = gl.BlockedLayout(
-        [1, 16], [64 // (I_PK // 16), I_PK // 16], [WARPS, 1], [1, 0]
-    )
+    # A blocks are contiguous rows of the intermediate, copied in whole
+    # 16-byte pieces per lane. Rows of 256 bytes or more take the
+    # conflict-free operand layout, with copies that follow its row order.
+    # 128-byte rows in order read with 2-way conflicts only, and measured
+    # slower reordered (GLM-5.3 TP8 prefill), so they keep the row order.
+    if I_PK >= 256:
+        a_smem_l: gl.constexpr = a_operand_lds_layout(dot_a, BLOCK_M, I_PK)
+        copy_l: gl.constexpr = lds_copy_layout(a_smem_l, WARPS)
+    else:
+        a_smem_l: gl.constexpr = _stage2_a_smem_layout(dot_a, BLOCK_M, I_PK)
+        copy_l: gl.constexpr = gl.BlockedLayout(
+            [1, 16], [64 // (I_PK // 16), I_PK // 16], [WARPS, 1], [1, 0]
+        )
     cr = gl.arange(0, BLOCK_M, gl.SliceLayout(1, copy_l))
     cc = gl.arange(0, I_PK, gl.SliceLayout(0, copy_l))
     copy_off = cr[:, None] * I_PK + cc[None, :]
-    a_smem = gl.allocate_shared_memory(
-        gl.uint8,
-        [A_STAGES, BLOCK_M, I_PK],
-        _stage2_a_smem_layout(dot_a, BLOCK_M, I_PK),
-    )
+    a_smem = gl.allocate_shared_memory(gl.uint8, [A_STAGES, BLOCK_M, I_PK], a_smem_l)
     ask = gl.arange(0, 4, gl.SliceLayout(0, a_scale_l))
     asm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, a_scale_l))
     as_off = asm[:, None] * I_SC + ask[None, :]

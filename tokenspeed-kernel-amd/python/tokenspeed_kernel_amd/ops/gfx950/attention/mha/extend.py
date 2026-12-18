@@ -49,9 +49,11 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _mfma_unscaled_fp8,
     _split_columns,
     _wave_maxima_unchanged,
+    async_copy_layout,
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_shared_layout,
     max,
     maximum,
     reject_block_scales,
@@ -397,6 +399,39 @@ class ExtendConfig:
                 [NUM_WARPS, 1],
                 [1, 0],
             )
+            # A wave's copy fills 256 bytes, four rows: one pass over the 64
+            # LDS banks. Padding each such group shifts the next four rows by
+            # 16 bytes for K, whose ds_read_b128 serves keys 0-3, 12-15, 20-23
+            # and 24-27 of one 16-byte column together, and by 32 bytes for V,
+            # whose ds_read_b64_tr_b8 serves 32 bytes of eight consecutive
+            # keys together, so each read touches every bank once. The
+            # built-in's paddings, sized for 128-bit copies and its own row
+            # order, leave both reads two-way conflicted under these copies.
+            assert HEAD_DIM == 64
+            copy_elems = 64 * load_vec
+            k_smem_layout = gl.PaddedSharedLayout.with_identity_for(
+                [[copy_elems, 16]], [BLOCK_N, HEAD_DIM], [1, 0]
+            )
+            v_smem_layout = gl.PaddedSharedLayout.with_identity_for(
+                [[copy_elems, 32]], [BLOCK_N, HEAD_DIM], [1, 0]
+            )
+        elif IS_FP8 and v_layout.k_width == 4:
+            # At k_width 4 a transposed V read (ds_read_b64_tr_b8) serves keys
+            # 0-3 and 8-11 together, which row-major V leaves two-way bank
+            # conflicted and the built-in's V layout four-way. K's row order,
+            # with 32 bytes of padding per wave copy for V, keeps both K and V
+            # reads free of conflicts, and one copy layout fills both tiles.
+            k_smem_layout = kv_shared_layout(
+                k_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=True
+            )
+            load_vec = 128 // KV_DTYPE.primitive_bitwidth
+            v_smem_layout = gl.PaddedSharedLayout(
+                [[64 * load_vec, 32]],
+                k_smem_layout.offset_bases,
+                [],
+                [BLOCK_N, HEAD_DIM],
+            )
+            load_layout = async_copy_layout(k_smem_layout, load_vec, NUM_WARPS)
         self.load_layout = gl.constexpr(load_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)

@@ -202,7 +202,7 @@ def test_evalscope_configs_use_expected_dataset_sources():
         # MI35x has hit GPU memory-access faults at eval batch size 64.
         (
             "gpt-oss-120b-mxfp4-evalscope-gpqa-diamond-amd.yaml",
-            "amd-mi35x-2gpu-test",
+            "amd-mi350-2gpu",
             "amd/gpt-oss-120b-w-mxfp4-a-fp8",
             "16",
             "post-submit",
@@ -236,7 +236,7 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
         ["per-commit", "manual"] if (tp_size, ep_size) == (8, 1) else ["manual"]
     )
     assert task["triggers"] == expected_triggers
-    assert task["runner"]["labels"] == [f"amd-mi35x-{tp_size}gpu-test"]
+    assert task["runner"]["labels"] == [f"amd-mi350-{tp_size}gpu"]
     assert (
         flag_value(server_tokens, "--model")
         == "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4"
@@ -294,7 +294,7 @@ def test_qwen38_flash_next_mxfp4_runs_gsm8k_on_amd_tp1():
     server_tokens = shlex.split(task["server"]["command"])
     eval_tokens = shlex.split(task["eval"]["command"])
 
-    assert task["runner"]["labels"] == ["amd-mi35x-1gpu-test"]
+    assert task["runner"]["labels"] == ["amd-mi350-1gpu"]
     assert task["install"] == ["bash test/ci_system/install_deps_rocm.sh"]
     model = "amd/Qwen3.8-Flash-Next-Quark-MXFP4"
     assert flag_value(server_tokens, "--model") == model
@@ -319,7 +319,7 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         "deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml",
         "deepseek-v4.1-flash-dspark-evalscope-gsm8k-amd.yaml",
     )
-    labels = ("b200-4gpu", "amd-mi35x-4gpu-test")
+    labels = ("b200-4gpu", "amd-mi350-4gpu")
     names = (
         "eval-deepseek-v4.1-flash-dspark-gsm8k",
         "eval-deepseek-v4.1-flash-dspark-gsm8k-amd",
