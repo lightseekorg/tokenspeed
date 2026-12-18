@@ -637,7 +637,7 @@ class CacheGroupRouter(AttentionBackend):
             if self._verify_layout is not None:
                 layout = self._verify_layout
                 if isinstance(layout, AdaptiveVerifyLayout):
-                    override = layout.decode_write_locations()
+                    override = layout.decode_write_locations(gid)
                     if override is not None:
                         return override
                 locs = torch.where(

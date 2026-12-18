@@ -43,8 +43,13 @@ class AdaptiveVerifyLayout:
     scatter_rows: "Tensor | None" = None
     owns_recurrent_state_commit: bool = False
 
-    def decode_write_locations(self) -> "Tensor | None":
-        """Optional device-resolved decode write locations owned by this layout."""
+    def decode_write_locations(self, group_id: str) -> "Tensor | None":
+        """Optional device-resolved decode write locations for one cache group.
+
+        ``group_id`` is the writing layer's cache group; a layout that only
+        resolves some groups returns None for the rest so they keep the
+        standard ``source_rows`` gather.
+        """
         return None
 
 

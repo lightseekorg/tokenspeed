@@ -63,10 +63,11 @@ in-tree path verbatim.
   (`_is_capture_mode` / `_is_cuda_graph_phase` and `capture_session(graph)`)
   for custom decode graphs and restore prior flags on normal or exceptional
   exit, while keeping target execution behind an explicit host entry point.
-- `AdaptiveVerifyLayout.decode_write_locations()` and
+- `AdaptiveVerifyLayout.decode_write_locations(group_id)` and
   `owns_recurrent_state_commit` / `layout_owns_recurrent_state_commit(layout)`:
-  a custom layout may return device-resolved decode write locations (bypassing
-  `CacheGroupRouter`'s host `source_rows` gather) and declare ownership of
+  a custom layout may return device-resolved decode write locations for the
+  writing layer's cache group (bypassing `CacheGroupRouter`'s host
+  `source_rows` gather; other groups return `None`) and declare ownership of
   recurrent-state commits so drafter/head paths do not duplicate commits or
   scatter steps. Default `AdaptiveVerifyLayout` returns `None` and sets
   `owns_recurrent_state_commit = False`.

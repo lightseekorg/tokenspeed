@@ -1735,48 +1735,50 @@ class ForwardStepRunner:
                     )
                     metadata_settle = lambda: None
 
-        # _can_use_graph already requires a decode mode, so this branches on
-        # the mode alone: decode → unified refresh; extend/mixed → construct.
-        if ctx.forward_mode.is_decode():
-            self._prepare_decode_metadata(
-                padded_bs,
-                bs,
-                req_pool_indices,
-                seq_lens,
-                forward_mode=ctx.forward_mode,
-                use_graph=use_graph,
-                settle=metadata_settle,
-                block_tables=block_tables,
-                verify_layout=verify_layout,
-                resolve_verify_layout=resolve_verify_layout,
-            )
-        else:
-            settle()
-            # Extend/mixed (and the never-in-practice eager idle): dynamic
-            # shapes, fresh construction.
-            self._init_forward_metadata(
-                padded_bs,
-                ctx.num_extends,
-                req_pool_indices,
-                seq_lens,
-                forward_mode=ctx.forward_mode,
-                extend_with_prefix=extend_with_prefix,
-                extend_prefix_lens=extend_prefix_lens,
-                extend_prefix_lens_cpu=extend_prefix_lens_cpu,
-                extend_seq_lens=extend_seq_lens,
-                extend_seq_lens_cpu=extend_seq_lens_cpu,
-                extend_replay_lens_cpu=extend_replay_lens_cpu,
-                extend_prompt_lens_cpu=extend_prompt_lens_cpu,
-                extend_state_checkpoint_lens_cpu=extend_state_checkpoint_lens_cpu,
-                query_shard=ctx.query_shard,
-                positions=positions,
-                global_num_tokens=ctx.global_num_tokens,
-                all_decode_or_idle=ctx.all_decode_or_idle,
-                capture_hidden_mode=ctx.capture_hidden_mode,
-                num_tokens=ctx.input_num_tokens,
-                block_tables=block_tables,
-                block_tables_cpu=block_tables_cpu,
-            )
+            # _can_use_graph already requires a decode mode, so this branches on
+            # the mode alone: decode → unified refresh; extend/mixed → construct.
+            # Both stay inside the selection scope so an overlapped agreement is
+            # joined after the draft refresh, before the scope drains it.
+            if ctx.forward_mode.is_decode():
+                self._prepare_decode_metadata(
+                    padded_bs,
+                    bs,
+                    req_pool_indices,
+                    seq_lens,
+                    forward_mode=ctx.forward_mode,
+                    use_graph=use_graph,
+                    settle=metadata_settle,
+                    block_tables=block_tables,
+                    verify_layout=verify_layout,
+                    resolve_verify_layout=resolve_verify_layout,
+                )
+            else:
+                settle()
+                # Extend/mixed (and the never-in-practice eager idle): dynamic
+                # shapes, fresh construction.
+                self._init_forward_metadata(
+                    padded_bs,
+                    ctx.num_extends,
+                    req_pool_indices,
+                    seq_lens,
+                    forward_mode=ctx.forward_mode,
+                    extend_with_prefix=extend_with_prefix,
+                    extend_prefix_lens=extend_prefix_lens,
+                    extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+                    extend_seq_lens=extend_seq_lens,
+                    extend_seq_lens_cpu=extend_seq_lens_cpu,
+                    extend_replay_lens_cpu=extend_replay_lens_cpu,
+                    extend_prompt_lens_cpu=extend_prompt_lens_cpu,
+                    extend_state_checkpoint_lens_cpu=extend_state_checkpoint_lens_cpu,
+                    query_shard=ctx.query_shard,
+                    positions=positions,
+                    global_num_tokens=ctx.global_num_tokens,
+                    all_decode_or_idle=ctx.all_decode_or_idle,
+                    capture_hidden_mode=ctx.capture_hidden_mode,
+                    num_tokens=ctx.input_num_tokens,
+                    block_tables=block_tables,
+                    block_tables_cpu=block_tables_cpu,
+                )
 
         if not preselect_layout:
             self._decode_query_tokens = None

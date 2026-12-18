@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -194,7 +194,7 @@ def test_default_provider_and_layout_no_plugin_behavior():
     assert layout.owns_recurrent_state_commit is False
     assert layout_owns_recurrent_state_commit(layout) is False
     assert layout_owns_recurrent_state_commit(None) is False
-    assert layout.decode_write_locations() is None
+    assert layout.decode_write_locations("0") is None
 
     owned_layout = AdaptiveVerifyLayout(
         query_capacity=32,
@@ -211,15 +211,20 @@ def test_default_provider_and_layout_no_plugin_behavior():
 
 def test_router_write_locations_respects_layout_override():
     custom_locs = torch.tensor([10, 20, 30, 40], dtype=torch.int64)
+    asked = []
 
     class CustomLayout(AdaptiveVerifyLayout):
-        def decode_write_locations(self):
-            return custom_locs
+        def decode_write_locations(self, group_id):
+            asked.append(group_id)
+            return custom_locs if group_id == "g0" else None
 
     router = CacheGroupRouter.__new__(CacheGroupRouter)
-    router.leaves = {"g0": object()}
+    router.leaves = {"g0": object(), "g1": object()}
     router.decode_write_locations = SimpleNamespace(
-        by_group={"g0": torch.arange(8, dtype=torch.int64)},
+        by_group={
+            "g0": torch.arange(8, dtype=torch.int64),
+            "g1": torch.arange(100, 108, dtype=torch.int64),
+        },
         tokens_per_req=2,
     )
     router._decode_request_offset = 0
@@ -233,6 +238,11 @@ def test_router_write_locations_respects_layout_override():
     layer = SimpleNamespace(group_id="g0")
     out = router.write_locations(layer, ForwardMode.DECODE)
     assert torch.equal(out, custom_locs)
+
+    # Another cache group gets its own gathered slots, never the g0 override.
+    other = router.write_locations(SimpleNamespace(group_id="g1"), ForwardMode.DECODE)
+    assert other.tolist() == [100, 101, 102, 103]
+    assert asked == ["g0", "g1"]
 
     # Default AdaptiveVerifyLayout falls through to standard source_rows gather.
     router._verify_layout = AdaptiveVerifyLayout(
@@ -371,50 +381,142 @@ def test_native_short_circuit_batches_respects_min_gain_and_early_native(monkeyp
     assert 4 not in provider2._early_native_batches
 
 
-def test_dflash_observe_round_outcomes_gates_on_global_bs_not_local_bs():
-    """Local live_bs==1 inside global B4/B8 step still reports feedback; global B1/B2 skips."""
+def test_dflash_observe_round_outcomes_mirrors_target_forward_gate():
+    """Feedback is skipped only for a full-width round at the native batch the
+    target forward ran at: the decode graph batch, or the eager local batch."""
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
 
     calls = []
+    regions = []
     provider = SimpleNamespace(
         is_native_full_batch=lambda bs: bs in (1, 2),
         finish_round=lambda *args, **kwargs: calls.append(kwargs),
     )
     controller = SimpleNamespace(feedback=SimpleNamespace(active=[0]))
+
+    @contextmanager
+    def named_region(name):
+        regions.append(name)
+        yield
+
     drafter = DFlash.__new__(DFlash)
     drafter.spec_num_tokens = 8
     drafter._native_bs1 = True
     drafter._adaptive_verify = controller
     drafter._adaptive_npu = SimpleNamespace(provider=provider, controller=controller)
     drafter._full_verify_qlens = None
+    drafter.memory_saver_adapter = SimpleNamespace(named_region=named_region)
     drafter.runtime_states = SimpleNamespace()
-    drafter.input_buffers = SimpleNamespace(max_bs=8)
+    drafter.input_buffers = SimpleNamespace(
+        max_bs=8, force_single_token_verify_buf=torch.zeros(8, dtype=torch.bool)
+    )
 
     out_len = torch.tensor([3], dtype=torch.int64)
     ends = torch.tensor([False], dtype=torch.bool)
 
-    # Local bs=1 while global_bs has max=4 -> MUST call finish_round!
-    ctx_b4 = SimpleNamespace(
-        num_extends=0, bs=1, global_bs=[4, 1, 0, 2], adaptive_verify_layout=None
-    )
-    drafter.observe_round_outcomes(ctx_b4, output_lengths=out_len, request_ends=ends)
+    def observe(bs, graph_bs, layout=None, global_bs=None):
+        drafter.reset_verify_step_inputs(drafter.input_buffers)
+        if graph_bs is not None:
+            drafter._adaptive_graph_bs = graph_bs
+        ctx = SimpleNamespace(
+            num_extends=0, bs=bs, global_bs=global_bs, adaptive_verify_layout=layout
+        )
+        drafter.observe_round_outcomes(ctx, output_lengths=out_len, request_ends=ends)
+
+    # Local bs=1 replaying the global B4 graph -> reports full-width feedback.
+    observe(1, 4, global_bs=[4, 1, 0, 2])
     assert len(calls) == 1
     assert calls[0]["full_width"] is True
     assert calls[0]["qlens"].tolist() == [8]
+    # The persistent qlens buffer is allocated once, in the runtime_states region.
+    assert regions == ["runtime_states"]
 
-    # Global B1 -> skip
-    ctx_b1 = SimpleNamespace(
-        num_extends=0, bs=1, global_bs=[1, 0, 1], adaptive_verify_layout=None
-    )
-    drafter.observe_round_outcomes(ctx_b1, output_lengths=out_len, request_ends=ends)
+    # Native B1 / B2 graphs skipped prepare_step -> no feedback.
+    observe(1, 1, global_bs=[1, 0, 1])
+    observe(2, 2, global_bs=[2, 1])
     assert len(calls) == 1
 
-    # Global native-full B2 -> skip
-    ctx_b2 = SimpleNamespace(
-        num_extends=0, bs=2, global_bs=[2, 1], adaptive_verify_layout=None
+    # Raw global max 2 padded onto the B4 graph still reports (the gate is the
+    # graph batch, not the raw per-rank maximum).
+    observe(2, 4, global_bs=[2, 2])
+    assert len(calls) == 2
+
+    # An eager round judges the local batch, like target_forward_context.
+    observe(1, None, global_bs=[4, 1])
+    assert len(calls) == 2
+    observe(3, None, global_bs=[3, 1])
+    assert len(calls) == 3
+
+    # A packed layout always reports, whatever the batch.
+    packed = SimpleNamespace(query_start_loc=torch.tensor([0, 5]))
+    observe(1, 1, layout=packed)
+    assert len(calls) == 4
+    assert calls[-1]["full_width"] is False
+    assert calls[-1]["qlens"].tolist() == [5]
+
+    # The graph layout hook records the padded batch; settle clears it, so it
+    # never leaks into a later eager round.
+    drafter._adaptive_layout = object()
+    assert (
+        drafter.prepare_decode_graph_token_layout(
+            SimpleNamespace(num_extends=1), actual_bs=3, padded_bs=4
+        )
+        == 32
     )
-    drafter.observe_round_outcomes(ctx_b2, output_lengths=out_len, request_ends=ends)
-    assert len(calls) == 1
+    assert drafter._adaptive_graph_bs == 4
+    assert drafter._adaptive_layout is None
+    drafter.reset_verify_step_inputs(drafter.input_buffers)
+    assert drafter._adaptive_graph_bs is None
+    assert regions == ["runtime_states"]
+
+
+def test_dflash_observe_round_outcomes_skips_full_qlens_when_feedback_graph_active():
+    """Full-width feedback with an active NpuVerifyFeedback graph does not allocate
+    _full_verify_qlens or pass a device qlens tensor."""
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    regions = []
+    observed = []
+
+    @contextmanager
+    def named_region(name):
+        regions.append(name)
+        yield
+
+    provider = DefaultDFlashVerifyProvider(
+        width=8, max_bs=8, device="cpu", single_rank=True
+    )
+    provider._feedback_graph = SimpleNamespace(
+        observe=lambda acc, end, qlens: observed.append(
+            (acc.tolist(), end.tolist(), qlens)
+        )
+    )
+    controller = SimpleNamespace(
+        feedback=SimpleNamespace(active=[0], snapshot=lambda: ()),
+        poll=lambda: None,
+    )
+    drafter = DFlash.__new__(DFlash)
+    drafter.spec_num_tokens = 8
+    drafter._native_bs1 = True
+    drafter._adaptive_verify = controller
+    drafter._adaptive_npu = SimpleNamespace(provider=provider, controller=controller)
+    drafter._full_verify_qlens = None
+    drafter._adaptive_graph_bs = 4
+    drafter.memory_saver_adapter = SimpleNamespace(named_region=named_region)
+    drafter.runtime_states = SimpleNamespace()
+    drafter.input_buffers = SimpleNamespace(max_bs=8)
+
+    ctx = SimpleNamespace(
+        num_extends=0, bs=1, global_bs=[4, 1], adaptive_verify_layout=None
+    )
+    drafter.observe_round_outcomes(
+        ctx,
+        output_lengths=torch.tensor([3], dtype=torch.int64),
+        request_ends=torch.tensor([False], dtype=torch.bool),
+    )
+    assert observed == [([3], [False], None)]
+    assert drafter._full_verify_qlens is None
+    assert regions == []
 
 
 def test_native_full_b2_publish_draft_confidence_zeros_stale_slots():
@@ -499,6 +601,101 @@ def test_forward_step_overlaps_draft_metadata_before_resolve_verify_layout():
         "resolve_verify_layout",
         ("target_refresh", True, 24),
     ]
+
+
+def test_forward_step_joins_overlapped_selection_inside_its_scope():
+    """The overlapped verify agreement is joined after the draft refresh and
+    before the selection scope exits (and drains it)."""
+    events = []
+    layout = AdaptiveVerifyLayout(
+        query_capacity=24,
+        candidate_width=8,
+        query_start_loc=torch.tensor([0, 6, 12, 18, 24], dtype=torch.long),
+        source_rows=torch.arange(24, dtype=torch.long),
+    )
+
+    @contextmanager
+    def overlap(ctx, *, actual_bs, padded_bs):
+        events.append("enter")
+        scope_open = [True]
+
+        def finish():
+            events.append(("finish", scope_open[0]))
+            return 24
+
+        try:
+            yield finish
+        finally:
+            scope_open[0] = False
+            events.append("exit")
+
+    class _Stop(Exception):
+        pass
+
+    def _stop():
+        raise _Stop
+
+    runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.max_tokens_per_req = 8
+    runner._can_use_graph = lambda bs, ctx: True
+    runner._padded_bs = lambda bs, ctx: bs
+    runner._prepare_request_token_history_graph_inputs = lambda **kw: None
+    runner.input_buffers = SimpleNamespace(
+        seq_lens_buf=torch.full((4,), 16, dtype=torch.int32),
+        req_pool_indices_buf=torch.arange(4, dtype=torch.long),
+    )
+    runner.token_to_kv_pool = SimpleNamespace(
+        arena=SimpleNamespace(cache_group_specs=())
+    )
+    runner.drafter = SimpleNamespace(
+        select_layout_before_metadata=True,
+        overlap_decode_graph_token_layout=overlap,
+        decode_verify_layout=lambda **kw: layout,
+        draft_seq_lens_buf=torch.zeros(4, dtype=torch.int32),
+        round_block_tables=None,
+    )
+    runner.draft_attn_backend = SimpleNamespace(
+        refresh_decode_metadata=lambda *a, **kw: events.append("draft_refresh")
+    )
+    runner.attn_backend = SimpleNamespace(
+        refresh_decode_metadata=lambda *a, **kw: events.append(
+            ("target_refresh", kw.get("verify_layout") is layout)
+        )
+    )
+    runner.deepep_adapter = SimpleNamespace(replay=_stop)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        output_layout=None,
+        adaptive_verify_layout=None,
+        decode_query_indptr=None,
+    )
+    empty = torch.empty(0, dtype=torch.long)
+    with pytest.raises(_Stop):
+        runner(
+            4,
+            ctx,
+            None,
+            extend_with_prefix=False,
+            extend_prefix_lens=empty,
+            extend_prefix_lens_cpu=empty,
+            extend_seq_lens=empty,
+            extend_seq_lens_cpu=empty,
+            extend_replay_lens_cpu=empty,
+            extend_prompt_lens_cpu=empty,
+            block_tables_cpu={},
+            settle=lambda: events.append("settle"),
+            block_tables={},
+        )
+    assert events == [
+        "enter",
+        "settle",
+        "draft_refresh",
+        ("finish", True),
+        ("target_refresh", True),
+        "exit",
+    ]
+    assert ctx.adaptive_verify_layout is layout
+    assert runner._decode_query_tokens == 24
 
 
 def test_npu_verify_feedback_skips_empty_bs_and_redundant_full_width_copies():

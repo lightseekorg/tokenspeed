@@ -238,6 +238,7 @@ class DFlash(BaseDrafter):
     spec_algorithm = "DFLASH"
     supports_speculative_sampling = True
     _full_verify_qlens: torch.Tensor | None = None
+    _adaptive_graph_bs: int | None = None
 
     def __init__(
         self,
@@ -275,6 +276,8 @@ class DFlash(BaseDrafter):
         self._adaptive_sampler = None
         self._adaptive_state: DFlashVerifyState | None = None
         self._adaptive_query_extent: int | None = None
+        # Decode graph batch the target ran at this round (None: eager).
+        self._adaptive_graph_bs: int | None = None
         self._adaptive_enabled = server_args.enable_adaptive_verify
         self.device = torch.device(draft_model_runner.device)
         self._native_bs1 = (
@@ -502,9 +505,10 @@ class DFlash(BaseDrafter):
         buf = self._full_verify_qlens
         if buf is None or buf.numel() < n or buf.device != device:
             cap = max(n, self.input_buffers.max_bs)
-            buf = torch.full(
-                (cap,), self.spec_num_tokens, dtype=torch.int64, device=device
-            )
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                buf = torch.full(
+                    (cap,), self.spec_num_tokens, dtype=torch.int64, device=device
+                )
             self._full_verify_qlens = buf
         return buf[:n]
 
@@ -523,6 +527,7 @@ class DFlash(BaseDrafter):
             ]
 
     def reset_verify_step_inputs(self, input_buffers) -> None:
+        self._adaptive_graph_bs = None
         if self._adaptive_npu is not None:
             input_buffers.force_single_token_verify_buf.zero_()
 
@@ -544,21 +549,29 @@ class DFlash(BaseDrafter):
         if self._adaptive_verify is None or ctx.num_extends != 0:
             return
         if self._adaptive_npu is not None:
-            # Gate on the GLOBAL graph batch size so a rank with live_bs==1 inside
-            # a global B4/B8 step still reports feedback and never triggers
-            # cluster-wide feedback_unavailable.
-            global_bs = max(ctx.global_bs) if ctx.global_bs else ctx.bs
-            if self._is_native_full_batch(global_bs):
-                return
             full_width = ctx.adaptive_verify_layout is None
-            qlens = (
-                self._full_verify_qlens_slice(
-                    output_lengths.numel(), output_lengths.device
-                )
-                if full_width
-                else ctx.adaptive_verify_layout.query_start_loc.diff()
+            # Mirror target_forward_context: it skipped prepare_step only for a
+            # full-width round at a native batch, judged at the decode graph
+            # batch (padded, global under DP) or the eager local batch. A rank
+            # with live_bs==1 inside a global B4/B8 graph still reports.
+            batch = (
+                ctx.bs if self._adaptive_graph_bs is None else self._adaptive_graph_bs
             )
-            self._adaptive_npu.provider.finish_round(
+            if full_width and self._is_native_full_batch(batch):
+                return
+            provider = self._adaptive_npu.provider
+            if full_width:
+                qlens = (
+                    None
+                    if isinstance(provider, DefaultDFlashVerifyProvider)
+                    and provider._feedback_graph is not None
+                    else self._full_verify_qlens_slice(
+                        output_lengths.numel(), output_lengths.device
+                    )
+                )
+            else:
+                qlens = ctx.adaptive_verify_layout.query_start_loc.diff()
+            provider.finish_round(
                 self._adaptive_npu.controller,
                 self.runtime_states,
                 self.input_buffers,
@@ -733,6 +746,7 @@ class DFlash(BaseDrafter):
                 return
 
             def install():
+                self._adaptive_graph_bs = padded_bs
                 self._adaptive_layout = finish()
                 if native_required and self._adaptive_layout is not None:
                     raise ValueError(
@@ -746,6 +760,7 @@ class DFlash(BaseDrafter):
 
     def prepare_decode_graph_token_layout(self, ctx, *, actual_bs, padded_bs):
         self._adaptive_layout = None
+        self._adaptive_graph_bs = padded_bs
         if self._adaptive_verify is None or ctx.num_extends:
             return padded_bs * self.spec_num_tokens
         replay_variant = self._adaptive_sampler.cuda_graph_replay_variant(
