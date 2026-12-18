@@ -424,6 +424,15 @@ round targets 3%. The existing eviction policy selects victims and any
 write-backs join the same plan. Admission can still use the reserve and
 evict on demand.
 
+Watermark maintenance plans separately for the shared Device parents and
+the independent L1-mapped Host slots. If placement fails, only that pool
+backs off for 1, 3, 7, up to 63 maintenance rounds. Clearing Device cache
+resets both delays. A round with no shortfall skips victim selection.
+Write-through and shared L2 writes pin the sources they can send before
+maintenance runs. Under write-back, maintenance runs before the plan drains
+eviction stores. A round that performed lone-request recovery skips
+maintenance because a relocated page may still be waiting for its copy.
+
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
 block to count it. Sharded groups count destinations by their Host sources'

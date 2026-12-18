@@ -1248,6 +1248,25 @@ def test_device_eviction_rejects_an_incomplete_pair(flag, value):
 
 
 @pytest.mark.parametrize(
+    "flags", [["--disable-prefix-caching"], ["--disaggregation-mode", "encode"]]
+)
+def test_device_eviction_requires_prefix_caching(flags):
+    with pytest.raises(ValueError, match="proactive eviction requires prefix caching"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disable-kvstore",
+                "--kv-cache-proactive-eviction-watermark",
+                "0.95",
+                "--kv-cache-proactive-eviction-fraction",
+                "0.5",
+                *flags,
+            ]
+        )
+
+
+@pytest.mark.parametrize(
     "watermark, fraction, field",
     [
         (0.0, 0.5, "watermark"),

@@ -774,13 +774,18 @@ private:
     AdmissionShortfall last_admission_shortfall_{};
 
     struct EvictionWatermark {
+        struct Backoff {
+            unsigned failures{0};
+            unsigned skip_rounds{0};
+        };
         std::vector<std::int64_t> target;
         std::int64_t shared_scale{0};
-        double fraction;
-        unsigned failures{0};
-        unsigned skip_rounds{0};
+        double fraction{0.0};
+        Backoff shared;
+        Backoff mapped;
     };
     std::optional<EvictionWatermark> eviction_watermark_;
+    void reclaimPoolCapacity(bool mapped);
 };
 
 // The prefix-match policy of one spec: full attention is prefix-closed with

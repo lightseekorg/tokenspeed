@@ -143,6 +143,9 @@ void SchedulerConfig::Validate() const {
     if (fraction && !(*fraction > 0 && *fraction <= 1)) {
         throw std::invalid_argument("Scheduler: kv_cache_proactive_eviction_fraction must be in (0, 1]");
     }
+    if (watermark && disable_prefix_cache) {
+        throw std::invalid_argument("Scheduler: proactive eviction requires prefix caching");
+    }
     // Absent on the P role it is kEarly: what a caller built before the policy existed sends.
     if (role != Role::kP && decode_allocation_policy) {
         throw std::invalid_argument(

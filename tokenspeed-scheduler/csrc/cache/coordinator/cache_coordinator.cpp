@@ -259,6 +259,10 @@ bool CacheCoordinator::ClearDeviceCache() {
     // A Device-only clear leaves Host L2 untouched: the Host pages under a
     // Device prefix it emptied are not collected for it.
     store_.Boundaries().ClearDeadCandidates();
+    if (eviction_watermark_) {
+        eviction_watermark_->shared = {};
+        eviction_watermark_->mapped = {};
+    }
     return true;
 }
 

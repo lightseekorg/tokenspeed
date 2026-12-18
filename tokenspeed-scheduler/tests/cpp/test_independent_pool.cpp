@@ -124,6 +124,40 @@ TEST(IndependentPoolTest, EvictionWatermarkReclaimsMappedBlocksIndependentlyOfSh
     EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
 }
 
+TEST(IndependentPoolTest, SharedWatermarkBackoffDoesNotDelayMappedReclamation) {
+    BlockPool pool{2, {1, 2, 1}};
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 2, .l1_mapped_host_blocks = 4},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 2}};
+    auto cache = MakeCoordinator(specs, 2, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    // Two unpinned slots would fund group 2's parent if both were in the same parent.
+    auto shared = pool.AcquireBlocks(1, 4);
+    ASSERT_EQ(shared.size(), 4u);
+    for (int i = 0; i < 4; ++i) {
+        cache.CacheDeviceBlock(shared[i], {.group_id = 1, .content_hash = ContentHash{std::to_string(i)}}, 0,
+                               CacheBoundaryKind::kChunk, i + 1);
+        if (shared[i]->Location().slot_index == 0) shared[i].reset();
+    }
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 3>{1, 0, 1}, 0.75, 1.0);
+    // Fail on rounds 1 and 3. Even during the 1- and 3-round delays, the
+    // independent pool must recover its one missing block on every call.
+    int publication = 0;
+    for (int round = 1; round <= 7; ++round) {
+        SCOPED_TRACE(round);
+        if (round == 4) shared.clear();
+        while (pool.NumFreeSlots(kHostGroup) > 0) {
+            auto block = pool.AcquireBlock(kHostGroup);
+            const CacheKey key{.group_id = kHostGroup,
+                               .content_hash = ContentHash{"mapped-" + std::to_string(publication++)}};
+            cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, round);
+        }
+        cache.ReclaimDeviceCapacity();
+        EXPECT_EQ(pool.NumFreeSlots(kHostGroup), 1);
+        EXPECT_EQ(pool.NumEmptyLcmBlocks(), round == 7 ? 1 : 0);
+    }
+}
+
 TEST(IndependentPoolTest, LocationIndexUsesOnlyItsL1MappedHostParent) {
     constexpr std::int32_t kSharedParents = 1 << 16;
     constexpr std::int32_t kL1MappedHostBlocks = 1 << 16;

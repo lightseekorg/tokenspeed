@@ -134,8 +134,8 @@ public:
             // current parent occupancy, even if all eligible slots line up.
             const std::int64_t parents_reclaimable =
                 removable / pool_.MinimumParentOccupancy(static_cast<std::uint32_t>(i));
-            parents_needed +=
-                excess > 0 ? (excess + packing - 1) / packing : -std::min((-excess) / packing, parents_reclaimable);
+            parents_needed += excess > 0 ? excess / packing + (excess % packing != 0)
+                                         : -std::min((-excess) / packing, parents_reclaimable);
         }
         const bool shared_short = parents_needed > pool_.NumEmptyLcmBlocks();
         if (shortfall != nullptr && (shared_short || l1_mapped_host_short)) {

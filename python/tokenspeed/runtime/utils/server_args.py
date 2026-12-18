@@ -1164,6 +1164,8 @@ class ServerArgs:
             )
         if fraction is not None and not 0 < fraction <= 1:
             raise ValueError("--kv-cache-proactive-eviction-fraction must be in (0, 1]")
+        if watermark is not None and not self.enable_prefix_caching:
+            raise ValueError("proactive eviction requires prefix caching")
         if self.prefix_cache_evict_policy not in ("lru", "gds"):
             raise ValueError("prefix-cache-evict-policy must be lru or gds")
         if self.kvstore_evict_tail_checkpoints_first and (

@@ -131,6 +131,33 @@ and, for `write_back`,
 fused role,
 [§3.3](../design/scheduler.md#33-fused--one-engine-everything-local).
 
+### Proactive Device eviction
+
+By default, the scheduler evicts cached blocks on demand. To spread the
+work across rounds under sustained cache pressure, enable prefix caching
+and set both options together.
+
+```bash
+--kv-cache-proactive-eviction-watermark 0.95 \
+--kv-cache-proactive-eviction-fraction 0.5
+```
+
+The watermark is the target fraction of Device KV capacity in use and
+must be between 0 and 1, exclusive. The fraction sets how much of the
+remaining gap to recover per round and must be greater than 0 and at most
+1. At 99% occupancy, the settings above target 97% in the next round.
+Live references and cache layout can limit reclamation. Admission can
+still use all available space.
+
+Smaller, more frequent evictions can reduce tail latency when a full cache
+would otherwise trigger a large eviction during admission. They can also
+increase total scheduling CPU time, especially when each round places
+write-backs on Host. Compare both planning CPU time per token and high
+percentiles of the interval between batches on your workload.
+
+Omit both options to disable proactive eviction. They are incompatible
+with `--disable-prefix-caching` and the encode role.
+
 ### Host L2 sizing
 
 `--kvstore-size` (gigabytes per rank) wins over `--kvstore-ratio` (a multiple

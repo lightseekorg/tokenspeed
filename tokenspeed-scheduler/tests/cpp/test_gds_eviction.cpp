@@ -809,6 +809,16 @@ protected:
     }
 };
 
+TEST_F(GdsWriteBack, ZeroWatermarkDemandDoesNotCommitAnEmptyPlan) {
+    const Point point{16};
+    Publish(point);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{0, 0}, 0.95, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 0u);
+    EXPECT_TRUE(Holds(point));
+}
+
 TEST_F(GdsWriteBack, FreshLossChargesPublishedProductionOnlyAtCommit) {
     CompareHostLoss(16, 32, true, true);
 }

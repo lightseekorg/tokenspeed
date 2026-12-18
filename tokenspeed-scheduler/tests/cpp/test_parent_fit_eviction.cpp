@@ -24,6 +24,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -82,16 +84,30 @@ protected:
     }
 };
 
+TEST(DeviceEvictionPlannerTest, RejectsInt64MaxDemandWithoutRoundingOverflow) {
+    BlockPool pool(2, {4});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    const DeviceEvictionPlanner planner{cache.Store(), CheckpointAging{}, /*evicts_segments=*/false};
+    std::array<BlockPlacementDemand, 1> demand{};
+    demand[0].any_bucket_blocks = std::numeric_limits<std::int64_t>::max();
+    EXPECT_FALSE(planner.CouldFitAfterEviction(demand, [](std::size_t) { return 0; }, nullptr));
+}
+
 TEST(EvictionWatermarkTest, FractionAppliesToTheRemainingDeficitAndHonorsPins) {
     BlockPool pool(40, {1});
     const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
     auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    const std::array<std::int64_t, 1> reference{40};
+    EXPECT_THROW(cache.ConfigureEvictionWatermark(reference, 1.0, 0.5), std::runtime_error);
+    EXPECT_THROW(cache.ConfigureEvictionWatermark(reference, 0.9, 0.0), std::runtime_error);
     auto blocks = pool.AcquireBlocks(0, 40);
     for (int i = 0; i < 40; ++i) {
         cache.CacheDeviceBlock(blocks[i], {.group_id = 0, .content_hash = ContentHash{std::to_string(i)}}, 0,
                                CacheBoundaryKind::kChunk, i + 1);
     }
-    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 1>{40}, 0.9, 0.5);
+    cache.ConfigureEvictionWatermark(reference, 0.9, 0.5);
     cache.ReclaimDeviceCapacity();
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
     blocks.resize(1);
@@ -149,6 +165,7 @@ TEST(EvictionWatermarkTest, SharedParentsAndGroupHolesFundTheSameReserve) {
 }
 
 class EvictionWatermarkSchedulerTest : public SchedulerTestSuite {
+protected:
     SchedulerConfig MakeConfig() override {
         auto config = SchedulerTestSuite::MakeConfig();
         config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
@@ -156,6 +173,16 @@ class EvictionWatermarkSchedulerTest : public SchedulerTestSuite {
         config.kv_cache_proactive_eviction_watermark = 0.9;
         config.kv_cache_proactive_eviction_fraction = 1.0;
         return config;
+    }
+
+    void FillDeviceCache() {
+        auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
+        auto& pool = SchedulerTestAccess::Pool(*scheduler_);
+        for (int i = 0; i < 18; ++i) {
+            auto block = pool.AcquireBlock(0);
+            cache.CacheDeviceBlock(block, {.group_id = 0, .content_hash = ContentHash{std::to_string(i)}}, 0,
+                                   CacheBoundaryKind::kChunk, i + 1);
+        }
     }
 };
 
@@ -169,14 +196,29 @@ TEST_F(EvictionWatermarkSchedulerTest, RejectsAnIncompletePair) {
     EXPECT_THROW(config.Validate(), std::invalid_argument);
 }
 
+TEST_F(EvictionWatermarkSchedulerTest, RequiresPrefixCachingAndValidRatios) {
+    auto config = Config();
+    config.disable_prefix_cache = true;
+    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    config.disable_prefix_cache = false;
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    for (double watermark : {0.0, 1.0, nan}) {
+        config.kv_cache_proactive_eviction_watermark = watermark;
+        EXPECT_THROW(config.Validate(), std::invalid_argument);
+    }
+    config.kv_cache_proactive_eviction_watermark = 0.9;
+    for (double fraction : {0.0, 1.1, nan}) {
+        config.kv_cache_proactive_eviction_fraction = fraction;
+        EXPECT_THROW(config.Validate(), std::invalid_argument);
+    }
+    config.kv_cache_proactive_eviction_fraction = 1.0;
+    EXPECT_NO_THROW(config.Validate());
+}
+
 TEST_F(EvictionWatermarkSchedulerTest, ReclaimsAfterAdmissionAndDrainsInTheSamePlan) {
+    FillDeviceCache();
     auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
     auto& pool = SchedulerTestAccess::Pool(*scheduler_);
-    for (int i = 0; i < 18; ++i) {
-        auto block = pool.AcquireBlock(0);
-        cache.CacheDeviceBlock(block, {.group_id = 0, .content_hash = ContentHash{std::to_string(i)}}, 0,
-                               CacheBoundaryKind::kChunk, i + 1);
-    }
     Submit(MakeRequestSpec("new", 1));
     auto plan = PlanOnce();
     ASSERT_NE(FindForwardBatch(plan), nullptr);
@@ -190,6 +232,82 @@ TEST_F(EvictionWatermarkSchedulerTest, ReclaimsAfterAdmissionAndDrainsInTheSameP
     EXPECT_TRUE(cache.GroupPrefixIndex(0).Contains(*cache.Store().HostPool(), first));
     SendForwardDone("new", {1});
     SendFinish("new");
+}
+
+TEST_F(EvictionWatermarkSchedulerTest, ReclaimsDuringRemotePrefillOnDecodeRank) {
+    config_.role = Role::kD;
+    config_.cache_groups[0].transfer_policy = CacheTransferPolicy::FullSuffix;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    FillDeviceCache();
+    Submit(MakeRequestSpec("remote", 1));
+    scheduler_->Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"remote"}));
+    const auto plan = PlanOnce();
+    ASSERT_TRUE(plan.remote_prefill);
+    EXPECT_GT(scheduler_->GetHostCacheStats().device_evictions.watermark.blocks, 0u);
+    EXPECT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
+    AckWriteBacks(plan);
+    scheduler_->Advance(ExecutionEvent{}.With(pd::RemotePrefillDoneEvent{"remote", 42}));
+    SendFinish("remote");
+}
+
+TEST_F(EvictionWatermarkSchedulerTest, SupersededBlockIsReclaimedWithoutAHostWrite) {
+    auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
+    auto& pool = SchedulerTestAccess::Pool(*scheduler_);
+    const auto live = pool.AcquireBlocks(0, 17);
+    auto block = pool.AcquireBlock(0);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"superseded"}};
+    cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, CacheStore::kSupersededAccessEpoch);
+    block.reset();
+    Submit(MakeRequestSpec("new", 1));
+    const auto plan = PlanOnce();
+    ASSERT_NE(FindForwardBatch(plan), nullptr);
+    EXPECT_EQ(cache.DeviceEvictions().admission.blocks, 0u);
+    EXPECT_EQ(cache.DeviceEvictions().request_reclaim.blocks, 1u);
+    EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(pool, key));
+    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
+    SendForwardDone("new", {1});
+    SendFinish("new");
+}
+
+TEST_F(EvictionWatermarkSchedulerTest, PublicationsPinTheirDeviceSourcesBeforeReclamation) {
+    for (const bool shared : {false, true}) {
+        SCOPED_TRACE(shared);
+        config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+        if (shared) {
+            config_.max_retracted_requests = 0;
+            config_.snapshot_allocator.total_pages = 1;
+            config_.shared_l2_config = SharedL2Config{.max_writes_in_flight = 1, .max_keys_per_write = 1};
+        }
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        FillDeviceCache();
+        auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
+        // A released publication queues only a key. It is also the oldest victim.
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{"0"}};
+        cache.Host().QueueStore(key);
+        Submit(MakeRequestSpec("new", 1));
+        if (shared) {
+            std::vector<SharedL2Answer> answers;
+            for (const auto& lookup : scheduler_->StartSharedL2Lookups()) {
+                answers.push_back(SharedL2Answer{.request_id = lookup.request_id});
+            }
+            scheduler_->ApplySharedL2Answers(answers);
+        }
+        const auto plan = PlanOnce();
+        EXPECT_GT(cache.DeviceEvictions().watermark.blocks, 0u);
+        EXPECT_TRUE(cache.GroupPrefixIndex(0).Contains(SchedulerTestAccess::Pool(*scheduler_), key));
+        if (shared) {
+            const auto operations = ExtractCacheOpsOfKind<SharedL2Operation>(plan);
+            ASSERT_EQ(operations.size(), 1u);
+            const auto& write = std::get<SharedL2WriteOperation>(std::get<SharedL2Operation>(operations.front()));
+            EXPECT_EQ(write.keys, std::vector<CacheKey>{key});
+            scheduler_->Advance(ExecutionEvent{}.With(cache::SharedL2WriteDone{.op_id = write.op_id}));
+        } else {
+            AckWriteBacks(plan);
+            EXPECT_TRUE(cache.Host().ContainsHostCachedBlock(key));
+        }
+        SendForwardDone("new", {1});
+        SendFinish("new");
+    }
 }
 
 TEST(DeviceSegmentAdmissionTest, PinnedSegmentReportsSharedShortfallUntilRetrySucceeds) {

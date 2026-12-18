@@ -1157,12 +1157,12 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             plan.peer_local_choices.emplace_back(request->Id(), "local_sufficient");
         }
     }
-    // Finish admission first so this plan's hits and destinations are held.
-    // Compaction can leave a moved tail unpinned before its copy lands.
-    // A write-back in this plan would read the destination before that copy.
-    if (builds_work && config_.kv_cache_proactive_eviction_watermark && !lone_requests_.ActedInPlan()) {
-        coordinator_.ReclaimDeviceCapacity();
-    }
+    // Compaction can leave a moved tail unpinned until its copy lands.
+    // Write-back victims must join this drain. Streaming publications
+    // must first pin their sources below, while they are still on Device.
+    const bool reclaim = builds_work && config_.kv_cache_proactive_eviction_watermark && !lone_requests_.ActedInPlan();
+    const bool stream_publications = forward_allowed_ && config_.StreamsDeviceCacheToHost();
+    if (reclaim && !stream_publications) coordinator_.ReclaimDeviceCapacity();
     // What the build's admissions and restores evicted under the write-back
     // policy goes to the Host in this plan: their pages may already be granted
     // again, so the copy is stream-ordered and the runtime runs it ahead of
@@ -1211,14 +1211,14 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
             shared_l2_operations.emplace_back(std::move(write));
         }
-        if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
+        if (stream_publications) {
             // The Host tier is the pool's proxy: the queued publications are
             // written to the pool, a bounded number at a time.
             for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
                 shared_l2_operations.emplace_back(std::move(write));
             }
         }
-    } else if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
+    } else if (stream_publications) {
         // Boundary publications of live requests: their owners hold the pages,
         // and the ticket pins them until the ACK, so the copy stays off the
         // forward's critical path.
@@ -1227,6 +1227,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             write_back_operations.push_back(std::move(*store));
         }
     }
+
+    if (reclaim && stream_publications) coordinator_.ReclaimDeviceCapacity();
 
     // Store legs precede loads: the runtime fences page reuse behind the
     // stream-ordered stores. Host-only storage ops keep their own completion
