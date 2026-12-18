@@ -48,37 +48,19 @@ MiniMax M3.1 model and fused-indexer tests register in the shared `runtime-1gpu`
 suite. Existing `ut-tokenspeed-kernel` and `ut-tokenspeed-kernel-part-amd-ops`
 tasks cover expert conversion and the in-tree Gluon provider; no separate
 MiniMax unit-test job is needed. The post-submit and manual
-`eval-minimax-m3.1-mxfp8-nvfp4-gsm8k-amd` task serves the target at TP4 or TP8
-on `amd-mi350-4gpu` or `amd-mi350-8gpu` and evaluates the complete GSM8K test
-split with EvalScope 1.11.1, four-shot prompts and greedy decoding. It uses
-`--moe-backend gluon` with the shared ROCm setup; no AITER/FlyDSL install is
-needed. The accuracy floor stays at 0.95. Its prior AITER baseline on MI350X:
-TP4 scored 1275/1319 (96.664%) and TP8 scored 1280/1319 (97.043%). These
-same-evaluator results leave at least 1.66 percentage points of margin;
-scores from a different evaluator are not calibration evidence for this task.
-
-The post-submit and manual `perf-minimax-m3.1-mxfp8-nvfp4-tp4-random-amd`
-task adds a TP4 serving performance gate on the same BF16-KV target-only path.
-It uses the existing `amd-mi355-8gpu` pool in the AMD MI350 workflow's
-`model-test` stage. The job reserves eight GPUs, but the server uses four
-(`--tensor-parallel-size 4`); the collector reports throughput per used GPU
-(`--num-gpus 4`). The remaining four GPUs are unused by this task.
-Stock `evalscope perf` sends fixed 8,192-token inputs and 1,024-token outputs,
-with a warmed 5,734-token shared prefix (69.995%), seed 42, greedy decoding
-and `ignore_eos=true`. It measures 64 requests at C8 and 256 at C64, including
-drain. The shared random-workload collector emits CSV for `perf_reference`,
-which checks both decode tokens/s/user and output tokens/s/GPU with a 0.95
-threshold. Reports remain under `.ci-artifacts/published/minimax-random-perf`.
-
-The performance reference comes from the prior AITER path in the
-updated-runtime arm of
-[MI350X TP4 run 48031476332](https://github.com/ajith-sirra-amd/tokenspeed/actions/runs/48031476332):
-C8 measured 67.66 decode tokens/s/user and 110.34 output tokens/s/GPU;
-C64 measured 22.97 and 240.22 respectively. These are rounded values from
-the shared collector. This is a provisional reference from one paired run,
-with a 5% regression allowance, rather than a repeated upstream CI
-distribution. Recalibrate against repeated runner-pool measurements if needed;
-the reference does not establish MI355X performance or TP8 scaling.
+`eval-minimax-m3.1-mxfp8-nvfp4-gsm8k-amd` task serves the target at TP4 on
+`amd-mi350-4gpu` and evaluates the complete GSM8K test split with EvalScope
+1.11.1, four-shot prompts and greedy decoding. It uses `--moe-backend gluon`
+with the shared ROCm setup; no AITER/FlyDSL install is needed. The accuracy
+floor stays at 0.95. Its prior AITER baseline on MI350X scored 1275/1319
+(96.664%), which leaves 1.66 percentage points of margin; scores from a
+different evaluator are not calibration evidence for this task. With four KV
+heads, TP4 gives each rank one KV head, so the eval does not reach the KV- and
+index-head replication that larger TP sizes use; the sharding tests in
+`test/runtime/test_minimax_m3_fused_qkv_indexer.py` cover that path. MiniMax
+has no AMD performance gate: the MI355X pools that run performance jobs offer
+1- and 8-GPU runners only, and a TP4 gate would leave half of an 8-GPU runner
+idle.
 
 Only AMD workflows run the `import-check` stage, so its tasks must use AMD
 runner labels. Validation rejects other runner labels for that stage.
