@@ -36,7 +36,6 @@
 #include "benchmark_report.h"
 
 namespace tokenspeed::benchmark {
-namespace {
 
 // DeepSeek V4.1 Flash's cache groups and their children per LCM parent
 // (deepseek_v41_geometry.py): two cached global groups beside two replayable
@@ -141,6 +140,14 @@ public:
                Coordinator().GroupPrefixIndex(kGlobalR2).NumEntries(Pool());
     }
 
+    // Marked noinline so Callgrind can collect only the measured eviction
+    // admission without counting FillUp()'s refill admissions.
+    [[gnu::noinline]] std::optional<AdmissionResult> RunAdmitStep(std::span<const std::string> probed,
+                                                                  std::span<const GroupDemand> demands) {
+        return Coordinator().Admit(Coordinator().Prober().ProbePrefix(probed), demands, RequestProgress{}, {},
+                                   std::nullopt, std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+    }
+
     // One prefill's first chunk of a fresh prompt, every group growing by the
     // chunk. Its blocks are released unpublished and the cache refilled
     // outside timing.
@@ -152,10 +159,7 @@ public:
         AgedSample sample;
         const auto evictions = Coordinator().DeviceEvictions().admission.blocks;
         std::optional<AdmissionResult> result;
-        sample.admit = Measure([&] {
-            result = Coordinator().Admit(Coordinator().Prober().ProbePrefix(probed), demands, RequestProgress{}, {},
-                                         std::nullopt, std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-        });
+        sample.admit = Measure([&] { result = RunAdmitStep(probed, demands); });
         Require(result.has_value(), "the chunk's admission failed");
         sample.evicted_blocks = Coordinator().DeviceEvictions().admission.blocks - evictions;
         Require(sample.evicted_blocks > 0, "the chunk must evict from a full cache");
@@ -245,10 +249,13 @@ void Run(const AgedCacheConfig& config, std::string_view packing, int warmups, i
     const std::int64_t cached_blocks = workload.CachedBlocks();
     std::cerr << "Ready in " << fill_seconds << " s with " << cached_blocks << " cached blocks; measuring " << repeats
               << " admissions.\n";
+    for (int i = 0; i < warmups; ++i) {
+        (void)workload.RunSample();
+    }
     std::vector<AgedSample> samples;
-    for (int i = 0; i < warmups + repeats; ++i) {
-        const AgedSample sample = workload.RunSample();
-        if (i >= warmups) samples.push_back(sample);
+    samples.reserve(static_cast<std::size_t>(repeats));
+    for (int i = 0; i < repeats; ++i) {
+        samples.push_back(workload.RunSample());
     }
     std::cout << std::setprecision(9) << "{\"benchmark\":\"aged_cache\",\"parents\":" << config.parents
               << ",\"packing\":\"" << packing << "\",\"prefix_granularity\":" << config.prefix_granularity
@@ -261,7 +268,6 @@ void Run(const AgedCacheConfig& config, std::string_view packing, int warmups, i
     std::cout << "}\n" << std::flush;
 }
 
-}  // namespace
 }  // namespace tokenspeed::benchmark
 
 int main(int argc, char** argv) {
