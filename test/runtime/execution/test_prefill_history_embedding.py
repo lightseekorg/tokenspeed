@@ -209,7 +209,6 @@ def _config():
         prefill_graph_capture_batch_sizes=[1],
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=32,
-        enable_speculative_sampling=False,
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,

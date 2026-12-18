@@ -80,8 +80,7 @@ class QSAAttnBackend(MHAAttnBackend):
     indexing; the root backend's side state owns verify commits outside this leaf.
     """
 
-    # Its sparse decode does not take the call sites that read
-    # --enable-draft-forward-batch-invariant; only the dense fallback does.
+    # Sparse decode bypasses the invariant dense MHA path.
     supports_draft_forward_batch_invariance: bool = False
     _fp8_query: bool = False
 

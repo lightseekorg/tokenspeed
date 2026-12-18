@@ -331,6 +331,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                 &tokenspeed::SchedulerConfig::demote_superseded_state_checkpoints)
         .def_rw("evict_host_tail_checkpoints_first", &tokenspeed::SchedulerConfig::evict_host_tail_checkpoints_first)
         .def_rw("prefix_cache_evict_policy", &tokenspeed::SchedulerConfig::prefix_cache_evict_policy)
+        .def_rw("kv_cache_proactive_eviction_watermark",
+                &tokenspeed::SchedulerConfig::kv_cache_proactive_eviction_watermark)
+        .def_rw("kv_cache_proactive_eviction_fraction",
+                &tokenspeed::SchedulerConfig::kv_cache_proactive_eviction_fraction)
         .def_rw("prefix_cache_gds_prefill_cost", &tokenspeed::SchedulerConfig::prefix_cache_gds_prefill_cost)
         .def_rw("prefix_cache_gds_disk_block_costs", &tokenspeed::SchedulerConfig::prefix_cache_gds_disk_block_costs)
         .def_rw("checkpoint_retention_requests", &tokenspeed::SchedulerConfig::checkpoint_retention_requests)
@@ -521,6 +525,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("host_resident", &tokenspeed::CacheEvictor::DeviceEvictionCounts::host_resident);
     nb::class_<tokenspeed::CacheEvictor::DeviceEvictionStats>(m, "DeviceEvictionStats")
         .def_ro("admission", &tokenspeed::CacheEvictor::DeviceEvictionStats::admission)
+        .def_ro("watermark", &tokenspeed::CacheEvictor::DeviceEvictionStats::watermark)
         .def_ro("request_reclaim", &tokenspeed::CacheEvictor::DeviceEvictionStats::request_reclaim)
         .def_ro("request_reclaim_for_write_back",
                 &tokenspeed::CacheEvictor::DeviceEvictionStats::request_reclaim_for_write_back)
@@ -1059,7 +1064,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         });
 
     nb::class_<tokenspeed::Scheduler>(m, "Scheduler")
-        .def(nb::init<tokenspeed::SchedulerConfig>(), nb::arg("config"))
+        .def(nb::init<const tokenspeed::SchedulerConfig&>(), nb::arg("config"))
         .def("submit_requests",
              nb::overload_cast<const std::vector<tokenspeed::RequestSpec>&>(&tokenspeed::Scheduler::SubmitRequests),
              nb::arg("request_specs"))

@@ -130,6 +130,22 @@ void SchedulerConfig::Validate() const {
     if (max_kv_page_num < 0) {
         throw std::invalid_argument("Scheduler: max_kv_page_num must be >= 0");
     }
+    const auto watermark = kv_cache_proactive_eviction_watermark;
+    const auto fraction = kv_cache_proactive_eviction_fraction;
+    if (watermark.has_value() != fraction.has_value()) {
+        throw std::invalid_argument(
+            "Scheduler: kv_cache_proactive_eviction_watermark and "
+            "kv_cache_proactive_eviction_fraction must be set together");
+    }
+    if (watermark && !(*watermark > 0 && *watermark < 1)) {
+        throw std::invalid_argument("Scheduler: kv_cache_proactive_eviction_watermark must be in (0, 1)");
+    }
+    if (fraction && !(*fraction > 0 && *fraction <= 1)) {
+        throw std::invalid_argument("Scheduler: kv_cache_proactive_eviction_fraction must be in (0, 1]");
+    }
+    if (watermark && disable_prefix_cache) {
+        throw std::invalid_argument("Scheduler: proactive eviction requires prefix caching");
+    }
     // Absent on the P role it is kEarly: what a caller built before the policy existed sends.
     if (role != Role::kP && decode_allocation_policy) {
         throw std::invalid_argument(

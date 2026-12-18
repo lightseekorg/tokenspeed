@@ -117,6 +117,37 @@ def test_matches_reference(m, n, k):
     assert_matches(run(codes, w, scales, sw), reference(codes, scales, w, sw))
 
 
+def unaligned_rows(value: torch.Tensor) -> torch.Tensor:
+    """A copy whose rows start off 16-byte boundaries."""
+    rows, k = value.shape
+    backing = torch.empty(rows * (k + 3) + 1, device="cuda", dtype=value.dtype)
+    view = backing[1:].as_strided(value.shape, (k + 3, 1))
+    view.copy_(value)
+    return view
+
+
+# The 256x256 tile's warp-pipelined K loop on the paths GLM-5.3's shapes skip.
+@pytest.mark.parametrize(
+    "m,n,k,unaligned",
+    [
+        # Column halves span two weight-scale blocks: per-column scales.
+        pytest.param(4096, 4000, 4096, False, id="column-scales"),
+        # K beyond the staged weight-scale table, split two ways in K.
+        pytest.param(4096, 2048, 10240, False, id="long-k-split"),
+        # Rows off 16-byte boundaries copy values through registers.
+        pytest.param(4096, 4096, 4096, True, id="unaligned-values"),
+    ],
+)
+def test_large_tile_matches_reference(m, n, k, unaligned):
+    # Each shape must select the 256x256 tile to cover its loop.
+    assert amd_mm._fp32_launch_config(m, n, k).block_m == 256
+    codes, scales, w, sw = operands(m, n, k)
+    expected = reference(codes, scales, w, sw)
+    if unaligned:
+        codes, w = unaligned_rows(codes), unaligned_rows(w)
+    assert_matches(run(codes, w, scales, sw), expected)
+
+
 @pytest.mark.parametrize(
     "m,n,k,rows",
     [(8192, 2688, 6144, 5888), (3000, 6144, 4096, 2560), (5000, 4096, 2048, 4096)],

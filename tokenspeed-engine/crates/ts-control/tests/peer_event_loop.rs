@@ -41,7 +41,7 @@ use ts_control::{
     eplb::SlotMoves,
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, Ranks, Subsystems,
+        LoopError, Ranks, SpeculativeLanding, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
@@ -178,6 +178,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
     let kv = (PAGES - 1) as i64;
     LoopConfig {
         in_flight_depth,
+        required_draft_width: None,
         limits: IngressLimits {
             vocab_size: 100_000,
             eos_token_ids: Vec::new(),
@@ -497,7 +498,11 @@ impl DataPlane for HookedDevice {
         }
         Ok(())
     }
-    fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
+    fn land(
+        &mut self,
+        _: Option<SpeculativeLanding>,
+        _: Option<i32>,
+    ) -> Result<(), DataPlaneError> {
         Ok(())
     }
     fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {

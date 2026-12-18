@@ -74,7 +74,7 @@ def environment():
         row_ordered_mm,
     )
     global_server_args_dict.update(
-        numerics="rl-bitwise", enable_draft_forward_batch_invariant=True
+        numerics="rl-bitwise", speculative_algorithm="DFLASH"
     )
     try:
         yield

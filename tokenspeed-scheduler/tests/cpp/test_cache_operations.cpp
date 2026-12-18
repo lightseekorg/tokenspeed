@@ -78,6 +78,39 @@ TEST(CacheOperationTest, RepeatedTransferWithinOnePlanIsASchedulerBug) {
     EXPECT_THROW(LoadBackBatch{{load}}, std::runtime_error);
 }
 
+TEST(CacheOperationTest, PackedPageStridesSpreadAcrossTransferIndexSlots) {
+    // At half capacity a well-distributed hash reaches about 400 distinct
+    // starting slots. Fixed low bits collapse these rows into 64 or fewer.
+    for (const std::int32_t stride : {64, 128, 256}) {
+        std::array<bool, 1024> used{};
+        for (std::int32_t i = 1; i <= 512; ++i) {
+            const CacheTransfer row{.group_id = 1, .source_page = i * stride, .destination_page = (i + 1) * stride};
+            used[CacheTransferHash{}(row) & (used.size() - 1)] = true;
+        }
+        EXPECT_GT(std::ranges::count(used, true), 256) << "stride " << stride;
+    }
+}
+
+TEST(CacheOperationTest, TransferHashesSurviveMovingColumnsAndDuplicateChecksAcrossOps) {
+    const std::string hash(64, 'b');
+    WriteBackOperation store{.op_id = 7, .transfers = {{1, 2, 3, hash, 4}}};
+    WriteBackOperation other{.op_id = 8, .transfers = {{1, 4, 5, hash, 5}}};
+    std::vector<WriteBackOperation> stores{store, other};
+    WriteBackBatch batch{std::move(stores)};
+    EXPECT_EQ(batch.content_hashes.at(0).at(0), hash);
+    EXPECT_EQ(batch.content_hashes.at(1).at(0), hash);
+    EXPECT_EQ(batch.page_offsets.at(1).at(0), 5);
+    EXPECT_THROW(WriteBackBatch({store, other, store}), std::runtime_error);
+
+    LoadBackOperation load{.op_id = 9, .transfers = store.transfers, .request_id = "request"};
+    LoadBackOperation next{.op_id = 10, .transfers = other.transfers, .request_id = "next"};
+    LoadBackBatch loads({load, next});
+    EXPECT_EQ(loads.request_ids.at(1), "next");
+    EXPECT_EQ(loads.content_hashes, batch.content_hashes);
+    EXPECT_EQ(loads.page_offsets, batch.page_offsets);
+    EXPECT_THROW(LoadBackBatch({load, next, load}), std::runtime_error);
+}
+
 TEST(CacheOperationTest, OpWithoutTransfersIsASchedulerBug) {
     WriteBackOperation store;
     store.op_id = 7;
@@ -122,17 +155,25 @@ TEST(CacheOperationTest, SnapshotRestoreRowsNameTheirSourceTierAndCarryL2Keys) {
         .request_id = "r",
         .request_pool_index = 4,
         .snapshot_slot = 1,
-        .transfers = {CacheTransfer{.group_id = 0, .source_page = 10, .destination_page = 20, .content_hash = "h0"},
-                      CacheTransfer{.group_id = 0, .source_page = 11, .destination_page = 21}},
+        .transfers =
+            {CacheTransfer{
+                 .group_id = 0, .source_page = 10, .destination_page = 20, .content_hash = "h0", .page_offset = 3},
+             CacheTransfer{.group_id = 0, .source_page = 11, .destination_page = 21}},
         .source_tier = {HostTier::kL2, HostTier::kSnapshotPool},
     };
-    SnapshotRestoreBatch batch({op});
-    ASSERT_EQ(batch.op_ids, std::vector<std::uint32_t>({9}));
-    EXPECT_EQ(batch.request_pool_indices, std::vector<std::int32_t>({4}));
+    SnapshotRestoreOperation blob_only{.op_id = 10, .request_id = "s", .request_pool_index = 5, .snapshot_slot = 2};
+    SnapshotRestoreBatch batch({op, blob_only});
+    ASSERT_EQ(batch.op_ids, std::vector<std::uint32_t>({9, 10}));
+    EXPECT_EQ(batch.request_pool_indices, std::vector<std::int32_t>({4, 5}));
     EXPECT_EQ(batch.src_pages[0], std::vector<std::int32_t>({10, 11}));
     EXPECT_EQ(batch.dst_pages[0], std::vector<std::int32_t>({20, 21}));
     EXPECT_EQ(batch.content_hashes[0], std::vector<std::string>({"h0", ""}));
+    EXPECT_EQ(batch.page_offsets[0], std::vector<std::int32_t>({3, 0}));
     EXPECT_EQ(batch.source_tiers[0], std::vector<std::uint8_t>({0, 1}));
+    EXPECT_TRUE(batch.src_pages.at(1).empty());
+    EXPECT_TRUE(batch.content_hashes.at(1).empty());
+    EXPECT_TRUE(batch.page_offsets.at(1).empty());
+    EXPECT_TRUE(batch.source_tiers.at(1).empty());
 
     SnapshotRestoreOperation untiered = op;
     untiered.source_tier.pop_back();

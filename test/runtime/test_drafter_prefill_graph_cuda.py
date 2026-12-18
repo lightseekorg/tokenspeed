@@ -52,6 +52,7 @@ from test.runtime.drafter_prefill_graph_test_utils import (
     WIDTH,
     ToyBackend,
     ToySplitDraftModel,
+    bind_greedy_backend,
     capture_input,
     extend_input,
     make_eagle,
@@ -120,6 +121,12 @@ def test_run_eager_reruns_on_replay_with_live_host_state() -> None:
 
 
 def _capture(drafter: Eagle, backend: ToyBackend, buckets) -> None:
+    from types import SimpleNamespace
+
+    bind_greedy_backend(
+        drafter, SimpleNamespace(prefill_only=False, spec_draft_tree=None)
+    )
+    assert drafter.runtime_states.point_proposals
     capture = capture_input(
         drafter, backend, buckets, entries=None, stream=torch.cuda.Stream()
     )

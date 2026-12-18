@@ -134,8 +134,9 @@ public:
     KvEventPrefixView() = default;
     KvEventPrefixView(const KvEventPrefixView&) = delete;
     KvEventPrefixView& operator=(const KvEventPrefixView&) = delete;
-    KvEventPrefixView(KvEventPrefixView&& other);
-    KvEventPrefixView& operator=(KvEventPrefixView&& other);
+    // Moving std::deque<Node> allocates a replacement map in libstdc++ 13.
+    KvEventPrefixView(KvEventPrefixView&& other) noexcept(false);
+    KvEventPrefixView& operator=(KvEventPrefixView&& other) noexcept;
 
     // One ordering point: removals leaf-first, stores parent-first. Mutations
     // may arrive in any order, including children before missing parents.

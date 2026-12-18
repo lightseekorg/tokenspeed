@@ -504,7 +504,7 @@ void HostCache::CacheHostTail(const ContentHash& prior, const TailPublication& t
     }
 }
 
-std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::EvictedSegment&& segment,
+std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::EvictedSegment segment,
                                                              bool placed_on_host) {
     std::vector<HostPublication> published;
     // In eviction order, each hold dropped as soon as its member is decided: a

@@ -631,8 +631,9 @@ def test_candidate_selector_edges_match_the_official_equation() -> None:
 
 
 class _GreedyWalk:
-    """The walk as DFlash2 runs it with --enable-speculative-sampling off:
-    every row reads row 0 of one greedy (top_k 1) pool and writes its chain
+    """A deterministic walk for the greedy reference.
+
+    Every row reads row 0 of one greedy (top_k 1) pool and writes its chain
     to a scratch row of its own."""
 
     def __init__(self, batch_size: int, num_steps: int, top_k: int) -> None:

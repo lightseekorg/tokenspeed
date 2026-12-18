@@ -558,20 +558,44 @@ class CheckpointPrefetcher:
     The window is min(40 GiB, 25% of available host memory). It bounds ahead
     bytes, not total page-cache occupancy. Local ranks share cached file pages
     and divide background reads by shard index. Every shard still occupies
-    the window, including shards another local rank reads. Consumers do not
-    synchronize: a peer's unfinished read falls back to demand paging.
+    the window, including shards another local rank reads. With a shared run
+    directory, an eligible rank claims a shard only when its window admits
+    it. Another engine can win an overlapping shard in a different order.
+    Consumers never wait for a peer's read and can use demand paging.
 
     Args:
         files: Shard paths in the exact order the consumer will load them.
         num_threads: Maximum concurrent range readers per rank.
         local_rank: Reader index among local ranks loading the same files.
         local_world_size: Number of those local readers, never global TP size.
+        prefetch_run_dir: Optional node-local claim directory for this startup.
     """
 
     _BLOCK_SIZE = 4 * 1024**2
     _MIN_RANGE_SIZE = 64 * 1024**2
     _WINDOW_MAX_BYTES = 40 * 1024**3
     _WINDOW_MEM_FRACTION = 0.25
+
+    def _claim_shard(self, idx: int) -> bool:
+        if idx not in self._local_indices:
+            return False
+        if not self._prefetch_run_dir:
+            return True
+        try:
+            path = os.path.realpath(self._files[idx])
+            key = hashlib.sha256(os.fsencode(path)).hexdigest()
+            with open(os.path.join(self._prefetch_run_dir, key), "xb"):
+                return True
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            # A lost claim directory must not strand a consumer in wait_file.
+            logger.warning(
+                f"Cannot share checkpoint prefetch in {self._prefetch_run_dir}: "
+                f"{exc}. Continuing with local rank assignment."
+            )
+            self._prefetch_run_dir = None
+            return True
 
     @classmethod
     def _read_range(cls, file_path: str, start: int, end: int) -> int:
@@ -595,14 +619,16 @@ class CheckpointPrefetcher:
         *,
         local_rank: int,
         local_world_size: int,
+        prefetch_run_dir: str | None = None,
     ) -> None:
         if not 0 <= local_rank < local_world_size:
             raise ValueError("local_rank must be in [0, local_world_size)")
         self._files = list(files)
         self._local_rank = local_rank
         self._local_world_size = local_world_size
-        self._owned_files = len(self._files[local_rank::local_world_size])
         self._sizes = [os.path.getsize(path) for path in self._files]
+        self._local_indices = range(local_rank, len(self._files), local_world_size)
+        self._prefetch_run_dir = prefetch_run_dir
         self._num_threads = max(1, num_threads)
         self._range_sizes = []
         self._ranges_remaining = []
@@ -629,13 +655,14 @@ class CheckpointPrefetcher:
         self._stopped = False
         self._threads: list[threading.Thread] = []
         self._files_read = 0
+        self._files_pending = len(self._files)
         self._inflight_bytes = 0  # claimed by a reader, not yet consumed
         self._ready = [threading.Event() for _ in self._files]
         self._start_time = 0.0
 
     def start(self) -> None:
         logger.info(
-            f"Prefetching {self._owned_files}/{len(self._files)} checkpoint shards "
+            f"Prefetching up to {len(self._local_indices)}/{len(self._files)} checkpoint shards "
             f"as local reader {self._local_rank}/{self._local_world_size} into the OS page "
             f"cache (window {self._window_bytes / 1024**3:.1f} GiB, "
             f"up to {self._num_threads} range-reader threads)."
@@ -645,6 +672,15 @@ class CheckpointPrefetcher:
             thread = threading.Thread(target=self._reader, daemon=True)
             self._threads.append(thread)
             thread.start()
+
+    def _mark_ready(self, idx: int) -> None:
+        self._ready[idx].set()
+        self._files_pending -= 1
+        if not self._files_pending:
+            logger.info(
+                f"Checkpoint prefetch finished after {time.perf_counter() - self._start_time:.2f}s "
+                f"({self._files_read}/{len(self._files)} shards assigned to this reader)."
+            )
 
     def _reader(self) -> None:
         while True:
@@ -663,11 +699,11 @@ class CheckpointPrefetcher:
                             self._cond.wait()
                             continue
                         self._inflight_bytes += size
-                        if idx % self._local_world_size != self._local_rank:
+                        if not self._claim_shard(idx):
                             # Keep the full consumer-order window even when a
                             # peer owns the read; shortening it multiplies read-ahead.
                             self._next_to_read += 1
-                            self._ready[idx].set()
+                            self._mark_ready(idx)
                             continue
                     start = self._next_offset
                     end = min(size, start + self._range_sizes[idx])
@@ -689,14 +725,8 @@ class CheckpointPrefetcher:
                 if self._ranges_remaining[idx]:
                     continue
                 # Failed ranges also release the consumer to use demand paging.
-                self._ready[idx].set()
                 self._files_read += 1
-                all_read = self._files_read == self._owned_files
-            if all_read:
-                logger.info(
-                    "Checkpoint prefetch finished after "
-                    f"{time.perf_counter() - self._start_time:.2f}s."
-                )
+                self._mark_ready(idx)
 
     def close(self) -> None:
         """Stop admitting work and wait for active range reads to finish."""
@@ -757,6 +787,7 @@ def safetensors_weights_iterator(
     *,
     local_rank: int,
     local_world_size: int,
+    prefetch_run_dir: str | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -785,6 +816,7 @@ def safetensors_weights_iterator(
             num_threads=prefetch_num_threads,
             local_rank=local_rank,
             local_world_size=local_world_size,
+            prefetch_run_dir=prefetch_run_dir,
         )
         prefetcher.start()
 
@@ -818,6 +850,7 @@ def safetensors_filtered_weights_iterator(
     *,
     local_rank: int,
     local_world_size: int,
+    prefetch_run_dir: str | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Yield accepted tensors one at a time via ``get_tensor``, never load_file.
 
@@ -839,6 +872,7 @@ def safetensors_filtered_weights_iterator(
             num_threads=prefetch_num_threads,
             local_rank=local_rank,
             local_world_size=local_world_size,
+            prefetch_run_dir=prefetch_run_dir,
         )
         prefetcher.start()
     try:

@@ -505,6 +505,9 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
         logits_dtype=torch.bfloat16,
     )
     if mode == "prefill":
+        # Two requests share the workspace. Both number their keys from zero.
+        ends[: tokens // 2] -= slots // 2
+        starts[tokens // 2 :] = slots // 2
         reference = deep_gemm.fp8_fp4_mqa_logits(
             (query_values, query_scales),
             keys,
@@ -521,7 +524,7 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
             ends,
             index_k_cache=plane,
             q_scales=q_scales,
-            candidate_lens_cpu=ends.cpu(),
+            candidate_lens_cpu=(ends - starts).cpu(),
             max_logits_bytes=slots * 2 * 2,
             batch_invariant=False,
             slot_order="selection",
@@ -583,11 +586,12 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
             )
     assert reference.dtype == torch.bfloat16
     assert torch.all(counts == topk)
-    assert torch.all((selected >= 0) & (selected < ends[:, None]))
+    visible = (ends - starts)[:, None]
+    assert torch.all((selected >= 0) & (selected < visible))
     ordered = selected.sort(1).values
     assert torch.all(ordered[:, 1:] != ordered[:, :-1])
     reference = reference.masked_fill(
-        torch.arange(reference.shape[1], device="cuda")[None] >= ends[:, None],
+        torch.arange(reference.shape[1], device="cuda")[None] >= visible,
         -float("inf"),
     )
     if mode == "candidates":

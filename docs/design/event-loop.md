@@ -336,7 +336,11 @@ two seconds triggers a nonblocking stream health check. The same check
 covers forward polling, Peer Prefill readiness and a rank waiting for its
 local result during a blocking commit. A healthy long forward keeps running.
 Once the device signals completion, waiting for host result extraction
-does not trigger a device probe.
+does not trigger a device probe. Only an engine that may commit forwards
+through async completion (`async_complete_eligible`) emits that per-forward
+signal. On every other engine its stream wait and copy slow short decode
+steps, so no forward signals completion and the forward stall check does not
+run; a device error still fails the copy-event wait on `ts-complete`.
 
 With a shared L2 pool the control thread also calls the pool's client
 (`RankClient`, `ts-control/src/shared_l2/client.rs`), which is Rust like the
@@ -435,6 +439,12 @@ Each armed producer step gets one tick, after all of its cache writes have
 been queued on the producer stream. Splitting a layer's DSA index-cache write
 into kernel-sized chunks does not add producer steps: only the final chunk
 publishes cache readiness.
+
+The layerwise device counter lives in the CPU-backed cache transfer region.
+It advances in place so sleep and wake preserve its address and value. The
+host keeps polling the same pinned word. During online graph recapture and
+forward reload the counter stays attached for attention routing, but dummy
+forwards publish no progress because the host has armed no transfers.
 
 Common MoE weight processing reserves persistent DeepEP communication
 storage, before attention/cache construction profiles available memory. The
@@ -779,7 +789,7 @@ those collections, and any automatic one during a decode capture, walk only
 what the captures created; an enforce-eager boot runs none of this.
 `--enable-cudagraph-gc` keeps the heap unfrozen.
 
-### Profiling the issuing thread
+### Issuing-thread profiling
 
 Profiling must include the forward thread that issues device work. Batch and
 request annotations describe the immutable submitted work, not its later
@@ -972,8 +982,9 @@ flight, and satisfying it meant draining the whole queue — under PP,
 emptying the chunk pipeline every time a prompt finished prefill. The
 dependency was real. The right fix was upstream, not a drain.
 
-A Prefill result's completion fence covers target KV, drafter KV, and the
-bootstrap candidates (`next_input_ids`). Once that result commits, `EventLoop`
+A Prefill result's completion fence covers target KV, drafter KV, bootstrap
+candidates (`next_input_ids`), and any sampled draft probabilities. Once
+that result commits, `EventLoop`
 publishes `plan.remote_decode` directly on the control thread through the
 transfer peer, off the forward FIFO (and a plan carrying only `remote_decode`
 does not enter the data plane). Decode receives still wait for destination
@@ -1102,7 +1113,7 @@ Plugin discovery and creation happen outside the loop. The metrics adapter
 (`ts-metrics`) sends every value change and re-sends an unchanged gauge at
 most once a second; this policy belongs to the adapter, not the scheduler
 loop or individual plugins. See
-[metric output plugins](../metrics-plugins.md) for event semantics,
+[metric output plugins](../guides/metrics-plugins.md) for event semantics,
 registration, and output lifecycle contracts.
 
 Every P/D request owns monotonic first-occurrence lifecycle timestamps on every
@@ -1605,7 +1616,7 @@ The loop's part:
   10 ms (its wait for a request), so it reads a failed ping within about
   that time.
 * *Ops.* After `advance_tail_feedback` applies forward and PD results,
-  it dispatches early writes from finished requests. The scheduler pinned
+  it queues request releases before dispatching early writes. The scheduler pinned
   those requests' own completed Device blocks before deduplication, so
   unrelated forwards can keep running. The next plan carries any early
   writes the runtime did not take, along with ordinary writes, releases
@@ -1648,6 +1659,15 @@ The special cases, one sentence each, with where the code is:
 * *Writes at request finish.* After tail feedback, Control takes the
   finished requests' early writes directly as a batch. They use the same
   in-flight accounting and acknowledgement path as planned writes.
+* *A live State update is still in replay.* A client abort can finish a
+  decode before the device has materialized its last in-place update.
+  Before advancing Finish, Control records the live State block in each
+  cache group against the release fence. Early and planned writes that
+  read those sources wait for the agreed retirement, even if the pool
+  accepts the write in a later round. Each write has one operation ID and
+  one pool ACK. If a write contains both ready KV and retiring State, the
+  whole write waits and the scheduler keeps all its sources pinned through
+  the ACK. KV in a separate write can proceed independently.
 * *A write names blocks a forward in flight may still be filling.* The
   scheduler starts a publication's write in the plan after its chunk's,
   whether or not the chunk's forward landed, and the client reads the
@@ -1732,7 +1752,7 @@ The special cases, one sentence each, with where the code is:
   owner refuses a rank whose cache geometry or deployment identity differs
   from the first rank's (`Owner::hello` in
   `ts-control/src/shared_l2/owner.rs`); the
-  [server configuration](../configuration/server.md#shared-l2-pool) has the
+  [server configuration](../configuration/cache-tiers.md#shared-l2-pool) has the
   operator's list.
 * *A hit the proxy Host tier has no room for.* It is a fatal check and not
   a miss: the tier holds at most what the pool pins and is sized past the
@@ -1740,7 +1760,7 @@ The special cases, one sentence each, with where the code is:
 
 Known limit: nothing guards a rank process that was frozen for longer than
 the owner's client timeout; the
-[server configuration](../configuration/server.md#shared-l2-pool) says what
+[server configuration](../configuration/cache-tiers.md#shared-l2-pool) says what
 it can read and write after it resumes, and what an operator does about it.
 
 Without a pool the loop makes none of these calls.
@@ -2171,9 +2191,9 @@ For orientation, one `EventLoop::round`:
    forwarded, and so does the data plane's garbage-collection hook. Then commit
    from the queue head down to the effective depth (a pipeline's stages
    adopting the last stage's results first) and poll the PD transfers.
-5. **Advance the scheduler (tail)** with the remaining `events`. Publish KV
-   changes since the previous drain, release ended requests and send outputs
-   and load. The same feedback and publication steps can also run while
+5. **Advance the scheduler (tail)** with the remaining `events`. Release
+   ended requests, publish KV changes since the previous drain and send
+   outputs and load. The same feedback and publication steps can also run while
    waiting to commit. Resolve any pending pause or release drain and send
    the control replies at the end of the round.
 
@@ -2330,6 +2350,14 @@ Reporting does not trigger a probe or claim cache pages, and admission
 always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
+
+Each prefill replica's frontend owner estimates remaining work in dispatched
+forwards separately from waiting tokens. It learns from completed forwards
+that started with an empty queue, using input length and context length.
+The transport samples `estimated_running_prefill_tokens` and
+`estimated_prefill_token_rate` when encoding an existing report. The gateway
+can then account for progress between reports. Both fields are zero when
+idle and absent during calibration or on other roles.
 
 A client's connection ends for good on the first of these events: the Dead
 sentinel an engine sends as it shuts down, a failure of the client's own

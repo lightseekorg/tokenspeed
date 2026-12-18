@@ -25,6 +25,11 @@ EPD publish, forward completion) appends a 4-byte non-blocking D2H copy of a
 monotonic 16-bit sequence value into a dedicated pinned host ``int32`` lane.
 The Rust control thread polls those lanes via ``AtomicU32::load(Acquire)``
 with zero Python GIL acquisition and zero ``cudaEventQuery`` / ``aclrtQueryEvent``.
+
+The forward completion lane feeds only the forward stall check. It is on for
+an engine that may commit forwards through async completion; elsewhere the
+handle turns it off (``forward_lane``) and forwards enqueue no signal behind
+them.
 """
 
 from __future__ import annotations
@@ -90,6 +95,9 @@ class HostSignalEmitter:
         )
         self._lane_streams: list[Any] = [None] * NUM_LANES
         self._seqs = [0] * NUM_LANES
+        # Fixed for the poller's lifetime; read once to keep the per-forward
+        # check off the handle.
+        self._forward_lane: bool = bool(handle.forward_lane)
         self._handle.register_host_buffer(int(self._host_words.data_ptr()), NUM_LANES)
 
     @property
@@ -174,7 +182,9 @@ class HostSignalEmitter:
         self._handle.push_epd_release(seq, slot_list, False)
 
     def emit_forward_done(self, copy_event: Any) -> None:
-        if copy_event is None:
+        # Without the forward lane skip the stream wait and copy, which slow
+        # short decode steps.
+        if copy_event is None or not self._forward_lane:
             return
         ev = copy_event.done if isinstance(copy_event, RoundFence) else copy_event
         self._signal_stream.wait_event(ev)

@@ -1,13 +1,58 @@
-FROM lightseekorg/tokenspeed-runner-amd:rocm7.2.4-pytorch-2.13.0-gfx950
+# syntax=docker/dockerfile:1
+# TokenSpeed on the latest AMD runner image. Select the installation with
+# --target:
+#
+#   wheel   ROCm nightly wheels. Installs the newest nightly, or the nightly
+#           of --build-arg TOKENSPEED_NIGHTLY_DATE=YYYYMMDD.
+#   source  Source build (default). Builds --build-arg TOKENSPEED_REF=<branch,
+#           tag, or full commit SHA>, which defaults to the latest main.
+#
+# Neither target reads the build context.
+FROM lightseekorg/tokenspeed-runner-amd:latest AS base
 
 USER root
 
-ARG MAX_JOBS=16
+ARG PYTORCH_ROCM_INDEX=https://download.pytorch.org/whl/rocm7.2
 
 ENV PIP_BREAK_SYSTEM_PACKAGES=1 \
-    PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/rocm7.2
+    PIP_EXTRA_INDEX_URL=${PYTORCH_ROCM_INDEX}
 
 WORKDIR /workspace
+
+CMD ["/bin/bash"]
+
+FROM base AS wheel
+
+ARG TOKENSPEED_NIGHTLY_DATE=
+ARG TOKENSPEED_NIGHTLY_INDEX=https://lightseek.org/whl/nightly/rocm7.2
+
+# Nightly base versions differ between packages, so a date is resolved to one
+# exact version of each package. This keeps all three on the selected date.
+# The base image provides ROCm PyTorch; fail if pip replaced it with a CUDA
+# build from PyPI.
+RUN set -eu; \
+    if [ -z "${TOKENSPEED_NIGHTLY_DATE}" ]; then \
+        set -- tokenspeed; \
+    else \
+        for package in tokenspeed tokenspeed-kernel tokenspeed-engine; do \
+            version=$(curl -fsSL "${TOKENSPEED_NIGHTLY_INDEX}/${package}/" | \
+                grep -oE -e "-[0-9.]+\.post${TOKENSPEED_NIGHTLY_DATE}-" | \
+                tr -d - | sort -uV | tail -n 1); \
+            if [ -z "${version}" ]; then \
+                echo "No ${package} nightly for ${TOKENSPEED_NIGHTLY_DATE}" >&2; \
+                exit 1; \
+            fi; \
+            set -- "$@" "${package}==${version}"; \
+        done; \
+    fi; \
+    PIP_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL} ${TOKENSPEED_NIGHTLY_INDEX}" \
+    python3 -m pip install --no-cache-dir "$@"; \
+    python3 -c 'import torch; assert torch.version.hip, torch.__version__'
+
+FROM base AS source
+
+ARG TOKENSPEED_REF=main
+ARG MAX_JOBS=16
 
 # Match the ROCm CI dependencies. libnuma1 is also needed at runtime by
 # torch_memory_saver, a TokenSpeed dependency.
@@ -22,11 +67,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Native builds use the environment's setuptools because build isolation is
 # disabled. Keep it below 82, as required by the ROCm installation path.
 RUN python3 -m pip install --upgrade pip "setuptools<82" wheel && \
-    python3 -m pip install cmake ninja && \
-    python3 -m pip install --upgrade torch==2.14.0 torchvision==0.29.0 \
-        --index-url https://download.pytorch.org/whl/rocm7.2
+    python3 -m pip install cmake ninja
 
-COPY . /workspace
+# BuildKit resolves the ref on every build, so a branch such as main always
+# builds its latest commit.
+ADD --keep-git-dir=true https://github.com/lightseekorg/tokenspeed.git#${TOKENSPEED_REF} /workspace
 
 # Install every TokenSpeed package from this checkout. tokenspeed-kernel-amd
 # must be present before tokenspeed-kernel resolves its ROCm requirements.
@@ -40,5 +85,3 @@ RUN MAX_JOBS=${MAX_JOBS} \
     python3 -m pip install ./python --no-build-isolation && \
     python3 test/ci_system/verify_rocm_stack.py mooncake \
         tokenspeed-kernel/python/requirements/rocm-thirdparty.txt
-
-CMD ["/bin/bash"]

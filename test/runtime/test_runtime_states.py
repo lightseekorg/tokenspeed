@@ -78,6 +78,62 @@ def test_draft_probs_start_as_sentinel_with_a_zero_bonus_slot():
     assert torch.equal(probs[:, -1], torch.zeros(5, 32))
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_point_proposals_keep_ownership_and_export_full_rows(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    states = RuntimeStates(5, 32, 32, 3, device)
+    states.init_point_proposals(3)
+    slots = torch.tensor([2, 1], device=device)
+    windows = torch.tensor([[3, 7, 12], [4, 0, 31]], device=device, dtype=torch.int32)
+    states.publish_draft_window(slots, windows, proposed=True)
+    assert states.draft_probs is None
+    rows = states.bootstrap_draft_probs(slots)
+    expected = torch.nn.functional.one_hot(windows[:, 1:].long(), 32).float()
+    assert torch.equal(rows, expected)
+    assert not states.invalid_draft_rows(slots, windows[:, 1:]).any()
+    states.future_input_map[2, 1] = 8
+    assert states.invalid_draft_rows(
+        slots, states.future_input_map[slots, 1:]
+    ).tolist() == [True, False]
+    assert states.bootstrap_draft_probs(slots)[0, 0, 8] == 0
+    states.consume_draft_samples(slots)
+    assert states.invalid_draft_rows(slots, windows[:, 1:]).all()
+    states.reset_states(slots, torch.zeros_like(slots, dtype=torch.int32))
+    assert not states.spec_candidates_ready[slots].any()
+    assert states.invalid_draft_rows(slots, windows[:, 1:]).all()
+    states.publish_draft_window(slots, windows, proposed=False)
+    assert not states.spec_candidates_ready[slots].any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_point_landing_requires_full_one_hot_rows():
+    states = RuntimeStates(5, 32, 32, 3, "cuda")
+    states.init_point_proposals(3)
+    rows = torch.nn.functional.one_hot(torch.tensor([7, 12]), 32).float()
+    ids = [3, 7, 12]
+    with pytest.raises(ValueError, match="recorded draft probabilities"):
+        states.write_remote_spec_candidate_ids(2, ids, None)
+    states.write_remote_spec_candidate_ids(1, ids, rows.numpy().tobytes())
+    states.write_remote_spec_candidate_ids(2, ids, rows.numpy().tobytes())
+    assert torch.equal(
+        states.bootstrap_draft_probs(torch.tensor([2], device="cuda"))[0].cpu(), rows
+    )
+    # Include a normalized stochastic row alongside malformed distributions.
+    for selected, extra in ((0.5, 0), (1, 0.5), (float("nan"), 0), (0.5, 0.5)):
+        bad = rows.clone()
+        bad[0, 7], bad[0, 9] = selected, extra
+        states.future_input_map[2].fill_(1234)
+        states.write_remote_spec_candidate_ids(2, ids, bad.numpy().tobytes())
+        assert states.future_input_map[1:3].tolist() == [ids, [0, 0, 0]]
+        assert states.draft_sample_ids[1:3].tolist() == [ids[1:], [-2, -2]]
+        assert states.spec_candidates_ready[1:3].tolist() == [True, False]
+        slots = torch.tensor([1, 2], device="cuda")
+        assert states.invalid_draft_rows(
+            slots, states.future_input_map[slots, 1:]
+        ).tolist() == [False, True]
+
+
 def test_draft_tree_parents_are_declared_at_construction():
     # A PD decode destination writes its bootstrap token through
     # write_decode_input_ids, which reads future_parent_map, before any reset
@@ -102,6 +158,27 @@ def _recorded_states() -> RuntimeStates:
     return states
 
 
+def test_verifier_owned_proposals_are_local_to_the_request_slot():
+    states = RuntimeStates(4, 32, 32, 3, "cpu")
+    states.context_only_prefill = True
+    states.init_draft_sample_ids(3)
+    slots = torch.tensor([3, 1])
+    ids = torch.tensor([[7, 9], [7, 9]], dtype=torch.int32)
+    masses = torch.zeros(5, 2, 32)
+    masses[slots[:, None], torch.arange(2), ids.long()] = 1.0
+    states.local_draft_mass = lambda rows, tokens: masses[
+        rows[:, None], torch.arange(2), tokens.long()
+    ]
+    states.record_draft_samples(slots, ids, step=0)
+    assert not states.invalid_draft_rows(slots, ids).any()
+    masses[1, 1, 9] = float("nan")
+    assert states.invalid_draft_rows(slots, ids).tolist() == [False, True]
+    with pytest.raises(ValueError, match="local proposal pool"):
+        states.write_remote_spec_candidate_ids(3, [5, 7, 9], bytes(2 * 32 * 4))
+    assert not states.spec_candidates_ready[3]
+    assert torch.equal(states.draft_sample_ids[slots], ids)
+
+
 def test_reset_states_restores_the_sentinel_rows_only():
     states = _recorded_states()
     probs = states.draft_probs
@@ -116,28 +193,20 @@ def test_reset_states_restores_the_sentinel_rows_only():
     assert torch.equal(probs[:, -1], torch.zeros(5, 32))
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="the candidate upload pins host memory"
-)
-def test_remote_landing_relies_on_the_receive_time_reset():
-    # A PD decode destination seeds the landing slot's cache length through
-    # reset_states when it receives the prompt (the one sentinel reset site);
-    # the later candidate landing carries no draft distribution and leaves
-    # draft_probs alone.
+@pytest.mark.parametrize("payload", [None, bytes(2 * 32 * 4 - 1)])
+def test_incomplete_remote_proposals_do_not_publish_reused_slot(payload):
     states = _recorded_states()
-    probs = states.draft_probs
+    states.future_input_map.fill_(11)
+    states.spec_candidates_ready.fill_(True)
     states.reset_states(
         torch.tensor([2], dtype=torch.int64), torch.tensor([40], dtype=torch.int32)
     )
-    before = probs.clone()
-    states.write_remote_spec_candidate_ids(2, [5, 6, 7])
-    assert states.future_input_map[2].tolist() == [5, 6, 7]
-    assert bool(states.spec_candidates_ready[2])
-    assert torch.equal(probs, before)
-    for slot in range(5):
-        expected = 3.0 if slot == 2 else 0.25
-        assert torch.equal(probs[slot, :-1], torch.full((2, 32), expected))
-    assert torch.equal(probs[:, -1], torch.zeros(5, 32))
+    before = states.draft_probs.clone()
+    with pytest.raises(ValueError, match="draft probabilities"):
+        states.write_remote_spec_candidate_ids(2, [5, 6, 7], payload)
+    assert states.spec_candidates_ready.tolist() == [True, True, False, True, True]
+    assert states.future_input_map[2].tolist() == [11, 11, 11]
+    assert torch.equal(states.draft_probs, before)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -157,20 +226,99 @@ def test_reset_states_does_not_synchronize_cuda():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_remote_candidate_landing_does_not_synchronize_cuda():
-    # A PD decode destination lands each remote prefill's candidates on the
-    # forward thread, while a step may be in flight.
-    states = RuntimeStates(4, 32, 32, 3, "cuda")
+@pytest.mark.parametrize("width,dense", [(1, False), (3, False), (3, True)])
+def test_remote_candidate_landing_does_not_synchronize_cuda(width, dense):
+    states = RuntimeStates(4, 32, 32, width, "cuda")
+    candidates = [5, 6, 7][:width]
+    payload = None
+    if dense:
+        states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+        q = torch.arange(64, dtype=torch.float32).reshape(2, 32).softmax(-1)
+        payload = q.numpy().astype("<f4", copy=False).tobytes()
     torch.cuda.synchronize()
     previous_mode = torch.cuda.get_sync_debug_mode()
     try:
         torch.cuda.set_sync_debug_mode("error")
-        states.write_remote_spec_candidate_ids(2, [5, 6, 7])
+        states.write_remote_spec_candidate_ids(2, candidates, payload)
     finally:
         torch.cuda.set_sync_debug_mode(previous_mode)
     torch.cuda.synchronize()
-    assert states.future_input_map[2].tolist() == [5, 6, 7]
+    assert states.future_input_map[2].tolist() == candidates
     assert states.spec_candidates_ready.tolist() == [i == 2 for i in range(5)]
+    if dense:
+        expected = torch.full((5, width, 32), 3.0)
+        expected[:, -1] = 0
+        expected[2, :-1] = q
+        assert torch.equal(states.draft_probs.cpu(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("start", [0, 16])
+def test_remote_draft_shard_reads_its_columns_from_every_full_row(start):
+    states = RuntimeStates(4, 32, 32, 3, "cuda")
+    states.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0, shard=(start, 16))
+    q = torch.arange(1, 65, dtype=torch.float32).view(2, 32)
+    q /= q.sum(-1, keepdim=True)
+    local = q[:, start : start + 16]
+    with pytest.raises(ValueError, match="byte length"):
+        states.write_remote_spec_candidate_ids(2, [5, 6, 23], local.numpy().tobytes())
+    assert not states.spec_candidates_ready[2]
+    states.write_remote_spec_candidate_ids(2, [5, 6, 23], q.numpy().tobytes())
+    assert states.spec_candidates_ready[2]
+    assert torch.equal(
+        states.draft_probs[2, :-1].cpu().view(torch.int32), local.view(torch.int32)
+    )
+    assert not states.draft_probs[2, -1].count_nonzero()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires the NVIDIA rejection sampler",
+)
+def test_remote_draft_distribution_preserves_first_verify():
+    from tokenspeed_kernel.ops.sampling.cuda import (
+        chain_speculative_sampling_target_only,
+    )
+
+    states = RuntimeStates(2, 32, 32, 3, "cuda")
+    states.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    q = torch.zeros(2, 32)
+    q[0, 6], q[1, 7] = 1, 1
+    p = torch.zeros(1, 3, 32, device="cuda")
+    p[0, 0, [0, 6]] = 0.5
+    p[0, 1, 7] = 1
+    p[0, 2, 8] = 1
+
+    def verify(slot):
+        predicts = torch.full((3,), -1, dtype=torch.int32, device="cuda")
+        accept = torch.full((1, 3), -1, dtype=torch.int32, device="cuda")
+        lengths = torch.empty(1, dtype=torch.int32, device="cuda")
+        chain_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept,
+            accept_token_num=lengths,
+            candidates=states.future_input_map[slot : slot + 1],
+            uniform_samples=torch.full((1, 3), 0.25, device="cuda"),
+            uniform_samples_for_final_sampling=torch.full((1,), 0.25, device="cuda"),
+            target_probs=p,
+            draft_probs=states.draft_probs,
+            draft_pool_indices=torch.tensor([slot], device="cuda", dtype=torch.int32),
+            use_draft_prob=True,
+            reject_draft_prob_threshold=2.0,
+            enable_pdl=False,
+        )
+        return lengths.item(), predicts.tolist()
+
+    states.write_remote_spec_candidate_ids(1, [5, 6, 7], q.numpy().tobytes())
+    assert verify(1) == (2, [6, 7, 8])
+
+    # Accept 6, reject 7 and resample from the residual, not the full target.
+    p[0, 1].zero_()
+    p[0, 1, [1, 7, 9]] = torch.tensor([0.5, 0.0625, 0.4375], device="cuda")
+    q[1].zero_()
+    q[1, [1, 7]] = 0.5
+    states.write_remote_spec_candidate_ids(1, [5, 6, 7], q.numpy().tobytes())
+    assert verify(1) == (1, [6, 9, -1])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
