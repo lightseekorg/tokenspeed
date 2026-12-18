@@ -4,7 +4,7 @@ Choose a model, your hardware, and the features you need to generate a launch
 command. Each model's recipe page has the same builder for that model and
 explains what is specific to the model.
 
-<RecipeBuilder />
+<RecipeBuilder default-model="deepseek-v4-1-flash" />
 
 ## Use the builder
 
