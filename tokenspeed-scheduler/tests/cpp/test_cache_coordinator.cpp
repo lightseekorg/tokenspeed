@@ -10015,7 +10015,7 @@ TEST_F(SegmentEvictionTest, SettleEvictedSegmentReleasesMemberHostBlocksBeforeRe
         std::make_shared<std::vector<CacheBlockRef>>(std::vector<CacheBlockRef>{host_pin});
     host_pin.reset();
     ASSERT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 1);
-    const auto verify_unplaced_before_full_expression_ends = [&](std::vector<HostPublication> published) {
+    const auto verify_unplaced_before_full_expression_ends = [&](const std::vector<HostPublication>& published) {
         EXPECT_TRUE(published.empty());
         EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
     };
