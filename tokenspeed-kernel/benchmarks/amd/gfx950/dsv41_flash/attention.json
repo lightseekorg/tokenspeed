@@ -203,6 +203,72 @@
       }
     },
     {
+      "id": "dsv41_flash.attention.dsv41_dense_prefill/extend-swa-h64-p8192-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "local_heads": 64,
+          "prefix_tokens": 8192,
+          "tokens": [2560, 8192, 16384],
+          "compress_ratio": 0
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 5106
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 50.0
+      }
+    },
+    {
+      "id": "dsv41_flash.attention.dsv41_dense_prefill/extend-csa-h64-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "local_heads": 64,
+          "prefix_tokens": [8192, 65536, 262144],
+          "tokens": [2560, 8192, 16384],
+          "compress_ratio": [1, 2]
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 5107
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 50.0
+      }
+    },
+    {
+      "id": "dsv41_flash.attention.dsv41_dense_prefill/extend-csa-h64-t128-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "local_heads": 64,
+          "prefix_tokens": [8192, 65536, 262144],
+          "tokens": 128,
+          "compress_ratio": [1, 2]
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 5108
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 50.0
+      }
+    },
+    {
       "id": "dsv41_flash.attention.dsv41_index_topk/verify-full-csa2-b32-t6-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 20,
