@@ -85,6 +85,8 @@ def _results(
     waiting_1024_admit: float = 100.0,
     waiting_1024_api: float = 1200.0,
     aged_512_admit: float = 105.0,
+    hit_reacquire_4k_admit: float = 105.0,
+    all_pinned_reject_4k_admit: float = 102.0,
 ) -> dict[str, dict[str, float]]:
     results = {}
     for case in guard.INSTRUCTION_CASES:
@@ -105,6 +107,8 @@ def _results(
     results["waiting_full_slots_1024"]["admit"] = waiting_1024_admit
     results["waiting_full_slots_1024"]["api"] = waiting_1024_api
     results["aged_cache_512_dspark"]["admit"] = aged_512_admit
+    results["hit_reacquire_4k"]["admit"] = hit_reacquire_4k_admit
+    results["all_pinned_reject_4k"]["admit"] = all_pinned_reject_4k_admit
     return results
 
 
@@ -208,6 +212,30 @@ def test_waiting_queue_and_aged_cache_scaling_checks_block_on_bootstrap():
     )
     assert aged_scan["status"] == "regression"
     assert _status(aged_scan, "aged_cache_admit_vs_parents") == "regression"
+
+
+def test_hit_and_pinned_scaling_checks_block_on_bootstrap():
+    base = _results(1.0, 100.0)
+    for case in guard.INSTRUCTION_CASES:
+        if case.binary == guard.HIT_AND_PINNED:
+            del base[case.name]
+
+    ok = guard.instruction_report(base, _results(1.0, 100.0))
+    assert ok["status"] == "bootstrap"
+    assert _status(ok, "hit_reacquire_vs_cache_size") == "passed"
+    assert _status(ok, "all_pinned_reject_vs_entries") == "passed"
+
+    hit_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, hit_reacquire_4k_admit=300.0)
+    )
+    assert hit_scan["status"] == "regression"
+    assert _status(hit_scan, "hit_reacquire_vs_cache_size") == "regression"
+
+    pinned_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, all_pinned_reject_4k_admit=390.0)
+    )
+    assert pinned_scan["status"] == "regression"
+    assert _status(pinned_scan, "all_pinned_reject_vs_entries") == "regression"
 
 
 def test_timing_uses_the_median_round():
@@ -317,6 +345,10 @@ if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
 fi
 if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_hit_and_pinned_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000004000 W tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(unsigned long)"
+  echo "0000000000004010 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep()"
 fi
 """,
     )
