@@ -17,10 +17,20 @@ runner:
     - amd-mi350-1gpu
 env:
   CI: "true"
+# Kernel tests never import the runtime, so the job installs the kernel
+# packages only, without building the engine.
 install:
-  - bash test/ci_system/install_deps.sh
+  - bash test/ci_system/install_kernel_deps_rocm.sh
+  - python3 -m pip install pytest-xdist==3.8.0
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/ops/ -v --durations=25
+    # As in ut-tokenspeed-kernel-part-ii: the expert offset test reads
+    # device-wide free memory and allocates over 4 GiB, so it runs before the
+    # four workers that share this job's single GPU.
+    - python3 -m pytest tokenspeed-kernel/test/ops/test_relu2_moe_routes.py -v
+    - >-
+      python3 -m pytest tokenspeed-kernel/test/ops/ -v --durations=25
+      -n 4 --dist loadfile
+      --ignore=tokenspeed-kernel/test/ops/test_relu2_moe_routes.py
 report:
   github_step_summary: true

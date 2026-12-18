@@ -17,13 +17,41 @@ runner:
     - amd-mi350-1gpu
 env:
   CI: "true"
+# Kernel tests never import the runtime, so the job installs the kernel
+# packages only, without building the engine.
 install:
-  - bash test/ci_system/install_deps.sh
+  - bash test/ci_system/install_kernel_deps_rocm.sh
+  - python3 -m pip install pytest-xdist==3.8.0
 ut:
   commands:
     - python3 -m pytest tokenspeed-kernel/test/test_numerics.py -v
     - python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_comm.py -v
     - python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py -v
-    - python3 -m pytest tokenspeed-kernel/test/ -v --durations=25 --ignore=tokenspeed-kernel/test/ops --ignore=tokenspeed-kernel/test/amd/gfx950/ops/monokernel --ignore=tokenspeed-kernel/test/test_numerics.py --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_comm.py --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py
+    # The single-GPU AMD kernel tests share the GPU in four pytest-xdist
+    # workers; --dist loadfile keeps each file's tests in one worker. Iris
+    # tests (mock ranks that spin on each other's flags, one hardware queue
+    # each, and rank processes) and the hipBLASLt tuning tests (fresh
+    # processes that write tuning files) have the GPU to themselves below.
+    - >-
+      python3 -m pytest tokenspeed-kernel/test/amd/ -v --durations=25
+      -n 4 --dist loadfile
+      --ignore=tokenspeed-kernel/test/amd/gfx950/ops/monokernel
+      --ignore-glob='*/test_iris_*.py'
+      --ignore=tokenspeed-kernel/test/amd/ops/gemm/test_hipblaslt_tuned_amd.py
+    - >-
+      python3 -m pytest -v --durations=25
+      tokenspeed-kernel/test/amd/gfx950/ops/test_iris_*.py
+      tokenspeed-kernel/test/amd/gfx1250/ops/test_iris_*.py
+      tokenspeed-kernel/test/amd/ops/test_iris_*.py
+      tokenspeed-kernel/test/amd/ops/gemm/test_hipblaslt_tuned_amd.py
+    # Core tests (registry, selection, warmup and compile monitoring) stay in
+    # one process, as in ut-tokenspeed-kernel-part-i.
+    - >-
+      python3 -m pytest tokenspeed-kernel/test/ -v --durations=25
+      --ignore=tokenspeed-kernel/test/ops
+      --ignore=tokenspeed-kernel/test/amd
+      --ignore=tokenspeed-kernel/test/test_numerics.py
+      --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_comm.py
+      --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py
 report:
   github_step_summary: true

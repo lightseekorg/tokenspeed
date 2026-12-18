@@ -17,8 +17,10 @@ runner:
     - amd-mi350-1gpu
 env:
   CI: "true"
+# Kernel tests never import the runtime, so the job installs the kernel
+# packages only, without building the engine.
 install:
-  - bash test/ci_system/install_deps.sh
+  - bash test/ci_system/install_kernel_deps_rocm.sh
 ut:
   commands:
     - python3 -m pytest tokenspeed-kernel/test/amd/gfx950/ops/monokernel/ -v --durations=25
