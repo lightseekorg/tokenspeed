@@ -14,23 +14,12 @@ Before you start the server, prepare the following:
   instructions, see [Getting started](../guides/getting-started.md).
 - Access to the [`zai-org/GLM-5.2-FP8` checkpoint on Hugging Face](https://huggingface.co/zai-org/GLM-5.2-FP8).
 - Eight NVIDIA GPUs of one supported platform.
-- The `curl` command to verify the running server.
 
 ## Launch the server
 
-Select your hardware. The builder prints the launch command and the request
-that verifies the server. Hardware without a command for this model is
-unavailable.
+Select your hardware.
 
 <RecipeBuilder :models="['glm-5-2']" />
-
-The command serves the GLM5.2 FP8 checkpoint as `glm-5.2` with remote code
-enabled and a maximum context length of 262,144 tokens. Change
-`--served-model-name`, `--host`, or `--port` to match your deployment.
-
-The verification request returns an HTTP `200` status and a JSON response with
-a `data` field. Confirm that `glm-5.2` appears in the model list. If you
-changed the host or port, replace `127.0.0.1:8000` with your server's address.
 
 <a id="configure-the-reasoning-parser"></a>
 ## Optional: Configure the reasoning parser

@@ -9,7 +9,6 @@ validated four-GPU configuration.
 Before you start, make sure that you have:
 
 - A TokenSpeed installation with Inkling 2 support and the `ts serve` command.
-- The `curl` command for the readiness check.
 - Access to the original Thinking Machines checkpoint for your model:
   - Inkling 2 Small: `thinkingmachines/Inkling-2-Small`.
   - Inkling 2 Mini: `thinkingmachines/Inkling-2-Mini`.
@@ -27,15 +26,9 @@ come up in about 80 seconds.
 
 ## Launch the server
 
-Select the model, your hardware, and the features you need. The builder prints
-the launch command and the request that verifies the server. Hardware without
-a command for the selected model is unavailable.
+Select the model, your hardware, and the features you need.
 
 <RecipeBuilder :models="['inkling-2-small', 'inkling-2-mini']" />
-
-The commands contain complete checkpoint IDs and parameter values, so you don't
-need to replace any placeholders. After `ts serve` reports ready,
-[verify server readiness](#verify-server-readiness).
 
 ## Serve Inkling 2 Small
 
@@ -122,17 +115,3 @@ change the loop:
 Looped checkpoints do not support layerwise PD cache transfer or
 sequence-parallel prefill. A PD prefill server must pass
 `--disaggregation-layerwise-interval 0`.
-
-## Verify server readiness
-
-After startup, `ts serve` prints a `ts serve ready` message with the gateway
-URL. To confirm that the engine has registered with the gateway, request the
-readiness endpoint. If you set `--host` or `--port`, replace the loopback
-address and port in the builder's verification request with values that reach
-your gateway.
-
-When the server is ready, the command prints `200`:
-
-```text
-200
-```

@@ -109,19 +109,13 @@ single-NPU eager task does not establish their coverage.
 
 ## Serve Qwen3 30B-A3B with expert parallelism
 
-Select your hardware. The builder prints the launch command and the readiness
-request. Hardware without a command for this model is unavailable. The Ascend
-NPU recipe for Qwen3-0.6B is a fixed procedure, so it has no builder.
+Select your hardware. The Ascend NPU recipe for Qwen3-0.6B is a fixed
+procedure, so it has no builder.
 
 <RecipeBuilder :models="['qwen3-30b-a3b']" />
 
-The command starts Qwen3 30B-A3B as an MoE model with tensor parallel size 2,
-expert parallelism, the `flashinfer_cutlass` MoE backend, and the `qwen3`
-reasoning parser. It serves the model as `qwen3-30b-a3b` on port `8000`; no
-placeholder values need replacement.
-
-After the readiness request succeeds, verify the chat endpoint with the served
-model name:
+After the readiness request succeeds, verify the chat endpoint with thinking
+disabled:
 
 ```bash
 curl --fail http://127.0.0.1:8000/v1/chat/completions \
@@ -133,6 +127,3 @@ curl --fail http://127.0.0.1:8000/v1/chat/completions \
     "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
-
-A successful request returns a chat completion for `qwen3-30b-a3b`, confirming
-that the server is ready and the served model name matches the request.

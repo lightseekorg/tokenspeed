@@ -1,14 +1,44 @@
 # Model recipes
 
 Choose a model, your hardware, and the features you need to generate a launch
-command. Hardware without a command for the selected model is unavailable.
-Each model's recipe page has the same builder for that model and explains the
-configuration and its tuning options.
+command. Each model's recipe page has the same builder for that model and
+explains what is specific to the model.
 
 <RecipeBuilder />
 
-The commands are templates. Validate exact model IDs, checkpoint formats, and
-backend choices against the build you deploy.
+## Use the builder
+
+Every recipe assumes a TokenSpeed installation from
+[Getting started](../guides/getting-started.md), access to the checkpoints
+that its command names, and `curl` for the verification request.
+
+- Hardware without a command for the selected model is unavailable.
+- Run the **Prepare**, **Launch**, and **Verify** blocks in that order.
+  Replace each highlighted `<placeholder>`. To serve a local checkpoint,
+  replace the checkpoint ID with its directory.
+- The commands are templates. Validate exact model IDs, checkpoint formats,
+  and backend choices against the build you deploy.
+- For a multi-node configuration, select the node and run its command there.
+  Only `--node-rank` differs between the nodes, and only node 0 serves the
+  HTTP API.
+- The readiness request succeeds with HTTP `200` after the engine registers
+  with the gateway. Run it from another terminal on the server host. If you
+  changed `--host` or `--port`, or run it from another host, replace
+  `127.0.0.1:8000` with the server's address.
+
+To confirm that the model generates a response, send a chat completion.
+Replace `<model>` with the launch command's `--served-model-name`, or with the
+checkpoint ID if the command sets none:
+
+```bash
+curl --fail http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "<model>",
+    "messages": [{"role": "user", "content": "Reply with OK."}],
+    "max_tokens": 8
+  }'
+```
 
 ## Supported hardware
 
@@ -88,6 +118,47 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 ### Beam
 
 [Serve Beam on NVIDIA or AMD](beam.md): Choose a checkpoint quantization, hardware topology, and optional DFlash2 drafting.
+
+## MI355X agentic configurations
+
+The MI355X commands for GLM 5.3, GLM 5.3 Flash, Kimi K3.1 Pro, Muse Spark
+Open, and Qwen3.8 Flash Next follow the TokenSpeed recipes that
+[InferenceX](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks) benchmarks for multi-turn agentic traffic with long cached
+prefixes. Their **Agentic concurrency** option selects the benchmarked
+settings for that many concurrent sessions. The following settings mean the
+same in each of them:
+
+- `--max-num-seqs` caps the running requests, and decode graphs are captured
+  up to it. A cap below the concurrency queues the extra sessions, which
+  lowers TPOT at the cost of time to first token.
+- `--sampling-backend triton` samples with per-request `temperature`, `top_p`,
+  and `top_k`. Without it, AMD defaults to greedy sampling, which ignores them.
+- `GPU_MAX_HW_QUEUES=2` gives each stream priority one hardware queue per
+  compute pipe. With ROCm's default of 4, two queues share a pipe, so
+  prefill's high-priority side kernels can wait behind the forward's GEMMs.
+- `HSA_USERPTR_FOR_PAGED_MEM=0` takes the pinned host KV tier from the amdgpu
+  GTT pool instead of registering pageable memory page by page, which can take
+  longer than the distributed startup timeout. The pool is about half the
+  node's memory, so keep the sum of the GPUs' `--kvstore-size` below it.
+- With `--prefill-decode-interval` N, the scheduler runs up to N decode rounds
+  after each prefill chunk. `--prefill-decode-min-interval` keeps at least
+  that many decode rounds after every chunk, also for a prompt that has waited
+  the full interval. `--max-consecutive-prefill-rounds` bounds the
+  back-to-back prefill rounds for such a prompt, and with
+  `--prefill-interval-min-decoding` M, a prompt waits for the interval only
+  while at least M requests are ready to decode. These flags need a
+  `tokenspeed-scheduler` release that includes them.
+- `--enable-short-prefill-first` admits prompts with less uncached work first.
+  `--enable-mixed-batch` runs a prefill chunk in the same forward as the
+  running requests' decode step instead of in a separate round that stalls
+  them.
+- With `--enable-state-checkpoint-in-forward`, the prefill forward that
+  crosses a prompt's last prefix-page boundary also writes the recurrent state
+  there, so a later turn that resends or extends the prompt resumes from it.
+- `--decode-monokernel` runs each decoder layer's decode step as one
+  persistent kernel launch while few requests are running.
+- With `--stream-interval` N, the server streams tokens to the client N at a
+  time.
 
 ## Tuning order
 

@@ -8,7 +8,6 @@ on AMD.
 
 - Complete the [TokenSpeed environment setup](../guides/getting-started.md) and
   make the `ts` command available.
-- Make the `curl` command available for the readiness checks.
 - Use a TokenSpeed build that supports Qwen4 mixture-of-experts (MoE) models.
   The NVIDIA commands also require NVFP4 key-value (KV) cache support.
 - Use a checkpoint with QSA in both the target model and its multi-token
@@ -21,14 +20,9 @@ TokenSpeed enables Host KVStore by default.
 
 ## Launch the server
 
-Select your hardware and a configuration. The builder prints the launch
-command and the request that verifies the server. Hardware without a command
-for this model is unavailable.
+Select your hardware and a configuration.
 
 <RecipeBuilder :models="['qwen4']" />
-
-The readiness request returns HTTP `200 OK` after the engine registers with
-the gateway. If you changed the server's port, replace `8000` with that port.
 
 ## Serve FP8 weights
 

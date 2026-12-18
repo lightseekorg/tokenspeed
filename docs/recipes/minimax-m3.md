@@ -19,13 +19,10 @@ backend with `--attention-backend` and run with `--disable-kvstore`.
   `nvidia/MiniMax-M3-DSpark`.
 - Review and trust the checkpoints' remote code. Both commands pass
   `--trust-remote-code`.
-- Make TCP port `8000` available and install `curl` for the verification steps.
 
 ## Launch the server
 
-Select your hardware and a draft model. The builder prints the launch command
-and the request that verifies the server. Hardware without a command for this
-model is unavailable.
+Select your hardware and a draft model.
 
 <RecipeBuilder :models="['minimax-m3']" />
 
@@ -33,13 +30,6 @@ The draft model sets the context limit: 81,920 tokens with the EAGLE3 draft and
 262,144 tokens with the DSpark draft. `nvidia/MiniMax-M3-DSpark` is a six-layer
 Qwen3-shaped grouped-query attention (GQA) block drafter with a vanilla Markov
 head.
-
-The commands use the published checkpoint IDs. If your checkpoints are stored
-locally, replace the target and draft IDs with their local paths.
-
-Run the verification request from another terminal. When the server is ready,
-the endpoint returns HTTP `200`, and `curl` exits successfully. If you changed
-`--host` or `--port`, replace `127.0.0.1:8000` with the server's address.
 
 ### DSpark configuration and validation
 

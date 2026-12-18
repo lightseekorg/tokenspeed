@@ -19,17 +19,8 @@ Before you start, complete the following setup:
 ## Launch the server
 
 Select your hardware, and turn on **MTP speculative decoding** if you want it.
-The builder prints the launch command and the request that verifies the
-server. Hardware without a command for this model is unavailable.
 
 <RecipeBuilder :models="['nemotron-3-super']" />
-
-The basic configuration uses one worker and a maximum model length of 16,384
-tokens. It binds to all network interfaces on TCP port `8000`; adjust `--host`
-and `--port` if your deployment requires different network settings.
-
-Confirm that startup completes without errors. The readiness request returns
-HTTP `200 OK` after the engine registers with the gateway.
 
 <a id="enable-mtp-speculative-decoding"></a>
 ## Optional: Enable MTP speculative decoding

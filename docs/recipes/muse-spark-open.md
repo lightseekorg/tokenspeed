@@ -10,7 +10,7 @@ tune the serving configuration for your workload.
 Before you start, complete the following prerequisites:
 
 - Complete the [Getting started](../guides/getting-started.md) setup so that the
-  `ts` command is available. Install `curl` for the verification steps.
+  `ts` command is available.
 - A checkpoint that exposes the model type `muse_spark` and the architecture
   `MuseSparkForConditionalGeneration`. The runtime reads the sliding-attention
   and no-RoPE schedule from this configuration.
@@ -28,16 +28,9 @@ Before you start, complete the following prerequisites:
 ## Launch the server
 
 Select your hardware. On MI355X, also select the GPU count and the concurrency
-of your agentic workload. The builder prints the launch command and the request that verifies the
-server. Hardware without a command for this model is unavailable.
+of your agentic workload.
 
 <RecipeBuilder :models="['muse-spark-open']" />
-
-If you use local checkpoints, replace the `--model` and
-`--speculative-draft-model-path` values with your local paths. A successful
-readiness request returns an HTTP success status, and `curl` exits with status
-`0`. If you changed the host or port, replace `127.0.0.1:8000` with your
-gateway address.
 
 ## Model defaults and input handling
 
@@ -83,8 +76,9 @@ activations of all but the first and last layers to MXFP4 and keeps everything
 else in BF16. On eight GPUs with MoE TP8 and EP1, TokenSpeed shards every
 expert over its intermediate dimension, so each GPU holds all 256 experts and
 no tokens are dispatched between GPUs. On four GPUs, attention runs TP4 with
-EP4, which places 64 experts on each GPU. Both configurations follow the
-[InferenceX Muse Spark Open MI355X recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/musespark/tokenspeed/mi355x-fp4)
+EP4, which places 64 experts on each GPU. Both are
+[MI355X agentic configurations](models.md#mi355x-agentic-configurations) from the
+[InferenceX Muse Spark Open recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/musespark/tokenspeed/mi355x-fp4)
 and add the DFlash2 draft, served in BF16 as it ships, and an FP8 KV cache.
 The draft proposes seven tokens per step, and
 `--enable-speculative-sampling` verifies them by rejection sampling, so sampled
@@ -113,9 +107,8 @@ the small batch sizes that speculative decoding runs at.
 
 ### Tune concurrency and prefill scheduling
 
-For multi-turn agentic traffic, choose the layout, `--max-num-seqs`, and the
-prefill scheduling flags by concurrency, as listed in the following table. The
-**Agentic concurrency** option in the builder applies these rows:
+The **Agentic concurrency** option in the builder applies the rows of the
+following table:
 
 | Layout | Concurrency | `--max-num-seqs` | `--prefill-decode-interval` | `--max-consecutive-prefill-rounds` | `--prefill-interval-min-decoding` | `--stream-interval` | Decode monokernel | Host KV tier |
 | --- | --- | ---: | ---: | --- | --- | --- | --- | --- |
@@ -128,35 +121,22 @@ prefill scheduling flags by concurrency, as listed in the following table. The
 | TP4 / EP4 | 36 | 20 | 80 | 1 | 6 | 20 | off | 360 GB per GPU |
 | TP4 / EP4 | 40 | 80 | 48 | 1 | 2 | 20 | off | 360 GB per GPU |
 
-On eight GPUs, `--decode-monokernel` runs each decoder layer's decode step, and
-the DFlash2 draft's, as one persistent kernel launch. The monokernel serves up
-to two requests per launch; steps with more running requests keep the regular
-path. From a concurrency of 2 to 16, the running cap is 2, so every decode step
-takes the monokernel and the other sessions queue, which lowers TPOT at the
-cost of time to first token. A cap of 1 at a concurrency of 6 gives the lowest
-time per token. A concurrency of 28 runs up to eight requests and takes the
-monokernel only while one or two are running.
+On eight GPUs, the decode monokernel also runs the DFlash2 draft's decode step
+and serves up to two requests per launch; steps with more running requests keep
+the regular path. From a concurrency of 2 to 16, the running cap is 2, so every
+decode step takes the monokernel. A cap of 1 at a concurrency of 6 gives the
+lowest time per token. A concurrency of 28 runs up to eight requests and takes
+the monokernel only while one or two are running.
 
-The four-GPU commands use the regular decode path. They admit the shortest
-uncached prompt first (`--enable-short-prefill-first`), prefill in 24K chunks,
-and keep a host KV tier (`--kvstore-size 360`, in GB per GPU). In owned-row
+The four-GPU commands use the regular decode path, prefill in 24K chunks, and
+keep a host KV tier (`--kvstore-size 360`, in GB per GPU). In owned-row
 prefill, each GPU's attention heads go to the rows' owners by all-to-all
 (`--owned-attention-output all-to-all`) instead of a reduce-scatter. With
 `--dense-fp8-small-m qkv`, the QKV projection runs as an FP8 GEMM in decode
 steps of 33 to 128 rows.
 
-With an interval of N, the scheduler runs up to N decode rounds after each
-prefill chunk. When a prompt has waited a full interval, prefill rounds may run
-back to back; `--max-consecutive-prefill-rounds` bounds how many before the
-decodes get the interval again. With `--prefill-interval-min-decoding` M, a
-prompt waits for the interval only while at least M requests are ready to
-decode; below that, it prefills at once. If time to first token matters more,
-raise `--max-num-seqs` and lower the interval. With `--stream-interval` N, the
-server streams tokens to the client N at a time.
-
-The prefill interval flags need a `tokenspeed-scheduler` release that includes
-them. With an older scheduler, leave `--prefill-decode-interval` at 0 and omit
-the other two flags.
+If time to first token matters more, raise `--max-num-seqs` and lower the
+interval.
 
 ## Serve on four B300 GPUs with NVFP4
 

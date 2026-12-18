@@ -27,13 +27,9 @@ environment as TokenSpeed.
 
 ## Launch the server
 
-Select your hardware, a configuration, and the features you need. The builder
-prints the commands to prepare, launch, and verify the server. Hardware
-without a command for this model is unavailable.
+Select your hardware, a configuration, and the features you need.
 
 <RecipeBuilder :models="['kimi-k3']" />
-
-After the server reports ready, [verify the served model](#verify-the-server).
 
 ## NVIDIA
 
@@ -68,10 +64,6 @@ Use the following constraints and tuning options with this configuration:
 - `--disable-prefill-graph` skips prefill CUDA graphs, which need 40 buckets on
   top of the decode ones and run out of memory at this memory fraction.
   Speculative decoding runs on the decode graphs.
-- To raise `--max-num-seqs`, extend `--cudagraph-capture-sizes` and
-  `--max-cudagraph-capture-size` with it.
-- AMD defaults to greedy sampling, which ignores per-request `temperature`,
-  `top_p`, and `top_k`.
 
 ### Serve without speculative decoding
 
@@ -90,18 +82,6 @@ sigmoid-bias top-k route supports the full scheduled token count.
 
 For Gluon Petit MegaMoE on one node with 8x gfx950 and MXFP4 expert weights,
 the command uses attention DP8 and EP8.
-
-Because this command doesn't set `--served-model-name`, the verification
-request uses `moonshotai/Kimi-K3` as the model ID.
-
-## Verify the server
-
-The builder's verification request sends a chat completion to confirm that
-the server can generate a response. Replace `8000` if you configured a
-different port, and replace the `model` value if you set a different served
-model name.
-
-A successful request returns a JSON chat completion with a `choices` array.
 
 ## Configure runtime defaults and backends
 
