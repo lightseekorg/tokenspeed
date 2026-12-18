@@ -40,7 +40,7 @@ Beam heading). Keep them when you edit this list. -->
 ### Muse Spark Open
 
 [Serve Muse Spark Open on AMD or NVIDIA](muse-spark-open.md): Use MXFP4 on
-MI355X GPUs or NVFP4 on B300 GPUs.
+MI355X or MI350X GPUs or NVFP4 on B300 GPUs.
 
 ### Inkling
 
