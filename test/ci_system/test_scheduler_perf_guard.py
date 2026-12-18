@@ -86,6 +86,7 @@ def _results(
     waiting_1024_api: float = 1200.0,
     aged_512_admit: float = 105.0,
     hit_reacquire_4k_admit: float = 105.0,
+    hit_reacquire_4k_step: float = 205.0,
     all_pinned_reject_4k_admit: float = 102.0,
 ) -> dict[str, dict[str, float]]:
     results = {}
@@ -94,7 +95,7 @@ def _results(
             metric: (
                 1000.0
                 if metric in ("api", "mutate")
-                else (200.0 if metric == "query" else 100.0)
+                else (200.0 if metric in ("query", "step") else 100.0)
             )
             for metric, _ in case.metrics
         }
@@ -108,6 +109,7 @@ def _results(
     results["waiting_full_slots_1024"]["api"] = waiting_1024_api
     results["aged_cache_512_dspark"]["admit"] = aged_512_admit
     results["hit_reacquire_4k"]["admit"] = hit_reacquire_4k_admit
+    results["hit_reacquire_4k"]["step"] = hit_reacquire_4k_step
     results["all_pinned_reject_4k"]["admit"] = all_pinned_reject_4k_admit
     return results
 
@@ -223,6 +225,7 @@ def test_hit_and_pinned_scaling_checks_block_on_bootstrap():
     ok = guard.instruction_report(base, _results(1.0, 100.0))
     assert ok["status"] == "bootstrap"
     assert _status(ok, "hit_reacquire_vs_cache_size") == "passed"
+    assert _status(ok, "hit_reacquire_step_vs_cache_size") == "passed"
     assert _status(ok, "all_pinned_reject_vs_entries") == "passed"
 
     hit_scan = guard.instruction_report(
@@ -230,6 +233,13 @@ def test_hit_and_pinned_scaling_checks_block_on_bootstrap():
     )
     assert hit_scan["status"] == "regression"
     assert _status(hit_scan, "hit_reacquire_vs_cache_size") == "regression"
+
+    hit_step_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, hit_reacquire_4k_step=400.0)
+    )
+    assert hit_step_scan["status"] == "regression"
+    assert _status(hit_step_scan, "hit_reacquire_step_vs_cache_size") == "regression"
+    assert _status(hit_step_scan, "hit_reacquire_vs_cache_size") == "passed"
 
     pinned_scan = guard.instruction_report(
         base, _results(1.0, 100.0, all_pinned_reject_4k_admit=390.0)

@@ -324,8 +324,8 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   `AgedCacheWorkload::RunAdmitStep` while checking `CacheCoordinator::Admit`.
   On write-back mirrored caches, it counts instructions in
   `HitAndPinnedWorkload::RunHitReacquireStep` and
-  `HitAndPinnedWorkload::RunAllPinnedRejectStep` while checking
-  `CacheCoordinator::Admit`.
+  `HitAndPinnedWorkload::RunAllPinnedRejectStep`, collecting the whole step
+  plus an inclusive check on `CacheCoordinator::Admit`.
   Each case runs twice with different sample counts and takes the difference
   to cancel setup. The counts are exact, so a change of more than 2% fails the
   job.
@@ -339,9 +339,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   mutations must not regress to scanning the Host index. Queued prompts must
   not trigger `Admit` or superlinear planning when request slots are full.
   Multi-group packed eviction in an aged cache must stay bounded as parent
-  count grows 4x. Mirrored prefix-hit reacquisition must not scale with total
-  cache size, and steady-state all-pinned rejection must not scan pinned
-  entries.
+  count grows 4x. Mirrored prefix-hit reacquisition (both `Admit` and the full
+  probe/admit/release step) must not scale with total cache size, and
+  steady-state all-pinned rejection must not scan pinned entries.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache

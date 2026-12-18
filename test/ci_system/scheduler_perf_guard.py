@@ -452,6 +452,14 @@ SCALING_CHECKS = (
         "mirrored write-back prefix hit reacquisition does not scale with total cache size",
     ),
     ScalingCheck(
+        "hit_reacquire_step_vs_cache_size",
+        "step",
+        "hit_reacquire_1k",
+        "hit_reacquire_4k",
+        1.25,
+        "mirrored write-back prefix hit probe, admit, and release do not scale with total cache size",
+    ),
+    ScalingCheck(
         "all_pinned_reject_vs_entries",
         "admit",
         "all_pinned_reject_1k",
