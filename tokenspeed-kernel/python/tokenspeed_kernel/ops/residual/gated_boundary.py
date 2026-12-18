@@ -182,11 +182,19 @@ def post_norm_residual_pre_norm_bf16(
     enable_pdl: bool,
     branch_sentinel: int | None,
     branch_ranks: int,
+    *,
+    pre_bf16_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Return the residual stream and BF16 next input, using the same selection.
 
     Arguments match ``post_norm_residual_pre_norm``. Triton skips the unused
     FP32 normalized output; other selected implementations may still compute it.
+
+    Args:
+        pre_bf16_out: Contiguous BF16 ``[rows, width]`` storage for the next
+            input, written with write-through stores so a peer may read it
+            (an Iris gather's source); None returns new storage. Only the
+            Triton kernel takes it; with another selected kernel it raises.
     """
     kernel = select_kernel(
         "residual",
@@ -225,8 +233,11 @@ def post_norm_residual_pre_norm_bf16(
             branch_sentinel,
             branch_ranks,
             return_pre_fp32=False,
+            pre_bf16_out=pre_bf16_out,
         )
     else:
+        if pre_bf16_out is not None:
+            raise ValueError(f"{kernel.name} does not write into pre_bf16_out")
         stream_out, _, next_input = kernel(
             stream,
             branch,
