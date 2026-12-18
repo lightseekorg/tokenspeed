@@ -40,7 +40,7 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.7 provides the Prims-TS sparse MLA wrapper. It has
+The pinned FlashInfer 0.7.8 provides the Prims-TS sparse MLA wrapper. It has
 priority over TRTLLM for supported FP8 prefill and decode, with or without
 KVP. Explicit solution pins and kernel plans are preserved; use
 `solution="flashinfer_trtllm"` to select TRTLLM. The indexer is unchanged.
@@ -73,7 +73,7 @@ python -m pytest tokenspeed-kernel/test/nvidia/ops/test_dsa_flashinfer_prims.py
 `flashinfer_batch_invariant_dsa_decode` (solution `flashinfer_batch_invariant`)
 runs a KVP decode's sparse core through FlashInfer's public batch-invariant
 sparse MLA plan API, `flashinfer.batch_invariant.mla.plan(...).run`, from the
-pinned FlashInfer 0.7.7. It registers on SM107 only, at `SPECIALIZED + 2`, for
+pinned FlashInfer 0.7.8. It registers on SM107 only, at `SPECIALIZED + 2`, for
 `dsa_decode` calls that return an LSE with at least 96 query heads
 (`num_heads_min`; the DSA backend's probes pass the KVP group's gathered
 heads), 2048-slot lists, page size 64, latent dimension 512 with a 64-channel
