@@ -1906,11 +1906,12 @@ Its responsibilities:
   Host segment planning uses the same lower bound on removals as Device
   admission. It rechecks capacity after enough removals to close the parent
   shortfall, then checks each restoration. The eviction commit prefetches
-  future locations and reads paired copies from the existing common index.
+  location slots, entries, and removal data in stages. For pools that track
+  common entries, it reads paired copies directly from the index.
   Acquiring a paired Host copy for write-back pins its boundary until the
   last external reference is released, just like a Host lookup by key.
-  With a mutation callback or GDS, counters recheck peer residency after
-  removal because the callback can change the other tier.
+  When a mutation callback can change the other tier, eviction counters
+  recheck peer residency after removal.
   The boundary tree counts each node's closed-group duplicates as entries
   arrive and leave; whether a page completes the Device prefix is read off
   the counts along its ancestors when a scan needs it, including gaps opened

@@ -1883,13 +1883,18 @@ HostCache::HostAllocationBatch HostCache::acquireHostPlacement(const HostPlaceme
                    "a joint Host plan cannot reclaim live Device owners");
     }
     // Evict, then allocate: the fit holds once the victims are gone.
-    const BlockPool& host = *store_.HostPool();
+    BlockPool& host = *store_.HostPool();
     constexpr std::size_t kPrefetchDistance = 8;
     for (std::size_t i = 0; i < plan.victims.size(); ++i) {
         const auto& [group_id, location, reason] = plan.victims[i];
+        if (plan.victims.size() - i > 2 * kPrefetchDistance) {
+            const auto& future = plan.victims[i + 2 * kPrefetchDistance];
+            host.PrefetchRelease(future.location);
+            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, /*slot=*/&future.location,
+                                                                       /*entry=*/nullptr, /*removal=*/nullptr);
+        }
         if (plan.victims.size() - i > kPrefetchDistance) {
             const auto& future = plan.victims[i + kPrefetchDistance];
-            host.PrefetchRelease(future.location);
             store_.Groups()[future.group_id].Index().PrefetchEvictions(host, /*slot=*/nullptr,
                                                                        /*entry=*/&future.location,
                                                                        /*removal=*/nullptr);
@@ -1900,11 +1905,11 @@ HostCache::HostAllocationBatch HostCache::acquireHostPlacement(const HostPlaceme
                                                                        /*removal=*/&future.location);
         }
         // A checkpoint takes the other State groups' at its hash along.
-        if (store_.Groups()[group_id].Index().Contains(*store_.HostPool(), location)) {
+        if (store_.Groups()[group_id].Index().Contains(host, location)) {
             FatalCheck(evictor_.EvictHostCachedBlock(group_id, location, reason),
                        "a planned Host victim became pinned");
         }
-        FatalCheck(!store_.HostPool()->IsOccupied(location), "a planned Host victim's block is still occupied");
+        FatalCheck(!host.IsOccupied(location), "a planned Host victim's block is still occupied");
     }
     HostAllocationBatch batch;
     batch.blocks.resize(group_ids.size());
@@ -1919,7 +1924,7 @@ HostCache::HostAllocationBatch HostCache::acquireHostPlacement(const HostPlaceme
                 group_buckets.push_back(buckets[row]);
             }
         }
-        std::vector<CacheBlockRef> blocks = store_.HostPool()->AcquireBlocksInBuckets(group_id, group_buckets);
+        std::vector<CacheBlockRef> blocks = host.AcquireBlocksInBuckets(group_id, group_buckets);
         FatalCheck(blocks.size() == rows.size(), "a planned Host placement did not fit");
         for (std::size_t j = 0; j < rows.size(); ++j) {
             batch.blocks[rows[j]] = std::move(blocks[j]);

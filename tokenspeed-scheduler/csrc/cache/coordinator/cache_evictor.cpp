@@ -200,7 +200,7 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
     _assert(node != nullptr, "an indexed entry has a tree node");
     const PrefixCacheIndex::CachedBlockMetadata metadata = entry.metadata();
     const BlockPool* host_pool = store_.HostPool();
-    const bool paired_host = host_pool != nullptr && store_.Groups()[group_id].Matcher().IsPrefixClosed();
+    const bool paired_host = host_pool != nullptr && entry.TracksCommonEntries(*host_pool);
     const bool host_copy_at_removal = paired_host && entry.HasCommonCopy(*host_pool);
     // The node still counts this entry among its Device entries.
     const bool device_companions_left = node->Entries(BoundaryTree::kDevice) > 1;
@@ -262,7 +262,7 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
     }
     ++evicted.blocks;
     // A hook can change the Host index, so its result needs a fresh lookup.
-    const bool count_cached_host = paired_host && !run_hook && !store_.UsesGds();
+    const bool count_cached_host = paired_host && !run_hook;
     if (host_pool != nullptr && (count_cached_host ? host_copy_at_removal : index.Contains(*host_pool, removed))) {
         ++evicted.host_resident;
     }
@@ -432,11 +432,10 @@ std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
 
 std::optional<CacheKey> CacheEvictor::evictHostEntry(std::uint32_t group_id, CacheBlockLocation location,
                                                      HostEvictionCounts HostEvictionStats::*reason) {
-    auto& group = store_.Groups()[group_id];
-    auto& index = group.Index();
+    auto& index = store_.Groups()[group_id].Index();
     auto entry = index.FindEvictable(*store_.HostPool(), location);
     if (!entry) return std::nullopt;
-    const bool paired = group.Matcher().IsPrefixClosed() && !store_.MutationSink() && !store_.UsesGds();
+    const bool paired = !store_.MutationSink() && entry.TracksCommonEntries(store_.DevicePool());
     const bool on_device = paired && entry.HasCommonCopy(store_.DevicePool());
     CacheKey removed = index.Evict(std::move(entry));
     auto& stats = host_evictions_.*reason;
