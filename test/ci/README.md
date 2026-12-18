@@ -556,9 +556,10 @@ full lists):
 - Each workflow's own YAML requires only its runner group; `workflow_dispatch`
   always runs.
 
-On a pull request, the `plan` job narrows a group's unit and model tests by the
-paths that require that group, so an AMD source next to a GB200 task YAML does
-not widen the GB200 tests. Lists of 300 or more paths are not filtered.
+On a pull request, the `plan` job narrows a group's unit tests, model tests and
+kernel benchmarks by the paths that require that group, so an AMD source next to
+a GB200 task YAML does not widen the GB200 tests. Import checks and lists of 300
+or more paths are not filtered.
 
 Shared AMD adapters, helpers, dependencies, packaging, and unrecognized AMD
 paths still select both families. Mixed changes take the union. Architecture
@@ -567,7 +568,8 @@ so moves between architectures retain coverage on both.
 
 AMD adapters import implementations for both architectures. A change confined
 to one architecture's Python sources therefore runs the other family's
-`import-check` tasks in place of its full unit/model suites and benchmarks.
+`import-check` tasks in place of its full unit/model suites and benchmarks. Next
+to shared changes, the `plan` job adds those tasks to the suites it narrows.
 These reuse the existing API selection tests, which import the real adapters
 and intercept kernel execution. Test-only and benchmark-only changes need no
 cross-architecture import check. Full suites already exercise these imports.
