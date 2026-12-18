@@ -164,6 +164,7 @@ def _worker(rank, rendezvous, runtime_kind):
         top_k=torch.full((pool + 1,), vocab, device=device, dtype=torch.int32),
         top_p=torch.ones(pool + 1, device=device),
         seed=torch.arange(pool + 1, device=device, dtype=torch.int64),
+        verify_reads_draft_q=torch.zeros(1, device=device, dtype=torch.int32),
     )
     sampler = DraftProposalSampler(
         pools=pools,
