@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <memory_resource>
 #include <numeric>
 #include <optional>
@@ -49,6 +50,7 @@
 #include "cache/tier/disk_manager.h"
 #include "cache/tier/peer_exports.h"
 #include "cache/tier/peer_host_landings.h"
+#include "cache/tier/transfer_manager.h"
 #include "cache_event_test_sink.h"
 #include "cache_test_access.h"
 #include "integration_test_helper.h"
@@ -2925,6 +2927,58 @@ TEST(DiskGdsTest, RejectedHostSegmentRestoresCoverageBeforeLaterSingleRows) {
     EXPECT_TRUE(store.RecoveryDependencies().At(ContentHash{prompt.hashes.back()}).disk_recoverable);
     EXPECT_EQ(store.GdsStats().logical_evictions, 0u);
     EXPECT_DOUBLE_EQ(store.GdsStats().host_watermark, 0);
+}
+
+TEST(DiskGdsTest, OneAckReleasesPreservationHoldsBetweenSegments) {
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/8);
+    ConfigureDiskGds(cache);
+    auto& coordinator = cache.coordinator;
+    TierTransferManager transfers(coordinator);
+    // Each segment preserves its Host KV block until its State copy lands.
+    struct Releases {
+        HostCache& host;
+        std::vector<std::int32_t> published;
+    } releases{coordinator.Host(), {}};
+    std::array<CacheBlockUniqueObserver, 2> observers;
+    releases.published.reserve(observers.size());
+    for (std::size_t i = 0; i < observers.size(); ++i) {
+        const Prompt prompt(1, static_cast<std::int32_t>(i + 1));
+        auto tables = cache.OnDevice(prompt);
+        coordinator.Free(tables);
+        const auto keys = cache.DeviceKeys(prompt);
+        ASSERT_EQ(keys.size(), 2u);
+        auto block = coordinator.Host().AcquireHostBlock(0, 0);
+        ASSERT_TRUE(block);
+        coordinator.Host().CacheHostBlock(block, keys[0], std::nullopt);
+        auto plan = std::make_shared<TieredGdsPlan>();
+        plan->host_kept.push_back(keys[0]);
+        plan->host_copies.push_back(keys[1]);
+        for (const auto& key : keys) {
+            const auto location = coordinator.Store().LocationOf(cache.device, key.group_id, key);
+            ASSERT_TRUE(location);
+            plan->device_removals.push_back({key.group_id, *location, key, false});
+        }
+        const auto eviction = TieredVictims(plan, std::pmr::get_default_resource());
+        const CacheEvictor::VictimReasons reasons{
+            .victim = &CacheEvictor::DeviceEvictionStats::admission,
+            .stranded_suffix = &CacheEvictor::DeviceEvictionStats::stranded_suffix,
+            .request_reclaim = &CacheEvictor::DeviceEvictionStats::request_reclaim};
+        ASSERT_TRUE(coordinator.Evictor().EvictPlanned(eviction, /*write_back=*/true, reasons).empty());
+        observers[i].Observe(
+            block,
+            [](void* context) noexcept {
+                auto& seen = *static_cast<Releases*>(context);
+                seen.published.push_back(seen.host.NumHostCachedBlocks());
+            },
+            &releases);
+    }
+    const auto op = transfers.StartEvictionStores();
+    ASSERT_TRUE(op);
+    ASSERT_EQ(op->transfers.size(), 2u);
+    ASSERT_TRUE(releases.published.empty());
+    EXPECT_EQ(transfers.CompleteWriteBack(op->op_id).size(), 2u);
+    // The two KV entries are already cached. Each landing adds one State entry.
+    EXPECT_EQ(releases.published, (std::vector<std::int32_t>{3, 4}));
 }
 
 TEST(DiskGdsTest, OptionalRowsReclaimDeviceDuplicatesThenDiskCopiesWithoutLogicalLoss) {

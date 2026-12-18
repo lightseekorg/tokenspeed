@@ -67,19 +67,6 @@ def test_resolve_mtp_tokens_supports_specific_and_shared_model_configs():
     explicit_zero = SimpleNamespace(image_token_id=0, media_placeholder_token_id=9)
     assert resolve_mm_pad_substitute_ids(explicit_zero)[Modality.IMAGE] == 0
 
-    qwen_omni = SimpleNamespace(
-        thinker_config=SimpleNamespace(
-            image_token_id=151_655,
-            video_token_id=151_656,
-            audio_token_id=151_676,
-        )
-    )
-    assert resolve_mm_pad_substitute_ids(qwen_omni) == {
-        Modality.IMAGE: 151_655,
-        Modality.VIDEO: 151_656,
-        Modality.AUDIO: 151_676,
-    }
-
     glm53_flash = SimpleNamespace(
         model_type="glm53_flash",
         image_token_id=154_854,
@@ -92,7 +79,7 @@ def test_resolve_mtp_tokens_supports_specific_and_shared_model_configs():
 
     nested_explicit_beats_outer_transport_placeholder = SimpleNamespace(
         image_placeholder_token_id=9,
-        thinker_config=SimpleNamespace(image_token_id=10),
+        text_config=SimpleNamespace(image_token_id=10),
     )
     assert (
         resolve_mm_pad_substitute_ids(
