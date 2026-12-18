@@ -114,3 +114,30 @@ launch is 1.5 us to 1.9 us faster than the two at 8 rows to 64 rows. It is
 0.9 us faster at 128 rows and breaks even at 256 rows. It is 8% to 25% faster
 at 1,024 rows to 4,096 rows. Each call does the work of one finalize launch and
 one combine-norm launch.
+
+## Wide residual
+
+Wide residual ops (`wide_residual_init`, `wide_residual_read`,
+`wide_residual_write`, `wide_residual_write_read`, `wide_residual_readout`)
+maintain `num_streams` parallel residual streams packed along the last axis as
+`[..., num_streams * hidden_size]` (typically BF16 streams with FP32 internal
+math).
+
+- `wide_residual_init` repeats `[..., hidden_size]` token embeddings across all
+  `num_streams` streams.
+- `wide_residual_write` updates each stream in FP32 with
+  `(1 - max_forget * sigmoid(-retention_logit_s)) * X_s + 2 * sigmoid(write_logit_s) * U`,
+  optionally adding `extra_update` to `U` in FP32 (for shortcut-MoE
+  routed + shared outputs), and rounds back to `streams.dtype`.
+- `wide_residual_read` and `wide_residual_readout` form
+  `sum_s sigmoid(read_logit_s) * X_s` in FP32. When RMSNorm is applied, the mix
+  rounds to `norm_weight.dtype` before the FP32 variance reduction so fused
+  read+RMSNorm matches unfused `RMSNorm(read(X))`.
+- `wide_residual_write_read` fuses one write (with optional `extra_update`) and
+  one or two reads (each with optional RMSNorm) in a single launch, reading the
+  newly written rounded streams.
+
+All row offsets are computed in `int64` before adding tile offsets, and all row
+counts, row strides, `eps`, and `max_forget` values are runtime scalars
+(`do_not_specialize`), so varying batch sizes never trigger Triton
+recompilation.
