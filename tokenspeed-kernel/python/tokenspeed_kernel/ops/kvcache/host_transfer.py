@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
@@ -328,17 +329,31 @@ class HostTransferGeometry:
         compare=False,
         hash=False,
     )
+    _cache_lock: threading.Lock = field(
+        default_factory=threading.Lock,
+        repr=False,
+        compare=False,
+        hash=False,
+    )
+    _dma_group_cache: dict[tuple, tuple] = field(
+        default_factory=dict,
+        repr=False,
+        compare=False,
+        hash=False,
+    )
 
     def staged_group_slices(
         self, geometry_offset: int, num_geometry_rows: int
     ) -> tuple[_StagedGroupSlice, ...]:
         """Return cached per-group merged Host spans for a geometry slice."""
         key = (int(geometry_offset), int(num_geometry_rows))
-        cached = self._staged_slice_cache.get(key)
-        if cached is not None:
-            return cached
+        with self._cache_lock:
+            cached = self._staged_slice_cache.get(key)
+            if cached is not None:
+                return cached
         if num_geometry_rows <= 0:
-            self._staged_slice_cache[key] = ()
+            with self._cache_lock:
+                self._staged_slice_cache[key] = ()
             return ()
         rows = self.host_rows[
             geometry_offset : geometry_offset + num_geometry_rows
@@ -415,7 +430,8 @@ class HostTransferGeometry:
                 )
             )
         result = tuple(slices)
-        self._staged_slice_cache[key] = result
+        with self._cache_lock:
+            self._staged_slice_cache[key] = result
         return result
 
     def __post_init__(self) -> None:
@@ -690,7 +706,7 @@ class HostTransferWorkspace:
         Args:
             device_buffers: Cache buffers on one device.
             host_buffer: Pinned Host allocation to map.
-            backend: Requested transport; only auto may fall back to DMA.
+            backend: Requested transport; ``"auto"`` may fall back to DMA.
 
         Returns:
             Buffer-scoped transport and layer completion capability. Call on
@@ -708,7 +724,6 @@ class HostTransferWorkspace:
                 device,
                 tuple(buffer.data_ptr() for buffer in device_buffers),
                 host_buffer.data_ptr(),
-                "staged_dma",
             )
             if key != self._backend_key:
                 self._backend_key = key
@@ -1288,6 +1303,19 @@ def transfer_cache_blocks(
             layer_ready_flags.fill_(1)
 
     def transfer_dma() -> None:
+        if _transfer_dma_block_tables_npu(
+            direction,
+            device_buffers,
+            host_buffer,
+            geometry,
+            workspace,
+            num_blocks=num_blocks,
+            geometry_offset=geometry_offset,
+            num_geometry_rows=num_geometry_rows,
+            stream=stream,
+        ):
+            _publish_dma_flags()
+            return
         ranges = _make_block_ranges(
             geometry,
             workspace,
@@ -1396,28 +1424,57 @@ def _copy_staging_host(
     direction: Literal["d2h", "h2d"],
     staging: torch.Tensor,
     host_buffer: torch.Tensor,
-    staging_offsets: Sequence[int],
-    host_offsets: Sequence[int],
-    sizes: Sequence[int],
+    staging_offsets: Sequence[int] | np.ndarray,
+    host_offsets: Sequence[int] | np.ndarray,
+    sizes: Sequence[int] | np.ndarray,
     *,
     device: torch.device,
     stream,
 ) -> None:
-    if not sizes:
+    if len(sizes) == 0:
         return
     if device.type == "npu":
-        from tokenspeed_kernel.thirdparty.ascend.memcpy import (
-            ascend_memcpy_batch_async,
-        )
+        ascend_memcpy_batch_async = _get_ascend_memcpy_batch_async()
 
         staging_base = int(staging.data_ptr())
         host_base = int(host_buffer.data_ptr())
-        if direction == "d2h":
-            dst_addrs = [host_base + offset for offset in host_offsets]
-            src_addrs = [staging_base + offset for offset in staging_offsets]
+        if (
+            isinstance(staging_offsets, np.ndarray)
+            and isinstance(host_offsets, np.ndarray)
+            and getattr(ascend_memcpy_batch_async, "_accepts_numpy_u64", False)
+        ):
+            host_u64 = np.ascontiguousarray(host_offsets, dtype=np.uint64) + np.uint64(
+                host_base
+            )
+            staging_u64 = np.ascontiguousarray(
+                staging_offsets, dtype=np.uint64
+            ) + np.uint64(staging_base)
+            sizes_u64 = np.ascontiguousarray(sizes, dtype=np.uint64)
+            if direction == "d2h":
+                dst_addrs = host_u64
+                src_addrs = staging_u64
+            else:
+                dst_addrs = staging_u64
+                src_addrs = host_u64
+            batch_sizes = sizes_u64
         else:
-            dst_addrs = [staging_base + offset for offset in staging_offsets]
-            src_addrs = [host_base + offset for offset in host_offsets]
+            s_list = (
+                staging_offsets.tolist()
+                if isinstance(staging_offsets, np.ndarray)
+                else staging_offsets
+            )
+            h_list = (
+                host_offsets.tolist()
+                if isinstance(host_offsets, np.ndarray)
+                else host_offsets
+            )
+            batch_sizes = sizes.tolist() if isinstance(sizes, np.ndarray) else sizes
+            if direction == "d2h":
+                dst_addrs = [host_base + offset for offset in h_list]
+                src_addrs = [staging_base + offset for offset in s_list]
+            else:
+                dst_addrs = [staging_base + offset for offset in s_list]
+                src_addrs = [host_base + offset for offset in h_list]
         # Drain torch_npu's host task queue before each direct libascendcl
         # batch copy so FIFO order with the surrounding Triton staging kernel
         # holds across chunks regardless of torch_npu launch queuing.
@@ -1425,15 +1482,24 @@ def _copy_staging_host(
         ascend_memcpy_batch_async(
             dst_addrs=dst_addrs,
             src_addrs=src_addrs,
-            sizes=sizes,
+            sizes=batch_sizes,
             direction=direction,
             device_id=device_id,
             stream_ptr=stream_ptr,
         )
         return
 
+    s_iter = (
+        staging_offsets.tolist()
+        if isinstance(staging_offsets, np.ndarray)
+        else staging_offsets
+    )
+    h_iter = (
+        host_offsets.tolist() if isinstance(host_offsets, np.ndarray) else host_offsets
+    )
+    z_iter = sizes.tolist() if isinstance(sizes, np.ndarray) else sizes
     for staging_offset, host_offset, num_bytes in zip(
-        staging_offsets, host_offsets, sizes, strict=True
+        s_iter, h_iter, z_iter, strict=True
     ):
         staging_slice = staging[staging_offset : staging_offset + num_bytes]
         host_slice = host_buffer[host_offset : host_offset + num_bytes]
@@ -1462,10 +1528,7 @@ def _transfer_staged_dma(
     For each cache group referenced by ``(geometry_offset, num_geometry_rows)``,
     fields are packed into the group's exact compact Host block layout inside a
     fixed-size HBM staging buffer and moved between staging and Host in one
-    batched SDMA transfer per chunk. This collapses dozens of small per-layer /
-    per-field copies (such as 4 KB TLS metadata fields) into one contiguous
-    transfer per block while keeping HBM usage O(1) with respect to context
-    length.
+    batched SDMA transfer per chunk.
     """
     device = device_buffers[0].device
     if (
@@ -1502,12 +1565,20 @@ def _transfer_staged_dma(
         group_start = int(group_offsets[group_slice.group_index])
         group_end = int(group_offsets[group_slice.group_index + 1])
         group_count = group_end - group_start
-        host_ids = host_block_rows[group_start:group_end, 1].tolist()
+        host_ids_np = host_block_rows[group_start:group_end, 1].numpy()
         chunk_capacity = max(1, staging_bytes // group_slice.staged_block_bytes)
         span_base = group_slice.span_base
         spans = group_slice.spans
+        max_span_end = spans[-1][0] + spans[-1][1]
         packing = group_slice.packing
         host_block_bytes = group_slice.host_block_bytes
+        tightly_packed = packing * host_block_bytes == host_lcm_bytes
+        staged_block_bytes = group_slice.staged_block_bytes
+        multi_span = len(spans) > 1
+        if multi_span:
+            span_offsets_np = np.array([s[0] for s in spans], dtype=np.int64)
+            span_rel_offsets_np = span_offsets_np - span_base
+            span_sizes_np = np.array([s[1] for s in spans], dtype=np.int64)
         use_words = (
             group_slice.word_aligned_geometry
             and (staging.data_ptr() & 3) == 0
@@ -1523,33 +1594,80 @@ def _transfer_staged_dma(
         for local_start in range(0, group_count, chunk_capacity):
             local_end = min(local_start + chunk_capacity, group_count)
             chunk_blocks = local_end - local_start
-            staging_offsets: list[int] = []
-            host_offsets: list[int] = []
-            sizes: list[int] = []
-            for local_index in range(chunk_blocks):
-                host_zero_based = int(host_ids[local_start + local_index]) - 1
-                host_parent, host_child = divmod(host_zero_based, packing)
-                host_block_offset = (
+            chunk_host_ids = host_ids_np[local_start:local_end]
+            if int(chunk_host_ids.min()) <= 0:
+                raise ValueError("host_block_id must be a 1-based positive integer")
+            # Validate upper bound in arbitrary-precision Python int before
+            # fixed-width NumPy offset math so large IDs cannot wrap around.
+            max_host_parent, max_host_child = divmod(
+                int(chunk_host_ids.max()) - 1, packing
+            )
+            if (
+                max_host_parent * host_lcm_bytes
+                + max_host_child * host_block_bytes
+                + max_span_end
+                > host_numel
+            ):
+                raise IndexError("staged cache transfer range lies outside Host buffer")
+            host_zero_based = chunk_host_ids - 1
+            if tightly_packed:
+                host_block_offsets = host_zero_based * host_block_bytes
+            else:
+                host_parent, host_child = np.divmod(host_zero_based, packing)
+                host_block_offsets = (
                     host_parent * host_lcm_bytes + host_child * host_block_bytes
                 )
-                staging_block_offset = local_index * group_slice.staged_block_bytes
-                for span_offset, span_bytes in spans:
-                    target_host_offset = host_block_offset + span_offset
-                    if target_host_offset + span_bytes > host_numel:
-                        raise IndexError(
-                            "staged cache transfer range lies outside Host buffer"
-                        )
-                    staging_offset = staging_block_offset + (span_offset - span_base)
-                    if (
-                        sizes
-                        and staging_offsets[-1] + sizes[-1] == staging_offset
-                        and host_offsets[-1] + sizes[-1] == target_host_offset
-                    ):
-                        sizes[-1] += span_bytes
+            if not multi_span:
+                span_offset, span_bytes = spans[0]
+                target_host = host_block_offsets + span_offset
+                staging_offs = (
+                    np.arange(chunk_blocks, dtype=np.int64) * staged_block_bytes
+                )
+                if chunk_blocks == 1:
+                    staging_offsets = staging_offs
+                    host_offsets = target_host
+                    sizes = np.array((span_bytes,), dtype=np.int64)
+                else:
+                    is_start = np.empty(chunk_blocks, dtype=np.bool_)
+                    is_start[0] = True
+                    is_start[1:] = (target_host[1:] - target_host[:-1]) != span_bytes
+                    run_starts = np.flatnonzero(is_start)
+                    if run_starts.size == chunk_blocks:
+                        staging_offsets = staging_offs
+                        host_offsets = target_host
+                        sizes = np.full(chunk_blocks, span_bytes, dtype=np.int64)
                     else:
-                        staging_offsets.append(staging_offset)
-                        host_offsets.append(target_host_offset)
-                        sizes.append(span_bytes)
+                        run_ends = np.empty(run_starts.size, dtype=np.int64)
+                        run_ends[:-1] = run_starts[1:]
+                        run_ends[-1] = chunk_blocks
+                        staging_offsets = staging_offs[run_starts]
+                        host_offsets = target_host[run_starts]
+                        sizes = (run_ends - run_starts) * span_bytes
+            else:
+                all_host = (
+                    host_block_offsets[:, None] + span_offsets_np[None, :]
+                ).reshape(-1)
+                all_staging = (
+                    np.arange(chunk_blocks, dtype=np.int64)[:, None]
+                    * staged_block_bytes
+                    + span_rel_offsets_np[None, :]
+                ).reshape(-1)
+                all_sizes = np.tile(span_sizes_np, chunk_blocks)
+                total_spans = all_sizes.size
+                is_start = np.empty(total_spans, dtype=np.bool_)
+                is_start[0] = True
+                is_start[1:] = (
+                    (all_staging[:-1] + all_sizes[:-1]) != all_staging[1:]
+                ) | ((all_host[:-1] + all_sizes[:-1]) != all_host[1:])
+                run_starts = np.flatnonzero(is_start)
+                if run_starts.size == total_spans:
+                    staging_offsets = all_staging
+                    host_offsets = all_host
+                    sizes = all_sizes
+                else:
+                    staging_offsets = all_staging[run_starts]
+                    host_offsets = all_host[run_starts]
+                    sizes = np.add.reduceat(all_sizes, run_starts)
 
             if direction == "d2h":
                 _stage_cache_blocks_triton(
@@ -1644,6 +1762,287 @@ def _validate_ranges(
             raise IndexError("cache transfer range lies outside Host buffer")
 
 
+def _coalesce_dma_ranges(
+    ranges: Sequence[tuple[int, int, int, int]],
+) -> list[tuple[int, int, int, int]]:
+    """Merge consecutive DMA ranges that are contiguous in both Device and Host."""
+    if len(ranges) <= 1:
+        return list(ranges)
+    coalesced: list[tuple[int, int, int, int]] = []
+    cur_buf, cur_dev, cur_host, cur_len = ranges[0]
+    for buf_idx, dev_off, host_off, num_bytes in ranges[1:]:
+        if (
+            buf_idx == cur_buf
+            and dev_off == cur_dev + cur_len
+            and host_off == cur_host + cur_len
+        ):
+            cur_len += num_bytes
+        else:
+            coalesced.append((cur_buf, cur_dev, cur_host, cur_len))
+            cur_buf, cur_dev, cur_host, cur_len = (
+                buf_idx,
+                dev_off,
+                host_off,
+                num_bytes,
+            )
+    coalesced.append((cur_buf, cur_dev, cur_host, cur_len))
+    return coalesced
+
+
+_ASCEND_MEMCPY_MOD = None
+_MAX_DMA_GROUP_CACHE_ENTRIES = 128
+
+
+def _get_ascend_memcpy_batch_async():
+    global _ASCEND_MEMCPY_MOD
+    if _ASCEND_MEMCPY_MOD is None:
+        from tokenspeed_kernel.thirdparty.ascend import memcpy as _mod
+
+        _ASCEND_MEMCPY_MOD = _mod
+    return _ASCEND_MEMCPY_MOD.ascend_memcpy_batch_async
+
+
+def _get_dma_group_tables(
+    geometry: HostTransferGeometry,
+    geometry_offset: int,
+    num_geometry_rows: int,
+    device_bases: tuple[int, ...],
+    device_sizes: tuple[int, ...],
+):
+    key = (geometry_offset, num_geometry_rows, device_bases, device_sizes)
+    with geometry._cache_lock:
+        cached = geometry._dma_group_cache.get(key)
+        if cached is not None:
+            return cached
+    rows = geometry.host_rows[
+        geometry_offset : geometry_offset + num_geometry_rows
+    ].tolist()
+    grouped: dict[int, list[tuple[int, int, int, int, int, int, int]]] = {}
+    for row in rows:
+        (
+            g_idx,
+            buf_idx,
+            dev_zero,
+            dev_stride,
+            host_block_bytes,
+            host_field_off,
+            packing,
+            payload_bytes,
+        ) = (int(v) for v in row)
+        if not 0 <= buf_idx < len(device_bases):
+            raise IndexError(f"unknown device buffer {buf_idx}")
+        if dev_zero < 0 or host_field_off < 0 or payload_bytes <= 0 or dev_stride < 0:
+            raise ValueError(
+                "cache transfer offsets must be non-negative and non-empty"
+            )
+        grouped.setdefault(g_idx, []).append(
+            (
+                buf_idx,
+                dev_zero,
+                dev_stride,
+                host_block_bytes,
+                host_field_off,
+                packing,
+                payload_bytes,
+            )
+        )
+    tables = []
+    for g_idx in sorted(grouped):
+        entries = grouped[g_idx]
+        host_block_bytes = entries[0][3]
+        packing = entries[0][5]
+        buf_idx_arr = np.array([e[0] for e in entries], dtype=np.int64)
+        multi_buf = buf_idx_arr.size > 1 and int(buf_idx_arr.min()) != int(
+            buf_idx_arr.max()
+        )
+        dev_base_arr = np.array(
+            [device_bases[e[0]] + e[1] for e in entries], dtype=np.uint64
+        )
+        dev_stride_arr = np.array([e[2] for e in entries], dtype=np.uint64)
+        host_off_arr = np.array([e[4] for e in entries], dtype=np.uint64)
+        payload_arr = np.array([e[6] for e in entries], dtype=np.uint64)
+        max_dev_id = (1 << 62) - 1
+        for buf_idx, dev_zero, dev_stride, _, _, _, payload_bytes in entries:
+            rem = device_sizes[buf_idx] - dev_zero - payload_bytes
+            if rem < 0:
+                max_dev_id = -1
+                break
+            if dev_stride > 0:
+                max_dev_id = min(max_dev_id, rem // dev_stride)
+        max_host_end = max(e[4] + e[6] for e in entries)
+        tables.append(
+            (
+                g_idx,
+                np.uint64(packing),
+                np.uint64(host_block_bytes),
+                buf_idx_arr,
+                multi_buf,
+                dev_base_arr,
+                dev_stride_arr,
+                host_off_arr,
+                payload_arr,
+                max_dev_id,
+                max_host_end,
+            )
+        )
+    tables_tuple = tuple(tables)
+    layer_slices = getattr(geometry, "layer_slices", ())
+    cache_limit = max(_MAX_DMA_GROUP_CACHE_ENTRIES, len(layer_slices) * 2 + 16)
+    with geometry._cache_lock:
+        if (
+            key not in geometry._dma_group_cache
+            and len(geometry._dma_group_cache) >= cache_limit
+        ):
+            geometry._dma_group_cache.pop(next(iter(geometry._dma_group_cache)))
+        geometry._dma_group_cache[key] = tables_tuple
+    return tables_tuple
+
+
+def _transfer_dma_block_tables_npu(
+    direction: Literal["d2h", "h2d"],
+    device_buffers: Sequence[torch.Tensor],
+    host_buffer: torch.Tensor,
+    geometry: HostTransferGeometry,
+    workspace: HostTransferWorkspace,
+    *,
+    num_blocks: int,
+    geometry_offset: int,
+    num_geometry_rows: int,
+    stream,
+) -> bool:
+    """Vectorized zero-copy NPU direct DMA path using aclrtMemcpyBatchAsync.
+
+    Returns True when handled, or False to fall back to the generic tuple path.
+    """
+    if direction not in ("d2h", "h2d"):
+        raise ValueError(f"unknown cache transfer direction {direction!r}")
+    if not device_buffers or device_buffers[0].device.type != "npu":
+        return False
+    if (
+        host_buffer.device.type != "cpu"
+        or host_buffer.dtype != torch.uint8
+        or not host_buffer.is_contiguous()
+        or not host_buffer.is_pinned()
+    ):
+        raise ValueError("host_buffer must be contiguous pinned CPU uint8")
+    target_dev = device_buffers[0].device
+    for buf in device_buffers:
+        if buf.device != target_dev:
+            raise ValueError("device cache buffers must be on one device")
+        if not buf.is_contiguous():
+            raise ValueError("device cache buffers must be contiguous device tensors")
+    ascend_memcpy_batch_async = _get_ascend_memcpy_batch_async()
+    if not getattr(ascend_memcpy_batch_async, "_accepts_numpy_u64", False):
+        return False
+
+    device_bases = tuple(int(b.data_ptr()) for b in device_buffers)
+    device_sizes = tuple(int(b.numel() * b.element_size()) for b in device_buffers)
+    host_base = np.uint64(int(host_buffer.data_ptr()))
+    host_numel = int(host_buffer.numel())
+    host_lcm = np.uint64(int(geometry.host_lcm_block_bytes))
+    tables = _get_dma_group_tables(
+        geometry, geometry_offset, num_geometry_rows, device_bases, device_sizes
+    )
+    block_rows_np = workspace.host_block_rows(num_blocks).numpy()
+    group_offsets_np = workspace.block_group_offsets_host().numpy()
+    dev_parts: list[np.ndarray] = []
+    host_parts: list[np.ndarray] = []
+    size_parts: list[np.ndarray] = []
+    for (
+        g_idx,
+        packing,
+        host_block_bytes,
+        buf_idx_arr,
+        multi_buf,
+        dev_base_arr,
+        dev_stride_arr,
+        host_off_arr,
+        payload_arr,
+        max_dev_id,
+        max_host_end,
+    ) in tables:
+        g_start = int(group_offsets_np[g_idx])
+        g_end = int(group_offsets_np[g_idx + 1])
+        count = g_end - g_start
+        if count <= 0:
+            continue
+        dev_ids = block_rows_np[g_start:g_end, 0]
+        host_ids = block_rows_np[g_start:g_end, 1]
+        if int(dev_ids.min()) < 0 or int(dev_ids.max()) > max_dev_id:
+            raise IndexError("cache transfer range lies outside its device buffer")
+        if int(host_ids.min()) < 1:
+            raise ValueError("host_block_id must be a 1-based positive integer")
+        # Validate upper bound in arbitrary-precision Python int before uint64
+        # offset math so huge IDs cannot wrap modulo 2**64.
+        max_host_parent, max_host_child = divmod(int(host_ids.max()) - 1, int(packing))
+        if (
+            max_host_parent * int(host_lcm)
+            + max_host_child * int(host_block_bytes)
+            + max_host_end
+            > host_numel
+        ):
+            raise IndexError("cache transfer range lies outside Host buffer")
+        host_zb = (host_ids - 1).astype(np.uint64)
+        host_parent = host_zb // packing
+        host_child = host_zb % packing
+        host_blk_off = host_parent * host_lcm + host_child * host_block_bytes
+        dev_u64 = dev_ids.astype(np.uint64)
+        dev_addrs = (
+            dev_base_arr[:, None] + dev_u64[None, :] * dev_stride_arr[:, None]
+        ).reshape(-1)
+        host_addrs = (
+            host_base + host_off_arr[:, None] + host_blk_off[None, :]
+        ).reshape(-1)
+        sizes = np.repeat(payload_arr, count)
+        n = sizes.size
+        if n > 1:
+            is_start = np.empty(n, dtype=np.bool_)
+            is_start[0] = True
+            breaks = ((dev_addrs[:-1] + sizes[:-1]) != dev_addrs[1:]) | (
+                (host_addrs[:-1] + sizes[:-1]) != host_addrs[1:]
+            )
+            if multi_buf:
+                buf_ids = np.repeat(buf_idx_arr, count)
+                breaks |= buf_ids[:-1] != buf_ids[1:]
+            is_start[1:] = breaks
+            run_starts = np.flatnonzero(is_start)
+            if run_starts.size < n:
+                dev_addrs = np.ascontiguousarray(dev_addrs[run_starts])
+                host_addrs = np.ascontiguousarray(host_addrs[run_starts])
+                sizes = np.ascontiguousarray(np.add.reduceat(sizes, run_starts))
+        dev_parts.append(dev_addrs)
+        host_parts.append(host_addrs)
+        size_parts.append(sizes)
+    if not size_parts:
+        return True
+    if len(size_parts) == 1:
+        all_dev, all_host, all_sizes = dev_parts[0], host_parts[0], size_parts[0]
+    else:
+        all_dev = np.concatenate(dev_parts)
+        all_host = np.concatenate(host_parts)
+        all_sizes = np.concatenate(size_parts)
+    if direction == "d2h":
+        dst_addrs, src_addrs = all_host, all_dev
+    else:
+        dst_addrs, src_addrs = all_dev, all_host
+    stream_ctx = (
+        torch.get_device_module(target_dev).stream(stream)
+        if stream is not None
+        else nullcontext()
+    )
+    with stream_ctx:
+        device_id, stream_ptr = _ascend_stream_and_device(target_dev, stream)
+        ascend_memcpy_batch_async(
+            dst_addrs=dst_addrs,
+            src_addrs=src_addrs,
+            sizes=all_sizes,
+            direction=direction,
+            device_id=device_id,
+            stream_ptr=stream_ptr,
+        )
+    return True
+
+
 def _transfer_dma(
     direction: Literal["d2h", "h2d"],
     device_buffers: Sequence[torch.Tensor],
@@ -1652,28 +2051,33 @@ def _transfer_dma(
     *,
     stream=None,
 ) -> None:
+    if not ranges:
+        return
+    merged_ranges = _coalesce_dma_ranges(ranges)
     if device_buffers and device_buffers[0].device.type == "npu":
         if not host_buffer.is_pinned():
             raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
-        from tokenspeed_kernel.thirdparty.ascend.memcpy import (
-            ascend_memcpy_batch_async,
-        )
+        ascend_memcpy_batch_async = _get_ascend_memcpy_batch_async()
 
         device_bases = tuple(int(buffer.data_ptr()) for buffer in device_buffers)
         host_base = int(host_buffer.data_ptr())
         if direction == "d2h":
-            dst_addrs = [host_base + host_offset for _, _, host_offset, _ in ranges]
+            dst_addrs = [
+                host_base + host_offset for _, _, host_offset, _ in merged_ranges
+            ]
             src_addrs = [
                 device_bases[buf_idx] + dev_offset
-                for buf_idx, dev_offset, _, _ in ranges
+                for buf_idx, dev_offset, _, _ in merged_ranges
             ]
         else:
             dst_addrs = [
                 device_bases[buf_idx] + dev_offset
-                for buf_idx, dev_offset, _, _ in ranges
+                for buf_idx, dev_offset, _, _ in merged_ranges
             ]
-            src_addrs = [host_base + host_offset for _, _, host_offset, _ in ranges]
-        sizes = [num_bytes for _, _, _, num_bytes in ranges]
+            src_addrs = [
+                host_base + host_offset for _, _, host_offset, _ in merged_ranges
+            ]
+        sizes = [num_bytes for _, _, _, num_bytes in merged_ranges]
         device_id, stream_ptr = _ascend_stream_and_device(
             device_buffers[0].device, stream
         )
@@ -1690,7 +2094,7 @@ def _transfer_dma(
     byte_buffers = tuple(
         buffer.view(torch.uint8).reshape(-1) for buffer in device_buffers
     )
-    for device_buffer_index, device_offset, host_offset, num_bytes in ranges:
+    for device_buffer_index, device_offset, host_offset, num_bytes in merged_ranges:
         device_slice = byte_buffers[device_buffer_index][
             device_offset : device_offset + num_bytes
         ]
