@@ -80,20 +80,20 @@ export default defineConfig({
           { text: "Amazon Ergo", link: "/recipes/ergo" },
           { text: "Beam", link: "/recipes/beam" },
           {
-            text: "DeepSeek V4.1-Flash",
+            text: "DeepSeek-V4.1-Flash",
             link: "/recipes/deepseek-v4-1-flash"
           },
           {
-            text: "Adaptive DSpark verification for DeepSeek V4.1",
+            text: "Adaptive DSpark verification for DeepSeek-V4.1",
             link: "/guides/dsv41-adaptive-dspark"
           },
-          { text: "GLM 5.3", link: "/recipes/glm-5-3" },
-          { text: "GLM 5.3 Flash", link: "/recipes/glm-5-3-flash" },
-          { text: "GPT-OSS 20B / 120B", link: "/recipes/gpt-oss" },
+          { text: "GLM-5.3", link: "/recipes/glm-5-3" },
+          { text: "GLM-5.3-Flash", link: "/recipes/glm-5-3-flash" },
+          { text: "gpt-oss-20b / gpt-oss-120b", link: "/recipes/gpt-oss" },
           { text: "Inkling", link: "/recipes/inkling" },
           { text: "Inkling 2", link: "/recipes/inkling-2" },
           {
-            text: "Kimi K2.5 / K2.6 / K2.7",
+            text: "Kimi K2.5 / K2.6 / K2.7 Code",
             link: "/recipes/kimi-k2-5-k2-6"
           },
           { text: "Kimi K3", link: "/recipes/kimi-k3" },
@@ -102,20 +102,20 @@ export default defineConfig({
             link: "/guides/kimi-k3-hopper-pd"
           },
           { text: "Kimi K3.1 Pro", link: "/recipes/kimi-k3-1-pro" },
-          { text: "MiniMax M3", link: "/recipes/minimax-m3" },
-          { text: "MiniMax M3.1", link: "/recipes/minimax-m3-1" },
+          { text: "MiniMax-M3", link: "/recipes/minimax-m3" },
+          { text: "MiniMax-M3.1-Flash", link: "/recipes/minimax-m3-1" },
           { text: "Muse Spark Open", link: "/recipes/muse-spark-open" },
           {
-            text: "Nemotron-3 Super",
+            text: "Nemotron 3 Super",
             link: "/recipes/nemotron-3-super"
           },
           {
-            text: "Qwen3 dense / Qwen3 30B-A3B",
+            text: "Qwen3 dense / Qwen3-30B-A3B",
             link: "/recipes/qwen3"
           },
           { text: "Qwen3.8", link: "/recipes/qwen3-8" },
           {
-            text: "Qwen3.8 Flash Next",
+            text: "Qwen3.8-Flash-Next",
             link: "/recipes/qwen3-8-flash-next"
           },
           { text: "Qwen4", link: "/recipes/qwen4" }

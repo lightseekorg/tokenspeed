@@ -1,6 +1,6 @@
 # Kimi K3
 
-Use this recipe to serve `moonshotai/Kimi-K3` on NVIDIA or AMD GPUs. Kimi-K3
+Use this recipe to serve `moonshotai/Kimi-K3` on NVIDIA or AMD GPUs. Kimi K3
 combines a MoonViT vision encoder with a hybrid KDA (linear-attention) and
 NoPE-MLA (full-attention) decoder and a DeepSeek-V3-style latent MoE.
 
@@ -9,7 +9,7 @@ DSpark, and decode CUDA graphs, see the
 [K3 Hopper PD configuration and validation guide](../guides/kimi-k3-hopper-pd.md).
 For attention-DP serving with independently sharded QKV, output projections,
 and shared experts, see
-[Kimi-K3 DP with TP subgroups](../serving/parallelism.md#tensor-parallel-subgroups-within-dp).
+[Kimi K3 DP with TP subgroups](../serving/parallelism.md#tensor-parallel-subgroups-within-dp).
 
 ## Prerequisites
 
@@ -180,7 +180,7 @@ you add a DSpark or DFlash2 draft:
 - The vision encoder has 12 attention heads. For an 8-way text TP deployment,
   use `--mm-encoder-tp-mode data` so each rank runs the vision encoder at TP1
   on a different whole image.
-- The pinned SMG frontend registers Kimi-K3's chat renderer and multimodal
+- The pinned SMG frontend registers Kimi K3's chat renderer and multimodal
   processor. Preserve the checkpoint's `media_proc_cfg.in_patch_limit=65536`.
   Silently falling back to K2.5's 16384-patch default reduces OCR resolution.
 

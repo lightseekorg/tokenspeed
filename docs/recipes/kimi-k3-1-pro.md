@@ -1,9 +1,9 @@
 # Kimi K3.1 Pro {#kimi-k3-1-pro}
 
-Kimi-K3.1 (`KimiK31ForConditionalGeneration`) is Kimi-K3 with a DSA lightning
+Kimi K3.1 (`KimiK31ForConditionalGeneration`) is Kimi K3 with a DSA lightning
 indexer on each of its 24 MLA layers: every MLA layer attends only the 2048
 history tokens (`index_topk`) its own indexer selects. The KDA layers, the
-MoE, the vision encoder, the parsers, and the cache family are Kimi-K3's, so
+MoE, the vision encoder, the parsers, and the cache family are Kimi K3's, so
 the [Kimi K3 recipe notes](kimi-k3.md) apply unless a note in this
 recipe says otherwise.
 
@@ -47,7 +47,7 @@ Replace `<first-node>:<port>` with the first node's address and a free port on
 it. On 2 nodes of 4 Vera Rubin (SM107) GPUs, the command also adds
 `--kv-parallel-size 8 --decode-context-parallel-size 8`. Its
 `--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 56 64`
-captures a decode graph for each of 1 to 16 requests, so the Kimi-K3 decode
+captures a decode graph for each of 1 to 16 requests, so the Kimi K3 decode
 chain runs 3 and 5 to 7 concurrent requests at their own 24 to 56 verify rows,
 and 9 to 15 requests run at their own 72 to 120 rows, instead of padding them
 to a larger graph.
@@ -76,7 +76,7 @@ in the builder adds `--ep-size 2 --moe-tp-size 4`. This layout
 ([mixed MoE TP and EP](../serving/parallelism.md#mixed-moe-tp-and-ep)) cut the
 decode step by 3 to 5% at 16 to 64 concurrent requests and the time to first
 token of 8k- and 16k-token prompts by about 3.5%. However, this layout turns
-off the Kimi-K3 decode chain, which needs MoE EP 1, so 8 concurrent requests
+off the Kimi K3 decode chain, which needs MoE EP 1, so 8 concurrent requests
 decode about 8% slower.
 
 ### Optional: Prefill up to 16k tokens per forward
@@ -251,7 +251,7 @@ The following constraints apply across deployment topologies:
   fill.
 - Speculative verify takes up to 8 query rows per request on Blackwell and
   up to 6 on gfx950.
-- The DSA layers run attention TP only; TokenSpeed refuses the Kimi-K3 QKV
+- The DSA layers run attention TP only; TokenSpeed refuses the Kimi K3 QKV
   and output projection TP subgroups at startup.
 - A PD prefill server that streams KV layer by layer (the default
   `--disaggregation-layerwise-interval 1`) runs prefill eager unless you pass
@@ -269,7 +269,7 @@ the earlier MLA preview draft, with different attention and width settings.
 
 ### Use the released DSpark draft
 
-The released Kimi-K3.1 DSpark draft (`Inferact/Kimi-K3.1-Pro-DSpark`) is
+The released Kimi K3.1 DSpark draft (`Inferact/Kimi-K3.1-Pro-DSpark`) is
 saved by the `speculators` library. TokenSpeed converts its configuration to
 the DFlash layout at load time: draft layers from `transformer_layer_config`,
 target taps one below each `aux_hidden_state_layer_ids` entry, and the mask
@@ -286,7 +286,7 @@ The earlier MLA preview draft (`Inferact/Kimi-K3.1-Pro-DSpark-preview`)
 proposes up to 7 tokens per step: its checkpoint sets 7 drafts with
 `--speculative-num-draft-tokens 8` by default, and explicit widths draft
 fewer (`--speculative-num-steps 3 --speculative-num-draft-tokens 4`). Unlike
-Kimi-K3's draft, it attends causally within its block (its configuration sets
+Kimi K3's draft, it attends causally within its block (its configuration sets
 `dflash_config.causal`). `--drafter-attention-backend tokenspeed_mla`, `mla`,
 and `gluon` run causal blocks; `mla` and `gluon` also run them under KVP. The
 other MLA drafter backends refuse the draft at startup.

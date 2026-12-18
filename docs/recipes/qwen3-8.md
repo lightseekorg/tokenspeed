@@ -9,7 +9,7 @@ layer pattern with Qwen3.5.
 - Complete the [TokenSpeed environment setup](../guides/getting-started.md)
   and make the `tokenspeed` command available.
 - For Qwen3.8-2.4T-A95B, use two 8-GPU nodes and make the
-  `Qwen/Qwen3.8-2.4T-A95B` checkpoint available on both nodes. Qwen3.8-max
+  `Qwen/Qwen3.8-2.4T-A95B` checkpoint available on both nodes. Qwen3.8-Max
   needs 16 GPUs.
 - For Qwen3.8-27B, use one GPU and make the `Qwen/Qwen3.8-27B-FP8` checkpoint
   available.

@@ -80,40 +80,40 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 
 ### MiniMax
 
-- [Serve MiniMax M3 with EAGLE3 or DSpark](minimax-m3.md): Run the NVFP4 checkpoint on four NVIDIA GPUs.
-- <a id="minimax-m3-1"></a>[Serve MiniMax M3.1 with DSpark](minimax-m3-1.md): Serve M3.1 Flash on four Blackwell GPUs.
+- [Serve MiniMax-M3 with EAGLE3 or DSpark](minimax-m3.md): Run the NVFP4 checkpoint on four NVIDIA GPUs.
+- <a id="minimax-m3-1"></a>[Serve MiniMax-M3.1-Flash with DSpark](minimax-m3-1.md): Run it on four Blackwell GPUs.
 
 ### Kimi
 
-- [Serve Kimi K2.5, K2.6, or K2.7](kimi-k2-5-k2-6.md): Use one NVFP4 configuration for every checkpoint, with an optional DFlash draft.
+- [Serve Kimi K2.5, K2.6, or K2.7 Code](kimi-k2-5-k2-6.md): Use one NVFP4 configuration for every checkpoint, with an optional DFlash draft.
 - <a id="kimi-k3"></a>[Serve Kimi K3 on NVIDIA or AMD](kimi-k3.md): Configure hybrid attention, MoE serving, and speculative decoding for your hardware.
 - [Deploy Kimi K3 on Hopper with PD, DeepEP, and DSpark](../guides/kimi-k3-hopper-pd.md): Configure and validate the 64-GPU H200 deployment.
 - <a id="kimi-k3-1-pro"></a>[Serve Kimi K3.1 Pro with DSpark](kimi-k3-1-pro.md): Use DSA on NVIDIA Blackwell or AMD gfx950, including multi-node and prefill/decode deployments.
 
 ### GLM
 
-- <a id="glm-5-3"></a>[Serve GLM 5.3 on NVIDIA or AMD](glm-5-3.md): Enable MTP from the base checkpoint.
-- <a id="glm-5-3-flash"></a>[Serve GLM 5.3 Flash](glm-5-3-flash.md): Configure KDA/DSA, MTP, and multimodal serving on NVIDIA or AMD.
+- <a id="glm-5-3"></a>[Serve GLM-5.3 on NVIDIA or AMD](glm-5-3.md): Enable MTP from the base checkpoint.
+- <a id="glm-5-3-flash"></a>[Serve GLM-5.3-Flash](glm-5-3-flash.md): Configure KDA/DSA, MTP, and multimodal serving on NVIDIA or AMD.
 
 ### Qwen
 
-- [Serve Qwen3 dense or Qwen3 30B-A3B](qwen3.md): Choose the Ascend NPU recipe for Qwen3-0.6B or MoE with expert parallelism for 30B-A3B.
+- [Serve Qwen3 dense or Qwen3-30B-A3B](qwen3.md): Choose the Ascend NPU recipe for Qwen3-0.6B or MoE with expert parallelism for 30B-A3B.
 - <a id="qwen3-8"></a>[Serve Qwen3.8](qwen3-8.md): Deploy 2.4T-A95B on two nodes or 27B on one GPU.
 - <a id="qwen4-35b-a3b"></a>[Serve Qwen4](qwen4.md): Use FP8 or BF16 weights on NVIDIA, or MXFP4 weights on AMD.
-- <a id="qwen3-8-flash-next"></a>[Serve Qwen3.8 Flash Next](qwen3-8-flash-next.md): Configure NVIDIA or AMD serving with MTP and optional PLE and QSA.
+- <a id="qwen3-8-flash-next"></a>[Serve Qwen3.8-Flash-Next](qwen3-8-flash-next.md): Configure NVIDIA or AMD serving with MTP and optional PLE and QSA.
 
 ### DeepSeek
 
-- [Serve DeepSeek V4.1-Flash](deepseek-v4-1-flash.md): Tune MoE, speculative decoding, and Engram tables for your deployment.
-- [Configure adaptive DSpark verification for DeepSeek V4.1](../guides/dsv41-adaptive-dspark.md): Estimate startup costs and verify runtime behavior for a supported DSpark deployment.
+- [Serve DeepSeek-V4.1-Flash](deepseek-v4-1-flash.md): Tune MoE, speculative decoding, and Engram tables for your deployment.
+- [Configure adaptive DSpark verification for DeepSeek-V4.1](../guides/dsv41-adaptive-dspark.md): Estimate startup costs and verify runtime behavior for a supported DSpark deployment.
 
-### GPT-OSS
+### gpt-oss
 
-[Serve GPT-OSS 20B or 120B](gpt-oss.md): Scale from one GPU to tensor parallelism or an AMD Gluon Petit MegaMoE deployment.
+[Serve gpt-oss-20b or gpt-oss-120b](gpt-oss.md): Scale from one GPU to tensor parallelism or an AMD Gluon Petit MegaMoE deployment.
 
 ### Nemotron
 
-[Serve Nemotron-3 Super](nemotron-3-super.md): Serve the NVFP4 checkpoint with an FP8 KV cache and optional MTP.
+[Serve Nemotron 3 Super](nemotron-3-super.md): Serve the NVFP4 checkpoint with an FP8 KV cache and optional MTP.
 
 ### Beam
 
@@ -121,8 +121,8 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 
 ## MI355X agentic configurations
 
-The MI355X commands for GLM 5.3, GLM 5.3 Flash, Kimi K3.1 Pro, Muse Spark
-Open, and Qwen3.8 Flash Next follow the TokenSpeed recipes that
+The MI355X commands for GLM-5.3, GLM-5.3-Flash, Kimi K3.1 Pro, Muse Spark
+Open, and Qwen3.8-Flash-Next follow the TokenSpeed recipes that
 [InferenceX](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks) benchmarks for multi-turn agentic traffic with long cached
 prefixes. Their **Agentic concurrency** option selects the benchmarked
 settings for that many concurrent sessions. The following settings mean the
