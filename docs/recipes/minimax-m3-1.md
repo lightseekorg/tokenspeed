@@ -1,26 +1,15 @@
-# MiniMax-M3.1-Flash {#minimax-m3-1}
+# MiniMax-M3.1-Flash
 
-Serve `MiniMaxAI/MiniMax-M3.1-Flash` with TokenSpeed and its bundled DSpark
-draft for speculative decoding.
+This recipe serves `MiniMaxAI/MiniMax-M3.1-Flash` with its bundled DSpark
+draft on four Blackwell GPUs.
 
-## Prerequisites
+## Before you begin
 
-Before you start, complete the following preparations:
-
-- Prepare four Blackwell GPUs (GB200 or GB300) for the
-  `--tensor-parallel-size 4` configuration.
-- Install TokenSpeed and the `hf` command. For TokenSpeed installation
-  instructions, see [Getting started](../guides/getting-started.md).
-- Obtain access to the `MiniMaxAI/MiniMax-M3.1-Flash` checkpoint on Hugging
-  Face.
-- Make TCP port `8000` available on the server host.
-- Review and trust the checkpoint's remote code. The server command passes
-  `--trust-remote-code`.
-
-For checkpoints that declare `quant_method: mxfp8` with
-`moe_quant_algo: NVFP4`, TokenSpeed automatically selects `mxfp8_nvfp4`.
-Projections use MXFP8, and routed experts use NVFP4. This quantization requires
-Blackwell.
+- Install TokenSpeed and the `hf` command. For instructions, see
+  [Getting started](../guides/getting-started.md).
+- Use four GB200 or GB300 GPUs.
+- Get access to `MiniMaxAI/MiniMax-M3.1-Flash`, and review its remote code.
+  The command passes `--trust-remote-code`.
 
 ## Launch the server
 
@@ -30,12 +19,14 @@ checkpoint.
 <RecipeBuilder :models="['minimax-m3-1']" />
 
 The download command stores the local snapshot path in `model_dir`, which the
-launch command reads for both the target and its bundled DSpark draft. Run both
-commands in the same shell.
+launch command reads for both the target and its bundled DSpark draft. Run
+both commands in the same shell.
 
-## Configure DSpark widths
+The checkpoint declares `quant_method: mxfp8` with `moe_quant_algo: NVFP4`,
+so TokenSpeed selects `mxfp8_nvfp4`: projections use MXFP8, and routed experts
+use NVFP4. This quantization requires Blackwell.
 
-Set `--speculative-num-steps` to the DSpark checkpoint's `block_size`, and set
-`--speculative-num-draft-tokens` to `block_size + 1`. For more information
-about the width conventions, see
+The command sets `--speculative-num-steps` to the DSpark checkpoint's
+`block_size` and `--speculative-num-draft-tokens` to `block_size + 1`. For the
+conventions, see
 [Speculative decoding](../configuration/server.md#speculative-decoding).

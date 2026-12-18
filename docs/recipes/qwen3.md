@@ -1,17 +1,16 @@
-<a id="qwen3-dense-qwen3-30b-a3b"></a>
 # Qwen3-0.6B on Ascend NPU
 
-Use this recipe to serve unquantized Qwen3-0.6B on one Ascend NPU. It is a
-fixed procedure, so it has no command builder.
+This recipe serves unquantized Qwen3-0.6B on one Ascend NPU. It is a fixed
+procedure, so it has no command builder.
 
-## Prerequisites
+## Before you begin
 
 Use one Ascend NPU and the prepared ARM64/Python 3.12 stack described in the
 [NPU kernel setup](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel-npu/README.md#development-environment).
 Load the CANN environment, allocate one NPU to the process, and pre-stage the
-checkpoint before starting. The task does not download the model.
+checkpoint before starting. The procedure doesn't download the model.
 
-## Serve Qwen3-0.6B on Ascend NPU {#qwen3-06b-on-ascend-npu}
+## Launch the server {#qwen3-06b-on-ascend-npu}
 
 The [NPU model CI task](https://github.com/lightseekorg/tokenspeed/blob/main/test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml)
 runs unquantized Qwen3-0.6B on one NPU with BF16 weights, paged MHA, eager
@@ -87,7 +86,7 @@ configuration, follow these steps:
    A successful request returns a chat completion for `Qwen3-0.6B`, confirming
    that the server is ready and the served model name matches the request.
 
-### CI evaluation scope
+## Validation
 
 The separate GSM8K task uses the same server configuration and evaluates the
 first 100 examples with four concurrent requests, thinking disabled, and a
