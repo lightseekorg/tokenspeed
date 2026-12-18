@@ -853,6 +853,16 @@ fn completion_keeps_the_selected_tokens_cumulative_probabilities() {
 }
 
 #[test]
+fn token_id_bytes_preserve_empty_and_repeated_ids() {
+    interpreter();
+    Python::attach(|py| {
+        assert!(token_id_bytes(py, &[]).unwrap().as_bytes().is_empty());
+        let ids = token_id_bytes(py, &[7, 0x01020304, 7]).unwrap();
+        assert_eq!(ids.as_bytes(), &[7, 0, 0, 0, 4, 3, 2, 1, 7, 0, 0, 0]);
+    });
+}
+
+#[test]
 fn token_id_logprobs_cross_the_host_in_both_directions() {
     let (plane, mut scheduler) = plane();
     Python::attach(|py| {

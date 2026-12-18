@@ -1080,6 +1080,15 @@ fn forward_loop(
     }
 }
 
+fn token_id_bytes<'py>(py: Python<'py>, ids: &[i32]) -> PyResult<Bound<'py, PyBytes>> {
+    PyBytes::new_with(py, std::mem::size_of_val(ids), |buf| {
+        for (dst, id) in buf.chunks_exact_mut(4).zip(ids) {
+            dst.copy_from_slice(&id.to_le_bytes());
+        }
+        Ok(())
+    })
+}
+
 /// Run one operation; a failure ends the data plane.
 fn run(
     py: Python<'_>,
@@ -1166,27 +1175,23 @@ fn run(
             // `(prompt rows (row starts, counts, positions, top k, token id
             // counts, token ids as little-endian i32 bytes) or None, sampled
             // top k)`, None for a plan without a batch.
-            let logprobs = logprobs.map(|plan| {
-                (
-                    plan.input.map(|input| {
-                        // One bytes object, not a Python int per id.
-                        let token_ids: Vec<u8> = input
-                            .token_ids
-                            .iter()
-                            .flat_map(|id| id.to_le_bytes())
-                            .collect();
-                        (
-                            input.row_starts,
-                            input.counts,
-                            input.position_starts,
-                            input.top_k,
-                            input.token_id_counts,
-                            PyBytes::new(py, &token_ids).unbind(),
-                        )
-                    }),
-                    plan.sampled_top_k,
-                )
-            });
+            let logprobs = if let Some(plan) = logprobs {
+                let input = if let Some(input) = plan.input {
+                    Some((
+                        input.row_starts,
+                        input.counts,
+                        input.position_starts,
+                        input.top_k,
+                        input.token_id_counts,
+                        token_id_bytes(py, &input.token_ids).map_err(python)?,
+                    ))
+                } else {
+                    None
+                };
+                Some((input, plan.sampled_top_k))
+            } else {
+                None
+            };
             let ngram = ngram.map(|windows| (windows.tokens, windows.positions));
             let dp = dp.map(|dp| {
                 (
