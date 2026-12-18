@@ -6,19 +6,18 @@ decoding, and Engram table configuration for your deployment.
 ## Prerequisites
 
 - Install a TokenSpeed build with DeepSeek V4.1 (`deepseek_v41`) support and
-  get access to the `deepseek-ai/DeepSeek-V4.1-Flash` checkpoint.
+  get access to the `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint.
 - Provide eight GPUs of one supported platform for the baseline
   `--tensor-parallel-size 8` command, or adjust the parallel layout for your
   hardware.
-- To reproduce the validated CI configuration, use
-  `deepseek-ai/DeepSeek-V4.1-Flash-1017`. The B200 and AMD GSM8K CI jobs, the
-  GB300 Slurm 1P1D GSM8K job, and the manual 1P1D smoke test use this
-  checkpoint. The 1P1D CI tasks set `MODEL` explicitly so both serving roles
-  and the evaluation client select the same checkpoint.
+- The CI jobs serve the earlier `deepseek-ai/DeepSeek-V4.1-Flash-1017`
+  checkpoint: the B200 and AMD GSM8K jobs, the GB300 Slurm 1P1D GSM8K job, and
+  the manual 1P1D smoke test. The 1P1D CI tasks set `MODEL` explicitly so both
+  serving roles and the evaluation client select the same checkpoint.
 
 ## Launch the server
 
-Select your hardware, a checkpoint, and the features you need.
+Select your hardware and the features you need.
 
 <RecipeBuilder :models="['deepseek-v4-1-flash']" />
 

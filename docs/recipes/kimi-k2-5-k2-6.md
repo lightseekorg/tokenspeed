@@ -1,8 +1,9 @@
-# Kimi K2.5 / K2.6
+# Kimi K2.5 / K2.6 / K2.7
 
-Use this recipe to serve Kimi K2.5 or K2.6 with remote code, long context,
-reasoning and tool parsers, and explicit MLA and MoE backends. You can also add
-a compatible DFlash draft to Kimi K2.6.
+Use this recipe to serve Kimi K2.5, K2.6, or K2.7 with remote code, long
+context, reasoning and tool parsers, and explicit MLA and MoE backends. The
+three checkpoints share one launch configuration; only the checkpoint ID
+differs. You can also add a compatible DFlash draft.
 
 ## Prerequisites
 
@@ -10,23 +11,26 @@ a compatible DFlash draft to Kimi K2.6.
   and backend choices. For installation and setup instructions, see
   [Getting started](../guides/getting-started.md).
 - Four NVIDIA GPUs of one supported platform for `--tensor-parallel-size 4`.
-- Access to `nvidia/Kimi-K2.5-NVFP4` or `nvidia/Kimi-K2.6-NVFP4`, and permission
-  to run the checkpoint's remote code. The commands pass `--trust-remote-code`.
+- Access to `nvidia/Kimi-K2.5-NVFP4`, `nvidia/Kimi-K2.6-NVFP4`, or
+  `nvidia/Kimi-K2.7-Code-NVFP4`, and permission to run the checkpoint's remote
+  code. The command passes `--trust-remote-code`.
 
 ## Launch the server
 
-Select the model and your hardware.
+Select your hardware and the checkpoint.
 
-<RecipeBuilder :models="['kimi-k2-5', 'kimi-k2-6']" />
+<RecipeBuilder :models="['kimi-k2']" />
 
-## Optional: Add a DFlash draft to Kimi K2.6
+The command sets no `--served-model-name`, so API requests use the checkpoint
+ID as the model name.
 
-To enable a compatible DFlash draft model, select Kimi K2.6 and turn on
-**DFlash draft** in the builder. The option keeps the target launch shape,
-selects `tokenspeed_mla` for target attention and `fa4` for drafter attention,
-and adds the DFlash speculative decoding options. Replace
-`/path/to/kimi-k2.6-dflash` with the path to your compatible DFlash draft
-model.
+## Optional: Add a DFlash draft
+
+To enable a DFlash draft model, turn on **DFlash draft** in the builder. The
+option keeps the target launch shape, selects `tokenspeed_mla` for target
+attention and `fa4` for drafter attention, and adds the DFlash speculative
+decoding options. Replace `<dflash-draft-dir>` with the path or ID of a DFlash
+draft trained for the selected checkpoint.
 
 ## DFlash2 execution and sampling behavior
 

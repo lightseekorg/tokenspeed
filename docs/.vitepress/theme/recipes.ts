@@ -93,24 +93,6 @@ const speculativeOff = (flags: string[], note?: string): Option => ({
   off: { remove: flags, note }
 });
 
-const kimiK25Args = (name: string) => [
-  `--served-model-name ${name}`,
-  "--trust-remote-code",
-  "--max-model-len 262144",
-  "--kv-cache-dtype fp8",
-  "--quantization nvfp4",
-  "--tensor-parallel-size 4",
-  "--enable-expert-parallel",
-  "--chunked-prefill-size 8192",
-  "--max-num-seqs 256",
-  "--attention-backend trtllm_mla",
-  "--moe-backend flashinfer_trtllm",
-  "--reasoning-parser kimi_k25",
-  "--tool-call-parser kimik2",
-  "--host 0.0.0.0",
-  "--port 8000"
-];
-
 const kimiK3Verify = (model: string) =>
   [
     "curl --fail http://127.0.0.1:8000/v1/chat/completions \\",
@@ -743,7 +725,7 @@ export const recipes: Recipe[] = [
         topology: "8 GPUs",
         weights: "MXFP4 MoE",
         bin: "tokenspeed serve",
-        model: "deepseek-ai/DeepSeek-V4.1-Flash",
+        model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         args: [
           "--served-model-name deepseek-v41-flash",
           "--trust-remote-code",
@@ -760,20 +742,6 @@ export const recipes: Recipe[] = [
           "--port 8000"
         ],
         options: [
-          {
-            id: "ckpt",
-            label: "Checkpoint",
-            default: "release",
-            choices: [
-              { id: "release", label: "DeepSeek-V4.1-Flash" },
-              {
-                id: "ci",
-                label: "DeepSeek-V4.1-Flash-1017 (CI)",
-                model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-                note: "Reproduces the validated B200, AMD, and GB300 CI configurations."
-              }
-            ]
-          },
           {
             id: "dspark",
             label: "DSpark speculative decoding",
@@ -883,79 +851,55 @@ export const recipes: Recipe[] = [
     ]
   },
   {
-    id: "glm-5-2",
-    family: "GLM",
-    name: "GLM5 / GLM5.2",
-    page: "glm5-glm5-2",
+    id: "kimi-k2",
+    family: "Kimi",
+    name: "Kimi K2.5 / K2.6 / K2.7",
+    page: "kimi-k2-5-k2-6",
     variants: [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
-        topology: "8 GPUs",
-        weights: "FP8",
+        topology: "4 GPUs",
+        weights: "NVFP4",
         bin: "tokenspeed serve",
-        model: "zai-org/GLM-5.2-FP8",
+        model: "nvidia/Kimi-K2.7-Code-NVFP4",
         args: [
-          "--served-model-name glm-5.2",
           "--trust-remote-code",
-          "--tensor-parallel-size 8",
-          "--enable-expert-parallel",
-          "--moe-backend flashinfer_trtllm",
-          "--kv-cache-dtype fp8",
           "--max-model-len 262144",
+          "--kv-cache-dtype fp8",
+          "--quantization nvfp4",
+          "--tensor-parallel-size 4",
+          "--enable-expert-parallel",
           "--chunked-prefill-size 8192",
-          "--max-num-seqs 128",
+          "--max-num-seqs 256",
+          "--attention-backend trtllm_mla",
+          "--moe-backend flashinfer_trtllm",
+          "--reasoning-parser kimi_k25",
+          "--tool-call-parser kimik2",
           "--host 0.0.0.0",
           "--port 8000"
         ],
-        verify: "curl --fail http://127.0.0.1:8000/v1/models",
-        notes: ["The reasoning parser defaults to glm45; pass --reasoning-parser to override it."]
-      }
-    ]
-  },
-  {
-    id: "kimi-k2-5",
-    family: "Kimi",
-    name: "Kimi K2.5",
-    page: "kimi-k2-5-k2-6",
-    variants: [
-      {
-        id: "nvidia",
-        platforms: ["gb200", "gb300"],
-        topology: "4 GPUs",
-        weights: "NVFP4",
-        bin: "tokenspeed serve",
-        model: "nvidia/Kimi-K2.5-NVFP4",
-        args: kimiK25Args("kimi-k2.5"),
-        verify: readiness
-      }
-    ]
-  },
-  {
-    id: "kimi-k2-6",
-    family: "Kimi",
-    name: "Kimi K2.6",
-    page: "kimi-k2-5-k2-6",
-    variants: [
-      {
-        id: "nvidia",
-        platforms: ["gb200", "gb300"],
-        topology: "4 GPUs",
-        weights: "NVFP4",
-        bin: "tokenspeed serve",
-        model: "nvidia/Kimi-K2.6-NVFP4",
-        args: kimiK25Args("kimi-k2.6"),
         options: [
+          {
+            id: "ckpt",
+            label: "Checkpoint",
+            default: "k2-7",
+            choices: [
+              { id: "k2-5", label: "Kimi K2.5", model: "nvidia/Kimi-K2.5-NVFP4" },
+              { id: "k2-6", label: "Kimi K2.6", model: "nvidia/Kimi-K2.6-NVFP4" },
+              { id: "k2-7", label: "Kimi K2.7" }
+            ]
+          },
           {
             id: "dflash",
             label: "DFlash draft",
-            help: "Speculative decoding with a compatible DFlash draft model.",
+            help: "Speculative decoding with a DFlash draft trained for the selected checkpoint.",
             default: "off",
             on: {
               set: [
                 "--attention-backend tokenspeed_mla",
                 "--speculative-algorithm DFLASH",
-                "--speculative-draft-model-path /path/to/kimi-k2.6-dflash",
+                "--speculative-draft-model-path <dflash-draft-dir>",
                 "--speculative-num-draft-tokens 8",
                 "--speculative-num-steps 7",
                 "--drafter-attention-backend fa4"
