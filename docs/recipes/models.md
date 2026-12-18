@@ -95,9 +95,9 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 - <a id="glm-5-3"></a>[Serve GLM-5.3 on NVIDIA or AMD](glm-5-3.md): Enable MTP from the base checkpoint.
 - <a id="glm-5-3-flash"></a>[Serve GLM-5.3-Flash](glm-5-3-flash.md): Configure KDA/DSA, MTP, and multimodal serving on NVIDIA or AMD.
 
-<a id="qwen3-8"></a>
 ### Qwen
 
+- <a id="qwen3-8"></a>[Serve Qwen3.8](qwen3-8.md): Deploy 2.4T-A95B on two nodes or 27B on one GPU.
 - <a id="qwen4-35b-a3b"></a>[Serve Qwen4](qwen4.md): Use FP8 or BF16 weights on NVIDIA, or MXFP4 weights on AMD.
 - <a id="qwen3-8-flash-next"></a>[Serve Qwen3.8-Flash-Next](qwen3-8-flash-next.md): Configure NVIDIA or AMD serving with MTP and optional PLE and QSA.
 

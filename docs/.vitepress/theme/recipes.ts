@@ -137,6 +137,29 @@ const kimiK31DsparkOff = speculativeOff(
   "Serves the target alone."
 );
 
+const qwen38Args = (layout: string[]) => [
+  "--served-model-name Qwen/Qwen3.8-2.4T-A95B",
+  "--nnodes 2",
+  "--node-rank 0",
+  "--nprocs-per-node 8",
+  "--world-size 16",
+  "--dist-init-addr <node0-host>:25000",
+  ...layout,
+  "--quantization fp8",
+  "--kv-cache-dtype fp8",
+  "--attention-backend trtllm",
+  "--chunked-prefill-size 8192",
+  "--max-num-seqs 128",
+  "--speculative-algorithm MTP",
+  "--speculative-num-steps 3",
+  "--speculative-eagle-topk 1",
+  "--speculative-num-draft-tokens 4",
+  "--reasoning-parser qwen3_thinking",
+  "--tool-call-parser qwen_coder",
+  "--host 0.0.0.0",
+  "--port 8000"
+];
+
 const inkling2SmallOptions: Option[] = [
   {
     id: "json",
@@ -1374,6 +1397,79 @@ export const recipes: Recipe[] = [
         ],
         verify: inkling2Verify,
         notes: ["Validated on four MI350X GPUs."]
+      }
+    ]
+  },
+  {
+    id: "qwen3-8",
+    family: "Qwen",
+    name: "Qwen3.8-2.4T-A95B",
+    page: "qwen3-8",
+    variants: [
+      {
+        id: "tp16",
+        platforms: ["gb200", "gb300"],
+        topology: "2 nodes × 8 GPUs",
+        weights: "FP8 · TP16",
+        nodes: 2,
+        bin: "tokenspeed serve",
+        model: "Qwen/Qwen3.8-2.4T-A95B",
+        args: qwen38Args(["--attn-tp-size 16", "--moe-backend auto"]),
+        verify: "curl --fail http://<node0-host>:8000/readiness",
+        notes: ["TP16 gives lower TTFT and TPOT at batch sizes 1-2."]
+      },
+      {
+        id: "deepep",
+        platforms: ["gb200", "gb300"],
+        topology: "2 nodes × 8 GPUs",
+        weights: "FP8 · TP8 DP2 EP16 (DeepEP)",
+        nodes: 2,
+        bin: "tokenspeed serve",
+        model: "Qwen/Qwen3.8-2.4T-A95B",
+        args: qwen38Args([
+          "--attn-tp-size 8",
+          "--data-parallel-size 2",
+          "--ep-size 16",
+          "--moe-backend deep_gemm",
+          "--all2all-backend deepep",
+          "--deepep-mode auto",
+          "--low-latency-max-num-tokens-per-gpu 64"
+        ]),
+        verify: "curl --fail http://<node0-host>:8000/readiness",
+        notes: [
+          "This layout pulls ahead from mid-sized batches upward.",
+          "Size --low-latency-max-num-tokens-per-gpu to the real per-rank decode token bound; on RoCE, mirror the NCCL settings into the NVSHMEM_IB_* variables."
+        ]
+      }
+    ]
+  },
+  {
+    id: "qwen3-8-27b",
+    family: "Qwen",
+    name: "Qwen3.8-27B",
+    page: "qwen3-8",
+    variants: [
+      {
+        id: "nvidia",
+        platforms: ["gb200", "gb300"],
+        topology: "1 GPU",
+        weights: "FP8",
+        bin: "tokenspeed serve",
+        model: "Qwen/Qwen3.8-27B-FP8",
+        args: [
+          "--served-model-name Qwen/Qwen3.8-27B-FP8",
+          "--world-size 1",
+          "--attention-backend trtllm",
+          "--moe-backend flashinfer_trtllm",
+          "--chunked-prefill-size 8192",
+          "--max-model-len 262144",
+          "--max-num-seqs 128",
+          "--kv-cache-dtype fp8_e4m3",
+          "--speculative-algorithm MTP",
+          "--speculative-draft-model-path Qwen/Qwen3.8-27B-FP8",
+          "--speculative-num-steps 3"
+        ],
+        verify: readiness
       }
     ]
   },

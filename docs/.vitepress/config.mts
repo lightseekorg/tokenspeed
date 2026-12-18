@@ -113,6 +113,7 @@ export default defineConfig({
             text: "Qwen3-0.6B on Ascend NPU",
             link: "/recipes/qwen3"
           },
+          { text: "Qwen3.8", link: "/recipes/qwen3-8" },
           {
             text: "Qwen3.8-Flash-Next",
             link: "/recipes/qwen3-8-flash-next"
