@@ -123,7 +123,9 @@ public:
 
 private:
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> by_key_;
-    std::vector<std::size_t> positions_, parents_, heads_;
+    std::vector<std::size_t> positions_;
+    std::vector<std::size_t> parents_;
+    std::vector<std::size_t> heads_;
     std::vector<CacheKey> keys_;
 };
 

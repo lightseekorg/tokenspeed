@@ -68,7 +68,7 @@ enum class PrefillAdmissionStatus : std::uint8_t {
 };
 
 struct PrefillAdmission {
-    PrefillAdmissionStatus status;
+    PrefillAdmissionStatus status{PrefillAdmissionStatus::kScheduled};
     std::int32_t input_tokens{0};
     bool incomplete{false};
     bool chunk_gave_way{false};

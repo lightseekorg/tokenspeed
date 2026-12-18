@@ -20,11 +20,12 @@
 #
 # cppcoreguidelines-pro-type-member-init: require constructors and local
 # aggregate objects to initialize scalar and pointer members (IgnoreArrays: true
-# avoids forcing zero-fill on large stack scratch arrays).
+# avoids forcing zero-fill on large C-style stack and member scratch arrays).
 #
 # readability-isolate-declaration: keep one variable per declaration in
 # production code (csrc/ and bindings/) so type qualifiers, pointers, and
-# initializers stay unambiguous. Tests opt out in tests/.clang-tidy.
+# initializers stay unambiguous. Enforces function-scope declarations; tests
+# opt out in tests/.clang-tidy.
 #
 # performance-*: catch accidental copies and defeated moves on hot scheduler
 # and cache paths, minus checks that add layout or formatting noise:

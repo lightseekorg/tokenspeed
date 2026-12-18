@@ -462,7 +462,7 @@ TEST(FlatPointerIndex, CollidingKeysSurviveGrowthWrappedClustersAndChurn) {
     struct CollisionHash {
         std::size_t operator()(int) const { return 15; }
     };
-    std::array<Entry, 256> entries;
+    std::array<Entry, 256> entries{};
     FlatPointerIndex<const Entry*, int, KeyOfEntry, CollisionHash> index{/*empty=*/nullptr};
     std::map<int, const Entry*> expected;
     for (int i = 0; i < 256; ++i) {
@@ -517,7 +517,7 @@ TEST(FlatPointerIndex, ExtractObjectRemovesOnlyThatObjectAmongCollidingKeys) {
         }
     };
     using Index = FlatPointerIndex<const Entry*, int, KeyOfEntry, WrappingHash>;
-    std::array<Entry, 300> entries;
+    std::array<Entry, 300> entries{};
     Index index{/*empty=*/nullptr};
     const Entry absent{0};
     EXPECT_EQ(index.ExtractObject(absent.key, absent), nullptr);

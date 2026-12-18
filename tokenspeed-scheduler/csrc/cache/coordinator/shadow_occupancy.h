@@ -21,7 +21,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory_resource>
@@ -192,8 +191,8 @@ private:
     // shadow's own raw buffer (left uninitialized: only the arena writes it),
     // so a plan touching few parents calls no allocator.
     static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
-    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buffer_;
-    std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_.data(), scratch_buffer_.size()};
+    alignas(std::max_align_t) std::byte scratch_buffer_[kInlineScratchBytes];
+    std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_, sizeof(scratch_buffer_)};
     // Occupants left per parent a Remove touched; untouched parents keep the
     // pool's own count.
     ParentOccupancy remaining_occupied_{&scratch_};
