@@ -59,7 +59,10 @@ scores from a different evaluator are not calibration evidence for this task.
 
 The post-submit and manual `perf-minimax-m3.1-mxfp8-nvfp4-tp4-random-amd`
 task adds a TP4 serving performance gate on the same BF16-KV target-only path.
-It uses `amd-mi355-4gpu` in the AMD MI350 workflow's `model-test` stage.
+It uses the existing `amd-mi355-8gpu` pool in the AMD MI350 workflow's
+`model-test` stage. The job reserves eight GPUs, but the server uses four
+(`--tensor-parallel-size 4`); the collector reports throughput per used GPU
+(`--num-gpus 4`). The remaining four GPUs are unused by this task.
 Stock `evalscope perf` sends fixed 8,192-token inputs and 1,024-token outputs,
 with a warmed 5,734-token shared prefix (69.995%), seed 42, greedy decoding
 and `ignore_eos=true`. It measures 64 requests at C8 and 256 at C64, including

@@ -10,7 +10,8 @@ model_sources:
   - python/tokenspeed/runtime/models/minimax_m3.py
 runner:
   labels:
-    - amd-mi355-4gpu
+    # Use the existing 8-GPU pool; the server and collector below remain TP4.
+    - amd-mi355-8gpu
 env:
   CI: "true"
 install:
