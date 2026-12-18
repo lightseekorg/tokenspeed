@@ -482,12 +482,14 @@ no additional recency index over all entries is maintained.
 Duplicate scans expand only prefix-closed groups and reuse key storage across
 boundaries. Victim inspection reads non-owning snapshots, so merely ranking
 entries does not create temporary block owners.
-While visiting pinned Device copies first, the ordered scan retains borrowed
-snapshots of the unpinned entries it skips. If placement still needs them,
-it consumes those snapshots in the same order without traversing the index
-again. Both ownership classes are observed within the same unchanged plan.
-Admission and Host placement keep temporary lookup nodes in a memory
-resource scoped to the plan; Host placement also uses it for snapshots.
+The ordered scan skips pinned Host copies and visits held Device copies
+first. For each deferred copy it keeps only a borrowed key, the Device access
+epoch, and the Host location. If placement needs those copies, it consumes
+them in order without traversing the index again. Both passes observe the
+same ownership state within one plan.
+Host placement reserves snapshot space from each boundary's Host entry
+count. Flat tables track selected pages and locations within the plan.
+The victim list determines eviction order and the reverse restoration order.
 The returned plan owns its victim list and the arena holding the victims'
 members until the admission commits; no snapshot, lookup table or planner
 arena survives the call. Every later plan observes fresh ownership, access
@@ -1942,6 +1944,15 @@ Its responsibilities:
   order. A tail can resume only a prompt that shares its partial page.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
+  Host segment planning uses the same lower bound on removals as Device
+  admission. It rechecks capacity after enough removals to close the parent
+  shortfall, then checks each restoration. The eviction commit prefetches
+  location slots, entries, and removal data in stages. For pools that track
+  common entries, it reads paired copies directly from the index.
+  Acquiring a paired Host copy for write-back pins its boundary until the
+  last external reference is released, just like a Host lookup by key.
+  When a mutation callback can change the other tier, eviction counters
+  recheck peer residency after removal.
   The boundary tree counts each node's closed-group duplicates as entries
   arrive and leave; whether a page completes the Device prefix is read off
   the counts along its ancestors when a scan needs it, including gaps opened

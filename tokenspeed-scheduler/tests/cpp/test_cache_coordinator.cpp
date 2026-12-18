@@ -788,6 +788,26 @@ TEST(CacheCoordinatorTest, ClearDeviceCacheLeavesHostCacheUntouched) {
     EXPECT_EQ(flushed.host_resident, 1u) << "the Host tier still holds the page";
 }
 
+TEST(CacheCoordinatorTest, DeviceEvictionCountsTheHostCopyAfterTheMutationHook) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 4}};
+    auto coordinator = MakeCoordinator(specs, 4, device, false, &host, nullptr, nullptr, true, false, 0);
+    const auto hashes = ContentHashes({{1, 2, 3, 4}});
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{hashes[0]}};
+    CacheForGroup(coordinator, device, hashes[0], /*group_id=*/0);
+    const auto host_page = CacheForGroup(coordinator, host, hashes[0], /*group_id=*/0);
+    coordinator.Store().SetMutationSink([&](const CacheKey& removed, CacheMutation mutation) {
+        if (removed == key && mutation == CacheMutation::kRemoved) {
+            EXPECT_EQ(coordinator.Store().Groups()[0].Index().Evict(host, {host_page, 0}), key);
+        }
+    });
+    ASSERT_TRUE(coordinator.ClearDeviceCache());
+    EXPECT_EQ(coordinator.DeviceEvictions().flush.blocks, 1u);
+    EXPECT_EQ(coordinator.DeviceEvictions().flush.host_resident, 0u);
+    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 0);
+}
+
 TEST(CacheCoordinatorTest, ClearCacheRemovesDeviceAndHostEntries) {
     BlockPool device_pool(4, {1});
     BlockPool host_pool(4, {1});
@@ -10970,6 +10990,30 @@ TEST_F(HostKvDuplicateReclaimTest, ADeviceHeldCopyKeepsPriorityAmongUnheldCopies
     ExpectHostCheckpoints();
 }
 
+TEST_F(HostKvDuplicateReclaimTest, HeldAndDeferredDuplicatesShareAPlanAndRespectHostPins) {
+    PublishKvCopiesAndHostOnlyCheckpoints();
+    auto host_pin = coordinator_.Store().AcquireHostCachedBlock(Key(hashes_[0], 0));
+    const auto device_pin = coordinator_.GroupPrefixIndex(0).Find(pool_, Key(hashes_[2], 0));
+    ASSERT_TRUE(host_pin);
+    ASSERT_TRUE(device_pin);
+    HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
+
+    const auto batch = Allocate(std::array<std::uint32_t, 2>{0, 0});
+    ASSERT_EQ(batch.stats.allocated, 2u);
+    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[0], 0)));
+    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[1], 0)));
+    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[2], 0)));
+    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[3], 0)));
+    EXPECT_EQ(coordinator_.Evictor().HostEvictions().duplicate_kv.blocks, 2u);
+
+    host_pin.reset();
+    const auto next = Allocate(std::array<std::uint32_t, 1>{0});
+    ASSERT_EQ(next.stats.allocated, 1u);
+    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[0], 0)));
+    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[3], 0)));
+    ExpectHostCheckpoints();
+}
+
 TEST_F(HostKvDuplicateReclaimTest, OldStateCapacityCanBeReusedByKvInTheSharedPool) {
     const std::string old = CheckpointOnHost(100, {1, 2, 3}, /*device_keeps_checkpoint=*/false);
     PublishKvCopiesAndHostOnlyCheckpoints();
@@ -13025,6 +13069,18 @@ TEST(HostSegmentPlanWithoutStateTest, AWideForkPageBecomesAHostLeafOnceItsLastBr
     ASSERT_TRUE(c0_on_device && CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, 0, *c0_on_device));
     const std::vector<CacheBlockRef> held = host_pool.AcquireBlocks(0, host_pool.NumEmptyLcmBlocks());
     ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    // A segment larger than the entire fork must return every selected
+    // page, including the parent, before the next placement can use it.
+    const std::vector<std::uint32_t> oversized(kBranches + 2, 0);
+    const std::vector<std::int32_t> oversized_buckets(oversized.size(), 0);
+    const std::array whole{HostCache::HostSegmentRows{.first_row = 0, .past_end_row = oversized.size()}};
+    const auto rejected = coordinator.Host().AcquireHostSegments(oversized, oversized_buckets, whole);
+    EXPECT_EQ(rejected.stats.allocated, 0u);
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(c0, 0)));
+    for (const std::string& hash : branches) {
+        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(hash, 0)));
+    }
+
     const std::vector<std::uint32_t> groups(kBranches, 0);
     const std::vector<std::int32_t> buckets(kBranches, 0);
     const std::array segments{HostCache::HostSegmentRows{.first_row = 0, .past_end_row = kBranches}};

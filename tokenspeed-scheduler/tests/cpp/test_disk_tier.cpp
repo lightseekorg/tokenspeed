@@ -2779,6 +2779,53 @@ std::vector<CacheBlockRef> HoldFreeHost(DiskTierCache& cache) {
     }
 }
 
+TEST(DiskGdsTest, ReusingAHostPeerMustPinItUntilTheWriteBackReleasesIt) {
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/16, Limits(), /*host_parents=*/3);
+    ConfigureDiskGds(cache);
+    auto& coordinator = cache.coordinator;
+    const Prompt prompt(2, 405);
+    auto tables = cache.OnDevice(prompt);
+    coordinator.Free(tables);
+    const auto keys = cache.DeviceKeys(prompt);
+    ASSERT_EQ(keys.size(), 3u);
+    for (const auto& key : keys) {
+        auto block = coordinator.Host().AcquireHostBlock(key.group_id, 0);
+        ASSERT_TRUE(block);
+        coordinator.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+    CopyToDisk(cache, keys);
+    ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+    const auto& key = keys.front();
+    const auto& index = coordinator.Store().Groups()[key.group_id].Index();
+    const auto* node = coordinator.Store().Boundaries().Find(key.content_hash);
+    ASSERT_NE(node, nullptr);
+    const auto is_clean = [&]() { return coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target; };
+    ASSERT_TRUE(is_clean());
+    ASSERT_EQ(node->PinnedHostEntries(), 0);
+    const auto before = index.Inspect(cache.host, key);
+    ASSERT_TRUE(before);
+    ASSERT_FALSE(before->pinned);
+    const auto location = coordinator.Store().LocationOf(cache.device, key.group_id, key);
+    ASSERT_TRUE(location);
+    {
+        CacheEvictor::EvictedSegment segment;
+        ASSERT_TRUE(coordinator.Evictor().EvictCachedBlockAlone(
+            key.group_id, *location, &CacheEvictor::DeviceEvictionStats::admission, &segment));
+        ASSERT_EQ(segment.members.size(), 1u);
+        ASSERT_TRUE(segment.members.front().host_block);
+        const auto snapshot = index.Inspect(cache.host, key);
+        ASSERT_TRUE(snapshot);
+        EXPECT_TRUE(snapshot->pinned);
+        EXPECT_EQ(node->PinnedHostEntries(), 1);
+        EXPECT_FALSE(is_clean());
+    }
+    const auto after = index.Inspect(cache.host, key);
+    ASSERT_TRUE(after);
+    EXPECT_FALSE(after->pinned);
+    EXPECT_EQ(node->PinnedHostEntries(), 0);
+    EXPECT_TRUE(is_clean());
+}
+
 TEST(DiskGdsTest, CleaningGatesTheTipAndPreservesColdAncestorDependencies) {
     for (bool disk_tip : {false, true}) {
         SCOPED_TRACE(disk_tip);

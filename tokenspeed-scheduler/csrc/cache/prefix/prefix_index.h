@@ -320,6 +320,22 @@ public:
         explicit operator bool() const noexcept { return cache_index_ != nullptr; }
         const CacheKey& key() const { return entry().key; }
         CachedBlockMetadata metadata() const { return metadataOf(entry()); }
+        // Only a tracked pair can treat a missing common link as an absent copy.
+        bool TracksCommonEntries(const BlockPool& peer_pool) const {
+            checkMembership();
+            return cache_index_->common_peer.pool == &peer_pool;
+        }
+        bool HasCommonCopy(const BlockPool& pool) const {
+            return TracksCommonEntries(pool) && entry_->common_peer != nullptr;
+        }
+        // Acquires the paired common copy when it belongs to `pool`, or
+        // returns an empty CacheBlockRef otherwise. On success, the peer stays
+        // pinned (including Host boundary pin accounting) until the returned
+        // reference and any copies of it are released.
+        CacheBlockRef AcquireCommonCopy(const BlockPool& pool) const {
+            if (!HasCommonCopy(pool)) return {};
+            return entry().common_peer->block_ref;
+        }
         // The boundary-tree node the entry holds (TrackBoundaries), still
         // counting the entry; null in an index never bound.
         BoundaryTree::Node* boundary_node() const {
@@ -333,9 +349,12 @@ public:
         EvictableEntry(CacheEntries& cache_index, CacheEntryIterator entry)
             : cache_index_{&cache_index}, entry_{entry}, membership_{cache_index.membership} {}
 
-        const CacheEntry& entry() const {
+        void checkMembership() const {
             _assert(cache_index_ != nullptr, "an empty eviction handle has no entry");
             _assert(cache_index_->membership == membership_, "an eviction handle outlived a change to its tier");
+        }
+        const CacheEntry& entry() const {
+            checkMembership();
             return *entry_;
         }
 
@@ -358,10 +377,11 @@ public:
         _assert(&source_pool != &peer_pool, "common entries need distinct pools");
         CacheEntries& source = cacheEntries(source_pool);
         CacheEntries& peer = cacheEntries(peer_pool);
-        _assert(source.common_peer == nullptr && peer.common_peer == nullptr, "common pools are configured once");
-        source.common_peer = &peer;
+        _assert(source.common_peer.entries == nullptr && peer.common_peer.entries == nullptr,
+                "common pools are configured once");
+        source.common_peer = {.pool = &peer_pool, .entries = &peer};
         source.common_source = true;
-        peer.common_peer = &source;
+        peer.common_peer = {.pool = &source_pool, .entries = &source};
         for (auto it = source.entries.begin(); it != source.entries.end(); ++it) {
             linkCommonEntry(source, it);
         }
@@ -1354,7 +1374,8 @@ public:
         match.blocks.resize(probe.hits.size());
         CacheEntries* cache_index = findCacheEntries(pool);
         CacheEntries* refresh = refresh_pool ? findCacheEntries(*refresh_pool) : nullptr;
-        const bool paired = refresh && cache_index && cache_index->common_source && cache_index->common_peer == refresh;
+        const bool paired =
+            refresh && cache_index && cache_index->common_source && cache_index->common_peer.entries == refresh;
         for (std::size_t i = 0; i < probe.hits.size(); ++i) {
             if (probe.hits[i] == 0) {
                 continue;
@@ -1523,7 +1544,13 @@ private:
         // Ownership notifications restore them without changing their age.
         // Only the source keeps the order. Entries in both pools point at
         // each other while their keys coexist; erasing either unlinks them.
-        CacheEntries* common_peer{nullptr};
+        // Keep the pool identity once per tier so an eviction can check
+        // pairing without looking up the tier or reading the peer block.
+        struct CommonPeer {
+            const BlockPool* pool{nullptr};
+            CacheEntries* entries{nullptr};
+        };
+        CommonPeer common_peer;
         bool common_source{false};
         CacheEntries* disk_peer{nullptr};
         bool disk_source{false};
@@ -1546,10 +1573,10 @@ private:
     };
 
     void linkCommonEntry(CacheEntries& cache_index, CacheEntryIterator entry) {
-        if (cache_index.common_peer == nullptr) {
+        if (cache_index.common_peer.entries == nullptr) {
             return;
         }
-        CacheEntries& peer = *cache_index.common_peer;
+        CacheEntries& peer = *cache_index.common_peer.entries;
         const auto other = findEntry(peer, entry->key);
         if (other == peer.entries.end()) {
             return;

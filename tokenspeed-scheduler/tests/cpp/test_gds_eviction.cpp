@@ -949,6 +949,26 @@ TEST_F(GdsEviction, CancelledImportDropsItsMetadataWithoutChangingResidency) {
     EXPECT_EQ(tree.PrefixSegments(), 0u);
 }
 
+TEST_F(GdsWriteBack, EvictionCountsOnlyCopiesStillOnTheOtherTier) {
+    const Point point{8};
+    Publish(point);
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+    const CacheKey last{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    for (const auto& key : {first, last}) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, first));
+    const auto location = CacheCoordinatorTestAccess::DeviceLocationOf(cache, 0, last);
+    ASSERT_TRUE(location);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *location));
+    EXPECT_EQ(cache.DeviceEvictions().admission.host_resident, 1u);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, last));
+    EXPECT_EQ(cache.Evictor().HostEvictions().lru.blocks, 2u);
+    EXPECT_EQ(cache.Evictor().HostEvictions().lru.device_resident, 1u);
+}
+
 TEST_F(GdsWriteBack, HostSuffixChangesInvalidateAndRepairIndexedRoutes) {
     const Point point{32};
     Publish(point);
