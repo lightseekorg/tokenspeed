@@ -1089,6 +1089,10 @@ each server, including one a test starts itself, logs its startup phases (see
 `serving_startup.phases` and `.spans` cover the last attempt, like
 `command_results`.
 
+Each `manifest.json` row also carries the job's Slurm `submitted` and `started`
+timestamps and `queue_s`, the seconds between them (null for a job that never
+started). Packed tasks share their allocation's queue time.
+
 The manual `Slurm Dispatch` GitHub workflow runs on the organization runner
 with the `slurm-dispatch` label. That runner belongs on the Slurm coordinator
 and only needs GitHub runner prerequisites, this repository, Python/PyYAML, and

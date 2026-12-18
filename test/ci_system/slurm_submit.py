@@ -20,6 +20,7 @@ import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
@@ -991,6 +992,62 @@ def queued_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
     return states
 
 
+def slurm_queue_times(job_ids: list[str]) -> dict[str, dict[str, object]]:
+    """Return when each job was submitted and started, and its queue wait.
+
+    Times are Slurm's local timestamps. ``queue_s`` is None for a job that
+    never started, such as one cancelled while pending.
+    """
+    result = subprocess.run(
+        [
+            "sacct",
+            "-X",
+            "-n",
+            "-P",
+            "-j",
+            ",".join(job_ids),
+            "--format=JobIDRaw,Submit,Start",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    times: dict[str, dict[str, object]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split("|")
+        if len(fields) != 3 or fields[0] not in job_ids:
+            continue
+        job_id, submitted, started = fields
+        times[job_id] = {
+            "submitted": submitted,
+            "started": started,
+            "queue_s": slurm_seconds_between(submitted, started),
+        }
+    return times
+
+
+def slurm_seconds_between(earlier: str, later: str) -> int | None:
+    """Seconds between two sacct timestamps, or None if either is unset."""
+    try:
+        return int(
+            (
+                datetime.fromisoformat(later) - datetime.fromisoformat(earlier)
+            ).total_seconds()
+        )
+    except ValueError:
+        # sacct prints Unknown or None for a time that has not happened.
+        return None
+
+
+def with_queue_times(
+    states: dict[str, dict[str, str]], times: dict[str, dict[str, object]]
+) -> dict[str, dict[str, object]]:
+    """Add each job's queue times to its final state for the report."""
+    return {
+        job_id: {**state, **times.get(job_id, {})} for job_id, state in states.items()
+    }
+
+
 def read_task_result(directory: Path) -> tuple[dict, str] | None:
     try:
         result = json.loads((directory / "result.json").read_text())
@@ -1305,6 +1362,7 @@ def wait_all(
             if not pending or attempt == 30:
                 break
             time.sleep(2)
+        states = with_queue_times(states, slurm_queue_times(job_ids))
         report_ok = write_report(submissions, states, run_root, report_dir, source_pr)
         return (
             report_ok
