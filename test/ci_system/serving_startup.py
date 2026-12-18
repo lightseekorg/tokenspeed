@@ -231,6 +231,36 @@ def _span_process_key(span: Dict[str, Any], index: int) -> tuple[Any, ...]:
     return (span.get("source"), pid, rank, span.get("role"))
 
 
+def _span_process_keys(spans: List[Dict[str, Any]]) -> List[tuple[Any, ...]]:
+    """Return each span's process key, splitting processes that share one.
+
+    Nodes of a multi-node server log into one file, and processes doing the
+    same job (each node's launcher has ``rank=None``) can share a pid across
+    nodes. One process numbers its spans from a single counter and never
+    repeats a ``span_id``, so a repeated id under the same key and phase
+    starts another process.
+    """
+    span_ids: Dict[tuple[Any, ...], List[set[Any]]] = {}
+    keys: List[tuple[Any, ...]] = []
+    for index, span in enumerate(spans):
+        key = _span_process_key(span, index)
+        processes = span_ids.setdefault((span["phase"], key), [])
+        span_id = span.get("span_id")
+        process = next(
+            (
+                number
+                for number, ids in enumerate(processes)
+                if span_id is None or span_id not in ids
+            ),
+            len(processes),
+        )
+        if process == len(processes):
+            processes.append(set())
+        processes[process].add(span_id)
+        keys.append((*key, process))
+    return keys
+
+
 def _span_identity(span: Dict[str, Any]) -> tuple[Any, ...] | None:
     """Identify one emitted span so tailed log copies are not counted twice."""
     if span["pid"] is None or span["span_id"] is None or span["wall_time_ns"] is None:
@@ -264,7 +294,8 @@ def summarize_startup_phases(
     summary: Dict[str, Dict[str, Any]] = {}
     process_durations: Dict[str, Dict[tuple[Any, ...], float]] = {}
     process_jit_s: Dict[str, Dict[tuple[Any, ...], float]] = {}
-    for index, span in enumerate(spans):
+    spans = list(spans)
+    for span, proc_key in zip(spans, _span_process_keys(spans)):
         phase = span["phase"]
         entry = summary.setdefault(
             phase,
@@ -277,7 +308,6 @@ def summarize_startup_phases(
                 "max_jit_compile_s": None,
             },
         )
-        proc_key = _span_process_key(span, index)
         duration_s = float(span["duration_s"])
         entry["spans"] += 1
         entry["errors"] += span["status"] == "error"
@@ -313,6 +343,8 @@ def _referenced_artifact_logs(
     base_dir = artifacts_dir.parent
     paths: List[Path] = []
     for match in _LOG_REF.finditer(text):
+        # A torn read of a log under write can return NUL bytes, which
+        # resolve() rejects with ValueError.
         try:
             candidate = (base_dir / match.group(1)).resolve()
             if (
@@ -321,7 +353,7 @@ def _referenced_artifact_logs(
                 or not candidate.is_file()
             ):
                 continue
-        except OSError:
+        except (OSError, ValueError):
             continue
         seen_files.add(candidate)
         paths.append(candidate)

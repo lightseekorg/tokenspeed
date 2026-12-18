@@ -239,6 +239,39 @@ def test_summary_sums_repeated_spans_per_process_before_taking_max():
     assert summary["weights.target"]["total_duration_s"] == 65.0
 
 
+def test_summary_takes_slowest_node_when_launchers_share_a_pid():
+    # Every node of a multi-node server runs a launcher with rank=None and
+    # the same span ids; container pids can coincide across nodes.
+    log = "\n".join(
+        startup_line(
+            f"{node}: ",
+            **{
+                **end_record(
+                    "launcher.ranks",
+                    0,
+                    duration_s,
+                    span_id=1,
+                    pid=42,
+                    role="launcher",
+                    jit_compile_s=jit_compile_s,
+                ),
+                "rank": None,
+            },
+        )
+        for node, duration_s, jit_compile_s in [
+            (0, 300.0, 1.0),
+            (1, 305.0, 2.0),
+            (2, 310.0, 3.0),
+        ]
+    )
+
+    summary = summarize_startup_phases(parse_startup_spans(log, "server.log"))
+
+    assert summary["launcher.ranks"]["max_duration_s"] == 310.0
+    assert summary["launcher.ranks"]["total_duration_s"] == 915.0
+    assert summary["launcher.ranks"]["max_jit_compile_s"] == 3.0
+
+
 def test_collect_reads_disaggregated_role_logs_and_deduplicates_tailed_spans(tmp_path):
     artifacts = tmp_path / ".ci-artifacts"
     role_dir = artifacts / "epd-qwen35-122b-1e1p2d"
@@ -308,3 +341,19 @@ def test_task_timer_records_failed_and_ready_waits_and_command_intervals(tmp_pat
     assert command_result["started_at"] >= fields["started_at"]
     assert fields["duration_s"] >= command_result["duration_s"] >= 0
     assert fields["serving_startup"]["phases"]["kv.build"]["max_duration_s"] == 1.5
+
+
+def test_collect_skips_announced_log_paths_with_nul_bytes(tmp_path):
+    # A torn read of a log under write can return unwritten bytes as NULs.
+    artifacts = tmp_path / ".ci-artifacts"
+    artifacts.mkdir()
+    output = "\n".join(
+        [
+            "prefill log=.ci-art\x00\x00ifacts/prefill.log",
+            startup_line("", **end_record("kv.build", 0, 2.0, span_id=5)),
+        ]
+    )
+
+    spans = collect_startup_spans(None, [{"output": output}], artifacts_dir=artifacts)
+
+    assert [span["phase"] for span in spans] == ["kv.build"]
