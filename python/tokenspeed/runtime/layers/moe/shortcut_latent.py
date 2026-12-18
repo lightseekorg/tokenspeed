@@ -109,7 +109,8 @@ class ShortcutLatentMoE(nn.Module):
             (3.16).
         router_bias_space: Explicit bias space (no default): ``"logit"`` for
             Flash, ``"score"`` for Nano.
-        use_load_balancing_bias: Whether the router carries ``router_biases``.
+        use_load_balancing_bias: The checkpoint's flag for ``router_biases``;
+            must be True (both NemoChonk checkpoints set it), see ``__init__``.
         clamp_scale: Positive tanh soft-clamp scale for clamped-ReLU^2 (16.0).
         rms_norm_eps: Epsilon for ``routed_expert_norm`` (1e-5).
         layer_index: Decoder layer index for MoE layer bookkeeping.
@@ -172,6 +173,14 @@ class ShortcutLatentMoE(nn.Module):
                 "router_bias_space must be 'logit' or 'score', got "
                 f"{router_bias_space!r}"
             )
+        if not use_load_balancing_bias:
+            # Without a correction bias, select_experts leaves the sigmoid
+            # top-k path and weights routes with renormalized softmax.
+            raise NotImplementedError(
+                "ShortcutLatentMoE requires router_biases "
+                "(use_load_balancing_bias=True): the sigmoid top-k route needs "
+                "a correction bias"
+            )
         if shared_intermediate_size < 0:
             raise ValueError(
                 f"shared_intermediate_size must be >= 0, got {shared_intermediate_size}"
@@ -205,14 +214,10 @@ class ShortcutLatentMoE(nn.Module):
             quant_config=None,
             prefix=add_prefix("gate", prefix),
         )
-        self.router_biases: nn.Parameter | None
-        if use_load_balancing_bias:
-            self.router_biases = nn.Parameter(
-                torch.zeros(num_experts, dtype=torch.float32),
-                requires_grad=False,
-            )
-        else:
-            self.register_parameter("router_biases", None)
+        self.router_biases = nn.Parameter(
+            torch.zeros(num_experts, dtype=torch.float32),
+            requires_grad=False,
+        )
 
         self.routed_expert_down_proj = ReplicatedLinear(
             hidden_size,
@@ -313,7 +318,7 @@ class ShortcutLatentMoE(nn.Module):
         )
 
     def _compute_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Compute FP32 router logits matching ``GateLinear(force_fp32_compute=True)``."""
+        """Cast activations and the gate weight to FP32 so the router GEMM runs in FP32."""
         return F.linear(hidden_states.float(), self.gate.weight.float())
 
     def forward_routed(
