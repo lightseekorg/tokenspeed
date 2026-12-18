@@ -406,3 +406,58 @@ def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix
     expected_counts[1, [20, 21]] = 1
     expected_counts[2, [30, 31, 32]] = 1
     assert torch.equal(backend._counts.cpu(), expected_counts)
+
+
+def test_paged_attention_backend_capture_forwards_packed_kwargs():
+    from tokenspeed.runtime.layers.attention.backends.paged.base import (
+        PagedAttentionBackend,
+    )
+
+    class DummyPagedLeaf(PagedAttentionBackend):
+        def __init__(self):
+            self.calls = []
+
+        def init_forward_metadata(self, *args, **kwargs):
+            pass
+
+        def forward_extend(self, *args, **kwargs):
+            pass
+
+        def forward_decode(self, *args, **kwargs):
+            pass
+
+        def refresh_decode_metadata(
+            self,
+            bs,
+            actual_bs,
+            seq_lens,
+            page_table,
+            *,
+            for_graph_replay,
+            verify_layout=None,
+            decode_query_indptr=None,
+        ):
+            self.calls.append(
+                (
+                    bs,
+                    actual_bs,
+                    for_graph_replay,
+                    verify_layout,
+                    decode_query_indptr,
+                )
+            )
+
+    leaf = DummyPagedLeaf()
+    seq_lens = torch.tensor([16, 20], dtype=torch.int32)
+    page_table = torch.zeros((2, 4), dtype=torch.int32)
+    layout = object()
+    indptr = torch.tensor([0, 3, 5], dtype=torch.int32)
+
+    leaf.init_forward_metadata_capture_cuda_graph(
+        2,
+        seq_lens,
+        page_table,
+        verify_layout=layout,
+        decode_query_indptr=indptr,
+    )
+    assert leaf.calls == [(2, 0, True, layout, indptr)]
