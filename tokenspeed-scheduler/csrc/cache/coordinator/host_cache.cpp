@@ -527,7 +527,7 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             _assert(static_cast<bool>(member.host_block), "a placed segment carries a Host block for every member");
             CacheHostBlock(member.host_block, member.key, member.metadata);
             node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
-            published.push_back(HostPublication{.key = member.key, .block = member.host_block});
+            published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});
         } else if (placed_on_host && member.host_block &&
                    store_.Groups()[member.key.group_id].Index().Contains(*store_.HostPool(),
                                                                          member.host_block->Location())) {
@@ -536,7 +536,10 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             const CacheBlockLocation location = member.host_block->Location();
             member.host_block.reset();
             evictor_.EvictHostCachedBlock(member.key.group_id, location, &CacheEvictor::HostEvictionStats::dead_entry);
+        } else {
+            member.host_block.reset();
         }
+        member.preservation_holds.reset();
         // The node may leave here; it is not read below.
         member.pending.reset();
         // What was not published is judged again by the next collection.
@@ -544,6 +547,10 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             store_.Boundaries().QueueDeadCandidate(hash);
         }
     }
+    // Parameter destruction timing is ABI-defined (under the Itanium ABI, the
+    // caller destroys by-value parameters at the end of the full-expression),
+    // so clear members explicitly to guarantee all holds drop before returning.
+    segment.members.clear();
     return published;
 }
 
