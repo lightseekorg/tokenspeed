@@ -275,9 +275,12 @@ impl Control {
     pub fn has_work(&self) -> bool {
         self.len() != 0
             || !self.pending_releases.holders.is_empty()
-            || !self.votes.is_empty()
+            || self.has_pending_votes()
             || !self.proposals.is_empty()
             || self.ch.as_ref().is_some_and(|c| !c.inbox.lock().is_empty())
+    }
+    pub fn has_pending_votes(&self) -> bool {
+        !self.votes.is_empty()
     }
     pub fn len(&self) -> usize {
         self.attempts.len() + self.offers.active_count()

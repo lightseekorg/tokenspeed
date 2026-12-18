@@ -2515,6 +2515,10 @@ later. The protocol delivers an explicit miss for unanswered and suppressed
 lookups. This keeps the scheduler from expiring a request while a timely reply
 awaits replica agreement.
 
+After forwarding any scheduler feedback, a leader with a local vote wakes
+itself for the next progress pass. This skips one polling delay. Members
+still need to agree on a window before the vote can be processed.
+
 For a timely offer that extends the local prefix, the reader reports the lease,
 token boundary and encoded offer to the scheduler. The offer records each
 source page's tier so the reader can pin the same pages when Host destinations
