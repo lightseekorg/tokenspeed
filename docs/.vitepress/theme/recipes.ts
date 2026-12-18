@@ -741,6 +741,97 @@ const museSparkAmdEnv = ["DEBUG_HIP_FORCE_GRAPH_QUEUES=1", "DEBUG_HIP_GRAPH_BATC
 const museSparkSchedulerNote =
   "The prefill interval flags need a tokenspeed-scheduler release that includes them.";
 
+// Beam on NVIDIA: one TP8 replica, either in one 8-GPU node or over two 4-GPU
+// trays, which take one command each with the distributed-launch flags.
+const beamNvidiaTrays: Variant = {
+  id: "nvidia",
+  platforms: ["gb200", "gb300"],
+  topology: "2 {tray} trays × 4 GPUs",
+  weights: "BF16, FP8, or NVFP4",
+  nodes: 2,
+  bin: "ts serve",
+  model: "<beam-checkpoint-dir>",
+  modelFlag: true,
+  args: [
+    "--nnodes 2",
+    "--node-rank 0",
+    "--nprocs-per-node 4",
+    "--world-size 8",
+    "--dist-init-addr <node0-host>:29000",
+    "--tensor-parallel-size 8",
+    "--dtype bfloat16",
+    "--max-model-len 1048576",
+    "--grammar-backend xgrammar",
+    "--enable-mixed-batch",
+    "--prefill-graph-max-tokens 8192",
+    "--speculative-algorithm DFLASH",
+    "--speculative-draft-model-path <drafter-checkpoint-dir>",
+    "--drafter-attention-backend trtllm",
+    "--served-model-name reflection/Beam-1.0-501B-A23B-NVFP4",
+    "--host 0.0.0.0",
+    "--port 8000"
+  ],
+  options: [
+    speculativeOff(
+      [
+        "--speculative-algorithm",
+        "--speculative-draft-model-path",
+        "--drafter-attention-backend"
+      ],
+      "Without the drafter, the default batch limit is 160 requests instead of 80."
+    ),
+    {
+      id: "batch",
+      label: "512-request batches",
+      help: "Raises the batch limit and the captured decode graphs together.",
+      default: "off",
+      on: {
+        set: [
+          "--max-num-seqs 512",
+          "--max-cudagraph-capture-size 512",
+          "--cudagraph-capture-sizes 1 8 32 64 128 160 256 384 512"
+        ]
+      }
+    },
+    {
+      id: "firststart",
+      label: "First start on this machine",
+      help: "Kernel tuning takes 30 to 45 minutes on a fresh machine.",
+      default: "off",
+      on: { set: ["--engine-startup-timeout 5400"] }
+    }
+  ],
+  verify: "curl --fail http://<node0-host>:8000/readiness",
+  notes: [
+    "Validated on GB200. The attention and MoE defaults also apply on GB300.",
+    "Use target revision f40a3a29 (BF16), 21052137 (FP8), or 81a5ab6b (NVFP4), and drafter reflection/Beam-1.0-501B-A23B-DFlash2 at 8d26c952.",
+    "Don't set --reasoning-parser or --tool-call-parser."
+  ]
+};
+
+const beamMultiNodeFlags = [
+  "--nnodes",
+  "--node-rank",
+  "--nprocs-per-node",
+  "--world-size",
+  "--dist-init-addr"
+];
+
+const beamNvidiaNode: Variant = {
+  ...beamNvidiaTrays,
+  id: "nvidia-node",
+  topology: "1 {node} node × 8 GPUs",
+  nodes: undefined,
+  args: beamNvidiaTrays.args.filter(
+    (line) => !beamMultiNodeFlags.includes(line.split(" ")[0])
+  ),
+  verify: readiness,
+  notes: [
+    "Not validated on one node: the recipe's measurements are on two GB200 trays.",
+    ...beamNvidiaTrays.notes!.slice(1)
+  ]
+};
+
 export const recipes: Recipe[] = [
   {
     id: "deepseek-v4-1-flash",
@@ -1981,71 +2072,8 @@ export const recipes: Recipe[] = [
     name: "Beam",
     page: "beam",
     variants: [
-      {
-        id: "nvidia",
-        platforms: ["gb200", "gb300"],
-        topology: "2 {tray} trays × 4 GPUs",
-        weights: "BF16, FP8, or NVFP4",
-        nodes: 2,
-        bin: "ts serve",
-        model: "<beam-checkpoint-dir>",
-        modelFlag: true,
-        args: [
-          "--nnodes 2",
-          "--node-rank 0",
-          "--nprocs-per-node 4",
-          "--world-size 8",
-          "--dist-init-addr <node0-host>:29000",
-          "--tensor-parallel-size 8",
-          "--dtype bfloat16",
-          "--max-model-len 1048576",
-          "--grammar-backend xgrammar",
-          "--enable-mixed-batch",
-          "--prefill-graph-max-tokens 8192",
-          "--speculative-algorithm DFLASH",
-          "--speculative-draft-model-path <drafter-checkpoint-dir>",
-          "--drafter-attention-backend trtllm",
-          "--served-model-name reflection/Beam-1.0-501B-A23B-NVFP4",
-          "--host 0.0.0.0",
-          "--port 8000"
-        ],
-        options: [
-          speculativeOff(
-            [
-              "--speculative-algorithm",
-              "--speculative-draft-model-path",
-              "--drafter-attention-backend"
-            ],
-            "Without the drafter, the default batch limit is 160 requests instead of 80."
-          ),
-          {
-            id: "batch",
-            label: "512-request batches",
-            help: "Raises the batch limit and the captured decode graphs together.",
-            default: "off",
-            on: {
-              set: [
-                "--max-num-seqs 512",
-                "--max-cudagraph-capture-size 512",
-                "--cudagraph-capture-sizes 1 8 32 64 128 160 256 384 512"
-              ]
-            }
-          },
-          {
-            id: "firststart",
-            label: "First start on this machine",
-            help: "Kernel tuning takes 30 to 45 minutes on a fresh machine.",
-            default: "off",
-            on: { set: ["--engine-startup-timeout 5400"] }
-          }
-        ],
-        verify: "curl --fail http://<node0-host>:8000/readiness",
-        notes: [
-          "Validated on GB200. The attention and MoE defaults also apply on GB300.",
-          "Use target revision f40a3a29 (BF16), 21052137 (FP8), or 81a5ab6b (NVFP4), and drafter reflection/Beam-1.0-501B-A23B-DFlash2 at 8d26c952.",
-          "Don't set --reasoning-parser or --tool-call-parser."
-        ]
-      },
+      beamNvidiaTrays,
+      beamNvidiaNode,
       {
         id: "amd",
         platforms: ["mi355x"],
