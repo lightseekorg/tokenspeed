@@ -22,10 +22,9 @@ Before you start, prepare the following resources:
 
 - A TokenSpeed environment with the `ts` command available. For installation
   instructions, see [Getting started](../guides/getting-started.md).
-- On NVIDIA, four GPUs of one supported platform and access to the
-  `Qwen/Qwen3.8-Flash-Next-FP8` checkpoint. For the GB300 and B300 agentic
-  configuration, one GPU per replica and access to the
-  `nvidia/Qwen3.8-Flash-Next-NVFP4` checkpoint.
+- On NVIDIA GB200, B200, or Vera Rubin, four GPUs and access to the
+  `Qwen/Qwen3.8-Flash-Next-FP8` checkpoint. On GB300 and B300, one GPU per
+  replica and access to the `nvidia/Qwen3.8-Flash-Next-NVFP4` checkpoint.
 - On AMD, one MI350X/MI355X (gfx950) GPU per replica and access to the
   `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` checkpoint.
 
@@ -37,8 +36,8 @@ Select your hardware, a configuration, and the features you need.
 
 ## Start on NVIDIA
 
-The NVIDIA command starts the FP8 checkpoint with tensor parallelism across
-four GPUs and three MTP speculative steps.
+On GB200, B200, and Vera Rubin, the NVIDIA command starts the FP8 checkpoint
+with tensor parallelism across four GPUs and three MTP speculative steps.
 
 ### Serve agentic traffic on GB300 and B300
 

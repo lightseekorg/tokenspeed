@@ -7,7 +7,7 @@ decoding, and Engram table configuration for your deployment.
 
 - Install a TokenSpeed build with DeepSeek-V4.1 (`deepseek_v41`) support and
   get access to the `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint.
-- Provide eight GPUs of one supported platform for the baseline
+- On GB300, B300, or MI355X, provide eight GPUs for the baseline
   `--tensor-parallel-size 8` command, or adjust the parallel layout for your
   hardware.
 - The [GB200 agentic configurations](#serve-agentic-traffic-on-gb200) serve

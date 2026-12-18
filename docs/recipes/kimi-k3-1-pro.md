@@ -135,9 +135,30 @@ For 32 to 64 concurrent sessions, DSpark drafts 6 tokens per step; for 8, the
   speculative sampling and block verification.
 - `MC_MAX_MR_SIZE=4294967296` sets Mooncake's largest memory region.
 
-InferenceX also benchmarks a GB300 configuration that shares expert weights
-over 16 prefill GPUs and uses a host KV cache shared across trays; the builder
-does not include it.
+### Serve with DWDP16 prefill and DEP16 decode on GB300
+
+The **DSpark draft, PD with DWDP16 prefill** configuration follows the
+InferenceX Kimi K3.1 Pro GB300 DWDP16 + DEP16 recipe in the same directory.
+One prefill engine and one decode engine each span four trays (16 GPUs), and
+the gateway registers one `--prefill` and one `--decode` URL:
+
+- The prefill engine runs attention DP16 and shares the expert and dense
+  weights over its 16 GPUs (`--moe-weight-sharing-size 16`,
+  `--dense-weight-sharing-size 16`; see
+  [Store expert weights across prefill workers](../serving/parallelism/expert-weight-sharing.md)).
+  Its KV pages go to a Host L2 pool shared across trays
+  (`--shared-l2-config`) instead of a per-GPU Host KV cache.
+- The decode engine runs attention DP16 with EP16 on the `mega_moe` MoE
+  backend and captures a decode graph for each batch of 1 to 40 requests.
+- The prefill engine projects QKV, attention output, and the shared expert at
+  TP1, the decode engine at TP4 (`TOKENSPEED_KIMI_K3_*_TP_SIZE`).
+
+Before you start the prefill engine, set up the shared L2 pool: start its
+owner and a provider on each tray as
+[Shared L2 pool](../configuration/cache-tiers.md#owner-and-provider-services)
+describes, and replace `<l2-owner-host>` in `--shared-l2-config` with the
+owner's address. The RDMA devices in the configuration are those of each local
+GPU on a GB300 tray; replace them with your trays' devices.
 
 ## Serve on AMD GPUs
 

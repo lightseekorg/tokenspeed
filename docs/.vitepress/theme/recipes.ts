@@ -861,14 +861,14 @@ const pdMultiTray = (trays: number) => [
   "--dist-init-addr <engine-first-tray>:<port>"
 ];
 
-const pdRole = (decode: Effect, gateway: Effect = {}): Option => ({
+const pdRole = (decode: Effect, gateway: Effect = {}, prefill: Effect = {}): Option => ({
   id: "role",
   label: "Role",
   help: "Start the gateway first, then every prefill and decode engine.",
   default: "gateway",
   choices: [
     { id: "gateway", label: "1. Gateway", ...gateway },
-    { id: "prefill", label: "2. Prefill engine" },
+    { id: "prefill", label: "2. Prefill engine", ...prefill },
     { id: "decode", label: "3. Decode engine", ...decode }
   ]
 });
@@ -1167,7 +1167,8 @@ const dsv41FlashPd: Variant = {
   ]
 };
 
-const kimiK31GatewayGb300 = pdGateway("moonshotai/Kimi-K3.1-Pro", 1, 3, [
+const kimiK31GatewayGb300 = (decodeEngines: number) =>
+  pdGateway("moonshotai/Kimi-K3.1-Pro", 1, decodeEngines, [
     "--reasoning-parser kimi_k3",
     "--tool-call-parser kimi_k3",
     "--dp-aware",
@@ -1277,7 +1278,7 @@ const kimiK31Gb300Pd: Variant = {
         "--speculative-rejection-sample-method block",
         "--disaggregation-mode decode"
       ]
-    }, { command: kimiK31GatewayGb300 }),
+    }, { command: kimiK31GatewayGb300(3) }),
     agenticConcurrency("32-64", [
       { id: "8", label: "8", set: draftSteps(7) },
       { id: "32-64", label: "32-64" }
@@ -1285,6 +1286,129 @@ const kimiK31Gb300Pd: Variant = {
   ],
   verify: readiness,
   notes: pdNotes
+};
+
+const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
+  "--served-model-name kimi-k3.1",
+  "--trust-remote-code",
+  "--language-model-only",
+  "--attn-tp-size 1",
+  "--data-parallel-size 16",
+  "--moe-tp-size 1",
+  "--all2all-backend none",
+  "--kv-cache-dtype fp8",
+  "--mamba-ssm-dtype float32",
+  "--dsa-index-k-format mxfp4",
+  "--indexer-logits-dtype bfloat16",
+  "--max-model-len 1048576",
+  "--disable-prefill-graph",
+  "--disable-kvstore",
+  "--checkpoint-retention-leaf-distance 1",
+  `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:${mode === "prefill" ? 20300 : 20400}"}'`,
+  "--drafter-attention-backend mha",
+  "--speculative-algorithm DSPARK",
+  "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
+  ...draftSteps(5),
+  "--speculative-eagle-topk 1",
+  "--sampling-backend flashinfer",
+  ...pdEngine(mode),
+  ...pdMultiTray(4)
+];
+
+// The shared Host L2 pool of the DWDP16 prefill engine: its owner address and
+// each local GPU's RDMA devices.
+const kimiK31SharedL2Config = JSON.stringify({
+  owner_address: "tcp://<l2-owner-host>:47100",
+  device_names: Array(4).fill("mlx5_0,mlx5_1"),
+  request_timeout_ms: 30000,
+  join_timeout_s: 1800,
+  read_workers: 16,
+  write_workers: 8,
+  scheduler: { max_writes_in_flight: 16, max_keys_per_write: 1024 }
+});
+
+const kimiK31Gb300DwdpDecode = [
+  ...kimiK31Gb300DwdpArgs("decode"),
+  "--moe-backend mega_moe",
+  "--ep-size 16",
+  "--lm-head-tp-size 4",
+  "--max-num-seqs 640",
+  "--gpu-memory-utilization 0.945",
+  "--chunked-prefill-size 4096",
+  "--max-prefill-tokens 4096",
+  `--cudagraph-capture-sizes ${upTo(40).join(" ")}`,
+  "--disaggregation-decode-extra-slots 4",
+  "--retraction-snapshot-host-gb 20",
+  "--checkpoint-retention-requests 640",
+  "--enable-speculative-sampling",
+  "--speculative-rejection-sample-method block"
+];
+
+const flagOf = (line: string) => line.split(" ")[0];
+
+const kimiK31Gb300DwdpPrefill = [
+  ...kimiK31Gb300DwdpArgs("prefill"),
+  "--moe-backend flashinfer_cutedsl",
+  "--ep-size 1",
+  "--moe-weight-sharing-size 16",
+  "--dense-weight-sharing-size 16",
+  "--max-num-seqs 512",
+  "--gpu-memory-utilization 0.9",
+  "--chunked-prefill-size 32768",
+  "--max-prefill-tokens 32768",
+  "--prefill-chunk-yield-tokens 8192",
+  "--deepseek-v4-indexer-prefill-max-logits-mb 2048",
+  "--enforce-eager",
+  "--disable-overlap-schedule",
+  "--disable-autotune",
+  "--disaggregation-decode-allocation-policy deferred",
+  "--checkpoint-retention-requests 512",
+  `--shared-l2-config '${kimiK31SharedL2Config}'`
+];
+
+const kimiK31Gb300TpEnv = (tp: number) => [
+  `TOKENSPEED_KIMI_K3_QKV_PROJ_TP_SIZE=${tp}`,
+  `TOKENSPEED_KIMI_K3_O_PROJ_TP_SIZE=${tp}`,
+  `TOKENSPEED_KIMI_K3_SHARED_EXPERT_TP_SIZE=${tp}`
+];
+
+// DWDP16 prefill and DEP16 decode on GB300: one prefill engine shares expert
+// and dense weights over its 16 GPUs and reads KV from a shared Host L2 pool;
+// one decode engine runs attention DP16 with EP16. Each spans four trays.
+const kimiK31Gb300Dwdp: Variant = {
+  id: "gb300-pd-dwdp",
+  platforms: ["gb300"],
+  topology: "8 {tray} trays × 4 GPUs",
+  weights: "DSpark draft, PD with DWDP16 prefill",
+  bin: "ts serve --headless",
+  env: [
+    "MC_MAX_MR_SIZE=4294967296",
+    ...pdTimeoutEnv,
+    "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_PREFILL=flashinfer_prims_dsa_prefill",
+    "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_DECODE=flashinfer_prims_dsa_decode"
+  ],
+  setup: ["pip install flash-linear-attention"],
+  model: "moonshotai/Kimi-K3.1-Pro",
+  modelFlag: true,
+  args: kimiK31Gb300DwdpPrefill,
+  options: [
+    pdRole(
+      {
+        env: kimiK31Gb300TpEnv(4),
+        remove: kimiK31Gb300DwdpPrefill
+          .map(flagOf)
+          .filter((flag) => !kimiK31Gb300DwdpDecode.map(flagOf).includes(flag)),
+        set: kimiK31Gb300DwdpDecode
+      },
+      { command: kimiK31GatewayGb300(1) },
+      { env: kimiK31Gb300TpEnv(1) }
+    )
+  ],
+  verify: readiness,
+  notes: [
+    ...pdNotes,
+    "Start the shared Host L2 owner and providers before the prefill engine, as Shared L2 pool in KV cache tiers describes, and replace <l2-owner-host> with the owner's address."
+  ]
 };
 
 export const recipes: Recipe[] = [
@@ -1296,7 +1420,7 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "tp8",
-        platforms: ["gb200", "gb300", "mi355x"],
+        platforms: ["gb300", "mi355x"],
         topology: "1 {node} node × 8 GPUs",
         weights: "MXFP4 MoE",
         bin: "ts serve",
@@ -1702,6 +1826,7 @@ export const recipes: Recipe[] = [
         verify: readiness
       },
       kimiK31Gb300Pd,
+      kimiK31Gb300Dwdp,
       kimiK31Amd(false),
       kimiK31Amd(true),
       kimiK31AmdPd
@@ -2061,7 +2186,7 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        platforms: ["gb200", "gb300", "vera-rubin"],
+        platforms: ["gb200", "vera-rubin"],
         topology: "4 GPUs",
         weights: "FP8",
         bin: "ts serve",
