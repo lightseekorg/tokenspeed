@@ -197,8 +197,8 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
     its own sharded arm) on AMD GPUs, and on NVIDIA GPUs whose sparse prefill
     core declares ``row_shard`` (:func:`_dsa_prefill_core_shards_rows`), where
     the arm splits the rows over the group
-    (:func:`dsa_kvp_history_rows_sharded`); other NVIDIA cores and the Ascend
-    leaf keep their KVP prefill. A bitwise envelope keeps the sharded arm too:
+    (:func:`dsa_kvp_history_rows_sharded`). Selective top-k also needs
+    gathered keys when the core attends with local heads. A bitwise envelope keeps the sharded arm too:
     this one attends each row in one pass where the sharded arm merges
     per-owner partials, so it rounds differently."""
     if config.qcp_size > 1 or config.kvp_size == 1:
@@ -210,7 +210,10 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
     platform = current_platform()
     if platform.is_amd:
         return True
-    return platform.is_nvidia and _dsa_prefill_core_shards_rows(config)
+    return platform.is_nvidia and (
+        global_server_args_dict["enable_prefill_throwaway"]
+        or _dsa_prefill_core_shards_rows(config)
+    )
 
 
 def dsa_kvp_history_rows_sharded(config: AttnConfig) -> bool:
@@ -279,18 +282,24 @@ def dsa_padded_prefill_replay(
     The model declares the contract (``dsa_padded_prefill_replay``: every DSA
     operation sits in one eager break that narrows a padded replay to its live
     rows). The target admits it without pipeline stages, on the PD prefill role
-    with layerwise KV transfer off (its step counter turns the inline KDA route
-    off), and on the aggregated role, where a mixed round's decode rows ride in
-    the narrowed break with the extend's. ``--disable-prefill-graph`` turns it
-    off, and so does ``--enable-memory-saver``: a breakable prefill graph's
-    private pool is captured segment by segment outside the saver's
-    ``cuda_graph`` region, so releasing GPU memory could not return it. A
-    draft replays no padded prefill graph of its own; under the same launch
-    it admits the target's where the drafter runs its DSA layers only eagerly
-    in extend rounds (``dsa_draft_extend_eager``).
+    with layerwise KV transfer off, or on under
+    ``--enable-layerwise-prefill-graph`` (the transfer's step counter turns the
+    inline KDA route off, so a replay takes the ordinary route, whose eager
+    breaks tick the counter for every layer), and on the aggregated role, where
+    a mixed round's decode rows ride in the narrowed break with the extend's.
+    ``--disable-prefill-graph`` turns it off, and so does
+    ``--enable-memory-saver``: a breakable prefill graph's private pool is
+    captured segment by segment outside the saver's ``cuda_graph`` region, so
+    releasing GPU memory could not return it. A draft replays no padded
+    prefill graph of its own; under the same launch it admits the target's
+    where the drafter runs its DSA layers only eagerly in extend rounds
+    (``dsa_draft_extend_eager``).
     """
     if server_args.disaggregation_mode == "prefill":
-        role_admits = server_args.disaggregation_layerwise_interval <= 0
+        role_admits = (
+            not server_args.streams_kv_layerwise
+            or server_args.enable_layerwise_prefill_graph
+        )
     elif server_args.disaggregation_mode == "null":
         role_admits = True
     else:

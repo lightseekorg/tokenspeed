@@ -337,6 +337,26 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
             tokenspeed_scheduler_core
             GTest::gtest
     )
+
+    add_executable(tokenspeed_scheduler_host_stats_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_host_stats.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_host_stats_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+
+    add_executable(tokenspeed_scheduler_waiting_queue_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_waiting_queue.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_waiting_queue_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
 endif()
 
 # Warnings for the scheduler's own targets only: GoogleTest and nanobind build

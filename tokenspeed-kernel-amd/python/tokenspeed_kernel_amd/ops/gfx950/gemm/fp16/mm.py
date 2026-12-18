@@ -309,6 +309,52 @@ def _mfma_lds_shared_layout_b(dot_layout_b, block_n: int, block_k: int, dtype):
     return _mfma_lds_manual_shared_layout_b(block_n, block_k)
 
 
+@gluon.constexpr_function
+def _mfma_lds_operand_layout(dot_layout, shape, dtype):
+    """Padded LDS layout of a K-contiguous 16-bit MFMA operand tile, ``[BM, BK]``
+    for A or ``[BK, BN]`` for B: the CDNA4 built-in with its row order, which
+    keeps the 16 rows one ``ds_read_b128`` serves on distinct banks. Shapes
+    without one keep rows in order (``_mfma_lds_manual_shared_layout_*``).
+    Fill it with ``_mfma_lds_copy_layout`` copies."""
+    layout = gl.amd.cdna4.compute_efficient_padded_shared_layout(
+        dot_layout, shape, dtype, is_k_contig=True
+    )
+    if layout is not None:
+        return layout
+    if dot_layout.operand_index == 0:
+        return _mfma_lds_manual_shared_layout_a(shape[0], shape[1])
+    return _mfma_lds_manual_shared_layout_b(shape[1], shape[0])
+
+
+@gluon.constexpr_function
+def _mfma_lds_copy_layout(smem_layout, num_warps: int):
+    """Layout of the direct-to-LDS copies that fill a 16-bit tile in the
+    padded ``smem_layout``, 8 elements (16 bytes) a lane.
+
+    Lanes and then waves follow the layout's offset order, so every wave
+    writes one contiguous 1 KB run, as ``buffer_load_to_shared`` requires;
+    the remaining offset bits become registers. Waves beyond the tile repeat
+    the first waves' copies.
+    """
+    bases = [list(b) for b in smem_layout.offset_bases]
+    warp_bits = num_warps.bit_length() - 1
+    assert num_warps == 1 << warp_bits
+    # 8 elements a lane (3 bits), 64 lanes (6 bits).
+    lane_end = 9
+    assert len(bases) >= lane_end, "tile smaller than one wave's copy"
+    interval = min(i for i, _ in smem_layout.interval_padding_pairs)
+    assert interval >= 512, "padding inside one wave's copy"
+    warp_end = min(lane_end + warp_bits, len(bases))
+    broadcast = [[0] * len(bases[0])] * (lane_end + warp_bits - warp_end)
+    return gl.DistributedLinearLayout(
+        reg_bases=bases[:3] + bases[warp_end:],
+        lane_bases=bases[3:lane_end],
+        warp_bases=bases[lane_end:warp_end] + broadcast,
+        block_bases=[],
+        shape=list(smem_layout.shape),
+    )
+
+
 @gluon.jit(launch_metadata=_dense16_bmm_launch_metadata)
 def gluon_bmm_a16w16_gfx950(
     a_ptr,
@@ -765,9 +811,6 @@ def gluon_mm_a16w16_medium_gfx950(
             BLOCK_M == 16 and BLOCK_N == 16 and NUM_BUFFERS == 2,
             "1024-depth tiled MFMA GEMM fits LDS only as 16x16x1024 with two buffers",
         )
-    gLoadLayoutA: gl.constexpr = _mfma_lds_gload_layout_a(BLOCK_M, BLOCK_K, NUM_WARPS)
-    gLoadLayoutB: gl.constexpr = _mfma_lds_gload_layout_b(BLOCK_N, BLOCK_K, NUM_WARPS)
-
     mfmaLayout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 32],
@@ -780,12 +823,14 @@ def gluon_mm_a16w16_medium_gfx950(
     dotOpLayoutB: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=mfmaLayout, k_width=8
     )
-    sharedLayoutA: gl.constexpr = _mfma_lds_shared_layout_a(
-        dotOpLayoutA, BLOCK_M, BLOCK_K, a_ptr.dtype.element_ty
+    sharedLayoutA: gl.constexpr = _mfma_lds_operand_layout(
+        dotOpLayoutA, [BLOCK_M, BLOCK_K], a_ptr.dtype.element_ty
     )
-    sharedLayoutB: gl.constexpr = _mfma_lds_shared_layout_b(
-        dotOpLayoutB, BLOCK_N, BLOCK_K, b_ptr.dtype.element_ty
+    sharedLayoutB: gl.constexpr = _mfma_lds_operand_layout(
+        dotOpLayoutB, [BLOCK_K, BLOCK_N], b_ptr.dtype.element_ty
     )
+    gLoadLayoutA: gl.constexpr = _mfma_lds_copy_layout(sharedLayoutA, NUM_WARPS)
+    gLoadLayoutB: gl.constexpr = _mfma_lds_copy_layout(sharedLayoutB, NUM_WARPS)
 
     smemA = gl.allocate_shared_memory(
         a_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_M, BLOCK_K], sharedLayoutA
@@ -1787,7 +1832,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288)
+DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -2067,13 +2112,31 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         32: (32, 32, 64, 2, 2, 8, 5, 1),
         64: (64, 16, 256, 4, 1, 2, 5, 1),
     },
-    # DeepSeek V4.1 MoE router gate (FP32 output), any TP.
+    # DeepSeek V4.1 MoE router gate (FP32 output), any TP. From 129 to 512
+    # rows (DSpark verify of 22-85 requests): 7.1-7.4 us at 132-256 rows and
+    # 9.5-9.7 us at 264-384 rows against hipBLASLt's 8.4-11.1 and 11.1-13.3 us,
+    # cold-cache HIP-graph replays on MI355X; 11.4-12.0 us at 450-512 rows
+    # against 13.1-13.3 us.
     (384, 5120): {
         4: (16, 64, 256, 1, 4, 2, 10, 1),
         8: (16, 64, 256, 1, 4, 2, 10, 1),
         16: (16, 64, 256, 1, 4, 2, 10, 1),
         32: (32, 32, 512, 2, 2, 2, 5, 1),
         64: (32, 32, 512, 2, 2, 2, 5, 8),
+        256: (64, 32, 256, 4, 1, 3, 5, 1),
+        384: (64, 32, 128, 4, 1, 2, 10, 1),
+        512: (64, 32, 256, 4, 1, 3, 5, 1),
+    },
+    # DeepSeek V4.1 DSpark draft MoE router gate (128 experts, FP32 output),
+    # any TP: 4.2-5.1 us at 5-384 rows against hipBLASLt's 7.4-10.0 us, and
+    # 6.4 us at 480 rows against 7.9 us, cold-cache HIP-graph replays on
+    # MI355X.
+    (128, 5120): {
+        **{
+            bucket: (32, 32, 256, 2, 2, 2, 10, 1)
+            for bucket in (4, 8, 16, 32, 64, 128, 256, 384)
+        },
+        512: (64, 32, 256, 4, 1, 3, 5, 1),
     },
     # Qwen3.8-Flash-Next TP1 GDN out_proj and attention o_proj (6144 = 48
     # value heads or 24 query heads x 256). From 17 to 64 rows (speculative
@@ -2453,11 +2516,14 @@ def launch_gluon_mm_a16w16_decode_gfx950(
     return C
 
 
-def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
+def compile_gluon_mm_a16w16_decode_gfx950(
+    B: torch.Tensor, out_dtype: torch.dtype | None = None
+) -> None:
     """Compile, without launching, every decode GEMM binary for a weight.
 
     That is one binary per distinct config (and weight cache hint) of the
-    weight's ``[N, K]``, for an output in the weight's dtype. The binaries do
+    weight's ``[N, K]``, for an ``out_dtype`` output (default: the weight's
+    dtype). The binaries do
     not depend on the row count (``M`` is not specialized), but Triton still
     keys them on the 16-byte alignment of the pointers and strides. They are
     compiled from fresh contiguous tensors, so they serve any row count of
@@ -2468,6 +2534,7 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     Args:
         B: Contiguous ``[N, K]`` fp16/bf16 weight on a GPU with a measured
             decode config (``supports_gluon_mm_a16w16_decode_weight_gfx950``).
+        out_dtype: Output dtype of the launches to serve.
     """
     if B.ndim != 2 or B.dtype not in _SUPPORTED_DTYPES or not B.is_cuda:
         raise ValueError(
@@ -2481,7 +2548,7 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     if not variants:
         raise ValueError(f"decode dense16 GEMM has no config for N={N}, K={K}")
     A = torch.empty((DECODE_MIN_M, K), dtype=B.dtype, device=B.device)
-    C = torch.empty((DECODE_MIN_M, N), dtype=B.dtype, device=B.device)
+    C = torch.empty((DECODE_MIN_M, N), dtype=out_dtype or B.dtype, device=B.device)
     for config, weight_nt in variants:
         _launch_decode_config(A, B, C, None, config, weight_nt, warm=True)
 

@@ -103,6 +103,35 @@ def _value_output_layout(BLOCK_H: gl.constexpr):
     )
 
 
+@gluon.constexpr_function
+def _fp8_qlora_shared_layout(BLOCK_H, D_V):
+    """The FP8 query's 512-byte head rows, heads h and h + 8 adjacent and a
+    32-byte pad after each pair (one copy instruction's 1 KB). The score
+    product reads 16 bytes of all 16 heads at a time; these fall in distinct
+    banks, where consecutive heads two to a pad share them."""
+    assert BLOCK_H == 16 and D_V == 512
+    dim_bases = [[0, 1 << b] for b in range(D_V.bit_length() - 1)]
+    head_bases = [[8, 0], [1, 0], [2, 0], [4, 0]]
+    return gl.PaddedSharedLayout(
+        [[2 * D_V, 32]], dim_bases + head_bases, [], [BLOCK_H, D_V]
+    )
+
+
+@gluon.constexpr_function
+def _fp8_qlora_copy_layout(BLOCK_H, D_V):
+    """Registers of the query copy matching ``_fp8_qlora_shared_layout``: 16
+    bytes a lane, 32 lanes a head, lanes 32-63 head h + 8, the four waves
+    heads h + 1..3, head h + 4 in registers."""
+    assert BLOCK_H == 16 and D_V == 512
+    return gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [4, 0]],
+        lane_bases=[[0, 16], [0, 32], [0, 64], [0, 128], [0, 256], [8, 0]],
+        warp_bases=[[1, 0], [2, 0]],
+        block_bases=[],
+        shape=[BLOCK_H, D_V],
+    )
+
+
 @gluon.jit
 def _dense_score(
     q,
@@ -512,14 +541,6 @@ def _dsa_dense_mfma_kv_kernel(
         tiles_per_warp=[1, 2],
     )
 
-    _qlora_tpw_k: gl.constexpr = min(64, D_V // INPUT_VEC)
-    _qlora_tpw_m: gl.constexpr = 64 // _qlora_tpw_k
-    blk_qlora: gl.constexpr = gl.BlockedLayout(
-        size_per_thread=[1, INPUT_VEC],
-        threads_per_warp=[_qlora_tpw_m, _qlora_tpw_k],
-        warps_per_cta=[4, 1],
-        order=[1, 0],
-    )
     # This ordinary-register layout is linearly identical to the [1, 4]
     # value-product MFMA layout above. Lane[0:4] select the 16 heads,
     # lane[4:6] select four-column fragments, and each wave owns one disjoint
@@ -534,14 +555,6 @@ def _dsa_dense_mfma_kv_kernel(
         warps_per_cta=[4, 1],
         order=[1, 0],
     )
-    _klora_tpw_m: gl.constexpr = min(64, D_V // INPUT_VEC)
-    _klora_tpw_n: gl.constexpr = 64 // _klora_tpw_m
-    blk_klora: gl.constexpr = gl.BlockedLayout(
-        size_per_thread=[INPUT_VEC, 1],
-        threads_per_warp=[_klora_tpw_m, _klora_tpw_n],
-        warps_per_cta=[1, 4],
-        order=[0, 1],
-    )
     _krope_tpw_m: gl.constexpr = min(64, D_ROPE // ROPE_LOAD_VEC)
     _krope_tpw_n: gl.constexpr = 64 // _krope_tpw_m
     blk_krope: gl.constexpr = gl.BlockedLayout(
@@ -550,24 +563,52 @@ def _dsa_dense_mfma_kv_kernel(
         warps_per_cta=[1, 4],
         order=[0, 1],
     )
-    sh_qlora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[SHARED_INTERVAL, SHARED_PADDING]],
-        [BLOCK_H, D_V],
-        [1, 0],
-    )
+    if NATIVE_FP8:
+        # One copy instruction fills a pair of 512-byte rows: query heads h
+        # and h + 8, or keys c and c + 16 (tile128's order), with a 32-byte
+        # pad after each pair. The 16x16 score product's operand reads (16
+        # bytes of 16 heads or keys) then fall in distinct banks, where
+        # consecutive rows two to a pad share them.
+        blk_qlora: gl.constexpr = _fp8_qlora_copy_layout(BLOCK_H, D_V)
+        sh_qlora: gl.constexpr = _fp8_qlora_shared_layout(BLOCK_H, D_V)
+        blk_klora: gl.constexpr = _klora_gather_layout(D_V, TILE_K)
+        sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K, 32)
+    else:
+        _qlora_tpw_k: gl.constexpr = min(64, D_V // INPUT_VEC)
+        blk_qlora: gl.constexpr = gl.BlockedLayout(
+            size_per_thread=[1, INPUT_VEC],
+            threads_per_warp=[64 // _qlora_tpw_k, _qlora_tpw_k],
+            warps_per_cta=[4, 1],
+            order=[1, 0],
+        )
+        sh_qlora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[SHARED_INTERVAL, SHARED_PADDING]],
+            [BLOCK_H, D_V],
+            [1, 0],
+        )
+        _klora_tpw_m: gl.constexpr = min(64, D_V // INPUT_VEC)
+        blk_klora: gl.constexpr = gl.BlockedLayout(
+            size_per_thread=[INPUT_VEC, 1],
+            threads_per_warp=[_klora_tpw_m, 64 // _klora_tpw_m],
+            warps_per_cta=[1, 4],
+            order=[0, 1],
+        )
+        sh_klora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[SHARED_INTERVAL, SHARED_PADDING]],
+            [D_V, TILE_K],
+            [0, 1],
+        )
     sh_qrope: gl.constexpr = gl.SwizzledSharedLayout(
         vec=INPUT_VEC,
         per_phase=2,
         max_phase=8,
         order=[1, 0],
     )
-    sh_klora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[SHARED_INTERVAL, SHARED_PADDING]],
-        [D_V, TILE_K],
-        [0, 1],
-    )
+    # A 16-byte pad after each probability row: the rows that one store or
+    # PV operand read covers (16 heads at the same keys) then fall in
+    # distinct banks, where unpadded rows 64 or 128 bytes apart share them.
     sh_probs: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[SHARED_INTERVAL, SHARED_PADDING]],
+        [[TILE_K, 16 if NATIVE_FP8 else 8]],
         [BLOCK_H, TILE_K],
         [1, 0],
     )
@@ -1634,7 +1675,7 @@ def _dsa_sparse_decode_fp8_kernel(
     dot_q: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
     blk_klora: gl.constexpr = _klora_gather_layout(D_V, TILE_K)
     blk_krope: gl.constexpr = _krope_gather_layout(D_ROPE, TILE_K)
-    sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K)
+    sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K, 16)
     sh_krope: gl.constexpr = _krope_shared_layout(D_ROPE, TILE_K)
     sh_probs: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[TILE_K, 8]], [BLOCK_H, TILE_K], [1, 0]

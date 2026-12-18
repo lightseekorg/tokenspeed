@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -74,7 +75,7 @@ if _IMPORT_ERROR_MESSAGE is None:
         *,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return _argmax_gfx950_impl(logits, out=out)
+        return _argmax_gfx950_impl(logits, out=out, warm_variants=is_warming_up())
 
     @register_kernel(
         "sampling",

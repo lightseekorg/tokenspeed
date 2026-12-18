@@ -27,7 +27,7 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.dsa import dsa_decode_topk, dsa_prefill_topk
-from tokenspeed_kernel.ops.attention.dsa.triton import workspace_topk_to_global_slots
+from tokenspeed_kernel.ops.attention.dsa.triton import prefill_topk_to_global_slots
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.attention.prologue import MLAExpandedKV
 from torch import nn
@@ -338,13 +338,13 @@ class Dots3NoteAttention(nn.Module):
             prefix[requests] + torch.arange(query.shape[0]) - query_starts[requests] + 1
         )
         starts = seq_starts[requests].to(device=query.device, dtype=torch.int32)
-        ends = starts + candidates.to(device=query.device, dtype=torch.int32)
-        indices, counts = dsa_prefill_topk(
+        kv_seq_lens = candidates.to(device=query.device, dtype=torch.int32)
+        positions, counts = dsa_prefill_topk(
             index_q.contiguous(),
             weights,
             slots,
             starts,
-            ends,
+            starts + kv_seq_lens,
             topk=self.index_topk,
             softmax_scale=self.indexer.scaling,
             batch_invariant=False,
@@ -363,9 +363,9 @@ class Dots3NoteAttention(nn.Module):
             q=query,
             layer=self.attn_mqa,
             token_to_kv_pool=ctx.token_to_kv_pool,
-            kv_seq_lens=ends - starts,
-            topk_slots=workspace_topk_to_global_slots(
-                workspace_indices=indices, kv_workspace_slots=slots
+            kv_seq_lens=kv_seq_lens,
+            topk_slots=prefill_topk_to_global_slots(
+                positions=positions, kv_workspace_slots=slots, row_starts=starts
             ),
             topk_lens=counts,
             max_seq_len=max_len,

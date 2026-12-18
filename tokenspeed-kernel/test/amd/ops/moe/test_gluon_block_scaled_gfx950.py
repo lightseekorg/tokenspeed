@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.moe.block_scaled import (  # noqa: E402
     block_scaled_moe_routes_plan,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+    GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
 
@@ -184,6 +185,7 @@ def test_expert_mm_masking_and_runtime_rows(
             num_warps=4,
             num_stages=2,
             enable_fp_fusion=False,
+            **GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         )
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
         assert actual.view(tokens, top_k, n)[ids == 13].count_nonzero() == 0
@@ -278,6 +280,7 @@ def test_expert_graph_replay_reads_changed_routes_and_values():
             num_warps=4,
             num_stages=2,
             enable_fp_fusion=False,
+            **GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         )
 
     launch()
