@@ -74,11 +74,11 @@ the resulting server with the following pages.
 
 ## Plugin registration at startup
 
-- [Plugin registration at startup](parallelism/startup-plugins.md)
+- [Plugin registration at startup](../design/plugin-registration.md)
 
 ## Runtime notes
 
-- [Parallelism runtime notes](parallelism/runtime-notes.md)
+- [Parallelism runtime notes](../design/parallelism-runtime-notes.md)
 
 ## Validation
 

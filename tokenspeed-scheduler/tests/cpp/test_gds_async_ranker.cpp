@@ -949,7 +949,7 @@ TEST(GdsAsyncRankerTest, VisitGdsHostCleaningCandidatesSkipsCheckpointEvictedInS
 
     // VisitGdsHostCleaningCandidates must skip c1 without throwing std::out_of_range and yield c2.
     std::vector<ContentHash> visited;
-    EXPECT_NO_THROW(VisitGdsHostCleaningCandidates(store, [&](HostCleaningCandidate cand) {
+    EXPECT_NO_THROW(VisitGdsHostCleaningCandidates(store, [&](const HostCleaningCandidate& cand) {
         visited.push_back(cand.hash);
         return true;
     }));

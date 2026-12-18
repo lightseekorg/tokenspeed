@@ -421,6 +421,12 @@ class DeepseekV41DSpark(BaseDrafter):
         )
 
         if self.draft_model.mapping.attn.tp_size != 1:
+            # A sharded Markov head proposes the distributed argmax. Fixed-width
+            # FlashInfer verifies its recorded one-hot rows with the usual rule.
+            if self.adaptive_verify is None and isinstance(
+                sampling_backend, FlashInferSamplingBackend
+            ):
+                return
             raise ValueError("sampled V4.1 DSpark requires attention TP1")
         # Packing changes the target layout only. The Markov walk always
         # writes every conditional proposal in the fixed-width slot.

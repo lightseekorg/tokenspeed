@@ -1057,7 +1057,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         });
 
     nb::class_<tokenspeed::Scheduler>(m, "Scheduler")
-        .def(nb::init<tokenspeed::SchedulerConfig>(), nb::arg("config"))
+        .def(nb::init<const tokenspeed::SchedulerConfig&>(), nb::arg("config"))
         .def("submit_requests",
              nb::overload_cast<const std::vector<tokenspeed::RequestSpec>&>(&tokenspeed::Scheduler::SubmitRequests),
              nb::arg("request_specs"))

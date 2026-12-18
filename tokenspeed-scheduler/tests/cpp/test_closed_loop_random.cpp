@@ -287,7 +287,7 @@ struct ClosedLoop {
     }
 
     ClosedLoop(unsigned seed, Role loop_role, bool mirrored_ranks, LoopKnobs loop_knobs)
-        : rng(seed), role(loop_role), mirrored(mirrored_ranks), knobs(loop_knobs) {
+        : rng(seed), role(loop_role), mirrored(mirrored_ranks), knobs(std::move(loop_knobs)) {
         // value_or's argument is evaluated either way: the draw is made.
         write_back = knobs.write_back.value_or(Rand(0, 2) == 0);
         if (role == Role::kFused) {

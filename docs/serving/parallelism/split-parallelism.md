@@ -48,7 +48,7 @@ The following table describes the process-count and layer-layout controls:
 | `--expert-parallel-size` | Explicit expert parallel size. |
 
 For the complete server option reference, see [Parallelism server
-parameters](../../configuration/server.md#parallelism).
+parameters](../../configuration/parallelism.md).
 
 Kimi-K3 TP8 deployments must combine `--tensor-parallel-size 8` with
 `--mm-encoder-tp-mode data`. This keeps the text model at TP8 while running the

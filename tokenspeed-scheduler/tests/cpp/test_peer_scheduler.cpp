@@ -373,8 +373,8 @@ INSTANTIATE_TEST_SUITE_P(SerialPolicies, PeerPrefillProgressTest,
 // runtime would.
 class PeerPair {
 protected:
-    PeerPair(SchedulerConfig holder, SchedulerConfig reader)
-        : holder_{std::move(holder)}, reader_{std::move(reader)}, servicer_{holder_} {}
+    PeerPair(const SchedulerConfig& holder, const SchedulerConfig& reader)
+        : holder_{holder}, reader_{reader}, servicer_{holder_} {}
 
     // Relays the reader's lookups to the holder and the answers back.
     void RelayLookups() {

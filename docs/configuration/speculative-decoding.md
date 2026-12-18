@@ -314,11 +314,9 @@ block instead of one token per step, so their two token counts are coupled.
 `--speculative-num-draft-tokens` is the verify width -- one anchor row plus one
 row per drafted token -- and `--speculative-num-steps` must be one less. Left
 at their defaults, both come from the draft checkpoint's `block_size`. An
-explicit launch may draft fewer tokens than that block, except on DeepSeek V4.1
-DSpark, whose drafter always drafts the whole block, and a `DFLASH` launch may
-also draft more, since its forward drafts every row of the block at once.
-Startup rejects any other mismatch. The two families spell that `block_size`
-differently:
+explicit launch may draft fewer tokens than the checkpoint block size,
+including on DeepSeek V4.1 DSpark. Only `DFLASH` may draft more. The two
+families use different conventions for the default widths.
 
 - DSpark checkpoints store the drafted token count, so `block_size`
   (`dspark_block_size` on same-checkpoint DSpark) equals
@@ -413,8 +411,9 @@ this drafter does not record proposals for the Triton backend. Compare throughpu
 filter settings. Unfiltered verification on both backends normalizes full
 target rows.
 
-Draft probabilities follow the request temperature; greedy requests retain
-one-hot proposals. Target filtering and grammar masks still apply before
+Sampled drafts follow the request temperature. Greedy drafts and fixed-width
+DeepSeek V4.1 DSpark drafts with attention TP greater than one record one-hot
+proposals. Target filtering and grammar masks still apply before
 verification. The verifier uses clipped prefix likelihood ratios, selects the
 longest accepted prefix, and samples a prefix-scaled positive residual (or a
 target bonus token). It is not a single whole-block likelihood-ratio test.

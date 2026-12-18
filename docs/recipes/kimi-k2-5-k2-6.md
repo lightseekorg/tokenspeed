@@ -21,11 +21,11 @@ Select your hardware and the checkpoint.
 
 ## Add a DFlash draft
 
-To add a DFlash draft, turn on **DFlash draft**. The option keeps the target
-launch shape, selects `tokenspeed_mla` for target attention and `fa4` for
-drafter attention, and adds the DFlash speculative decoding flags. Replace
-`<dflash-draft-dir>` with the path or ID of a DFlash draft trained for the
-selected checkpoint.
+To add a DFlash draft to Kimi K2.6 or Kimi K2.7 Code, turn on **DFlash
+draft**. The option keeps the target launch shape, selects `tokenspeed_mla` for
+target attention and `fa4` for drafter attention, and adds the DFlash
+speculative decoding flags with the draft trained for the selected checkpoint:
+`nvidia/Kimi-K2.6-DFlash` or `nvidia/Kimi-K2.7-Code-DFlash`.
 
 DFlash2 checkpoints that declare `DFlash2DraftModel` use the same
 `--speculative-algorithm DFLASH` launch. TokenSpeed selects their fused

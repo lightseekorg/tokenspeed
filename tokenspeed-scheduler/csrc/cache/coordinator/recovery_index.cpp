@@ -83,7 +83,7 @@ struct RecoveryIndex::Impl {
         bool listed{false};
         std::uint64_t visited{0};
         Node(Impl& owner, RangeKey key, std::int32_t first, std::int32_t end)
-            : owner{owner}, key{key}, first{first}, past_end{end} {}
+            : owner{owner}, key{std::move(key)}, first{first}, past_end{end} {}
         ~Node() {
             owner.dirty_leaves.erase(this);
             if (left) {
@@ -102,7 +102,8 @@ struct RecoveryIndex::Impl {
         Entry entry;
         bool counted{false};
         std::uint64_t visited{0};
-        Record(ContentHash hash, std::int32_t tokens, std::size_t groups) : hash{hash}, tokens{tokens}, roots(groups) {}
+        Record(ContentHash hash, std::int32_t tokens, std::size_t groups)
+            : hash{std::move(hash)}, tokens{tokens}, roots(groups) {}
         ~Record() {
             for (const auto& group : roots)
                 for (const auto& root : group) std::erase(root->watchers, this);
@@ -510,12 +511,12 @@ RecoveryIndex::Residency::Residency(RecoveryIndex& index, const CacheKey& key, C
     index.Apply(RecoveryResidencyEvent{key, tier, true});
 }
 RecoveryIndex::Residency::Residency(Residency&& other) noexcept
-    : index_{std::exchange(other.index_, nullptr)}, key_{other.key_}, tier_{other.tier_} {}
+    : index_{std::exchange(other.index_, nullptr)}, key_{std::move(other.key_)}, tier_{other.tier_} {}
 RecoveryIndex::Residency& RecoveryIndex::Residency::operator=(Residency&& other) noexcept {
     if (this != &other) {
         Reset();
         index_ = std::exchange(other.index_, nullptr);
-        key_ = other.key_;
+        key_ = std::move(other.key_);
         tier_ = other.tier_;
     }
     return *this;
@@ -532,12 +533,12 @@ void RecoveryIndex::Residency::Reset() noexcept {
 RecoveryIndex::Registration::Registration(RecoveryIndex& index, const ContentHash& hash)
     : index_{&index}, hash_{hash} {}
 RecoveryIndex::Registration::Registration(Registration&& other) noexcept
-    : index_{std::exchange(other.index_, nullptr)}, hash_{other.hash_} {}
+    : index_{std::exchange(other.index_, nullptr)}, hash_{std::move(other.hash_)} {}
 RecoveryIndex::Registration& RecoveryIndex::Registration::operator=(Registration&& other) noexcept {
     if (this != &other) {
         Reset();
         index_ = std::exchange(other.index_, nullptr);
-        hash_ = other.hash_;
+        hash_ = std::move(other.hash_);
     }
     return *this;
 }
