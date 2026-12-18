@@ -76,8 +76,8 @@ struct RankedUnitGreater {
 
 struct HostBackedUnitGreater {
     bool operator()(const GdsRankedUnit& a, const GdsRankedUnit& b) const {
-        const auto ka = std::tuple{a.ordinary, a.touch_seq, a.is_host_leaf, a.score, a.fresh, a.sequence};
-        const auto kb = std::tuple{b.ordinary, b.touch_seq, b.is_host_leaf, b.score, b.fresh, b.sequence};
+        const auto ka = std::tuple{a.ordinary, a.is_host_leaf, a.score, a.fresh, a.sequence};
+        const auto kb = std::tuple{b.ordinary, b.is_host_leaf, b.score, b.fresh, b.sequence};
         if (ka != kb) return ka > kb;
         return ContentHashLess(b.hash, a.hash);
     }
@@ -845,13 +845,11 @@ private:
             .tokens = meta.tokens,
             .fallback_tokens = meta.fallback_tokens,
             .sequence = meta.sequence,
-            .touch_seq = meta.touch_seq,
             .stamp = meta.stamp,
             .host_stamp = meta.host_stamp,
             .benefit = benefit,
             .size_blocks = size_blocks,
             .score = score,
-            .disk_read_cost = meta.disk_read_cost,
             .depth_tokens = depth_tokens,
         };
     }
@@ -908,6 +906,15 @@ private:
     bool collectHostCleanKvPage(const BoundaryTree::Node& p, std::vector<CollectedBlock>* out,
                                 std::int64_t* out_units = nullptr) const {
         if (out) out->clear();
+        if (p.PendingHostStores() > 0) {
+            bool has_unbacked_promise = false;
+            CacheKey boundary{.content_hash = p.hash};
+            store_.ForEachBoundaryKey(boundary, p.tail_tokens, [&](std::size_t g, const CacheKey& key) {
+                if (has_unbacked_promise || store_.GroupIsState(g)) return;
+                if (store_.HasReservedHostKey(key) && !hasLiveDisk(key)) has_unbacked_promise = true;
+            });
+            if (has_unbacked_promise) return false;
+        }
         return visitBoundaryBlocks(p, *store_.HostPool(), host_removed_locs_, /*only_state=*/false,
                                    /*include_state=*/false,
                                    [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
@@ -1655,7 +1662,8 @@ private:
         }
         if (host_plan_->Fits(host_demand_)) return true;
 
-        // 2a. Deepest-first lossless Disk-backed Host offloading (kHostDiskBacked), coldest touch_seq first.
+        // 2a. Deepest-first lossless Disk-backed Host offloading (kHostDiskBacked): superseded
+        // interior checkpoints (is_host_leaf == false) first, then active frontier leaves by GDS score.
         // Supports resumable page-by-page draining across multi-segment Host allocations (A02) and
         // tags each suffix chain so minimizeLosslessHostRemovals() never punches shallow holes (P2-2).
         if (store_.DiskPool() != nullptr) {
@@ -1718,7 +1726,7 @@ private:
                 const bool leaf = isHostLeaf(*node);
                 if (!has_host_state && !leaf) continue;
 
-                bool host_state_remains = false;
+                bool host_state_remains = node->PendingCheckpointStores() > 0;
                 if (has_host_state) {
                     if (hasCompleteDiskState(*node)) {
                         std::vector<CollectedBlock> state_batch;

@@ -108,7 +108,6 @@ public:
         node.stamp = watermark_;
         node.host_stamp = host_watermark_;
         node.sequence = ++publication_sequence_;
-        node.last_touch_seq = ++touch_sequence_;
         node.tail.assign(tokens.begin() + static_cast<std::ptrdiff_t>(full_tokens), tokens.end());
         // A shorter checkpoint published after longer ones on its path takes
         // them as children. Only an already interned prefix can have them.
@@ -137,7 +136,6 @@ public:
                 .parent = parent ? *parent->hash : ContentHash{},
                 .tokens = node.num_tokens,
                 .sequence = node.sequence,
-                .touch_seq = node.last_touch_seq,
                 .value1 = node.stamp,
                 .value2 = node.host_stamp,
             });
@@ -389,14 +387,12 @@ public:
             }
             it->second.stamp = watermark_;
             it->second.host_stamp = host_watermark_;
-            it->second.last_touch_seq = ++touch_sequence_;
             if (event.cause != CheckpointUseEvent::Cause::kLastRelease) it->second.fresh = false;
             if (gds_ranker_) {
                 gds_ranker_->PushEvent(GdsMutationEvent{
                     .kind = GdsMutationKind::kCheckpointStamp,
                     .flag = it->second.fresh,
                     .hash = event.hash,
-                    .touch_seq = it->second.last_touch_seq,
                     .value1 = it->second.stamp,
                     .value2 = it->second.host_stamp,
                 });
@@ -412,7 +408,6 @@ public:
         watermark_ = 0;
         host_watermark_ = 0;
         publication_sequence_ = 0;
-        touch_sequence_ = 0;
         if (gds_ranker_) {
             gds_ranker_->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kCheckpointClear});
         }
@@ -461,7 +456,6 @@ private:
         double host_stamp{0};
         bool fresh{true};
         std::uint64_t sequence{0};
-        std::uint64_t last_touch_seq{0};
         std::shared_ptr<CheckpointLifecycle> production;
         // How many children report each value (index 0 unused).
         std::array<std::uint32_t, kMaxDistance + 2> child_values{};
@@ -798,7 +792,6 @@ private:
     double watermark_{0};
     double host_watermark_{0};
     std::uint64_t publication_sequence_{0};
-    std::uint64_t touch_sequence_{0};
     std::int32_t prefix_granularity_;
     std::int32_t leaf_distance_;
     std::unordered_map<ContentHash, Node> nodes_;

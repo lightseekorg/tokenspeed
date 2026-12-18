@@ -1739,7 +1739,7 @@ TEST(GdsAsyncRankerTest, DiskGdsPromotesParentAfterLeafEvictionAndMatchesMirrore
     EXPECT_EQ(r1, r2);
 }
 
-TEST(GdsAsyncRankerTest, HostDiskBackedAndCleaningPreferColdestSessionOverSmallDeltaHotChild) {
+TEST(GdsAsyncRankerTest, HostDiskBackedRanksInteriorAncestorsFirstThenGdsScore) {
     const auto specs = HybridSpecs();
     BlockPool device{64, {1, 1}};
     BlockPool host{64, {1, 1}};
@@ -1749,26 +1749,27 @@ TEST(GdsAsyncRankerTest, HostDiskBackedAndCleaningPreferColdestSessionOverSmallD
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
     auto& store = CacheCoordinatorTestAccess::Store(cache);
 
-    // Cold session A (4 pages, large standalone benefit) published first -> low touch_seq.
-    const auto cold_a = TestChain::Make(100, 4);
-    // Hot session B: parent P (3 pages) -> child C (4 pages, tiny 1-page incremental benefit) published later.
-    const auto hot_b_child = TestChain::Make(500, 4);
-    const auto hot_b_parent = hot_b_child.Prefix(3);
+    // Older leaf session A (4 pages, score = 4*kPage / 5 = 0.8*kPage) published first.
+    const auto older_leaf_a = TestChain::Make(100, 4);
+    // Newer session B: interior parent P (3 pages, State-only score = 3*kPage, is_host_leaf == false)
+    // -> active leaf C (4 pages, 1-page delta over 2 blocks => score = 0.5*kPage, is_host_leaf == true).
+    const auto newer_leaf_c = TestChain::Make(500, 4);
+    const auto newer_interior_p = newer_leaf_c.Prefix(3);
 
-    PublishChain(cache, cold_a);
-    PublishChain(cache, hot_b_parent);
-    PublishChain(cache, hot_b_child);
-    CopyChainToHost(cache, host, cold_a);
-    CopyChainToHost(cache, host, hot_b_parent);
-    CopyChainToHost(cache, host, hot_b_child);
+    PublishChain(cache, older_leaf_a);
+    PublishChain(cache, newer_interior_p);
+    PublishChain(cache, newer_leaf_c);
+    CopyChainToHost(cache, host, older_leaf_a);
+    CopyChainToHost(cache, host, newer_interior_p);
+    CopyChainToHost(cache, host, newer_leaf_c);
 
-    // Clear Device so both sessions live on Host only (host_watermark == 0.0).
-    for (const auto& h : {cold_a.Hash(), hot_b_child.Hash(), hot_b_parent.Hash()}) {
+    // Clear Device so all checkpoints live on Host only (host_watermark == 0.0).
+    for (const auto& h : {older_leaf_a.Hash(), newer_leaf_c.Hash(), newer_interior_p.Hash()}) {
         const auto s_loc = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = h});
         ASSERT_TRUE(s_loc);
         ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *s_loc));
     }
-    for (const auto& chain : {cold_a, hot_b_child}) {
+    for (const auto& chain : {older_leaf_a, newer_leaf_c}) {
         for (const auto& h : chain.hashes) {
             if (const auto kv_loc =
                     store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{h}})) {
@@ -1783,18 +1784,25 @@ TEST(GdsAsyncRankerTest, HostDiskBackedAndCleaningPreferColdestSessionOverSmallD
     ASSERT_GE(snap_dirty->cleaning_ranked.size(), 2u);
     EXPECT_LE(snap_dirty->cleaning_ranked[0].score, snap_dirty->cleaning_ranked[1].score);
 
-    // After backing both onto Disk: host_backed_ranked must ALSO rank cold_a before hot_b_parent and hot_b_child.
-    CopyChainToDisk(cache, disk, cold_a);
-    CopyChainToDisk(cache, disk, hot_b_parent);
-    CopyChainToDisk(cache, disk, hot_b_child);
+    // After backing both onto Disk:
+    // 1. Superseded interior checkpoint (is_host_leaf == false) MUST rank strictly first, even when
+    //    published later and carrying a higher GDS score than both frontier leaves.
+    // 2. Among active frontier leaves (is_host_leaf == true), rank by ascending GDS score
+    //    (newer_leaf_c < older_leaf_a), NOT by publication/access order.
+    CopyChainToDisk(cache, disk, older_leaf_a);
+    CopyChainToDisk(cache, disk, newer_interior_p);
+    CopyChainToDisk(cache, disk, newer_leaf_c);
     auto snap_backed = store.GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_backed);
     ASSERT_EQ(snap_backed->host_backed_ranked.size(), 3u);
-    EXPECT_EQ(snap_backed->host_backed_ranked[0].hash, cold_a.Hash());
-    EXPECT_EQ(snap_backed->host_backed_ranked[1].hash, hot_b_parent.Hash());
-    EXPECT_EQ(snap_backed->host_backed_ranked[2].hash, hot_b_child.Hash());
-    EXPECT_LT(snap_backed->host_backed_ranked[0].touch_seq, snap_backed->host_backed_ranked[1].touch_seq);
-    EXPECT_LT(snap_backed->host_backed_ranked[1].touch_seq, snap_backed->host_backed_ranked[2].touch_seq);
+    EXPECT_EQ(snap_backed->host_backed_ranked[0].hash, newer_interior_p.Hash());
+    EXPECT_FALSE(snap_backed->host_backed_ranked[0].is_host_leaf);
+    EXPECT_EQ(snap_backed->host_backed_ranked[1].hash, newer_leaf_c.Hash());
+    EXPECT_TRUE(snap_backed->host_backed_ranked[1].is_host_leaf);
+    EXPECT_EQ(snap_backed->host_backed_ranked[2].hash, older_leaf_a.Hash());
+    EXPECT_TRUE(snap_backed->host_backed_ranked[2].is_host_leaf);
+    EXPECT_LT(snap_backed->host_backed_ranked[1].score, snap_backed->host_backed_ranked[2].score);
+    EXPECT_GT(snap_backed->host_backed_ranked[0].score, snap_backed->host_backed_ranked[2].score);
 }
 
 TEST(GdsAsyncRankerTest, HostCleanEvictsColdestSessionAndMinimizesCollateralDamage) {
@@ -2082,7 +2090,6 @@ void ExpectSnapshotsEquivalent(const GdsRankSnapshot& a, const GdsRankSnapshot& 
     for (std::size_t i = 0; i < a.cleaning_ranked.size(); ++i) {
         EXPECT_EQ(a.cleaning_ranked[i].hash, b.cleaning_ranked[i].hash);
         EXPECT_NEAR(a.cleaning_ranked[i].score, b.cleaning_ranked[i].score, 1e-9);
-        EXPECT_NEAR(a.cleaning_ranked[i].disk_read_cost, b.cleaning_ranked[i].disk_read_cost, 1e-9);
     }
     EXPECT_EQ(a.device_orphans, b.device_orphans);
     ASSERT_EQ(a.host_unused.size(), b.host_unused.size());
@@ -2316,12 +2323,8 @@ TEST(GdsAsyncRankerTest, WideWeightDoesNotOverflowCapacityUnits) {
     worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
                                       .tier = CacheTier::kDevice,
                                       .key = CacheKey{.group_id = 1, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kCheckpointObserve,
-                                      .flag = false,
-                                      .hash = h,
-                                      .tokens = kPage,
-                                      .sequence = 1,
-                                      .touch_seq = 1});
+    worker.PushEvent(GdsMutationEvent{
+        .kind = GdsMutationKind::kCheckpointObserve, .flag = false, .hash = h, .tokens = kPage, .sequence = 1});
 
     auto snap_dev = worker.SyncAndSnapshot();
     ASSERT_TRUE(snap_dev);
@@ -3037,12 +3040,8 @@ TEST(GdsAsyncRankerTest, SwaPromiseReadinessMatchesDirectResolution) {
     worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
                                       .tier = CacheTier::kHost,
                                       .key = CacheKey{.group_id = 2, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kCheckpointObserve,
-                                      .flag = false,
-                                      .hash = h,
-                                      .tokens = kPage,
-                                      .sequence = 1,
-                                      .touch_seq = 1});
+    worker.PushEvent(GdsMutationEvent{
+        .kind = GdsMutationKind::kCheckpointObserve, .flag = false, .hash = h, .tokens = kPage, .sequence = 1});
 
     auto snap_a = worker.SyncAndSnapshot();
     ASSERT_TRUE(snap_a);

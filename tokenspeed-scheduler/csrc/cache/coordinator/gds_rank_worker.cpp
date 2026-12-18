@@ -104,7 +104,6 @@ struct BNodeKvUnits {
 
 struct BNodeKvCost {
     double disk_only_kv_cost{0.0};
-    double host_kv_disk_cost{0.0};
 };
 
 struct BNodeCold {
@@ -131,7 +130,6 @@ struct BNodeCold {
     std::int16_t host_state_dirty_blocks{0};
     std::int16_t host_state_demoted{0};
     double disk_only_state_cost{0.0};
-    double host_state_disk_cost{0.0};
 };
 
 struct CkptNode {
@@ -150,7 +148,6 @@ struct CkptNode {
     bool alive{false};
     bool disk_only_ok{false};
     std::uint64_t sequence{0};
-    std::uint64_t last_touch_seq{0};
 };
 
 inline bool HasMemBlocks(const BNode& n) noexcept {
@@ -212,7 +209,6 @@ struct GdsRankWorker::MirrorState {
 
     struct DiskPrefixScratch {
         double disk_cost{0.0};
-        double host_disk_cost{0.0};
         std::int32_t dirty_blocks{0};
     };
 
@@ -1166,9 +1162,7 @@ struct GdsRankWorker::MirrorState {
             nc.host_state_units += static_cast<std::int64_t>(d_host) * host_w;
             if (disk_c > 0.0) {
                 nc.disk_only_state_cost += static_cast<double>(d_disk_only) * disk_c;
-                nc.host_state_disk_cost += static_cast<double>(d_host) * disk_c;
                 if (nc.disk_only_state_cost < 1e-12) nc.disk_only_state_cost = 0.0;
-                if (nc.host_state_disk_cost < 1e-12) nc.host_state_disk_cost = 0.0;
             }
         } else {
             n.dev_kv_blocks = static_cast<std::int16_t>(n.dev_kv_blocks + d_dev);
@@ -1194,9 +1188,7 @@ struct GdsRankWorker::MirrorState {
             if (disk_c > 0.0) {
                 auto& kc = bnode_kv_costs[bnode_id];
                 kc.disk_only_kv_cost += static_cast<double>(d_disk_only) * disk_c;
-                kc.host_kv_disk_cost += static_cast<double>(d_host) * disk_c;
                 if (kc.disk_only_kv_cost < 1e-12) kc.disk_only_kv_cost = 0.0;
-                if (kc.host_kv_disk_cost < 1e-12) kc.host_kv_disk_cost = 0.0;
             }
         }
 
@@ -1224,7 +1216,6 @@ struct GdsRankWorker::MirrorState {
         c.host_stamp = ev.value2;
         c.fresh = ev.flag;
         c.sequence = ev.sequence;
-        c.last_touch_seq = ev.touch_seq;
         c.alive = true;
         std::uint32_t parent_id = kInvalidId;
         if (!ev.parent.empty()) {
@@ -1304,7 +1295,6 @@ struct GdsRankWorker::MirrorState {
         CkptNode& c = ckpts[it->second];
         c.stamp = ev.value1;
         c.host_stamp = ev.value2;
-        c.last_touch_seq = std::max(c.last_touch_seq, ev.touch_seq);
         c.fresh = ev.flag;
     }
 
@@ -1755,9 +1745,6 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                     } else {
                         dp_b.disk_cost = std::numeric_limits<double>::infinity();
                     }
-                    dp_b.host_disk_cost =
-                        nb_sc.dev_prefix_ok ? 0.0
-                                            : (((p == kInvalidId) ? 0.0 : dp[p].host_disk_cost) + kc.host_kv_disk_cost);
                     dp_b.dirty_blocks = nb_sc.dev_prefix_ok
                                             ? 0
                                             : (((p == kInvalidId) ? 0 : dp[p].dirty_blocks) + n.host_kv_dirty_blocks);
@@ -1767,8 +1754,6 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                     auto& dp_b = dp[b];
                     const BNodeKvCost& kc = m.bnode_kv_costs[b];
                     const bool full_page = (n.tail_tokens == 0);
-                    dp_b.host_disk_cost =
-                        (p == kInvalidId ? 0.0 : dp[p].host_disk_cost) + (full_page ? kc.host_kv_disk_cost : 0.0);
                     dp_b.disk_cost =
                         (p == kInvalidId ? 0.0 : dp[p].disk_cost) + (full_page ? kc.disk_only_kv_cost : 0.0);
                     dp_b.dirty_blocks =
@@ -2525,25 +2510,19 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
         // Compute benefit vs cheapest surviving ancestor (same exact formula as origin/main Benefit()).
         double without = cfg.prefill_cost.Between(0.0, static_cast<double>(c.tokens));
         std::int32_t fallback_tokens = 0;
-        std::int32_t dev_fallback_tokens = 0;
         {
             std::uint32_t p = c.parent_ckpt_id;
             std::size_t guard = 0;
             while (p != kInvalidId && guard++ < nc) {
                 const CkptNode& pc = m.ckpts[p];
                 if (pc.alive && sc.ckpt_eval_gen[p] == cur_gen && ckpt_available[p]) {
-                    if (dev_fallback_tokens == 0 && ckpt_dev_ready[p]) {
-                        dev_fallback_tokens = pc.tokens;
-                    }
                     const double cand = ckpt_disk_cost[p] + cfg.prefill_cost.Between(static_cast<double>(pc.tokens),
                                                                                      static_cast<double>(c.tokens));
                     if (cand < without) {
                         without = cand;
                         fallback_tokens = pc.tokens;
                     }
-                    if (ckpt_disk_cost[p] == 0.0 && dev_fallback_tokens > 0) break;
-                    if (!cfg.has_host_tier && ckpt_dev_ready[p]) break;
-                    if (cfg.has_host_tier && ckpt_disk_cost[p] == 0.0) break;
+                    if (ckpt_disk_cost[p] == 0.0 || (!cfg.has_host_tier && ckpt_dev_ready[p])) break;
                 }
                 p = pc.parent_ckpt_id;
             }
@@ -2567,18 +2546,13 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                                             .parent_hash = parent_hash,
                                             .tokens = c.tokens,
                                             .fallback_tokens = fallback_tokens,
-                                            .dev_fallback_tokens = dev_fallback_tokens,
                                             .stamp = c.stamp,
                                             .host_stamp = c.host_stamp,
                                             .benefit = benefit,
-                                            .disk_read_cost = self_disk_cost,
                                             .sequence = c.sequence,
-                                            .touch_seq = c.last_touch_seq,
                                             .fresh = c.fresh,
                                             .available = ckpt_available[cid] != 0,
                                             .device_ready = ckpt_dev_ready[cid] != 0,
-                                            .host_backed_state = state_host_backed,
-                                            .disk_backed_state = state_disk_backed,
                                         });
 
         // --- Device-tier exclusive segment & unified replica-aware scoring ---
@@ -2657,30 +2631,36 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
         const std::int32_t db_total_demoted =
             ((state_host_backed || state_disk_backed) ? bc.dev_state_demoted : 0) + db_kv_demoted;
 
-        if (hb_units > 0) {
-            const double size_blocks = static_cast<double>(hb_units) / dev_scale;
-            const bool ordinary = (hb_blocks == 0) || (hb_demoted < hb_blocks);
-            const double eff_benefit = ckpt_available[cid] ? (benefit / k_host) : 0.0;
-            const double score = ckpt_available[cid] ? (c.stamp + eff_benefit / size_blocks) : 0.0;
-            snap->device_ranked.push_back(GdsRankedUnit{
-                .kind = GdsActionKind::kHostBacked,
+        auto make_unit = [&](GdsActionKind kind, bool ordinary, double unit_benefit, double size_blocks, double score,
+                             bool is_host_leaf = true) -> GdsRankedUnit {
+            return GdsRankedUnit{
+                .kind = kind,
                 .hash = c.hash,
                 .parent_hash = parent_hash,
                 .ordinary = ordinary,
                 .fresh = c.fresh,
                 .device_ready = ckpt_dev_ready[cid] != 0,
                 .mixed_tier = !ckpt_dev_ready[cid],
+                .is_host_leaf = is_host_leaf,
                 .tokens = c.tokens,
                 .fallback_tokens = fallback_tokens,
                 .sequence = c.sequence,
                 .stamp = c.stamp,
                 .host_stamp = c.host_stamp,
-                .benefit = eff_benefit,
+                .benefit = unit_benefit,
                 .size_blocks = size_blocks,
                 .score = score,
-                .disk_read_cost = self_disk_cost,
                 .depth_tokens = bn.boundary_tokens,
-            });
+            };
+        };
+
+        if (hb_units > 0) {
+            const double size_blocks = static_cast<double>(hb_units) / dev_scale;
+            const bool ordinary = (hb_blocks == 0) || (hb_demoted < hb_blocks);
+            const double eff_benefit = ckpt_available[cid] ? (benefit / k_host) : 0.0;
+            const double score = ckpt_available[cid] ? (c.stamp + eff_benefit / size_blocks) : 0.0;
+            snap->device_ranked.push_back(
+                make_unit(GdsActionKind::kHostBacked, ordinary, eff_benefit, size_blocks, score));
         }
 
         if (cfg.has_disk_tier && db_extra_units > 0) {
@@ -2688,50 +2668,15 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
             const bool ordinary = (db_total_blocks == 0) || (db_total_demoted < db_total_blocks);
             const double eff_benefit = ckpt_available[cid] ? (benefit / k_disk) : 0.0;
             const double score = ckpt_available[cid] ? (c.stamp + eff_benefit / size_blocks) : 0.0;
-            snap->device_ranked.push_back(GdsRankedUnit{
-                .kind = GdsActionKind::kDiskBacked,
-                .hash = c.hash,
-                .parent_hash = parent_hash,
-                .ordinary = ordinary,
-                .fresh = c.fresh,
-                .device_ready = ckpt_dev_ready[cid] != 0,
-                .mixed_tier = !ckpt_dev_ready[cid],
-                .tokens = c.tokens,
-                .fallback_tokens = fallback_tokens,
-                .sequence = c.sequence,
-                .stamp = c.stamp,
-                .host_stamp = c.host_stamp,
-                .benefit = eff_benefit,
-                .size_blocks = size_blocks,
-                .score = score,
-                .disk_read_cost = self_disk_cost,
-                .depth_tokens = bn.boundary_tokens,
-            });
+            snap->device_ranked.push_back(
+                make_unit(GdsActionKind::kDiskBacked, ordinary, eff_benefit, size_blocks, score));
         }
 
         if (unbacked_elig_units > 0) {
             const double size_blocks = static_cast<double>(unbacked_elig_units) / dev_scale;
             const bool ordinary = (unbacked_elig_blocks == 0) || (unbacked_elig_demoted < unbacked_elig_blocks);
             const double score = ckpt_available[cid] ? (c.stamp + benefit / size_blocks) : 0.0;
-            snap->device_ranked.push_back(GdsRankedUnit{
-                .kind = GdsActionKind::kUnbacked,
-                .hash = c.hash,
-                .parent_hash = parent_hash,
-                .ordinary = ordinary,
-                .fresh = c.fresh,
-                .device_ready = ckpt_dev_ready[cid] != 0,
-                .mixed_tier = !ckpt_dev_ready[cid],
-                .tokens = c.tokens,
-                .fallback_tokens = fallback_tokens,
-                .sequence = c.sequence,
-                .stamp = c.stamp,
-                .host_stamp = c.host_stamp,
-                .benefit = benefit,
-                .size_blocks = size_blocks,
-                .score = score,
-                .disk_read_cost = self_disk_cost,
-                .depth_tokens = bn.boundary_tokens,
-            });
+            snap->device_ranked.push_back(make_unit(GdsActionKind::kUnbacked, ordinary, benefit, size_blocks, score));
         }
 
         // --- Host-tier exclusive segment & replica-aware scoring (kHostDiskBacked vs kHostLogical) ---
@@ -2744,27 +2689,19 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
             const std::int32_t hub_blocks = ckpt_hub_blocks[cid];
             const std::int32_t hub_demoted = ckpt_hub_demoted[cid];
 
-            double extra_host_kv_disk_cost = 0.0;
             std::int32_t route_dirty_blocks = has_host_state_user ? bc.host_state_dirty_blocks : 0;
             if (cfg.has_disk_tier) {
                 if (!has_swa) {
-                    extra_host_kv_disk_cost = dp[c.bnode_id].host_disk_cost;
                     route_dirty_blocks += dp[c.bnode_id].dirty_blocks;
                 } else {
                     std::uint32_t full_b = c.bnode_id;
                     if (bn.tail_tokens > 0) {
-                        if (!ckpt_device_tail[cid]) {
-                            extra_host_kv_disk_cost += m.bnode_kv_costs[c.bnode_id].host_kv_disk_cost;
-                            route_dirty_blocks += bn.host_kv_dirty_blocks;
-                        }
+                        if (!ckpt_device_tail[cid]) route_dirty_blocks += bn.host_kv_dirty_blocks;
                         full_b = bn.parent_id;
                     }
                     const std::int32_t full_tok = c.tokens - (c.tokens % page);
                     if (full_tok > ckpt_split_tokens[cid] && full_b != kInvalidId) {
                         const std::uint32_t stop_b = ckpt_split_stop_node[cid];
-                        extra_host_kv_disk_cost +=
-                            dp[full_b].host_disk_cost - (stop_b != kInvalidId ? dp[stop_b].host_disk_cost : 0.0);
-                        if (extra_host_kv_disk_cost < 0.0) extra_host_kv_disk_cost = 0.0;
                         route_dirty_blocks +=
                             dp[full_b].dirty_blocks - (stop_b != kInvalidId ? dp[stop_b].dirty_blocks : 0);
                     }
@@ -2774,56 +2711,17 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
             if (hdb_units > 0) {
                 const double size_blocks = static_cast<double>(hdb_units) / host_scale;
                 const bool ordinary = (hdb_blocks == 0) || (hdb_demoted < hdb_blocks);
-                const double score = c.host_stamp + benefit / size_blocks;
-                snap->host_backed_ranked.push_back(GdsRankedUnit{
-                    .kind = GdsActionKind::kHostDiskBacked,
-                    .hash = c.hash,
-                    .parent_hash = parent_hash,
-                    .ordinary = ordinary,
-                    .fresh = c.fresh,
-                    .device_ready = ckpt_dev_ready[cid] != 0,
-                    .mixed_tier = !ckpt_dev_ready[cid],
-                    .is_host_leaf = (ns[c.bnode_id].avail_ckpts_in_subtree <= 1),
-                    .tokens = c.tokens,
-                    .fallback_tokens = fallback_tokens,
-                    .sequence = c.sequence,
-                    .touch_seq = c.last_touch_seq,
-                    .stamp = c.stamp,
-                    .host_stamp = c.host_stamp,
-                    .benefit = benefit,
-                    .size_blocks = size_blocks,
-                    .score = score,
-                    .disk_read_cost = self_disk_cost,
-                    .depth_tokens = bn.boundary_tokens,
-                    .host_blocks_on_node = hdb_blocks,
-                });
+                snap->host_backed_ranked.push_back(
+                    make_unit(GdsActionKind::kHostDiskBacked, ordinary, benefit, size_blocks,
+                              c.host_stamp + benefit / size_blocks,
+                              /*is_host_leaf=*/ns[c.bnode_id].avail_ckpts_in_subtree <= 1));
             }
 
             if (hub_units > 0) {
                 const double size_blocks = static_cast<double>(hub_units) / host_scale;
                 const bool ordinary = (hub_blocks == 0) || (hub_demoted < hub_blocks);
-                const double score = c.host_stamp + benefit / size_blocks;
-                snap->host_ranked.push_back(GdsRankedUnit{
-                    .kind = GdsActionKind::kHostLogical,
-                    .hash = c.hash,
-                    .parent_hash = parent_hash,
-                    .ordinary = ordinary,
-                    .fresh = c.fresh,
-                    .device_ready = ckpt_dev_ready[cid] != 0,
-                    .mixed_tier = !ckpt_dev_ready[cid],
-                    .tokens = c.tokens,
-                    .fallback_tokens = fallback_tokens,
-                    .sequence = c.sequence,
-                    .touch_seq = c.last_touch_seq,
-                    .stamp = c.stamp,
-                    .host_stamp = c.host_stamp,
-                    .benefit = benefit,
-                    .size_blocks = size_blocks,
-                    .score = score,
-                    .disk_read_cost = self_disk_cost,
-                    .depth_tokens = bn.boundary_tokens,
-                    .host_blocks_on_node = hub_blocks,
-                });
+                snap->host_ranked.push_back(make_unit(GdsActionKind::kHostLogical, ordinary, benefit, size_blocks,
+                                                      c.host_stamp + benefit / size_blocks));
             }
 
             // Enqueue into cleaning_ranked whenever the full recovery suffix (including shared dirty
@@ -2833,14 +2731,11 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                 const double denom = total_excl_units > 0 ? (static_cast<double>(total_excl_units) / host_scale)
                                                           : static_cast<double>(route_dirty_blocks);
                 const double clean_score = c.host_stamp + benefit / denom;
-                const double extra_read_cost = bc.host_state_disk_cost + extra_host_kv_disk_cost;
                 snap->cleaning_ranked.push_back(GdsCleaningUnit{
                     .hash = c.hash,
                     .score = clean_score,
                     .sequence = c.sequence,
-                    .touch_seq = c.last_touch_seq,
                     .tokens = c.tokens,
-                    .disk_read_cost = extra_read_cost,
                 });
             }
         }
@@ -2874,7 +2769,6 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                 snap->host_unused.push_back(GdsRankSnapshot::HostUnusedEntry{
                     .hash = m.bnode_cold[id].hash,
                     .group_id = GdsRankSnapshot::kAllGroups,  // sentinel: KV groups on node
-                    .page_offset = 0,
                     .depth_tokens = n.boundary_tokens,
                     .dead_orphan = dead_node,
                 });
@@ -2884,7 +2778,6 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                 snap->host_unused.push_back(GdsRankSnapshot::HostUnusedEntry{
                     .hash = m.bnode_cold[id].hash,
                     .group_id = GdsRankSnapshot::kAllGroups - 1,  // sentinel: State groups on node
-                    .page_offset = 0,
                     .depth_tokens = n.boundary_tokens,
                     .dead_orphan = dead_node,
                 });
@@ -2922,13 +2815,12 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
     };
     std::sort(snap->device_ranked.begin(), snap->device_ranked.end(), ranked_cmp);
     // Lossless Disk-backed Host offloading loses zero prefill work (recovery remains intact on Disk);
-    // rank demoted-first, then coldest (oldest touch_seq) first (breaking ties with interior superseded
-    // checkpoints before frontier leaves) so both cold sessions and obsolete intermediate turns
-    // (T0..T_{k-1}) offload to Disk before active session frontiers (T_k).
+    // rank demoted-first, then superseded interior checkpoints (is_host_leaf == false) before active
+    // frontier leaves (is_host_leaf == true), and within each class by ascending GDS score.
     std::sort(snap->host_backed_ranked.begin(), snap->host_backed_ranked.end(),
               [](const GdsRankedUnit& a, const GdsRankedUnit& b) {
-                  const auto ka = std::tuple{a.ordinary, a.touch_seq, a.is_host_leaf, a.score, a.fresh, a.sequence};
-                  const auto kb = std::tuple{b.ordinary, b.touch_seq, b.is_host_leaf, b.score, b.fresh, b.sequence};
+                  const auto ka = std::tuple{a.ordinary, a.is_host_leaf, a.score, a.fresh, a.sequence};
+                  const auto kb = std::tuple{b.ordinary, b.is_host_leaf, b.score, b.fresh, b.sequence};
                   if (ka != kb) return ka < kb;
                   return ContentHashLess(a.hash, b.hash);
               });
