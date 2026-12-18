@@ -181,6 +181,41 @@ results (`advance`). The cost of a round's admission should not depend on the
 context length; building the forward batch copies every request's page table
 and does.
 
+## Host L2 summary queries and mutations
+
+`tokenspeed_scheduler_host_stats_benchmark` populates a real `Scheduler` Host L2
+pool across `NUM_GROUPS` cache groups outside the measured region, retains
+`PINNED_ENTRIES` references across the groups, and measures either the four Host
+capacity summary getters (`HostPoolTotalBlocks`, `HostPoolFreeBlocks`,
+`HostPoolCachedBlocks`, `HostPoolPinnedBlocks`) inside `RunQueryStep` or a
+write-side mutation cycle (pin/unpin, `CacheHostBlock`, `Relocate`, and eviction
+on group 0) inside `RunMutationStep`. Build it like the full-cache benchmark
+(target `tokenspeed_scheduler_host_stats_benchmark`); its arguments are
+
+```text
+ENTRIES_PER_GROUP NUM_GROUPS PINNED_ENTRIES OPS_PER_SAMPLE WARMUPS REPEATS query|mutations
+```
+
+Every sample checks that all four Host summary counts match the populated state,
+so missed calls or counter drift fail the run.
+
+## Waiting queue scaling
+
+`tokenspeed_scheduler_waiting_queue_benchmark` prefills `ACTIVE_REQUESTS`
+decoding requests and queues `WAITING_REQUESTS` disjoint `Submitted` prompts
+behind them, then measures steady-state decode rounds (`NextExecutionPlan` and
+`Advance`). Build target `tokenspeed_scheduler_waiting_queue_benchmark`; its
+arguments are
+
+```text
+ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS full_slots|kv_full
+```
+
+`full_slots` occupies all `max_batch_size` slots with active decodes (verifying
+queued prompts neither trigger `CacheCoordinator::Admit` nor cause superlinear
+planning cost). `kv_full` leaves open request slots while pinning all remaining
+Device pages so queued prompts hit sustained KV capacity rejection.
+
 ## CI performance guard
 
 `.github/workflows/scheduler-perf-guard.yml` runs on every change to the
@@ -189,18 +224,29 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
 
 - `instructions` counts, under Callgrind, the instructions executed inside the
   scheduler's API calls (`SubmitRequests`, `NextExecutionPlan`, `Advance`) and
-  inside `CacheCoordinator::Admit`, per sample, on reduced full-cache and decode
-  workloads. Each case runs twice with different sample counts and takes the
-  difference, which cancels setup. The counts are exact, so a change of more
-  than 2% fails the job. Two scaling checks also fail it when the candidate
-  breaks them and the base did not: a full-cache admission must not cost more
-  in a 4x larger cache, and a decode round's admission must not cost more with
-  8x longer contexts.
+  inside `CacheCoordinator::Admit` on reduced full-cache, decode, and
+  waiting-queue workloads; inside `HostStatsWorkload::RunQueryStep` (with an
+  inclusive check on `HostCache::NumPinnedHostCachedBlocks`) and
+  `HostStatsWorkload::RunMutationStep` (including `HostCache::CacheHostBlock`)
+  for Host L2 summaries and writes; and inside `AgedCacheWorkload::RunAdmitStep`
+  (checking `CacheCoordinator::Admit`) on multi-group packed aged caches.
+  Each case runs twice with different sample counts and takes the difference,
+  which cancels setup. The counts are exact, so a change of more than 2% fails
+  the job. Scaling checks also fail it when the candidate breaks them and the
+  base did not (including on a new benchmark's first run): a full-cache
+  admission must not cost more in a 4x larger cache, a decode round's admission
+  must not cost more with 8x longer contexts, Host summary queries must stay
+  O(1) across 4x more Host L2 entries (and scale at most linearly with cache
+  group count), Host write-side mutations must not regress to scanning the Host
+  index, queued prompts must not trigger `Admit` or superlinear planning when
+  request slots are full, and multi-group packed eviction in an aged cache must
+  stay bounded as parent count grows 4x.
 - `timing` runs the full-size workloads (full cache with and without KV events,
-  256 x 128K-token decode) in alternating base and candidate processes and
-  reports thread-CPU medians. It sees memory effects that instruction counts
-  miss, such as cache misses and prefetching, but CI machines are shared and
-  noisy, so it only reports; confirm a reported regression locally.
+  256 x 128K-token decode, and 64K-entry Host summary queries) in alternating
+  base and candidate processes and reports thread-CPU medians. It sees memory
+  effects that instruction counts miss, such as cache misses and prefetching,
+  but CI machines are shared and noisy, so it only reports; confirm a reported
+  regression locally.
 
 Every pull request starts the workflow; one that changes no scheduler path
 skips its jobs, which then pass, so `Instruction counts` can be a required
@@ -211,11 +257,21 @@ locally, build both revisions' benchmarks and pass their directories:
 ```bash
 python3 test/ci_system/scheduler_perf_guard.py instructions \
   --base BASE_BIN_DIR --candidate CANDIDATE_BIN_DIR --output perf-guard \
-  --valgrind valgrind --callgrind-annotate callgrind_annotate
+  --valgrind valgrind --callgrind-annotate callgrind_annotate --nm nm
 python3 test/ci_system/scheduler_perf_guard.py timing \
   --base BASE_BIN_DIR --candidate CANDIDATE_BIN_DIR --output perf-guard \
   --rounds 3 --cpu 2
 ```
+
+# C++ include dependencies
+
+Run `python3 tokenspeed-scheduler/tests/check_cpp_architecture.py` from the
+repository root to check direct quoted includes under `csrc/`. The pre-commit
+hook uses the same command. Existing reverse dependencies are recorded in
+`tests/cpp_architecture_baseline.json` by source and target. Stale baseline
+entries fail the check so removed dependencies stay removed; rerun with
+`--update-baseline` and verify that the diff only removes the intended
+exception.
 
 # Sanitizer builds
 
@@ -295,3 +351,47 @@ adds `-Werror`. Under GCC it keeps reporting, without failing on, the
 flow-sensitive warnings that misfire inside libstdc++ at `-O2`
 (`maybe-uninitialized`, `free-nonheap-object`, `array-bounds`,
 `stringop-overflow`) and GCC 13's `dangling-reference`.
+
+## Scheduler clang-tidy plugin (`tokenspeed-*`)
+
+The scheduler C++ lint job builds `scheduler_tidy.so` from
+`tokenspeed-scheduler/tests/clang_tidy/` and loads its `tokenspeed-*` checks
+into the existing clang-tidy pass.
+
+- `tokenspeed-ceil-div`: in `tokenspeed-scheduler/csrc/`, use `CeilDiv(n, d)`
+  from `utils.h` for a non-negative count and positive divisor. The check flags
+  built-in integer division shaped like `(n + d - 1) / d` or `(n + (d - 1)) / d`,
+  including swapped addends, macro expansions and instantiated templates. It
+  compares operand trees, ignores range-preserving integer casts, and skips
+  potentially side-effecting divisors and the helper itself. It does not prove
+  arithmetic bounds or rewrite code.
+- `tokenspeed-widen-before-multiply`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, flags non-constant 32-bit (or narrower)
+  integer multiplications whose result is explicitly or implicitly widened to a
+  wider integer type (including `CheckedInt32(a * b)`, `static_cast<int64_t>(a * b)`,
+  `int64_t{a * b}`, container indexing, and pointer arithmetic/subscripts).
+  Widen a factor before multiplying.
+- `tokenspeed-implicit-narrowing`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, flags implicit integer narrowing from wider
+  than 32 bits to 32 bits or narrower (including narrowing compound assignments,
+  skipping compile-time constants proven to fit in the target range). Validate
+  the value against the destination range before casting (use `CheckedInt32`
+  for signed 32-bit destinations with `int64_t`-representable inputs).
+
+Use the helper script from the repository root to build/cache
+`tokenspeed-scheduler/build/scheduler_tidy.so`, run the FileCheck fixtures, or
+check changed files locally (requires matching Clang/LLVM dev packages and a
+configured `tokenspeed-scheduler/build/compile_commands.json`; set `LLVM_CONFIG`
+if multiple LLVM versions are installed):
+
+```bash
+# Build/cache the plugin and run FileCheck fixtures:
+python3 tokenspeed-scheduler/tests/clang_tidy/run.py --test
+
+# Check changed scheduler C++ files against HEAD (or --base origin/main):
+python3 tokenspeed-scheduler/tests/clang_tidy/run.py --changed
+
+# Check specific files (add --all-checks to run the full .clang-tidy suite):
+python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
+  tokenspeed-scheduler/csrc/scheduler/scheduler.cpp
+```

@@ -49,7 +49,6 @@ fn register(p: &mut OutputProcessor, request: TokenizedGenerateReqInput) {
             blockwise_logprob_order: true,
             pipeline_parallel: false,
             disaggregated: true,
-            lm_head_tp_under_dp: false,
             computes_prompt_logprobs: false,
         },
     };

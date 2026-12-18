@@ -35,7 +35,7 @@ except ModuleNotFoundError as exc:
     if exc.name != "torch_npu_memory_saver":
         raise
     raise ModuleNotFoundError(
-        "Install Ascend Memory Saver with 'python -m pip install torch-npu-memory-saver==0.1.7'.",
+        "Install Ascend Memory Saver with 'python -m pip install tokenspeed-torch-memory-saver-npu'.",
         name=exc.name,
     ) from exc
 
@@ -111,6 +111,10 @@ class AscendMemorySaverAdapter(NpuMemorySaver, TorchMemorySaverAdapter):
                 yield
             finally:
                 _named_region.active = previous
+
+    def kv_persistent_region(self):
+        """Bind CPU-backed KV-lifecycle buffers to the ``cache_transfer`` pool."""
+        return self.named_region("cache_transfer")
 
     def assert_cache_active(self) -> None:
         """Permit KV copies during weights-only sleep and reject uncertain mappings."""

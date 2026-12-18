@@ -529,10 +529,10 @@ def cdna4():
 @pytest.mark.parametrize(
     "ep_size,overrides,expected",
     [
-        # The DSv4.1 Flash workspace passes 32-bit offsets above 7808 rows at
-        # EP4 and 2624 at EP8; its DSpark draft fits more at both.
-        (4, {}, 7808),
-        (8, {}, 2624),
+        # DSv4.1 Flash and its DSpark draft fit more than the default chunk at
+        # both EP sizes (65504 and 61664 tokens per rank for the target).
+        (4, {}, 8192),
+        (8, {}, 8192),
         # A server without Petit keeps the default.
         (4, {"all2all_backend": "none"}, 8192),
     ],
@@ -544,13 +544,12 @@ def test_petit_caps_an_unset_chunk_at_its_capacity(cdna4, ep_size, overrides, ex
 
 
 def test_petit_validates_the_filled_chunk(cdna4) -> None:
-    # The yield must be at most half the final chunk: 4000 fits half of 8192
-    # but not half of the 7808 Petit fills in.
+    # The yield must be at most half the chunk Petit fills in: 4097 is not.
     args = _chunk_args(
-        ep_size=4, disaggregation_mode="prefill", prefill_chunk_yield_tokens=4000
+        ep_size=4, disaggregation_mode="prefill", prefill_chunk_yield_tokens=4097
     )
     with pytest.raises(
-        ValueError, match=r"at most half of --chunked-prefill-size \(7808\)"
+        ValueError, match=r"at most half of --chunked-prefill-size \(8192\)"
     ):
         resolve_chunked_prefill_size(args, _DSV41_FLASH, None)
 
@@ -567,9 +566,10 @@ def test_petit_leaves_the_chunk_off_cdna4() -> None:
     assert args.chunked_prefill_size == 8192
 
 
-@pytest.mark.parametrize("chunk", [4096, 7808])
-def test_petit_keeps_an_explicit_chunk_that_fits(cdna4, chunk) -> None:
-    args = _chunk_args(ep_size=4, chunk=chunk)
+@pytest.mark.parametrize("ep_size", [4, 8])
+@pytest.mark.parametrize("chunk", [4096, 32768])
+def test_petit_keeps_an_explicit_chunk_that_fits(cdna4, ep_size, chunk) -> None:
+    args = _chunk_args(ep_size=ep_size, chunk=chunk)
     resolve_chunked_prefill_size(args, _DSV41_FLASH, None)
     assert args.chunked_prefill_size == chunk
 
@@ -577,18 +577,18 @@ def test_petit_keeps_an_explicit_chunk_that_fits(cdna4, chunk) -> None:
 def test_petit_refuses_an_explicit_chunk_above_its_capacity(cdna4) -> None:
     with pytest.raises(
         ValueError,
-        match="--chunked-prefill-size 8192: Gluon Petit MegaMoE fits at most "
-        "7808 tokens per rank for dsv41_flash at EP4",
+        match="--chunked-prefill-size 61696: Gluon Petit MegaMoE fits at most "
+        "61664 tokens per rank for dsv41_flash at EP8",
     ):
         resolve_chunked_prefill_size(
-            _chunk_args(ep_size=4, chunk=8192), _DSV41_FLASH, None
+            _chunk_args(ep_size=8, chunk=61696), _DSV41_FLASH, None
         )
 
 
 def test_petit_refuses_a_decode_batch_above_its_capacity(cdna4) -> None:
-    # 8192 requests over 4 ranks x 6 verify tokens = 12288 rows per rank.
-    args = _chunk_args(ep_size=4, max_num_seqs=8192)
-    with pytest.raises(ValueError, match="decode batch needs 12288.*--max-num-seqs"):
+    # 44000 requests over 4 ranks x 6 verify tokens = 66000 rows per rank.
+    args = _chunk_args(ep_size=4, max_num_seqs=44000)
+    with pytest.raises(ValueError, match="decode batch needs 66000.*--max-num-seqs"):
         resolve_chunked_prefill_size(args, _DSV41_FLASH, None)
 
 
@@ -627,9 +627,9 @@ def test_petit_capacity_skips_a_draft_without_routed_experts(cdna4) -> None:
 
 
 def test_petit_capacity_is_the_smallest_among_the_served_models(cdna4) -> None:
-    # The DSpark shape fits more rows than the DSv4.1 Flash shape at EP4, so
+    # The DSpark shape fits more rows than the DSv4.1 Flash shape at EP8, so
     # either one in the draft's place decides the capacity.
-    args = _chunk_args(ep_size=4)
+    args = _chunk_args(ep_size=8)
     assert (
         gluon_petit_model_capacity(args, _DSV41_FLASH, _DSV41_FLASH_DSPARK).profile
         == gluon_petit_model_capacity(args, _DSV41_FLASH_DSPARK, _DSV41_FLASH).profile

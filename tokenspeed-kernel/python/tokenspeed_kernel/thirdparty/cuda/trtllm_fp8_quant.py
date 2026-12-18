@@ -27,27 +27,15 @@ Both compute the same values as the TensorRT-LLM ops they replace:
 """
 
 import functools
-from pathlib import Path
 
 import torch
-
-
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_trtllm_fp8_quant_module():
     """Load the pre-compiled trtllm_fp8_quant shared library via TVM FFI."""
-    import tvm_ffi
-
-    so_path = _objs_dir() / "trtllm_fp8_quant" / "trtllm_fp8_quant.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel trtllm_fp8_quant library not found at {so_path}. "
-            "Run `pip install -e tokenspeed_kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("trtllm_fp8_quant")
 
 
 def fp8_quantize_1x128(

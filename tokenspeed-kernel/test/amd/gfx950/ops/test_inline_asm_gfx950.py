@@ -680,9 +680,9 @@ def _offline_warmup(fn, compiled):
     )
 
     def warmup(*args, grid, **kwargs):
-        bound, specialization, options = binder(*args, **kwargs)
+        bound, specialization, _ = binder(*args, **kwargs)
         options, signature, constexprs, attrs = fn._pack_args(
-            backend, kwargs, bound, specialization, options
+            backend, kwargs, bound, specialization
         )
         source = gluon._runtime.GluonASTSource(fn, signature, constexprs, attrs)
         kernel = triton.compile(source, target=target, options=options.__dict__)

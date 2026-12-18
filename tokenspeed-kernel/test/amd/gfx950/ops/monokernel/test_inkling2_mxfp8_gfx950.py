@@ -50,6 +50,7 @@ from tokenspeed_kernel.ops.moe._triton.common import _routing  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+    GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
@@ -258,6 +259,7 @@ def _regular_expert_mm(local, x, bank, ids, per_token):
         num_warps=4,
         num_stages=2,
         enable_fp_fusion=False,
+        **GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     )
     return y.float().cpu()
 

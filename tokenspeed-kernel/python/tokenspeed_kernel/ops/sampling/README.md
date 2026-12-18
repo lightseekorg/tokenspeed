@@ -19,35 +19,62 @@ memory atomics. Each wrap of the low word increments the high word once.
 The two words are read together only after the CTA barrier, so the global
 histogram still receives the exact 64-bit sum.
 
-The multi-block Top-K radix pass publishes each CTA's histogram updates before
-thread 0 increments `finished_block_cnt`. Every writer executes a device fence,
-then all threads meet at a CTA barrier before that completion notification.
-The last CTA can then scan the complete histogram, choose the next bucket and
-clear the histogram without racing a late writer. The barrier after the
-completion notification only distributes the last-CTA decision within a block;
-it cannot order another CTA's earlier writes.
+The final block of each radix pass reuses shared memory for global bucket
+counts, keeping the serial boundary search local and in its original order.
+Only the first pass computes the full row total, used locally to set the
+mass budget. It is not the denominator for normalization. The last pass
+uses 1024 buckets for its 10-bit digit; the global row stride is unchanged.
+The register budget targets four resident blocks per 64-warp SM. The
+occupancy query still sets the grid from the device and batch shape.
 
-Accurate bucket counts bound both the survivor buffers and the K-element output.
-An undercount can incorrectly trigger `len == k` early termination and write more
-than K results. In the fused workspace, the last row's index output is adjacent
-to the Top-P counters, so this can corrupt a Top-P input pointer even though the
-two stages have disjoint workspace regions and correct stream dependencies.
-The same synchronization is required for eager execution and graph replay.
+With Top-K disabled, the three radix passes select by cumulative probability
+mass, not by a fixed candidate count. During the first scan each group records
+the highest threshold it meets using the first radix digit as a level.
+The last block chooses the threshold at the bottom of the boundary bucket
+and packs group decisions into a bitmap. Each group covers 128 probabilities.
+The second scan skips groups strictly below it. This does not change the
+histogram, rerun selection, or impose a capacity on winners.
+Refinement cannot move the cutoff below this bucket, so
+unmarked groups have no contributions. A marked group still uses the final
+inclusive FP32 threshold, preserving all ties. The bitmap reuses the former
+last-pass output buffer. Unaligned inputs, incomplete 4096-value words and
+uncut rows are processed without pruning.
 
-`test/nvidia/ops/test_sampling_topk_sync.py` runs the real radix kernel with
-delayed global histogram atomics. It checks bucket counts, stable Top-K results
-and Top-P counter integrity for uniform and K+1 boundary inputs in both modes.
+One 128-thread block per Top-P row computes the normalization factor, skipping
+only groups proved empty. Separate blocks then write every output position,
+including zeros. Both kernels use the same row predicate. The reduction
+preserves per-thread FP32 addition order even when summing small retained
+values first would change the denominator.
 
-The bucket counts also hold only while every radix pass reads the same input.
-With programmatic dependent launch (PDL), a kernel may start before the
-preceding kernel's stores are visible, and the softmax kernels signal launch
-completion while other threads of the block are still storing probabilities.
-Every kernel of the pipeline therefore calls `cudaGridDependencySynchronize()`
-before it touches global memory. A pass that histograms a row while softmax is
-still writing it counts values the later passes no longer see, which exceeds
-the output capacity in the same way as an undercount. `test/nvidia/ops/test_sampling_topk_pdl.py` runs the pipeline behind
-a producer that signals launch completion before it stores the probabilities,
-and checks the renormalized rows and the Top-P input pointers in both modes.
+Top-K uses the per-row rank and a fixed output stride of 128. Keys are
+ordered by descending FP32 probability then ascending token ID. Each of 256
+threads nominates the best key in a disjoint sample. The Kth nominee is a
+safe inclusive bound: at least K distinct input keys are as good. A missing
+nomination sorts last.
+
+Each CTA scans disjoint 2048-token tiles after sampling. If a tile has more
+than 128 qualifying keys, exact radix selection retains its best 128. Each
+discarded key has at least 128 better keys in that tile, so it cannot win
+globally. The row buffer has 128 slots per tile; no truncation by arrival
+order, retry, or second dense read is needed. The final CTA selects the
+exact requested rank using only this contiguous list. The apply stage sorts
+its winners before the original FP32 Top-P prefix scan.
+
+Out-of-place Top-K clearing shares the tile traversal. The main stream owns
+Top-K rows through scatter, and the side stream owns Top-P-only rows through
+writeback. Both wait for initialization and join before the next consumer.
+In-place writes follow the last reduction or selection reading that row;
+greedy and uncut rows remain untouched in this mode. Out-of-place output
+must not overlap the input. Empty batches are a no-op; the vocabulary must
+be nonempty.
+
+The eager and captured paths use the same kernel boundaries. With PDL,
+each consumer waits via `cudaGridDependencySynchronize()` before reading its
+producer's output. `test/nvidia/ops/test_sampling_topk_sync.py` delays actual
+candidate writes and checks each iteration for delayed writes, candidate
+bounds, stable IDs, values and adjacent Top-P pointers. In
+`test_sampling_topk_pdl.py`, a producer signals before replacing stale peaks
+that would otherwise make the sampled bound exclude fresh winners.
 
 ## Pool-indexed verification
 
