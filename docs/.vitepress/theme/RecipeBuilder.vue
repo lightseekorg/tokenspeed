@@ -19,11 +19,13 @@ const props = defineProps<{ models?: string[] }>();
 const byName = (a: string, b: string) =>
   a.localeCompare(b, "en", { numeric: true, sensitivity: "base" });
 
-// A page lists its models in its own order; the full builder sorts them by
-// family and then by name.
+// A page lists its models in its own order; the full builder leaves out
+// page-only models and sorts the rest by family and then by name.
 const shown: Recipe[] = props.models
   ? props.models.map((id) => recipes.find((r) => r.id === id)!)
-  : [...recipes].sort((a, b) => byName(a.family, b.family) || byName(a.name, b.name));
+  : recipes
+      .filter((r) => !r.pageOnly)
+      .sort((a, b) => byName(a.family, b.family) || byName(a.name, b.name));
 
 const families = [...new Set(shown.map((recipe) => recipe.family))].map((family) => ({
   family,
