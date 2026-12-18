@@ -1688,6 +1688,50 @@ class _HeadOnlyTarget(BaseCausalLM):
     model_cls = _EmbeddingOnlyDraft
 
 
+class _FusedInputRecorder(torch.nn.Module):
+    """Stand-in for the draft layer: records the fused input it gets."""
+
+    def __init__(self, hidden_size: int):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.inputs: list[torch.Tensor] = []
+
+    def write_kv(self, positions, hidden_states, input_ids, locations, ctx):
+        self.inputs.append(hidden_states)
+
+
+class _RecordingDraft(_EmbeddingOnlyDraft):
+    """Stand-in for the draft transformer (GPU kernels and weights): it
+    records the fused input of a forward and of a K/V write, and a forward
+    returns its first stream."""
+
+    def __init__(self, config, mapping, quant_config, prefix):
+        super().__init__(config, mapping, quant_config, prefix)
+        self.layers = torch.nn.ModuleList([_FusedInputRecorder(config.hidden_size)])
+
+    def forward(self, input_ids, positions, ctx, *, input_embeds):
+        layer = self.layers[0]
+        layer.inputs.append(input_embeds)
+        return input_embeds[:, : layer.hidden_size], None
+
+
+def _draft_decode_ctx(rows: int) -> ForwardContext:
+    """A one-rank decode forward of ``rows`` draft rows."""
+    return ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=rows,
+        num_extends=0,
+        input_num_tokens=rows,
+        output_layout=None,
+        forward_mode=ForwardMode.DECODE,
+        all_decode_or_idle=True,
+        global_num_tokens=[rows],
+        global_bs=[rows],
+    )
+
+
+@_requires_cuda
 def test_mtp_fc_hidden_reaches_the_gemm_registry_as_rows_of_streams(
     monkeypatch, tmp_path
 ):
@@ -1705,9 +1749,7 @@ def test_mtp_fc_hidden_reaches_the_gemm_registry_as_rows_of_streams(
         tie_word_embeddings=False,
         draft_moe_quantization="none",
     )
-    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _RecordingDraft)
     draft = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(config, mapping).to(
         device="cuda", dtype=torch.bfloat16
     )
@@ -1722,16 +1764,23 @@ def test_mtp_fc_hidden_reaches_the_gemm_registry_as_rows_of_streams(
         for layer in (draft.fc_embedding, draft.fc_hidden):
             layer.weight.copy_(randn(*layer.weight.shape))
     tokens = 3
-    embedded = randn(tokens, 4)
+    ids = torch.tensor([1, 5, 2], device="cuda")
     captured = randn(tokens, 4 * 4)
 
     capture = ShapeCapture.get()
     capture.clear()
     capture.enabled = True
     try:
-        fused = draft._fuse_inputs(embedded, captured)
+        draft.write_draft_kv(
+            _draft_decode_ctx(tokens),
+            ids,
+            torch.arange(tokens, device="cuda"),
+            captured,
+            locations=(),
+        )
     finally:
         capture.enabled = False
+    (fused,) = draft.model.layers[0].inputs
     path = tmp_path / "shapes.json"
     capture.dump(path)
     capture.clear()
@@ -1740,6 +1789,7 @@ def test_mtp_fc_hidden_reaches_the_gemm_registry_as_rows_of_streams(
     )
     assert rows == [tokens, tokens * 4]
 
+    embedded = draft.model.embed_tokens(ids)
     streams = draft.pre_fc_norm_hidden(captured).unflatten(-1, (4, 4))
     expected = torch.nn.functional.linear(
         streams, draft.fc_hidden.weight
@@ -1758,8 +1808,9 @@ def test_mtp_fc_hidden_reaches_the_gemm_registry_as_rows_of_streams(
 def test_mtp_decode_step_fuses_its_inputs_up_to_the_kernel_rows(monkeypatch, rows):
     """A decode step of at most ``MTP_FUSE_INPUTS_MAX_ROWS`` rows (the first
     step of 4 requests has 16) gets its fused input from the one-launch
-    kernel, a larger one from the layer chain. The transformer is a stand-in
-    that returns its input; the draft head, norms and linears are real."""
+    kernel, a larger one from the layer chain (as a K/V write gets it). The
+    transformer is a stand-in that records its input; the draft head, norms
+    and linears are real."""
     hidden_size, vocab = 512, 64
     mapping = Mapping(rank=0, world_size=1)
     config = PretrainedConfig(
@@ -1771,7 +1822,7 @@ def test_mtp_decode_step_fuses_its_inputs_up_to_the_kernel_rows(monkeypatch, row
         tie_word_embeddings=False,
         draft_moe_quantization="none",
     )
-    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
+    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _RecordingDraft)
     draft = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(config, mapping).to(
         device="cuda", dtype=torch.bfloat16
     )
@@ -1793,29 +1844,12 @@ def test_mtp_decode_step_fuses_its_inputs_up_to_the_kernel_rows(monkeypatch, row
     ids = torch.randint(0, vocab, (rows,), generator=generator, device="cuda")
     ids = ids.to(torch.int32)
     captured = randn(rows, 4 * hidden_size, scale=3.0)
-    seen = []
+    ctx = _draft_decode_ctx(rows)
+    positions = torch.arange(rows, device="cuda")
+    draft(ctx, ids, positions, captured_hidden_states=captured)
+    draft.write_draft_kv(ctx, ids, positions, captured, locations=())
 
-    def transformer_forward(input_ids, positions, ctx, *, input_embeds):
-        seen.append(input_embeds)
-        return input_embeds[:, :hidden_size], None
-
-    monkeypatch.setattr(draft.model, "forward", transformer_forward)
-    ctx = ForwardContext(
-        attn_backend=None,
-        token_to_kv_pool=None,
-        bs=rows,
-        num_extends=0,
-        input_num_tokens=rows,
-        output_layout=None,
-        forward_mode=ForwardMode.DECODE,
-        all_decode_or_idle=True,
-        global_num_tokens=[rows],
-        global_bs=[rows],
-    )
-    draft(ctx, ids, torch.arange(rows, device="cuda"), captured_hidden_states=captured)
-
-    (fused,) = seen
-    chain = draft._fuse_inputs(draft.model.embed_tokens(ids), captured)
+    fused, chain = draft.model.layers[0].inputs
     if rows > MTP_FUSE_INPUTS_MAX_ROWS:
         assert torch.equal(fused, chain)
         return
@@ -3828,34 +3862,32 @@ def test_ple_prescan_rejects_invalid_checkpoint(tmp_path, indexed, error):
 @pytest.mark.parametrize("offload", [False, True])
 def test_ple_online_fp8_checkpoint_prescan(monkeypatch, tmp_path, draft, offload):
     _, ple = _ple_checkpoint_loader_stub(torch.float8_e4m3fn, offload=offload)
+    # Both heads are built by their real constructors; only the transformer
+    # (GPU kernels) is substituted, and it carries the PLE under test.
+    config = PretrainedConfig(
+        hidden_size=128,
+        vocab_size=128,
+        hc_count=4,
+        rms_norm_eps=1e-6,
+        num_hidden_layers=1,
+        tie_word_embeddings=False,
+        draft_moe_quantization="none",
+        num_experts=None,
+        split_ngram_parts=2,
+    )
     if draft:
-        # The draft head is built by its real constructor; only the transformer
-        # (GPU kernels) is substituted, and it carries the PLE under test.
         monkeypatch.setattr(
             qwen4_exp_nextn, "Qwen4ExpDraftModel", _SharedHeadDraftTransformer
         )
         model = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(
-            PretrainedConfig(
-                hidden_size=128,
-                vocab_size=128,
-                hc_count=4,
-                rms_norm_eps=1e-6,
-                num_hidden_layers=1,
-                tie_word_embeddings=False,
-                draft_moe_quantization="none",
-                num_experts=None,
-                split_ngram_parts=2,
-            ),
-            Mapping(rank=0, world_size=1),
+            config, Mapping(rank=0, world_size=1)
         )
         checkpoint_prefix = "mtp."
     else:
-        model = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
-        torch.nn.Module.__init__(model)
-        model.config = SimpleNamespace(num_experts=None, split_ngram_parts=2)
-        model.mapping = Mapping(rank=0, world_size=1)
-        model.quant_config = None
-        model.model = torch.nn.Module()
+        monkeypatch.setattr(
+            Qwen4ExpForCausalLM, "model_cls", _SharedHeadDraftTransformer
+        )
+        model = Qwen4ExpForCausalLM(config, Mapping(rank=0, world_size=1))
         checkpoint_prefix = "model."
     model.model.ple = ple
 

@@ -89,30 +89,6 @@ def test_qsa_sparse_attends_the_prewritten_cache(monkeypatch, forward_name):
     sparse.assert_called_once_with(q, layer, pool, topk, ctx, None)
 
 
-@pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
-def test_qsa_sparse_hands_the_output_gate_to_the_kernels(monkeypatch, forward_name):
-    backend = object.__new__(QSAAttnBackend)
-    sparse = Mock(return_value=object())
-    monkeypatch.setattr(backend, "_sparse_attention", sparse)
-    q, k, v, layer, locs, pool = (object() for _ in range(6))
-    topk, ctx, gate = object(), object(), object()
-    assert backend.applies_sigmoid_output_gate(layer)
-    output = getattr(backend, forward_name)(
-        q,
-        k,
-        v,
-        layer,
-        locs,
-        pool,
-        bs=1,
-        topk_indices=topk,
-        ctx=ctx,
-        sigmoid_output_gate=gate,
-    )
-    assert output is sparse.return_value
-    sparse.assert_called_once_with(q, layer, pool, topk, ctx, gate)
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
 def test_qsa_dense_fallback_gates_after_mha(monkeypatch, forward_name):
@@ -1338,7 +1314,9 @@ def test_qsa_indexer_replays_inline_over_prepared_rows(monkeypatch) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 def test_qsa_attends_inline_over_a_padded_eager_forward() -> None:
     """A padded eager forward on a captured shape runs QSA inline over the
-    bucket's rows: live rows match the unpadded forward, padding rows are zero."""
+    bucket's rows: live rows match the unpadded forward, padding rows are zero.
+    The sparse attention applies the sigmoid output gate to its output."""
+    from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
     from tokenspeed_kernel.selection import kernel_override
     from transformers import PretrainedConfig
 
@@ -1473,6 +1451,11 @@ def test_qsa_attends_inline_over_a_padded_eager_forward() -> None:
             )
             ctx, positions = begin(batch)
             reset()
+            ungated = attention.attend(
+                q, None, None, ctx, topk_indices=layer(hidden, positions, ctx)
+            ).clone()
+            ctx, positions = begin(batch)
+            reset()
             assert not root.attention_is_capture_ready(attention, ForwardMode.EXTEND)
             expected = attention.attend(
                 q,
@@ -1482,6 +1465,7 @@ def test_qsa_attends_inline_over_a_padded_eager_forward() -> None:
                 topk_indices=layer(hidden, positions, ctx),
                 sigmoid_output_gate=gate,
             ).clone()
+            torch.testing.assert_close(expected, sigmoid_mul(ungated, gate))
             ctx, positions = begin(batch)
             assert indexer.prepare_prefill_metadata(
                 bucket, slots, ForwardMode.EXTEND, capture=False

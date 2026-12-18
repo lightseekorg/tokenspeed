@@ -227,9 +227,6 @@ class TestPrefillCaptureStreamTest:
             """Minimal owner with the shared buffers used by real bucket captures."""
 
             def __init__(self):
-                self.memory_saver_adapter = TorchMemorySaverAdapter.create(
-                    enable=False, device="cpu"
-                )
                 self.num_warmup = 2
                 self.memory_saver_adapter = TorchMemorySaverAdapter.create(
                     False, device="cuda"
@@ -2021,9 +2018,6 @@ def test_all_capture_stages_warm_the_execution_stream():
             x = torch.zeros(17, 32, device="cuda")
             fresh = torch.ones_like(x)
             owner = PrefillGraph.__new__(PrefillGraph)
-            owner.memory_saver_adapter = TorchMemorySaverAdapter.create(
-                enable=False, device="cpu"
-            )
             owner.num_warmup = 2
             owner.memory_saver_adapter = TorchMemorySaverAdapter.create(
                 False, device="cuda"

@@ -46,12 +46,26 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (  # noqa: E402
     Qwen4ExpTextConfig,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
+from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
+    ForwardOutputLayout,
+)
+from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
+    AttentionBackend,
+)
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (  # noqa: E402
+    Qwen4ExpBackend,
+)
 from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp_ple import (  # noqa: E402
     Qwen4ExpPLEBackend,
 )
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (  # noqa: E402
     in_forward_state_checkpoints,
+)
+from tokenspeed.runtime.layers.attention.configs.base import (  # noqa: E402
+    AttnConfig,
+    SoftmaxAttnConfig,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (  # noqa: E402
     QWEN4_EXP_PLE_CACHE_GROUP,
@@ -138,6 +152,41 @@ def _backend(fields: dict[str, torch.Tensor]) -> Qwen4ExpPLEBackend:
     )
     backend.init_cuda_graph_state(4)
     return backend
+
+
+def _composite(ple_backend: Qwen4ExpPLEBackend) -> Qwen4ExpBackend:
+    """The model's composite backend around ``ple_backend``: the layer finds
+    its PLE backend there, as in serving."""
+    spec = SoftmaxAttnConfig(
+        num_attention_heads=1, num_kv_heads=1, head_dim=8, attn_tp_size=1
+    )
+    config = AttnConfig(
+        device="cuda",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="none",
+        context_len=PAGES,
+        max_bs=4,
+        max_resident_requests=4,
+        components=(spec,),
+    )
+    return Qwen4ExpBackend(config, AttentionBackend(config, spec), ple_backend, None)
+
+
+def _extend_ctx(composite: Qwen4ExpBackend, lengths: torch.Tensor) -> ForwardContext:
+    """The context of an extend forward of ``lengths`` new tokens per request."""
+    bs = lengths.numel()
+    return ForwardContext(
+        attn_backend=composite,
+        token_to_kv_pool=composite.ple_backend.cache_pool,
+        bs=bs,
+        num_extends=bs,
+        input_num_tokens=int(lengths.sum()),
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=ForwardOutputLayout(
+            num_extends=bs, num_prefill_outputs=bs, num_decodes=0, decode_width=1
+        ),
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -359,7 +408,7 @@ def test_inline_prefill_capture_matches_the_live_layout():
     }
     initial = {name: field.clone() for name, field in fields.items()}
     backend = _backend(fields)
-    layer._ple_backend = lambda ctx: backend
+    composite = _composite(backend)
     bucket, slots = 64, 4
     backend.init_prefill_graph_state(bucket, slots)
 
@@ -388,12 +437,7 @@ def test_inline_prefill_capture_matches_the_live_layout():
             extend_with_prefix=bool(before.any()),
             query_shard=None,
         )
-        return SimpleNamespace(
-            bs=bs,
-            forward_mode=ForwardMode.EXTEND,
-            token_to_kv_pool=backend.cache_pool,
-            global_num_tokens=None,
-        )
+        return _extend_ctx(composite, lengths)
 
     def reset():
         for name, field in fields.items():
@@ -500,7 +544,7 @@ def test_inline_prefill_capture_stores_in_forward_checkpoints():
     }
     initial = {name: field.clone() for name, field in fields.items()}
     backend = _backend(fields)
-    layer._ple_backend = lambda ctx: backend
+    composite = _composite(backend)
     bucket, slots = 64, 4
     backend.init_prefill_graph_state(bucket, slots)
 
@@ -530,12 +574,7 @@ def test_inline_prefill_capture_stores_in_forward_checkpoints():
             query_shard=None,
             extend_state_checkpoint_lens_cpu=checkpoint_lens,
         )
-        return SimpleNamespace(
-            bs=bs,
-            forward_mode=ForwardMode.EXTEND,
-            token_to_kv_pool=backend.cache_pool,
-            global_num_tokens=None,
-        )
+        return _extend_ctx(composite, lengths)
 
     def reset():
         for name, field in fields.items():

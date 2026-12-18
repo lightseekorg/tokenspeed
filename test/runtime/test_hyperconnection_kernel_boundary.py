@@ -773,6 +773,20 @@ class _DeferringMoE(torch.nn.Module):
 
 
 class _DeferringMoELayer(_TailFusionLayer):
+    """A tail-fusion layer whose MLP is the MoE block ``moe``."""
+
+    def __init__(
+        self,
+        config: HyperConnectionConfig,
+        pre_gather: bool,
+        final_gather: bool,
+        ple: bool,
+        moe: _DeferringMoE,
+    ):
+        super().__init__(config, pre_gather, final_gather, ple)
+        self.mlp = moe
+        self.is_moe = True
+
     def forward(
         self, positions, hidden_states, residual, ctx, input_ids, aux_hidden_states
     ):
@@ -798,10 +812,9 @@ def test_deferred_moe_finalize_joins_the_next_combine(boundary: str) -> None:
             pre_gather=boundary == "pre_gather" and index == 1,
             final_gather=boundary == "final_gather" and index == 2,
             ple=boundary == "ple" and index == 1,
+            moe=_DeferringMoE(config.hidden_size, top_k=4, defer=False),
         )
         layer.load_state_dict(old.state_dict(), strict=False)
-        layer.is_moe = True
-        layer.mlp = _DeferringMoE(config.hidden_size, top_k=4, defer=False)
         model.layers[index] = layer.to(device="cuda", dtype=dtype)
     ids = torch.arange(4, device="cuda")
     ctx = SimpleNamespace(

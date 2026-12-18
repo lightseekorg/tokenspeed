@@ -20,6 +20,7 @@
 
 """The Qwen3.5 MoE block's deferred finalize; only the GPU experts are replaced."""
 
+from functools import partial
 from unittest.mock import patch
 
 import pytest
@@ -44,14 +45,17 @@ pytestmark = pytest.mark.skipif(
 
 
 class TokenOrderExperts(nn.Module):
-    """Stand-in for GPU experts: expert e computes (e + 1) * x per route, and
-    defers its FP32 slot-order finalize as the gfx950 A4W4 kernel does."""
+    """Stand-in for GPU experts: expert e computes (e + 1) * x per route.
 
-    def __init__(self, *, num_experts, hidden_size, **kwargs):
+    With ``slot_sum`` they defer their FP32 slot-order finalize as the gfx950
+    A4W4 kernel does; without it the block lets them finalize.
+    """
+
+    def __init__(self, *, num_experts, hidden_size, slot_sum=True, **kwargs):
         super().__init__()
         self.num_experts = num_experts
         self.topk_output_format = TopKOutputFormat.STANDARD
-        self.deferred_finalize_is_slot_sum = True
+        self.deferred_finalize_is_slot_sum = slot_sum
 
     def forward(self, *, hidden_states, topk_output, do_finalize, **kwargs):
         ids, weights = topk_output.topk_ids, topk_output.topk_weights
@@ -102,9 +106,7 @@ def _randomize(block) -> Qwen3_5MoeSparseMoeBlock:
 
 
 def _block(defers: bool) -> Qwen3_5MoeSparseMoeBlock:
-    block = _make_block(TokenOrderExperts)
-    block.experts.deferred_finalize_is_slot_sum = defers
-    return _randomize(block)
+    return _randomize(_make_block(partial(TokenOrderExperts, slot_sum=defers)))
 
 
 def _ctx(tokens: int) -> ForwardContext:
@@ -188,11 +190,11 @@ class HalfInput(nn.Module):
         return hidden_states * 0.5
 
 
-def _mxfp4_shared_block():
+def _mxfp4_shared_block(slot_sum: bool = True):
     quant = Mxfp4Config(
         is_checkpoint_mxfp4_serialized=True, use_dynamic_mxfp4_activations=True
     )
-    return _randomize(_make_block(FusingExperts, quant))
+    return _randomize(_make_block(partial(FusingExperts, slot_sum=slot_sum), quant))
 
 
 @pytest.mark.parametrize("tokens", [1, 5, 32])
@@ -200,6 +202,11 @@ def _mxfp4_shared_block():
 def test_fused_shared_expert_rows_follow_the_routes(tokens):
     torch.manual_seed(13)
     block = _mxfp4_shared_block()
+    # An unfused twin with the same weights: its routed experts are the same,
+    # and its shared expert computes the rows the stand-in kernel adds.
+    torch.manual_seed(13)
+    unfused = _mxfp4_shared_block()
+    unfused.shared_expert = HalfInput()
     shared = block.shared_expert
     loaded = shared.gate_up_proj.weight.data.clone()
     block.process_weights_after_loading(block)
@@ -219,20 +226,19 @@ def test_fused_shared_expert_rows_follow_the_routes(tokens):
     assert deferred.route_rows is None
     assert torch.equal(deferred.shared_output, x * 0.5)
 
-    # An unfused block with the same routed experts and a shared expert that
-    # computes the same rows gives the same bits.
-    block.experts.fused_weights = None
-    block.shared_expert_fused = False
-    block.shared_expert = HalfInput()
-    assert torch.equal(moe_finalize_gate_add(deferred), block(x, total, capacity, ctx))
+    # The unfused twin gives the same bits.
+    assert not unfused.shared_expert_fused
+    assert torch.equal(
+        moe_finalize_gate_add(deferred), unfused(x, total, capacity, ctx)
+    )
 
 
 @torch.inference_mode()
 def test_fused_shared_expert_refuses_the_kernel_finalize():
     # The kernel's own finalize would add the shared rows without the gate.
-    block = _mxfp4_shared_block()
+    block = _mxfp4_shared_block(slot_sum=False)
     block.process_weights_after_loading(block)
-    block.experts.deferred_finalize_is_slot_sum = False
+    assert block.shared_expert_fused
     x = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
     ctx = _ctx(4)
     total, capacity = block.comm_manager.get_num_tokens(ctx)

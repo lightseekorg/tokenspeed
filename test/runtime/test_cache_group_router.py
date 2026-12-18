@@ -494,15 +494,16 @@ class TestGroupTableStacksTest:
                 atom_pages_per_block=1,
             ),
         ]
+        # A CPU stack fills through the torch reference of the kernels.
         stacks_cuda, stacks_ref = (
             GroupTableStacks(
                 specs,
                 max_bs=4,
                 max_tokens_per_req=1,
                 max_extend_tokens=0,
-                device="cuda",
+                device=device,
             )
-            for _ in range(2)
+            for device in ("cuda", "cpu")
         )
         bs, full_blocks, swa_blocks = 3, 1100, 1024
         packed = torch.randint(
@@ -516,8 +517,8 @@ class TestGroupTableStacksTest:
             for stacks in (stacks_cuda, stacks_ref):
                 stacks.tables.fill_(7)
             stacks_cuda.fill(4, bs, raw)
-            stacks_ref._fill_torch(4, bs, [full, swa])
-            assert torch.equal(stacks_cuda.tables, stacks_ref.tables)
+            stacks_ref.fill(4, bs, {FULL: full.cpu(), SWA: swa.cpu()})
+            assert torch.equal(stacks_cuda.tables.cpu(), stacks_ref.tables)
         assert stacks_cuda.tables[0, :bs, 2 * 1024 :].any()
         assert not stacks_cuda.tables[1, :, 1024 + 1 :].any()
         assert not stacks_cuda.tables[:, bs:].any()

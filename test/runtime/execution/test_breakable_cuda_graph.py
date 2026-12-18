@@ -660,6 +660,10 @@ class TestPrefillGraphSharedOutputs:
             return out, a @ w2
 
         graph = PrefillGraph.__new__(PrefillGraph)
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
         graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
             False, device="cuda"
         )
