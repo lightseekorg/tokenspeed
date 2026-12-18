@@ -115,6 +115,7 @@ def _iris_pull_exchange(
     ITERS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
+    CYCLIC: gl.constexpr,
 ):
     """``output[p * words + i] = buffer_p[source_offset + i]`` for every rank
     ``p`` and ``i < words``, over int32 words.
@@ -148,8 +149,9 @@ def _iris_pull_exchange(
                 16,
             ),
         )
-    # Programs start on different ranks to spread the reads over the links.
-    rotation = pid % WORLD
+    # The paired KVP exchanges keep each GPU on its own cyclic peer order.
+    # Other calls spread the starting ranks over the programs.
+    rotation = 0 if CYCLIC else pid % WORLD
     for it in gl.static_range(ITERS):
         rows = (pid * ITERS + it) * LANES + lane
         offsets = rows[:, None] * 4 + element[None, :]
@@ -354,6 +356,7 @@ class IrisPullExchange:
         self._arch = iris_arch_policy()
         self.peers = peers
         self.buffer = peers.ctx.zeros((words,), dtype=torch.int32)
+        self._input_capacity = self.max_bytes
         self.ready = peers.ctx.zeros((peers.world_size,), dtype=torch.int32)
         self.done = peers.ctx.zeros((peers.world_size,), dtype=torch.int32)
         # The last call's epoch, then the current call's finished programs.
@@ -363,9 +366,29 @@ class IrisPullExchange:
     def max_bytes(self) -> int:
         return self.buffer.numel() * 4
 
+    @property
+    def input_capacity(self) -> int:
+        """Size available to ordinary producers, excluding reserved storage."""
+        return self._input_capacity
+
+    def reserve_record_input(self, ordinary_bytes: int) -> torch.Tensor:
+        """Before capture, reserve the full input for an explicit records producer.
+
+        Other exchanges keep the capacity they had without the reservation.
+        The two views alias and must be used in sequence on the same stream.
+        """
+        limit = _words(ordinary_bytes) * 4
+        if not 0 < limit < self.max_bytes or self._input_capacity not in (
+            self.max_bytes,
+            limit,
+        ):
+            raise ValueError("inconsistent ordinary exchange capacity")
+        self._input_capacity = limit
+        return self.buffer
+
     def input(self, nbytes: int) -> torch.Tensor | None:
         """The buffer's first ``nbytes`` (uint8), or None past its capacity."""
-        if nbytes > self.max_bytes:
+        if nbytes > self.input_capacity:
             return None
         return self.buffer.view(torch.uint8)[:nbytes]
 
@@ -399,13 +422,30 @@ class IrisPullExchange:
 
     def all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
         """Every rank's ``input`` bytes into ``output``, in rank order."""
-        self._pull(output, input.nbytes // 4, 0)
+        words = input.nbytes // 4
+        self._pull(output, words, 0, cyclic=self._cyclic_share(words, 3776))
 
     def all_to_all(self, output: torch.Tensor, input: torch.Tensor) -> None:
         """Every rank's ``input`` chunk for this rank into ``output``, in rank
         order: ``input``'s bytes split evenly by destination rank."""
         words = input.nbytes // 4 // self.peers.world_size
-        self._pull(output, words, self.peers.rank * words)
+        self._pull(
+            output,
+            words,
+            self.peers.rank * words,
+            cyclic=self._cyclic_share(words, 3084),
+        )
+
+    def _cyclic_share(self, words: int, words_per_row: int) -> bool:
+        """K3.1 TP8 verify, for an exchange with a reserved records workspace.
+
+        Per peer, the gather carries 2048 scores and 12 FP8 query heads of
+        576 bytes. The return carries 12 records of 257 int32 words each.
+        """
+        if self.input_capacity >= self.max_bytes or self.peers.world_size != 8:
+            return False
+        rows, extra = divmod(words, words_per_row)
+        return extra == 0 and 96 <= rows <= 288 and rows % 6 == 0
 
     def can_combine_records(
         self,
@@ -465,7 +505,14 @@ class IrisPullExchange:
         )
         return output
 
-    def _pull(self, output: torch.Tensor, words: int, source_offset: int) -> None:
+    def _pull(
+        self,
+        output: torch.Tensor,
+        words: int,
+        source_offset: int,
+        *,
+        cyclic: bool = False,
+    ) -> None:
         warps, iters = _launch_shape(words)
         # Words one subgroup moves per tile: a lane's 16 bytes each.
         tile_words = 4 * triton.runtime.driver.active.get_current_target().warp_size
@@ -481,6 +528,7 @@ class IrisPullExchange:
             RANK=self.peers.rank,
             WORLD=self.peers.world_size,
             ITERS=iters,
+            CYCLIC=cyclic,
             NUM_WARPS=warps,
             PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
             num_warps=warps,

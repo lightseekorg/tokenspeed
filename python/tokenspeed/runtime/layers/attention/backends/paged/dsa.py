@@ -3379,7 +3379,34 @@ class DSABackend(PagedAttentionBackend):
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
         )
+        # Decide collectively using sizes and configuration. The query is
+        # in the completed gather's output, independent of the send buffer.
+        reserved = getattr(layer, "decode_record_input", None)
         workspace = None
+        exchange_first = False
+        if (
+            reserved is not None
+            and reserved[0] == self.kvp_group
+            and not workspace_bytes
+            and value_projection is not None
+            and value_projection.gate is not None
+            and gathered_query is not None
+            and q_len_per_req == 6
+            and self.kernel_page_size == 64
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and topk_slots.shape[1] == 2048
+            and q.shape[0] == 8
+            and q.shape[2:] == (12, 576)
+            and 96 <= q.shape[1] <= 288
+            and q.shape[1] % 6 == 0
+            and q.dtype == kv_cache.dtype == torch.float8_e4m3fn
+            and current_platform().is_cdna5
+        ):
+            words = q.shape[1] * 8 * 12 * (self.kv_lora_rank // 2 + 1)
+            if words <= reserved[1].numel():
+                workspace = reserved[1][:words]
+                exchange_first = True
         if workspace_bytes:
             workspace = acquire_exchange_input(workspace_bytes, q, self.kvp_group).view(
                 torch.int32
@@ -3409,6 +3436,7 @@ class DSABackend(PagedAttentionBackend):
                 group=self.kvp_group,
                 head_dim=self.kv_lora_rank,
                 projection=value_projection,
+                exchange_first=exchange_first,
             )
         return combine_attention_records(
             records,

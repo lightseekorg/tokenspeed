@@ -710,6 +710,7 @@ def combine_project_attention_records(
     group: tuple[int, ...],
     head_dim: int,
     projection: ValueProjection,
+    exchange_first: bool = False,
 ) -> torch.Tensor:
     """:func:`combine_attention_records` of BF16 records without a sink, then
     ``projection``.
@@ -727,6 +728,8 @@ def combine_project_attention_records(
             partial records; row ``r`` is destined for group rank ``r``.
         group: Global ranks of the KVP group exchanging the records.
         head_dim: Unpacked latent width. The fused gfx950 tail requires 512.
+        exchange_first: Exchange the unmerged records to keep the fused
+            merge and projection available. All ranks must agree.
         projection: Value projection receiving the result. Its rank-major
             ``group_weight`` enables the fused project-before-merge path when
             the prepared tail serves the other operands.
@@ -754,13 +757,15 @@ def combine_project_attention_records(
         )
         quantize_projected_groups(projection)
         return out
-    latent = try_combine_records(
-        records,
-        group,
-        head_dim=head_dim,
-        partial_dtype=torch.bfloat16,
-        output_dtype=torch.bfloat16,
-    )
+    latent = None
+    if not exchange_first:
+        latent = try_combine_records(
+            records,
+            group,
+            head_dim=head_dim,
+            partial_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+        )
     if latent is None:
         received = _received_records(records, group)
         if head_dim == 512 and gluon_dcp_combine_project_supported(

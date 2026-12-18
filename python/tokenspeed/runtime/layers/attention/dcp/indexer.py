@@ -1135,6 +1135,49 @@ def select_owned_dsa_topk(
     # The rider's producer may run beside the scoring until here.
     if rider_ready is not None:
         rider_ready()
+    if (
+        len(group) == 8
+        and query_group_size == 6
+        and 96 <= rows <= 288
+        and rows % 6 == 0
+        and topk == 2048
+        and page_size == 64
+        and score_dtype == torch.float32
+        and rider_bytes == 6912
+        and initial_tokens == 0
+        and local_tokens == 0
+    ):
+        from tokenspeed_kernel.platform import current_platform
+
+        from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+        from tokenspeed.runtime.distributed.comm_backend.registry import (
+            get_global_backend,
+        )
+
+        backend = get_global_backend()
+        if (
+            isinstance(backend, AutoBackend)
+            and current_platform().is_cdna5
+            and backend.lends_exchange_input(rows * 15104, group)
+            and (exchange := backend.iris.pull_exchange(group)) is not None
+            and 0 < exchange.input_capacity < exchange.max_bytes
+            and rows * 98688 <= exchange.max_bytes
+        ):
+            from tokenspeed.runtime.layers.attention.dcp._iris_topk_gfx1250 import (
+                pick_after_ready,
+            )
+
+            return pick_after_ready(
+                exchange,
+                metadata.placement.rank,
+                local,
+                rider,
+                positions,
+                metadata.local_page_table,
+                metadata.query_requests,
+                out,
+                lens_out,
+            )
     if len(group) > 1:
         scores, gathered_rider = gather()
     else:

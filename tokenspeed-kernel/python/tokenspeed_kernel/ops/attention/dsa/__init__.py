@@ -1186,8 +1186,9 @@ def dsa_decode_dcp_records(
         q_len_per_req: Query rows per request.
         workspace: Optional flat contiguous int32 storage of at least
             :func:`dsa_decode_dcp_records_workspace_bytes` bytes for the key
-            splits, such as a buffer the records' exchange reads in place;
-            None where that is 0.
+            splits. On gfx1250 the core owns its split workspace and
+            this optional storage holds only the output records. It must
+            not overlap any input.
         Others: As for :func:`dsa_prefill_dcp_records`; ``slot_order`` as
             for :func:`dsa_decode`.
 

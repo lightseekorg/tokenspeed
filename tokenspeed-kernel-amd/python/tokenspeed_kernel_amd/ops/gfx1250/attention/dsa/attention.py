@@ -2502,7 +2502,8 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
     DCP records: int32 ``[ranks, tokens, local_heads, kv_lora_rank / 2 +
     1]``, which an unsplit core stores itself. Bit for bit the token-major
     decode's records wherever its ``max_seqlen_k`` is at least the selection
-    width. It takes no ``workspace``: the key splits keep the core's own."""
+    width. An optional flat int32 workspace holds the output records. The
+    core keeps its own intermediate key splits."""
     from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         dispatch_dcp_attention_partials,
     )
@@ -2510,8 +2511,6 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
     del qk_nope_head_dim
     if logit_cap != 0.0:
         raise ValueError("Gluon DSA does not support logit_cap")
-    if workspace is not None:
-        raise ValueError("gfx1250 DSA decode records take no workspace")
     ranks, tokens, local_heads, head_dim = q.shape
     heads = ranks * local_heads
     width = topk_slots.shape[1]
@@ -2578,13 +2577,27 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
     )
     slots = topk_slots.contiguous()
     lens = topk_lens.to(torch.int32).contiguous()
+    # The score exchange has completed before this workspace is borrowed.
+    # Its gathered query must live outside the output slice.
+    shape = (ranks, tokens, local_heads, kv_lora_rank // 2 + 1)
+    records = None
+    if workspace is not None:
+        words = tokens * heads * shape[-1]
+        if (
+            workspace.ndim != 1
+            or workspace.dtype != torch.int32
+            or workspace.device != q.device
+            or not workspace.is_contiguous()
+            or workspace.numel() < words
+            or workspace.data_ptr() % 16
+        ):
+            raise ValueError("DSA records require a flat aligned int32 workspace")
+        records = workspace[:words].view(shape)
+
     # An unsplit core over full head tiles stores the records itself.
     if splits == 1 and heads % schedule["block_h"] == 0:
-        records = torch.empty(
-            (ranks, tokens, local_heads, kv_lora_rank // 2 + 1),
-            dtype=torch.int32,
-            device=q.device,
-        )
+        if records is None:
+            records = torch.empty(shape, dtype=torch.int32, device=q.device)
         return _run_dense(
             q,
             kv_cache,
@@ -2595,7 +2608,7 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
             **common,
         )
     out, lse = _run_dense(q, kv_cache, slots, lens, **common)
-    return dispatch_dcp_attention_partials(out, lse, degree=ranks)
+    return dispatch_dcp_attention_partials(out, lse, degree=ranks, out=records)
 
 
 def gluon_dsa_decode_projected_value_supported_gfx1250(

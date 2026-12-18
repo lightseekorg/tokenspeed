@@ -223,14 +223,21 @@ _FIXED = (
         "pull_exchange",
         "_iris_pull_exchange",
         2,
-        {"WORLD": 8, "ITERS": 2},
+        {"WORLD": 8, "ITERS": 2, "CYCLIC": False},
+    ),
+    (
+        "pull_exchange_cyclic",
+        "pull_exchange",
+        "_iris_pull_exchange",
+        2,
+        {"WORLD": 8, "ITERS": 2, "CYCLIC": True},
     ),
     (
         "pull_exchange_one_subgroup",
         "pull_exchange",
         "_iris_pull_exchange",
         1,
-        {"WORLD": 8, "ITERS": 1},
+        {"WORLD": 8, "ITERS": 1, "CYCLIC": False},
     ),
     (
         "pull_combine_records",
@@ -418,7 +425,7 @@ _PULLS = {
     "pull_gather_topk_rows",
 }
 # The exchange's runtime word count keeps its masked loads 32-bit wide.
-_EXCHANGES = {"pull_exchange", "pull_exchange_one_subgroup"}
+_EXCHANGES = {"pull_exchange", "pull_exchange_cyclic", "pull_exchange_one_subgroup"}
 _LAMPORT = {
     "attnres_lamport_twoshot",
     "moe_lamport_allreduce_topk",
@@ -532,3 +539,47 @@ def test_iris_k3_codegen_gfx950(kind, kernel):
     if kind in ("moe_pull_scatter", "attn_pull_scatter"):
         peer_loads = re.findall(r"\bbuffer_load_dwordx4\b.*\bnt\b", assembly)
         assert len(peer_loads) >= 8, peer_loads
+
+
+def test_pull_exchange_decode_input_capacity():
+    """Only the record return can use the extra capacity after the query gather."""
+    from types import SimpleNamespace
+
+    import torch
+    from tokenspeed_kernel.ops.communication._iris.pull_exchange import IrisPullExchange
+
+    exchange = object.__new__(IrisPullExchange)
+    exchange.peers = SimpleNamespace(world_size=8)
+    exchange.buffer = torch.empty(4096, dtype=torch.int32, device="cpu")
+    exchange._input_capacity = exchange.max_bytes
+    assert not exchange._cyclic_share(96 * 3776, 3776)
+    assert exchange.reserve_record_input(2048) is exchange.buffer
+    assert exchange.reserve_record_input(2048) is exchange.buffer
+    assert exchange.input(2048).data_ptr() == exchange.buffer.data_ptr()
+    assert exchange.input(2049) is None
+    assert exchange.max_bytes == 16384
+    for invalid in (0, 4096, exchange.max_bytes):
+        with pytest.raises(ValueError):
+            exchange.reserve_record_input(invalid)
+    assert exchange.input_capacity == 2048
+
+
+def test_pull_exchange_cyclic_peer_order():
+    """Verify the six-row dispatch boundary and both record widths."""
+    from types import SimpleNamespace
+
+    import torch
+    from tokenspeed_kernel.ops.communication._iris.pull_exchange import IrisPullExchange
+
+    exchange = object.__new__(IrisPullExchange)
+    exchange.peers = SimpleNamespace(world_size=8)
+    exchange.buffer = torch.empty(288 * 8 * 3084, dtype=torch.int32, device="cpu")
+    exchange._input_capacity = exchange.max_bytes
+    exchange.reserve_record_input(288 * (2048 * 4 + 12 * 576 * 2))
+    for width in (2048 + 12 * 576 // 4, 12 * (512 // 2 + 1)):
+        for rows in range(1, 301):
+            expected = rows in range(96, 289, 6)
+            assert exchange._cyclic_share(rows * width, width) == expected
+            assert not exchange._cyclic_share(rows * width - 1, width)
+    exchange.peers.world_size = 4
+    assert not exchange._cyclic_share(96 * 3084, 3084)

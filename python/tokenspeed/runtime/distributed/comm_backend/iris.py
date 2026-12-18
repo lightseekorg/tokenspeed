@@ -211,7 +211,7 @@ class IrisBackend(CommBackend):
         """Whether :meth:`acquire_exchange_input` of ``nbytes`` borrows the
         group's pull exchange input."""
         state = self._pull_exchanges.get(group)
-        return state is not None and 0 < nbytes <= state.max_bytes
+        return state is not None and 0 < nbytes <= state.input_capacity
 
     def acquire_exchange_input(
         self, nbytes: int, like: torch.Tensor, group: Group

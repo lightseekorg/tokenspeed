@@ -97,6 +97,8 @@ from tokenspeed.runtime.models.glm5 import (
 from tokenspeed.runtime.models.kimi_k3 import (
     KimiK3ForConditionalGeneration,
     KimiLinearMLAAttention,
+    _decode_graph_rows,
+    _decode_verify_width,
 )
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
@@ -514,16 +516,32 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
     def kvp_decode_exchange_bytes(self, max_rows: int) -> int:
         """Bytes one rank sends in this layer's largest KVP decode exchange of
         up to ``max_rows`` rows: the owned top-k's score gather with the
-        query heads riding it (at most two bytes a value), or, where gfx950's
+        query heads riding it (at most two bytes a value), the projected
+        decode's records on gfx1250, or, where gfx950's
         records core runs, its key splits, which lead with the records. Zero
         off CDNA4 and CDNA5."""
         degree = self.mapping.attn.kvp_size
         platform = current_platform()
         if max_rows <= 0 or not (platform.is_cdna4 or platform.is_cdna5):
             return 0
-        head_dim = self.kv_lora_rank + self.qk_rope_head_dim
-        gather = max_rows * (self.index_topk * 4 + self.num_local_heads * head_dim * 2)
-        if not platform.is_cdna4:
+        gather = self._kvp_query_bytes(max_rows)
+        if platform.is_cdna5:
+            # The group reuses its score exchange after the query gather.
+            if (
+                degree == 8
+                and self.mapping.attn.kvp_group == self.mapping.attn.tp_group
+                and _decode_verify_width() == 6
+                and self.absorbed_weights_k_major
+                and not self.o_proj.supports_fp8_group128_input
+                and self.num_local_heads == 12
+                and self.index_topk == 2048
+                and self.kv_lora_rank == 512
+                and self.qk_rope_head_dim == 64
+                and 96 <= max_rows <= 288
+            ):
+                words = self.kv_lora_rank // 2 + 1
+                records = max_rows * degree * self.num_local_heads * words * 4
+                return max(gather, records)
             return gather
         records = max(
             dsa_decode_dcp_records_workspace_bytes(
@@ -539,6 +557,26 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             for dtype in (torch.float8_e4m3fn, torch.bfloat16)
         )
         return max(gather, records)
+
+    def _bind_decode_records(self, max_rows: int) -> None:
+        """Bind the extra pull capacity only to this layer's KVP verify path."""
+        self.attn_mqa.decode_record_input = None
+        if not current_platform().is_cdna5 or self.topk_iris_state is None:
+            return
+        exchange = self.topk_iris_state.pull_exchange
+        if exchange is None or max_rows <= 0:
+            return
+        ordinary = self._kvp_query_bytes(max_rows)
+        required = self.kvp_decode_exchange_bytes(max_rows)
+        if required > ordinary and exchange.max_bytes == required:
+            self.attn_mqa.decode_record_input = (
+                tuple(self.mapping.attn.kvp_group),
+                exchange.reserve_record_input(ordinary),
+            )
+
+    def _kvp_query_bytes(self, max_rows: int) -> int:
+        head_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        return max_rows * (self.index_topk * 4 + self.num_local_heads * head_dim * 2)
 
     def kvp_decode_topk_merge_capacity(self, max_rows: int) -> tuple[int, int]:
         """Rows of this layer's owned KVP decode top-k, up to ``max_rows``,
@@ -1441,9 +1479,19 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         prepared = super().prepare_communication_runtime(max_num_tokens)
         if self.language_model is not None:
+            attn = self.mapping.attn
+            reserve_records = (
+                attn.kvp_size == 8
+                and current_platform().is_cdna5
+                and attn.kvp_group == attn.tp_group
+                and _decode_verify_width() == 6
+            )
+            max_rows = max(_decode_graph_rows(), default=0) if reserve_records else 0
             for layer in self.language_model.model.layers:
                 if isinstance(layer.self_attn, KimiK31SparseMLAAttention):
                     layer.self_attn.topk_iris_state = layer.k3_comm.iris_state
+                    if reserve_records:
+                        layer.self_attn._bind_decode_records(max_rows)
         return self._prepare_query_gather() or prepared
 
     def post_load_weights(self) -> None:
