@@ -58,7 +58,7 @@ exec ts serve \
     --trust-remote-code --language-model-only \
     --attention-backend dsa --kda-backend auto \
     --moe-backend flashinfer_trtllm \
-    --kv-cache-dtype fp8 --mamba-ssm-dtype bfloat16 \
+    --kv-cache-dtype fp8 --mamba-ssm-dtype float32 \
     --dsa-index-k-format mxfp4 --indexer-logits-dtype bfloat16 \
     --linear-attn-history-capacity 16 \
     --kvstore-size 170 --kvstore-release-checkpoint-cache \
