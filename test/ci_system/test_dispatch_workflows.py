@@ -260,6 +260,29 @@ def test_another_vendors_paths_do_not_widen_a_groups_tasks(monkeypatch):
     assert plan_pull_request(group, stages, truncated) == shared
 
 
+@pytest.mark.parametrize(
+    ("group", "other_arch", "suffix"),
+    [("amd-mi350", "gfx1250", "mi350"), ("amd-mi450", "gfx950", "mi450-sim")],
+)
+def test_other_architecture_keeps_its_import_check_next_to_shared_changes(
+    monkeypatch, group, other_arch, suffix
+):
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
+    ops = "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops"
+    shared = "python/tokenspeed/runtime/new.py"
+    stages = ["import-check", "unit-test"]
+
+    planned = plan_pull_request(group, stages, [f"{ops}/{other_arch}/mhc.py", shared])
+
+    # The unit tests are narrowed as if only the shared file had changed.
+    alone = plan_pull_request(group, stages, [shared])
+    assert alone["import-check"] == set()
+    assert planned == {
+        "import-check": {f"test/ci/ut/import-tokenspeed-kernel-{suffix}.yaml"},
+        "unit-test": alone["unit-test"],
+    }
+
+
 def test_changed_import_check_runs_next_to_another_changed_task(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
     import_check = "test/ci/ut/import-tokenspeed-kernel-mi350.yaml"

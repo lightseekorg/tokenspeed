@@ -115,6 +115,9 @@ jobs:
       - name: Check CI task pipeline and Slurm submission
         run: python -m pytest -q test/ci_system/test_pipeline.py test/ci_system/test_slurm_submit.py test/ci_system/test_serving_startup.py
 
+      - name: Check CI test planning and dispatch workflows
+        run: python -m pytest -q test/ci_system/test_dispatch_workflows.py
+
       - name: Lint scheduler Python and file starts
         run: |
           python -m ruff check tokenspeed-scheduler
