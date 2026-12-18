@@ -748,6 +748,25 @@ const museSparkAmdEnv = ["DEBUG_HIP_FORCE_GRAPH_QUEUES=1", "DEBUG_HIP_GRAPH_BATC
 const museSparkSchedulerNote =
   "The prefill interval flags need a tokenspeed-scheduler release that includes them.";
 
+// The Kimi K2 DFlash toggle, shown for the checkpoint its draft was trained for.
+const kimiK2Dflash = (ckpt: string, draft: string): Option => ({
+  id: `dflash-${ckpt}`,
+  label: "DFlash draft",
+  help: `Speculative decoding with the ${draft} draft.`,
+  default: "off",
+  when: { ckpt },
+  on: {
+    set: [
+      "--attention-backend tokenspeed_mla",
+      "--speculative-algorithm DFLASH",
+      `--speculative-draft-model-path ${draft}`,
+      "--speculative-num-draft-tokens 8",
+      "--speculative-num-steps 7",
+      "--drafter-attention-backend fa4"
+    ]
+  }
+});
+
 // Beam on NVIDIA: one TP8 replica, either in one 8-GPU node or over two 4-GPU
 // trays, which take one command each with the distributed-launch flags.
 const beamNvidiaTrays: Variant = {
@@ -757,7 +776,7 @@ const beamNvidiaTrays: Variant = {
   weights: "BF16, FP8, or NVFP4",
   nodes: 2,
   bin: "ts serve",
-  model: "<beam-checkpoint-dir>",
+  model: "reflection/Beam-1.0-501B-A23B-NVFP4",
   modelFlag: true,
   args: [
     "--nnodes 2",
@@ -772,7 +791,7 @@ const beamNvidiaTrays: Variant = {
     "--enable-mixed-batch",
     "--prefill-graph-max-tokens 8192",
     "--speculative-algorithm DFLASH",
-    "--speculative-draft-model-path <drafter-checkpoint-dir>",
+    "--speculative-draft-model-path reflection/Beam-1.0-501B-A23B-DFlash2",
     "--drafter-attention-backend trtllm",
     "--served-model-name reflection/Beam-1.0-501B-A23B-NVFP4",
     "--host 0.0.0.0",
@@ -1591,22 +1610,8 @@ export const recipes: Recipe[] = [
               { id: "k2-7", label: "Kimi K2.7 Code" }
             ]
           },
-          {
-            id: "dflash",
-            label: "DFlash draft",
-            help: "Speculative decoding with a DFlash draft trained for the selected checkpoint.",
-            default: "off",
-            on: {
-              set: [
-                "--attention-backend tokenspeed_mla",
-                "--speculative-algorithm DFLASH",
-                "--speculative-draft-model-path <dflash-draft-dir>",
-                "--speculative-num-draft-tokens 8",
-                "--speculative-num-steps 7",
-                "--drafter-attention-backend fa4"
-              ]
-            }
-          }
+          kimiK2Dflash("k2-6", "nvidia/Kimi-K2.6-DFlash"),
+          kimiK2Dflash("k2-7", "nvidia/Kimi-K2.7-Code-DFlash")
         ],
         verify: readiness
       }
@@ -2369,7 +2374,7 @@ export const recipes: Recipe[] = [
         topology: "1 GPU",
         weights: "Quark MXFP4",
         bin: "ts serve",
-        model: "/path/to/Qwen4-35B-A3B-Quark-MXFP4",
+        model: "amd/Qwen3.8-Flash-Next-Quark-MXFP4",
         modelFlag: true,
         args: [
           "--trust-remote-code",
@@ -2385,10 +2390,7 @@ export const recipes: Recipe[] = [
           "--speculative-draft-lm-head-quantization fp8_weight_only",
           "--speculative-draft-moe-quantization mxfp4"
         ],
-        verify: readiness,
-        notes: [
-          "Quantize the routed and shared experts to MXFP4 with AMD Quark first; keep the rest, including the MTP layer, in BF16."
-        ]
+        verify: readiness
       }
     ]
   },
@@ -2664,7 +2666,7 @@ export const recipes: Recipe[] = [
         topology: "8 GPUs",
         weights: "FP8 or BF16",
         bin: "ts serve",
-        model: "<beam-fp8-checkpoint-dir>",
+        model: "reflection/Beam-1.0-501B-A23B-FP8",
         modelFlag: true,
         args: [
           "--tensor-parallel-size 8",
@@ -2689,7 +2691,7 @@ export const recipes: Recipe[] = [
           "--disable-prefix-caching",
           "--enable-mixed-batch",
           "--speculative-algorithm DFLASH",
-          "--speculative-draft-model-path <beam-dflash2-checkpoint-dir>",
+          "--speculative-draft-model-path reflection/Beam-1.0-501B-A23B-DFlash2",
           "--speculative-draft-model-quantization unquant",
           "--drafter-attention-backend mha",
           "--speculative-num-steps 15",
@@ -2707,7 +2709,7 @@ export const recipes: Recipe[] = [
               {
                 id: "bf16",
                 label: "BF16",
-                model: "<beam-bf16-checkpoint-dir>",
+                model: "reflection/Beam-1.0-501B-A23B",
                 set: ["--moe-backend triton"]
               }
             ]
