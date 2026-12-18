@@ -3477,7 +3477,7 @@ long sequences use the KDA time-group split (summary, chain, walk).
 A plan kernel reads the bounds on device. It writes the `(sequence, local
 chunk)` of every packed chunk and, when the shape can split, the time-group
 split of each long sequence. The grids cover `ceil(T / 64) + N - 1` chunks,
-the most chunks that any lengths summing to `T` can have. Programs past the
+an upper bound for sequences totaling at most `T` tokens. Programs past the
 live chunks exit after two or three scalar loads. The plan counts chunks from
 the start of each sequence, so padding never moves a chunk boundary.
 
@@ -3487,9 +3487,7 @@ bit for bit. The host only bounds the split from `(T, N)` to size the grids
 and the group storage (`_split_bounds`).
 
 Device planning costs kernel boundaries: the plan kernel and, on shapes that
-can split, the summary and chain kernels. Against a host-computed chunk
-index, a 4096-token prefill of 4 to 16 requests takes 8 to 15 us longer, and
-one long sequence is not slower.
+can split, the summary and chain kernels.
 
 ### KDA chunked prefill (gfx950 / gfx1250)
 
@@ -4337,11 +4335,11 @@ performance choice by batch size and expert width.
 - **Fused shared expert.** Its rows lead the routed rows in every stage, so
   they start first and spread over all XCDs.
   A caller that defers the finalize can hand its MXFP4 shared expert to the
-  launch (`Qwen3_5MoeSparseMoeBlock.fuse_shared_expert`). It then takes the
-  shared rows from the deferred output for its sigmoid-gated finalize, so the
-  two dense shared-expert launches of each layer are not necessary. The
-  launch gets its own copy of the shared weights. The dense projections stay
-  as loaded, because the decode monokernel reads them.
+  launch (`Qwen3_5MoeSparseMoeBlock.fuse_shared_expert`). The caller then
+  takes the shared rows from the deferred output for its sigmoid-gated
+  finalize, so the two dense shared-expert launches of each layer are not
+  necessary. The launch gets its own copy of the shared weights. The dense
+  projections stay as loaded, because the decode monokernel reads them.
 
 Alternatives that produced the same bits but ran slower were dropped: one
 launch for both decode stages, combining inside the down GEMM, folding the

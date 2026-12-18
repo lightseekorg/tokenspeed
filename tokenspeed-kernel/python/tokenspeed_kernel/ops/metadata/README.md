@@ -78,10 +78,10 @@ fills as tensor ops.
 # Draft round
 
 `prepare_draft_round` prepares the round of a hidden-state drafter after
-the target's verify. Per request it writes the last verified token across the
-verify window and the accepted length. Per decode request it also writes the
-forward row of its last accepted token. It reads an accepted count below 1 (a
-stopped request) as 1, so the request still has a row of its own. CUDA runs
+the target's verify. Per request, it writes the accepted length and fills the
+verify window with the last verified token. Per decode request it also writes
+the forward row of its last accepted token. It reads an accepted count below 1
+(a stopped request) as 1, so the request still has a row of its own. CUDA runs
 one Triton launch, and other devices run the same arithmetic as tensor ops.
 
 # K-row lengths
