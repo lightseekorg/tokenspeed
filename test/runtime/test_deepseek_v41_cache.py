@@ -2254,6 +2254,8 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         draft_pool=None,
         l2_tier=True,
         host_ratio=1.0,
@@ -2288,7 +2290,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    handle.bind_forward_thread()
+    handle.bind_device_thread()
 
     groups = [group.group_id for group in executor.layout.groups]
     r1_group = groups.index(R1)
@@ -2320,7 +2322,6 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=bucket,
-        enable_speculative_sampling=False,
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,

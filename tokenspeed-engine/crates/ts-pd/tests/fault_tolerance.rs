@@ -194,6 +194,7 @@ fn slow_bootstrap_does_not_delay_healthy_peer_registration() {
     };
     let (mut mesh, group) = single_rank();
     pair.decode.register("bad-bootstrap", &bad).unwrap();
+    assert!(pair.decode.poll(&mut mesh, &group).unwrap().is_empty());
     accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let started = Instant::now();
     pair.decode

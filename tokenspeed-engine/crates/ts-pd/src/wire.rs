@@ -305,6 +305,54 @@ pub fn cancellation_ack(frames: &[Bytes]) -> Result<(u64, String, i64), WireErro
     Ok((room, cache_id, rank as i64))
 }
 
+const PROBABILITIES: u8 = 0;
+
+fn validate_draft_bootstrap(payload: &[u8], candidates: usize) -> Result<(), WireError> {
+    if payload.first() != Some(&PROBABILITIES)
+        || candidates <= 1
+        || payload.len() <= 1
+        || (payload.len() - 1) % (4 * (candidates - 1)) != 0
+    {
+        return Err(error(
+            "draft probabilities do not match the speculative candidates",
+        ));
+    }
+    Ok(())
+}
+
+impl crate::RemotePrefill {
+    /// Check the selected proposal against the Decode model after all Prefill
+    /// ranks have reported. The wire parser alone does not know this geometry.
+    pub fn has_dense_proposals(&self, width: usize, vocab: usize) -> bool {
+        let (Some(ids), Some(payload)) = (&self.spec_candidate_ids, &self.draft_bootstrap) else {
+            return false;
+        };
+        if width <= 1
+            || ids.len() != width
+            || ids[0] != self.bootstrap_token
+            || ids.iter().any(|&id| id < 0 || id as usize >= vocab)
+        {
+            return false;
+        }
+        let Some(rows) = payload.strip_prefix(&[PROBABILITIES]) else {
+            return false;
+        };
+        let Some(stride) = vocab.checked_mul(size_of::<f32>()) else {
+            return false;
+        };
+        if (width - 1).checked_mul(stride) != Some(rows.len()) {
+            return false;
+        }
+        // A full-sized sentinel row would silently force a target draw. Check
+        // just the sampled column of each row before scheduling first verify.
+        rows.chunks_exact(stride).zip(&ids[1..]).all(|(row, &id)| {
+            let start = id as usize * size_of::<f32>();
+            let q = f32::from_le_bytes(row[start..start + 4].try_into().unwrap());
+            q > 0.0 && q <= 1.0
+        })
+    }
+}
+
 /// A Prefill rank's report on one room.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusMessage {
@@ -324,6 +372,8 @@ pub struct StatusMessage {
     pub bootstrap_logprob: Option<f64>,
     /// The first token's packed full-vocabulary Top-K row, copied before reuse.
     pub bootstrap_topk_row: Option<Vec<u8>>,
+    /// Tagged FP32 proposal rows, one per speculative candidate after the anchor.
+    pub draft_bootstrap: Option<Bytes>,
 }
 
 impl StatusMessage {
@@ -338,6 +388,7 @@ impl StatusMessage {
             cached_tokens: 0,
             bootstrap_logprob: None,
             bootstrap_topk_row: None,
+            draft_bootstrap: None,
         }
     }
 
@@ -364,8 +415,15 @@ impl StatusMessage {
             ascii(self.cached_tokens),
             logprob,
         ];
-        if let Some(row) = &self.bootstrap_topk_row {
-            frames.push(Bytes::copy_from_slice(row));
+        if self.bootstrap_topk_row.is_some() || self.draft_bootstrap.is_some() {
+            frames.push(
+                self.bootstrap_topk_row
+                    .as_deref()
+                    .map_or_else(Bytes::new, Bytes::copy_from_slice),
+            );
+        }
+        if let Some(probs) = &self.draft_bootstrap {
+            frames.push(probs.clone());
         }
         frames
     }
@@ -391,7 +449,7 @@ impl StatusMessage {
             Some(frame) => int(frame, "bootstrap token")?,
             None => -1,
         };
-        let spec_candidate_ids = match frames.get(4) {
+        let spec_candidate_ids: Option<Vec<i32>> = match frames.get(4) {
             Some(frame) if !frame.is_empty() => {
                 if frame.len() % 4 != 0 {
                     return Err(error("candidate ids are not int32"));
@@ -430,6 +488,13 @@ impl StatusMessage {
             }
             _ => None,
         };
+        let draft_bootstrap = match frames.get(8).filter(|frame| !frame.is_empty()) {
+            Some(frame) => {
+                validate_draft_bootstrap(frame, spec_candidate_ids.as_ref().map_or(0, Vec::len))?;
+                Some(frame.clone())
+            }
+            None => None,
+        };
         Ok(Self {
             room,
             status,
@@ -439,6 +504,7 @@ impl StatusMessage {
             cached_tokens,
             bootstrap_logprob,
             bootstrap_topk_row,
+            draft_bootstrap,
         })
     }
 }
@@ -485,6 +551,7 @@ mod tests {
             cached_tokens: 64,
             bootstrap_logprob: Some(-0.25),
             bootstrap_topk_row: Some(vec![0; 16]),
+            draft_bootstrap: Some(Bytes::from_static(&[0; 17])),
         };
         assert_eq!(
             StatusMessage::from_frames(&message.to_frames()),
@@ -501,6 +568,28 @@ mod tests {
     }
 
     #[test]
+    fn draft_status_budget_includes_metadata_and_scores() {
+        use crate::validate_draft_status;
+
+        // Serialize all but the proposal frame. The last byte is its tag.
+        let mut status = StatusMessage::bare(MAX_ROOM, TransferPoll::Success, i64::MAX);
+        status.bootstrap_token = 16_000_000;
+        status.cached_tokens = i64::MAX;
+        status.spec_candidate_ids = Some(vec![16_000_000, 0]);
+        status.bootstrap_logprob = Some(-0.5);
+        status.bootstrap_topk_row = Some(vec![0; 1032]);
+        let overhead = status.to_frames().iter().map(Bytes::len).sum::<usize>() + 1;
+        let limit = 64 * 1024 * 1024;
+        let vocab = (limit - overhead) / 4;
+        assert!(validate_draft_status(2, vocab, true, 1032).is_ok());
+        assert!(validate_draft_status(2, vocab + 1, true, 1032).is_err());
+        assert!(validate_draft_status(2, vocab + 1, true, 0).is_ok());
+        assert!(validate_draft_status(65, 262_144, false, 0).is_err());
+        assert!(validate_draft_status(64, 262_144, false, 0).is_ok());
+        assert!(validate_draft_status(usize::MAX, usize::MAX, false, 0).is_err());
+    }
+
+    #[test]
     fn ordinary_status_keeps_the_original_seven_frames() {
         let mut message = StatusMessage::bare(9, TransferPoll::Success, 1);
         message.bootstrap_token = 7;
@@ -511,6 +600,73 @@ mod tests {
         assert_eq!(frames[3], ascii(7));
         assert_eq!(frames[6].as_ref(), (-0.25f64).to_le_bytes());
         assert_eq!(StatusMessage::from_frames(&frames), Ok(message));
+    }
+
+    #[test]
+    fn dense_proposals_must_match_the_anchor_and_decode_geometry() {
+        let mut done = crate::RemotePrefill {
+            rid: "r".into(),
+            bootstrap_token: 1,
+            cached_tokens: 0,
+            bootstrap_logprob: None,
+            bootstrap_topk_row: None,
+            spec_candidate_ids: Some(vec![1, 2, 3]),
+            draft_bootstrap: None,
+            request_pool_index: 1,
+            kv_ready_at: (std::time::SystemTime::now(), std::time::Instant::now()),
+        };
+        assert!(!done.has_dense_proposals(3, 4));
+        let mut payload = vec![PROBABILITIES];
+        for q in [0.0_f32, 0.25, 0.75, 0.0, 0.0, 0.0, 0.0, 1.0] {
+            payload.extend_from_slice(&q.to_le_bytes());
+        }
+        done.draft_bootstrap = Some(Bytes::copy_from_slice(&payload));
+        assert!(done.has_dense_proposals(3, 4));
+        assert!(!done.has_dense_proposals(3, 5));
+        assert!(!done.has_dense_proposals(2, 4));
+        assert!(!done.has_dense_proposals(3, usize::MAX));
+        for invalid in [0.0_f32, -0.1, 3.0, f32::NAN, f32::INFINITY] {
+            let mut bad = payload.clone();
+            let last = bad.len() - size_of::<f32>();
+            bad[last..].copy_from_slice(&invalid.to_le_bytes());
+            done.draft_bootstrap = Some(bad.into());
+            assert!(!done.has_dense_proposals(3, 4));
+        }
+        done.draft_bootstrap = Some(payload.into());
+        for ids in [
+            None,
+            Some(vec![0, 2, 3]),
+            Some(vec![1, 2, -1]),
+            Some(vec![1, 2, 4]),
+        ] {
+            done.spec_candidate_ids = ids;
+            assert!(!done.has_dense_proposals(3, 4));
+        }
+    }
+
+    #[test]
+    fn draft_probabilities_do_not_require_topk_and_must_fit_the_candidate_steps() {
+        let mut message = StatusMessage::bare(9, TransferPoll::Success, 1);
+        message.bootstrap_token = 7;
+        message.spec_candidate_ids = Some(vec![7, 1, 2]);
+        message.draft_bootstrap = Some(Bytes::from_static(&[0; 17]));
+        let mut frames = message.to_frames();
+        assert!(frames[7].is_empty());
+        assert_eq!(StatusMessage::from_frames(&frames), Ok(message));
+
+        let mut anchor_only = frames.clone();
+        anchor_only[4] = Bytes::copy_from_slice(&7i32.to_le_bytes());
+        assert!(StatusMessage::from_frames(&anchor_only).is_err());
+
+        frames[8] = Bytes::from_static(&[1; 17]);
+        assert!(StatusMessage::from_frames(&frames).is_err());
+        frames[8] = Bytes::from_static(&[0; 12]);
+        assert!(StatusMessage::from_frames(&frames).is_err());
+        frames.pop();
+        assert!(StatusMessage::from_frames(&frames)
+            .unwrap()
+            .draft_bootstrap
+            .is_none());
     }
 
     #[test]

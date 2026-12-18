@@ -37,7 +37,7 @@ __all__ = [
 @dataclass(frozen=True)
 class DraftTreeQ:
     """Each pool slot's draft distributions behind its next-round tree (sampled
-    trees) or chain (DFlash2 under --enable-speculative-sampling): the q a
+    trees) or chain (the sparse DFlash2 walk): the q a
     sampled node's siblings were drawn from, for the verifier's rejection
     sampling. Indexed by ``req_pool_idx``.
 
@@ -59,6 +59,33 @@ class DraftTreeQ:
     q_ids: torch.Tensor
     slot: torch.Tensor
     pos: torch.Tensor
+
+    def dense_chain(self, slots: torch.Tensor, vocab_size: int) -> torch.Tensor:
+        """Expand the selector's distinct target IDs, with zero off support."""
+        q = self.q.index_select(0, slots)
+        ids = self.q_ids.index_select(0, slots).long()
+        rows = q.new_zeros((*q.shape[:2], vocab_size))
+        return rows.scatter_(2, ids.clamp(0, vocab_size - 1), q)
+
+    def load_chain(
+        self, slot: int, rows: torch.Tensor, candidates: torch.Tensor
+    ) -> None:
+        """Recover all nonzero lanes. Overflow invalidates the proposal slot."""
+        k = self.q.shape[-1]
+        if not 0 < k <= rows.shape[1]:
+            raise ValueError("DFlash2 selector width must fit the target vocabulary")
+        values, ids = rows.topk(min(k + 1, rows.shape[1]), dim=1)
+        # The extra lane detects lost support. Sum only the recovered lanes,
+        # with a margin for the selector's FP32 softmax and reduction.
+        fits = (values[:, k:] == 0).all(dim=1) & (rows.amin(dim=1) >= 0)
+        values, ids = values[:, :k], ids[:, :k]
+        fits &= (values[:, 0] <= 1) & ((values.sum(dim=1) - 1).abs() <= 1e-5)
+        match = (ids == candidates[:, None]) & (values > 0)
+        self.q[slot].copy_(values)
+        self.q_ids[slot].copy_(ids)
+        self.pos[slot, 1:].copy_(match.int().argmax(dim=1))
+        steps = torch.arange(rows.shape[0], device=rows.device, dtype=torch.int32)
+        self.slot[slot, 1:].copy_(torch.where(fits & match.any(dim=1), steps, -1))
 
     @classmethod
     def zeros(

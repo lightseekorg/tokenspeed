@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "get_drafter_impl",
+    "needs_pd_draft_probs",
     "register_drafter",
     "registered_drafter_algorithms",
     "require_plugin_draft_checkpoint",
@@ -231,6 +232,26 @@ def _matches_model_scope(
             exported = vars(exported).get(name)
         return isinstance(exported, type) and isinstance(model, exported)
     return isinstance(model, scope)
+
+
+def needs_pd_draft_probs(
+    args: ServerArgs, drafter_impl: type[BaseDrafter] | None
+) -> bool:
+    """Resolve the PD contract for the loaded checkpoint on either role."""
+    if args.speculative_algorithm == "DUMMY" and drafter_impl is None:
+        drafter_impl = get_drafter_impl("DUMMY", None)
+    if (
+        args.disaggregation_mode not in ("prefill", "decode")
+        or args.speculative_draft_tree
+        or args.speculative_num_draft_tokens <= 1
+        or drafter_impl is None
+        or not drafter_impl.proposes_on_prefill
+        or not drafter_impl.supports_speculative_sampling
+        or (args.mapping.has_pp and not args.mapping.is_last_pp_rank)
+    ):
+        return False
+
+    return True
 
 
 def get_drafter_impl(

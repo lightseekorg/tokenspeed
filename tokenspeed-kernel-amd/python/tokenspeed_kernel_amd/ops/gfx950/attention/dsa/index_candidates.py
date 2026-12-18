@@ -34,6 +34,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
     _BF16_PREFILL_WAVES_PER_EU,
     _FP8_ROWS_DECODE_NUM_STAGES,
     _FP8_ROWS_PREFILL_TILES,
+    _MULTI_ROW_SCORES_LLVM_CL_OPTS,
     _ROWS_Q_FORMATS,
     _check_fp8_rows_scorer_inputs,
     _check_standard_decode_metadata,
@@ -133,6 +134,7 @@ def _launch_prefill_rows(
         USE_BUFFER_STORE=logits.nbytes < 2**31,
         num_warps=_BF16_PREFILL_NUM_WARPS,
         waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
+        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
     )
     return logits
 
@@ -300,5 +302,6 @@ def launch_gluon_dsa_index_candidates_gfx950(
         BATCH_PAD=batch_pad,
         num_warps=_BF16_DECODE_NUM_WARPS,
         waves_per_eu=waves,
+        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
     )
     return logits

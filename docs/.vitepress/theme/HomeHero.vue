@@ -44,29 +44,27 @@ const tasks = [
 <template>
   <div class="ts-home">
     <header class="ts-hero" aria-labelledby="ts-hero-title">
-      <div class="ts-hero-inner">
-        <div class="ts-hero-copy">
-          <p class="ts-eyebrow">LLM inference engine</p>
-          <h1 id="ts-hero-title" class="ts-hero-title">TokenSpeed documentation</h1>
-          <p class="ts-hero-lede">
-            Guides and references for installing, configuring, validating, and operating
-            TokenSpeed.
-          </p>
-        </div>
-      </div>
+      <h1 id="ts-hero-title" class="ts-hero-title">TokenSpeed documentation</h1>
+      <p class="ts-hero-lede">
+        Guides and references for installing, configuring, validating, and operating
+        TokenSpeed.
+      </p>
     </header>
 
     <section class="ts-tasks" aria-labelledby="ts-tasks-title">
-      <div class="ts-section-heading">
-        <h2 id="ts-tasks-title">Explore the documentation</h2>
-      </div>
+      <h2 id="ts-tasks-title" class="visually-hidden">Explore the documentation</h2>
       <div class="ts-task-grid">
         <article v-for="task in tasks" :key="task.title" class="ts-task-card">
-          <h3>{{ task.title }}</h3>
+          <h3><a :href="withBase(task.link)">{{ task.title }}</a></h3>
           <p>{{ task.description }}</p>
-          <a class="ts-task-link" :href="withBase(task.link)">
-            {{ task.action }} <span aria-hidden="true">→</span>
-          </a>
+          <span class="ts-task-action" aria-hidden="true">
+            {{ task.action }}
+            <svg viewBox="0 0 16 16" width="16" height="16">
+              <path
+                d="M6.22 3.22a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1 0 1.06l-4.25 4.25a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L9.94 8 6.22 4.28a.75.75 0 0 1 0-1.06Z"
+              />
+            </svg>
+          </span>
         </article>
       </div>
     </section>

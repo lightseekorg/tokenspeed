@@ -211,10 +211,12 @@ from tokenspeed.runtime.utils.startup_timing import startup_phase
 logger = get_colorful_logger(__name__)
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
     from tokenspeed.runtime.cache.host_storage import HostCacheResources
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.engine.host_signal_emitter import HostSignalEmitter
     from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
@@ -327,6 +329,8 @@ class DeviceSpecs:
         multimodal_encoder_dtype: The vision tower's dtype, or None.
         spec_num_steps: Draft steps per verify, 0 without speculation.
         spec_num_tokens: Verify width, 0 without speculation.
+        require_remote_draft_probs: This rank sends or receives complete
+            proposal distributions for the first PD window.
         replay_retirement_enabled: The backend can leave pending recurrent
             replay that must be written back when the request exits.
         uses_eager_grammar: Grammar masks are filled inline by the forward
@@ -373,6 +377,7 @@ class DeviceSpecs:
     multimodal_encoder_dtype: Any
     spec_num_steps: int
     spec_num_tokens: int
+    require_remote_draft_probs: bool
     replay_retirement_enabled: bool
     uses_eager_grammar: bool
     supports_disaggregation: bool
@@ -480,12 +485,14 @@ class DeviceHandle:
     """
 
     _additional_discard_reload_types: tuple[type, ...] = ()
+    _signal_emitter: HostSignalEmitter | None = None
 
     def __init__(
         self,
         executor,
         *,
         host_cache_executor=None,
+        host_cache_sleep: HostCacheSleep | None = None,
         kv_transfer=None,
         weight_memory: WeightMemoryState | None = None,
         rebuild_peer_geometry: Callable[[str], PeerGeometry] | None = None,
@@ -499,6 +506,7 @@ class DeviceHandle:
             executor: The model executor owning streams, pools, and forwards.
             host_cache_executor: Optional Host L2 / snapshot or Shared L2
                 cache executor.
+            host_cache_sleep: Rank-local mappings that follow weight sleep.
             kv_transfer: Optional PD transfer peer execution handle.
             weight_memory: Optional memory-saver weight state tracker.
             rebuild_peer_geometry: Optional callback rebuilding peer KV
@@ -513,6 +521,7 @@ class DeviceHandle:
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
+        self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's retraction commits.
         # Its own queue, as the fence needs no Host cache.
@@ -534,6 +543,7 @@ class DeviceHandle:
         # with the write-backs and restores with the load-backs; their ACKs
         # ride the cache poll.
         self._l2 = host_cache_executor
+        self._host_cache_sleep = host_cache_sleep
         self._replay_retirements: deque[tuple[Any, int, torch.Tensor | None]] = deque()
         self._completed_replay_retirement = 0
         # The PD transfer peer held by this handle: on Decode, its receives
@@ -550,9 +560,9 @@ class DeviceHandle:
             fence_l2_transfers_before_forward
         )
 
-    def bind_forward_thread(self) -> None:
-        """Make the calling thread the forward thread: give it the rank's
-        device. Called once, by that thread, before any other operation."""
+    def bind_device_thread(self) -> None:
+        """Bind the calling thread to this rank's device. Called once per
+        host worker thread before its first device or event operation."""
         device = self._forward_device
         if device.type in ("cuda", "npu"):
             torch.get_device_module(device.type).set_device(device.index)
@@ -564,6 +574,15 @@ class DeviceHandle:
         point where it overlaps the most (``docs/design/event-loop.md``)."""
         self._executor.complete_pending_drafting()
 
+    def settle_for_epd_rebuild(self) -> None:
+        """Order admission-time broadcasts after the previous forward."""
+        self.settle()
+        if self._forward_device.type == "cuda":
+            # NCCL can occupy SMs needed by an in-flight grid-wide barrier.
+            # A local copy may have landed several forwards before admission.
+            executor = self._executor
+            executor.default_stream.wait_stream(executor.execution_stream)
+
     # ------------------------------------------------------------------
     # Per-round work
     # ------------------------------------------------------------------
@@ -573,6 +592,30 @@ class DeviceHandle:
         event = self._executor.device_module.Event()
         event.record(self._executor.execution_stream)
         return event
+
+    def attach_signal_poller(self, handle: Any) -> HostSignalEmitter | None:
+        """Create and bind a ``HostSignalEmitter`` on CUDA/NPU devices.
+
+        Binds the device sequence table via ``kv_persistent_region()`` so
+        weights-only sleep keeps L2 cache signals mapped while full sleep backs
+        it up and unmaps it without mixing with discardable KV/weight pools or
+        pinning an ordinary allocator segment.
+        """
+        if self._forward_device.type not in ("cuda", "npu"):
+            return None
+        from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+        from tokenspeed.runtime.engine.host_signal_emitter import HostSignalEmitter
+
+        emitter = HostSignalEmitter(
+            handle,
+            self._forward_device,
+            memory_saver_adapter=self._executor.memory_saver_adapter,
+            probe_streams=(self._executor.execution_stream,),
+        )
+        self._signal_emitter = emitter
+        if isinstance(self._l2, HostCacheExecutor):
+            self._l2.set_signal_emitter(emitter)
+        return emitter
 
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
         """Materialize old slots after settling drafting, ahead of their reuse."""
@@ -588,6 +631,17 @@ class DeviceHandle:
                 event = executor.device_module.Event()
                 event.record(executor.execution_stream)
             executor.default_stream.wait_event(event)
+        if self._signal_emitter is not None:
+            completed = self._signal_emitter.completed_replay_retirement()
+            while (
+                self._replay_retirements and self._replay_retirements[0][1] <= completed
+            ):
+                self._replay_retirements.popleft()
+            self._signal_emitter.emit_replay_retirement(
+                retirement_id,
+                stream=self._executor.execution_stream if slots else None,
+                immediate=not bool(slots),
+            )
         self._replay_retirements.append((event, retirement_id, staged_slots))
 
     def execute(
@@ -732,11 +786,23 @@ class DeviceHandle:
             # A peer reads from outside the streams: the scheduler lets it pin
             # the endpoints these retractions published once every replica
             # member acknowledges the commit enqueued above.
-            committed = executor.device_module.Event()
-            committed.record(executor.execution_stream)
-            done = Cache.StateCommitDoneEvent()
-            done.op_id = fence
-            self._state_commits.push(committed, done)
+            if self._signal_emitter is not None and self._signal_emitter.cache_lanes:
+                from tokenspeed.runtime.engine.host_signal_emitter import (
+                    LANE_STATE_COMMIT,
+                )
+
+                self._signal_emitter.emit_cache_op(
+                    LANE_STATE_COMMIT,
+                    "StateCommitDoneEvent",
+                    [int(fence)],
+                    stream=executor.execution_stream,
+                )
+            else:
+                committed = executor.device_module.Event()
+                committed.record(executor.execution_stream)
+                done = Cache.StateCommitDoneEvent()
+                done.op_id = fence
+                self._state_commits.push(committed, done)
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
@@ -1144,6 +1210,9 @@ class DeviceHandle:
         )
 
         def operation() -> None:
+            # External weight backups may need the RAM occupied by Host KV.
+            if self._host_cache_sleep is not None:
+                self._host_cache_sleep.release()
             for controller in controllers:
                 controller.release_storage(backup=backup)
             adapter.pause(tag="weights")
@@ -1164,6 +1233,9 @@ class DeviceHandle:
             adapter.resume(tag="weights")
             for controller in controllers:
                 controller.resume_storage(backup=backup)
+            # Re-pin only after the controllers have dropped their CPU backups.
+            if self._host_cache_sleep is not None:
+                self._host_cache_sleep.restore()
 
         if self._weight_memory is None:
             operation()
@@ -1257,6 +1329,15 @@ class DeviceHandle:
             self._awake_cuda_stack_limit = None
         resume_nccl_communicators()
 
+    def _suspend_layerwise_publication(self) -> contextlib.AbstractContextManager[None]:
+        # Only live batches have host reservations. Keep the counter bound so
+        # dummy forwards still select the layerwise attention breaks on recapture.
+        if self._role is DeviceRole.PD_PREFILL:
+            counter = self._executor.attn_backend.step_counter
+            if counter is not None:
+                return counter.suspend_publication()
+        return contextlib.nullcontext()
+
     def finish_memory_resume(self) -> None:
         """Restore registered communication owners and DP workspaces before graph capture."""
         if self._released_dp_projections is None:
@@ -1273,7 +1354,10 @@ class DeviceHandle:
             # Coordinated retry ends here: projection setup and capture cannot retry rank-locally.
             for runner, capacity in self._released_dp_projections:
                 runner.prepare_dp_linear_communication(capacity)
-            with torch.random.fork_rng(devices=[self._forward_device.index]):
+            with (
+                torch.random.fork_rng(devices=[self._forward_device.index]),
+                self._suspend_layerwise_publication(),
+            ):
                 self._executor.forget_served_inputs()
                 self._executor.capture_graphs(
                     entries=None, observer=NULL_MEMORY_DELTA_OBSERVER
@@ -1284,25 +1368,22 @@ class DeviceHandle:
 
     def run_remote_prefill_landing(
         self,
-        candidate_info: tuple[int, list[int]] | None,
+        candidate_info: tuple[int, list[int], bytes | None] | None,
         remote_cache_slot: int | None,
     ) -> None:
         """Apply a completed remote prefill's device-side effects, in order.
 
-        The candidate ids must precede the readiness arm: hydration reads the
-        row the candidates were just written into.
+        Candidates and q must land before the first verify reads the slot.
 
         Args:
-            candidate_info: ``(req_pool_idx, candidate_ids)`` when the prefill
-                node shipped speculative candidates, else None.
+            candidate_info: The slot, candidate IDs and optional dense q.
             remote_cache_slot: The slot to arm for first-decode hydration, or
                 None when the request no longer needs one.
         """
         self.settle()
         executor = self._executor
         if candidate_info is not None:
-            req_pool_idx, candidate_ids = candidate_info
-            executor.write_remote_spec_candidate_ids(req_pool_idx, candidate_ids)
+            executor.write_remote_spec_candidate_ids(*candidate_info)
         if remote_cache_slot is not None:
             executor.mark_remote_cache_ready(remote_cache_slot)
 
@@ -1633,10 +1714,12 @@ class DeviceHandle:
             executor.forget_served_inputs()
             recapture_graphs(executor, server_args)
 
-        with allow_host_sync(
-            "a forward reload warms kernels and captures graphs"
-        ), preserve_expert_load_for_warmup(
-            _warmup_expert_placements(executor), executor.execution_stream
+        with (
+            allow_host_sync("a forward reload warms kernels and captures graphs"),
+            self._suspend_layerwise_publication(),
+            preserve_expert_load_for_warmup(
+                _warmup_expert_placements(executor), executor.execution_stream
+            ),
         ):
             return self._forward_reloader.reload(
                 req.modules, warm=warm, recapture=recapture
@@ -2146,6 +2229,7 @@ def build_device_side(
     from tokenspeed.runtime.execution.distributed_initializer import (
         DistributedConfig,
     )
+    from tokenspeed.runtime.execution.drafter import needs_pd_draft_probs
     from tokenspeed.runtime.execution.factory import (
         ModelExecutorConfig,
         create_model_executor,
@@ -2167,6 +2251,7 @@ def build_device_side(
         gather_group_value_weight,
         prepare_decode_exchange,
         reserve_decode_exchange,
+        streams_group_value_projection,
         takes_group_value_weight,
     )
     from tokenspeed.runtime.layers.attention.registry import (
@@ -2183,6 +2268,7 @@ def build_device_side(
     target, draft = create_model_runner(
         server_args, model_config, draft_model_config, gpu_id, global_rank
     )
+    drafter_impl = draft.drafter_impl if draft is not None else None
 
     def prepare_multimodal():
         with startup_phase("multimodal.init"):
@@ -2288,10 +2374,12 @@ def build_device_side(
                 ),
             )
             if takes_group_value_weight(kvp_group):
+                streams = streams_group_value_projection(kvp_group)
                 for attention, weight in value_attentions:
                     attention.group_value_weight = gather_group_value_weight(
                         weight, kvp_group, None
                     )
+                    attention.group_value_streams = streams
         # Large startup batches can select RCCL while a later prefix hit selects
         # Iris. Prepare that small-batch route before the serving sync guard.
         groups = server_args.mapping.all_reduce_groups
@@ -2648,6 +2736,8 @@ def build_device_side(
                 server_args.kvstore_host_register_chunk_size * 1024**3
             ),
             host_register_serialize=server_args.kvstore_host_register_serialize,
+            release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+            release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,
             snapshot_pool=snapshot_pool,
             slot_state_exporters=executor.slot_state_exporters(),
@@ -2866,6 +2956,7 @@ def build_device_side(
         multimodal_encoder_dtype=target.multimodal_encoder_dtype,
         spec_num_steps=spec_num_steps,
         spec_num_tokens=spec_num_tokens,
+        require_remote_draft_probs=needs_pd_draft_probs(server_args, drafter_impl),
         replay_retirement_enabled=executor.attn_backend.replay_retirement_enabled(),
         uses_eager_grammar=executor.eager_grammar_buffers is not None,
         supports_disaggregation=views.token_to_kv_pool.arena.supports_disaggregation,
@@ -2951,6 +3042,12 @@ def build_device_side(
         handle=handle_type(
             executor,
             host_cache_executor=host_cache_executor,
+            host_cache_sleep=(
+                host_cache_executor.sleep_buffers
+                if server_args.release_host_cache_on_sleep
+                or server_args.release_snapshot_on_sleep
+                else None
+            ),
             kv_transfer=kv_transfer,
             weight_memory=weight_memory,
             rebuild_peer_geometry=rebuild_peer_geometry,
@@ -3147,7 +3244,8 @@ def _arm_layerwise_streaming(server_args, executor, kv_transfer, gpu_id: int) ->
         return
     from tokenspeed.runtime.pd.utils import StepCounter
 
-    step_counter = StepCounter(executor.device, gpu_id)
+    with executor.memory_saver_adapter.named_region("cache_transfer"):
+        step_counter = StepCounter(executor.device, gpu_id)
     executor.attn_backend.register_step_counter(step_counter)
     if executor.draft_attn_backend is not None:
         executor.register_draft_final_step_counter(step_counter)

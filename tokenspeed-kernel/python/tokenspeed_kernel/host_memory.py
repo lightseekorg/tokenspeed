@@ -210,11 +210,19 @@ class _CudaDriver:
 
     def host_numa_node(self, device_index: int) -> int | None:
         cu = self._cu
-        node = self._call(
-            cu.cuDeviceGetAttribute,
-            cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
-            device_index,
+        # Bindings or drivers before r535 lack the attribute: the GPU reports no node.
+        if not hasattr(cu.CUdevice_attribute, "CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID"):
+            return None
+        error, node = cu.cuDeviceGetAttribute(
+            cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device_index
         )
+        if error in (
+            cu.CUresult.CUDA_ERROR_NOT_SUPPORTED,
+            cu.CUresult.CUDA_ERROR_INVALID_VALUE,
+        ):
+            return None
+        if error != cu.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuDeviceGetAttribute failed: {error.name}")
         return node if node >= 0 else None
 
     def _properties(self, numa_node: int, exportable: bool):

@@ -19,13 +19,14 @@
 # SOFTWARE.
 
 import os
+import signal
+import time
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
+from tokenspeed_kernel import _nvidia_worker_affinity as nvidia_affinity
 from tokenspeed_kernel import platform as kernel_platform
-from tokenspeed_kernel.platform import ArchVersion, PlatformInfo
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.utils import common
@@ -34,102 +35,130 @@ from tokenspeed.runtime.utils.launcher import prepare_worker_start_context
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
-class _Process:
-    """Affinity is unavailable on macOS; keep state as a Linux task would."""
+@pytest.fixture
+def nvidia_cpus(monkeypatch):
+    """Model an unrestricted Linux launcher on a CUDA build."""
+    allowed = set(range(8))
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(nvidia_affinity, "_online_cpus", lambda: set(range(8)))
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda _: allowed.copy(), raising=False
+    )
 
-    pid = 123
+    def apply(_, cpus):
+        allowed.clear()
+        allowed.update(cpus)
 
-    def __init__(self, cpus):
-        self.cpus = list(cpus)
-
-    def cpu_affinity(self, cpus=None):
-        if cpus is not None:
-            self.cpus = list(cpus)
-        return list(self.cpus)
+    monkeypatch.setattr(os, "sched_setaffinity", apply, raising=False)
+    monkeypatch.setattr(kernel_platform.torch.version, "cuda", "13.0")
+    monkeypatch.setattr(kernel_platform.torch.version, "hip", None)
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
+    return allowed
 
 
 @pytest.fixture
-def worker(monkeypatch):
-    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
-    monkeypatch.delenv("CPU_AFFINITY_CONF", raising=False)
-    process = _Process(range(8))
-    monkeypatch.setattr(common.psutil, "Process", lambda: process)
-    monkeypatch.setattr(common.psutil, "cpu_count", lambda: 8)
-    platform = PlatformInfo(
-        vendor="nvidia",
-        arch_version=ArchVersion(9, 1),
-        device_name="test",
-        device_count=2,
-        total_memory=0,
-        memory_bandwidth=0,
-        sm_count=0,
-        max_threads_per_sm=0,
-        max_shared_memory_per_sm=0,
-        numa_cpu_affinity=((0, 1, 4, 5), (2, 3, 6, 7)),
-    )
-    return process, platform
-
-
-@pytest.mark.parametrize("vendor", ["nvidia", "amd"])
-def test_worker_binding_is_vendor_scoped(monkeypatch, worker, vendor):
-    process, platform = worker
+def nvidia_launcher(monkeypatch, nvidia_cpus):
+    # Device d sits on host node d.
+    placements = {
+        0: nvidia_affinity.WorkerPlacement((0, 1, 4, 5), 0),
+        1: nvidia_affinity.WorkerPlacement((2, 3, 6, 7), 1),
+    }
     monkeypatch.setattr(
-        common, "current_platform", lambda: replace(platform, vendor=vendor)
+        nvidia_affinity,
+        "_read_placements",
+        lambda ids, *, stop_requested: {
+            i: placements[i] for i in ids if i in placements
+        },
     )
-    common.maybe_set_numa_aware_cpu_affinity(1)
-    assert process.cpus == ([2, 3, 6, 7] if vendor != "amd" else list(range(8)))
+    return nvidia_cpus
 
 
-@pytest.mark.parametrize("restricted", [False, True])
-def test_disabled_or_externally_constrained_affinity_is_preserved(
-    monkeypatch, worker, restricted
+def test_shutdown_interrupts_and_reaps_cuda_affinity_probe(
+    tmp_path, monkeypatch, nvidia_cpus
 ):
-    process, platform = worker
-    if restricted:
-        process.cpus = [1, 3, 5, 7]
-    else:
-        monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
-    original = process.cpus[:]
-    monkeypatch.setattr(common, "current_platform", lambda: platform)
-    common.maybe_set_numa_aware_cpu_affinity(0)
-    assert process.cpus == original
+    # Replace the driver probe in the fresh interpreter with a real stalled child.
+    package = tmp_path / "tokenspeed_kernel"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    pid_path = tmp_path / "probe.pid"
+    (package / "_nvidia_worker_affinity.py").write_text(
+        "import os, signal, time\n"
+        "from pathlib import Path\n"
+        f"Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+        "os.kill(os.getppid(), signal.SIGTERM)\n"
+        "time.sleep(10)\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    stopped_at = []
+
+    def request_stop(*_):
+        stopped_at.append(time.monotonic())
+
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        with pytest.raises(InterruptedError):
+            prepare_worker_start_context(
+                "cuda",
+                Mapping(world_size=1),
+                1,
+                nullcontext,
+                stop_requested=lambda: bool(stopped_at),
+            )
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert time.monotonic() - stopped_at[0] < 5
+    with pytest.raises(ChildProcessError):
+        os.waitpid(int(pid_path.read_text()), os.WNOHANG)
 
 
-def test_pta_affinity_configuration_does_not_change_nvidia(monkeypatch, worker):
-    process, platform = worker
+def test_gpu_spawn_uses_node_local_visible_id(monkeypatch, nvidia_launcher):
     monkeypatch.setenv("CPU_AFFINITY_CONF", "2")
-    monkeypatch.setattr(common, "current_platform", lambda: platform)
-    common.maybe_set_numa_aware_cpu_affinity(0)
-    assert process.cpus == [0, 1, 4, 5]
+    monkeypatch.setenv("TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY", "false")
+    mapping = Mapping(rank=3, world_size=4, nprocs_per_node=2)
+    start = prepare_worker_start_context("cuda", mapping, 2, nullcontext)
+    with pytest.raises(FileNotFoundError):
+        with start(mapping):
+            assert nvidia_launcher == {2, 3, 6, 7}
+            raise FileNotFoundError
+    assert nvidia_launcher == set(range(8))
+    next_rank = Mapping(rank=2, world_size=4, nprocs_per_node=2)
+    with start(next_rank):
+        assert nvidia_launcher == {0, 1, 4, 5}
+    assert nvidia_launcher == set(range(8))
 
 
-@pytest.mark.parametrize("device_id,affinity", [(0, ()), (0, ((),)), (2, ((0, 1),))])
-def test_unknown_device_affinity_is_not_guessed(
-    monkeypatch, worker, device_id, affinity
-):
-    process, platform = worker
-    monkeypatch.setattr(
-        common,
-        "current_platform",
-        lambda: replace(platform, numa_cpu_affinity=affinity),
-    )
-    common.maybe_set_numa_aware_cpu_affinity(device_id)
-    assert process.cpus == list(range(8))
+@pytest.mark.parametrize(
+    "mode", ["off", "restricted", "late_taskset", "rocm", "unknown"]
+)
+def test_gpu_preserves_inherited_mask(monkeypatch, nvidia_launcher, mode):
+    if mode == "off":
+        monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
+    if mode == "restricted":
+        nvidia_launcher.difference_update({0, 1})
+    if mode == "rocm":
+        monkeypatch.setattr(kernel_platform.torch.version, "hip", "7")
+    mapping = Mapping(rank=0, world_size=1, base_gpu_id=2 if mode == "unknown" else 0)
+    start = prepare_worker_start_context("cuda", mapping, 1, nullcontext)
+    if mode == "late_taskset":
+        nvidia_launcher.difference_update({0})
+    expected = nvidia_launcher.copy()
+    with start(mapping):
+        assert nvidia_launcher == expected
+    assert nvidia_launcher == expected
 
 
-def test_nvidia_permission_errors_still_propagate(monkeypatch, worker):
-    process, platform = worker
+def test_nvidia_permission_errors_propagate(monkeypatch, nvidia_launcher):
+    def deny(_, cpus):
+        if set(cpus) != nvidia_launcher:
+            raise PermissionError("cannot bind")
 
-    def affinity(cpus=None):
-        if cpus is not None:
-            raise PermissionError("affinity denied")
-        return list(range(8))
-
-    monkeypatch.setattr(process, "cpu_affinity", affinity)
-    monkeypatch.setattr(common, "current_platform", lambda: platform)
-    with pytest.raises(PermissionError):
-        common.maybe_set_numa_aware_cpu_affinity(0)
-    assert process.cpus == list(range(8))
+    monkeypatch.setattr(os, "sched_setaffinity", deny)
+    mapping = Mapping(rank=0, world_size=1)
+    start = prepare_worker_start_context("cuda", mapping, 1, nullcontext)
+    with pytest.raises(PermissionError, match="cannot bind"):
+        with start(mapping):
+            pass
+    assert nvidia_launcher == set(range(8))
 
 
 @pytest.mark.parametrize(
@@ -141,7 +170,6 @@ def test_nvidia_permission_errors_still_propagate(monkeypatch, worker):
         ("npu", None, "false", [None, None]),
         ("npu", "false", "true", [None, None]),
         ("npu", "true", "false", [4, 2]),
-        ("cuda", "true", None, [None, None]),
     ],
 )
 @pytest.mark.parametrize("path", [None, "/etc/npu-cpus.json"])
@@ -181,7 +209,8 @@ def test_shared_affinity_switch_at_spawn(
         finally:
             configured.pop()
 
-    monkeypatch.setattr(kernel_platform, "prepare_npu_worker_cpu_affinity", prepare)
+    npu = pytest.importorskip("tokenspeed_kernel_npu.cpu_affinity")
+    monkeypatch.setattr(npu, "prepare_worker_cpu_affinity", prepare)
     mapping = Mapping(world_size=2, base_gpu_id=2, gpu_id_step=2)
     warning = (
         pytest.warns(FutureWarning, match="Ignoring it" if flag else "Using it")
@@ -210,6 +239,7 @@ def test_shared_affinity_switch_at_spawn(
 
 @pytest.mark.parametrize("shared", [None, "", "  "])
 def test_legacy_opt_out_preserves_pta_binding(monkeypatch, shared):
+    pytest.importorskip("tokenspeed_kernel_npu.cpu_affinity")
     if shared is None:
         monkeypatch.delenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", raising=False)
     else:
@@ -221,3 +251,100 @@ def test_legacy_opt_out_preserves_pta_binding(monkeypatch, shared):
         start_context = prepare_worker_start_context("npu", mapping, 1, nullcontext)
     with start_context(mapping):
         assert os.environ["CPU_AFFINITY_CONF"] == "2"
+
+
+@pytest.fixture
+def memory_nodes(monkeypatch, nvidia_launcher):
+    """An NVIDIA host whose memory binds are recorded instead of changing this
+    process's policy; in the worker, device d sits on host node d."""
+    platform = kernel_platform.PlatformInfo(
+        vendor="nvidia",
+        arch_version=kernel_platform.ArchVersion(9, 1),
+        device_name="test",
+        device_count=2,
+        total_memory=0,
+        memory_bandwidth=0,
+        sm_count=0,
+        max_threads_per_sm=0,
+        max_shared_memory_per_sm=0,
+    )
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
+    monkeypatch.setattr(common, "host_numa_node", lambda device_id: device_id)
+    monkeypatch.setattr(common, "numa_binding_available", lambda: True)
+    nodes = []
+    monkeypatch.setattr(common, "bind_pages_to_node", nodes.append)
+
+    @contextmanager
+    def pages_on_node(node):
+        nodes.append(node)
+        try:
+            yield
+        finally:
+            nodes.pop()
+
+    monkeypatch.setattr(common, "pages_on_node", pages_on_node)
+    return nodes
+
+
+def _no_driver_query(device_id):
+    raise AssertionError("the launcher queried the CUDA driver")
+
+
+@pytest.mark.parametrize(
+    "mode", ["bound", "reordered", "no_node", "off", "restricted", "libnuma"]
+)
+def test_a_cuda_worker_starts_with_its_memory_on_its_probed_node(
+    monkeypatch, nvidia_launcher, memory_nodes, mode
+):
+    """The launcher creates each CUDA worker while this thread holds the
+    memory policy of the node the placement probe found under the worker's
+    device order, beside its CPUs; it queries no CUDA driver itself."""
+    nodes = memory_nodes
+    monkeypatch.setattr(common, "host_numa_node", _no_driver_query)
+    if mode == "reordered":
+        # The worker's device 1 is the launcher's device 0, on node 0.
+        reordered = {1: nvidia_affinity.WorkerPlacement((0, 1, 4, 5), 0)}
+        monkeypatch.setattr(
+            nvidia_affinity,
+            "_read_placements",
+            lambda ids, *, stop_requested: reordered,
+        )
+    if mode == "no_node":
+        # A driver before r535: the probe places the CPUs and reports no node.
+        unknown = {1: nvidia_affinity.WorkerPlacement((2, 3, 6, 7), None)}
+        monkeypatch.setattr(
+            nvidia_affinity, "_read_placements", lambda ids, *, stop_requested: unknown
+        )
+    if mode == "off":
+        monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
+    if mode == "restricted":
+        nvidia_launcher.difference_update({7})
+    if mode == "libnuma":
+        monkeypatch.setattr(common, "numa_binding_available", lambda: False)
+    start = prepare_worker_start_context("cuda", Mapping(world_size=2), 2, nullcontext)
+    with start(Mapping(rank=1, world_size=2)):
+        bound = list(nodes)
+        placed = set(nvidia_launcher)
+    assert not nodes
+    if mode in ("bound", "no_node"):
+        assert placed == {2, 3, 6, 7}
+    # Without a CPU placement the launcher starts the worker with no start context.
+    expected = {"bound": [1], "reordered": [0], "off": [], "restricted": []}
+    assert bound == expected.get(mode, [None])
+
+
+@pytest.mark.parametrize("launcher", ["placed", "unplaced", "musl_taskset"])
+def test_a_worker_binds_its_memory_unless_its_launcher_placed_it(
+    monkeypatch, nvidia_launcher, memory_nodes, launcher
+):
+    """A worker whose launcher placed its CPUs keeps the memory policy it
+    inherited; one started unplaced binds its memory itself. musl can report
+    a taskset's CPUs as the online count, so 0-1 must not look unplaced."""
+    nodes = memory_nodes
+    if launcher == "placed":
+        nvidia_launcher.intersection_update({2, 3, 6, 7})
+    if launcher == "musl_taskset":
+        nvidia_launcher.intersection_update({0, 1})
+        monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    common.maybe_bind_worker_memory(1)
+    assert nodes == ([1] if launcher == "unplaced" else [])

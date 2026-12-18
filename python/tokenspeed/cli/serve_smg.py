@@ -39,8 +39,8 @@ zmq`` or Dynamo binds the msgpack ZMQ sockets and this engine dials in at
 
 Model-family defaults (``_args_with_default_model_parsers``) pick the
 reasoning and tool-call parsers from the model. Muse Spark Open and Ergo also
-get the gateway's Symphony parser (``--parser symphony``) and the engine's xgrammar
-backend (``--grammar-backend xgrammar``), so forced tool calls and JSON answers
+get the engine's xgrammar backend (``--grammar-backend xgrammar``), so
+forced tool calls and JSON answers
 work out of the box; an explicit flag always wins, and the xgrammar default
 steps aside when the engine argv selects tree drafting, which rejects every
 non-``none`` grammar backend.
@@ -187,18 +187,11 @@ def _gateway_args_with_default_port(gateway_args: list[str]) -> list[str]:
 def _gateway_args_with_default_reasoning_parser(
     gateway_args: list[str], tokenizer: str | None = None
 ) -> list[str]:
-    """Default smg's reasoning parser to ``passthrough`` when none is named.
-
-    Without a configured name, smg guesses a reasoning parser from the model
-    id; ``passthrough`` returns the text as generated instead. A ``tokenizer``
-    whose ``tokenizer_config.json`` declares a ``response_template`` selects
-    the ``symphony`` parser with ``hf`` reasoning and tool parsers while no
-    parser is named. Explicit parser options retain their existing behavior.
-    This relies on the ``tokenspeed-smg`` pin in ``python/pyproject.toml``
-    providing these parser names, as the parser names set in
-    ``_args_with_default_model_parsers`` rely on it to know those names.
-    """
-    if "--reasoning-parser" in gateway_args:
+    """Select the tokenizer template or fall back to plain text for unknown models."""
+    if (
+        "--reasoning-parser" in gateway_args
+        or _get_from_args(gateway_args, "--tool-call-parser") == "hf"
+    ):
         return gateway_args
     if "--tool-call-parser" not in gateway_args and _declares_response_template(
         tokenizer
@@ -207,7 +200,7 @@ def _gateway_args_with_default_reasoning_parser(
             return gateway_args
         sys.stdout.write(
             f"ts serve: {tokenizer} declares a response_template; the gateway "
-            "selects it with --parser symphony and hf reasoning/tool parsers\n"
+            "selects it with hf reasoning/tool parsers\n"
         )
         return [
             *gateway_args,
@@ -219,6 +212,48 @@ def _gateway_args_with_default_reasoning_parser(
             "hf",
         ]
     return [*gateway_args, "--reasoning-parser", DEFAULT_REASONING_PARSER]
+
+
+# SMG 1.18 accepts only Symphony format names. Keep the engine's names for
+# reasoning grammars and translate only the gateway's parser selectors.
+_SMG_PARSER_NAMES = {
+    "base": "qwen3",  # Generic <think> blocks for unregistered checkpoints.
+    "deepseek_r1": "deepseek_v3",
+    "deepseek_v31": "deepseek_v3.1",
+    "deepseek_v41": "deepseek_v4.1",
+    "glm45": "glm",
+    "glm45_moe": "glm4",
+    "glm47_moe": "glm",
+    "kimi_k25": "kimi_k2",
+    "kimik2": "kimi_k2",
+    "longcat_xml": "longcat",
+    "minimax": "minimax_m3",
+    "muse": "muse_spark",
+    "passthrough": "plain",
+    "qwen": "qwen3",
+    "qwen3_thinking": "qwen3",
+    "qwen_coder": "qwen3_tagged",
+    "qwen_xml": "qwen3_tagged",
+}
+
+
+def _smg_parser_args(gateway_args: list[str]) -> list[str]:
+    """Convert split_argv's canonical flag/value pairs to SMG launch arguments."""
+    result = []
+    args = iter(gateway_args)
+    for arg in args:
+        if arg == "--parser":
+            if next(args, None) != "symphony":
+                raise ServeConfigError(
+                    "the bundled gateway supports only --parser symphony"
+                )
+            continue
+        result.append(arg)
+        if arg in ("--reasoning-parser", "--tool-call-parser"):
+            name = next(args, None)
+            if name is not None:
+                result.append(_SMG_PARSER_NAMES.get(name, name))
+    return result
 
 
 def _operator_policy(gateway_args: list[str]) -> str | None:
@@ -607,8 +642,8 @@ def _args_with_default_model_parsers(
     also keep smg off the checkpoint's ``response_template``, whose repeated
     text fields smg does not compile.
 
-    Muse Spark Open and Ergo select a named Symphony table. The gateway gets
-    ``--parser symphony``. Symphony constrains forced tool calls and JSON answers
+    Muse Spark Open and Ergo select a named Symphony table.
+    Symphony constrains forced tool calls and JSON answers
     with xgrammar structural tags, which the engine's default grammar backend
     (``none``) rejects, so the engine gets ``--grammar-backend xgrammar``. As
     with the parser names, an explicit operator flag wins. The xgrammar
@@ -987,7 +1022,9 @@ async def run_smg(
         # _gateway_args_with_default_prometheus_port for why earlier is racy.
         gateway_args = _gateway_args_with_default_prometheus_port(gateway_args)
         gateway = await spawn_gateway(
-            gateway_args, worker_url=worker_url, engine_count=layout.count
+            _smg_parser_args(gateway_args),
+            worker_url=worker_url,
+            engine_count=layout.count,
         )
         gateway_log = asyncio.create_task(_stream_to(gateway, GATEWAY_TAG))
 
@@ -1044,7 +1081,7 @@ async def run_smg(
             return rc_gateway
         return 0
 
-    except _ChildExitedDuringStartup as exc:
+    except (ServeConfigError, _ChildExitedDuringStartup) as exc:
         logger.error(f"startup failed: {exc!s}")
         return 1
     except _ShutdownDuringStartup:

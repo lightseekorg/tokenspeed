@@ -25,8 +25,14 @@ def create_cache_arena(
     device: str,
     enable_memory_saver: bool,
     backup_device_kv: bool | None = None,
+    device_pool: torch.cuda.MemPool | None = None,
 ) -> CacheArena:
-    """Allocate the one arena every compute view of this spec shares."""
+    """Allocate the one arena every compute view of this spec shares.
+
+    ``device_pool`` is the pool its device regions come from, or None for the
+    ordinary allocator (``CacheArena``). A rank whose host registers the arena
+    with RDMA NICs passes ``pd.host_peer.cache_arena_pool``'s choice.
+    """
     return CacheArena(
         spec.memory_plan,
         device,
@@ -35,6 +41,7 @@ def create_cache_arena(
         enable_memory_saver=enable_memory_saver,
         backup_device_kv=backup_device_kv,
         storage_plan=spec.storage_plan,
+        device_pool=device_pool,
     )
 
 
@@ -181,34 +188,6 @@ def _dsa_pool(
         rank=rank,
         index_head_dim=softmax_attn.index_head_dim,
         index_k_format=softmax_attn.index_k_format,
-        field_layer_offset=field_layer_offset,
-    )
-
-
-def _dots3_note_pool(
-    spec: CachePoolSpec,
-    config: AttnConfig,
-    arena: CacheArena,
-    *,
-    num_layers: int,
-    rank: int,
-    field_layer_offset: int,
-) -> CachePool:
-    from tokenspeed.runtime.layers.attention.kv_cache.dots3_note import (
-        Dots3NoteTokenToKVPool,
-    )
-
-    softmax_attn = _softmax_config(config, spec.family, MLAConfig)
-    return Dots3NoteTokenToKVPool(
-        arena,
-        dtype=config.kv_cache_dtype,
-        model_dtype=config.dtype,
-        quant_method=config.kv_cache_quant_method,
-        kv_lora_rank=softmax_attn.kv_lora_rank,
-        qk_rope_head_dim=softmax_attn.qk_rope_head_dim,
-        layer_num=num_layers,
-        rank=rank,
-        index_head_dim=128,
         field_layer_offset=field_layer_offset,
     )
 
