@@ -1275,6 +1275,7 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
         attention_backend=None,
         drafter_attention_backend=None,
         dsa_index_k_format=None,
+        enable_prefill_throwaway=False,
         load_format="auto",
         download_dir=None,
         disaggregation_mode="null",
