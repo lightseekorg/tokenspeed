@@ -622,8 +622,11 @@ Clean means the same namespace/key is already published on Disk. Validate
 the affected routes, whole-tail/State closure and holds before removing it.
 Real group/bucket and paired-demand `Fits` checks govern both tiers; numerical
 relief alone cannot prove fit. The clean-before-dirty classification also
-applies to LRU, whose existing planner, dirty ordering and settlement remain
-unchanged.
+applies to LRU: LRU segment placement keeps the dead/Device-covered/clean/dirty
+class order, while LRU Host block placement (`AcquireHostBlocks` /
+`AcquireHostLanding`) uses Disk-clean-first parent-fit eviction (skipping the
+`O(N)` dead and Device-duplicate scan stages on the hot path; dead entries
+remain reclaimed by `CollectDeadEntries`).
 
 For remaining Device demand, try preservation: a proposed release creates W_H;
 Host funds it with safe capacity, then compares H_H of eligible resident

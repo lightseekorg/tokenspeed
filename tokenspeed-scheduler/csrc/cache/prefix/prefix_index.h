@@ -260,6 +260,7 @@ public:
         const CacheKey* key;
         CacheBlockLocation location;
         std::uint64_t last_access_epoch;
+        EvictionMetadata metadata;
     };
 
     // Lightweight 4-byte residency snapshot without metadata/session copies.
@@ -274,6 +275,7 @@ public:
     struct EvictionCandidate {
         CacheBlockLocation location;
         EvictionMetadata metadata;
+        bool has_disk_peer{false};
     };
 
     // The entries of one LCM parent on a tier that tracks them
@@ -849,6 +851,7 @@ public:
                         .location = {.lcm_block_id = current->first.lcm_block_id,
                                      .slot_index = current->first.slot_index},
                         .last_access_epoch = epoch,
+                        .metadata = evictionMetadataOf(cache_entry),
                     });
                 }
             }
@@ -1143,7 +1146,9 @@ public:
         if (entry_it == cache_index->entries.end() || !entry_it->block_ref.unique()) {
             return std::nullopt;
         }
-        return EvictionCandidate{.location = location, .metadata = evictionMetadataOf(*entry_it)};
+        return EvictionCandidate{.location = location,
+                                 .metadata = evictionMetadataOf(*entry_it),
+                                 .has_disk_peer = entry_it->disk_peer != nullptr};
     }
 
     // Suspends a pinned entry from available_order (mirroring

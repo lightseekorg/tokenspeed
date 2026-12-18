@@ -120,25 +120,31 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
         std::vector<std::size_t> accepted;
         {
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
-            for (const std::size_t row : unresolved) {
-                ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
-            }
-            TierEvictionPlanner whole_planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
-            if (whole_planner.FitWhole(block_demands)) {
-                accepted = unresolved;
-                whole_planner.Minimize(block_demands);
-                victims = whole_planner.TakeVictims();
-                const TierEvictionPlanner::Stats stats = whole_planner.GetStats();
-                batch.stats.group_scans = stats.group_scans;
-                batch.stats.block_candidates = stats.block_candidates;
-                batch.stats.parent_candidates = stats.parent_candidates;
-            } else {
-                // Partial placement: fall back to a fresh incremental planner
-                // so accepted rows and victims stay identical to row-by-row Fit.
-                TierEvictionPlanner row_planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
-                for (BlockPlacementDemand& demand : block_demands) {
-                    std::ranges::fill(demand.blocks_by_bucket, 0);
+            bool whole_fitted = false;
+            if (HasPackedNonStateGroup(store_, *store_.HostPool())) {
+                for (const std::size_t row : unresolved) {
+                    ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
                 }
+                TierEvictionPlanner whole_planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
+                if (whole_planner.FitWhole(block_demands)) {
+                    whole_fitted = true;
+                    accepted = unresolved;
+                    whole_planner.Minimize(block_demands);
+                    victims = whole_planner.TakeVictims();
+                    const TierEvictionPlanner::Stats stats = whole_planner.GetStats();
+                    batch.stats.group_scans = stats.group_scans;
+                    batch.stats.block_candidates = stats.block_candidates;
+                    batch.stats.parent_candidates = stats.parent_candidates;
+                } else {
+                    for (BlockPlacementDemand& demand : block_demands) {
+                        std::ranges::fill(demand.blocks_by_bucket, 0);
+                    }
+                }
+            }
+            if (!whole_fitted) {
+                // Partial placement or unpacked pool: use a fresh incremental
+                // planner so accepted rows and victims match row-by-row Fit.
+                TierEvictionPlanner row_planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
                 for (const std::size_t row : unresolved) {
                     auto& bucket_blocks = block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
                     ++bucket_blocks;
@@ -195,6 +201,10 @@ HostCache::HostAllocationBatch HostCache::AcquireHostLanding(std::span<const std
         if (!planner.FitWhole(demand)) return batch;
         planner.Minimize(demand);
         victims = planner.TakeVictims();
+        const TierEvictionPlanner::Stats stats = planner.GetStats();
+        batch.stats.group_scans = stats.group_scans;
+        batch.stats.block_candidates = stats.block_candidates;
+        batch.stats.parent_candidates = stats.parent_candidates;
     }
     for (const auto& set : victims)
         for (const auto& [group, location] : set.members)

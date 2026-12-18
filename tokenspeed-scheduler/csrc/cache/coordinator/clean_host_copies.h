@@ -48,13 +48,18 @@ struct HostKvDuplicateCandidate {
 void VisitHostKvDuplicateCandidates(const CacheStore& store,
                                     const std::function<bool(const HostKvDuplicateCandidate&)>& visit);
 
-// Demand-bounded streaming cursor for Disk-enabled Host block placement:
-// yields dead entries, usable Device State copies, Device-backed Host KV
-// duplicates, then Disk-clean Host copies in identical order to
-// HostCopiesBeforeDirty without materializing the full Host pool.
+// Demand-bounded streaming cursor for Disk-enabled Host block placement.
+// With `disk_clean_only = true` (used by TierEvictionPlanner's incremental
+// fallback), streams Disk-clean Host copies directly from `disk_common_order`
+// ranked by CacheEvictionCandidates::Before. The earlier stages (`kDead`,
+// `kDeviceState`, `kHostKvDuplicate`, enabled when `disk_clean_only = false`)
+// are retained only as a legacy/test reference for HostCopiesBeforeDirty;
+// default LRU block placement uses Disk-clean-first parent-fit eviction
+// (dead entries are still collected each plan by CollectDeadEntries, and
+// GDS continues to rank dead/Device-covered copies via its own planner).
 class HostCopyCursor {
 public:
-    explicit HostCopyCursor(const CacheStore& store, bool disk_clean_only = false);
+    explicit HostCopyCursor(const CacheStore& store, bool disk_clean_only);
     ~HostCopyCursor();
     HostCopyCursor(const HostCopyCursor&) = delete;
     HostCopyCursor& operator=(const HostCopyCursor&) = delete;
@@ -68,11 +73,12 @@ private:
     std::unique_ptr<State> state_;
 };
 
-// Disk-enabled block placement: dead entries, usable Device copies, then
-// Disk-clean copies, before the ordinary dirty candidate traversal.
+// Legacy/test-reference helper materializing dead entries, usable Device
+// copies, then Disk-clean copies (ranked by CacheEvictionCandidates::Before).
 std::vector<HostCopyVictim> HostCopiesBeforeDirty(const CacheStore& store);
 
 // Every removed key, including an implicit State cascade, already has a
-// published Disk copy. No new write or capacity promise makes a copy clean.
+// published Disk copy, ranked by CacheEvictionCandidates::Before.
+// No new write or capacity promise makes a copy clean.
 std::vector<HostCopyVictim> DiskCleanHostCopies(const CacheStore& store);
 }  // namespace tokenspeed

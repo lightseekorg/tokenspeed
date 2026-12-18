@@ -431,6 +431,41 @@ void DiskTransferManager::StartCleaning() {
     std::size_t reserve_declines = 0;
     bool placed = false;
 
+    // Materialize once per cleaning pass the Disk locations backing counted
+    // clean-reserve Host parents (including multi-State Disk siblings) so both
+    // incremental Fit() and PlanParentFitEviction() protect them without
+    // per-candidate Host index lookups.
+    std::vector<CacheBlockLocation> protected_disk_locations;
+    if (disk_pool != nullptr && !reserve.counted_disk_clean_parents.empty()) {
+        const bool multi_state = store.NumStateGroups() > 1;
+        for (const std::int32_t host_lcm_id : reserve.counted_disk_clean_parents) {
+            const std::optional<std::uint32_t> bound = host_pool.BoundGroup(host_lcm_id);
+            if (!bound) continue;
+            const std::uint32_t gid = *bound;
+            const std::int32_t packing = host_pool.Packing(gid);
+            for (std::int32_t slot = 0; slot < packing; ++slot) {
+                const CacheBlockLocation hloc{.lcm_block_id = host_lcm_id, .slot_index = slot};
+                if (!host_pool.IsOccupied(hloc)) continue;
+                const auto key = store.Groups()[gid].Index().KeyOf(host_pool, hloc);
+                if (!key) continue;
+                if (const auto dloc = store.LocationOf(*disk_pool, gid, *key)) {
+                    protected_disk_locations.push_back(*dloc);
+                }
+                if (multi_state && store.GroupIsState(gid)) {
+                    for (std::size_t sg = 0; sg < store.Groups().size(); ++sg) {
+                        if (sg == gid || !store.GroupIsState(sg)) continue;
+                        CacheKey skey = *key;
+                        skey.group_id = store.Groups()[sg].Id();
+                        skey.page_offset = 0;
+                        if (const auto sdloc = store.LocationOf(*disk_pool, sg, skey)) {
+                            protected_disk_locations.push_back(*sdloc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     enum class PlaceOutcome : std::uint8_t { kPlacedFull, kPlacedPartial, kNoNewRows, kDeclinedByReserve, kFailed };
     const auto try_place_branch = [&](const PlannedBranch& branch) -> PlaceOutcome {
         if (ticket.keys.size() >= credits) return PlaceOutcome::kPlacedPartial;
@@ -539,36 +574,8 @@ void DiskTransferManager::StartCleaning() {
             sources.push_back(std::move(source));
         }
 
-        // Never evict a Disk entry backing a counted clean-reserve Host parent
-        // (including any multi-State sibling whose Host sibling is in a counted
-        // parent) so cleaning only consumes free Disk space or non-reserve victims.
-        DiskCache::VictimAvoidPredicate avoid_clean_parent;
-        if (disk_pool != nullptr && !reserve.counted_disk_clean_parents.empty()) {
-            const bool multi_state = store.NumStateGroups() > 1;
-            avoid_clean_parent = [&, multi_state](std::uint32_t gid, CacheBlockLocation disk_loc) {
-                const auto vkey = store.Groups()[gid].Index().KeyOf(*disk_pool, disk_loc);
-                if (!vkey) return false;
-                const auto hentry = store.Groups()[gid].Index().Inspect(host_pool, *vkey);
-                if (hentry && reserve.counted_disk_clean_parents.contains(hentry->location.lcm_block_id)) {
-                    return true;
-                }
-                if (multi_state && store.GroupIsState(gid)) {
-                    for (std::size_t sg = 0; sg < store.Groups().size(); ++sg) {
-                        if (sg == gid || !store.GroupIsState(sg)) continue;
-                        const CacheKey skey{
-                            .group_id = store.Groups()[sg].Id(), .content_hash = vkey->content_hash, .page_offset = 0};
-                        const auto sibling = store.Groups()[sg].Index().Inspect(host_pool, skey);
-                        if (sibling && reserve.counted_disk_clean_parents.contains(sibling->location.lcm_block_id)) {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            };
-        }
-
         DiskCache::DiskAllocationBatch allocation =
-            coordinator_.Disk().AcquireDiskBlocksPrefix(groups, buckets, avoid_clean_parent);
+            coordinator_.Disk().AcquireDiskBlocksPrefix(groups, buckets, protected_disk_locations);
         std::size_t kept = 0;
         while (kept < new_rows.size() && allocation.blocks[kept]) {
             ++kept;

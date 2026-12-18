@@ -391,21 +391,33 @@ parents (an uncached replayable window, a State group, or cross-group
 reallocation on Host) cannot finish until some parent loses its last occupant,
 and a parent of a cached group empties only once the walk reaches its newest
 entry: when placement has mixed access epochs inside parents, that is most of
-the cache, and `Minimize` hands nearly all of it back. Each non-State cached
-group's Device and Host indexes therefore keep, per LCM parent, its entry count
-and newest access epoch (`PrefixCacheIndex::ParentEntries`), and both Device
-(`AdmissionPlanner::candidatesThroughParentFit`) and single-shot Host placement
-(`TierEvictionPlanner::FitWhole`) build the walk's selection through the
-demand's first fit via `PlanParentFitEviction`: merging non-State
-`EmptiableParents`, a State-only checkpoint-aging traversal (preserving
-`StaysAged` and Host boundary sibling expansion) with request reclaims, and
-lazy per-group hole cursors only for non-State groups that still need holes,
-leaving out non-emptying entries of groups whose holes already suffice. This is
-not a second policy: it selects and keeps exactly what the walk would, in the
-same order, and falls back to the walk where its prerequisites do not hold
-(segment eviction, a reclaim in a cached non-State group, or seeded/Disk-copy
-Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
-the same plans on both Device and Host.
+the cache, and `Minimize` hands nearly all of it back. Each non-State,
+non-replayable cached group's Device, Host, and Disk indexes therefore keep, per
+LCM parent, its entry count and newest access epoch
+(`PrefixCacheIndex::ParentEntries`). Device
+(`AdmissionPlanner::candidatesThroughParentFit`), single-shot Host placement
+(`TierEvictionPlanner::FitWhole`, using a Disk-clean-first phase when Disk is
+enabled), and single-shot Disk placement (`AcquireDiskBlocks` /
+`AcquireDiskBlocksPrefix`, protecting counted clean-reserve Disk locations)
+build the selection through the demand's first fit via `PlanParentFitEviction`
+when a cached non-State group has `packing > 1` (after a small bounded
+incremental `Fit()` pre-probe on large pools so small unfragmented allocations
+finish in `O(k log N)`): merging non-State `EmptiableParents`, a State-only
+checkpoint-aging traversal (preserving `StaysAged` and Host boundary sibling
+expansion) with request reclaims, and lazy per-group hole cursors only for
+non-State groups that still need holes, leaving out non-emptying entries of
+groups whose holes already suffice. On Device, Disk, Host-without-Disk, and
+Host+Disk clean-only steps, this is not a second policy: it selects and keeps
+exactly what the walk would, in the same order, and falls back to the walk where
+its prerequisites do not hold (segment eviction, a reclaim in a cached non-State
+group, or seeded Host plans). When Host+Disk clean capacity runs out and Phase 1
+falls through to Phase 2 dirty LRU, `CleanHoleCursors` stays alive to drain any
+reopened clean hole shortfalls before dirty holes, deferred mixed parents rank
+by their newest remaining dirty child, and all clean victims (from Phase 1,
+Phase 2 clean holes, and mixed-parent clean slots) stay ahead of dirty victims
+so `Minimize` restores excess dirty victims first.
+`test_parent_fit_eviction.cpp` holds the shortcut and the walk to exact parity
+on Device, Host, Disk, and Host+Disk plans.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
@@ -1875,8 +1887,8 @@ Its responsibilities:
   Device block's bucket, so under KV parallelism every rank copies only the
   rows it owns; a segment one bucket cannot fill is dropped whole, even when
   another bucket has room. After dead and Device-covered segments, before
-  taking Host-only cache, placement reclaims
-  unpinned prefix-closed KV copies within a contiguous Device KV prefix,
+  taking Host-only cache, write-back segment placement and GDS Host placement
+  reclaim unpinned prefix-closed KV copies within a contiguous Device KV prefix,
   independently of Host checkpoints. A Host-only checkpoint can still resume
   on that Device prefix. Nonaligned KV tails stay whole. Sliding-window
   protection follows the actual missing Device blocks behind each checkpoint:
@@ -1893,7 +1905,13 @@ Its responsibilities:
   the held copies and before the unheld ones. With a Disk tier, clean
   Host-only cache (the Disk holds every entry the victim takes) goes after
   every Device-covered copy and before any dirty entry, whatever its age:
-  dropping it loses nothing a prefetch cannot read back. A checkpoint ranks
+  dropping it loses nothing a prefetch cannot read back. Under the default LRU
+  policy, Host block placement (`AcquireHostBlocks` / `AcquireHostLanding`,
+  used for Disk prefetch and Peer landings) uses Disk-clean-first parent-fit
+  eviction directly—bypassing the `O(N)` dead and Device-duplicate scan stages
+  on the hot path (dead entries remain collected each plan by
+  `CollectDeadEntries`)—and falls back to parent-fit dirty LRU only when clean
+  capacity cannot satisfy the batch. A checkpoint ranks
   clean by its State; one whose victim would also take a dirty page (above it
   or under it) ranks with the dirty Host-only cache instead. Evictions in the
   clean class count as `HostEvictionStats::clean`. With

@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <vector>
@@ -58,19 +59,32 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocks(std::span<const std:
         std::vector<TierEvictionPlanner::VictimSet> victims;
         std::vector<std::size_t> accepted;
         {
-            TierEvictionPlanner planner{store_, history_, pool, CacheTier::kDisk};
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
             for (const std::size_t row : unresolved) {
-                auto& bucket_blocks = block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
-                ++bucket_blocks;
-                if (planner.Fit(block_demands)) {
-                    accepted.push_back(row);
-                } else {
-                    --bucket_blocks;
-                }
+                ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
             }
-            planner.Minimize(block_demands);
-            victims = planner.TakeVictims();
+            TierEvictionPlanner whole_planner{store_, history_, pool, CacheTier::kDisk};
+            if (whole_planner.FitWhole(block_demands)) {
+                accepted = unresolved;
+                whole_planner.Minimize(block_demands);
+                victims = whole_planner.TakeVictims();
+            } else {
+                for (BlockPlacementDemand& demand : block_demands) {
+                    std::ranges::fill(demand.blocks_by_bucket, 0);
+                }
+                TierEvictionPlanner row_planner{store_, history_, pool, CacheTier::kDisk};
+                for (const std::size_t row : unresolved) {
+                    auto& bucket_blocks = block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+                    ++bucket_blocks;
+                    if (row_planner.Fit(block_demands)) {
+                        accepted.push_back(row);
+                    } else {
+                        --bucket_blocks;
+                    }
+                }
+                row_planner.Minimize(block_demands);
+                victims = row_planner.TakeVictims();
+            }
         }
         for (const auto& set : victims) {
             for (const auto& [group_id, location] : set.members) {
@@ -90,9 +104,9 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocks(std::span<const std:
     return batch;
 }
 
-DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<const std::uint32_t> group_ids,
-                                                                  std::span<const std::int32_t> buckets,
-                                                                  const VictimAvoidPredicate& avoid_victim) {
+DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(
+    std::span<const std::uint32_t> group_ids, std::span<const std::int32_t> buckets,
+    std::span<const CacheBlockLocation> protected_locations) {
     _assert(store_.DiskPool() != nullptr, "AcquireDiskBlocksPrefix requires a Disk pool");
     _assert(group_ids.size() == buckets.size(), "Disk allocation needs one bucket per requested block");
     BlockPool& pool = *store_.DiskPool();
@@ -121,34 +135,56 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
         std::vector<std::size_t> accepted;
         bool skipped_any = false;
         {
-            TierEvictionPlanner planner{store_, history_, pool, CacheTier::kDisk};
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
-            TierEvictionPlanner::VictimSkipPredicate wrapped;
-            if (avoid_victim) {
-                wrapped = [&](std::uint32_t gid, CacheBlockLocation loc) {
-                    if (avoid_victim(gid, loc)) {
-                        skipped_any = true;
-                        return true;
-                    }
-                    return false;
-                };
-            }
             for (std::size_t row = first_miss; row < group_ids.size(); ++row) {
                 _assert(group_ids[row] < store_.Groups().size(), "Disk block group id out of range");
                 _assert(buckets[row] >= 0 && buckets[row] < store_.Groups()[group_ids[row]].Allocator().ShardCount(),
                         "Disk block bucket is outside the group's shard count");
-                auto& bucket_blocks = block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
-                ++bucket_blocks;
-                if (planner.Fit(block_demands, wrapped)) {
-                    accepted.push_back(row);
-                } else {
-                    --bucket_blocks;
-                    break;
-                }
+                ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
             }
-            if (!accepted.empty()) {
-                planner.Minimize(block_demands);
-                victims = planner.TakeVictims();
+            TierEvictionPlanner whole_planner{store_, history_, pool, CacheTier::kDisk};
+            if (whole_planner.FitWhole(block_demands, protected_locations, &skipped_any)) {
+                accepted.reserve(group_ids.size() - first_miss);
+                for (std::size_t row = first_miss; row < group_ids.size(); ++row) {
+                    accepted.push_back(row);
+                }
+                whole_planner.Minimize(block_demands);
+                victims = whole_planner.TakeVictims();
+            } else if ((group_ids.size() - first_miss > 1) || (!protected_locations.empty() && !skipped_any)) {
+                for (BlockPlacementDemand& demand : block_demands) {
+                    std::ranges::fill(demand.blocks_by_bucket, 0);
+                }
+                TierEvictionPlanner planner{store_, history_, pool, CacheTier::kDisk};
+                std::array<std::byte, 1024> scratch_buf;
+                std::pmr::monotonic_buffer_resource arena{scratch_buf.data(), scratch_buf.size()};
+                CacheEvictionCandidates::LocationSet protected_set{&arena};
+                TierEvictionPlanner::VictimSkipPredicate wrapped;
+                if (!protected_locations.empty()) {
+                    for (const CacheBlockLocation loc : protected_locations) {
+                        protected_set.insert(loc);
+                    }
+                    wrapped = [&](std::uint32_t, CacheBlockLocation loc) {
+                        if (protected_set.contains(loc)) {
+                            skipped_any = true;
+                            return true;
+                        }
+                        return false;
+                    };
+                }
+                for (std::size_t row = first_miss; row < group_ids.size(); ++row) {
+                    auto& bucket_blocks = block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+                    ++bucket_blocks;
+                    if (planner.Fit(block_demands, wrapped)) {
+                        accepted.push_back(row);
+                    } else {
+                        --bucket_blocks;
+                        break;
+                    }
+                }
+                if (!accepted.empty()) {
+                    planner.Minimize(block_demands);
+                    victims = planner.TakeVictims();
+                }
             }
         }
         if (accepted.empty() && first_miss == 0 && skipped_any) {

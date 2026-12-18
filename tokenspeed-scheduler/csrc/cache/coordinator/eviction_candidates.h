@@ -313,20 +313,30 @@ public:
     public:
         // cached marks the groups holding tracked index entries. One pass over
         // the pool's bound parents avoids scanning every parent once per group.
+        // When `clean_first` is true, full Disk-clean parents enter the active
+        // heap first and remaining parents wait in `deferred_dirty_` until
+        // EnterSecondPhase() is called.
         EmptiableParents(const std::vector<CacheGroup>& groups, const std::vector<bool>& cached, const BlockPool& pool,
-                         const LocationSet& protected_locations)
+                         const LocationSet& protected_locations, bool clean_first)
             : groups_{groups},
               pool_{pool},
               protected_locations_{protected_locations},
               scanned_groups_(groups.size(), false) {
             _assert(cached.size() == groups.size(), "every group has a cached flag");
             std::vector<std::span<const PrefixCacheIndex::ParentEntries>> entries_by_group(groups.size());
+            std::vector<std::span<const std::int32_t>> disk_by_group;
+            if (clean_first) {
+                disk_by_group.resize(groups.size());
+            }
             bool any_cached = false;
             for (std::size_t i = 0; i < groups.size(); ++i) {
                 if (!cached[i]) {
                     continue;
                 }
                 entries_by_group[i] = groups[i].Index().EntriesByParent(pool);
+                if (clean_first) {
+                    disk_by_group[i] = groups[i].Index().DiskCommonByParent(pool);
+                }
                 any_cached = true;
             }
             if (any_cached) {
@@ -335,6 +345,9 @@ public:
                 // the bound up front replaces a chain of ever larger copies
                 // with one allocation whose untouched pages are never faulted in.
                 unread_.reserve(static_cast<std::size_t>(num_parents));
+                if (clean_first) {
+                    deferred_dirty_.reserve(static_cast<std::size_t>(num_parents));
+                }
                 // Ids 1..NumLcmBlocks, counted so INT32_MAX ends the loop.
                 for (std::int32_t i = 0; i < num_parents; ++i) {
                     const std::int32_t lcm_block_id = i + 1;
@@ -350,13 +363,73 @@ public:
                     }
                     const auto& parent_entry = entries_by_group[group_id][static_cast<std::size_t>(lcm_block_id)];
                     if (parent_entry.count == occupied) {
-                        unread_.push_back(Parent{.newest_access_epoch = parent_entry.newest_access_epoch,
-                                                 .lcm_block_id = lcm_block_id,
-                                                 .group_id = group_id});
+                        const Parent parent{.newest_access_epoch = parent_entry.newest_access_epoch,
+                                            .lcm_block_id = lcm_block_id,
+                                            .group_id = group_id};
+                        if (clean_first) {
+                            const auto disk_span = disk_by_group[group_id];
+                            const std::int32_t disk_count =
+                                disk_span.empty() ? 0 : disk_span[static_cast<std::size_t>(lcm_block_id)];
+                            if (disk_count == occupied) {
+                                unread_.push_back(parent);
+                            } else if (disk_count > 0) {
+                                deferred_mixed_.push_back(parent);
+                            } else {
+                                deferred_dirty_.push_back(parent);
+                            }
+                        } else {
+                            unread_.push_back(parent);
+                        }
                     }
                 }
                 std::ranges::make_heap(unread_, EmptiesLater{});
             }
+        }
+
+        // Transitions from the exhausted Disk-clean first phase to the deferred
+        // non-clean parents. `selected_locations` must outlive the second phase.
+        // Pure all-dirty parents keep their O(1) newest_access_epoch; mixed
+        // parents (holding both clean and dirty slots) are re-ranked by their
+        // newest remaining dirty child so newer clean slots never delay an
+        // older dirty parent, and so Phase 2 clean-hole evictions never
+        // invalidate any parent's ranking epoch.
+        void EnterSecondPhase(const LocationSet& selected_locations) {
+            _assert(unread_.empty() && read_.empty(), "second phase follows an exhausted first phase");
+            already_selected_ = &selected_locations;
+            second_phase_dirty_ranking_ = true;
+            unread_ = std::move(deferred_dirty_);
+            deferred_dirty_.clear();
+            unread_.reserve(unread_.size() + deferred_mixed_.size());
+            for (Parent parent : deferred_mixed_) {
+                const CacheGroup& group = groups_[parent.group_id];
+                bool offered = true;
+                bool any_dirty = false;
+                std::uint64_t newest_dirty = 0;
+                for (std::int32_t slot = 0; offered && slot < pool_.Packing(parent.group_id); ++slot) {
+                    const CacheBlockLocation location{.lcm_block_id = parent.lcm_block_id, .slot_index = slot};
+                    if (!pool_.IsOccupied(location) || already_selected_->contains(location)) {
+                        continue;
+                    }
+                    const auto entry = group.Index().UnpinnedCandidateAt(pool_, location);
+                    if (!entry) {
+                        discovered_pins_.emplace_back(parent.group_id, location);
+                        offered = false;
+                    } else if (protected_locations_.contains(location)) {
+                        offered = false;
+                    } else if (!entry->has_disk_peer) {
+                        newest_dirty = any_dirty ? std::max(newest_dirty, entry->metadata.last_access_epoch)
+                                                 : entry->metadata.last_access_epoch;
+                        any_dirty = true;
+                    }
+                }
+                if (!offered || !any_dirty) {
+                    continue;
+                }
+                parent.newest_access_epoch = newest_dirty;
+                unread_.push_back(parent);
+            }
+            deferred_mixed_.clear();
+            std::ranges::make_heap(unread_, EmptiesLater{});
         }
 
         // Lower bound on the earliest parent's newest epoch without reading
@@ -386,10 +459,12 @@ public:
                 unread_.pop_back();
                 const CacheGroup& group = groups_[parent.group_id];
                 std::vector<Candidate> children;
+                std::vector<Candidate> clean_children;
                 bool offered = true;
                 for (std::int32_t slot = 0; offered && slot < pool_.Packing(parent.group_id); ++slot) {
                     const CacheBlockLocation location{.lcm_block_id = parent.lcm_block_id, .slot_index = slot};
-                    if (!pool_.IsOccupied(location)) {
+                    if (!pool_.IsOccupied(location) ||
+                        (already_selected_ != nullptr && already_selected_->contains(location))) {
                         continue;
                     }
                     const auto entry = group.Index().UnpinnedCandidateAt(pool_, location);
@@ -398,19 +473,29 @@ public:
                         offered = false;
                     } else if (protected_locations_.contains(location)) {
                         offered = false;
+                    } else if (second_phase_dirty_ranking_ && entry->has_disk_peer) {
+                        clean_children.push_back(MakeCandidate(group, *entry));
                     } else {
                         children.push_back(MakeCandidate(group, *entry));
                     }
                 }
-                if (!offered) {
+                if (!offered || children.empty()) {
                     continue;
                 }
                 scanned_groups_[parent.group_id] = true;
-                scanned_candidates_ += children.size();
+                scanned_candidates_ += children.size() + clean_children.size();
                 Sort(children);
+                std::size_t num_clean = 0;
+                if (!clean_children.empty()) {
+                    Sort(clean_children);
+                    num_clean = clean_children.size();
+                    clean_children.insert(clean_children.end(), children.begin(), children.end());
+                    children = std::move(clean_children);
+                }
                 _assert(children.back().rank_epoch == parent.newest_access_epoch,
                         "a parent's newest child ranks at the parent's newest epoch");
-                read_.push_back(ReadParent{.parent = parent, .children = children_.size()});
+                read_.push_back(
+                    ReadParent{.parent = parent, .children = children_.size(), .num_clean_children = num_clean});
                 children_.push_back(std::move(children));
                 std::ranges::push_heap(read_, ReadEmptiesLater{children_});
             }
@@ -420,6 +505,11 @@ public:
             }
             return children_[read_.front().children];
         }
+
+        // Number of leading clean children in the span returned by the last
+        // non-empty EarliestUpTo() call (non-zero only for Phase 2 mixed
+        // parents under clean-first eviction).
+        std::size_t EarliestCleanPrefixSize() const { return read_.empty() ? 0 : read_.front().num_clean_children; }
 
         // Takes the parent Earliest returned out of the order.
         void PopEarliest() {
@@ -453,6 +543,7 @@ public:
         struct ReadParent {
             Parent parent;
             std::size_t children;
+            std::size_t num_clean_children{0};
             std::uint64_t newest_access_epoch() const { return parent.newest_access_epoch; }
         };
         // Both heaps keep the earliest parent on top, by newest epoch; read
@@ -476,7 +567,11 @@ public:
         const std::vector<CacheGroup>& groups_;
         const BlockPool& pool_;
         const LocationSet& protected_locations_;
+        const LocationSet* already_selected_{nullptr};
+        bool second_phase_dirty_ranking_{false};
         std::vector<Parent> unread_;
+        std::vector<Parent> deferred_dirty_;
+        std::vector<Parent> deferred_mixed_;
         std::vector<ReadParent> read_;
         std::vector<std::vector<Candidate>> children_;
         std::vector<bool> scanned_groups_;

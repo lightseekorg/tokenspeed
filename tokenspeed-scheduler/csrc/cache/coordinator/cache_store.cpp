@@ -157,7 +157,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         group.Index().TrackBoundaries(boundary_tree_, pool_, host_pool_, disk_pool_, spec.attn_kind == AttnKind::kState,
                                       group.Matcher().IsPrefixClosed());
         // Parent-fit eviction reads per-parent entry counts for non-State
-        // cached groups on Device and Host; State groups stay on the
+        // cached groups on Device, Host, and Disk; State groups stay on the
         // checkpoint-aging traversal, and replayable groups publish nothing.
         if (spec.attn_kind != AttnKind::kState && !spec.replayable) {
             if (!spec.l1_mapped_host_blocks) {
@@ -165,6 +165,9 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
             }
             if (host_pool_ != nullptr) {
                 group.Index().TrackParentEntries(*host_pool_);
+            }
+            if (disk_pool_ != nullptr) {
+                group.Index().TrackParentEntries(*disk_pool_);
             }
         }
     }
