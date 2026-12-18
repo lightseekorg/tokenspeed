@@ -892,9 +892,11 @@ fn only_uncollected_votes_need_an_immediate_pass() {
         stage: PINNED,
         value: 1,
     });
+    assert!(c.has_work());
     assert!(c.has_pending_votes());
     assert_eq!(Report::decode(&c.report()).unwrap().votes.len(), 1);
     assert!(!c.has_pending_votes());
+    assert!(!c.has_work());
 }
 
 #[test]
