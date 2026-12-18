@@ -754,7 +754,11 @@ expert shard; the caller owns dispatch and combines the ranks' partial outputs.
 EP1 execution also supports DWDP's full-expert views over sharded weight storage.
 
 The apply uses one fixed tactic (256-row routing tiles, 2-CTA clusters) and
-the fused, atomic finalize; it always finalizes. On GB300 at K3 prefill shapes
+always finalizes. `plan["cutlass_fused_finalize"]` (on by default, off under
+`--no-moe-cutlass-fused-finalize` and `--numerics rl-bitwise`) picks FlashInfer's
+fused finalize, which adds routes into BF16 rows with atomics in arrival order,
+so repeated calls differ in the last bits, or the separate finalize, which sums
+each row's routes in FP32 in slot order and repeats bit for bit. On GB300 at K3 prefill shapes
 (896 experts, top-16, uniform routing) the routed MoE layer is 5-6% faster than
 TRT-LLM-Gen at 16K rows and 11% faster at 24K rows beside a peer weight copy.
 
