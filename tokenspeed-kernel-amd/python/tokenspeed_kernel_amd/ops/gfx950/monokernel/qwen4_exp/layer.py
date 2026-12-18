@@ -85,8 +85,10 @@ HEAD_SLEEP = gl.constexpr(32)
 # (delta_plan).
 C1_BASE = 96
 # The routed and shared experts' formats a plan supports: MXFP4 weights and
-# activations (moe.py) or BF16 (moe_bf16.py).
-EXPERTS = ("mxfp4", "bf16")
+# activations (moe.py), or BF16 (moe_bf16.py, whose routed experts may also
+# be block-scaled FP8), whose FP8 experts may be packed into N16/K32 tiles
+# ("fp8n16k32": the BF16 stages plus moe_bf16's marker region).
+EXPERTS = ("mxfp4", "bf16", "fp8n16k32")
 # The KV cache dtypes the QSA layer reads and writes: BF16, or FP8 E4M3 at
 # unit scale (the regular QSA path's FP8 cache, which takes no KV scales).
 KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
@@ -148,20 +150,28 @@ def _tail(
             mxfp4,
             dims,
         ),
-        *(moe if mxfp4 else moe_bf16).stages(
-            # M5 first takes the CTAs after M4's: their M5 weights stream
-            # while M4 runs. The shared expert's M4 tasks take none of M5's
-            # (_up_base).
-            (
-                {"m3": 28, "m4s": 240, "m4": _up_base(dims, 96), "m5": 96}
-                if mxfp4
-                else {"m3": 28, "m4": 93, "m5": 96}
-            ),
-            rows,
-            "m_",
-            "w",
-            ("h",) if final else (),
-            dims,
+        # M5 first takes the CTAs after M4's: their M5 weights stream while
+        # M4 runs. The shared expert's MXFP4 M4 tasks take none of M5's
+        # (_up_base). Packed FP8 experts run an M5 task per row.
+        *(
+            moe.stages(
+                {"m3": 28, "m4s": 240, "m4": _up_base(dims, 96), "m5": 96},
+                rows,
+                "m_",
+                "w",
+                ("h",) if final else (),
+                dims,
+            )
+            if mxfp4
+            else moe_bf16.stages(
+                {"m3": 28, "m4": 93, "m5": 96},
+                rows,
+                "m_",
+                "w",
+                ("h",) if final else (),
+                dims,
+                row_tasks=experts == "fp8n16k32",
+            )
         ),
         *final_mixer,
     )
@@ -178,13 +188,16 @@ def _regions(attention, final: bool, experts: str, dims: _dims.Dims):
         + out_proj.regions(dims)
         + hc.regions("m_", mxfp4, dims)
         + (moe.regions(dims) if mxfp4 else moe_bf16.regions(dims))
+        + (moe_bf16.N16K32_REGIONS if experts == "fp8n16k32" else ())
         + final_regions
     )
 
 
 def experts_format(weights: DeltaLayerWeights | QsaLayerWeights) -> str:
     """The format (:data:`EXPERTS`) of a packed layer's experts."""
-    return "bf16" if isinstance(weights.moe, MoeBf16Weights) else "mxfp4"
+    if isinstance(weights.moe, MoeBf16Weights):
+        return "fp8n16k32" if weights.moe.fp8_n16k32 else "bf16"
+    return "mxfp4"
 
 
 @functools.cache
@@ -375,12 +388,24 @@ def _expert_stages(mb, h_out, experts, OUT: gl.constexpr, PLAN: gl.constexpr):
     """M4 and M5. With MXFP4 experts, a CTA with a task of each runs them as
     one helper, which issues the M5 weight loads before M4 ends."""
     if _bf16_experts(PLAN):
+        shared = moe_bf16.shared_inputs(mb, "m_")
         first, rounds = schedule.stage_rounds(PLAN, "m4")
         for i in range(rounds):
-            moe_bf16.up_stage(mb, first + i * schedule.grid(PLAN), experts, "m_")
-        task, active = schedule.stage_task(PLAN, "m5")
-        if active:
-            moe_bf16.down_stage(mb, task, experts, h_out, "m_", "w", OUT)
+            moe_bf16.up_stage(
+                mb, first + i * schedule.grid(PLAN), experts, "m_", shared
+            )
+        first, rounds = schedule.stage_rounds(PLAN, "m5")
+        for i in range(rounds):
+            moe_bf16.down_stage(
+                mb,
+                first + i * schedule.grid(PLAN),
+                experts,
+                h_out,
+                "m_",
+                "w",
+                OUT,
+                shared,
+            )
     else:
         _mxfp4_expert_stages(mb, h_out, experts, OUT, PLAN)
 

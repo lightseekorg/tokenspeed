@@ -319,6 +319,50 @@ def test_packed_fp8_reload_slices_tensor_parallel_shards_before_packing() -> Non
     assert addresses == (gate_up.data_ptr(), down.data_ptr())
 
 
+def test_packed_fp8_reload_pads_partial_tensor_parallel_shards_before_packing() -> None:
+    """A rank whose padded shard the checkpoint fills only partly (8 of its
+    32 intermediate rows and columns, as when a block-FP8 layer pads the
+    intermediate size per partition) packs its values followed by the zero
+    padding, over whatever the storage held before."""
+    from functools import partial
+
+    from tokenspeed.runtime.layers.moe.types import MoELayerSpec
+    from tokenspeed.runtime.layers.moe.weights.loaders import make_weight_loader
+
+    spec = MoELayerSpec(8, 2, 2, 64, 64, "swiglu", 1, 2, 0, 1)
+    loader = partial(
+        make_weight_loader(spec, padding_value=0.0),
+        weight_copy=_copy_packed_fp8_shard,
+    )
+    gate_up = torch.nn.Parameter(
+        torch.zeros(2, 64, 64, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    down = torch.nn.Parameter(
+        torch.zeros(2, 64, 32, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    for weight in (gate_up, down):
+        weight.data.view(torch.uint8).fill_(17)
+    expected = gate_up.data.clone()
+    expected_down = down.data.clone()
+    addresses = (gate_up.data_ptr(), down.data_ptr())
+    source = torch.arange(40 * 64).remainder(127).to(torch.uint8).reshape(40, 64)
+    source = source.view(torch.float8_e4m3fn)
+    for shard_id, offset in [("w1", 0), ("w3", 32)]:
+        loader(gate_up, source, shard_id=shard_id, local_expert_id=1)
+        expected[1, offset : offset + 32].view(torch.uint8).zero_()
+        expected[1, offset : offset + 8].copy_(source[32:])
+    assert torch.equal(
+        gate_up.view(torch.uint8), pack_fp8_weight_n16k32(expected).view(torch.uint8)
+    )
+    loader(down, source.T.contiguous(), shard_id="w2", local_expert_id=1)
+    expected_down[1].view(torch.uint8).zero_()
+    expected_down[1, :, :8].copy_(source.T[:, 32:])
+    assert torch.equal(
+        down.view(torch.uint8), pack_fp8_weight_n16k32(expected_down).view(torch.uint8)
+    )
+    assert addresses == (gate_up.data_ptr(), down.data_ptr())
+
+
 def test_packed_fp8_reload_packs_after_online_quantization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

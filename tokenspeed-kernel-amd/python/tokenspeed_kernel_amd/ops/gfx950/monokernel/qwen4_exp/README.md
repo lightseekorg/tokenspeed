@@ -94,7 +94,9 @@ monokernel classes `Qwen4ExpMonokernelLinearDecoderLayer` and
 `Qwen4ExpMonokernelAttentionDecoderLayer`.
 
 - A layer can be packed when it has a sparse MoE with a shared expert, and
-  no attention TP or expert parallelism. Its attention or GDN projections are
+  no attention TP or expert parallelism. Its routed experts run the W4A4
+  MXFP4, BF16 or 128 x 128 block-FP8 kernels; with BF16 or block-FP8
+  experts, the shared expert is BF16. Its attention or GDN projections are
   BF16, or per-channel FP8 (`W8A8Fp8LinearMethod`, the AttnFP8-PLEFP8
   checkpoint), and a PLE `kv_proj` is BF16. A PLE layer also needs its n-gram table
   on the device, unsharded: BF16, or FP8 E4M3 with its scalar scale
@@ -150,6 +152,15 @@ checkpoint) runs `m3` to `m5` from `moe_bf16.py`: `m4` has a task (440;
 288, in rounds past the grid) of 16 intermediate columns of each rank, and
 publishes `bf16(silu(gate) * up)` as BF16. `m5` is as above, with BF16
 MFMAs.
+
+A layer whose routed experts are 128 x 128 block FP8 (the FP8 checkpoint,
+whose shared expert is BF16) runs the same `moe_bf16.py` stages. `m4` and
+`m5` widen the FP8 tiles to BF16 exactly before the MFMA and scale each
+128-wide K block's FP32 partial sums by the block's inverse scale. `m5` runs
+the shared expert's down projection as one GEMV over the rows. Experts
+packed into N16/K32 tiles load 16 bytes a lane (two k-iterations), and past
+one row `m5` has a row's tasks for every row, in rounds; a CTA then polls
+the rows and routes them once for its `m4` and `m5` tasks.
 
 Each module's docstring gives the exact math, the rounding points, and the
 mailbox regions. The plan functions `delta_plan` and `qsa_plan` in `layer.py`
@@ -382,7 +393,10 @@ dataclasses that the stages read (`DeltaLayerWeights`, `QsaLayerWeights`).
 - The routed MXFP4 experts are TokenSpeed's N16 MoE banks (of the W4A4
   kernels, with the top-k before them or folded in), read in place with
   their `"n32"` scales. BF16 experts (`pack_moe_bf16`) are read in
-  place, row-major.
+  place, row-major. Block-FP8 experts (`pack_moe_fp8`) are read in place with
+  their inverse scales: in N16/K32 tiles when the Gluon MoE packed them for
+  exact MFMA (`fp8_n16k32`, the plan's `"fp8n16k32"` experts format), else
+  row-major.
 - The shared expert's gate and up blocks alternate like the banks' blocks
   (`alternate_gate_up`). Thus every M4 rank reads its weights the same way.
 - Each dataclass's `kernel_args()` gives its bundle's fields in order.

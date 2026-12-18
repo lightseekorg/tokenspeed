@@ -66,6 +66,19 @@ if _qwen4_exp_layer is not None:
                 shared_dn=t.pop("shared_dn"),
                 dims=dims,
             )
+        if experts == "fp8":
+            return _qwen4_exp_weights.pack_moe_fp8(
+                router_w=t.pop("router_w"),
+                shared_gate_w=t.pop("shared_gate_w"),
+                w13=t.pop("w13"),
+                s13=t.pop("s13"),
+                w2=t.pop("w2"),
+                s2=t.pop("s2"),
+                shared_gu=t.pop("shared_gu"),
+                shared_dn=t.pop("shared_dn"),
+                dims=dims,
+                n16k32=t.pop("n16k32"),
+            )
         if experts != "mxfp4":
             raise ValueError(f"unknown experts format {experts!r}")
         return _qwen4_exp_weights.pack_moe(
