@@ -270,6 +270,10 @@ struct SchedulerConfig {
     // means 16 * max_batch_size; at most kMaxCheckpointRetentionRequests.
     std::optional<std::int64_t> checkpoint_retention_requests;
     std::string prefix_cache_evict_policy{"lru"};
+    // Set both the target occupancy and the fraction of the free capacity
+    // deficit to recover per round. Omit both for demand-driven eviction only.
+    std::optional<double> kv_cache_proactive_eviction_watermark;
+    std::optional<double> kv_cache_proactive_eviction_fraction;
     bool evict_host_tail_checkpoints_first{false};
     std::optional<std::array<double, 2>> prefix_cache_gds_prefill_cost;
     std::vector<double> prefix_cache_gds_disk_block_costs;

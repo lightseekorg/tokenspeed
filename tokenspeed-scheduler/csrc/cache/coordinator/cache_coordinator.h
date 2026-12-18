@@ -110,6 +110,10 @@ public:
     bool UsesGds() const { return store_.UsesGds(); }
     std::size_t NumStateGroups() const { return store_.NumStateGroups(); }
     void ConfigureEviction(PrefixCacheEvictionConfig config) { store_.ConfigureEviction(std::move(config)); }
+    // The reference is one concurrent working set, in child blocks per group.
+    // Maintenance grants no pages and leaves request shortfall reporting alone.
+    void ConfigureEvictionWatermark(std::span<const std::int64_t> reference, double watermark, double fraction);
+    void ReclaimDeviceCapacity();
     struct RecoveryMetadata {
         BoundaryTree::Hold boundary;
         CheckpointTree::MetadataHold checkpoint;
@@ -271,10 +275,10 @@ public:
                                          std::optional<CopyInPoint> copy_in_point,
                                          std::optional<std::uint64_t> request_access_epoch,
                                          const std::string& session_id, const std::string& cache_group_id);
-    // Admit, planned by `Planner`: AdmissionPlanner, or a subclass of it that
-    // goes on past the segment rules (LoneRequestAdmission's). Defined in
-    // admission_planner.h, which a caller includes.
-    template <typename Planner>
+    // The eviction planner supplies the victim selection rules for this
+    // admission. Lone-request recovery can continue past whole segments.
+    // Defined in admission_planner.h.
+    template <typename EvictionPlanner>
     std::optional<AdmissionResult> AdmitWith(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
                                              const RequestProgress& progress,
                                              std::span<std::vector<CacheBlockRef>> copy_in_blocks,
@@ -779,6 +783,20 @@ private:
     bool collects_device_hits_{false};
     std::vector<CacheKey> device_hits_;
     AdmissionShortfall last_admission_shortfall_{};
+
+    struct EvictionWatermark {
+        struct Backoff {
+            unsigned failures{0};
+            unsigned skip_rounds{0};
+        };
+        std::vector<std::int64_t> target;
+        std::int64_t shared_scale{0};
+        double fraction{0.0};
+        Backoff shared;
+        Backoff mapped;
+    };
+    std::optional<EvictionWatermark> eviction_watermark_;
+    void reclaimPoolCapacity(bool mapped);
 };
 
 // The prefix-match policy of one spec: full attention is prefix-closed with

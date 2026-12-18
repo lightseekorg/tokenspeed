@@ -1219,6 +1219,73 @@ def test_host_tail_checkpoint_eviction_starts_hybrid_scheduler(enabled):
     ts.Scheduler(cfg)
 
 
+@pytest.mark.parametrize("watermark, fraction", [(None, None), (0.95, 0.5), (0.8, 1.0)])
+def test_device_eviction_watermark_reaches_scheduler(watermark, fraction):
+    flags = ["--model", "x", "--disable-kvstore"]
+    if watermark is not None:
+        flags.extend(["--kv-cache-proactive-eviction-watermark", str(watermark)])
+    if fraction is not None:
+        flags.extend(["--kv-cache-proactive-eviction-fraction", str(fraction)])
+    args = prepare_server_args(flags)
+    specs = _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0)
+    specs.cache_groups = [ts.CacheGroupConfig("full", 16, 64, ts.AttnKind.Full)]
+    cfg = _config(args, specs)
+    assert cfg.kv_cache_proactive_eviction_watermark == watermark
+    assert cfg.kv_cache_proactive_eviction_fraction == fraction
+    ts.Scheduler(cfg)
+
+
+@pytest.mark.parametrize(
+    "flag, value",
+    [
+        ("--kv-cache-proactive-eviction-watermark", "0.95"),
+        ("--kv-cache-proactive-eviction-fraction", "0.5"),
+    ],
+)
+def test_device_eviction_rejects_an_incomplete_pair(flag, value):
+    with pytest.raises(ValueError, match="must be set together"):
+        prepare_server_args(["--model", "x", flag, value])
+
+
+@pytest.mark.parametrize(
+    "flags", [["--disable-prefix-caching"], ["--disaggregation-mode", "encode"]]
+)
+def test_device_eviction_requires_prefix_caching(flags):
+    with pytest.raises(ValueError, match="proactive eviction requires prefix caching"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disable-kvstore",
+                "--kv-cache-proactive-eviction-watermark",
+                "0.95",
+                "--kv-cache-proactive-eviction-fraction",
+                "0.5",
+                *flags,
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "watermark, fraction, field",
+    [
+        (0.0, 0.5, "watermark"),
+        (1.0, 0.5, "watermark"),
+        (float("nan"), 0.5, "watermark"),
+        (0.95, 0.0, "fraction"),
+        (0.95, 1.1, "fraction"),
+        (0.95, float("inf"), "fraction"),
+    ],
+)
+def test_rejects_invalid_device_eviction_parameters(watermark, fraction, field):
+    with pytest.raises(ValueError, match=f"kv-cache-proactive-eviction-{field}"):
+        ServerArgs(
+            model="x",
+            kv_cache_proactive_eviction_watermark=watermark,
+            kv_cache_proactive_eviction_fraction=fraction,
+        )
+
+
 def test_an_unknown_host_write_policy_is_refused():
     # The command line offers the two policies; the dataclass checks the same.
     with pytest.raises(ValueError, match="--kvstore-write-policy must be one of"):

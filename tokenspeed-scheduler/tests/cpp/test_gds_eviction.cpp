@@ -284,6 +284,21 @@ TEST_F(GdsEviction, AdmissionCommitsGdsMetadataWithoutPhysicalVictims) {
     cache.Free(tables);
 }
 
+TEST_F(GdsEviction, EvictionWatermarkUsesCheckpointPolicyWithoutARequest) {
+    Point r4{16}, r8{32};
+    Publish(r4);
+    Publish(r8);
+    Use(r4);
+    Use(r8);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{1, 1}, 0.98, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 1u);
+    EXPECT_GE(device.NumEmptyLcmBlocks(), 2);
+    EXPECT_GT(cache.DeviceEvictions().watermark.blocks, 0u);
+    EXPECT_EQ(cache.DeviceEvictions().admission.blocks, 0u);
+}
+
 TEST_F(GdsEviction, SharedPrefixChangesTheSizeWithoutRefreshingTheStamp) {
     Point r4{16}, r8{32};
     Publish(r4);
@@ -793,6 +808,16 @@ protected:
         EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
     }
 };
+
+TEST_F(GdsWriteBack, ZeroWatermarkDemandDoesNotCommitAnEmptyPlan) {
+    const Point point{16};
+    Publish(point);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{0, 0}, 0.95, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 0u);
+    EXPECT_TRUE(Holds(point));
+}
 
 TEST_F(GdsWriteBack, FreshLossChargesPublishedProductionOnlyAtCommit) {
     CompareHostLoss(16, 32, true, true);

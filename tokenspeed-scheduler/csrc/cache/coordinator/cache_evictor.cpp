@@ -209,14 +209,13 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
     // demoted session's entry or a superseded input shares its epoch without
     // being demoted: the rule below takes it.
     const bool demoted = IsDemotedEntry(metadata);
-    // A superseded input an admission, rotation, restore or compaction evicts leaves as the
-    // reclaim of the request that superseded it, under either write policy,
-    // and is never written back. It is never a stranded suffix: a tail at
-    // epoch 0 is a candidate of its own before any page above it.
-    const bool superseded =
-        !demoted && metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch &&
-        (reason == &DeviceEvictionStats::admission || reason == &DeviceEvictionStats::restore ||
-         reason == &DeviceEvictionStats::compaction || reason == &DeviceEvictionStats::request_reclaim);
+    // Superseded inputs count as request reclaims even under proactive
+    // eviction and are never written back. An epoch-zero tail is a candidate
+    // of its own before any page above it, so it is never a stranded suffix.
+    const bool superseded = !demoted && metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch &&
+                            (reason == &DeviceEvictionStats::admission || reason == &DeviceEvictionStats::watermark ||
+                             reason == &DeviceEvictionStats::restore || reason == &DeviceEvictionStats::compaction ||
+                             reason == &DeviceEvictionStats::request_reclaim);
     DeviceEvictionCounts& evicted = device_evictions_.*(superseded ? &DeviceEvictionStats::request_reclaim : reason);
     if (demoted && write_back_segment != nullptr) {
         ++demoted_entries_not_written_back_;

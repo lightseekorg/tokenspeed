@@ -614,6 +614,8 @@ class ServerArgs:
     # is the scheduler's default, 16 times the per-rank batch size.
     checkpoint_retention_requests: int | None = None
     prefix_cache_evict_policy: str = "lru"
+    kv_cache_proactive_eviction_watermark: float | None = None
+    kv_cache_proactive_eviction_fraction: float | None = None
     prefix_cache_gds_prefill_cost: list[float] | None = None
     prefix_cache_gds_disk_read_cost: list[float] | None = None
     # Checkpoints within this many later requests of the newest on their
@@ -1156,6 +1158,21 @@ class ServerArgs:
         return _SPEC_OVERSHOOT_SPANS * int(self.speculative_num_draft_tokens)
 
     def validate_prefix_cache_eviction(self) -> None:
+        watermark = self.kv_cache_proactive_eviction_watermark
+        fraction = self.kv_cache_proactive_eviction_fraction
+        if (watermark is None) != (fraction is None):
+            raise ValueError(
+                "--kv-cache-proactive-eviction-watermark and "
+                "--kv-cache-proactive-eviction-fraction must be set together"
+            )
+        if watermark is not None and not 0 < watermark < 1:
+            raise ValueError(
+                "--kv-cache-proactive-eviction-watermark must be in (0, 1)"
+            )
+        if fraction is not None and not 0 < fraction <= 1:
+            raise ValueError("--kv-cache-proactive-eviction-fraction must be in (0, 1]")
+        if watermark is not None and not self.enable_prefix_caching:
+            raise ValueError("proactive eviction requires prefix caching")
         if self.prefix_cache_evict_policy not in ("lru", "gds"):
             raise ValueError("prefix-cache-evict-policy must be lru or gds")
         if self.kvstore_evict_tail_checkpoints_first and (
@@ -4762,6 +4779,21 @@ class ServerArgs:
             "prompt end keeps its state, and a fused server keeps short prompt "
             "ends. Requires prefix caching; a decode server ignores it. See "
             "docs/design/scheduler.md section 1.2.",
+        )
+        parser.add_argument(
+            "--kv-cache-proactive-eviction-watermark",
+            type=float,
+            default=ServerArgs.kv_cache_proactive_eviction_watermark,
+            help="Target Device KV occupancy in (0, 1) for proactive eviction. "
+            "Set together with --kv-cache-proactive-eviction-fraction. "
+            "Omit both to disable proactive eviction.",
+        )
+        parser.add_argument(
+            "--kv-cache-proactive-eviction-fraction",
+            type=float,
+            default=ServerArgs.kv_cache_proactive_eviction_fraction,
+            help="Fraction of the missing KV headroom to reclaim per round in (0, 1]. "
+            "Set together with --kv-cache-proactive-eviction-watermark.",
         )
         parser.add_argument(
             "--prefix-cache-evict-policy",
