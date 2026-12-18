@@ -1565,9 +1565,8 @@ Random-stream policy, verification geometry, and TP agreement are separate:
   that per-request randomness alone makes per-rank probabilities identical.
 
 `_pack_single_verify_result` only writes caller-owned output buffers (including
-DP-local buffers): one emitted token per row and its identity output index. The chain path counts its bonus token in
-the accepted length before the common communication/logprob epilogue (the fused chain verify writes the final length in
-its own launch; the other verifiers add the token to their accepted-draft count). Both paths
+DP-local buffers): one emitted token per row and its identity output index. The chain path adds its bonus token to the
+accepted-draft count before the common communication/logprob epilogue. Both paths
 therefore hand that epilogue emitted-token lengths. Full sampling reuses `sample()`
 for penalties and count updates exactly once, then packs its result.
 In full-backend chain verification, penalty counts for row `j` include the committed

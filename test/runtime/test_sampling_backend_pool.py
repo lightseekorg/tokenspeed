@@ -459,11 +459,9 @@ class TestTritonRouteSelection:
             target_sampled,
             *,
             write_rejected_targets,
-            count_bonus_token,
             enable_pdl=False,
         ):
             assert write_rejected_targets is False
-            assert count_bonus_token is True
             del accept_index, candidates, target_sampled, enable_pdl
             predicts.fill_(0)
             accept_token_num.fill_(0)
@@ -525,11 +523,9 @@ class TestTritonRouteSelection:
             target_sampled,
             *,
             write_rejected_targets,
-            count_bonus_token,
             enable_pdl=False,
         ):
             assert write_rejected_targets is False
-            assert count_bonus_token is True
             del accept_index, candidates, target_sampled, enable_pdl
             predicts.fill_(0)
             accept_token_num.fill_(0)
@@ -608,11 +604,9 @@ class TestTritonRouteSelection:
             target_sampled,
             *,
             write_rejected_targets,
-            count_bonus_token,
             enable_pdl=False,
         ):
             assert write_rejected_targets is False
-            assert count_bonus_token is True
             del accept_index, candidates, target_sampled, enable_pdl
             predicts.fill_(0)
             accept_token_num.fill_(0)
@@ -698,11 +692,9 @@ class TestTritonRouteSelection:
             target_sampled,
             *,
             write_rejected_targets,
-            count_bonus_token,
             enable_pdl=False,
         ):
             assert write_rejected_targets is False
-            assert count_bonus_token is True
             del accept_index, candidates, target_sampled, enable_pdl
             predicts.fill_(0)
             accept_token_num.fill_(0)
