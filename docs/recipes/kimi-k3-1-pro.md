@@ -11,13 +11,16 @@ recipe says otherwise.
 
 Before you start, prepare the following resources:
 
-- Use the `moonshotai/Kimi-K3.1-Pro` target checkpoint. Both launch commands
-  also use the released `Inferact/Kimi-K3.1-Pro-DSpark` draft checkpoint.
+- Use the `moonshotai/Kimi-K3.1-Pro` target checkpoint. The launch commands
+  also use the released `Inferact/Kimi-K3.1-Pro-DSpark` draft checkpoint,
+  except the AMD DFlash2 configuration, which uses
+  `RadixArk/Kimi-K3.1-Dflash2-Preview-v2`.
 - Choose a supported hardware topology:
   - NVIDIA Blackwell (GB200 or GB300): 8 GPUs on one node, or 2 nodes with 4
     GPUs each.
   - NVIDIA Vera Rubin (SM107): 2 nodes with 4 GPUs each.
-  - AMD: 8x MI350X/MI355X GPUs (gfx950).
+  - AMD: 8x MI350X/MI355X GPUs (gfx950) on one node, or prefill and decode
+    nodes with 8 GPUs each and RDMA between them.
 - For NVIDIA, install `flash-linear-attention` for the KDA layers, as for
   Kimi K3. The builder prints the installation command.
 - Leave `--attention-backend` unset, or pass `dsa`. The MLA layers then run
@@ -103,41 +106,33 @@ instead of two short ones: about 0.44 s instead of about 0.25 s for a
 
 ## Serve on AMD GPUs
 
-The MI355X command serves TP8 with KV parallelism 8 and the released Kimi-K3.1
-DSpark draft on 8x MI350X/MI355X GPUs (gfx950).
-
-CI's Kimi-K3.1 AMD accuracy and performance jobs serve this same command, and
-`test/ci_system/test_eval_configs.py` fails if the two drift apart.
+The MI355X commands follow the InferenceX Kimi K3.1 Pro MI355X recipes for
+multi-turn agentic traffic with long cached prefixes:
+[one node](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4)
+and
+[prefill/decode disaggregation](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4/agentx).
+Every command serves text requests (`--language-model-only`) on 8x
+MI350X/MI355X GPUs (gfx950) per node with attention and MoE TP8 and EP1, so
+every GPU holds all experts. The context is 1,048,560 tokens, the KV cache is
+FP8, and verification is real: the `triton` sampler with speculative sampling
+and block verification.
 
 ### Review AMD defaults and constraints
 
-The following defaults, limits, and tuning options apply to the AMD launch:
+The following settings apply to every AMD launch:
 
-- Options not shown in the command use the defaults: TP8 without expert
-  parallelism, automatic MoE selection, the `dsa` attention backend, an
-  8192-token prefill budget, `--gpu-memory-utilization 0.95`, prefix caching,
-  and CUDA graph capture sizes up to the speculative `--max-num-seqs`
-  default.
-- `--max-model-len 131072` caps requests at 128K tokens. Raise it for longer
-  prompts; at the checkpoint's full 1M context, the speculative verify
-  padding runs past the RoPE tables, and the server warns at startup.
-- `--mm-encoder-tp-mode data`: the vision encoder's 12 heads don't split 8
-  ways, so each GPU keeps a copy of the encoder and encodes whole images.
+- `--dsa-index-k-format mxfp4` stores the indexer keys as MXFP4 (68 bytes per
+  token per layer instead of FP8's 132) and scores them against MXFP4
+  queries.
 - `--kv-parallel-size 8 --decode-context-parallel-size 8`: each GPU stores
   one eighth of every request's full-attention pages, and decode attends each
   GPU's share of the selected keys. For more information, see
   [KV parallelism](../serving/parallelism.md#kv-parallelism).
-- `--dsa-index-k-format mxfp4` stores the indexer keys as MXFP4 (68 bytes per
-  token per layer instead of FP8's 132) and scores them against MXFP4
-  queries.
-- `--speculative-num-steps 5` drafts 5 tokens per step (a 6-token verify
-  window) instead of the draft checkpoint's 7, which suits many concurrent
-  requests better than a single one. A step count equal to the default of 3
-  doesn't override the checkpoint; pass `--speculative-num-draft-tokens 4`
-  with it.
-- `--drafter-attention-backend mha` runs the released draft's sliding-window
-  GQA layers, causally within the block and under KVP. For more information,
-  see [Use the released DSpark draft](#use-the-released-dspark-draft).
+- `--drafter-attention-backend mha` runs the released DSpark draft's
+  sliding-window GQA layers, causally within the block and under KVP. For more
+  information, see [Use the released DSpark draft](#use-the-released-dspark-draft).
+  The DFlash2 draft is a five-layer MLA stack served through
+  `--drafter-attention-backend mla`.
 - Prefill CUDA graphs replay under KV parallelism too, with the DSA attention
   and the KV history gather at eager breaks. `--prefill-graph-max-tokens 3072`
   captures only chunks of up to 3072 new tokens; longer chunks run faster
@@ -145,22 +140,123 @@ The following defaults, limits, and tuning options apply to the AMD launch:
   instead of the default ladder's 44, which reserves about 10 GB per GPU at
   startup and leaves too few KV cache blocks with KV parallelism at a
   1M-token context.
-- A PD prefill server with layerwise KV transfer (the default
-  `--disaggregation-layerwise-interval 1`) replays these graphs only with
-  `--enable-layerwise-prefill-graph`. On MI355X with TP8 and KVP8, it cut
-  prefill steps of 800 to 2,048 new tokens by 23% to 48%. The graphs reserve
-  about 2.8 GB per GPU out of the KV cache, which was about 9% of a prefill
-  server's KV cache at `--gpu-memory-utilization 0.88`. See
-  [Review DSA and MoE behavior](#review-dsa-and-moe-behavior).
 - `GPU_MAX_HW_QUEUES=2` gives each stream priority one hardware queue per
   compute pipe. With ROCm's default of 4, two queues share a pipe, so
   prefill's high-priority side kernels can wait behind the forward's GEMMs.
-- `--enable-startup-requests` has the engine serve a few requests of its own
-  before it reports ready, so eager prefill and the request bookkeeping are
-  compiled before the first client request instead of during it.
-- `--disable-kvstore` turns off the host-memory KV tier; prefix caching on
-  the GPU stays on.
-- The Kimi-K3 AMD note on greedy sampling applies.
+- `HSA_USERPTR_FOR_PAGED_MEM=0` makes `hipHostMalloc` take the pinned host KV
+  tier from the amdgpu GTT pool instead of registering pageable memory page by
+  page, which can take longer than the distributed startup timeout. The GTT
+  pool is about half the node's memory, so keep the eight GPUs'
+  `--kvstore-size` below it.
+- Keep `--sampling-backend triton`. Without it, AMD defaults to greedy
+  sampling, as on Kimi-K3.
+
+### Serve on one node
+
+Select the **DSpark draft** or **DFlash2 draft** configuration in the builder,
+and then your **Agentic concurrency**. The option applies the rows of the
+following table. Both use 8192-token prefill chunks.
+
+| Concurrency | KVP / DCP | `--max-num-seqs` | DSpark drafts | DFlash2 drafts | `--prefill-decode-interval` | `--prefill-decode-min-interval` | Other |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 1 | 1 | 7 | 7 | 0 | 0 | no prefill graphs, no host KV tier |
+| 4 | 1 | 2 | 7 | 7 | 0 | 0 | no prefill graphs, no host KV tier |
+| 8 | 8 | 8 | 7 | 5 | 64 | 0 | |
+| 16 | 8 | 8 | 5 | 5 | 80 | 8 | |
+| 24 | 8 | 12 | 5 | 5 | 64 | 24 | short prefill first |
+| 32 | 8 | 16 | 5 | 4 | 64 | 24 | short prefill first, mixed batches |
+| 48 | 8 | 48 | 5 | 5 | 80 | 4 | mixed batches |
+
+- Decode graphs are captured up to `--max-num-seqs`, and a cap below the
+  concurrency queues the extra sessions.
+- From a concurrency of 8, the host KV tier holds 128 GB per GPU
+  (`--kvstore-size 128`). At a concurrency of 1 or 4, the GPU KV pool already
+  holds the sessions' prefixes, so the commands pass `--disable-kvstore`.
+- With an interval of N, the scheduler runs up to N decode rounds after each
+  prefill chunk. `--prefill-decode-min-interval` keeps at least that many
+  decode rounds after every chunk, also for a prompt that has waited the full
+  interval. `--enable-short-prefill-first` admits prompts with less uncached
+  work first, and `--enable-mixed-batch` lets prefill and decode share an
+  iteration. The caps keep decode batches small and the intervals keep prefill
+  from interrupting decode; both lower TPOT at the cost of time to first
+  token.
+- The DFlash2 commands use `--gpu-memory-utilization 0.92`, and 0.95 at a
+  concurrency of 1 or 4.
+
+### Serve with prefill/decode disaggregation
+
+Select the **DSpark draft, PD disaggregation** configuration in the builder,
+and then the **Role** and the **Node layout and concurrency**. Each prefill
+or decode node runs one headless engine on its eight GPUs, and one SMG gateway
+serves clients. KV pages move from prefill to decode nodes over RDMA with
+Mooncake. For the worker addresses, handshake ports, and transport
+requirements, see [Disaggregated serving](../serving/disaggregation.md) and
+[PD transport](../configuration/pd-transport.md).
+
+1. On the gateway host, select the **Gateway** role and run its command. It
+   registers one `--prefill` URL per prefill node and one `--decode` URL per
+   decode node, each with its own port. Replace `<gateway-host>` with an
+   address that the engine nodes can reach.
+
+   With `--pd-admission-wait-secs 3600`, sessions wait at the gateway for a
+   decode slot instead of queueing on a decode engine. For two prefill and
+   three decode nodes at a concurrency of 264, the command also passes
+   `--max-tree-size 268435456 --balance-prefix-margin-tokens 1024`: the
+   default prefix tree evicts idle sessions at that concurrency, and the
+   margin keeps a long session on the prefill node that holds its prefix.
+
+2. On each prefill node, select the **Prefill node** role and run its command.
+   Replace `<rdma-devices>` with the node's RDMA devices, and `<worker-port>`
+   with the port of this node's `--prefill` URL.
+
+3. On each decode node, select the **Decode node** role and run its command
+   with the port of this node's `--decode` URL.
+
+4. On the gateway host, run the readiness request.
+
+The **Node layout and concurrency** option applies the rows of the following
+table:
+
+| Layout | Concurrency | Prefill `--max-num-seqs` | Decode `--max-num-seqs` | Decode extra slots | Decode KVP / DCP | DSpark drafts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 prefill + 3 decode | 24 | 8 | 1 | 7 | 1 | 7 |
+| 1 prefill + 3 decode | 32 | 8 | 2 | 6 | 1 | 7 |
+| 1 prefill + 3 decode | 48 | 8 | 6 | 2 | 1 | 7 |
+| 1 prefill + 2 decode | 64 | 24 | 16 | 4 | 8 | 7 |
+| 2 prefill + 3 decode | 264 | 24 | 96 | 8 | 8 | 4 |
+
+- A prefill node stores one eighth of every request's KV pages on each GPU
+  (`--kv-parallel-size 8`), prefills in 16384-token chunks at
+  `--gpu-memory-utilization 0.88`, and keeps a host KV tier of 176 GB per GPU.
+  With `--kvstore-write-policy write_back`, the host tier takes only the pages
+  the GPU evicts. `--enable-eager-prefill-padding` pads eager prefill steps to
+  whole 2048-row tiles.
+- `--prefill-scheduling-policy short-prefill-first` admits short prompts
+  first, and a long prompt yields to waiting short ones every
+  `--prefill-chunk-yield-tokens` tokens. From a concurrency of 64,
+  `--short-prefill-aging wait-rounds` moves a waiting prompt up without
+  letting it overtake shorter ones.
+- `--checkpoint-retention-requests 2112` is about 16 times the 132 sessions
+  that each prefill node serves at a concurrency of 264.
+- A decode node runs without prefill graphs and without a host KV tier at
+  `--gpu-memory-utilization 0.95`. `--disaggregation-decode-extra-slots`
+  adds slots for requests whose KV is still arriving. Decode is plain TP8 at
+  batches of up to 6; at 16 and 96 it splits each request's KV over its eight
+  GPUs, as prefill does.
+- `MC_DISABLE_HIP=1` and `MOONCAKE_DISABLE_HIP_DMABUF=1` make Mooncake
+  register the KV pools through the NICs' GPU peer-memory path, because a
+  dma-buf registration counts them twice against the driver's memory limit.
+  `MC_MAX_MR_SIZE=2147483648` keeps each memory region below the NICs'
+  per-region limit. The two `TOKENSPEED_DISAGGREGATION_*_TIMEOUT` values bound
+  the engines' own waits for long prompts behind deep queues.
+- InferenceX also sets values for its own cluster that you may need on yours:
+  the RDMA GID index (`MC_GID_INDEX`), the socket interface for RCCL and Gloo
+  (`NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`), and, on nodes whose MEC
+  firmware is older than 177, `HSA_NO_SCRATCH_RECLAIM=1`.
+- A PD prefill server with layerwise KV transfer (the default
+  `--disaggregation-layerwise-interval 1`) replays prefill graphs only with
+  `--enable-layerwise-prefill-graph`. See
+  [Review DSA and MoE behavior](#review-dsa-and-moe-behavior).
 
 ## Review DSA and MoE behavior
 

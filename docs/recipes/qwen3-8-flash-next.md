@@ -24,8 +24,8 @@ Before you start, prepare the following resources:
   instructions, see [Getting started](../guides/getting-started.md).
 - On NVIDIA, four GPUs of one supported platform and access to the
   `Qwen/Qwen3.8-Flash-Next-FP8` checkpoint.
-- On AMD, one or two MI350X/MI355X (gfx950) GPUs and access to the
-  `amd/Qwen3.8-Flash-Next-Quark-MXFP4` checkpoint.
+- On AMD, one MI350X/MI355X (gfx950) GPU per replica and access to the
+  `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` checkpoint.
 
 ## Launch the server
 
@@ -99,50 +99,56 @@ settings, see the
 ## Start on AMD
 
 On AMD MI350X/MI355X (gfx950), serve the
-[AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4),
-which quantizes the routed and shared experts to MXFP4 and keeps the rest,
-including the MTP layer, in BF16.
-
-### Serve on one GPU
+[AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8),
+which stores the MoE experts in MXFP4 and the attention projections and the
+PLE table in FP8.
 
 For multi-turn agentic traffic with long, mostly reused prompts, serve one
-replica per GPU at TP1.
+replica per GPU at TP1. The command follows the
+[InferenceX Qwen3.8-Flash-Next MI355X recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/mi355x-fp4/agentx).
+It serves the AttnFP8-PLEFP8 checkpoint with a 262,144-token context,
+16384-token prefill chunks, an FP8 E4M3 KV cache, BF16 SSM state, and three
+MTP steps. Select your **Agentic concurrency** in the builder to apply the
+matching row of the following table:
 
-In the launch command, replace `<N>` with the maximum sequence count and the
-matching CUDA graph capture size, and `<host GB per GPU>` with the Host KV
-cache capacity in GB per GPU. Select your **Target concurrency** in the
-builder to add the matching flags.
+| Concurrency | `--max-num-seqs` | Decode monokernel | PLE table | `--kvstore-size` |
+| ---: | ---: | --- | --- | ---: |
+| 1-8 | 1 | on | GPU | 200 |
+| 4-8 | 2 | on | GPU | 200 |
+| 20 | 6 | off | GPU | 200 |
+| 36 | 12 | off | pinned host | 200 |
+| 56 | 35 | off | pinned host | 200 |
+| 80 | 72 | off | pinned host | 200 |
+| 108 | 104 | off | pinned host | 300 |
 
+- Requests beyond `--max-num-seqs` wait for their first token, and decode
+  graphs are captured up to it.
+- With a running cap of 1, `--decode-monokernel` runs each decoder layer's
+  decode step as one persistent kernel launch, so every decode step serves one
+  request at the single-request rate while the other sessions wait. With a cap
+  of 2, queued sessions reach their first token sooner, at a lower per-user
+  decode rate.
+- From a concurrency of 36, `--hf-overrides '{"ple_offload_embedding":true}'`
+  keeps the 51.2 GB FP8 PLE table in pinned host memory, so device memory
+  holds more KV cache.
 - The Host KV cache, not device kernels, decides throughput here: the next
   turn of a conversation reuses its earlier prompt after the Device cache has
   evicted it. `write_back` copies only evicted pages to Host, and
   `--enable-state-checkpoint-in-forward` keeps a GDN state at each prompt's
   last page boundary so the next turn resumes there instead of recomputing
-  the prompt. Size `--kvstore-size` so that it, the retraction snapshot pool
-  (`--retraction-snapshot-host-gb`), and the offloaded PLE table fit in the
-  host memory per GPU with headroom. TokenSpeed's B300 AgentX recipe uses
-  236 GB with a 4 GB snapshot pool. For compaction stalls, see
-  [Serve on two GPUs](#serve-on-two-gpus).
-- Set `--max-num-seqs` above the target concurrency; the following settings
-  were tuned with about twice the concurrency.
-
-The **Target concurrency** option adds the flags in the following table:
-
-| Concurrency | Per-concurrency flags |
-| --- | --- |
-| 1-2 | `--decode-monokernel --speculative-draft-lm-head-quantization fp8_weight_only --hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":false}'` |
-| 4-16 | `--speculative-draft-lm-head-quantization fp8_weight_only --speculative-draft-moe-quantization mxfp4 --hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":true}'` |
-| 24-32 | The flags for 4-16, plus `--kv-cache-dtype fp8_e4m3` |
-| 48 and up | `--speculative-draft-moe-quantization mxfp4 --kv-cache-dtype fp8_e4m3 --hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":true}'` |
-
-- At one or two requests, the decode monokernel runs each layer of the verify
-  and draft steps in one launch. It reads the PLE table from device memory,
-  so keep the FP8 table on the GPU, and it refuses MXFP4 draft experts.
-- From four requests up, KV capacity bounds throughput, so keep other device
-  memory small: the FP8 PLE table stays in pinned host memory, and from 24
-  requests up the KV cache is FP8.
-- The FP8 draft LM head speeds up draft steps of up to 32 rows and slows
-  larger ones, so drop it from 48 requests up.
+  the prompt. `--checkpoint-retention-requests 0` evicts State checkpoints by
+  their own last use. Size `--kvstore-size` so that it, the retraction
+  snapshot pool (`--retraction-snapshot-host-gb`), and the offloaded PLE table
+  fit in the host memory per GPU with headroom. A Host KV cache keeps that
+  memory mapped for the GPU, and while the Linux kernel compacts memory and
+  migrates those pages, the GPU stalls. On hosts with fragmented memory,
+  disabling proactive compaction (`sysctl vm.compaction_proactiveness=0`)
+  removes the background trigger.
+- `--stream-interval 20` streams tokens to the client 20 at a time.
+- `TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB=2048` gives QSA prefill top-k a 2 GB
+  score budget, which keeps it on the single-pass logits path.
+- Keep `--sampling-backend triton`. Without it, AMD defaults to greedy
+  sampling, which ignores per-request `temperature`, `top_p`, and `top_k`.
 - Prefill graphs cost device memory per capture bucket rather than per token,
   mostly HIP driver memory held by each instantiated graph. Setting
   `DEBUG_HIP_FORCE_GRAPH_QUEUES=0` in the server environment drops the graph
@@ -151,25 +157,6 @@ The **Target concurrency** option adds the flags in the following table:
   recheck it after a ROCm upgrade. `--disable-prefill-graph` frees more but
   costs prefill throughput; a shorter `--prefill-graph-capture-token-sizes`
   ladder sits between the two.
-
-### Serve on two GPUs
-
-The two-GPU command starts the MXFP4 checkpoint with tensor parallelism across
-two GPUs.
-
-This configuration caps the batch at 16 sequences for latency; raise
-`--max-num-seqs` and `--max-cudagraph-capture-size` together for throughput.
-Keep ReplaySSM, the default.
-
-`--kvstore-size 32` caps the Host KV cache at 32 GB per GPU. The default
-(twice the Device KV, about 96 GB per GPU here) keeps much more Host memory
-mapped for the GPU, and while the Linux kernel compacts memory and migrates
-those pages, the GPU stalls. On hosts with fragmented memory, this behavior
-showed as 10-30 s pauses during decode. Raise the size if long prefixes are
-reused after the Device cache evicts them, or drop the Host cache with
-`--disable-kvstore` if they are not. On the host side, disabling proactive
-compaction (`sysctl vm.compaction_proactiveness=0`) removes the background
-trigger.
 
 ## Verify the server
 

@@ -3,9 +3,6 @@
 // The builder on each recipe page is the only place a launch command is
 // written down; the page explains the configuration around it. `args` holds
 // one flag per entry so options can replace or remove a flag.
-//
-// test/ci_system/test_eval_configs.py reads the Kimi K3.1 Pro MI355X entry
-// and fails when it drifts from the CI jobs that serve the same command.
 
 /**
  * Hardware the builder offers, in display order. A model lists a platform
@@ -32,6 +29,8 @@ export interface Effect {
   setup?: string[];
   /** Replaces the model path or ID. */
   model?: string;
+  /** Replaces the whole launch command, for a host that runs another program. */
+  command?: string;
   note?: string;
 }
 
@@ -208,6 +207,529 @@ const multimodal: Option = {
   on: { setup: ["apt-get update && apt-get install -y ffmpeg"] }
 };
 
+// The MI355X agentic configurations below follow the TokenSpeed recipes that
+// InferenceX benchmarks on MI355X, one choice per benchmarked concurrency.
+
+const decodeGraphs = (maxNumSeqs: number, sizes: number[]) => [
+  `--max-num-seqs ${maxNumSeqs}`,
+  `--max-cudagraph-capture-size ${maxNumSeqs}`,
+  `--cudagraph-capture-sizes ${sizes.join(" ")}`
+];
+
+const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+
+const draftSteps = (steps: number) => [
+  `--speculative-num-steps ${steps}`,
+  `--speculative-num-draft-tokens ${steps + 1}`
+];
+
+const amdAgenticEnv = ["GPU_MAX_HW_QUEUES=2", "HSA_USERPTR_FOR_PAGED_MEM=0"];
+
+const agenticConcurrency = (defaultId: string, choices: Choice[]): Option => ({
+  id: "concurrency",
+  label: "Agentic concurrency",
+  help: "Concurrent agent sessions. The running cap, decode graphs, and draft depth follow it.",
+  default: defaultId,
+  choices
+});
+
+const glm53Amd = (id: string, gpus: number, args: string[], concurrency: Option): Variant => ({
+  id,
+  platforms: ["mi355x"],
+  topology: `${gpus} GPUs`,
+  weights: "Quark MXFP4",
+  bin: "ts serve",
+  env: amdAgenticEnv,
+  model: "amd/GLM-5.3-Quark-MXFP4-AttnFP8",
+  args: [
+    "--served-model-name glm-5.3",
+    "--trust-remote-code",
+    `--attn-tp-size ${gpus}`,
+    "--ep-size 1",
+    "--kv-cache-dtype fp8",
+    "--max-model-len 1048576",
+    "--chunked-prefill-size 8192",
+    "--max-prefill-tokens 8192",
+    "--gpu-memory-utilization 0.95",
+    "--disable-kvstore",
+    ...args,
+    "--sampling-backend triton",
+    "--draft-model-path-use-base",
+    "--speculative-algorithm MTP",
+    "--speculative-eagle-topk 1"
+  ],
+  options: [concurrency],
+  verify: readiness,
+  notes: [
+    "Keep --sampling-backend triton: without it, AMD uses greedy sampling and ignores temperature, top_p, and top_k."
+  ]
+});
+
+const glm53FlashMixed = (maxNumSeqs: number, sizes: number[], steps: number) => [
+  ...decodeGraphs(maxNumSeqs, sizes),
+  ...draftSteps(steps),
+  "--enable-mixed-batch"
+];
+
+const glm53FlashHostL2: Effect = { remove: ["--disable-kvstore"] };
+
+const glm53FlashAmd = (id: string, weights: string, model: string, fp8: boolean): Variant => ({
+  id,
+  platforms: ["mi355x"],
+  topology: "4 GPUs",
+  weights,
+  bin: "ts serve",
+  env: amdAgenticEnv,
+  model,
+  modelFlag: true,
+  args: [
+    "--trust-remote-code",
+    ...(fp8 ? [] : ["--quantization mxfp4"]),
+    "--attn-tp-size 4",
+    "--ep-size 1",
+    "--kv-cache-dtype fp8",
+    "--max-model-len 1048576",
+    "--chunked-prefill-size 8192",
+    "--max-prefill-tokens 8192",
+    "--gpu-memory-utilization 0.92",
+    "--enable-state-checkpoint-in-forward",
+    "--disable-kvstore",
+    ...glm53FlashMixed(16, [1, 2, 4, 8, 12, 16], 5),
+    "--sampling-backend triton",
+    "--draft-model-path-use-base",
+    "--speculative-algorithm MTP",
+    "--speculative-eagle-topk 1"
+  ],
+  options: [
+    agenticConcurrency("8", [
+      {
+        id: "1",
+        label: "1",
+        remove: ["--enable-mixed-batch"],
+        set: [...decodeGraphs(2, [1, 2]), ...draftSteps(5)]
+      },
+      {
+        id: "2",
+        label: "2",
+        remove: ["--enable-mixed-batch"],
+        set: [...decodeGraphs(4, [1, 2, 4]), ...draftSteps(5)]
+      },
+      { id: "8", label: "8" },
+      {
+        id: "16",
+        label: "16",
+        set: glm53FlashMixed(32, [1, 2, 4, 8, 12, 16, 20, 24, 28, 32], 4)
+      },
+      {
+        id: "24",
+        label: "24",
+        set: glm53FlashMixed(48, [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48], 3)
+      },
+      {
+        id: "32",
+        label: "32",
+        set: glm53FlashMixed(64, [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64], 3)
+      },
+      {
+        id: "40",
+        label: "40",
+        ...(fp8 ? glm53FlashHostL2 : {}),
+        set: [
+          ...glm53FlashMixed(80, [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80], 3),
+          ...(fp8 ? ["--kvstore-size 160"] : [])
+        ]
+      },
+      {
+        id: "48",
+        label: "48",
+        ...(fp8 ? glm53FlashHostL2 : {}),
+        set: [
+          ...glm53FlashMixed(
+            96,
+            [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96],
+            3
+          ),
+          ...(fp8 ? ["--kvstore-size 160"] : [])
+        ]
+      }
+    ]),
+    {
+      id: "mm",
+      label: "Multimodal requests",
+      help: "Loads the vision encoder. Install ffmpeg before you start the server.",
+      default: "off",
+      on: { setup: ["apt-get update && apt-get install -y ffmpeg"] },
+      off: { set: ["--language-model-only"] }
+    }
+  ],
+  verify: readiness,
+  notes: [
+    "Keep --sampling-backend triton: without it, AMD uses greedy sampling and ignores temperature, top_p, and top_k."
+  ]
+});
+
+const kimiK31Amd = (dflash: boolean): Variant => {
+  // DSpark drafts 7 tokens up to concurrency 8 and 5 above; DFlash2 drafts 7
+  // at concurrency 1 and 4, 4 at concurrency 32, and 5 elsewhere.
+  const single: Effect = {
+    remove: [
+      "--kv-parallel-size",
+      "--decode-context-parallel-size",
+      "--prefill-graph-capture-token-sizes",
+      "--prefill-graph-max-tokens",
+      "--prefill-decode-interval",
+      "--kvstore-size"
+    ]
+  };
+  const singleSet = [
+    "--gpu-memory-utilization 0.95",
+    "--disable-prefill-graph",
+    "--disable-kvstore",
+    ...draftSteps(7)
+  ];
+  return {
+    id: dflash ? "mi355x-dflash" : "mi355x",
+    platforms: ["mi355x"],
+    topology: "8 GPUs",
+    weights: dflash ? "DFlash2 draft" : "DSpark draft",
+    bin: "tokenspeed serve",
+    env: amdAgenticEnv,
+    model: "moonshotai/Kimi-K3.1-Pro",
+    args: [
+      "--served-model-name kimi-k3.1",
+      "--trust-remote-code",
+      "--attn-tp-size 8",
+      "--ep-size 1",
+      "--kv-cache-dtype fp8",
+      "--dsa-index-k-format mxfp4",
+      "--language-model-only",
+      "--max-model-len 1048560",
+      "--chunked-prefill-size 8192",
+      "--max-prefill-tokens 8192",
+      `--gpu-memory-utilization ${dflash ? "0.92" : "0.95"}`,
+      "--kvstore-size 128",
+      ...decodeGraphs(8, upTo(8)),
+      "--kv-parallel-size 8",
+      "--decode-context-parallel-size 8",
+      "--prefill-graph-capture-token-sizes 256 512 1024 1536 2048 3072",
+      "--prefill-graph-max-tokens 3072",
+      "--prefill-decode-interval 64",
+      ...(dflash
+        ? [
+            "--drafter-attention-backend mla",
+            "--speculative-algorithm DFLASH",
+            "--speculative-draft-model-path RadixArk/Kimi-K3.1-Dflash2-Preview-v2"
+          ]
+        : [
+            "--drafter-attention-backend mha",
+            "--speculative-algorithm DSPARK",
+            "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark"
+          ]),
+      ...draftSteps(dflash ? 5 : 7),
+      "--speculative-eagle-topk 1",
+      "--sampling-backend triton",
+      "--enable-speculative-sampling",
+      "--speculative-rejection-sample-method block",
+      "--host 0.0.0.0",
+      "--port 8000"
+    ],
+    options: [
+      agenticConcurrency("8", [
+        { id: "1", label: "1", ...single, set: [...decodeGraphs(1, [1]), ...singleSet] },
+        { id: "4", label: "4", ...single, set: [...decodeGraphs(2, [1, 2]), ...singleSet] },
+        { id: "8", label: "8" },
+        {
+          id: "16",
+          label: "16",
+          set: ["--prefill-decode-interval 80", "--prefill-decode-min-interval 8", ...draftSteps(5)]
+        },
+        {
+          id: "24",
+          label: "24",
+          set: [
+            ...decodeGraphs(12, upTo(12)),
+            "--prefill-decode-min-interval 24",
+            "--enable-short-prefill-first",
+            ...draftSteps(5)
+          ]
+        },
+        {
+          id: "32",
+          label: "32",
+          set: [
+            ...decodeGraphs(16, upTo(16)),
+            "--prefill-decode-min-interval 24",
+            "--enable-short-prefill-first",
+            "--enable-mixed-batch",
+            ...draftSteps(dflash ? 4 : 5)
+          ]
+        },
+        {
+          id: "48",
+          label: "48",
+          set: [
+            ...decodeGraphs(48, upTo(48)),
+            "--prefill-decode-interval 80",
+            "--prefill-decode-min-interval 4",
+            "--enable-mixed-batch",
+            ...draftSteps(5)
+          ]
+        }
+      ])
+    ],
+    verify: readiness,
+    notes: [
+      "--language-model-only serves text requests; remove it to load the vision encoder.",
+      "The eight GPUs' --kvstore-size must fit the node's amdgpu GTT pool, about half of host memory."
+    ]
+  };
+};
+
+const kimiK31PdLayout = (id: string, role: string, choices: Choice[]): Option => ({
+  id,
+  label: "Node layout and concurrency",
+  help: "Prefill and decode node counts, and the concurrent agent sessions they serve.",
+  default: choices[0].id,
+  when: { role },
+  choices
+});
+
+const kimiK31PdPrefillBusy = [
+  "--max-num-seqs 24",
+  "--short-prefill-aging wait-rounds",
+  "--prefill-chunk-yield-tokens 8192"
+];
+
+const kimiK31PdDecode = (maxNumSeqs: number, sizes: number[], extraSlots: number) => [
+  ...decodeGraphs(maxNumSeqs, sizes),
+  `--disaggregation-decode-extra-slots ${extraSlots}`
+];
+
+const kimiK31PdDecodeKvp = ["--kv-parallel-size 8", "--decode-context-parallel-size 8"];
+
+const kimiK31PdGateway = (prefillNodes: number, decodeNodes: number, extra: string[] = []) =>
+  [
+    "smg launch --pd-disaggregation --backend tokenspeed",
+    ...upTo(prefillNodes).map((n) => `--prefill tcp://<gateway-host>:${31000 + n}`),
+    ...upTo(decodeNodes).map((n) => `--decode tcp://<gateway-host>:${31100 + n}`),
+    "--model-path moonshotai/Kimi-K3.1-Pro",
+    "--tokenizer-path moonshotai/Kimi-K3.1-Pro",
+    "--reasoning-parser passthrough",
+    "--tool-call-parser passthrough",
+    "--prefill-policy cache_aware",
+    "--decode-policy cache_aware",
+    "--disable-circuit-breaker",
+    "--disable-retries",
+    "--disable-load-monitoring",
+    "--tokenizer-cache-enable-l0",
+    "--tokenizer-cache-enable-l1",
+    "--log-level warn",
+    "--worker-startup-timeout-secs 10800",
+    "--health-failure-threshold 1000",
+    "--worker-wedge-secs 600",
+    "--worker-stall-secs 60",
+    "--pd-admission-wait-secs 3600",
+    "--queue-timeout-secs 3600",
+    "--request-timeout-secs 3600",
+    ...extra,
+    "--host 0.0.0.0",
+    "--port 8000"
+  ].join(" \\\n  ");
+
+// Prefill/decode disaggregation: the base command is a prefill node's. The
+// Role option turns it into a decode node's or replaces it with the gateway's.
+const kimiK31AmdPd: Variant = {
+  id: "mi355x-pd",
+  platforms: ["mi355x"],
+  topology: "Prefill and decode nodes × 8 GPUs",
+  weights: "DSpark draft, PD disaggregation",
+  bin: "tokenspeed serve --headless",
+  env: [
+    ...amdAgenticEnv,
+    "MC_DISABLE_HIP=1",
+    "MOONCAKE_DISABLE_HIP_DMABUF=1",
+    "MC_MAX_MR_SIZE=2147483648",
+    "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3600",
+    "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT=3600"
+  ],
+  model: "moonshotai/Kimi-K3.1-Pro",
+  modelFlag: true,
+  args: [
+    "--served-model-name kimi-k3.1",
+    "--trust-remote-code",
+    "--attn-tp-size 8",
+    "--ep-size 1",
+    "--kv-cache-dtype fp8",
+    "--dsa-index-k-format mxfp4",
+    "--language-model-only",
+    "--max-model-len 1048560",
+    "--kv-parallel-size 8",
+    "--chunked-prefill-size 16384",
+    "--max-prefill-tokens 16384",
+    "--enable-eager-prefill-padding",
+    "--gpu-memory-utilization 0.88",
+    "--max-num-seqs 8",
+    "--kvstore-size 176",
+    "--kvstore-write-policy write_back",
+    "--checkpoint-retention-requests 2112",
+    "--prefill-graph-capture-token-sizes 256 512 1024 1536 2048 3072",
+    "--prefill-graph-max-tokens 3072",
+    "--prefill-scheduling-policy short-prefill-first",
+    "--prefill-chunk-yield-tokens 4096",
+    "--enable-state-checkpoint-in-forward",
+    "--drafter-attention-backend mha",
+    "--speculative-algorithm DSPARK",
+    "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
+    ...draftSteps(7),
+    "--speculative-eagle-topk 1",
+    "--sampling-backend triton",
+    "--enable-speculative-sampling",
+    "--speculative-rejection-sample-method block",
+    "--distributed-timeout-seconds 7200",
+    "--disaggregation-mode prefill",
+    "--disaggregation-bootstrap-port 8998",
+    "--disaggregation-transfer-backend mooncake",
+    "--disaggregation-ib-device <rdma-devices>",
+    "--data-parallel-address <gateway-host>",
+    "--data-parallel-rpc-port <worker-port>",
+    "--zmq-engine-index 0"
+  ],
+  options: [
+    {
+      id: "role",
+      label: "Role",
+      help: "Start the gateway first, then one engine on each prefill node and each decode node.",
+      default: "gateway",
+      choices: [
+        { id: "gateway", label: "1. Gateway" },
+        { id: "prefill", label: "2. Prefill node" },
+        {
+          id: "decode",
+          label: "3. Decode node",
+          remove: [
+            "--kv-parallel-size",
+            "--enable-eager-prefill-padding",
+            "--kvstore-size",
+            "--kvstore-write-policy",
+            "--checkpoint-retention-requests",
+            "--prefill-graph-capture-token-sizes",
+            "--prefill-graph-max-tokens",
+            "--prefill-scheduling-policy",
+            "--prefill-chunk-yield-tokens",
+            "--enable-state-checkpoint-in-forward",
+            "--disaggregation-bootstrap-port"
+          ],
+          set: [
+            "--chunked-prefill-size 8192",
+            "--max-prefill-tokens 8192",
+            "--gpu-memory-utilization 0.95",
+            "--disaggregation-mode decode"
+          ]
+        }
+      ]
+    },
+    kimiK31PdLayout("gateway-layout", "gateway", [
+      { id: "1p3d", label: "1 prefill + 3 decode, 24-48", command: kimiK31PdGateway(1, 3) },
+      { id: "1p2d-c64", label: "1 prefill + 2 decode, 64", command: kimiK31PdGateway(1, 2) },
+      {
+        id: "2p3d-c264",
+        label: "2 prefill + 3 decode, 264",
+        command: kimiK31PdGateway(2, 3, [
+          "--max-tree-size 268435456",
+          "--balance-prefix-margin-tokens 1024"
+        ])
+      }
+    ]),
+    kimiK31PdLayout("layout", "prefill", [
+      { id: "1p3d", label: "1 prefill + 3 decode, 24-48" },
+      { id: "1p2d-c64", label: "1 prefill + 2 decode, 64", set: kimiK31PdPrefillBusy },
+      {
+        id: "2p3d-c264",
+        label: "2 prefill + 3 decode, 264",
+        set: [...kimiK31PdPrefillBusy, ...draftSteps(4)]
+      }
+    ]),
+    kimiK31PdLayout("decode-layout", "decode", [
+      {
+        id: "1p3d-c24",
+        label: "1 prefill + 3 decode, 24",
+        set: [...kimiK31PdDecode(1, [1], 7), "--disable-prefill-graph", "--disable-kvstore"]
+      },
+      {
+        id: "1p3d-c32",
+        label: "1 prefill + 3 decode, 32",
+        set: [...kimiK31PdDecode(2, [1, 2], 6), "--disable-prefill-graph", "--disable-kvstore"]
+      },
+      {
+        id: "1p3d-c48",
+        label: "1 prefill + 3 decode, 48",
+        set: [...kimiK31PdDecode(6, upTo(6), 2), "--disable-prefill-graph", "--disable-kvstore"]
+      },
+      {
+        id: "1p2d-c64",
+        label: "1 prefill + 2 decode, 64",
+        set: [
+          ...kimiK31PdDecode(16, upTo(16), 4),
+          ...kimiK31PdDecodeKvp,
+          "--disable-prefill-graph",
+          "--disable-kvstore"
+        ]
+      },
+      {
+        id: "2p3d-c264",
+        label: "2 prefill + 3 decode, 264",
+        set: [
+          ...kimiK31PdDecode(
+            96,
+            [...upTo(8), ...Array.from({ length: 20 }, (_, i) => 10 + 2 * i), 56, 64, 72, 80, 88, 96],
+            8
+          ),
+          ...kimiK31PdDecodeKvp,
+          "--disable-prefill-graph",
+          "--disable-kvstore",
+          ...draftSteps(4)
+        ]
+      }
+    ])
+  ],
+  verify: readiness,
+  notes: [
+    "Run the readiness request on the gateway host after every engine has registered.",
+    "Replace <gateway-host> with the gateway's address. On an engine node, replace <rdma-devices> with the node's RDMA devices and <worker-port> with the port of this node's --prefill or --decode URL."
+  ]
+};
+
+const museSparkAmdArgs = (layout: string[], tuning: string[]) => [
+  "--served-model-name muse-spark",
+  ...layout,
+  "--dtype bfloat16",
+  "--quantization mxfp4",
+  "--init-expert-location trivial",
+  "--moe-backend gluon",
+  "--all2all-backend none",
+  "--kv-cache-dtype fp8_e4m3",
+  "--max-model-len 1048576",
+  ...tuning,
+  "--max-cudagraph-capture-size 64",
+  "--disable-prefill-graph",
+  "--gpu-memory-utilization 0.92",
+  "--sampling-backend triton",
+  "--speculative-algorithm DFLASH",
+  "--speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2",
+  "--speculative-num-steps 7",
+  "--speculative-eagle-topk 1",
+  "--speculative-num-draft-tokens 8",
+  "--enable-speculative-sampling",
+  "--enable-startup-requests",
+  "--host 127.0.0.1",
+  "--port 8000"
+];
+
+const museSparkAmdEnv = ["DEBUG_HIP_FORCE_GRAPH_QUEUES=1", "DEBUG_HIP_GRAPH_BATCH_SIZE=1"];
+
+const museSparkSchedulerNote =
+  "The prefill interval flags need a tokenspeed-scheduler release that includes them.";
+
 export const recipes: Recipe[] = [
   {
     id: "deepseek-v4-1-flash",
@@ -299,32 +821,34 @@ export const recipes: Recipe[] = [
         ],
         verify: readiness
       },
-      {
-        id: "amd",
-        platforms: ["mi355x"],
-        topology: "8 GPUs",
-        weights: "Quark MXFP4",
-        bin: "ts serve",
-        model: "amd/GLM-5.3-Quark-MXFP4-AttnFP8",
-        args: [
-          "--served-model-name glm-5.3",
-          "--trust-remote-code",
-          "--quantization mxfp4",
-          "--tensor-parallel-size 8",
-          "--ep-size 1",
-          "--kv-cache-dtype fp8",
-          "--max-model-len 262144",
-          "--max-num-seqs 128",
-          "--sampling-backend triton",
-          "--draft-model-path-use-base",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3"
+      glm53Amd(
+        "amd",
+        8,
+        [...decodeGraphs(8, [1, 2, 4, 8]), ...draftSteps(5)],
+        agenticConcurrency("4", [
+          { id: "1", label: "1", set: decodeGraphs(2, [1, 2]) },
+          { id: "2", label: "2", set: decodeGraphs(4, [1, 2, 4]) },
+          { id: "4", label: "4" }
+        ])
+      ),
+      glm53Amd(
+        "amd-4gpu",
+        4,
+        [
+          ...decodeGraphs(16, [1, 2, 4, 8, 12, 16]),
+          "--prefill-graph-max-tokens 2048",
+          "--allreduce-quantization int8",
+          "--comm-fusion-max-num-tokens 256",
+          ...draftSteps(3)
         ],
-        verify: readiness,
-        notes: [
-          "Keep --sampling-backend triton: without it, AMD uses greedy sampling and ignores temperature, top_p, and top_k."
-        ]
-      }
+        agenticConcurrency("8", [
+          { id: "4", label: "4", set: decodeGraphs(8, [1, 2, 4, 8]) },
+          { id: "8", label: "8" },
+          { id: "10", label: "10", set: decodeGraphs(20, [1, 2, 4, 8, 12, 16, 20]) },
+          { id: "12", label: "12", set: decodeGraphs(24, [1, 2, 4, 8, 12, 16, 24]) },
+          { id: "16", label: "16", set: decodeGraphs(32, [1, 2, 4, 8, 12, 16, 24, 32]) }
+        ])
+      )
     ]
   },
   {
@@ -354,39 +878,8 @@ export const recipes: Recipe[] = [
         options: [multimodal],
         verify: readiness
       },
-      {
-        id: "amd",
-        platforms: ["mi355x"],
-        topology: "4 GPUs",
-        weights: "Quark MXFP4",
-        bin: "ts serve",
-        model: "amd/GLM-5.3-Flash-Quark-MXFP4",
-        modelFlag: true,
-        args: [
-          "--trust-remote-code",
-          "--quantization mxfp4",
-          "--attn-tp-size 4",
-          "--ep-size 1",
-          "--kv-cache-dtype fp8",
-          "--max-model-len 65536",
-          "--max-num-seqs 16",
-          "--max-total-tokens 1048576",
-          "--chunked-prefill-size 8192",
-          "--max-prefill-tokens 8192",
-          "--max-cudagraph-capture-size 16",
-          "--cudagraph-capture-sizes 1 2 4 8 16",
-          "--sampling-backend triton",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3",
-          "--speculative-eagle-topk 1",
-          "--speculative-num-draft-tokens 4"
-        ],
-        options: [multimodal],
-        verify: readiness,
-        notes: [
-          "--max-total-tokens 1048576 holds sixteen concurrent 50K-token requests in the KV cache."
-        ]
-      }
+      glm53FlashAmd("amd", "Quark MXFP4", "amd/GLM-5.3-Flash-Quark-MXFP4", false),
+      glm53FlashAmd("amd-fp8", "Base checkpoint (FP8)", "zai-org/GLM-5.3-Flash", true)
     ]
   },
   {
@@ -687,38 +1180,9 @@ export const recipes: Recipe[] = [
         ],
         verify: readiness
       },
-      {
-        id: "mi355x",
-        platforms: ["mi355x"],
-        topology: "8 GPUs",
-        weights: "DSpark draft",
-        bin: "tokenspeed serve",
-        env: ["GPU_MAX_HW_QUEUES=2"],
-        model: "moonshotai/Kimi-K3.1-Pro",
-        args: [
-          "--served-model-name kimi-k3.1",
-          "--trust-remote-code",
-          "--max-model-len 131072",
-          "--kv-cache-dtype fp8",
-          "--dsa-index-k-format mxfp4",
-          "--tensor-parallel-size 8",
-          "--mm-encoder-tp-mode data",
-          "--kv-parallel-size 8",
-          "--decode-context-parallel-size 8",
-          "--speculative-algorithm DSPARK",
-          "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
-          "--speculative-num-steps 5",
-          "--drafter-attention-backend mha",
-          "--prefill-graph-max-tokens 3072",
-          "--prefill-graph-capture-token-sizes 256 512 1024 1536 2048 3072",
-          "--disable-kvstore",
-          "--enable-startup-requests",
-          "--host 0.0.0.0",
-          "--port 8000"
-        ],
-        verify: readiness,
-        notes: ["CI's Kimi-K3.1 AMD accuracy and performance jobs serve this same command."]
-      }
+      kimiK31Amd(false),
+      kimiK31Amd(true),
+      kimiK31AmdPd
     ]
   },
   {
@@ -1107,26 +1571,35 @@ export const recipes: Recipe[] = [
         verify: readiness
       },
       {
-        id: "amd-1gpu",
+        id: "amd",
         platforms: ["mi355x"],
         topology: "1 GPU",
         weights: "Quark MXFP4",
         bin: "ts serve",
-        model: "amd/Qwen3.8-Flash-Next-Quark-MXFP4",
+        env: ["TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH=auto", "TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB=2048"],
+        model: "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8",
         modelFlag: true,
         args: [
           "--trust-remote-code",
           "--tensor-parallel-size 1",
           "--quantization mxfp4",
           "--max-model-len 262144",
-          "--max-num-seqs <N>",
-          "--max-cudagraph-capture-size <N>",
+          "--max-num-seqs 6",
+          "--max-cudagraph-capture-size 6",
           "--mamba-ssm-dtype bfloat16",
-          "--kvstore-size <host GB per GPU>",
+          "--kv-cache-dtype fp8_e4m3",
+          "--gpu-memory-utilization 0.92",
+          "--chunked-prefill-size 16384",
+          "--max-prefill-tokens 16384",
+          "--disable-cudagraph-memory-reserve",
+          "--kvstore-size 200",
+          "--kvstore-io-backend kernel",
           "--kvstore-write-policy write_back",
           "--enable-state-checkpoint-in-forward",
           "--checkpoint-retention-requests 0",
           "--retraction-snapshot-host-gb 4",
+          "--stream-interval 20",
+          "--sampling-backend triton",
           "--speculative-algorithm MTP",
           "--speculative-num-steps 3",
           "--speculative-eagle-topk 1",
@@ -1135,44 +1608,56 @@ export const recipes: Recipe[] = [
         options: [
           {
             id: "concurrency",
-            label: "Target concurrency",
-            default: "4-16",
+            label: "Agentic concurrency",
+            help: "Requests beyond the running cap wait for their first token.",
+            default: "20",
             choices: [
               {
-                id: "1-2",
-                label: "1-2",
+                id: "1-8",
+                label: "1-8, one running request",
+                set: ["--max-num-seqs 1", "--max-cudagraph-capture-size 1", "--decode-monokernel"]
+              },
+              {
+                id: "4-8",
+                label: "4-8, two running requests",
+                set: ["--max-num-seqs 2", "--max-cudagraph-capture-size 2", "--decode-monokernel"]
+              },
+              { id: "20", label: "20" },
+              {
+                id: "36",
+                label: "36",
                 set: [
-                  "--decode-monokernel",
-                  "--speculative-draft-lm-head-quantization fp8_weight_only",
-                  `--hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":false}'`
+                  "--max-num-seqs 12",
+                  "--max-cudagraph-capture-size 12",
+                  `--hf-overrides '{"ple_offload_embedding":true}'`
                 ]
               },
               {
-                id: "4-16",
-                label: "4-16",
+                id: "56",
+                label: "56",
                 set: [
-                  "--speculative-draft-lm-head-quantization fp8_weight_only",
-                  "--speculative-draft-moe-quantization mxfp4",
-                  `--hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":true}'`
+                  "--max-num-seqs 35",
+                  "--max-cudagraph-capture-size 35",
+                  `--hf-overrides '{"ple_offload_embedding":true}'`
                 ]
               },
               {
-                id: "24-32",
-                label: "24-32",
+                id: "80",
+                label: "80",
                 set: [
-                  "--speculative-draft-lm-head-quantization fp8_weight_only",
-                  "--speculative-draft-moe-quantization mxfp4",
-                  `--hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":true}'`,
-                  "--kv-cache-dtype fp8_e4m3"
+                  "--max-num-seqs 72",
+                  "--max-cudagraph-capture-size 72",
+                  `--hf-overrides '{"ple_offload_embedding":true}'`
                 ]
               },
               {
-                id: "48+",
-                label: "48 and up",
+                id: "108",
+                label: "108",
                 set: [
-                  "--speculative-draft-moe-quantization mxfp4",
-                  "--kv-cache-dtype fp8_e4m3",
-                  `--hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":true}'`
+                  "--max-num-seqs 104",
+                  "--max-cudagraph-capture-size 104",
+                  "--kvstore-size 300",
+                  `--hf-overrides '{"ple_offload_embedding":true}'`
                 ]
               }
             ]
@@ -1180,31 +1665,7 @@ export const recipes: Recipe[] = [
         ],
         verify: readiness,
         notes: [
-          "Set <N> above the target concurrency; the flags were tuned at about twice the concurrency.",
           "Size --kvstore-size so that it, the 4 GB snapshot pool, and the offloaded PLE table fit in host memory per GPU."
-        ]
-      },
-      {
-        id: "amd-2gpu",
-        platforms: ["mi355x"],
-        topology: "2 GPUs",
-        weights: "Quark MXFP4",
-        bin: "ts serve",
-        model: "amd/Qwen3.8-Flash-Next-Quark-MXFP4",
-        modelFlag: true,
-        args: [
-          "--trust-remote-code",
-          "--tensor-parallel-size 2",
-          "--quantization mxfp4",
-          "--max-num-seqs 16",
-          "--max-cudagraph-capture-size 16",
-          "--kvstore-size 32",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3"
-        ],
-        verify: readiness,
-        notes: [
-          "Raise --max-num-seqs and --max-cudagraph-capture-size together for throughput."
         ]
       }
     ]
@@ -1396,59 +1857,101 @@ export const recipes: Recipe[] = [
         topology: "8 GPUs",
         weights: "Quark MXFP4",
         bin: "ts serve",
-        env: ["DEBUG_HIP_FORCE_GRAPH_QUEUES=1", "DEBUG_HIP_GRAPH_BATCH_SIZE=1"],
+        env: museSparkAmdEnv,
         model: "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
         modelFlag: true,
-        args: [
-          "--served-model-name muse-spark",
-          "--tp 8",
-          "--moe-tp-size 8",
-          "--ep-size 1",
-          "--dtype bfloat16",
-          "--quantization mxfp4",
-          "--moe-backend gluon",
-          "--kv-cache-dtype fp8_e4m3",
-          "--max-model-len 1048576",
-          "--max-num-seqs 2",
-          "--prefill-decode-interval 192",
-          "--max-prefill-tokens 8192",
-          "--chunked-prefill-size 8192",
-          "--cudagraph-capture-sizes 1 2 3 4 5 6 8 12 16 32 64",
-          "--max-cudagraph-capture-size 64",
-          "--disable-prefill-graph",
-          "--gpu-memory-utilization 0.92",
-          "--sampling-backend triton",
-          "--disable-kvstore",
-          "--kvstore-ratio 0.0",
-          "--speculative-algorithm DFLASH",
-          "--speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2",
-          "--speculative-draft-model-quantization fp8_weight_only",
-          "--speculative-num-steps 7",
-          "--speculative-eagle-topk 1",
-          "--speculative-num-draft-tokens 8",
-          "--enable-speculative-sampling",
-          "--host 127.0.0.1",
-          "--port 8000"
-        ],
+        args: museSparkAmdArgs(
+          ["--attn-tp-size 8", "--moe-tp-size 8", "--ep-size 1"],
+          [
+            "--decode-monokernel",
+            "--max-num-seqs 2",
+            "--prefill-decode-interval 384",
+            "--chunked-prefill-size 8192",
+            "--max-prefill-tokens 8192",
+            "--disable-kvstore",
+            "--kvstore-ratio 0.0",
+            "--cudagraph-capture-sizes 1 2 3 4 5 6 8 12 16 32 64"
+          ]
+        ),
         options: [
           {
             id: "concurrency",
             label: "Agentic concurrency",
             help: "Smaller decode batches lower TPOT; queued prompts wait longer for their first token.",
-            default: "2",
+            default: "2-16",
             choices: [
               { id: "1", label: "1", set: ["--max-num-seqs 1", "--prefill-decode-interval 0"] },
-              { id: "2", label: "2" },
-              { id: "4", label: "4", set: ["--prefill-decode-interval 96"] },
-              { id: "8", label: "8", set: ["--prefill-decode-interval 256"] },
-              { id: "16", label: "16", set: ["--max-num-seqs 3", "--prefill-decode-interval 384"] }
+              { id: "2-16", label: "2, 4, 8, or 16" },
+              { id: "6", label: "6", set: ["--max-num-seqs 1", "--stream-interval 50"] },
+              { id: "10", label: "10", set: ["--stream-interval 40"] },
+              {
+                id: "28",
+                label: "28",
+                set: [
+                  "--max-num-seqs 8",
+                  "--prefill-decode-interval 256",
+                  "--max-consecutive-prefill-rounds 1",
+                  "--prefill-interval-min-decoding 5",
+                  "--stream-interval 20"
+                ]
+              }
             ]
           }
         ],
         verify: readiness,
-        notes: [
-          "--prefill-decode-interval needs a tokenspeed-scheduler release that includes it; with an older scheduler, leave it at 0."
-        ]
+        notes: [museSparkSchedulerNote]
+      },
+      {
+        id: "amd-4gpu",
+        platforms: ["mi355x"],
+        topology: "4 GPUs",
+        weights: "Quark MXFP4, TP4 and EP4",
+        bin: "ts serve",
+        env: museSparkAmdEnv,
+        model: "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
+        modelFlag: true,
+        args: museSparkAmdArgs(
+          ["--attn-tp-size 4", "--moe-tp-size 1", "--ep-size 4"],
+          [
+            "--max-num-seqs 13",
+            "--prefill-decode-interval 96",
+            "--max-consecutive-prefill-rounds 1",
+            "--prefill-interval-min-decoding 7",
+            "--enable-short-prefill-first",
+            "--chunked-prefill-size 24576",
+            "--max-prefill-tokens 24576",
+            "--owned-attention-output all-to-all",
+            "--dense-fp8-small-m qkv",
+            "--kvstore-size 360",
+            "--stream-interval 20",
+            `--cudagraph-capture-sizes ${[...upTo(21), 24, 26, 28, 30, 32, 40, 48, 56].join(" ")}`
+          ]
+        ),
+        options: [
+          agenticConcurrency("28", [
+            { id: "28", label: "28" },
+            {
+              id: "36",
+              label: "36",
+              set: [
+                "--max-num-seqs 20",
+                "--prefill-decode-interval 80",
+                "--prefill-interval-min-decoding 6"
+              ]
+            },
+            {
+              id: "40",
+              label: "40",
+              set: [
+                "--max-num-seqs 80",
+                "--prefill-decode-interval 48",
+                "--prefill-interval-min-decoding 2"
+              ]
+            }
+          ])
+        ],
+        verify: readiness,
+        notes: [museSparkSchedulerNote]
       },
       {
         id: "nvidia",

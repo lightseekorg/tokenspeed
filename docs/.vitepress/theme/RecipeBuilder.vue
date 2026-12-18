@@ -78,6 +78,7 @@ const plan = computed(() => {
   const setup = [...(v.setup ?? [])];
   const notes = [...(v.notes ?? [])];
   let model = v.model;
+  let command: string | undefined;
 
   for (const option of visibleOptions.value) {
     const effect = effectOf(option);
@@ -97,6 +98,7 @@ const plan = computed(() => {
     env.push(...(effect.env ?? []));
     setup.push(...(effect.setup ?? []));
     if (effect.model) model = effect.model;
+    if (effect.command) command = effect.command;
     if (effect.note) notes.push(effect.note);
   }
 
@@ -110,7 +112,7 @@ const plan = computed(() => {
   const lines = [head, ...(v.modelFlag ? [`--model ${model}`] : []), ...args];
   return {
     setup: setup.join("\n"),
-    command: lines.join(" \\\n  "),
+    command: command ?? lines.join(" \\\n  "),
     verify: v.verify,
     notes
   };
