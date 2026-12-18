@@ -38,6 +38,8 @@ requires_cdna4 = pytest.mark.skipif(
 
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import gluon_bf16_moe  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.moe_align_device import (  # noqa: E402
+    _prepare_small_kernel,
+    _scatter_kernel,
     moe_align_block_size_device,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.moe_align_fused import (  # noqa: E402
@@ -623,3 +625,40 @@ def test_decode_align_batch_size_does_not_recompile() -> None:
     with assert_no_triton_compile(_fused_align_kernel):
         for tokens in (11, 12, 13, 15):
             moe_align_block_size_fused(topk_ids[:tokens], topk_weights[:tokens], E, 32)
+
+
+@requires_cdna4
+def test_small_route_align_row_tile_does_not_recompile() -> None:
+    """A route bucket compiles one sorter: the row tile a caller picks for a
+    batch size only moves the sorter's run-time row and block bounds."""
+    num_experts = 128
+    generator = torch.Generator(device="cuda").manual_seed(11)
+
+    def align(tokens: int, block_m: int) -> None:
+        topk_ids = torch.randint(
+            0,
+            num_experts,
+            (tokens, 1),
+            dtype=torch.int32,
+            device="cuda",
+            generator=generator,
+        )
+        topk_weights = torch.rand(tokens, 1, device="cuda", generator=generator)
+        outputs = moe_align_block_size_device(
+            topk_ids, topk_weights, num_experts, block_m
+        )
+        _assert_production_alignment_contract(
+            topk_ids,
+            topk_weights,
+            outputs,
+            num_experts=num_experts,
+            block_m=block_m,
+            expert_start=0,
+        )
+
+    # One sorter for each of the 256-, 512- and 1024-route buckets.
+    for tokens in (192, 512, 1024):
+        align(tokens, 16)
+    with assert_no_triton_compile(_prepare_small_kernel, _scatter_kernel):
+        for tokens, block_m in ((256, 32), (384, 64), (512, 32), (768, 32), (1024, 64)):
+            align(tokens, block_m)

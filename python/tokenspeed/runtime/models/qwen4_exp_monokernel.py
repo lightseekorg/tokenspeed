@@ -99,31 +99,60 @@ from tokenspeed.runtime.models.monokernel import (
     NoMonokernel,
     unserved_error,
 )
+from tokenspeed.runtime.utils.env import envs
 
 logger = logging.getLogger(__name__)
 
 
-# Decode steps of up to this many token rows take the monokernels. The rows
-# are the requests, or a speculative verify's requests times their tokens.
-# Larger batches keep the regular path.
+# The most token rows one launch serves: the layer plans hold this many. The
+# rows are the requests, or a speculative verify's requests times their tokens.
 MAX_ROWS = 8
+
+
+def _max_rows() -> int:
+    """The most token rows a decode step the monokernels take may have:
+    ``MAX_ROWS``, or fewer with TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS. The
+    monokernel loads each row's experts on its own, so past one request's
+    verify rows the regular path's grouped experts can be faster. Larger
+    steps keep the regular path. Read when the monokernels are enabled.
+
+    Raises:
+        ValueError: The variable holds anything but an integer 1-8.
+    """
+    value = envs.TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS.get().strip()
+    if not value:
+        return MAX_ROWS
+    if not value.isdigit() or not 1 <= int(value) <= MAX_ROWS:
+        raise ValueError(
+            "TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS must be an integer "
+            f"1-{MAX_ROWS}, got {value!r}"
+        )
+    return int(value)
 
 
 class Qwen4ExpMonokernelState(MonokernelState):
     """:class:`MonokernelState` with the constants that the Qwen4-Exp
     launches read and the draft's lengths of the current forward."""
 
-    def __init__(self, device: torch.device, scratch_pairs: int, layers: int) -> None:
+    def __init__(
+        self,
+        device: torch.device,
+        scratch_pairs: int,
+        layers: int,
+        max_rows: int,
+    ) -> None:
         super().__init__(torch.zeros(scratch_pairs, dtype=torch.int64, device=device))
         # Layer slots of the launch tags: a draft first step's prefix launch
         # of layer i tags its mailbox writes as layer ``layers + i``, so its
         # pairs never satisfy a poll of that layer's decode launch.
         self.layers = layers
+        # The most token rows of a decode step the launches take (_max_rows).
+        self.max_rows = max_rows
         # Constants the launches read, made here, outside any CUDA graph
         # capture: a capture records a kernel without running it, so a
         # constant made there holds garbage for every other graph. A launch
-        # serves at most MAX_ROWS rows.
-        self._no_page = torch.full((MAX_ROWS,), -1, dtype=torch.int32, device=device)
+        # serves at most max_rows rows.
+        self._no_page = torch.full((max_rows,), -1, dtype=torch.int32, device=device)
         # A verify's PLE scratch rows, r * (chain + 1) + 1 + t for token t
         # of request r, by (requests, chain).
         self._scratch_rows = {
@@ -133,8 +162,8 @@ class Qwen4ExpMonokernelState(MonokernelState):
                 + 1
                 + torch.arange(chain, dtype=torch.int32, device=device)[None, :]
             ).reshape(-1)
-            for bs in range(1, MAX_ROWS + 1)
-            for chain in range(2, MAX_ROWS // bs + 1)
+            for bs in range(1, max_rows + 1)
+            for chain in range(2, max_rows // bs + 1)
         }
         # The verified rows' lengths of the current step, when it is a
         # draft's first step. start_step resets it.
@@ -245,8 +274,9 @@ NOT_BF16_PLE = "the PLE kv_proj is not BF16"
 NOT_MXFP4 = "the shared expert is not MXFP4 in one layout"
 NOT_BF16_SHARED = "the shared expert is not BF16"
 NOT_SUPPORTED_EXPERTS = (
-    "the routed experts run neither the W4A4 MXFP4 nor the BF16 kernel"
+    "the routed experts run none of the W4A4 MXFP4, BF16 and block-FP8 kernels"
 )
+NOT_RENORMALIZED = "the router does not renormalize its top-k weights"
 NOT_SPLIT_IN_PROJ = "split in_proj_qkvz / in_proj_ba"
 NOT_PLE_TABLE = (
     "a PLE table that is offloaded, sharded, or cast to a type other than FP8 E4M3"
@@ -255,24 +285,34 @@ NO_INDEXER = "no QSA indexer"
 NO_OUTPUT_GATE = "no attention output gate"
 NOT_ROTARY = "a rotary cache that is not FP32 with 64 dims"
 # The routed experts' kernels whose weights the monokernel reads in place,
-# and the expert format (the kernel's ``layer.EXPERTS``) of each: the W4A4
-# kernel's N16 banks, or the unquantized BF16 weights (the Quark
-# checkpoint's MTP draft layer).
+# and the expert format of each: the W4A4 kernel's N16 banks, the
+# unquantized BF16 weights (the Quark checkpoint's MTP draft layer), or the
+# E4M3 weights with FP32 inverse scales per 128 x 128 block (Qwen's FP8
+# checkpoint).
 EXPERT_KERNELS = {
     "gluon_mxfp4_a4w4_moe_apply_gfx950": "mxfp4",
     "gluon_bf16_precomputed_moe_apply": "bf16",
+    "triton_fp8_block_precomputed_moe_apply": "fp8",
+    "gluon_fp8_block_precomputed_moe_apply": "fp8",
+    "gluon_fp8_block_exact_mfma_moe_apply": "fp8",
 }
+# The "fp8" kernels whose weight preprocessor packs the experts into N16/K32
+# tiles in place; the others leave them row-major.
+N16K32_EXPERT_KERNELS = frozenset({"gluon_fp8_block_exact_mfma_moe_apply"})
 
 
 def _common_reasons(layer: torch.nn.Module) -> list[str]:
     """Why a layer is not a sparse MoE with a shared expert, its routed
-    experts on a kernel of :data:`EXPERT_KERNELS`, without attention or
+    experts on a kernel of :data:`EXPERT_KERNELS` and their top-k weights
+    renormalized (as the fused router computes them), without attention or
     expert parallelism."""
     reasons = []
     if not (layer.is_moe and layer.mlp.shared_expert is not None):
         reasons.append(NOT_SHARED_MOE)
     elif layer.mlp.experts.plan["apply_kernel_name"] not in EXPERT_KERNELS:
         reasons.append(NOT_SUPPORTED_EXPERTS)
+    elif not layer.mlp.topk.topk_config.renormalize:
+        reasons.append(NOT_RENORMALIZED)
     if layer.mapping.attn.tp_size != 1:
         reasons.append(ATTENTION_TP)
     if layer.mapping.moe.world_size != 1:
@@ -304,12 +344,18 @@ def _moe_tensors(mlp) -> tuple[dict, bool]:
         "experts": fmt,
         "top_k": mlp.topk.topk_config.top_k,
     }
-    if fmt == "bf16":
+    if fmt in ("bf16", "fp8"):
         dense = _bf16_all((mlp.shared_expert.gate_up_proj, mlp.shared_expert.down_proj))
         if dense is None:
             raise NoMonokernel(NOT_BF16_SHARED)
         tensors["w13"] = experts.w13_weight.data
         tensors["w2"] = experts.w2_weight.data
+        if fmt == "fp8":
+            tensors["s13"] = experts.w13_weight_scale_inv.data
+            tensors["s2"] = experts.w2_weight_scale_inv.data
+            tensors["n16k32"] = (
+                experts.plan["apply_kernel_name"] in N16K32_EXPERT_KERNELS
+            )
         tensors["shared_gu"], tensors["shared_dn"] = dense
         return tensors, False
     (gate_up, down), tiled = _shared_expert(mlp)
@@ -338,22 +384,23 @@ def _shared_expert(mlp) -> tuple[list, bool]:
     return [(d[0], d[1]) for d in dense], dense[0][2] == MXFP4_LINEAR_MFMA_LAYOUT
 
 
-def forward_chain(rows: int, ctx: ForwardContext) -> int | None:
+def forward_chain(rows: int, ctx: ForwardContext, max_rows: int) -> int | None:
     """The tokens per request (``Plan.chain``) of a forward of ``rows`` token
     rows that the monokernels serve, else None (fixed per graph).
 
-    The forward must be a decode step of at most ``MAX_ROWS`` token rows
+    The forward must be a decode step of at most ``max_rows`` token rows
     (padded graph rows included). It must have one token per request (a
     decode step or an MTP draft step), or ``k + 1``: a target verify (with
     Gated DeltaNet layers and ReplaySSM, whose payload the kernels fill; a
     view without them keeps the regular path) or the draft's first step,
     which catches up on the verified rows (a prefix launch over them, then
-    the requests' live rows as a decode launch).
+    the requests' live rows as a decode launch). ``max_rows`` is the shared
+    state's cap (:func:`_max_rows`).
     """
     if not (
         ctx.forward_mode.is_decode()
         and 1 <= ctx.bs
-        and rows <= MAX_ROWS
+        and rows <= max_rows
         and rows % ctx.bs == 0
     ):
         return None
@@ -403,7 +450,8 @@ class _Qwen4ExpMonokernelLayer(MonokernelLayer):
         raise NotImplementedError
 
     def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
-        return forward_chain(rows, ctx)
+        state = self.monokernel_state
+        return forward_chain(rows, ctx, MAX_ROWS if state is None else state.max_rows)
 
     def prefetches_ple(self, rows: int, ctx: ForwardContext) -> bool:
         """Whether the model starts this layer's PLE lookup before the layer
@@ -424,7 +472,8 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
         * one fused ``in_proj_qkvzba``,
         * BF16 or per-channel FP8 GDN projections (the Quark W4A4 checkpoint
           and its AttnFP8 variant), a BF16 PLE ``kv_proj``, and a shared
-          expert in the routed experts' format.
+          expert in the routed experts' format (BF16 beside block-FP8
+          routed experts).
         """
         del final_mixer  # Always None: FOLDS_FINAL_MIXER is False.
         attn, mlp, ple = self.linear_attn, self.mlp, self.ple
@@ -574,7 +623,7 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
           Quark W4A4 checkpoint and its AttnFP8 variant; ``qkv_proj`` and
           ``index_qk_proj`` in one format), and a shared expert in the routed
           experts' format (MXFP4 for the target's layers; BF16 or MXFP4 for
-          the MTP draft layer).
+          the MTP draft layer; BF16 beside block-FP8 routed experts).
         """
         mlp, indexer = self.mlp, self.indexer
         reasons = _common_reasons(self)
@@ -847,12 +896,14 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         model: A Qwen4-Exp backbone (target or MTP draft).
 
     Raises:
-        ValueError: A layer cannot be packed. The error names every such
-            layer with its reasons.
+        ValueError: A layer cannot be packed (the error names every such
+            layer with its reasons), or TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS
+            is not an integer 1-8.
     """
     layers = model.layers
     if not any(isinstance(layer, MonokernelLayer) for layer in layers):
         return
+    max_rows = _max_rows()
     last = len(layers) - 1
     unserved: dict[int, list[str]] = {}
     for index, layer in enumerate(layers):
@@ -865,7 +916,10 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         raise ValueError(unserved_error(type(model).__name__, unserved))
     device = next(model.parameters()).device
     state = Qwen4ExpMonokernelState(
-        device, max(layer.fused.scratch_pairs for layer in layers), len(layers)
+        device,
+        max(layer.fused.scratch_pairs for layer in layers),
+        len(layers),
+        max_rows=max_rows,
     )
     for index, layer in enumerate(layers):
         if index < last:

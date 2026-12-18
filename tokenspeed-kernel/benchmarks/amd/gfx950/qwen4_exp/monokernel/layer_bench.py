@@ -59,6 +59,9 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
     prepare_qwen4_exp_delta_layer,
     prepare_qwen4_exp_qsa_layer,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+    pack_fp8_weight_n16k32,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     preprocess_n16_mxfp4_weights,
 )
@@ -151,9 +154,19 @@ def _mixer(g, geo: Geometry):
     )
 
 
+def _block_fp8(g, *shape, scale):
+    """Random E4M3 weights of ``shape`` and their 128 x 128 blocks' FP32
+    inverse scales, which put the weights at about ``scale``."""
+    codes = torch.randn(*shape, generator=g, device="cuda").to(torch.float8_e4m3fn)
+    blocks = (*shape[:-2], shape[-2] // 128, shape[-1] // 128)
+    return codes, scale * (0.5 + torch.rand(*blocks, generator=g, device="cuda"))
+
+
 def _moe(g, experts: str, geo: Geometry) -> dict:
     """A random sparse MoE block with a shared expert (the prepare ops' MoE
-    tensors), MXFP4 (the target's layers) or BF16 (the MTP draft layer)."""
+    tensors), MXFP4 (the target's layers), BF16 (the MTP draft layer), or
+    128 x 128 block-FP8 routed experts with a BF16 shared expert (the FP8
+    checkpoint's), row-major ("fp8") or in N16/K32 tiles ("fp8n16k32")."""
     hidden, num_experts, inter = geo.hidden, geo.experts, geo.inter
     tensors = {
         "router_w": _bf16(g, num_experts, hidden, scale=0.02),
@@ -161,6 +174,21 @@ def _moe(g, experts: str, geo: Geometry) -> dict:
         "experts": experts,
         "top_k": geo.top_k,
     }
+    if experts in ("fp8", "fp8n16k32"):
+        packed = experts == "fp8n16k32"
+        w13, s13 = _block_fp8(g, num_experts, 2 * inter, hidden, scale=0.02)
+        w2, s2 = _block_fp8(g, num_experts, hidden, inter, scale=0.04)
+        tensors.update(
+            experts="fp8",
+            w13=pack_fp8_weight_n16k32(w13) if packed else w13,
+            s13=s13,
+            w2=pack_fp8_weight_n16k32(w2) if packed else w2,
+            s2=s2,
+            shared_gu=_bf16(g, 2 * inter, hidden, scale=0.02),
+            shared_dn=_bf16(g, hidden, inter, scale=0.04),
+            n16k32=packed,
+        )
+        return tensors
     if experts == "bf16":
         tensors["w13"] = _bf16(g, num_experts, 2 * inter, hidden, scale=0.02)
         tensors["w2"] = _bf16(g, num_experts, hidden, inter, scale=0.04)
@@ -321,7 +349,12 @@ def qsa_launcher(args, length: int, g, geo: Geometry):
         )
 
     plan = layer.qsa_plan(
-        fused.weights.dims, args.final, rows, chain, args.experts, False
+        fused.weights.dims,
+        args.final,
+        rows,
+        chain,
+        layer.experts_format(fused.weights),
+        False,
     )
     return launch, step, plan
 
@@ -381,7 +414,9 @@ def delta_launcher(args, length: int, g, geo: Geometry):
             warm=None,
         )
 
-    plan = layer.delta_plan(fused.weights.dims, False, rows, chain, args.experts)
+    plan = layer.delta_plan(
+        fused.weights.dims, False, rows, chain, layer.experts_format(fused.weights)
+    )
     return launch, step, plan
 
 
@@ -485,7 +520,9 @@ def main() -> None:
     p.add_argument("--chain", type=int, default=1, help="rows per request")
     p.add_argument("--draft", action="store_true", help="an MTP draft step")
     p.add_argument("--kv-dtype", choices=tuple(KV_DTYPES), default="fp8")
-    p.add_argument("--experts", choices=("mxfp4", "bf16"), default="mxfp4")
+    p.add_argument(
+        "--experts", choices=("mxfp4", "bf16", "fp8", "fp8n16k32"), default="mxfp4"
+    )
     p.add_argument(
         "--weights",
         choices=("bf16", "fp8"),

@@ -1,0 +1,86 @@
+api_version: ci.tokenspeed.io/v1
+# Single-request decode speed and accuracy of the gfx950 decode monokernel
+# (--decode-monokernel) with MTP on the block-FP8 checkpoint, on one GPU.
+#
+# Requests run one at a time, so every decode step has one request and every
+# verify launch four token rows: the monokernel serves all of them, through
+# the stages that read the 128 x 128 block-FP8 routed experts.
+#
+# One server start gates both: the benchmark exits with status 1 below
+# --min-accuracy, and perf_reference gates the decode rate. Without
+# --decode-monokernel the same job decodes at 369 tok/s per request on an
+# MI355X where the monokernel decodes at 507, so a change that turns the
+# monokernel off fails too.
+#
+# The checkpoint's tokenizer declares a response_template whose reasoning
+# regex smg cannot compile (look-around), so the server names the
+# qwen3_thinking reasoning parser.
+name: perf-qwen3.8-flash-next-fp8-monokernel-gsm8k-single-request-mi35x
+type: perf
+workflow_stage: model-test
+triggers:
+  - per-commit
+  - manual
+# The model modules this task serves; pull requests changing only other models skip it.
+model_sources:
+  - python/tokenspeed/runtime/models/qwen3_5.py
+  - python/tokenspeed/runtime/models/qwen3_5_moe.py
+  - python/tokenspeed/runtime/models/qwen3_vision.py
+  - python/tokenspeed/runtime/models/qwen4_exp.py
+  - python/tokenspeed/runtime/models/qwen4_exp_monokernel.py
+runner:
+  labels:
+    - amd-mi355-1gpu
+env:
+  CI: "true"
+install:
+  - bash test/ci_system/install_deps_rocm.sh
+server:
+  command: >-
+    ts serve
+    --model Qwen/Qwen3.8-Flash-Next-FP8
+    --trust-remote-code
+    --tensor-parallel-size 1
+    --decode-monokernel
+    --speculative-algorithm MTP
+    --speculative-num-steps 3
+    --speculative-eagle-topk 1
+    --speculative-num-draft-tokens 4
+    --max-model-len 10240
+    --max-num-seqs 4
+    --disable-kvstore
+    --reasoning-parser qwen3_thinking
+    --host 127.0.0.1
+    --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 1800
+    interval: 10
+perf:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/single-request-bench && python3 -m uv pip install --python /tmp/single-request-bench/bin/python 'huggingface_hub==2.3.0' 'pyarrow==26.0.0'
+  # The first 128 questions of the GSM8K test split, greedy, reasoning effort
+  # xhigh, up to 2048 output tokens. About 3 minutes on MI355X.
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/single-request-bench/bin/python -I test/single_request_benchmark/gsm8k_decode.py
+    --base-url http://127.0.0.1:8000
+    --model Qwen/Qwen3.8-Flash-Next-FP8
+    --config qwen3.8-flash-next-fp8-mtp3-monokernel
+    --num-prompts 128
+    --concurrency 1
+    --max-tokens 2048
+    --chat-template-kwargs '{"reasoning_effort": "xhigh"}'
+    --min-accuracy 0.88
+    --num-gpus 1
+    --timeout-s 600
+    --output .ci-artifacts/published/gsm8k-single-request/requests.jsonl
+report:
+  github_step_summary: true
+perf_threshold: 0.95
+# Values are [Latency (tps/user), Throughput (tps/gpu)].
+#
+# Set about 5% below one MI355X run of this job (507.2 / 465.0, 121 of 128
+# correct) until main runs calibrate it.
+perf_reference:
+  1: [480, 440]

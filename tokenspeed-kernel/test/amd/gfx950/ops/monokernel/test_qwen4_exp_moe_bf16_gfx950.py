@@ -71,12 +71,13 @@ def _moe_kernel(scratch, step, experts, out, trace_buf, PLAN: gl.constexpr):
     task, active = schedule.stage_task(PLAN, "m3")
     if active:
         moe.router_stage(mb, task, weights, "m_", "m3")
+    shared = moe_bf16.shared_inputs(mb, "m_")
     first, rounds = schedule.stage_rounds(PLAN, "m4")
     for i in range(rounds):
-        moe_bf16.up_stage(mb, first + i * schedule.grid(PLAN), weights, "m_")
+        moe_bf16.up_stage(mb, first + i * schedule.grid(PLAN), weights, "m_", shared)
     task, active = schedule.stage_task(PLAN, "m5")
     if active:
-        moe_bf16.down_stage(mb, task, weights, out, "m_", "w", "")
+        moe_bf16.down_stage(mb, task, weights, out, "m_", "w", "", shared)
     trace.flush(table, trace_buf)
 
 
@@ -129,7 +130,16 @@ def _run(geo, x, residual, inject):
     _moe_kernel[(plan.grid,)](
         scratch,
         step,
-        (w["router_w"], w["gate_w"], w["w13"], w["w2"], w["shared_gu"], w["shared_dn"]),
+        (
+            w["router_w"],
+            w["gate_w"],
+            w["w13"],
+            w["w2"],
+            w["shared_gu"],
+            w["shared_dn"],
+            None,
+            None,
+        ),
         out,
         None,
         plan.key,

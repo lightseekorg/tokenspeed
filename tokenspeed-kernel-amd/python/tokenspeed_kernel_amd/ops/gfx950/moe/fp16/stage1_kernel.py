@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.moe.fp16._grid import get_pids
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp16._grid import get_pids, n16k32_offsets
 
 
 @gluon.jit
@@ -90,6 +90,8 @@ def gluon_bf16_moe_stage1_kernel(
     WEIGHT_FP8: gl.constexpr,
     FP8_ASYNC: gl.constexpr,
     CHANNEL_FP8: gl.constexpr,
+    # Block-FP8 weights packed into N16/K32 tiles instead of row-major.
+    PACKED_N16K32: gl.constexpr,
 ):
     num_pid_m = gl.cdiv(EM, BLOCK_M)
     # Grid covers the SwiGLU output columns ``I_r`` (not the un-fused
@@ -183,6 +185,11 @@ def gluon_bf16_moe_stage1_kernel(
     b_off_up = (offs_bk[:, None] * stride_bk + offs_bn_up[None, :] * stride_bn).to(
         gl.int32
     )
+    B_K_STEP = BLOCK_K * stride_bk
+    if PACKED_N16K32:
+        b_off_gate = n16k32_offsets(offs_bk, offs_bn_gate, K).to(gl.int32)
+        b_off_up = n16k32_offsets(offs_bk, offs_bn_up, K).to(gl.int32)
+        B_K_STEP = (BLOCK_K // 32) * 512
 
     a_base = a_ptr
     b_base = b_ptr + off_experts.to(gl.int64) * stride_be
@@ -238,7 +245,7 @@ def gluon_bf16_moe_stage1_kernel(
         )
     gl.amd.cdna4.async_copy.commit_group()
     a_base += BLOCK_K * stride_ak
-    b_base += BLOCK_K * stride_bk
+    b_base += B_K_STEP
 
     # ---- Steady state: prefetch k+1 into g_idx, consume k from l_idx ---
     for k in range(num_k - 1):
@@ -327,7 +334,7 @@ def gluon_bf16_moe_stage1_kernel(
         up_acc = gl.amd.cdna3.mfma(a, bu, up_acc)
 
         a_base += BLOCK_K * stride_ak
-        b_base += BLOCK_K * stride_bk
+        b_base += B_K_STEP
 
     # ---- Epilogue: drain the last buffer -------------------------------
     gl.amd.cdna4.async_copy.wait_group(0)
@@ -414,6 +421,7 @@ def invoke_stage1(
     split_k: int | None = None,
     w1_scale: torch.Tensor | None = None,
     fp8_async: bool | None = None,
+    packed_n16k32: bool,
 ):
     """Launch bf16 MoE stage 1 (gate + up + SwiGLU).
 
@@ -425,14 +433,23 @@ def invoke_stage1(
 
     The default exact-FP8 16x64 decode tile uses a 128-wide compact-weight
     pipeline. Passing ``fp8_async=False`` retains the legacy load path for
-    matched benchmarking.
+    matched benchmarking. ``packed_n16k32`` reads FP8 ``w1`` packed into
+    N16/K32 tiles (``pack_fp8_weight_n16k32``) instead of row-major.
     """
     assert hidden_states.dtype == torch.bfloat16
     weight_fp8 = w1_scale is not None
     if BLOCK_K is None:
         # The compact FP8 path uses one complete 128-wide scale block per
-        # reduction tile. Other stage-1 shapes retain their established tile.
-        BLOCK_K = 128 if weight_fp8 and BLOCK_M == 16 and BLOCK_N == 64 else 64
+        # reduction tile. Other stage-1 shapes retain their established tile,
+        # as does a 128-wide hidden size: the pipeline needs two K tiles.
+        BLOCK_K = (
+            128
+            if weight_fp8
+            and BLOCK_M == 16
+            and BLOCK_N == 64
+            and hidden_states.shape[1] > 128
+            else 64
+        )
     if fp8_async is None:
         fp8_async = weight_fp8 and BLOCK_M == 16 and BLOCK_N == 64 and BLOCK_K == 128
     if weight_fp8:
@@ -456,7 +473,10 @@ def invoke_stage1(
         I_r,
     ), f"out {tuple(out.shape)} != {(num_tokens * topk, I_r)}"
     assert D % BLOCK_K == 0, f"D ({D}) must be a multiple of BLOCK_K ({BLOCK_K})"
+    assert D > BLOCK_K, f"stage 1 needs two K tiles; D {D}, BLOCK_K {BLOCK_K}"
     assert I_r % BLOCK_N == 0, f"I ({I_r}) must be a multiple of BLOCK_N ({BLOCK_N})"
+    if packed_n16k32:
+        assert weight_fp8 and BLOCK_K % 32 == 0 and BLOCK_N % 16 == 0
 
     # Decode split-K dispatch.
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.stage1_splitk_kernel import (
@@ -522,6 +542,7 @@ def invoke_stage1(
         WEIGHT_FP8=weight_fp8,
         FP8_ASYNC=fp8_async,
         CHANNEL_FP8=False,
+        PACKED_N16K32=packed_n16k32,
         num_warps=num_warps,
     )
     return out
@@ -586,6 +607,7 @@ def launch_gluon_fp8_channel_stage1_gfx950(
         WEIGHT_FP8=False,
         FP8_ASYNC=False,
         CHANNEL_FP8=True,
+        PACKED_N16K32=False,
         num_warps=4,
         enable_fp_fusion=False,
     )
