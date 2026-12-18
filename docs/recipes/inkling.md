@@ -24,22 +24,14 @@ Before you begin, make sure you have:
 - Access to the selected checkpoint.
 - Docker with GPU support to use the provided container image, or an existing
   TokenSpeed environment that provides the `ts serve` command.
-- `curl` for the readiness checks.
 
 ## Launch the server
 
 Select your hardware. To run in the published container instead of an
-existing TokenSpeed environment, turn on **Docker image**. The builder prints
-the commands to prepare, launch, and verify the server. Hardware without a
-command for this model is unavailable.
+existing TokenSpeed environment, turn on **Docker image**.
 
 <RecipeBuilder :models="['inkling']" />
 
 If you pull the Docker image, start a container from it with access to the
 four GPUs and the serving port, and open a shell in that container. Run the
 launch and readiness commands in that shell.
-
-The commands use the published checkpoint IDs directly, so you don't need to
-replace any placeholders. On NVIDIA, the command selects FA4 attention and the
-FlashInfer TRT-LLM MoE backend. A ready server returns an HTTP `200 OK` status
-code to the readiness request.

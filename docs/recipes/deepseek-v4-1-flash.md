@@ -18,22 +18,9 @@ decoding, and Engram table configuration for your deployment.
 
 ## Launch the server
 
-Select your hardware, a checkpoint, and the features you need. The builder
-prints the launch command and the request that verifies the server. Hardware
-without a command for this model is unavailable.
+Select your hardware, a checkpoint, and the features you need.
 
 <RecipeBuilder :models="['deepseek-v4-1-flash']" />
-
-The command uses eight-way tensor parallelism and expert parallelism. It sets a
-32768-token context, a 262144-token total cache budget, and a 32-sequence
-limit, and serves the model as `deepseek-v41-flash` on port `8000`. To
-reproduce CI, select the `DeepSeek-V4.1-Flash-1017` checkpoint.
-
-Run the verification request from a host that can reach the server. When the
-server is ready, the endpoint returns a successful HTTP status and `curl` exits
-with status `0`. If you run `curl` from another host or changed `--port`,
-replace `127.0.0.1:8000` with the server's address. Use `deepseek-v41-flash` as
-the model name in inference requests.
 
 ## Control masked token IDs
 

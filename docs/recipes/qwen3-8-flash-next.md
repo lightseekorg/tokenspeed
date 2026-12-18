@@ -29,13 +29,9 @@ Before you start, prepare the following resources:
 
 ## Launch the server
 
-Select your hardware, a configuration, and the features you need. The builder
-prints the launch command and the request that verifies the server. Hardware
-without a command for this model is unavailable.
+Select your hardware, a configuration, and the features you need.
 
 <RecipeBuilder :models="['qwen3-8-flash-next']" />
-
-After startup, [verify that the server is ready](#verify-the-server).
 
 ## Start on NVIDIA
 
@@ -103,9 +99,9 @@ On AMD MI350X/MI355X (gfx950), serve the
 which stores the MoE experts in MXFP4 and the attention projections and the
 PLE table in FP8.
 
-For multi-turn agentic traffic with long, mostly reused prompts, serve one
-replica per GPU at TP1. The command follows the
-[InferenceX Qwen3.8-Flash-Next MI355X recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/mi355x-fp4/agentx).
+Serve one replica per GPU at TP1. The command is an
+[MI355X agentic configuration](models.md#mi355x-agentic-configurations) from the
+[InferenceX Qwen3.8-Flash-Next recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/mi355x-fp4/agentx).
 It serves the AttnFP8-PLEFP8 checkpoint with a 262,144-token context,
 16384-token prefill chunks, an FP8 E4M3 KV cache, BF16 SSM state, and three
 MTP steps. Select your **Agentic concurrency** in the builder to apply the
@@ -121,22 +117,17 @@ matching row of the following table:
 | 80 | 72 | off | pinned host | 200 |
 | 108 | 104 | off | pinned host | 300 |
 
-- Requests beyond `--max-num-seqs` wait for their first token, and decode
-  graphs are captured up to it.
-- With a running cap of 1, `--decode-monokernel` runs each decoder layer's
-  decode step as one persistent kernel launch, so every decode step serves one
-  request at the single-request rate while the other sessions wait. With a cap
-  of 2, queued sessions reach their first token sooner, at a lower per-user
-  decode rate.
+- With a running cap of 1, every decode step serves one request on the decode
+  monokernel at the single-request rate while the other sessions wait. With a
+  cap of 2, queued sessions reach their first token sooner, at a lower
+  per-user decode rate.
 - From a concurrency of 36, `--hf-overrides '{"ple_offload_embedding":true}'`
   keeps the 51.2 GB FP8 PLE table in pinned host memory, so device memory
   holds more KV cache.
 - The Host KV cache, not device kernels, decides throughput here: the next
   turn of a conversation reuses its earlier prompt after the Device cache has
   evicted it. `write_back` copies only evicted pages to Host, and
-  `--enable-state-checkpoint-in-forward` keeps a GDN state at each prompt's
-  last page boundary so the next turn resumes there instead of recomputing
-  the prompt. `--checkpoint-retention-requests 0` evicts State checkpoints by
+  `--checkpoint-retention-requests 0` evicts State checkpoints by
   their own last use. Size `--kvstore-size` so that it, the retraction
   snapshot pool (`--retraction-snapshot-host-gb`), and the offloaded PLE table
   fit in the host memory per GPU with headroom. A Host KV cache keeps that
@@ -144,11 +135,8 @@ matching row of the following table:
   migrates those pages, the GPU stalls. On hosts with fragmented memory,
   disabling proactive compaction (`sysctl vm.compaction_proactiveness=0`)
   removes the background trigger.
-- `--stream-interval 20` streams tokens to the client 20 at a time.
 - `TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB=2048` gives QSA prefill top-k a 2 GB
   score budget, which keeps it on the single-pass logits path.
-- Keep `--sampling-backend triton`. Without it, AMD defaults to greedy
-  sampling, which ignores per-request `temperature`, `top_p`, and `top_k`.
 - Prefill graphs cost device memory per capture bucket rather than per token,
   mostly HIP driver memory held by each instantiated graph. Setting
   `DEBUG_HIP_FORCE_GRAPH_QUEUES=0` in the server environment drops the graph
@@ -157,15 +145,6 @@ matching row of the following table:
   recheck it after a ROCm upgrade. `--disable-prefill-graph` frees more but
   costs prefill throughput; a shorter `--prefill-graph-capture-token-sizes`
   ladder sits between the two.
-
-## Verify the server
-
-After starting any configuration, run the builder's readiness request from
-another terminal. If you changed the server's host or port, replace
-`127.0.0.1:8000` with your values.
-
-When the server is ready, `curl` exits with status 0. HTTP errors produce a
-nonzero exit status.
 
 ## Optional: Override model configuration
 

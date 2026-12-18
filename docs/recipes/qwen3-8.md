@@ -6,9 +6,8 @@ layer pattern with Qwen3.5.
 
 ## Prerequisites
 
-- Complete the [TokenSpeed environment setup](../guides/getting-started.md),
-  make the `tokenspeed` command available, and install `curl` for the
-  verification steps.
+- Complete the [TokenSpeed environment setup](../guides/getting-started.md)
+  and make the `tokenspeed` command available.
 - For Qwen3.8-2.4T-A95B, use two 8-GPU nodes and make the
   `Qwen/Qwen3.8-2.4T-A95B` checkpoint available on both nodes. Qwen3.8-max
   needs 16 GPUs.
@@ -20,15 +19,9 @@ layer pattern with Qwen3.5.
 
 ## Launch the server
 
-Select the model, your hardware, and a layout. For a multi-node layout, also
-select the node: only `--node-rank` differs between the nodes. The builder
-prints the launch command and the request that verifies the server. Hardware
-without a command for the selected model is unavailable.
+Select the model, your hardware, and a layout.
 
 <RecipeBuilder :models="['qwen3-8', 'qwen3-8-27b']" />
-
-The readiness request returns HTTP `200 OK` when the server is ready. In a
-multi-node layout, only node 0 exposes an HTTP endpoint.
 
 ## Qwen3.8-2.4T-A95B
 
@@ -87,6 +80,3 @@ Review these requirements before starting the server:
 
 This recipe serves a dense 27B-class Qwen3.8 FP8 checkpoint on a single GPU,
 with self-speculative MTP. The draft model path points at the same checkpoint.
-
-The command uses the published checkpoint ID as the model path and the served
-model name, so it requires no placeholder substitutions.

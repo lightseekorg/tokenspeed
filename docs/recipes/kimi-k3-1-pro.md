@@ -29,17 +29,9 @@ Before you start, prepare the following resources:
 
 ## Launch the server
 
-Select your hardware and a configuration. For a 2-node configuration, also
-select the node: only `--node-rank` differs between the nodes. The builder
-prints the commands to prepare, launch, and verify the server. Hardware
-without a command for this model is unavailable.
+Select your hardware and a configuration.
 
 <RecipeBuilder :models="['kimi-k3-1-pro']" />
-
-Every command serves the target with the released DSpark draft, exposes the
-model as `kimi-k3.1`, and listens on port `8000`. Change `--host` and `--port`
-if your deployment needs a different HTTP address. After the launch,
-[verify that the server is ready](#verify-the-server).
 
 ## Serve on NVIDIA GPUs
 
@@ -111,11 +103,11 @@ multi-turn agentic traffic with long cached prefixes:
 [one node](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4)
 and
 [prefill/decode disaggregation](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4/agentx).
-Every command serves text requests (`--language-model-only`) on 8x
-MI350X/MI355X GPUs (gfx950) per node with attention and MoE TP8 and EP1, so
-every GPU holds all experts. The context is 1,048,560 tokens, the KV cache is
-FP8, and verification is real: the `triton` sampler with speculative sampling
-and block verification.
+They are [MI355X agentic configurations](models.md#mi355x-agentic-configurations). Every command serves text
+requests (`--language-model-only`) on 8x MI350X/MI355X GPUs (gfx950) per node
+with attention and MoE TP8 and EP1, so every GPU holds all experts. The
+context is 1,048,560 tokens, the KV cache is FP8, and speculative sampling
+verifies drafts with block verification.
 
 ### Review AMD defaults and constraints
 
@@ -140,16 +132,6 @@ The following settings apply to every AMD launch:
   instead of the default ladder's 44, which reserves about 10 GB per GPU at
   startup and leaves too few KV cache blocks with KV parallelism at a
   1M-token context.
-- `GPU_MAX_HW_QUEUES=2` gives each stream priority one hardware queue per
-  compute pipe. With ROCm's default of 4, two queues share a pipe, so
-  prefill's high-priority side kernels can wait behind the forward's GEMMs.
-- `HSA_USERPTR_FOR_PAGED_MEM=0` makes `hipHostMalloc` take the pinned host KV
-  tier from the amdgpu GTT pool instead of registering pageable memory page by
-  page, which can take longer than the distributed startup timeout. The GTT
-  pool is about half the node's memory, so keep the eight GPUs'
-  `--kvstore-size` below it.
-- Keep `--sampling-backend triton`. Without it, AMD defaults to greedy
-  sampling, as on Kimi-K3.
 
 ### Serve on one node
 
@@ -167,19 +149,9 @@ following table. Both use 8192-token prefill chunks.
 | 32 | 8 | 16 | 5 | 4 | 64 | 24 | short prefill first, mixed batches |
 | 48 | 8 | 48 | 5 | 5 | 80 | 4 | mixed batches |
 
-- Decode graphs are captured up to `--max-num-seqs`, and a cap below the
-  concurrency queues the extra sessions.
 - From a concurrency of 8, the host KV tier holds 128 GB per GPU
   (`--kvstore-size 128`). At a concurrency of 1 or 4, the GPU KV pool already
   holds the sessions' prefixes, so the commands pass `--disable-kvstore`.
-- With an interval of N, the scheduler runs up to N decode rounds after each
-  prefill chunk. `--prefill-decode-min-interval` keeps at least that many
-  decode rounds after every chunk, also for a prompt that has waited the full
-  interval. `--enable-short-prefill-first` admits prompts with less uncached
-  work first, and `--enable-mixed-batch` lets prefill and decode share an
-  iteration. The caps keep decode batches small and the intervals keep prefill
-  from interrupting decode; both lower TPOT at the cost of time to first
-  token.
 - The DFlash2 commands use `--gpu-memory-utilization 0.92`, and 0.95 at a
   concurrency of 1 or 4.
 
@@ -324,14 +296,3 @@ other MLA drafter backends refuse the draft at startup.
 If your checkpoint has a Python XTML encoder and no Jinja chat template, use
 its tokenizer's `apply_chat_template` to encode messages. Pass the token IDs
 as `input_ids` to the native `/generate` endpoint.
-
-## Verify the server
-
-After any launch, run the builder's verification request, which queries the
-gateway's readiness endpoint. If you changed the HTTP address, replace
-`127.0.0.1:8000` with your server's address.
-
-The endpoint returns HTTP `200 OK` after the engine registers, and
-`curl --fail` exits with status `0`. The startup log also prints
-`ts serve ready on ...`. For API requests that take a model name, use
-`kimi-k3.1`.
