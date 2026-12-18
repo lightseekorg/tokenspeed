@@ -2552,7 +2552,7 @@ class ServerArgs:
                 raise ValueError(
                     f"--speculative-rejection-sample-method "
                     f"{self.speculative_rejection_sample_method} with sampled drafts "
-                    "requires a DSPARK, EAGLE3 or DFLASH chain "
+                    "requires a DSPARK, DFLY, EAGLE3 or DFLASH chain "
                     "(--speculative-eagle-topk 1), "
                     "the flashinfer sampling backend (or triton for block), and "
                     "no pipeline parallelism"
@@ -6054,7 +6054,7 @@ class ServerArgs:
             default=ServerArgs.speculative_rejection_sample_method,
             help="Verify rule, as vLLM's rejection_sample_method. 'standard': the "
             "existing token-wise rule. 'block': block verification of a sampled "
-            "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
+            "DSPARK, DFLY, EAGLE3 or DFLASH chain (--speculative-eagle-topk 1); requires "
             "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
         )
         parser.add_argument(

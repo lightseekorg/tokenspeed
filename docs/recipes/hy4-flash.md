@@ -77,9 +77,10 @@ tokenspeed serve tencent/Hy4-flash-FP8 \
   FP8 E4M3 (~1.9x more KV slots per GPU on Hopper). Host L2 prefix caching is
   enabled by default (`--kvstore-size 16` caps the pinned host pool in GiB, and
   `--disable-kvstore` disables it).
-- For non-greedy sampling with `DFLY`, add `--enable-speculative-sampling` and
-  `--sampling-backend flashinfer` (or `triton` with
-  `--speculative-rejection-sample-method block`).
+- `DFLY` records draft proposal distributions automatically for rejection
+  sampling across the `flashinfer`, `triton`, `sonic`, and `greedy` sampling
+  backends (including `--speculative-rejection-sample-method block` on
+  `flashinfer` or `triton`).
 - Image and video inputs are supported in the Python runtime; for text-only
   deployments, you can pass `--language-model-only` to skip loading vision
   weights.

@@ -391,8 +391,9 @@ rejection. `--sampling-backend triton` (the ROCm path) runs it too. Because
 block verification needs whole target rows, the Triton backend skips its
 vocabulary-shard candidate selection and, unless the batch's top-k bounds the
 candidates, sorts whole rows. The JSON key is `rejection_sample_method`.
-Block verification supports `DSPARK`, `EAGLE3` with `--speculative-eagle-topk 1`
-and `DFLASH` chains. EAGLE3 records its hot-token distribution
+Block verification supports `DSPARK`, `DFLY`, `EAGLE3` with
+`--speculative-eagle-topk 1` and `DFLASH` chains. EAGLE3 records its hot-token
+distribution
 over the full vocabulary with zeros outside the draft vocabulary. Every
 `DFLASH` draft records a dense, whole-vocabulary `q` here; a DFlash2 walk's is
 zero outside each step's `K` edges and a Domino corrector's outside its
