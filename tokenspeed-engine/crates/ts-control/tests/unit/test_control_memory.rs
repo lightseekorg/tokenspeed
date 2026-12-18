@@ -28,6 +28,31 @@ fn wake_regions(tags: Option<Vec<String>>) -> ControlRequest {
 }
 
 #[test]
+fn host_sleep_requires_kv_to_sleep_first_and_weights_to_wake_first() {
+    for (l2, snapshot) in [(true, false), (false, true), (true, true)] {
+        let mut controls = controls(true);
+        controls.config.replica_memory_transitions = true;
+        controls.config.release_host_cache_on_sleep = l2;
+        controls.config.release_snapshot_on_sleep = snapshot;
+        let kv = ["kv_cache".to_owned()];
+        let weights = ["weights".to_owned()];
+        assert_eq!(
+            controls.release_tags(Some(&weights), None).unwrap_err(),
+            "Host cache sleep requires releasing KV before or with weights"
+        );
+        assert!(!controls.memory_released());
+        let tags = controls.release_tags(None, None).unwrap();
+        assert_eq!(tags, ["kv_cache", "weights"]);
+        controls.finish_release(tags);
+        assert_eq!(
+            controls.resume_tags(Some(&kv)).unwrap_err(),
+            "wake weights and Host cache before or with KV"
+        );
+        assert_eq!(controls.resume_tags(None).unwrap(), ["weights", "kv_cache"]);
+    }
+}
+
+#[test]
 fn configured_memory_regions_normalize_and_round_trip_in_lifecycle_order() {
     for regions in [
         &["kv_cache", "weights", "acl_graph"][..],

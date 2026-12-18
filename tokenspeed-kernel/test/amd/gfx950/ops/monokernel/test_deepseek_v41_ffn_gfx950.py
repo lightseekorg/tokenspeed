@@ -189,7 +189,7 @@ def _mm8(a, a_s, b, b_s):
     counters = torch.zeros(
         max(
             gluon_mm_mxfp8_decode_num_counters_gfx950(
-                m, b.shape[0], k, fp32_scales=False
+                m, b.shape[0], k, fp32_scales=False, preshuffled=False
             ),
             1,
         ),
@@ -206,6 +206,7 @@ def _mm8(a, a_s, b, b_s):
         block_size=[1, 32],
         counters=counters,
         out=None,
+        B_preshuffled=None,
     )
 
 

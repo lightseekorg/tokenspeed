@@ -739,6 +739,8 @@ class ServerArgs:
     kvstore_size: int = 0
     kvstore_host_register_chunk_size: float = 0.0
     kvstore_host_register_serialize: bool = False
+    release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
@@ -1028,6 +1030,7 @@ class ServerArgs:
     # Other models refuse a set value.
     dsa_index_k_format: str | None = None
     indexer_logits_dtype: str = "float32"
+    enable_prefill_throwaway: bool = False
     low_latency_max_num_tokens_per_gpu: int = 256
     max_cudagraph_capture_size: int | None = None
     disable_prefill_graph: bool | None = False
@@ -1094,11 +1097,14 @@ class ServerArgs:
     disaggregation_decode_allocation_policy: str | None = None
     # None uses the default 60-second CancelAck wait.
     disaggregation_retirement_timeout: float | None = None
-    disaggregation_unsafe_retirement_on_timeout: bool = False
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
     disaggregation_layerwise_interval: int = 1
+    # Opt-in: a PD prefill role streaming KV layerwise also replays the prefill
+    # graphs of a model whose attention keeps every cache write at eager breaks
+    # (ModelConfig.dsa_padded_prefill_replay).
+    enable_layerwise_prefill_graph: bool = False
 
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
@@ -1268,13 +1274,23 @@ class ServerArgs:
                 "DP-local CUDA graphs require attention/dense/MoE/LM-head TP1, "
                 "no head TP, PP1/KVP1/DCP1/QCP1 and no DP sampling"
             )
+        # Block or synthetic verification of sampled drafts runs on the
+        # fixed-width flashinfer verifier. Its collectives span only the
+        # attention TP group, one rank here, so each rank replays it at its own
+        # capacity.
+        flashinfer_fixed_verify = (
+            self.sampling_backend == "flashinfer"
+            and self.enable_speculative_sampling
+            and self.speculative_rejection_sample_method in ("block", "synthetic")
+        )
         if (
             self.sampling_backend not in ("greedy", "sonic")
             and not self.enable_dsv41_adaptive_dspark
+            and not flashinfer_fixed_verify
         ):
             raise ValueError(
-                "DP-local CUDA graphs require greedy, sonic, "
-                "or adaptive DSpark sampling"
+                "DP-local CUDA graphs require greedy or sonic sampling, adaptive "
+                "DSpark, or flashinfer with block or synthetic verification"
             )
 
     def validate_dsv41_adaptive_dspark(self) -> None:
@@ -1432,6 +1448,9 @@ class ServerArgs:
 
         if self.served_model_name is None:
             self.served_model_name = self.model
+
+        if self.ep_num_redundant_experts > 0 and self.ep_dispatch_algorithm is None:
+            self.ep_dispatch_algorithm = "static"
 
         if self.seed is None:
             self.seed = random.randint(0, 1 << 30)
@@ -1885,25 +1904,42 @@ class ServerArgs:
         if self.dense_weight_sharing_size is not None:
             if self.device != "cuda":
                 raise ValueError("Dense weight sharing requires CUDA peer storage")
-            if not self.enforce_eager or not self.disable_prefill_graph:
+            if (
+                self.disaggregation_mode != "prefill"
+                or self.mapping.requires_forward_coordination
+                or not self.enforce_eager
+                or not self.disable_prefill_graph
+            ):
                 raise ValueError(
-                    "Dense weight sharing currently requires eager prefill"
+                    "Dense weight sharing currently requires eager prefill with local execution groups"
                 )
         if self.moe_weight_sharing_size is not None:
             if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
                     "Peer expert weights require auto, safetensors, or dummy checkpoint loading"
                 )
-            if self.device == "npu":
-                if self.disaggregation_mode not in ("prefill", "decode", "null"):
+            if self.mapping.uses_shared_expert_decode_ep:
+                if self.disaggregation_mode != "null":
                     raise ValueError(
-                        "Peer expert weights require prefill, decode, or aggregated serving"
+                        "DWDP prefill with owner-aligned EP decode uses an aggregated worker"
                     )
-            elif self.disaggregation_mode != "prefill":
+                if self.device != "npu":
+                    raise ValueError(
+                        "DWDP prefill with EP decode currently requires Ascend NPU"
+                    )
+                if not self.mapping.requires_forward_coordination:
+                    raise ValueError(
+                        "DWDP prefill with EP decode requires forward coordination"
+                    )
+            elif self.device != "npu" and self.disaggregation_mode != "prefill":
                 raise ValueError(
                     "Peer expert weights currently require a prefill instance"
                 )
-            if self.mapping.requires_forward_coordination:
+            elif self.disaggregation_mode not in ("prefill", "decode", "null"):
+                raise ValueError(
+                    "Peer expert weights require prefill, decode, or aggregated serving"
+                )
+            elif self.mapping.requires_forward_coordination:
                 raise ValueError(
                     "Peer expert weights require fully local execution groups"
                 )
@@ -2051,10 +2087,15 @@ class ServerArgs:
                     else ""
                 )
             )
-        if attn.has_dp and self.mapping.lm_head.has_tp and self.dp_sampling:
+        if (
+            self.dp_sampling
+            and attn.has_dp
+            and self.mapping.lm_head.has_tp
+            and self.mapping.lm_head.tp_size != attn.tp_size
+        ):
             raise ValueError(
-                "--lm-head-tp-size > 1 under attention DP transposes the logits "
-                "back to each rank's own rows and cannot combine with --dp-sampling"
+                "--dp-sampling requires a sharded LM head to use the "
+                "same TP group as attention"
             )
 
     def validate_tp_batch_invariant_weights(
@@ -2107,6 +2148,25 @@ class ServerArgs:
     def retracting_role(self) -> bool:
         """Whether this engine can retract at all: the fused and decode roles."""
         return self.disaggregation_mode not in ("prefill", "encode")
+
+    @property
+    def streams_kv_layerwise(self) -> bool:
+        """Whether this engine sends prompt KV layer by layer during the
+        forward: a prefill role with a positive layerwise interval, whose
+        attention backends tick a transfer step counter."""
+        return (
+            self.disaggregation_mode == "prefill"
+            and self.disaggregation_layerwise_interval > 0
+        )
+
+    @property
+    def replays_layerwise_prefill_graphs(self) -> bool:
+        """Whether this engine replays prefill graphs while streaming KV
+        layerwise (``--enable-layerwise-prefill-graph``). The step counter
+        keeps every replay on the ordinary route (attention at eager breaks),
+        so the inline attention variants are not captured
+        (``PrefillGraph.capture_plan``)."""
+        return self.enable_layerwise_prefill_graph and self.streams_kv_layerwise
 
     @property
     def has_host_tier(self) -> bool:
@@ -2306,10 +2366,16 @@ class ServerArgs:
             except json.JSONDecodeError as exc:
                 raise ValueError("--kv-offload-config must be valid JSON") from exc
         required = {"layers", "hot_tokens", "host_gb", "overlap"}
-        if not isinstance(options, dict) or set(options) != required:
+        optional = {"independent_host_groups"}
+        if (
+            not isinstance(options, dict)
+            or not required <= options.keys() <= required | optional
+        ):
             raise ValueError(
-                f"--kv-offload-config requires a JSON object with exactly {sorted(required)}"
+                f"--kv-offload-config requires {sorted(required)}; optional: {sorted(optional)}"
             )
+        if type(options.get("independent_host_groups", False)) is not bool:
+            raise ValueError("independent_host_groups must be a bool")
         layers = options["layers"]
         if (
             not isinstance(layers, list)
@@ -2742,6 +2808,14 @@ class ServerArgs:
 
         validate_sampling_backend_name(self.sampling_backend)
         _require_choice("--numerics", self.numerics, NUMERICS_ENVELOPES)
+        if (
+            self.mapping.uses_shared_expert_decode_ep
+            and self.numerics not in BITWISE_ENVELOPES
+        ):
+            raise ValueError(
+                "DWDP prefill with EP decode requires batch-invariant numerics "
+                "(for example --numerics rl-bitwise)"
+            )
         _require_choice(
             "--owned-attention-output",
             self.owned_attention_output,
@@ -2940,21 +3014,22 @@ class ServerArgs:
 
     def resolve_disaggregation(self):
         timeout = self.disaggregation_retirement_timeout
-        if self.disaggregation_unsafe_retirement_on_timeout:
-            logger.warning(
-                "--disaggregation-unsafe-retirement-on-timeout is deprecated. "
-                "Decode now waits for CancelAck for --disaggregation-retirement-timeout "
-                "seconds (default 60) before releasing the failed request."
-            )
         if timeout is not None:
-            if not 0 < timeout < float("inf"):
+            # Rust Duration rounds to nanoseconds and stores whole seconds in u64.
+            if not 5e-10 <= timeout < 2**64:
                 raise ValueError(
-                    "--disaggregation-retirement-timeout must be finite and positive"
+                    "--disaggregation-retirement-timeout must be finite and positive "
+                    "and fit a nonzero duration (at least 0.5 ns and below 2**64 seconds)"
                 )
             if self.disaggregation_mode != "decode":
                 raise ValueError(
                     "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
                 )
+        if self.enable_layerwise_prefill_graph and not self.streams_kv_layerwise:
+            raise ValueError(
+                "--enable-layerwise-prefill-graph requires --disaggregation-mode "
+                "prefill with --disaggregation-layerwise-interval > 0"
+            )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
         # feedback, no overlap schedule).
@@ -3242,6 +3317,7 @@ class ServerArgs:
                     ),
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -3291,6 +3367,7 @@ class ServerArgs:
                     self.kvstore_write_policy != "write_back",
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -3322,6 +3399,40 @@ class ServerArgs:
         import mmap
 
         chunk_gib = self.kvstore_host_register_chunk_size
+        if self.release_snapshot_on_sleep and (
+            not self.retracting_role
+            or self.retraction_snapshot_pool_disabled
+            or self.kv_offload_config is not None
+        ):
+            raise ValueError(
+                "--release-snapshot-on-sleep requires a retraction snapshot pool"
+            )
+        sleep_options = []
+        if self.release_host_cache_on_sleep:
+            sleep_options.append("--release-host-cache-on-sleep")
+        if self.release_snapshot_on_sleep:
+            sleep_options.append("--release-snapshot-on-sleep")
+        if sleep_options:
+            options = " and ".join(sleep_options)
+            if not self.enable_memory_saver or self.device != "cuda":
+                raise ValueError(
+                    f"Using {options} requires CUDA and --enable-memory-saver"
+                )
+            if not self.enable_kvstore or chunk_gib <= 0:
+                raise ValueError(
+                    f"Using {options} requires local Host L2 and a "
+                    "positive --kvstore-host-register-chunk-size"
+                )
+            if (
+                self.shared_l2_config is not None
+                or self.kvstore_storage_backend is not None
+                or self.disk_tier_paths is not None
+                or self.peer_prefix_port is not None
+            ):
+                raise ValueError(
+                    f"Using {options} does not support shared L2, "
+                    "L3, Disk or peer prefix sharing"
+                )
         if not math.isfinite(chunk_gib) or chunk_gib < 0:
             raise ValueError(
                 "--kvstore-host-register-chunk-size must be finite and nonnegative"
@@ -3776,9 +3887,8 @@ class ServerArgs:
     def validate_expert_placement_options(self):
         """Check the expert placement flags (redundant experts, recorded load).
 
-        A placement needs an explicit dispatch algorithm, and under rl-bitwise
-        a deterministic one: the replicated-input EP path relies on every rank
-        choosing the same replica for a route. Online rebalancing
+        Under rl-bitwise, dispatch must be deterministic because replicated-input
+        EP relies on every rank choosing the same replica for a route. Online rebalancing
         (``--enable-eplb``) requires the load counters, a static dispatch
         algorithm and the snapshot interval.
         """
@@ -3861,11 +3971,9 @@ class ServerArgs:
         if expert_placement_requested(self):
             if self.ep_dispatch_algorithm is None:
                 raise ValueError(
-                    "--ep-dispatch-algorithm is required with "
-                    "--ep-num-redundant-experts, a non-trivial "
-                    "--init-expert-location or --expert-distribution-recorder-mode: "
-                    "static_with_zero_expert for models with zero experts, "
-                    "static otherwise."
+                    "--ep-dispatch-algorithm is required for expert placement "
+                    "without redundant experts. Use static_with_zero_expert "
+                    "for models with zero experts, static otherwise."
                 )
             if (
                 self.numerics == "rl-bitwise"
@@ -4083,6 +4191,7 @@ class ServerArgs:
         if (
             self.moe_weight_sharing_size is not None
             and self.disaggregation_mode != "prefill"
+            and not self.mapping.uses_shared_expert_decode_ep
             and not self.enforce_eager
         ):
             raise ValueError(
@@ -4698,8 +4807,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kv_offload_config,
             help='Sparse KV offload JSON object with explicit "layers", "hot_tokens", '
-            '"host_gb" (GiB), and "overlap". Model-specific options remain in '
-            "--extra-server-args; unsupported cache recipes reject this configuration.",
+            '"host_gb" (GiB), and "overlap". Optional "independent_host_groups" gives '
+            "fully offloaded history its own Host page capacity on supported recipes. "
+            "Model-specific options remain in --extra-server-args.",
         )
         parser.add_argument(
             "--disable-kvstore",
@@ -4718,13 +4828,29 @@ class ServerArgs:
             "--kvstore-host-register-chunk-size",
             type=float,
             default=ServerArgs.kvstore_host_register_chunk_size,
-            help="NVIDIA L2 registration chunk size in GiB. Positive values register a "
-            "continuous mapping in sequential chunks; 0 keeps the PyTorch allocator.",
+            help="NVIDIA Host L2 and retraction snapshot registration chunk size in GiB. "
+            "Positive values register each pool in sequential chunks. "
+            "Zero keeps the PyTorch allocator.",
         )
         parser.add_argument(
             "--kvstore-host-register-serialize",
             action="store_true",
-            help="Serialize chunked L2 registration across this node's worker processes.",
+            help="Serialize chunked Host L2 and retraction snapshot registrations "
+            "across this node's worker processes.",
+        )
+        parser.add_argument(
+            "--release-host-cache-on-sleep",
+            action="store_true",
+            help="Return local Host L2 pages on weight "
+            "sleep, then wake empty. KV-only pauses keep L2. Requires "
+            "NVIDIA CUDA, memory saver and chunked Host registration.",
+        )
+        parser.add_argument(
+            "--release-snapshot-on-sleep",
+            action="store_true",
+            help="Return idle retraction snapshot pages on weight sleep independently "
+            "of Host L2. Requires a snapshot pool, NVIDIA CUDA, memory saver "
+            "and chunked Host registration.",
         )
         parser.add_argument(
             "--kvstore-size",
@@ -5282,9 +5408,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.ep_dispatch_algorithm,
             choices=list(EP_DISPATCH_ALGORITHMS),
-            help="How routing picks among an expert's replicas; required with an "
-            "expert placement. static_with_zero_expert for models with zero "
-            "experts (LongCat), static otherwise; dynamic* draw at random.",
+            help="How routing picks among an expert's replicas. Defaults to static "
+            "with redundant experts. Other placements require an explicit choice. "
+            "Use static_with_zero_expert for LongCat. Dynamic variants draw at random.",
         )
         parser.add_argument(
             "--eplb-algorithm",
@@ -5310,7 +5436,7 @@ class ServerArgs:
             "with the EPLB algorithm and the expert weights move between slots, "
             "--eplb-rebalance-layers-per-chunk layers per scheduling round. "
             "Requires --expert-distribution-recorder-mode stat and a static "
-            "--ep-dispatch-algorithm, both explicit; the RebalanceExpertsReqInput "
+            "--ep-dispatch-algorithm. The RebalanceExpertsReqInput "
             "control operation triggers one rebalance manually.",
         )
         parser.add_argument(
@@ -5871,8 +5997,9 @@ class ServerArgs:
             default=ServerArgs.enable_dp_local_cuda_graph,
             help="Select decode CUDA graph capacities independently on attention-DP "
             "ranks. Currently requires a supported DSPARK drafter, target and draft "
-            "MegaMoE, TP1 for attention/dense/MoE/LM head, and greedy, sonic, or "
-            "adaptive DSpark sampling.",
+            "MegaMoE, and TP1 for attention/dense/MoE/LM head. The sampler must be "
+            "greedy, sonic, adaptive DSpark, or flashinfer with "
+            "--speculative-rejection-sample-method block or synthetic.",
         )
         parser.add_argument(
             "--enable-dsv41-adaptive-dspark",
@@ -6018,7 +6145,7 @@ class ServerArgs:
             "for correctness evaluation. Selects the synthetic rejection method. "
             "Requires --sampling-backend greedy or sonic (or flashinfer with "
             "--enable-speculative-sampling for sampled drafts) without "
-            "--dp-sampling or --enable-output-logprobs. Unset disables it.",
+            "--enable-output-logprobs. Unset disables it.",
         )
         parser.add_argument(
             "--enable-speculative-sampling",
@@ -6455,9 +6582,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.lm_head_tp_size,
             help="Vocab-shard the LM head over this many contiguous ranks. "
-            "Under attention DP the default 1 "
-            "keeps the head replicated; a wider group gathers distinct DP rows "
-            "before the logits GEMM and transposes the vocab shards back. "
+            "Under attention DP the default 1 keeps the head replicated. "
+            "A sharded head supports --dp-sampling when its TP group matches "
+            "the attention TP group. "
             "Without attention DP it must equal the attention TP size.",
         )
         parser.add_argument(
@@ -6547,9 +6674,13 @@ class ServerArgs:
             "--moe-weight-sharing-size",
             type=int,
             default=ServerArgs.moe_weight_sharing_size,
-            help="Share immutable expert weights across this many workers while executing "
-            "each batch locally (DWDP). Omission keeps resident weights. Requires "
-            "prefill, TP1/EP1 compute, and disabled model CUDA graphs.",
+            help="Share immutable expert weights across this many workers (DWDP). "
+            "Omission keeps resident weights. Local DWDP prefill uses TP1/EP1. "
+            "On CUDA, expert-only sharing supports eager execution or breakable "
+            "prefill graphs. On Ascend, supported adapters can combine DWDP "
+            "prefill and EP decode with "
+            "--disaggregation-mode null, MoE TP1, and --ep-size equal to the "
+            "sharing size.",
         )
         parser.add_argument(
             "--dense-weight-sharing-size",
@@ -6777,6 +6908,13 @@ class ServerArgs:
             "refused under bitwise numerics.",
         )
         parser.add_argument(
+            "--enable-prefill-throwaway",
+            action="store_true",
+            help="Enable Kimi-K3.1-Pro throwaway top-k for prefill batches where "
+            "any query sees at least 65,536 keys on NVIDIA SM100/103. Disabled by "
+            "default. In disaggregated serving, set only on the prefill worker.",
+        )
+        parser.add_argument(
             "--indexer-logits-dtype",
             choices=["float32", "bfloat16"],
             default=ServerArgs.indexer_logits_dtype,
@@ -6854,11 +6992,6 @@ class ServerArgs:
             help="Seconds Decode waits for CancelAck after the first cancellation send "
             "attempt (default: 60). If acknowledgments are missing at expiry, Decode "
             "releases that request's pages; late remote writes may corrupt reused pages.",
-        )
-        parser.add_argument(
-            "--disaggregation-unsafe-retirement-on-timeout",
-            action="store_true",
-            help="Deprecated compatibility option. Decode always uses the CancelAck timeout.",
         )
         parser.add_argument(
             "--epd-admission-max-waiting",
@@ -6944,6 +7077,16 @@ class ServerArgs:
             type=int,
             default=ServerArgs.disaggregation_layerwise_interval,
             help="The interval of layerwise transfer for disaggregation. Default is 1.",
+        )
+        parser.add_argument(
+            "--enable-layerwise-prefill-graph",
+            action="store_true",
+            help="On a PD prefill role with layerwise KV transfer "
+            "(--disaggregation-layerwise-interval > 0), also replay the prefill "
+            "CUDA graphs of a DSA model that keeps every attention cache write "
+            "at the graphs' eager breaks (Kimi-K3.1, GLM-DSA). Only the ordinary "
+            "graphs are captured, since the transfer's step counter keeps inline "
+            "attention out of every replay. Refused on other roles.",
         )
 
         parser.add_argument(

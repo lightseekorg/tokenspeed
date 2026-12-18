@@ -35,7 +35,6 @@
 
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/prefix_matcher.h"
-#include "cache/tier/peer.h"
 #include "core/profile_span.h"
 #include "utils.h"
 
@@ -530,8 +529,8 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
     }
     PrefixProbe::Tier aligned = probeTierWithKeys<CacheTier::kDevice>(group_keys, closed_order, num_prefix_pages,
                                                                       /*floor_tokens=*/0, /*extra_hits=*/nullptr);
-    PrefixProbe::Tier out = aligned;
-    out.closed_kv_tokens = aligned.num_common_tokens;
+    PrefixProbe::Tier out = std::move(aligned);
+    out.closed_kv_tokens = out.num_common_tokens;
     out.num_common_tokens = 0;
     out.full_page_tokens = 0;
     out.kv_tokens = 0;
@@ -618,7 +617,7 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
         closed_order.empty()
             ? prompt.max_tokens
             : static_cast<std::int32_t>(std::min<std::int64_t>(
-                  std::int64_t{aligned.num_common_tokens} + store_.PrefixGranularity() - 1, prompt.max_tokens));
+                  std::int64_t{out.closed_kv_tokens} + store_.PrefixGranularity() - 1, prompt.max_tokens));
     ForEachCandidateBoundary(prompt, /*floor_tokens=*/0, from_tokens, visit);
     // A junction cut writes its own missing windows, so with a State group it reaches the closed coverage.
     if (!closed_order.empty() && probesStateGroup(match_order)) {

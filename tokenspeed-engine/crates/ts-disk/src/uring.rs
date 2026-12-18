@@ -2492,8 +2492,7 @@ mod tests {
     const PIECE_LEN: usize = 5 * ALIGNMENT;
 
     fn has_memlock(mapping_bytes: &[usize]) -> bool {
-        // SAFETY: sysconf takes a constant and does not dereference a pointer.
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         let bytes: usize = mapping_bytes
             .iter()
             .map(|bytes| bytes.div_ceil(page_size) * page_size)
@@ -2502,8 +2501,8 @@ mod tests {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        // SAFETY: limit is valid writable storage for getrlimit.
         assert_eq!(
+            // SAFETY: limit is valid writable storage for getrlimit.
             unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) },
             0
         );
@@ -2663,7 +2662,7 @@ mod tests {
     #[test]
     fn a_real_efault_leaves_the_other_piece_fixed() {
         let _fixed = FIXED_BUFFER_TESTS.lock();
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         if !has_memlock(&[2 * page_size, page_size]) {
             return;
         }
@@ -2674,6 +2673,7 @@ mod tests {
         // The kernel pins fixed buffers for writes, so a read-only page
         // produces EFAULT during registration.
         assert_eq!(
+            // SAFETY: the page lies inside `memory`, a mapping this test owns.
             unsafe {
                 libc::mprotect(
                     (base + page_size) as *mut libc::c_void,
@@ -3141,6 +3141,7 @@ mod tests {
         // and copy only the completed prefix from the bounce slot.
         let short_offset = PIECE_LEN + ALIGNMENT;
         assert_eq!(
+            // SAFETY: `file` owns this open descriptor.
             unsafe { libc::ftruncate(file.raw_fd(), short_offset as libc::off_t) },
             0
         );
@@ -3240,8 +3241,7 @@ mod tests {
             // CAP_IPC_LOCK bypasses RLIMIT_MEMLOCK enforcement in Linux.
             return;
         }
-        // SAFETY: sysconf takes a constant and does not dereference a pointer.
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         if !has_memlock(&[page_size]) {
             return;
         }
@@ -3249,8 +3249,8 @@ mod tests {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        // SAFETY: original is valid writable storage for getrlimit.
         assert_eq!(
+            // SAFETY: original is valid writable storage for getrlimit.
             unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut original) },
             0
         );
@@ -3584,8 +3584,7 @@ mod tests {
                 unsafe { libc::munmap(self.base, self.len) };
             }
         }
-        // SAFETY: sysconf takes a constant and does not dereference a pointer.
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         let prefix = page_size.max(ALIGNMENT);
         let total = prefix + HOLE;
         // SAFETY: fresh anonymous mapping sized for OS page alignment plus a 32 MiB hole.
@@ -3620,8 +3619,8 @@ mod tests {
 
         // Unmap the 32 MiB suffix so parallel tests are unlikely to reclaim the VA.
         let second_addr = base as usize + prefix;
-        // SAFETY: `second_addr..second_addr+HOLE` is the upper region owned by `mapping`.
         assert_eq!(
+            // SAFETY: `second_addr..second_addr+HOLE` is the upper region owned by `mapping`.
             unsafe { libc::munmap(second_addr as *mut libc::c_void, HOLE) },
             0
         );
@@ -4186,6 +4185,7 @@ mod tests {
         assert_eq!(std::fs::read(&scratch.0).unwrap(), payload);
 
         assert_eq!(
+            // SAFETY: `file` owns this open descriptor.
             unsafe { libc::ftruncate(file.raw_fd(), ALIGNMENT as libc::off_t) },
             0
         );
@@ -4487,8 +4487,7 @@ mod tests {
     #[test]
     fn real_mixed_rw_ro_vma_transfers_via_bounce_and_rejects_ro_read_with_efault() {
         let _fixed = FIXED_BUFFER_TESTS.lock();
-        // SAFETY: sysconf takes a constant and does not dereference a pointer.
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         let first_payload = vec![0x31u8; page_size];
         let second_payload = vec![0x7eu8; page_size];
 
@@ -4496,8 +4495,8 @@ mod tests {
             let mut memory = Memory::map(2 * page_size).unwrap();
             memory.write_at(0, &first_payload);
             memory.write_at(page_size, &second_payload);
-            // SAFETY: second page is owned by `memory`.
             assert_eq!(
+                // SAFETY: second page is owned by `memory`.
                 unsafe {
                     libc::mprotect(
                         (memory.address() + page_size) as *mut libc::c_void,
@@ -5212,7 +5211,7 @@ mod tests {
     fn aligned_short_read_fstat_eio_with_sibling_soft_error_fails_row_and_trips_breaker() {
         let _fixed = FIXED_BUFFER_TESTS.lock();
         let scratch = ScratchFile::new("aligned-short-fstat-eio");
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         let rw_len = (2 * ALIGNMENT).max(page_size);
         let file = DiskFile::create(&scratch.0, (rw_len + page_size) as u64).unwrap();
         let memory = Memory::map(page_size + rw_len).unwrap();
@@ -5220,6 +5219,7 @@ mod tests {
         // real soft EFAULT (RowOutcome::Skipped, cancels sibling retries, does
         // not trip the breaker) on every filesystem.
         assert_eq!(
+            // SAFETY: the page lies inside `memory`, a mapping this test owns.
             unsafe {
                 libc::mprotect(
                     memory.address() as *mut libc::c_void,
@@ -5508,6 +5508,7 @@ mod tests {
         let sqe_tag = |req: &mut InFlight, flag: &AtomicBool| {
             req.set_ioprio(flag);
             let sqe = request(0, *req, ALIGNMENT, ALIGNMENT);
+            // SAFETY: an SQE is 64 bytes, so the u16 at byte 2 (`ioprio`) is in bounds.
             unsafe { (&sqe as *const squeue::Entry).cast::<u16>().add(1).read() }
         };
 
@@ -6153,6 +6154,7 @@ mod tests {
         let ro_offset = row_bytes + mib;
         let mprotect_row1 = |prot| {
             assert_eq!(
+                // SAFETY: the row lies inside `fx.memory`, a mapping this test owns.
                 unsafe { libc::mprotect((base + ro_offset) as *mut libc::c_void, mib, prot) },
                 0
             );

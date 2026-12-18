@@ -12,6 +12,12 @@ attention DP ranks, request routing, P/D rank pins, or an execution group.
 `MoELayer._spec` describes compute-visible experts. Kernel selection and routing
 use the compute specification.
 
+When experts do not divide evenly among weight owners, each owner allocates
+the same number of slots, rounded up. The checkpoint loader uses that stride
+and skips slots past the last logical expert. Before execution the model binds
+the leading logical rows of the full weight views, so padding is never routed
+or computed. Decode expert replicas use a separate placement map.
+
 <a id="loading-and-memory-ownership"></a>
 ## Weight loading and memory ownership
 
@@ -84,8 +90,8 @@ after all readers are enqueued, the layer records that its slot can be reused
 and starts the next layer's prefetch. Copies into a reused slot wait for the
 previous reader's release. This includes the final readers of a forward:
 the ordering is not reset at forward boundaries. Fetch completion and reader
-release are 64-bit sequence flags in device memory, written and waited on by
-streams. A flag wait is enqueued only after its write: a wait ahead of its
+release use 64-bit sequence flags written and waited on by CUDA streams.
+A flag wait is enqueued only after its write: a wait ahead of its
 producer blocks the GPU, and lazy module loading on any thread then deadlocks.
 
 Any side-stream weight reader must join the compute stream before release.
@@ -96,7 +102,15 @@ other weight owners, over a dedicated named process group; ordinary prefetch,
 acquire and release do not.
 
 A prefetch submits a layer's copy-engine copies on the store's copy stream.
-The worker supports the CUDA 12.8 and CUDA 13 batch-copy API signatures.
+The store selects batched copies on driver API 12.8 or newer and individual
+asynchronous copies on older drivers. Both use the same stream and keep the
+weight data on the GPUs. Separately, the store probes a stream write and wait
+on the actual device counters at startup. If the driver rejects the address
+(for example, a virtual mapping from expandable segments or a memory-saver pool),
+the store uses mapped pinned host memory for the counters.
+The initial publication event covers the probe so that even when the first
+layer is published on another stream, the probe finishes before the first
+fetch can signal readiness.
 The schedule splits each peer's bytes into chunks of 8 MB divided by the number
 of owners and takes one chunk from every peer per round, in a fixed per-rank
 random order. Submitting a layer's tens of thousands of copies blocks while
@@ -125,7 +139,7 @@ run during capture and on every replay, so staging state advances and reader
 release is recorded on the replay's compute stream. Warmups use the same eager
 operations; capture itself records compute without reading the weights. A
 plain decode graph capture cannot replay these host-side operations, so
-decode and aggregated workers using DWDP require `--enforce-eager`.
+decode steps that fetch peer weights require `--enforce-eager`.
 
 Both the CUDA and Ascend `PeerWeightStore` implementations support reinforcement
 learning (RL) lifecycles while keeping stable VA reservations and full-expert
@@ -172,6 +186,12 @@ of these, so it continues to reject Mooncake/disk updates and `discard` at
 startup. An Ascend peer-weight owner outside this tree must make the same
 opt-in in the same release, otherwise its online updates are refused. On Ascend
 NPU, peer weights additionally support eager `decode` and aggregated (`null`)
-roles (`--enforce-eager`). All owners must remain available for the instance
+roles (`--enforce-eager`) with local expert execution. On aggregated workers, an adapter can bind each decode EP group to the
+resident shards of its weight owners while prefill reads the full peer views.
+Several owner groups can tile a worker. The coordinated forward mode selects
+the phase on every rank. Decode sizes its exchanges from its own EP group,
+including zero-row participants.
+See [expert weight sharing](../serving/parallelism/expert-weight-sharing.md)
+for the supported configuration. All owners must remain available for the instance
 lifetime; deployment must terminate the instance on worker failure. Independent
 forwarding does not provide owner replacement or recovery after an owner fails.

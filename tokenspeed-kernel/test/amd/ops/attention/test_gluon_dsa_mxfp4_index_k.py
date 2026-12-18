@@ -274,12 +274,9 @@ def test_prefill_warmup_covers_every_tile():
         )
 
     # Each tile in turn: the widest, the narrower chunk, the 8-row tile; then
-    # the row-relative scorer and the offset kernel at two of them.
+    # the row-relative scorer at two of them.
     assert_warmup_covers(
-        (
-            sparse_mla.gluon_dsa_prefill_topk_fp8_rows_gfx950,
-            sparse_mla._offset_selected_rows_kernel,
-        ),
+        (sparse_mla.gluon_dsa_prefill_topk_fp8_rows_gfx950,),
         lambda: score((64, 4608, False), warm_variants=True),
         score,
         (
@@ -357,10 +354,11 @@ def test_prefill_row_relative_logits_select_alike(
     selected = out >= 0
     assert torch.equal(lens, wide_lens)
     assert torch.equal(selected.sum(1).to(torch.int32), lens)
-    assert bool(((out >= starts[:, None]) & (out < ends[:, None]))[selected].all())
+    assert bool((out < (ends - starts)[:, None])[selected].all())
+    assert (out[~selected] == -1).all()
 
     def selected_scores(ids):
-        scores = wide.gather(1, ids.clamp(min=0).long())
+        scores = wide.gather(1, starts[:, None] + ids.clamp(min=0).long())
         return torch.where(ids >= 0, scores, -float("inf")).sort(dim=1).values
 
     assert torch.equal(selected_scores(out), selected_scores(wide_out))

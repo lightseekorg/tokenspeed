@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
     from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -251,6 +252,7 @@ class HostCacheStorage:
         register_chunk_bytes: int,
         register_serialize: bool,
         numa_node: int | None,
+        sleep_buffers: HostCacheSleep | None = None,
     ):
         """
         Args:
@@ -266,6 +268,7 @@ class HostCacheStorage:
             register_serialize: Whether to serialize registration across workers.
             numa_node: Host NUMA node the buffer's pages are bound to, the one
                 of the GPU that copies it; None keeps the thread's policy.
+            sleep_buffers: Owner of this mapping across weight sleep, when enabled.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
@@ -291,10 +294,12 @@ class HostCacheStorage:
                 f"{HOST_BUFFER_ALIGNMENT_BYTES}-byte Host buffer alignment"
             )
 
+        import math
+        import mmap
+
         self.register_chunk_bytes = register_chunk_bytes
+        unit = mmap.PAGESIZE
         if register_chunk_bytes:
-            import math
-            import mmap
 
             # CUDA DMA cannot span separate registrations. All cache fields
             # fit in one LCM block, so never split a block across registrations.
@@ -312,6 +317,8 @@ class HostCacheStorage:
             register_chunk_bytes=self.register_chunk_bytes,
             serialize=register_serialize,
             numa_node=numa_node,
+            chunk_alignment_bytes=unit,
+            sleep_buffers=sleep_buffers,
         )
         if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
             raise RuntimeError(

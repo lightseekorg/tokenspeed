@@ -399,7 +399,7 @@ def _assert_same_selection_ascending(
 @pytest.mark.skipif(not is_cdna4(), reason="slot_order='sorted' is gfx950's")
 def test_standard_cache_sorted_slot_order_reorders_the_same_selection() -> None:
     # Decode emits global slots by ascending token position, prefill its
-    # workspace rows ascending, over the same selection as "selection".
+    # request-relative positions ascending, over the same selection as "selection".
     generator = _generator(377)
     q_len = 4
     seq_lens = torch.tensor((515, 641), device=_DEVICE, dtype=torch.int32)

@@ -21,24 +21,15 @@
 """Speculative decoding chain sampling ops: verify_chain_greedy, chain_speculative_sampling_target_only."""
 
 import functools
-from pathlib import Path
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_sampling_chain_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "sampling_chain"
-    so_path = objs_dir / "sampling_chain.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel sampling_chain library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("sampling_chain")
 
 
 def verify_chain_greedy(

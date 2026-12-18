@@ -176,7 +176,6 @@ def layout_from_lcm_plan(
         A transfer layout over the selected view.
     """
 
-    planes = {plane.plane_id: plane for plane in plan.planes}
     known_field_ids = {field.field_id for field in plan.fields}
     if field_ids is None:
         field_ids = frozenset(known_field_ids)
@@ -208,21 +207,31 @@ def layout_from_lcm_plan(
         if set(group_ids) != selected_group_ids:
             raise ValueError("scheduler and transfer cache groups do not match")
         ordered_groups = tuple(groups_by_id[group_id] for group_id in group_ids)
+    planes_by_id = {plane.plane_id: plane for plane in plan.planes}
+    has_offset_helper = hasattr(plan, "field_page_byte_offset")
     groups = []
     for group in ordered_groups:
         fields = []
         for field in fields_by_group[group.group_id]:
-            plane = planes[field.plane_id]
+            if has_offset_helper:
+                block_zero_offset = plan.field_page_byte_offset(field.field_id, 0)
+            else:
+                if getattr(group, "independent", False):
+                    raise ValueError(
+                        "independent cache group requires CacheMemoryPlan.field_page_byte_offset"
+                    )
+                plane = planes_by_id[field.plane_id]
+                block_zero_offset = (
+                    plane.arena_offset_bytes
+                    + plane.bytes_per_lcm_block
+                    - field.page_stride_bytes
+                    + field.field_offset_bytes
+                )
             fields.append(
                 CacheField(
                     field_id=field.field_id,
                     device_buffer_index=0,
-                    device_block_zero_offset_bytes=(
-                        plane.arena_offset_bytes
-                        + plane.bytes_per_lcm_block
-                        - field.page_stride_bytes
-                        + field.field_offset_bytes
-                    ),
+                    device_block_zero_offset_bytes=block_zero_offset,
                     block_stride_bytes=field.page_stride_bytes,
                     payload_bytes=field.payload_bytes,
                 )
@@ -332,8 +341,7 @@ def combine_cache_transfer_layouts(
         )
         if conflicts:
             raise ValueError(
-                "shared target/draft arena fields use conflicting layouts "
-                f"{conflicts}"
+                f"shared target/draft arena fields use conflicting layouts {conflicts}"
             )
     if any(
         field.device_buffer_index != 0

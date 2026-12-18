@@ -64,6 +64,7 @@ from tokenspeed.runtime.layers.attention.registry import (
     _validate_mla_dcp_backend,
 )
 from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
+from tokenspeed.runtime.moe.expert_location import build_expert_placement
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -133,6 +134,34 @@ def _load_k31_model_config(tmp_path: Path) -> ModelConfig:
 
 
 # ---------------------------------------------------------------- config
+
+
+def test_k31_static_placement_preserves_logical_routes(tmp_path) -> None:
+    model = _load_k31_model_config(tmp_path)
+    model.hf_config.text_config.num_experts = 896
+    args = ServerArgs(
+        model=str(tmp_path),
+        world_size=24,
+        nnodes=6,
+        nprocs_per_node=4,
+        attn_tp_size=1,
+        data_parallel_size=24,
+        moe_tp_size=1,
+        ep_size=24,
+        ep_num_redundant_experts=16,
+        ep_dispatch_algorithm="static",
+        all2all_backend="none",
+    )
+    args.device = "cpu"
+    args.mapping.rank = 23
+    placement = build_expert_placement(args, model, draft=False)
+    assert placement.local_slot_logical_experts(1, 23) == [
+        *range(874, 896),
+        *range(16),
+    ]
+    slots = placement.rank_dispatch_map()[1].long()
+    logical = placement.physical_to_logical_map[1, slots]
+    torch.testing.assert_close(logical, torch.arange(896))
 
 
 def test_config_parses_dsa_geometry_and_layer_map(tmp_path) -> None:
@@ -314,6 +343,32 @@ def test_dsa_padded_prefill_replay_is_admitted_on_the_prefill_and_aggregated_rol
     # A model that does not declare the padded-replay contract never is.
     model_config.dsa_padded_prefill_replay = False
     assert dsa_padded_prefill_replay(server_args, model_config, is_draft) is False
+
+
+@pytest.mark.parametrize("enable_layerwise_prefill_graph", [False, True])
+@pytest.mark.parametrize("layerwise_interval", [0, 1])
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_layerwise_prefill_graph_lifts_only_the_prefill_role_layerwise_veto(
+    tmp_path, role, layerwise_interval, enable_layerwise_prefill_graph
+) -> None:
+    """``--enable-layerwise-prefill-graph`` admits the padded replay on a PD
+    prefill role streaming KV layerwise; without it that role is refused, and
+    the decode role is refused either way."""
+    from tokenspeed.runtime.layers.attention.configs.dsa import (
+        dsa_padded_prefill_replay,
+    )
+
+    model_config = _load_k31_model_config(tmp_path)
+    server_args = ServerArgs(model=str(tmp_path))
+    server_args.disaggregation_mode = role
+    server_args.disaggregation_layerwise_interval = layerwise_interval
+    server_args.enable_layerwise_prefill_graph = enable_layerwise_prefill_graph
+    admitted = role == "prefill" and (
+        layerwise_interval == 0 or enable_layerwise_prefill_graph
+    )
+    assert dsa_padded_prefill_replay(server_args, model_config, False) is admitted
+    # K3.1's draft declares no eager DSA extend, so it never admits.
+    assert dsa_padded_prefill_replay(server_args, model_config, True) is False
 
 
 def test_dsa_spec_carries_the_padded_prefill_replay_admission(tmp_path) -> None:
@@ -697,30 +752,29 @@ def _indexer_attention(*, index_topk: int):
 
 @requires_gpu
 @pytest.mark.parametrize(
-    "num_rows, slots, gather_dtype",
+    "num_rows, slots, max_visible, gather_dtype",
     [
-        (2500, 6144, torch.int16),
-        (2501, 6144, torch.int16),
-        (2500, 65534, torch.int16),
-        (2500, 65535, torch.int32),
+        (2500, 6144, 6144, torch.int16),
+        (2501, 6144, 6144, torch.int16),
+        (2500, 65536, 40000, torch.int16),
+        (2500, 65536, 65535, torch.int16),
+        (2500, 65536, 65536, torch.int32),
     ],
 )
 def test_prefill_topk_split_over_tp_matches_every_rank_selecting(
     monkeypatch: pytest.MonkeyPatch,
     num_rows: int,
     slots: int,
+    max_visible: int,
     gather_dtype: torch.dtype,
 ) -> None:
     from tokenspeed.runtime.distributed import Mapping
-    from tokenspeed.runtime.layers.attention.dsa.utils import (
-        workspace_indices_to_kv_slots,
-    )
     from tokenspeed.runtime.models import glm5
 
     torch.manual_seed(0)
     attention = _indexer_attention(index_topk=2048)
-    # Rows end past 2**15 when the workspace allows, so int16 indices wrap.
-    prefix = min(slots, 40000) - num_rows
+    # Position 65534 still fits unsigned int16. 65535 is reserved for padding.
+    prefix = max_visible - num_rows
     q = torch.randn(num_rows, 32, 128, device="cuda", dtype=torch.bfloat16)
     weights = torch.randn(num_rows, 32, device="cuda", dtype=torch.bfloat16)
     page = 64
@@ -778,7 +832,8 @@ def test_prefill_topk_split_over_tp_matches_every_rank_selecting(
 
     assert selected.dtype == gather_dtype
     assert projected_rows == [num_rows - 1264, 1264]
-    selected = workspace_indices_to_kv_slots(selected, None)
+    if selected.dtype == torch.int16:
+        selected = torch.where(selected == -1, -1, selected.int() & 0xFFFF)
     assert torch.equal(lens, expected_lens)
     mine, theirs = selected.sort(dim=1).values, expected.sort(dim=1).values
     # Workspace page p is plane page p + 1.
@@ -893,7 +948,7 @@ def test_prefill_topk_rows_gather_through_the_k3_iris_state(
     assert rows.shape == (128, 2048) and rows.dtype == torch.int16
     assert rows_lens.shape == (128,)
 
-    # Workspaces of 0xFFFF or more slots gather int32 rows through NCCL.
+    # Histories longer than 65535 tokens gather int32 rows through NCCL.
     rows, _ = attention._gather_prefill_topk_rows(local, lens, torch.int32)
     assert len(calls) == 2 and len(gathers) == 4 and rows.dtype == torch.int32
 
@@ -919,7 +974,7 @@ def test_a_k31_decode_step_reads_its_query_and_index_projections(fused, packed) 
     attention.o_proj = SimpleNamespace(weight="o_proj")
     attention.w_kc, attention.w_vc = "w_kc", "w_vc"
     attention.q_b_wq_b_weight = "q_b_wq_b" if fused else None
-    attention.decode_projection = "qkv_a_wk_weights_proj" if packed else None
+    attention.qkv_gate_indexer_weight = "qkv_a_wk_weights_proj" if packed else None
     attention.indexer = SimpleNamespace(
         wq_b=SimpleNamespace(weight="wq_b"),
         wk=SimpleNamespace(weight="wk"),
@@ -1180,16 +1235,11 @@ def test_the_fused_key_and_head_weight_projection_matches_the_two_gemms(
 
 
 @requires_gpu
-def test_the_decode_chain_projection_carries_the_index_keys_and_head_weights() -> None:
-    """The decode chain's projection carries the index keys and head weights.
+def test_the_input_projection_carries_the_index_keys_and_head_weights() -> None:
+    """The packed projection and standalone indexer share weights across reloads.
 
-    ``pack_decode_projection`` stacks [q_a | kv_a | gate | wk | weights_proj]
-    once, changing no value and no GEMM of the other paths: the parameters and
-    the stacked [wk; weights_proj] become views of its rows, the indexer's own
-    projection stays bit-identical, and in-place loads (and a weight update's
-    repeated fusion) keep it current. The indexer takes the key and head-weight
-    columns of one GEMM over it, matching its two GEMMs within FP32
-    accumulation.
+    The indexer's key and head-weight columns from the combined GEMM match
+    the separate projections within FP32 accumulation error.
     """
     from tokenspeed_kernel.ops import gemm
 
@@ -1210,12 +1260,12 @@ def test_the_decode_chain_projection_carries_the_index_keys_and_head_weights() -
     two_gemms = indexer(hidden, q_lora, positions)
     indexer.fuse_key_weight_projections()
     stacked = indexer(hidden, q_lora, positions)
-    parts = [part.detach().clone() for part in attention.decode_projection_parts()]
+    parts = [part.detach().clone() for part in attention.input_projection_parts()]
     rows = parts[0].shape[0]
 
-    packed = attention.pack_decode_projection()
-    assert attention.pack_decode_projection() is packed
-    assert attention.decode_projection is packed
+    packed = attention.pack_input_projection()
+    assert attention.pack_input_projection() is packed
+    assert attention.qkv_gate_indexer_weight is packed
     assert packed.shape == (rows + 160, 256) and packed.is_contiguous()
     assert torch.equal(packed, torch.cat(parts))
     views = (
@@ -1695,7 +1745,7 @@ def test_the_fused_decode_topk_is_pinned_only_where_every_round_fits(
     cap = dsa_cute_dsl.FUSED_DECODE_TOPK_MAX_REQUESTS
     monkeypatch.setitem(global_server_args_dict, "max_num_seqs", cap)
     if _indexer_attention(index_topk=2048).decode_topk_solution is None:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     monkeypatch.setitem(global_server_args_dict, "max_num_seqs", cap + 1)
     attention = _indexer_attention(index_topk=2048)
     assert attention.decode_topk_solution is None
@@ -1722,7 +1772,7 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
     torch.manual_seed(2)
     attention = _indexer_attention(index_topk=2048)
     if not attention.index_k_write_quantizes_query:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     pool, _ = _k31_pool("cuda", num_lcm_blocks=2)
     block_ids = list(range(23, 5, -1))
     seq_len = 2200
@@ -1780,14 +1830,12 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
     [(0, 300), (200, 100), (0, 2100), (2100, 64), (4736, 115), (4000, 900)],
 )
 def test_prefill_topk_matches_the_causal_reference(prefix_len, extend_len) -> None:
-    from tokenspeed.runtime.models.glm5 import workspace_topk_to_global_slots
-
     torch.manual_seed(2)
     topk = 2048
     attention = _indexer_attention(index_topk=topk)
     seq_len = prefix_len + extend_len
     num_blocks = (seq_len + 127) // 128
-    # Twelve 128-token blocks per LCM block; blocks 0 and 1 stay unused.
+    # A one-token request on block 1 precedes the request with reversed blocks.
     pool, _ = _k31_pool("cuda", num_lcm_blocks=max(2, (num_blocks + 2 + 11) // 12))
     block_ids = list(range(2, 2 + num_blocks))[::-1]
     slots = _slots(block_ids, seq_len, "cuda")
@@ -1795,14 +1843,16 @@ def test_prefill_topk_matches_the_causal_reference(prefix_len, extend_len) -> No
     bad = torch.arange(max(seq_len - topk, 0), device="cuda")
     u, keys = _separable_keys(seq_len, bad, "cuda")
     pool.set_index_k_buffer(3, slots, keys, write_mask=None)
+    pool.set_index_k_buffer(3, _slots([1], 1, "cuda"), keys[:1], write_mask=None)
     page_table = torch.zeros(
-        1, max(64, 2 * num_blocks), dtype=torch.int32, device="cuda"
+        2, max(64, 2 * num_blocks), dtype=torch.int32, device="cuda"
     )
+    page_table[0, :2] = _kernel_page_table([1], "cuda")[0]
     kernel_pages = _kernel_page_table(block_ids, "cuda")
-    page_table[:, : kernel_pages.shape[1]] = kernel_pages
+    page_table[1, : kernel_pages.shape[1]] = kernel_pages[0]
     chunk_meta = SimpleNamespace(
-        extend_prefix_lens_cpu=[prefix_len],
-        extend_seq_lens_cpu=[extend_len],
+        extend_prefix_lens_cpu=[0, prefix_len],
+        extend_seq_lens_cpu=[1, extend_len],
         page_table=page_table,
     )
     ctx = SimpleNamespace(
@@ -1812,48 +1862,32 @@ def test_prefill_topk_matches_the_causal_reference(prefix_len, extend_len) -> No
             cache_placement=lambda layer: None,
         ),
         token_to_kv_pool=pool,
-        num_extends=1,
+        num_extends=2,
     )
 
-    attention._compute_prefill_topk_indices(
-        _indexer_output(u, extend_len), ctx, extend_len
-    )
+    rows = 1 + extend_len
+    attention._compute_prefill_topk_indices(_indexer_output(u, rows), ctx, rows)
     # Once compiled, selection must not sync: the host stays ahead of a busy device.
     torch.cuda._sleep(1 << 30)
     earlier_work = torch.cuda.Event()
     earlier_work.record()
     selected = attention._compute_prefill_topk_indices(
-        _indexer_output(u, extend_len), ctx, extend_len
+        _indexer_output(u, rows), ctx, rows
     )
     assert not earlier_work.query()
-    chosen = workspace_topk_to_global_slots(
-        workspace_indices=selected.workspace_indices,
-        kv_workspace_slots=selected.kv_workspace_slots,
-    )
-    # The page table the record carries gives the slot map's slots.
-    assert selected.slot_page_table is not None
-    assert torch.equal(
-        workspace_topk_to_global_slots(
-            workspace_indices=selected.workspace_indices,
-            kv_workspace_slots=selected.kv_workspace_slots,
-            page_table=selected.slot_page_table,
-            page_size=selected.slot_page_size,
-            row_starts=selected.row_starts,
-            row_requests=selected.row_requests,
-        ),
-        chosen,
-    )
+    assert selected.topk_lens[0] == 1
+    assert selected.topk_slots[0, 0] == 128
+    assert (selected.topk_slots[0, 1:] == -1).all()
 
-    for row in range(extend_len):
-        visible = prefix_len + row + 1
+    for row in range(1, rows):
+        visible = prefix_len + row
+        chosen = selected.topk_slots[row]
         if visible <= topk:
             assert int(selected.topk_lens[row]) == visible
-            assert sorted(chosen[row, :visible].tolist()) == sorted(
-                slots[:visible].tolist()
-            )
+            assert sorted(chosen[:visible].tolist()) == sorted(slots[:visible].tolist())
         elif visible == seq_len:
             assert int(selected.topk_lens[row]) == topk
-            assert sorted(chosen[row].tolist()) == sorted(slots[bad.numel() :].tolist())
+            assert sorted(chosen.tolist()) == sorted(slots[bad.numel() :].tolist())
 
 
 @requires_gpu
@@ -1908,6 +1942,7 @@ def test_a_later_layer_reuses_an_every_candidate_selection(
     monkeypatch.setattr(attention, "_compute_prefill_topk_indices_portable", score)
     if placed:
         backend.cache_placement = lambda layer: object()
+        backend.history_prefill_plan = lambda: None
     second = attention._compute_prefill_topk_indices(
         _indexer_output(u, extend_len), ctx, extend_len
     )
@@ -2020,9 +2055,7 @@ def test_prefill_rows_within_topk_select_every_candidate_unscored(
     if not scored:
         # The shortcut emits each row's candidates by ascending position, -1 after them.
         offsets = torch.arange(2048, device="cuda", dtype=torch.int32)
-        by_position = torch.where(
-            offsets < lens.unsqueeze(1), offsets + row_starts.unsqueeze(1), -1
-        )
+        by_position = torch.where(offsets < lens.unsqueeze(1), offsets, -1)
         assert torch.equal(selected, by_position)
 
 
@@ -2163,9 +2196,8 @@ def test_k3_loader_still_skips_unknown_tensors() -> None:
 # ---------------------------------------------------------------- sparse cores
 
 
-def _dsa_leaf(pool, *, q_len: int, heads: int, padded_prefill_replay: bool = False):
-    """The GPU DSA leaf over the K3.1 pool, at K3's latent geometry."""
-    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+def _dsa_leaf_config(*, q_len: int, heads: int, padded_prefill_replay: bool):
+    """The GPU DSA leaf's attention config and DSA spec at K3's latent geometry."""
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
 
@@ -2199,6 +2231,16 @@ def _dsa_leaf(pool, *, q_len: int, heads: int, padded_prefill_replay: bool = Fal
         kv_cache_quant_method=None,
         speculative_num_draft_tokens=q_len,
         components=(spec,),
+    )
+    return config, spec
+
+
+def _dsa_leaf(pool, *, q_len: int, heads: int, padded_prefill_replay: bool = False):
+    """The GPU DSA leaf over the K3.1 pool, at K3's latent geometry."""
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+    config, spec = _dsa_leaf_config(
+        q_len=q_len, heads=heads, padded_prefill_replay=padded_prefill_replay
     )
     leaf = DSABackend(
         config,
@@ -2253,6 +2295,61 @@ def test_dsa_leaf_admits_prefill_graphs_only_under_padded_replay(
         "Prefill CUDA graphs disabled by DSABackend" in line for line in messages
     )
     assert vetoed is not admits
+
+
+@requires_gpu
+@pytest.mark.parametrize("row_shard", [False, True])
+def test_a_kvp_dsa_leaf_keeps_prefill_graphs_under_padded_replay(
+    row_shard, monkeypatch
+) -> None:
+    """Under padded replay a KVP leaf on NVIDIA admits prefill graphs whether
+    or not its sparse prefill core declares ``row_shard``: with it the
+    row-sharded arm keeps its gathers and exchanges in the break; without it
+    (a lower-priority core declares it, as on SM100-SM103) the leaf gathers no
+    histories and keeps the sharded arm. The registry is stood in for."""
+    from dataclasses import replace
+
+    from tokenspeed.runtime.layers.attention.backends.paged import dsa
+    from tokenspeed.runtime.layers.attention.backends.support import (
+        resolve_cuda_graph_support,
+    )
+    from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    chosen = (
+        "flashinfer_trtllm_dsa_prefill" if row_shard else "flashinfer_prims_dsa_prefill"
+    )
+
+    def select(family, mode, signature, *, traits, features=None):
+        return SimpleNamespace(
+            name="flashinfer_trtllm_dsa_prefill" if features else chosen
+        )
+
+    monkeypatch.setattr(dsa_configs, "select_kernel", select)
+    monkeypatch.setattr(
+        dsa_configs,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=False, is_nvidia=True),
+    )
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    connected = []
+    monkeypatch.setattr(
+        dsa, "connect_row_exchange", lambda group, device: connected.append(group)
+    )
+    config, spec = _dsa_leaf_config(q_len=1, heads=16, padded_prefill_replay=True)
+    config = replace(config, kvp_size=8, kvp_group=tuple(range(8)))
+    assert dsa_configs.dsa_kvp_history_prefill(config) is row_shard
+    leaf = dsa.DSABackend(
+        config,
+        spec,
+        kernel_page_size=dsa.DSABackend.resolve_kernel_page_size(config, 128),
+    )
+
+    assert leaf._history_prefill is row_shard
+    assert leaf._history_rows_sharded is row_shard
+    assert connected == ([tuple(range(8))] if row_shard else [])
+    assert leaf.cuda_graph_support.prefill_graph
+    assert resolve_cuda_graph_support(leaf).prefill_graph
 
 
 def _mla_layer(heads: int):
@@ -2866,7 +2963,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
         dsa_kernel_solution=None,
     )
     if fused_query:
-        attention.fuse_query_projections()
+        attention.prepare_indexer_projections()
         assert attention.q_b_wq_b_weight is not None
     prompt = 256
     hidden = torch.randn(
@@ -2902,12 +2999,8 @@ def test_the_decode_chain_entry_attends_like_forward(
     a K3.1 layer still attends its top-k, its indexer taking the keys and head
     weights from those columns.
 
-    Packed from the GEMMs ``forward`` runs, the output and the index-K plane
-    equal ``forward``'s bit for bit. From one GEMM over
-    ``pack_decode_projection``'s weight (which leaves ``forward`` bit for bit
-    as it was), the keys and head weights match ``forward``'s within FP32
-    accumulation, and the output and the written index-K row within their
-    rounding.
+    The chain and ordinary forward agree bit for bit for each projection.
+    Packing the GEMM may change accumulation order relative to separate GEMMs.
     """
     from tokenspeed_kernel.ops import gemm
 
@@ -2970,6 +3063,8 @@ def test_the_decode_chain_entry_attends_like_forward(
         with torch.no_grad():
             return attention(positions, step, ctx, comm, projection_out=None).clone()
 
+    expected = forward_step()
+    written = plane.clone()
     if projection == "forward_gemms":
 
         def packed_projection(x):
@@ -2986,28 +3081,27 @@ def test_the_decode_chain_entry_attends_like_forward(
             return torch.cat((qkv_gate, *keys), dim=-1)
 
     else:
-        unpacked = forward_step()
-        weight = attention.pack_decode_projection()
+        weight = attention.pack_input_projection()
 
         def packed_projection(x):
             return gemm.mm(x, weight)
 
-    expected = forward_step()
-    written = plane.clone()
+    ordinary = forward_step() if projection == "packed_weight" else expected
+    ordinary_plane = plane.clone()
     plane.copy_(history)
     with torch.no_grad():
         local = attention.o_proj_input(
             positions, step, ctx, comm, projection=packed_projection
         )
         actual, _ = attention.o_proj(local, ctx=ctx)
-    (want_key, want_weights), (key, weights) = read[-2:]
+    torch.testing.assert_close(actual, ordinary, rtol=0, atol=0)
+    assert torch.equal(plane, ordinary_plane)
+    key, weights = read[-1]
+    assert torch.equal(key, read[-2][0]) and torch.equal(weights, read[-2][1])
     if projection == "forward_gemms":
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert torch.equal(key, want_key) and torch.equal(weights, want_weights)
-        assert torch.equal(plane, written)
         return
 
-    assert torch.equal(expected, unpacked)
+    want_key, want_weights = read[0]
     for got, want in ((key, want_key), (weights, want_weights)):
         torch.testing.assert_close(got.float(), want.float(), rtol=2**-7, atol=1e-5)
     _assert_close_to_reference(actual, expected.float(), fraction)
@@ -3060,7 +3154,7 @@ def test_a_decode_round_quantizes_its_query_in_the_index_k_write(
         dsa_kernel_solution=None,
     )
     if not attention.index_k_write_quantizes_query:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     hidden = torch.randn(total, 256, device="cuda", dtype=torch.bfloat16)
     order = torch.randperm(num_blocks, generator=torch.Generator().manual_seed(3))
     blocks = (order + 1).tolist()
@@ -3132,8 +3226,8 @@ def test_a_decode_round_quantizes_its_query_in_the_index_k_write(
         "past_most_rows",
     ],
 )
-def test_only_a_decode_chain_round_takes_the_decode_front(monkeypatch, case) -> None:
-    """Only decode-chain rounds take the front.
+def test_only_a_packed_decode_round_takes_the_decode_front(monkeypatch, case) -> None:
+    """Only packed decode rounds take the front.
 
     It serves decode rounds whose keys and head weights come from the
     a-projection and whose index-K write quantizes the query, without a
@@ -3283,10 +3377,10 @@ def test_a_decode_chain_round_runs_the_fused_front(
     )
     front = attention.decode_front
     if front is None:
-        pytest.skip("needs the fused decode front (SM100-SM103)")
+        pytest.skip("needs the fused decode front (SM100-SM107)")
     attention.indexer.fuse_key_weight_projections()
     attention.fuse_query_projections()
-    weight = attention.pack_decode_projection()
+    weight = attention.pack_input_projection()
     hidden = torch.randn(total, 256, device="cuda", dtype=torch.bfloat16)
     order = torch.randperm(num_blocks, generator=torch.Generator().manual_seed(3))
     blocks = (order + 1).tolist()
@@ -3542,7 +3636,7 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
     )
     attention.indexer.fuse_key_weight_projections()
     attention.fuse_query_projections()
-    weight = attention.pack_decode_projection()
+    weight = attention.pack_input_projection()
     hidden = torch.randn(total, 256, device="cuda", dtype=torch.bfloat16)
     order = torch.randperm(num_blocks, generator=torch.Generator().manual_seed(5))
     blocks = (order + 1).tolist()
@@ -4353,6 +4447,7 @@ def test_k31_attention_replays_a_padded_breakable_prefill_capture(
         kvp_rank=0,
         dsa_kernel_solution=None,
     )
+    attention.prepare_indexer_projections()
     requests, prefix_lens, new_lens, blocks = _PADDED_CASES[case]
     # Each request's prompt plus the token its decode step feeds.
     hidden = [
@@ -4595,3 +4690,83 @@ def test_two_k31_dsa_breaks_in_one_padded_capture_match_eager(
     with torch.no_grad():
         eager = composite(positions, rows, live)
     _assert_close_to_reference(replayed, eager.float(), fraction)
+
+
+@requires_gpu
+@pytest.mark.parametrize(
+    "last_key,enabled,selective",
+    [
+        (65535, True, False),
+        (65536, True, True),
+        (73725, True, True),
+        (73725, False, False),
+    ],
+)
+def test_prefill_throwaway_tp1_crosses_threshold(
+    monkeypatch, tmp_path, last_key, enabled, selective
+):
+    from tokenspeed_kernel.ops.attention.dsa import (
+        dsa_prefill_workspaces,
+        dsa_quantize_index_query_mxfp4,
+        supports_prefill_throwaway,
+    )
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.profiling import start_shape_capture, stop_shape_capture
+
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if not supports_prefill_throwaway(current_platform()):
+        pytest.skip("Kimi selective prefill requires SM100/103")
+    for key, value in {
+        "enable_prefill_throwaway": enabled,
+        "dsa_index_k_format": "mxfp4",
+        "indexer_logits_dtype": "bfloat16",
+    }.items():
+        monkeypatch.setitem(global_server_args_dict, key, value)
+    attention = _indexer_attention(index_topk=2048)
+    rows, page, topk = 8192, 64, 2048
+    ends = torch.arange(last_key - rows + 1, last_key + 1, dtype=torch.int32)
+    pages = (int(ends[-1]) + page - 1) // page
+    keys = torch.full((pages * page, 1, 128), -1.0, device="cuda", dtype=torch.bfloat16)
+    keys[:topk].fill_(1)
+    codes, scales = dsa_quantize_index_query_mxfp4(keys)
+    cache = torch.cat(
+        (codes.reshape(pages, -1), scales.view(torch.uint8).reshape(pages, -1)), 1
+    )
+    trace = tmp_path / "selection.json"
+    start_shape_capture()
+    try:
+        with dsa_prefill_workspaces(enabled=True):
+            selected, lengths = attention._select_prefill_topk_rows(
+                q=torch.ones(rows, 32, 128, device="cuda", dtype=torch.bfloat16),
+                weights=torch.ones(rows, 32, device="cuda", dtype=torch.bfloat16),
+                kv_workspace_slots=torch.arange(
+                    int(ends[-1]), device="cuda", dtype=torch.int64
+                ),
+                row_starts=torch.zeros_like(ends, device="cuda"),
+                row_ends=ends.cuda(),
+                candidate_lens_cpu=ends,
+                index_k_cache=cache.view(-1, 68),
+                page_size=page,
+                max_logits_bytes=2048 << 20,
+                topk=topk,
+                index_k_format="mxfp4",
+            )
+    finally:
+        stop_shape_capture(trace)
+    scorers = [
+        r["kernel_name"]
+        for r in json.loads(trace.read_text())
+        if r["mode"] == "dsa_prefill_topk"
+    ]
+    assert scorers == [
+        (
+            "flashinfer_throwaway_dsa_prefill_topk_mxfp4"
+            if selective
+            else "deep_gemm_dsa_prefill_topk_mxfp4"
+        )
+    ]
+    assert torch.all(lengths == topk)
+    assert torch.equal(
+        selected.sort(1).values, torch.arange(topk, device="cuda").expand(rows, -1)
+    )

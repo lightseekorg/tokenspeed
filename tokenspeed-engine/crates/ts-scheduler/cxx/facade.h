@@ -81,6 +81,8 @@ void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<Ca
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
                                                                bool allow_prefill, bool apply_prefill_watermark);
+rust::Vec<SharedL2OpView> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler);
+std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler);
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events);
 void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTickView> ticks,
                   rust::Slice<const StorageCancellationView> cancellations,
@@ -132,6 +134,7 @@ rust::Slice<const std::uint64_t> kv_event_hashes(const tokenspeed::KvEventBatch&
 rust::Slice<const std::int32_t> kv_event_tokens(const tokenspeed::KvEventBatch& batch);
 rust::Slice<const std::uint8_t> kv_event_media(const tokenspeed::KvEventBatch& batch);
 std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
+rust::Vec<std::int32_t> live_decode_state_pages(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler);
 bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler);
@@ -157,6 +160,7 @@ bool can_clear_l1_cache(const tokenspeed::Scheduler& scheduler);
 bool can_clear_cache(const tokenspeed::Scheduler& scheduler);
 std::int32_t max_single_request_tokens(const tokenspeed::Scheduler& scheduler);
 rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler);
+rust::Vec<SharedL2LookupView> start_provisional_shared_l2_lookups(tokenspeed::Scheduler& scheduler);
 rust::Vec<SharedL2ProxyBlockView> apply_shared_l2_answers(tokenspeed::Scheduler& scheduler, rust::Slice<const SharedL2AnswerView> answers);
 
 rust::Vec<ForwardBatchView> plan_forward_batches(const tokenspeed::ExecutionPlan& plan);

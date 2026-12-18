@@ -116,7 +116,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
               -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF
-            for target in tokenspeed_scheduler_full_cache_benchmark tokenspeed_scheduler_decode_rounds_benchmark; do
+            for target in tokenspeed_scheduler_full_cache_benchmark tokenspeed_scheduler_decode_rounds_benchmark tokenspeed_scheduler_host_stats_benchmark tokenspeed_scheduler_waiting_queue_benchmark tokenspeed_scheduler_aged_cache_benchmark; do
               # A base that predates a benchmark has no such target. Remove
               # the other revision's binary first: some Ninja versions report
               # an unknown target whose file exists as up to date.
@@ -163,7 +163,7 @@ jobs:
       - name: Install Valgrind
         run: |
           sudo apt-get update
-          sudo apt-get install -y valgrind
+          sudo apt-get install -y valgrind binutils
 
       - name: Download benchmarks
         uses: actions/download-artifact@v4
@@ -178,7 +178,7 @@ jobs:
           [ -d "$base" ] || base=""
           python3 test/ci_system/scheduler_perf_guard.py instructions \
             --candidate bench/candidate --base "$base" --output results \
-            --valgrind valgrind --callgrind-annotate callgrind_annotate
+            --valgrind valgrind --callgrind-annotate callgrind_annotate --nm nm
 
       - name: Publish summary
         if: always()

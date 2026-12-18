@@ -18,6 +18,7 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoEStage1,
     MegaMoEStage2,
     MegaMoETwoStageCommComputeKernel,
+    raw_lds_attrs,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
@@ -166,15 +167,16 @@ class MegaMoESolutionAdapter:
 
     def GetWorkspaceInfo(self, rank):
         W, C = self.Workspace, self.Config
+        # Heap offsets are 64-bit; the local area's helpers count from its start.
         return MegaMoEWorkspaceInfo(
-            W.XGpuBarrierRecordBytes(),
-            W.RankSymBufferBase(),
-            W.RankSymBufferSlotBytes(),
-            W.LocalOffsetBase(),
+            W.kXGpuBarrierRecordBytes,
+            W.kRankSymBufferBase,
+            W.kSlotStride,
+            W.kLocalOffsetBase,
             W.kLocalBytes,
-            W.InputTokensOffset(),
-            W.InputTokenTopKExpertIDOffset(),
-            W.InputTokenTopKExpertWeightOffset(),
+            W.kLocalOffsetBase + W.InputTokensOffset(),
+            W.kLocalOffsetBase + W.InputTokenTopKExpertIDOffset(),
+            W.kLocalOffsetBase + W.InputTokenTopKExpertWeightOffset(),
             C.kInputTokenBytes,
             C.kMaxTokensPerRank,
             C.kNumRanks,
@@ -241,6 +243,7 @@ class MegaMoESolutionAdapter:
                 stage1,
                 num_warps=stage1.kNumWarps,
                 enable_fp_fusion=False,
+                llvm_fn_attrs=raw_lds_attrs(stage1),
                 **Grid((C.kNumSMs,)),
             )
             Launch(MegaMoEStage2, (stage2.kStage2GridBlocks,))(
@@ -252,6 +255,7 @@ class MegaMoESolutionAdapter:
                 stage2,
                 num_warps=stage2.kNumWarps,
                 enable_fp_fusion=False,
+                llvm_fn_attrs=raw_lds_attrs(stage2),
                 **Grid((stage2.kStage2GridBlocks,)),
             )
             Launch(MegaMoECombine, (combine.kNumSMs,))(
@@ -273,8 +277,9 @@ def _MegaMoESolution(solution_id):
     """Return the adapter for a registered solution at its encoded token capacity.
 
     The registry holds solutions without a capacity. Returns None for an
-    unregistered solution or one that encodes no capacity; raises ValueError
-    when the capacity's workspace exceeds 32-bit offsets.
+    unregistered solution or one that encodes no capacity; raises
+    MegaMoEWorkspaceTooLarge when an area the capacity's workspace addresses
+    through one buffer resource reaches 2^32 bytes.
     """
     solution = FusedMoESolutionId.FromRepr(solution_id)
     registered = solution.WithMaxTokensPerRank(0).Repr() in _MegaMoESolutions()

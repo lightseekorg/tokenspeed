@@ -30,6 +30,11 @@ use crate::{
     value::Value,
 };
 
+/// A producer-owned Linux POSIX shared memory name has this prefix and 32
+/// random alphanumeric characters. A supporting engine takes a second link
+/// before relaying an Add, so sender cancellation can only remove its own name.
+pub const IMAGE_SHM_PREFIX: &str = "tsimg_v1_";
+
 /// The media kind of an item. Encoded as the Python enum's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modality {

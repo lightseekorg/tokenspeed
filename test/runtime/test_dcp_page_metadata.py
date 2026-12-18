@@ -485,28 +485,21 @@ def test_max_owned_index_pages_of_no_pages_is_zero():
         )
 
 
-def test_write_slots_are_reused_per_forward_and_slots(monkeypatch):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_write_slots_are_reused_per_forward_and_slots():
     """Every layer's write at the forward's slots reuses one resolution; other
     slots, rewritten slots and another placement resolve again, each with
     ``resolve_cache_slots``'s result. A graph capture resolves the forward's
     slots itself rather than reusing an eager resolution, and an eager write
     never reuses the capture's."""
-    from types import SimpleNamespace
-
     import tokenspeed.runtime.layers.attention.dcp.placement as placement_mod
+    from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
-    capturing = [False]
-    monkeypatch.setattr(
-        placement_mod, "current_platform", lambda: SimpleNamespace(is_amd=True)
-    )
-    monkeypatch.setattr(
-        placement_mod.torch.cuda, "is_current_stream_capturing", lambda: capturing[0]
-    )
     # Inside the capacity, so ranks and rewritten slots resolve differently.
     placement = CachePlacement(128, 33, (0, 1, 2, 3), 2)
-    # The forward's SparseTopKShare field.
-    share = SimpleNamespace(write_slots=[])
-    loc = torch.arange(200, 264, dtype=torch.int64) * 7
+    share = SparseTopKShare()
+    loc = torch.arange(200, 264, dtype=torch.int64, device="cuda") * 7
 
     first = placement_mod.resolve_write_slots(loc, placement, share)
     for view in (loc, loc[:64], loc.view(64)):
@@ -526,20 +519,31 @@ def test_write_slots_are_reused_per_forward_and_slots(monkeypatch):
     expected = resolve_cache_slots(loc, placement)
     assert torch.equal(result[0], expected[0]) and torch.equal(result[1], expected[1])
 
-    # SparseTopKShare.clear at the next forward's metadata build.
-    share.write_slots = []
+    share.clear()
     eager = placement_mod.resolve_write_slots(loc, placement, share)
-    capturing[0] = True
-    captured = placement_mod.resolve_write_slots(loc, placement, share)
+    fork = StreamFork(torch.cuda.Stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), fork.scope(enable=True):
+        captured = placement_mod.resolve_write_slots(loc, placement, share)
+        with fork.branch_after_main():
+            again = placement_mod.resolve_write_slots(loc[:], placement, share)
+            latent = tuple(t.clone() for t in again)
+        index = tuple(t.clone() for t in captured)
     assert captured[0] is not eager[0]
-    again = placement_mod.resolve_write_slots(loc, placement, share)
     assert again[0] is captured[0]
-    capturing[0] = False
     after = placement_mod.resolve_write_slots(loc, placement, share)
     assert after[0] is eager[0]
+    for _ in range(2):
+        share.clear()
+        loc.add_(128)
+        graph.replay()
+        expected = resolve_cache_slots(loc, placement)
+        for slots, mask in (latent, index):
+            assert torch.equal(slots, expected[0])
+            assert torch.equal(mask, expected[1])
 
     # Slots made under inference mode carry no version, so they are not kept.
-    share.write_slots = []
+    share.clear()
     with torch.inference_mode():
         inference_loc = loc.clone()
     for _ in range(2):

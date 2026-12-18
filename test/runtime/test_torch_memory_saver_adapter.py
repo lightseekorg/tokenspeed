@@ -125,7 +125,10 @@ def memory(monkeypatch, request):
     monkeypatch.setattr(
         adapter,
         "_buffer_memory_savers",
-        {"persistent_buffers": CpuMemorySaver(allocations)},
+        {
+            "persistent_buffers": CpuMemorySaver(allocations),
+            "kv_persistent_buffers": CpuMemorySaver(allocations),
+        },
         raising=False,
     )
     return saver
@@ -162,6 +165,30 @@ def test_multiple_preparations_finish_before_region_returns(memory):
         assert outputs == []
     saver.pause(tag="weights")
     assert [tensor.item() for tensor in outputs] == [3, 5, 7]
+
+
+def test_kv_persistent_region_isolates_from_discardable_and_survives_weights_sleep(
+    memory,
+):
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    kv_pool = adapter._buffer_memory_savers["kv_persistent_buffers"]
+    assert kv_pool is not memory
+    assert kv_pool is not adapter._buffer_memory_savers["persistent_buffers"]
+    with saver.region(tag="kv_cache", enable_cpu_backup=False):
+        discardable_kv = memory.allocate(13)
+    with saver.kv_persistent_region():
+        seq_table = kv_pool.allocate(42)
+    # Weights-only sleep leaves kv_persistent_region intact.
+    saver.pause(tag="weights")
+    assert seq_table.item() == 42
+    saver.resume(tag="weights")
+    assert seq_table.item() == 42
+    # Full/KV sleep discards primary discardable KV while backing up kv_persistent_region.
+    saver.pause(tag="kv_cache")
+    assert discardable_kv.item() == seq_table.item() == 0
+    saver.resume(tag="kv_cache")
+    assert discardable_kv.item() == 0
+    assert seq_table.item() == 42
 
 
 def test_failed_weight_load_does_not_initialize_communication(memory):
@@ -225,7 +252,9 @@ def test_enabled_npu_saver_reports_its_missing_optional_package(monkeypatch):
         "tokenspeed.runtime.utils.ascend_memory_saver_adapter",
         raising=False,
     )
-    with pytest.raises(ModuleNotFoundError, match="torch-npu-memory-saver"):
+    with pytest.raises(
+        ModuleNotFoundError, match="pip install tokenspeed-torch-memory-saver-npu"
+    ):
         adapter.TorchMemorySaverAdapter.create(enable=True, device="npu")
 
 
@@ -897,6 +926,74 @@ def _run_with_cuda_memory_saver(check, *, timeout=90):
         )
 
 
+@torch.inference_mode()
+def _check_native_tp_shared_tail_on_cuda():
+    from tokenspeed_kernel.ops.activation.triton import add3
+    from tokenspeed_kernel.ops.gemm import kimi3_latent_projection
+    from tokenspeed_kernel.ops.layernorm import rmsnorm
+
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("executor_inputs"):
+        weight = torch.randn(7168, 3584, device="cuda", dtype=torch.bfloat16) * 0.01
+        latent = torch.randn(59, 3584, device="cuda", dtype=torch.bfloat16)
+        norm_weight = torch.ones(3584, device="cuda", dtype=torch.bfloat16)
+        prefix = torch.randn(59, 7168, device="cuda", dtype=torch.bfloat16)
+        shared = torch.randn_like(prefix)
+    inputs = [
+        (value, value.data_ptr(), value.cpu())
+        for value in (weight, latent, norm_weight, prefix, shared)
+    ]
+    main, aux = torch.cuda.Stream(), torch.cuda.Stream()
+    fork = StreamFork(aux)
+
+    def tail(rows, *, overlap):
+        with fork.scope(enable=True, overlap=overlap):
+            with fork.branch_after_main():
+                # A one-device stand-in for RS's fresh output allocation.
+                reduced = shared[:rows].clone()
+            normalized = rmsnorm(latent[:rows], norm_weight, 1e-6)
+            projected = kimi3_latent_projection(normalized, weight)
+        return add3(prefix[:rows], projected, reduced)
+
+    main.wait_stream(torch.cuda.current_stream())
+
+    def capture_and_check():
+        with torch.cuda.stream(main):
+            for rows in (57, 59):
+                expected = tail(rows, overlap=False).cpu()
+                graph = torch.cuda.CUDAGraph()
+                with saver.cuda_graph(graph, pool=None, stream=main, tag="cuda_graph"):
+                    output = tail(rows, overlap=True)
+                graph.replay()
+                torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+                torch.cuda.synchronize()
+                graph.reset()
+
+    for _ in range(3):
+        capture_and_check()
+        # DeviceHandle retires graphs before releasing native TP communication.
+        torch._C._cuda_clearCublasWorkspaces()
+        saver.pause()
+        torch.cuda.empty_cache()
+        ordinary_bytes = _ordinary_cuda_bytes()
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume()
+        for value, pointer, reference in inputs:
+            assert value.data_ptr() == pointer
+            torch.testing.assert_close(value.cpu(), reference, rtol=0, atol=0)
+    capture_and_check()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA VMM",
+)
+def test_native_tp_shared_tail_survives_repeated_memory_release():
+    _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
+
+
 def _check_retained_gdn_on_cuda():
     from test.runtime.test_gdn_deferred_state import case, conv, fold, refresh, run
 
@@ -1211,6 +1308,30 @@ def test_v41_prefill_graph_inputs_survive_sleep_and_growth():
 )
 def test_prefill_count_weights_survive_release_and_resume():
     _run_with_cuda_memory_saver(_check_prefill_count_weights_on_cuda)
+
+
+@torch.inference_mode()
+def _check_k31_qkv_gate_indexer_on_cuda():
+    from test.runtime.test_kimi_k31 import _indexer_attention
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        attention = _indexer_attention(index_topk=2048)
+        attention.prepare_indexer_projections()
+        packed = attention.qkv_gate_indexer_weight
+        for part in attention.input_projection_parts():
+            part.normal_()
+        attention.prepare_indexer_projections()
+    expected = torch.cat([p.cpu() for p in attention.input_projection_parts()])
+    _check_weights_release_and_resume(saver, [(packed, packed.data_ptr(), expected)])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_k31_qkv_gate_indexer_survives_reload_and_memory_release():
+    _run_with_cuda_memory_saver(_check_k31_qkv_gate_indexer_on_cuda)
 
 
 @torch.inference_mode()
@@ -2107,7 +2228,15 @@ def _check_megamoe_buffers_on_cuda():
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-                output = experts(x, routing, rows, rows, routing_staged=False)
+                prepared = experts.prepare_mega_moe_inputs(x, ids, scores, rows)
+                output = experts(
+                    x,
+                    routing,
+                    rows,
+                    rows,
+                    routing_prepared=prepared,
+                    routing_staged=False,
+                )
             graph.replay()
             torch.cuda.synchronize()
             for _ in range(2):
@@ -2737,19 +2866,29 @@ def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_ki
         )
 
 
-def _check_sonic_dspark_sampled_drafting_on_cuda():
-    """Check Sonic + DSpark sampled workspace and pools release/resume cleanly."""
+def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
+    """Bind a sampled V4.1 DSpark drafter to a fixed-width verifier.
+
+    The runtime state, input buffers, verifier and drafter workspace are all
+    allocated in the ``runtime_states`` region, as ``ModelExecutor`` does.
+
+    Args:
+        saver: The enabled memory-saver adapter.
+        make_sampler: Builds the verifier from its ``SamplingBackendConfig``.
+        sampling_stream: The verifier's random stream.
+
+    Returns:
+        ``(states, sampler, workspace)``: the runtime state owning
+        ``draft_probs``, the verifier, and the drafter's bound workspace.
+    """
     from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
         DeepseekV41DSpark,
     )
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
     vocab, pool, width, max_bs, rank = 1024, 6, 5, 4, 8
-    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-
     with saver.named_region("runtime_states"):
         states = RuntimeStates(
             req_pool_size=pool,
@@ -2765,11 +2904,11 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
             state_write_padding_pool_index=pool,
             device="cuda",
         )
-        sampler = SonicSamplingBackend(
+        sampler = make_sampler(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
                 enable_speculative_sampling=True,
-                sampling_stream="batch",
+                sampling_stream=sampling_stream,
                 logprob_order="torch",
                 enable_packed_verify=False,
                 max_bs=max_bs,
@@ -2797,23 +2936,15 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
             )
         )
         drafter.bind_sampling_backend(sampler)
+    assert drafter._sampled_workspace is not None
+    return states, sampler, drafter._sampled_workspace
 
-    ws = drafter._sampled_workspace
-    assert ws is not None
-    assert sampler._proposal_top_k is not None
-    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
-    sampler._proposal_top_k[2] = 64
-    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
-    retained = [
-        states.draft_probs,
-        sampler._proposal_top_k,
-        sampler.state.temperature,
-        ws.kernel_ws.markov_embed,
-        ws.kernel_ws.probs,
-        ws.kernel_ws.partial_max,
-        ws.kernel_ws.top_ks,
-        ws.topk_topp_ws,
-    ]
+
+def _assert_weights_release_keeps(saver, retained: list[torch.Tensor]) -> None:
+    """Three ``weights`` release/resume cycles keep addresses and contents.
+
+    After each release the ordinary allocator pool holds zero bytes.
+    """
     snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for _ in range(3):
         torch.cuda.synchronize()
@@ -2833,21 +2964,95 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 
 
+def _check_sonic_dspark_sampled_drafting_on_cuda():
+    """Check Sonic + DSpark sampled workspace and pools survive release."""
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    states, sampler, ws = _bind_sampled_dspark_drafter(
+        saver, SonicSamplingBackend, sampling_stream="batch"
+    )
+    vocab = states.draft_probs.shape[-1]
+    assert sampler._proposal_top_k is not None
+    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
+    sampler._proposal_top_k[2] = 64
+    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    _assert_weights_release_keeps(
+        saver,
+        [
+            states.draft_probs,
+            sampler._proposal_top_k,
+            sampler.state.temperature,
+            ws.kernel_ws.markov_embed,
+            ws.kernel_ws.probs,
+            ws.kernel_ws.partial_max,
+            ws.kernel_ws.top_ks,
+            ws.topk_topp_ws,
+        ],
+    )
+
+
+def _check_flashinfer_block_dspark_sampled_drafting_on_cuda():
+    """Check flashinfer block verification + DSpark workspace release/resume."""
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    global_server_args_dict.update(speculative_rejection_sample_method="block")
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    states, sampler, ws = _bind_sampled_dspark_drafter(
+        saver, FlashInferSamplingBackend, sampling_stream="per-request"
+    )
+    vocab = states.draft_probs.shape[-1]
+    pools = sampler.speculative_sampling_pools()
+    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
+    pools.top_k[2] = 64
+    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    _assert_weights_release_keeps(
+        saver,
+        [
+            states.draft_probs,
+            pools.temperature,
+            pools.top_k,
+            pools.top_p,
+            pools.seed,
+            ws.kernel_ws.markov_embed,
+            ws.kernel_ws.probs,
+            ws.kernel_ws.partial_max,
+            ws.kernel_ws.top_ks,
+            ws.topk_topp_ws,
+        ],
+    )
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-def test_sonic_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes():
+@pytest.mark.parametrize(
+    "check",
+    [
+        "_check_sonic_dspark_sampled_drafting_on_cuda",
+        "_check_flashinfer_block_dspark_sampled_drafting_on_cuda",
+    ],
+)
+def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes(
+    check,
+):
+    """A fixed-width verifier's bound DSpark workspace survives weight sleep.
+
+    Each check runs in a memory-saver subprocess: Sonic token-wise and
+    flashinfer block verification bind the drafter, then three release/resume
+    cycles leave zero ordinary allocator bytes and keep addresses and data.
+    """
     memory_saver = pytest.importorskip("torch_memory_saver")
+    command = (
+        f"from test.runtime.test_torch_memory_saver_adapter import {check}; {check}()"
+    )
     with memory_saver.configure_subprocess():
         subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from test.runtime.test_torch_memory_saver_adapter import "
-                "_check_sonic_dspark_sampled_drafting_on_cuda; "
-                "_check_sonic_dspark_sampled_drafting_on_cuda()",
-            ],
+            [sys.executable, "-c", command],
             cwd=Path(__file__).resolve().parents[2],
             check=True,
             timeout=90,
@@ -3285,3 +3490,161 @@ def _check_cublaslt_projection_on_cuda():
 def test_tuned_projection_survives_repeated_memory_release(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_CUBLASLT_TUNED", "1")
     _run_with_cuda_memory_saver(_check_cublaslt_projection_on_cuda)
+
+
+def _check_kimi_throwaway_format_on_cuda(index_format):
+    import os
+
+    from tokenspeed_kernel.ops.attention.dsa import (
+        current_dsa_prefill_workspaces,
+        dsa_prefill_topk,
+        dsa_prefill_workspaces,
+    )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup, set_autotune_max_num_tokens
+
+    from tokenspeed.runtime.execution.workspace import WorkspacePool
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    global_server_args_dict["enable_memory_saver"] = True
+    pool = WorkspacePool("cuda", initial_nbytes=256 << 20)
+    pool.freeze()
+    scratch = (pool, torch.cuda.current_stream())
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    mxfp4 = index_format == "mxfp4"
+    width = 64 if mxfp4 else 128
+    for rows, keys in (
+        (128, 4096),
+        (257, 8192),
+        (1024, 131072),
+        (1024, 262144),
+        (1024, 524288),
+        (16384, 131072),
+        (24576, 1048576),
+    ):
+        with saver.named_region("runtime_states"):
+            q = torch.zeros(
+                (rows, 32, width),
+                dtype=torch.uint8 if mxfp4 else torch.bfloat16,
+                device="cuda",
+            )
+            qs = (
+                torch.full((rows, 32), 0x7F7F7F7F, dtype=torch.int32, device="cuda")
+                if mxfp4
+                else None
+            )
+            weights = torch.ones((rows, 32), device="cuda")
+            slots = torch.arange(keys, dtype=torch.int64, device="cuda")
+            plane = torch.zeros(
+                (keys // 64, 64 * (width + 4)), dtype=torch.uint8, device="cuda"
+            )
+            plane[:, 64 * width :].fill_(127)
+            starts = torch.arange(rows, dtype=torch.int32, device="cuda")
+            ends = starts + 2048
+            out = torch.empty((rows, 2048), dtype=torch.int32, device="cuda")
+            lens = torch.empty_like(starts)
+
+        def score(count):
+            dsa_prefill_topk(
+                q[:count],
+                weights[:count],
+                slots,
+                starts[:count],
+                ends[:count],
+                topk=2048,
+                logits_dtype=torch.bfloat16 if mxfp4 else torch.float32,
+                q_scales=None if qs is None else qs[:count],
+                index_k_format=index_format,
+                softmax_scale=1.0,
+                batch_invariant=False,
+                index_k_cache=plane.view(-1, width + 4),
+                page_size=64,
+                solution="flashinfer_throwaway",
+                slot_order="selection",
+                override=(
+                    "flashinfer_throwaway_dsa_prefill_topk_mxfp4"
+                    if mxfp4
+                    else "flashinfer_throwaway_dsa_prefill_topk"
+                ),
+                out=out[:count],
+                lens_out=lens[:count],
+            )
+
+        expected = torch.arange(2048, dtype=torch.int32).expand(rows, -1)
+        set_autotune_max_num_tokens(rows)
+        # Grow from the warmed small tile into the long-context arena at runtime.
+        with kernel_warmup(enabled=rows <= 257):
+            with dsa_prefill_workspaces(enabled=True, scratch=scratch):
+                if rows == 257:
+                    score(127)
+                score(rows)
+                pool.allocate(((1 << 20,), torch.int32))[0].fill_(17)
+                score(rows)
+                stream = torch.cuda.current_stream()
+                owner = current_dsa_prefill_workspaces()[(q.device, stream.cuda_stream)]
+                assert (owner.padding is None) == (rows != 257)
+                assert owner.candidate_workspace.pool is pool
+                assert (
+                    owner.plan._candidate_arena.data_ptr()
+                    == owner.candidate_workspace.pointer
+                )
+                use_prims = (
+                    os.environ.get("TOKENSPEED_THROWAWAY_PRIMSTS") == "1"
+                    and rows >= 1024
+                    and (
+                        keys == 131072 or keys > 262144
+                        if mxfp4
+                        else 65536 <= keys <= 262144
+                    )
+                )
+                assert owner.plan.resolved_backend == (
+                    "primsts" if use_prims else "cutedsl"
+                )
+                del owner
+        saved = [(t, t.data_ptr(), t.cpu()) for t in (q, weights, plane, out, lens)]
+        if qs is not None:
+            saved.append((qs, qs.data_ptr(), qs.cpu()))
+        for _ in range(2):
+            _assert_sleep_cycle_zero_ordinary_bytes(saver, saved)
+            out.fill_(-2)
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            with dsa_prefill_workspaces(enabled=True, scratch=scratch):
+                if rows == 257:
+                    score(127)
+                score(rows)
+                pool.allocate(((1 << 20,), torch.int32))[0].fill_(17)
+                score(rows)
+            if rows >= 16384:
+                # With a 512 MiB logits budget the last two dense
+                # chunks overlap. Even the smaller of our two cases
+                # holds at least 1,016 MiB of logits during that call.
+                peak = torch.cuda.max_memory_allocated() - before
+                assert peak <= 1016 << 20
+            torch.testing.assert_close(
+                out.cpu().sort(1).values, expected, rtol=0, atol=0
+            )
+            assert (lens.cpu() == 2048).all()
+
+
+def _check_kimi_throwaway_prefill_on_cuda():
+    _check_kimi_throwaway_format_on_cuda("fp8_scaled")
+
+
+def _check_kimi_mxfp4_throwaway_prefill_on_cuda():
+    _check_kimi_throwaway_format_on_cuda("mxfp4")
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        _check_kimi_throwaway_prefill_on_cuda,
+        _check_kimi_mxfp4_throwaway_prefill_on_cuda,
+    ],
+)
+def test_kimi_throwaway_prefill_survives_sleep_and_growth(check):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
+        (10, 0),
+        (10, 3),
+    }:
+        pytest.skip("requires Blackwell selective MQA and CUDA VMM")
+    _run_with_cuda_memory_saver(check, timeout=300)

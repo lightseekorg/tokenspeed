@@ -113,25 +113,6 @@ std::vector<std::int32_t> RealPages(const std::vector<std::vector<std::int32_t>>
     return out;
 }
 
-void ExpectDecodeWorkingState(const Scheduler& scheduler, const ForwardBatch& batch, std::int32_t computed_tokens,
-                              std::int32_t prefix_granularity, std::int32_t usable_blocks) {
-    ASSERT_EQ(batch.request_ids, std::vector<std::string>{"parent"});
-    const auto state = batch.BlockTables().at("state").at(0);
-    const std::int32_t input_slot = (computed_tokens - 1) / prefix_granularity;
-    ASSERT_GT(state.size(), static_cast<std::size_t>(input_slot));
-    for (std::int32_t slot = 0; slot < input_slot; ++slot) {
-        EXPECT_EQ(state[slot], 0) << "expired state at the exact accepted frontier: " << slot;
-    }
-    EXPECT_GT(state[input_slot], 0) << "the next forward still needs its input state";
-    const auto full_row = batch.BlockTables().at("full").at(0);
-    for (const std::int32_t page : full_row) {
-        EXPECT_GT(page, 0) << "full-history pages never expire";
-    }
-    // These prompts are shorter than P, so there is no retained prefill
-    // state. Once its table reference expires, a working state frees outright.
-    EXPECT_EQ(usable_blocks - scheduler.EmptyLcmBlocks(), scheduler.ActiveLcmBlocks());
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -6223,7 +6204,7 @@ TEST(SwaWindowBoundary, DecodeStepKeepsOldestInWindowPageAtPageBoundary) {
     for (const CacheBlockRef& block : tables[0].Blocks()) {
         EXPECT_TRUE(block);
     }
-    FreeRequest(coordinator, tables);
+    coordinator.Free(tables);
 }
 
 // ---------------------------------------------------------------------------

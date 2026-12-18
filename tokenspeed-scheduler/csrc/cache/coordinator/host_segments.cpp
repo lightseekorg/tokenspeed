@@ -69,7 +69,7 @@ public:
                 sink_span_tokens_ = std::max(sink_span_tokens_, static_cast<std::int64_t>(sink_blocks) *
                                                                     store_.Geometry()[i].BlockGranularity());
             }
-            if (!store_.GroupIsReplayable(i) && !store_.GroupIsState(i) &&
+            if (!store_.GroupIsReplayable(static_cast<std::int32_t>(i)) && !store_.GroupIsState(i) &&
                 !store_.Groups()[i].Matcher().IsPrefixClosed()) {
                 lookback_tokens_ = std::max(
                     lookback_tokens_, static_cast<std::int64_t>(store_.Groups()[i].Matcher().BoundaryLookbackBlocks()) *
@@ -960,7 +960,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         const bool no_device_checkpoint = node.checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] == 0;
         const bool dead = (node.tail_tokens > 0 && !store_.Boundaries().Tails().Contains(node.hash)) ||
                           (no_device_checkpoint &&
-                           ((num_checkpoint_entries > 0 && num_checkpoint_entries < store_.NumStateGroups()) ||
+                           ((num_checkpoint_entries > 0 &&
+                             num_checkpoint_entries < static_cast<std::size_t>(store_.NumStateGroups())) ||
                             (store_.NumStateGroups() > 0 && num_remaining_host_checkpoint_boundaries(node) == 0)));
         const BoundaryTree::Node* page = node.tail_tokens > 0 ? node.parent : &node;
         const std::int32_t num_deeper_device_checkpoint_boundaries =

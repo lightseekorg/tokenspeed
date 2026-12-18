@@ -15,9 +15,17 @@ import {
 // Without it, the builder offers every recipe and links to its page.
 const props = defineProps<{ models?: string[] }>();
 
+// Alphabetical, ignoring case and comparing numbers by value (20b before 120b).
+const byName = (a: string, b: string) =>
+  a.localeCompare(b, "en", { numeric: true, sensitivity: "base" });
+
+// A page lists its models in its own order; the full builder leaves out
+// page-only models and sorts the rest by family and then by name.
 const shown: Recipe[] = props.models
   ? props.models.map((id) => recipes.find((r) => r.id === id)!)
-  : recipes;
+  : recipes
+      .filter((r) => !r.pageOnly)
+      .sort((a, b) => byName(a.family, b.family) || byName(a.name, b.name));
 
 const families = [...new Set(shown.map((recipe) => recipe.family))].map((family) => ({
   family,
@@ -41,7 +49,15 @@ const configs = computed<Variant[]>(() => variantsOn(recipe.value, state.platfor
 const variant = computed<Variant>(
   () => configs.value.find((v) => v.id === state.variant) ?? configs.value[0]
 );
-const platform = computed(() => platforms.find((p) => p.id === state.platform)!);
+const platform = computed<{ covers: string; layout?: string; tray?: string; node?: string }>(
+  () => platforms.find((p) => p.id === state.platform)!
+);
+
+// Names the selected platform's tray or node, as in "2 GB200 trays × 4 GPUs".
+const topologyLabel = (v: Variant) =>
+  v.topology
+    .replace("{tray}", platform.value.tray ?? "")
+    .replace("{node}", platform.value.node ?? "");
 
 function optionValue(option: Option): string {
   return state.values[option.id] ?? option.default;
@@ -78,6 +94,7 @@ const plan = computed(() => {
   const setup = [...(v.setup ?? [])];
   const notes = [...(v.notes ?? [])];
   let model = v.model;
+  let command: string | undefined;
 
   for (const option of visibleOptions.value) {
     const effect = effectOf(option);
@@ -97,6 +114,7 @@ const plan = computed(() => {
     env.push(...(effect.env ?? []));
     setup.push(...(effect.setup ?? []));
     if (effect.model) model = effect.model;
+    if (effect.command) command = effect.command;
     if (effect.note) notes.push(effect.note);
   }
 
@@ -110,7 +128,7 @@ const plan = computed(() => {
   const lines = [head, ...(v.modelFlag ? [`--model ${model}`] : []), ...args];
   return {
     setup: setup.join("\n"),
-    command: lines.join(" \\\n  "),
+    command: command ?? lines.join(" \\\n  "),
     verify: v.verify,
     notes
   };
@@ -149,12 +167,14 @@ function selectRecipe(id: string) {
   state.variant = variantsOn(next, state.platform)[0].id;
 }
 
-// Unavailable hardware stays focusable so its state is announced; ignore it.
+// Hardware with a command for the selected model; the rest is not offered.
+const availablePlatforms = computed(() =>
+  platforms.filter((p) => variantsOn(recipe.value, p.id).length)
+);
+
 function selectPlatform(id: Platform) {
-  const available = variantsOn(recipe.value, id);
-  if (!available.length) return;
   state.platform = id;
-  state.variant = available[0].id;
+  state.variant = variantsOn(recipe.value, id)[0].id;
 }
 
 function selectVariant(id: string) {
@@ -258,21 +278,18 @@ watch(
       <div>
         <div class="rb-choices">
           <button
-            v-for="p in platforms"
+            v-for="p in availablePlatforms"
             :key="p.id"
             type="button"
             class="rb-choice rb-stacked"
-            :aria-disabled="variantsOn(recipe, p.id).length === 0"
             :aria-pressed="p.id === state.platform"
             @click="selectPlatform(p.id)"
           >
             <span>{{ p.label }}</span>
-            <span class="rb-sub">
-              {{ variantsOn(recipe, p.id).length ? p.vendor : "No command yet" }}
-            </span>
+            <span class="rb-sub">{{ p.vendor }}</span>
           </button>
         </div>
-        <p class="rb-help">Applies to {{ platform.covers }}.</p>
+        <p class="rb-help">Applies to {{ platform.covers }}. {{ platform.layout }}</p>
       </div>
     </div>
 
@@ -287,7 +304,7 @@ watch(
           :aria-pressed="v.id === variant.id"
           @click="selectVariant(v.id)"
         >
-          <span>{{ v.topology }}</span>
+          <span>{{ topologyLabel(v) }}</span>
           <span class="rb-sub">{{ v.weights }}</span>
         </button>
       </div>
@@ -373,7 +390,7 @@ watch(
 .rb {
   margin: 24px 0;
   border: 1px solid var(--ts-border);
-  border-radius: 8px;
+  border-radius: 6px;
   overflow: hidden;
 }
 
@@ -416,20 +433,24 @@ watch(
   gap: 6px;
 }
 
+/* Primer secondary button; the selected choice uses the accent colors. */
 .rb-choice {
+  min-height: 32px;
   padding: 5px 12px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
-  background: var(--ts-surface-muted);
-  color: var(--ts-text);
+  background: var(--ts-control-bg);
+  box-shadow: var(--ts-control-shadow);
+  color: var(--ts-control-fg);
   font-size: 14px;
+  font-weight: 500;
   line-height: 20px;
   text-align: left;
   cursor: pointer;
 }
 
-.rb-choice:hover:not([aria-disabled="true"]) {
-  background: var(--ts-surface-hover);
+.rb-choice:hover {
+  background: var(--ts-control-bg-hover);
 }
 
 .rb-choice:focus-visible,
@@ -438,17 +459,10 @@ watch(
   outline-offset: 2px;
 }
 
-.rb-choice[aria-disabled="true"] {
-  border-style: dashed;
-  background: transparent;
-  color: var(--ts-secondary);
-  cursor: not-allowed;
-}
-
 .rb-choice[aria-pressed="true"] {
-  border-color: var(--ts-link);
-  background: var(--ts-bg);
-  box-shadow: inset 0 0 0 1px var(--ts-link);
+  border-color: var(--ts-accent-emphasis);
+  background: var(--ts-accent-muted);
+  box-shadow: none;
 }
 
 .rb-stacked {
@@ -458,6 +472,8 @@ watch(
 
 .rb-sub {
   font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
   color: var(--ts-secondary);
 }
 
@@ -477,9 +493,9 @@ watch(
 }
 
 .rb-help {
-  margin: 6px 0 0;
-  font-size: 13px;
-  line-height: 20px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--ts-secondary);
 }
 
@@ -496,29 +512,32 @@ watch(
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 6px;
-  font-size: 13px;
+  margin-bottom: 8px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ts-secondary);
 }
 
 .rb-copy {
-  padding: 2px 10px;
+  height: 28px;
+  padding: 0 8px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
-  background: var(--ts-bg);
-  color: var(--ts-text);
+  background: var(--ts-control-bg);
+  box-shadow: var(--ts-control-shadow);
+  color: var(--ts-control-fg);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .rb-copy:hover {
-  background: var(--ts-surface-hover);
+  background: var(--ts-control-bg-hover);
 }
 
 .rb-block pre {
   margin: 0;
-  padding: 12px 14px;
+  padding: 16px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
   background: var(--ts-bg);
@@ -527,8 +546,8 @@ watch(
 
 .rb-block code {
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 13.6px;
+  line-height: 1.45;
   color: var(--ts-text);
   background: none;
   padding: 0;
@@ -543,7 +562,7 @@ watch(
 .rb-notes {
   margin: 12px 0 0;
   padding-left: 20px;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 20px;
   color: var(--ts-secondary);
 }

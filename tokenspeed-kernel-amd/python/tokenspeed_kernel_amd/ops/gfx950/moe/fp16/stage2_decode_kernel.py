@@ -35,7 +35,7 @@ A final cast writes bf16 ``out``. The GEMM is double-buffered (a small decode
 win at M<=4). Selects the atomic vs reduce stage-2 path by token_num.
 
 fp32 accumulator (not bf16 atomics) keeps the topk sum accurate and lowers to
-plain ``global_atomic_add_f32``.
+plain ``buffer_atomic_add_f32``.
 """
 
 from __future__ import annotations
@@ -183,7 +183,13 @@ def gluon_bf16_moe_stage2_atomic_kernel(
     c_val = acc * moe_weight[:, None]
     o_offs = (token_c[:, None] * stride_ot + offs_cn[None, :] * stride_on).to(gl.int32)
     o_mask = (token_c[:, None] < num_tokens) & (offs_cn[None, :] < N)
-    gl.amd.cdna4.buffer_atomic_add(o_ptr, o_offs, c_val, mask=o_mask)
+    gl.amd.cdna4.buffer.atomic_add(
+        gl.amd.cdna4.buffer.make_buffer_descriptor(o_ptr, 0x7FFFFFFE),
+        o_offs,
+        c_val,
+        mask=o_mask,
+        sem="acq_rel",
+    )
 
 
 def invoke_stage2_decode(

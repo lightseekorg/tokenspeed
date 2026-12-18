@@ -92,7 +92,12 @@ def _regular_mm(a, a_scales, b, b_scales):
     m, k = a.shape
     n = b.shape[0]
     counters = torch.zeros(
-        max(gluon_mm_mxfp8_decode_num_counters_gfx950(m, n, k, fp32_scales=False), 1),
+        max(
+            gluon_mm_mxfp8_decode_num_counters_gfx950(
+                m, n, k, fp32_scales=False, preshuffled=False
+            ),
+            1,
+        ),
         dtype=torch.int32,
         device="cuda",
     )
@@ -106,6 +111,7 @@ def _regular_mm(a, a_scales, b, b_scales):
         block_size=[1, 32],
         counters=counters,
         out=None,
+        B_preshuffled=None,
     )
 
 

@@ -78,6 +78,7 @@ global_server_args_dict: dict = {
     "dsa_slot_order": ServerArgs.dsa_slot_order,
     "dsa_index_k_format": ServerArgs.dsa_index_k_format,
     "indexer_logits_dtype": ServerArgs.indexer_logits_dtype,
+    "enable_prefill_throwaway": ServerArgs.enable_prefill_throwaway,
     "tp_batch_invariant": ServerArgs.tp_batch_invariant,
     "head_tp_exchange_max_rows": ServerArgs.head_tp_exchange_max_rows,
     "low_latency_max_num_tokens_per_gpu": ServerArgs.low_latency_max_num_tokens_per_gpu,
@@ -169,6 +170,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "dsa_slot_order": server_args.dsa_slot_order,
             "dsa_index_k_format": server_args.dsa_index_k_format,
             "indexer_logits_dtype": server_args.indexer_logits_dtype,
+            "enable_prefill_throwaway": server_args.enable_prefill_throwaway,
             "tp_batch_invariant": server_args.tp_batch_invariant,
             "head_tp_exchange_max_rows": server_args.head_tp_exchange_max_rows,
             "low_latency_max_num_tokens_per_gpu": server_args.low_latency_max_num_tokens_per_gpu,
@@ -330,7 +332,8 @@ class Envs:
     # PLE embedding lookup
     TOKENSPEED_PLE_HOST_CACHE_SLOTS = EnvInt(524288)
 
-    # Model download
+    # Model loading
+    TOKENSPEED_PREFETCH_RUN_DIR = EnvStr(None)
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
 
     # Test and debug
@@ -443,9 +446,6 @@ class Envs:
     # fails at startup instead of silently turning the simulation off.
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
-    TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
     # Qwen cache

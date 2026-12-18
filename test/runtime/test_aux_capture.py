@@ -57,11 +57,13 @@ from tokenspeed.runtime.models.glm5 import (  # noqa: E402
 from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.llama import LlamaForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.longcat_flash import (  # noqa: E402
+    LongcatFlashForCausalLM,
     _RuntimeLongcatDecoderLayer,
     _RuntimeLongcatModel,
 )
 from tokenspeed.runtime.models.muse_spark import (  # noqa: E402
     MuseSparkForConditionalGeneration,
+    MuseSparkModel,
 )
 from tokenspeed.runtime.models.nemotron_h import NemotronHForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.qwen3 import Qwen3ForCausalLM  # noqa: E402
@@ -90,8 +92,6 @@ class _DeferredReduceLayer:
             final_norm=lambda hidden, residual, ctx, norm: (hidden, None),
         )
         self.comm_manager = comm
-        self.branch_comm = [comm, comm]
-        self.final_norm_comm = comm
         self.input_stream: torch.Tensor | None = None
 
     def __call__(self, positions, hidden_states, ctx, residual, aux_hidden_states=None):
@@ -134,6 +134,46 @@ def test_aux_capture_is_the_reduced_layer_input(model_cls):
         torch.testing.assert_close(got, layer.input_stream, rtol=0, atol=0)
 
 
+class _RecordingSink:
+    """A DFLASH capture sink that keeps what the target hands it."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[int, torch.Tensor]] = []
+
+    def on_target_capture(self, capture_idx: int, hidden: torch.Tensor) -> None:
+        self.seen.append((capture_idx, hidden.clone()))
+
+
+@pytest.mark.parametrize(
+    "model_cls", [Qwen3_5ForCausalLM, DeepseekV3Model, _RuntimeLongcatModel]
+)
+def test_an_armed_sink_receives_each_tap_in_concat_order(model_cls):
+    layers = [_DeferredReduceLayer() for _ in range(4)]
+    model = SimpleNamespace(
+        layers=layers,
+        layers_to_capture=[1, 3],
+        _dflash_capture_idx_map={1: 0, 3: 1},
+        norm=None,
+    )
+    sink = _RecordingSink()
+    ctx = SimpleNamespace(
+        target_capture_sink=sink,
+        forward_mode=SimpleNamespace(is_idle=lambda: False),
+    )
+
+    _, aux = model_cls.forward(
+        model,
+        torch.zeros(3, dtype=torch.long),
+        None,
+        ctx,
+        input_embeds=torch.randn(3, 8),
+    )
+
+    assert [capture_idx for capture_idx, _ in sink.seen] == [0, 1]
+    for (_, seen), tap in zip(sink.seen, aux):
+        torch.testing.assert_close(seen, tap, rtol=0, atol=0)
+
+
 class _PassThroughLastLayer:
     """Keep rows unchanged through the last layer and its final norm."""
 
@@ -145,14 +185,15 @@ class _PassThroughLastLayer:
         return hidden_states, hidden_states
 
 
-@pytest.mark.parametrize(
+_PEER_ROWS = torch.full((2, 8), 7.0)
+_LAST_LAYER_LAYOUTS = pytest.mark.parametrize(
     "layer_id, prev_is_moe, is_moe",
     [(3, False, True), (3, True, False), (3, True, True), (0, False, True)],
 )
-def test_final_tap_gathers_where_the_last_layer_scattered(
-    monkeypatch, layer_id, prev_is_moe, is_moe
-):
-    # Attention TP 2 x DP 2: dense TP 2 all-reduces, MoE EP 4 scatters rows.
+
+
+def _last_layer_comm(monkeypatch, layer_id, prev_is_moe, is_moe):
+    """Attention TP 2 x DP 2: dense TP 2 all-reduces, MoE EP 4 scatters rows."""
     mapping = Mapping(
         rank=0,
         world_size=4,
@@ -165,18 +206,10 @@ def test_final_tap_gathers_where_the_last_layer_scattered(
     comm = CommManager(
         mapping, layer_id, is_moe, prev_is_moe, False, query_sharded=False
     )
-    peer_rows = torch.full((2, 8), 7.0)
     monkeypatch.setattr(
         comm_manager,
         "token_all_gather",
-        lambda rows, group, scattered_num_tokens: torch.cat([rows, peer_rows]),
-    )
-    model = SimpleNamespace(
-        layers=[_PassThroughLastLayer(comm)],
-        layers_to_capture=[2],
-        _dflash_capture_idx_map={},
-        norm=None,
-        config=SimpleNamespace(hidden_size=8),
+        lambda rows, group, scattered_num_tokens: torch.cat([rows, _PEER_ROWS]),
     )
     ctx = ForwardContext(
         attn_backend=None,
@@ -188,6 +221,21 @@ def test_final_tap_gathers_where_the_last_layer_scattered(
         output_layout=None,
         global_num_tokens=[4, 4, 4, 4],
     )
+    return comm, ctx
+
+
+@_LAST_LAYER_LAYOUTS
+def test_final_tap_gathers_where_the_last_layer_scattered(
+    monkeypatch, layer_id, prev_is_moe, is_moe
+):
+    comm, ctx = _last_layer_comm(monkeypatch, layer_id, prev_is_moe, is_moe)
+    model = SimpleNamespace(
+        layers=[_PassThroughLastLayer(comm)],
+        layers_to_capture=[2],
+        _dflash_capture_idx_map={},
+        norm=None,
+        config=SimpleNamespace(hidden_size=8),
+    )
     x = torch.randn(2, 8)
 
     _, aux = BaseTransformerModel.forward(
@@ -195,7 +243,25 @@ def test_final_tap_gathers_where_the_last_layer_scattered(
     )
 
     # The last layer's own MLP layout decides, not the previous layer's.
-    expected = torch.cat([x, peer_rows]) if is_moe else x
+    expected = torch.cat([x, _PEER_ROWS]) if is_moe else x
+    torch.testing.assert_close(aux[0], expected, rtol=0, atol=0)
+
+
+@_LAST_LAYER_LAYOUTS
+def test_muse_final_tap_gathers_where_the_last_layer_scattered(
+    monkeypatch, layer_id, prev_is_moe, is_moe
+):
+    comm, ctx = _last_layer_comm(monkeypatch, layer_id, prev_is_moe, is_moe)
+    model = SimpleNamespace(
+        layers=[SimpleNamespace(comm_manager=comm)],
+        embed_tokens=SimpleNamespace(weight=torch.empty(0)),
+    )
+    x = torch.randn(2, 8)
+    aux = []
+
+    MuseSparkModel._capture(model, len(model.layers) + 1, x, None, aux, ctx)
+
+    expected = torch.cat([x, _PEER_ROWS]) if is_moe else x
     torch.testing.assert_close(aux[0], expected, rtol=0, atol=0)
 
 
@@ -487,6 +553,7 @@ def test_capture_is_refused_where_forward_returns_no_taps(model_cls):
 )
 def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     lm = _bare(model_cls)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(8))
 
     lm.set_eagle3_layers_to_capture([1, 5])
 
@@ -498,6 +565,7 @@ def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     [
         DeepseekV3ForCausalLM,
         GlmMoeDsaForCausalLM,
+        LongcatFlashForCausalLM,
         Qwen3_5ForConditionalGeneration,
         Qwen3_5MoeForCausalLM,
     ],
@@ -512,20 +580,29 @@ def test_last_layer_is_tapped_at_the_final_norm(model_cls):
     assert lm.model.layers_to_capture == [2, 5]
     assert lm.model._dflash_capture_idx_map == {2: 0, 5: 1}
 
-    lm.set_eagle3_layers_to_capture([0, 4])
+    lm.set_eagle3_layers_to_capture([3, 0])
 
     assert lm.model.layers_to_capture == [1, 5]
 
 
 @pytest.mark.parametrize(
-    "model_cls", [Qwen3_5ForConditionalGeneration, Qwen3_5MoeForCausalLM]
+    "model_cls",
+    [LlamaForCausalLM, NemotronHForCausalLM, Qwen3_5ForConditionalGeneration],
 )
-def test_qwen35_refuses_eagle3_ids_the_loop_never_taps(model_cls):
+@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
+def test_capture_refuses_ids_no_layer_outputs(model_cls, draft):
     lm = _bare(model_cls)
     lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
+    set_layers = {
+        "EAGLE3": lm.set_eagle3_layers_to_capture,
+        "DFLASH": lm.set_dflash_layers_to_capture,
+    }[draft]
 
-    with pytest.raises(ValueError, match=r"got \[-1, 3, 5\]"):
-        lm.set_eagle3_layers_to_capture([-1, 0, 3, 4, 5])
+    with pytest.raises(ValueError, match=rf"{draft} .*invalid ids \[-1, 4\]"):
+        set_layers([-1, 0, 3, 4])
+    with pytest.raises(ValueError, match=f"{draft} target layer ids must be unique"):
+        set_layers([1, 1])
+    assert "layers_to_capture" not in vars(lm.model)
 
 
 if __name__ == "__main__":
