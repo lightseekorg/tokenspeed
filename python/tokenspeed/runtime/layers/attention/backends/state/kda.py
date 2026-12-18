@@ -62,6 +62,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     resolve_kda_batched_retained_materialize,
     resolve_kda_batched_retained_prepare,
 )
+from tokenspeed_kernel.ops.attention.kda.retained_prefill import try_prepare_retained
 from tokenspeed_kernel.platform import current_platform
 from typing_extensions import override
 
@@ -690,32 +691,46 @@ class KdaAttnBackend(CapacityPrefillBackend):
         *,
         dtype: torch.dtype,
     ):
-        recurrent, initial = super()._prepare_prefill_state_inputs(
-            layer_id,
-            conv_states,
-            recurrent_states,
-            source_indices,
-            live_indices,
-            dtype=dtype,
-        )
+        history = None
+        prepared = None
         if self._retained_records is not None:
-            # Extend rows lead the forward; padding rows read the padding slot.
+            # Extend rows lead the forward. Padding rows read the padding slot.
             slots = self._execution_slots[: live_indices.numel()]
             history = self._history_for_rows(layer_id, live_indices, slots)
-            # A continued request's slot may hold accepted records and, in a
-            # seeded ring, the convolution inputs its page lacks: the records
-            # go into the gathered state and the ring's last three inputs
-            # over the taps the gather copied into the live page, before the
-            # prefill convolution reads them.
-            kda_materialize_retained_state(
-                recurrent,
-                history=history,
-                source_indices=source_indices,
-                recurrent_layout=self.kda_recurrent_layout,
-                conv_pool=conv_states,
-                qkv_ring=self._layer_qkv_ring(layer_id),
-                retained_slot_state=self._retained_slot_state,
+            ring = self._layer_qkv_ring(layer_id)
+            if source_indices.numel() == 1 and not self._prefill_uses_state_pages:
+                prepared = try_prepare_retained(
+                    conv_states,
+                    recurrent_states,
+                    source_indices,
+                    history=history,
+                    recurrent_layout=self.kda_recurrent_layout,
+                    qkv_ring=ring,
+                    retained_slot_state=self._retained_slot_state,
+                    dtype=dtype,
+                )
+        if prepared is None:
+            recurrent, initial = super()._prepare_prefill_state_inputs(
+                layer_id,
+                conv_states,
+                recurrent_states,
+                source_indices,
+                live_indices,
+                dtype=dtype,
             )
+            if history is not None:
+                kda_materialize_retained_state(
+                    recurrent,
+                    history=history,
+                    source_indices=source_indices,
+                    recurrent_layout=self.kda_recurrent_layout,
+                    conv_pool=conv_states,
+                    qkv_ring=ring,
+                    retained_slot_state=self._retained_slot_state,
+                )
+        else:
+            recurrent, initial = prepared
+        if history is not None:
             # The scan starts from the gathered logical state and stores a
             # dense one into the live page, so these rows' execution slots
             # hold no accepted records any more, and their rings no rows the

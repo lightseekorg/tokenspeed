@@ -3608,9 +3608,18 @@ remaining `layers x min(heads, 16)` programs fold records and write the last 3
 accepted ring rows into live pages only for ended requests. Uncarried rows stay
 untouched.
 
-Prefill materializes gathered dense inputs and any seeded ring's last three
-inputs via `retained_materialize_kernel` and clears counts and ring states once
-after the last layer via `retained_reset_length_kernel`. Retraction folds all
+For a single gfx1250 prefill request with 12 local heads of size 128, a
+16-record history and a six- or eight-token window,
+`gluon_kda_retained_prefill_gfx1250` gathers the recurrent page and applies the
+accepted updates in one launch. It reads BF16 or FP32 pages in value-major
+order into FP32 state. A seeded ring supplies the three convolution taps
+directly. Otherwise the kernel copies the source taps for a resumed request
+that moved to a different live page. Only one request can take this path, so
+its writes cannot overwrite another request's source.
+
+Other shapes keep the separate gather and `retained_materialize_kernel`.
+Both paths clear counts and ring states once after the last layer via
+`retained_reset_length_kernel`. Retraction folds all
 layers' victims and writes any seeded ring's last three inputs asynchronously
 in one `retained_batched_materialize_kernel` launch over CSR group slices,
 followed by one reset. Both kernels use wave64 on gfx950 and wave32 on gfx1250
