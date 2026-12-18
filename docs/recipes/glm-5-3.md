@@ -34,8 +34,8 @@ engine registers with the gateway. If you changed the server's port, replace
 ## AMD checkpoint and sampling
 
 On MI355X, the AMD Quark MXFP4 checkpoint stores the MLPs and experts in MXFP4
-and the attention projections in block FP8. The command therefore passes
-`--quantization mxfp4` and disables expert parallelism with `--ep-size 1`.
+and the attention projections in block FP8. TokenSpeed serves the checkpoint as
+it ships, and the command disables expert parallelism with `--ep-size 1`.
 
 The MI355X commands follow the
 [InferenceX GLM-5.3 MI355X recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/glm5.3/tokenspeed/mi355x-fp4/agentx)

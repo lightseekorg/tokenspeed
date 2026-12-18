@@ -57,7 +57,7 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 - [Serve Kimi K2.5 or K2.6](kimi-k2-5-k2-6.md): Configure NVFP4, long context, reasoning and tool parsers, and optional DFlash for K2.6.
 - <a id="kimi-k3"></a>[Serve Kimi K3 on NVIDIA or AMD](kimi-k3.md): Configure hybrid attention, MoE serving, and speculative decoding for your hardware.
 - [Deploy Kimi K3 on Hopper with PD, DeepEP, and DSpark](../guides/kimi-k3-hopper-pd.md): Configure and validate the 64-GPU H200 deployment.
-- <a id="kimi-k3-1-pro"></a>[Serve Kimi K3.1 Pro with DSpark](kimi-k3-1-pro.md): Use DSA on NVIDIA Blackwell or AMD gfx950, including multi-node NVIDIA deployments.
+- <a id="kimi-k3-1-pro"></a>[Serve Kimi K3.1 Pro with DSpark](kimi-k3-1-pro.md): Use DSA on NVIDIA Blackwell or AMD gfx950, including multi-node and prefill/decode deployments.
 
 ### GLM
 

@@ -117,15 +117,16 @@ For multi-turn agentic traffic, choose the layout, `--max-num-seqs`, and the
 prefill scheduling flags by concurrency, as listed in the following table. The
 **Agentic concurrency** option in the builder applies these rows:
 
-| Layout | Concurrency | `--max-num-seqs` | `--prefill-decode-interval` | `--max-consecutive-prefill-rounds` | `--prefill-interval-min-decoding` | Decode monokernel | Host KV tier |
-| --- | --- | ---: | ---: | --- | --- | --- | --- |
-| TP8 / EP1 | 1 | 1 | 0 | default | default | on | off |
-| TP8 / EP1 | 2, 4, 8, 16 | 2 | 384 | default | default | on | off |
-| TP8 / EP1 | 6 | 1 | 384 | default | default | on | off |
-| TP8 / EP1 | 28 | 8 | 256 | 1 | 5 | on | off |
-| TP4 / EP4 | 28 | 13 | 96 | 1 | 7 | off | 360 GB per GPU |
-| TP4 / EP4 | 36 | 20 | 80 | 1 | 6 | off | 360 GB per GPU |
-| TP4 / EP4 | 40 | 80 | 48 | 1 | 2 | off | 360 GB per GPU |
+| Layout | Concurrency | `--max-num-seqs` | `--prefill-decode-interval` | `--max-consecutive-prefill-rounds` | `--prefill-interval-min-decoding` | `--stream-interval` | Decode monokernel | Host KV tier |
+| --- | --- | ---: | ---: | --- | --- | --- | --- | --- |
+| TP8 / EP1 | 1 | 1 | 0 | default | default | default | on | off |
+| TP8 / EP1 | 2, 4, 8, 16 | 2 | 384 | default | default | default | on | off |
+| TP8 / EP1 | 6 | 1 | 384 | default | default | 50 | on | off |
+| TP8 / EP1 | 10 | 2 | 384 | default | default | 40 | on | off |
+| TP8 / EP1 | 28 | 8 | 256 | 1 | 5 | 20 | on | off |
+| TP4 / EP4 | 28 | 13 | 96 | 1 | 7 | 20 | off | 360 GB per GPU |
+| TP4 / EP4 | 36 | 20 | 80 | 1 | 6 | 20 | off | 360 GB per GPU |
+| TP4 / EP4 | 40 | 80 | 48 | 1 | 2 | 20 | off | 360 GB per GPU |
 
 On eight GPUs, `--decode-monokernel` runs each decoder layer's decode step, and
 the DFlash2 draft's, as one persistent kernel launch. The monokernel serves up
@@ -150,7 +151,8 @@ back to back; `--max-consecutive-prefill-rounds` bounds how many before the
 decodes get the interval again. With `--prefill-interval-min-decoding` M, a
 prompt waits for the interval only while at least M requests are ready to
 decode; below that, it prefills at once. If time to first token matters more,
-raise `--max-num-seqs` and lower the interval.
+raise `--max-num-seqs` and lower the interval. With `--stream-interval` N, the
+server streams tokens to the client N at a time.
 
 The prefill interval flags need a `tokenspeed-scheduler` release that includes
 them. With an older scheduler, leave `--prefill-decode-interval` at 0 and omit
