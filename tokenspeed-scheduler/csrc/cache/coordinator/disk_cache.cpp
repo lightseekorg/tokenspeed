@@ -135,18 +135,30 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
                 victims.push_back(std::move(set));
             }
         }
-        // Fall back to block-level TierEvictionPlanner when LRU is active, for non-State models,
-        // or if GDS Disk heap had no eligible leaves (e.g. KV-only partial Disk writes) and did not
-        // decline due to clean-reserve avoidance.
+        // Under LRU / non-State models, use block-level TierEvictionPlanner directly.
+        // Under GDS, only allow a guarded leaf-only fallback when GDS stages (orphans ->
+        // kDiskMemBacked -> kDiskUnbacked) produced no victims and were not declined by
+        // clean-reserve avoidance (e.g., Disk 100% full of partial cleaning KV writes with no
+        // complete Disk State yet), and strictly forbid evicting any shared ancestor
+        // (AnyTierCheckpointsInSubtree() > 1).
         if (!use_gds_disk || (accepted.empty() && !skipped_any)) {
             TierEvictionPlanner planner{store_, history_, pool, CacheTier::kDisk};
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
             TierEvictionPlanner::VictimSkipPredicate wrapped;
-            if (avoid_victim) {
+            if (avoid_victim || use_gds_disk) {
                 wrapped = [&](std::uint32_t gid, CacheBlockLocation loc) {
-                    if (avoid_victim(gid, loc)) {
+                    if (avoid_victim && avoid_victim(gid, loc)) {
                         skipped_any = true;
                         return true;
+                    }
+                    if (use_gds_disk) {
+                        const auto key_opt = store_.Groups()[gid].Index().KeyOf(pool, loc);
+                        if (key_opt) {
+                            const auto* node = store_.Boundaries().Find(key_opt->content_hash);
+                            if (node != nullptr && node->AnyTierCheckpointsInSubtree() > 1) {
+                                return true;
+                            }
+                        }
                     }
                     return false;
                 };

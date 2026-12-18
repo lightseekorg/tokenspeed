@@ -205,6 +205,7 @@ struct GdsRankWorker::MirrorState {
         std::uint32_t host_kv_diff_owner{0};
         std::int32_t closed_dev_split{0};
         std::uint32_t closed_dev_split_node{kInvalidId};
+        std::int32_t closed_last_missing_host{-1};
         std::int32_t closed_last_missing_ram{-1};
         std::int32_t closed_last_missing_disk{-1};
     };
@@ -217,9 +218,11 @@ struct GdsRankWorker::MirrorState {
 
     struct SwaNodeScratch {
         std::int32_t last_missing_dev{-1};
+        std::int32_t last_missing_host{-1};
         std::int32_t last_missing_ram{-1};
         std::int32_t last_missing_disk{-1};
         std::int32_t sink_first_missing_dev{0};
+        std::int32_t sink_last_missing_host{-1};
         std::int32_t sink_last_missing_ram{-1};
         std::int32_t sink_last_missing_disk{-1};
     };
@@ -309,7 +312,8 @@ struct GdsRankWorker::MirrorState {
     std::vector<std::uint8_t> swa_slot_use_bitmask;
     // Flat per-BNode bitmasks for fast O(1) SWA residency checks without block_flags hash lookups.
     std::vector<std::vector<std::uint64_t>> swa_dev_mask;
-    std::vector<std::vector<std::uint64_t>> swa_ram_mask;
+    std::vector<std::vector<std::uint64_t>> swa_host_mask;       // strict published kBitHost (excludes promise)
+    std::vector<std::vector<std::uint64_t>> swa_ram_mask;        // host || promise
     std::vector<std::vector<std::uint64_t>> swa_disk_mask;       // host || promise || disk
     std::vector<std::vector<std::uint64_t>> swa_disk_only_mask;  // strict kBitDisk
     double device_watermark{0.0};
@@ -363,6 +367,7 @@ struct GdsRankWorker::MirrorState {
                 "GdsRankWorker per-boundary State block count exceeds int16_t");
         const std::size_t n_swa = active_swa_groups.size();
         swa_dev_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
+        swa_host_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_ram_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_disk_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_disk_only_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
@@ -399,6 +404,7 @@ struct GdsRankWorker::MirrorState {
             if (cfg.has_disk_tier) bnode_kv_costs[id] = BNodeKvCost{};
             for (std::size_t s = 0; s < swa_dev_mask.size(); ++s) {
                 swa_dev_mask[s][id] = 0u;
+                swa_host_mask[s][id] = 0u;
                 swa_ram_mask[s][id] = 0u;
                 swa_disk_mask[s][id] = 0u;
                 swa_disk_only_mask[s][id] = 0u;
@@ -411,6 +417,7 @@ struct GdsRankWorker::MirrorState {
             if (cfg.has_disk_tier) bnode_kv_costs.emplace_back();
             for (std::size_t s = 0; s < swa_dev_mask.size(); ++s) {
                 swa_dev_mask[s].push_back(0u);
+                swa_host_mask[s].push_back(0u);
                 swa_ram_mask[s].push_back(0u);
                 swa_disk_mask[s].push_back(0u);
                 swa_disk_only_mask[s].push_back(0u);
@@ -537,6 +544,100 @@ struct GdsRankWorker::MirrorState {
         }
     }
 
+    struct SwaWindow {
+        std::uint32_t group{0};
+        std::int32_t grain{1};
+        std::int32_t per_page{1};
+        std::int32_t win_first{0};
+        std::int32_t win_end{0};
+        std::int32_t sink_end{0};
+    };
+
+    static std::uint64_t bitRangeMask(std::uint32_t off_lo, std::uint32_t width) noexcept {
+        return ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1)) << off_lo;
+    }
+
+    SwaWindow swaWindowFor(std::size_t slot, std::int32_t tokens) const noexcept {
+        const std::uint32_t g = active_swa_groups[slot];
+        const std::int32_t grain = cfg.group_block_granularity[g];
+        const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
+        const std::int32_t W = cfg.group_sliding_window[g];
+        const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
+        const std::int32_t past_end = CeilDiv(tokens, grain);
+        const std::int32_t first_row = std::max(0, tokens - W + 1);
+        const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
+        return SwaWindow{
+            .group = g,
+            .grain = grain,
+            .per_page = per_page,
+            .win_first = win_first,
+            .win_end = past_end,
+            .sink_end = std::min(sink_blocks, win_first),
+        };
+    }
+
+    std::uint64_t swaMaskFor(std::size_t slot, std::uint32_t bnode_id, std::uint8_t tier_mask) const noexcept {
+        if (tier_mask == kBitDevice) return swa_dev_mask[slot][bnode_id];
+        if (tier_mask == kBitHost) return swa_host_mask[slot][bnode_id];
+        if (tier_mask == kBitDisk) return swa_disk_only_mask[slot][bnode_id];
+        return (tier_mask & kBitDisk) ? swa_disk_mask[slot][bnode_id] : swa_ram_mask[slot][bnode_id];
+    }
+
+    // Returns the first missing block index in [lo, hi) on `bnode_id` (whose base block is
+    // `p_base`), or `hi` if the entire range is covered by `tier_mask`.
+    std::int32_t swaFirstMissingInPage(std::uint32_t bnode_id, std::size_t slot, std::int32_t p_base, std::int32_t lo,
+                                       std::int32_t hi, std::uint8_t tier_mask) const noexcept {
+        if (lo >= hi) return hi;
+        if (swa_slot_use_bitmask[slot]) {
+            const std::uint64_t req =
+                bitRangeMask(static_cast<std::uint32_t>(lo - p_base), static_cast<std::uint32_t>(hi - lo));
+            const std::uint64_t miss = req & ~swaMaskFor(slot, bnode_id, tier_mask);
+            return (miss == 0) ? hi : (p_base + std::countr_zero(miss));
+        }
+        const std::uint32_t g = active_swa_groups[slot];
+        for (std::int32_t blk = lo; blk < hi; ++blk) {
+            if ((blockMask(bnode_id, g, blk - p_base) & tier_mask) == 0) return blk;
+        }
+        return hi;
+    }
+
+    bool swaTailCovered(std::uint32_t bnode_id, std::int32_t tail, std::uint8_t tier_mask) const noexcept {
+        for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
+            const std::uint32_t g = active_swa_groups[s];
+            const std::int32_t grain = cfg.group_block_granularity[g];
+            const std::int32_t W = cfg.group_sliding_window[g];
+            const std::int32_t first_off = std::max(0, tail - W + 1) / grain;
+            const std::int32_t end_off = CeilDiv(tail, grain);
+            if (first_off >= end_off) continue;
+            if (swa_slot_use_bitmask[s] && end_off <= 64) {
+                const std::uint64_t req = bitRangeMask(static_cast<std::uint32_t>(first_off),
+                                                       static_cast<std::uint32_t>(end_off - first_off));
+                if ((swaMaskFor(s, bnode_id, tier_mask) & req) != req) return false;
+            } else {
+                for (std::int32_t off = first_off; off < end_off; ++off) {
+                    if ((blockMask(bnode_id, g, off) & tier_mask) == 0) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool swaPageCovered(std::uint32_t bnode_id, std::int32_t page_start, std::int32_t tokens,
+                        std::uint8_t tier_mask) const noexcept {
+        for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
+            const SwaWindow w = swaWindowFor(s, tokens);
+            const std::int32_t p_base = page_start / w.grain;
+            const std::int32_t p_end = p_base + w.per_page;
+            const std::int32_t s_lo = std::max(0, p_base);
+            const std::int32_t s_hi = std::min(w.sink_end, p_end);
+            if (swaFirstMissingInPage(bnode_id, s, p_base, s_lo, s_hi, tier_mask) < s_hi) return false;
+            const std::int32_t w_lo = std::max(w.win_first, p_base);
+            const std::int32_t w_hi = std::min(w.win_end, p_end);
+            if (swaFirstMissingInPage(bnode_id, s, p_base, w_lo, w_hi, tier_mask) < w_hi) return false;
+        }
+        return true;
+    }
+
     bool evaluateCkptAvailable(std::uint32_t cid, bool disk_only) const {
         if (cid == kInvalidId || cid >= ckpts.size()) return false;
         const CkptNode& c = ckpts[cid];
@@ -544,125 +645,22 @@ struct GdsRankWorker::MirrorState {
         const std::uint32_t b = c.bnode_id;
         const BNode& bn = bnodes[b];
         const BNodeCold& bc = bnode_cold[b];
-        const bool has_swa = !active_swa_groups.empty();
-        const std::int32_t page = cfg.prefix_granularity;
 
-        if (disk_only) {
-            if (!cfg.has_disk_tier) return false;
-            if (bc.disk_state_blocks < cfg.num_state_groups) return false;
-            if (!has_swa) {
-                std::uint32_t cur = b;
-                std::size_t guard = 0;
-                while (cur != kInvalidId && guard++ < bnodes.size()) {
-                    const BNode& n = bnodes[cur];
-                    const std::int32_t exp = expectedClosedBlocks(n.tail_tokens);
-                    if (exp > 0 && n.disk_only_closed_blocks < exp) return false;
-                    cur = n.parent_id;
-                }
-                return true;
-            }
-            const std::int32_t tokens = c.tokens;
-            const std::int32_t tail = tokens % page;
-            const std::int32_t full = tokens - tail;
-            const std::uint32_t full_bnode = (tail == 0) ? b : bn.parent_id;
-            if (tail > 0) {
-                const std::int32_t exp_tail = expectedClosedBlocks(tail);
-                if (exp_tail > 0 && bn.disk_only_closed_blocks < exp_tail) return false;
-                for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
-                    const std::uint32_t g = active_swa_groups[s];
-                    const std::int32_t grain = cfg.group_block_granularity[g];
-                    const std::int32_t W = cfg.group_sliding_window[g];
-                    const std::int32_t first_off = std::max(0, tail - W + 1) / grain;
-                    const std::int32_t end_off = CeilDiv(tail, grain);
-                    if (swa_slot_use_bitmask[s] && end_off <= 64) {
-                        if (first_off < end_off) {
-                            const std::uint32_t width = static_cast<std::uint32_t>(end_off - first_off);
-                            const std::uint64_t req =
-                                ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1))
-                                << static_cast<unsigned>(first_off);
-                            if ((swa_disk_only_mask[s][b] & req) != req) return false;
-                        }
-                    } else {
-                        for (std::int32_t off = first_off; off < end_off; ++off) {
-                            if ((blockMask(b, g, off) & kBitDisk) == 0) return false;
-                        }
-                    }
-                }
-            }
-            if (full > 0) {
-                if (full_bnode == kInvalidId) return false;
-                std::uint32_t cur = full_bnode;
-                std::size_t guard = 0;
-                while (cur != kInvalidId && guard++ < bnodes.size()) {
-                    const BNode& n = bnodes[cur];
-                    if (n.tail_tokens != 0 || n.boundary_tokens < page) return false;
-                    const std::int32_t page_start = n.boundary_tokens - page;
-                    if (n.parent_id == kInvalidId && page_start > 0) return false;
-                    if (closed_blocks_per_page > 0 && n.disk_only_closed_blocks < closed_blocks_per_page) return false;
-                    for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
-                        const std::uint32_t g = active_swa_groups[s];
-                        const std::int32_t grain = cfg.group_block_granularity[g];
-                        const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
-                        const std::int32_t W = cfg.group_sliding_window[g];
-                        const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
-                        const std::int32_t past_end = CeilDiv(tokens, grain);
-                        const std::int32_t first_row = std::max(0, tokens - W + 1);
-                        const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
-                        const std::int32_t sink_end = std::min(sink_blocks, win_first);
-                        const std::int32_t p_base = page_start / grain;
-                        const std::int32_t p_end = p_base + per_page;
-                        auto check_range = [&](std::int32_t lo, std::int32_t hi) -> bool {
-                            if (lo >= hi) return true;
-                            if (swa_slot_use_bitmask[s]) {
-                                const std::uint32_t off_lo = static_cast<std::uint32_t>(lo - p_base);
-                                const std::uint32_t width = static_cast<std::uint32_t>(hi - lo);
-                                const std::uint64_t req =
-                                    ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1)) << off_lo;
-                                return (swa_disk_only_mask[s][cur] & req) == req;
-                            }
-                            for (std::int32_t blk = lo; blk < hi; ++blk) {
-                                if ((blockMask(cur, g, blk - p_base) & kBitDisk) == 0) return false;
-                            }
-                            return true;
-                        };
-                        if (!check_range(std::max(0, p_base), std::min(sink_end, p_end))) return false;
-                        if (!check_range(std::max(win_first, p_base), std::min(past_end, p_end))) return false;
-                    }
-                    cur = n.parent_id;
-                }
-            }
-            return true;
-        }
-
-        // Full multi-tier availability (Device + Host/Promise + Disk).
         const bool dev_state_ok = bn.dev_state_blocks >= cfg.num_state_groups;
         const bool ram_state_ok = bc.ram_union_state_blocks >= cfg.num_state_groups;
         const bool disk_state_ok = bc.any_union_state_blocks >= cfg.num_state_groups;
-        if (!ram_state_ok && !(cfg.has_disk_tier && disk_state_ok)) return false;
-
-        if (!has_swa) {
-            std::vector<std::uint32_t> path;
-            for (std::uint32_t cur = b; cur != kInvalidId && path.size() < bnodes.size(); cur = bnodes[cur].parent_id) {
-                path.push_back(cur);
-            }
-            bool dev_p = true;
-            bool ram_p = true;
-            bool disk_p = true;
-            for (auto it = path.rbegin(); it != path.rend(); ++it) {
-                const BNode& n = bnodes[*it];
-                const std::int32_t exp = expectedClosedBlocks(n.tail_tokens);
-                dev_p = dev_p && (exp == 0 || n.dev_closed_blocks >= exp);
-                ram_p = dev_p || (ram_p && (exp == 0 || n.ram_closed_blocks >= exp));
-                disk_p = ram_p || (disk_p && (exp == 0 || n.disk_closed_blocks >= exp));
-            }
-            return (dev_state_ok && dev_p) || (ram_state_ok && ram_p) || (cfg.has_disk_tier && disk_state_ok && disk_p);
+        if (disk_only) {
+            if (!cfg.has_disk_tier || bc.disk_state_blocks < cfg.num_state_groups) return false;
+        } else if (!ram_state_ok && !(cfg.has_disk_tier && disk_state_ok)) {
+            return false;
         }
 
-        // Exact SWA multi-tier availability matching Pass 2.
+        const std::int32_t page = cfg.prefix_granularity;
         const std::int32_t tokens = c.tokens;
         const std::int32_t tail = tokens % page;
         const std::int32_t full = tokens - tail;
         const std::uint32_t full_bnode = (tail == 0) ? b : bn.parent_id;
+
         std::vector<std::uint32_t> path;
         if (full > 0 && full_bnode != kInvalidId) {
             for (std::uint32_t cur = full_bnode; cur != kInvalidId && path.size() < bnodes.size();
@@ -670,6 +668,36 @@ struct GdsRankWorker::MirrorState {
                 path.push_back(cur);
             }
         }
+
+        auto closed_for = [](const BNode& n, std::uint8_t tier_mask) noexcept -> std::int32_t {
+            if (tier_mask == kBitDisk) return n.disk_only_closed_blocks;
+            return (tier_mask & kBitDisk) ? n.disk_closed_blocks : n.ram_closed_blocks;
+        };
+        auto suffix_covered = [&](std::uint8_t tier_mask, std::int32_t split_tok, bool dev_tail) -> bool {
+            if (full > split_tok) {
+                if (path.empty()) return false;
+                for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                    const BNode& n = bnodes[*it];
+                    if (n.tail_tokens != 0 || n.boundary_tokens < page) return false;
+                    const std::int32_t page_start = n.boundary_tokens - page;
+                    if (n.parent_id == kInvalidId && page_start > 0 && page_start >= split_tok) return false;
+                    if (page_start < split_tok) continue;
+                    if (closed_blocks_per_page > 0 && closed_for(n, tier_mask) < closed_blocks_per_page) return false;
+                    if (!active_swa_groups.empty() && !swaPageCovered(*it, page_start, tokens, tier_mask)) return false;
+                }
+            }
+            if (tail > 0 && !dev_tail) {
+                const std::int32_t exp_tail = expectedClosedBlocks(tail);
+                if (exp_tail > 0 && closed_for(bn, tier_mask) < exp_tail) return false;
+                if (!active_swa_groups.empty() && !swaTailCovered(b, tail, tier_mask)) return false;
+            }
+            return true;
+        };
+
+        if (disk_only) {
+            return suffix_covered(kBitDisk, /*split_tok=*/0, /*dev_tail=*/false);
+        }
+
         std::int32_t split = 0;
         if (full > 0 && !path.empty()) {
             bool dev_p = true;
@@ -681,148 +709,47 @@ struct GdsRankWorker::MirrorState {
                 }
                 const std::int32_t page_start = n.boundary_tokens - page;
                 const bool disc = (n.parent_id == kInvalidId && page_start > 0);
-                const bool dev_here = (closed_blocks_per_page == 0) || (n.dev_closed_blocks >= closed_blocks_per_page);
-                dev_p = !disc && dev_p && dev_here;
+                dev_p =
+                    !disc && dev_p && (closed_blocks_per_page == 0 || n.dev_closed_blocks >= closed_blocks_per_page);
                 if (dev_p) split = n.boundary_tokens;
             }
             for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
-                const std::uint32_t g = active_swa_groups[s];
-                const std::int32_t grain = cfg.group_block_granularity[g];
-                const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
-                const std::int32_t W = cfg.group_sliding_window[g];
-                const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
-                const std::int32_t past_end = CeilDiv(tokens, grain);
-                const std::int32_t first_row = std::max(0, tokens - W + 1);
-                const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
-                const std::int32_t sink_end = std::min(sink_blocks, win_first);
-                std::int32_t first_miss = split / grain;
+                const SwaWindow w = swaWindowFor(s, tokens);
+                std::int32_t first_miss = split / w.grain;
                 for (auto it = path.rbegin(); it != path.rend(); ++it) {
                     const BNode& n = bnodes[*it];
                     if (n.tail_tokens != 0 || n.boundary_tokens < page) continue;
                     const std::int32_t page_start = n.boundary_tokens - page;
                     if (page_start >= split) break;
-                    const std::int32_t p_base = page_start / grain;
-                    const std::int32_t p_end = p_base + per_page;
-                    auto scan_dev = [&](std::int32_t lo, std::int32_t hi) {
-                        if (lo >= hi) return;
-                        if (swa_slot_use_bitmask[s]) {
-                            const std::uint32_t off_lo = static_cast<std::uint32_t>(lo - p_base);
-                            const std::uint32_t width = static_cast<std::uint32_t>(hi - lo);
-                            const std::uint64_t range =
-                                ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1)) << off_lo;
-                            const std::uint64_t miss = range & ~swa_dev_mask[s][*it];
-                            if (miss != 0) first_miss = std::min(first_miss, p_base + std::countr_zero(miss));
-                        } else {
-                            for (std::int32_t blk = lo; blk < hi; ++blk) {
-                                if ((blockMask(*it, g, blk - p_base) & kBitDevice) == 0) {
-                                    first_miss = std::min(first_miss, blk);
-                                    break;
-                                }
-                            }
-                        }
-                    };
-                    scan_dev(std::max(0, p_base), std::min(sink_end, std::min(p_end, first_miss)));
-                    scan_dev(std::max(win_first, p_base), std::min(past_end, std::min(p_end, first_miss)));
+                    const std::int32_t p_base = page_start / w.grain;
+                    const std::int32_t p_end = p_base + w.per_page;
+                    first_miss =
+                        std::min(first_miss,
+                                 swaFirstMissingInPage(*it, s, p_base, std::max(0, p_base),
+                                                       std::min(w.sink_end, std::min(p_end, first_miss)), kBitDevice));
+                    first_miss =
+                        std::min(first_miss,
+                                 swaFirstMissingInPage(*it, s, p_base, std::max(w.win_first, p_base),
+                                                       std::min(w.win_end, std::min(p_end, first_miss)), kBitDevice));
                 }
-                if (first_miss < split / grain) {
-                    const std::int64_t at = std::int64_t{first_miss} * grain;
+                if (first_miss < split / w.grain) {
+                    const std::int64_t at = std::int64_t{first_miss} * w.grain;
                     split = static_cast<std::int32_t>(at - at % page);
                 }
             }
         }
-        auto tail_swa_has = [&](std::uint8_t tier_mask) -> bool {
-            for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
-                const std::uint32_t g = active_swa_groups[s];
-                const std::int32_t grain = cfg.group_block_granularity[g];
-                const std::int32_t W = cfg.group_sliding_window[g];
-                const std::int32_t first_off = std::max(0, tail - W + 1) / grain;
-                const std::int32_t end_off = CeilDiv(tail, grain);
-                if (swa_slot_use_bitmask[s] && end_off <= 64) {
-                    if (first_off < end_off) {
-                        const std::uint32_t width = static_cast<std::uint32_t>(end_off - first_off);
-                        const std::uint64_t req =
-                            ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1))
-                            << static_cast<unsigned>(first_off);
-                        const std::uint64_t have =
-                            (tier_mask == kBitDevice)
-                                ? swa_dev_mask[s][b]
-                                : ((tier_mask & kBitDisk) ? swa_disk_mask[s][b] : swa_ram_mask[s][b]);
-                        if ((have & req) != req) return false;
-                    }
-                } else {
-                    for (std::int32_t off = first_off; off < end_off; ++off) {
-                        if ((blockMask(b, g, off) & tier_mask) == 0) return false;
-                    }
-                }
-            }
-            return true;
-        };
         bool device_tail = (split == full);
         if (tail > 0 && device_tail) {
             const std::int32_t exp_tail = expectedClosedBlocks(tail);
-            if ((exp_tail > 0 && bn.dev_closed_blocks < exp_tail) || !tail_swa_has(kBitDevice)) {
+            if ((exp_tail > 0 && bn.dev_closed_blocks < exp_tail) ||
+                (!active_swa_groups.empty() && !swaTailCovered(b, tail, kBitDevice))) {
                 device_tail = false;
             }
         }
         if (dev_state_ok && split == full && device_tail) return true;
-        auto suffix_covered = [&](bool allow_disk) -> bool {
-            if (full > split) {
-                if (path.empty()) return false;
-                for (auto it = path.rbegin(); it != path.rend(); ++it) {
-                    const BNode& n = bnodes[*it];
-                    if (n.tail_tokens != 0 || n.boundary_tokens < page) return false;
-                    const std::int32_t page_start = n.boundary_tokens - page;
-                    if (n.parent_id == kInvalidId && page_start > 0 && page_start >= split) return false;
-                    if (page_start < split) continue;
-                    const std::int32_t have_closed = allow_disk ? n.disk_closed_blocks : n.ram_closed_blocks;
-                    if (closed_blocks_per_page > 0 && have_closed < closed_blocks_per_page) return false;
-                    for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
-                        const std::uint32_t g = active_swa_groups[s];
-                        const std::int32_t grain = cfg.group_block_granularity[g];
-                        const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
-                        const std::int32_t W = cfg.group_sliding_window[g];
-                        const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
-                        const std::int32_t past_end = CeilDiv(tokens, grain);
-                        const std::int32_t first_row = std::max(0, tokens - W + 1);
-                        const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
-                        const std::int32_t sink_end = std::min(sink_blocks, win_first);
-                        const std::int32_t p_base = page_start / grain;
-                        const std::int32_t p_end = p_base + per_page;
-                        const std::uint8_t tier_mask =
-                            allow_disk ? (kBitHost | kBitPromise | kBitDisk) : (kBitHost | kBitPromise);
-                        auto check_range = [&](std::int32_t lo, std::int32_t hi) -> bool {
-                            if (lo >= hi) return true;
-                            if (swa_slot_use_bitmask[s]) {
-                                const std::uint32_t off_lo = static_cast<std::uint32_t>(lo - p_base);
-                                const std::uint32_t width = static_cast<std::uint32_t>(hi - lo);
-                                const std::uint64_t req =
-                                    ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1)) << off_lo;
-                                const std::uint64_t have = allow_disk ? swa_disk_mask[s][*it] : swa_ram_mask[s][*it];
-                                return (have & req) == req;
-                            }
-                            for (std::int32_t blk = lo; blk < hi; ++blk) {
-                                if ((blockMask(*it, g, blk - p_base) & tier_mask) == 0) return false;
-                            }
-                            return true;
-                        };
-                        if (!check_range(std::max(0, p_base), std::min(sink_end, p_end))) return false;
-                        if (!check_range(std::max(win_first, p_base), std::min(past_end, p_end))) return false;
-                    }
-                }
-            }
-            if (tail > 0 && !device_tail) {
-                const std::int32_t exp_tail = expectedClosedBlocks(tail);
-                const std::int32_t have_closed = allow_disk ? bn.disk_closed_blocks : bn.ram_closed_blocks;
-                if (exp_tail > 0 && have_closed < exp_tail) return false;
-                const std::uint8_t tier_mask =
-                    allow_disk ? (kBitHost | kBitPromise | kBitDisk) : (kBitHost | kBitPromise);
-                if (!tail_swa_has(tier_mask)) return false;
-            }
-            return true;
-        };
-        if (ram_state_ok && suffix_covered(/*allow_disk=*/false)) return true;
-        if (cfg.has_disk_tier && disk_state_ok && suffix_covered(/*allow_disk=*/true)) return true;
-        return false;
+        if (ram_state_ok && suffix_covered(kBitHost | kBitPromise, split, device_tail)) return true;
+        return cfg.has_disk_tier && disk_state_ok &&
+               suffix_covered(kBitHost | kBitPromise | kBitDisk, split, device_tail);
     }
 
     void setActiveBNode(std::uint32_t bnode_id, bool active) {
@@ -1021,6 +948,7 @@ struct GdsRankWorker::MirrorState {
             if (!swa_dev_mask.empty()) {
                 for (std::size_t s = 0; s < swa_dev_mask.size(); ++s) {
                     std::vector<std::uint64_t> nd(new_bnodes.size(), 0u);
+                    std::vector<std::uint64_t> nh(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> nr(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> nk(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> ndo(new_bnodes.size(), 0u);
@@ -1028,11 +956,13 @@ struct GdsRankWorker::MirrorState {
                         const std::uint32_t new_id = remap[old_id];
                         if (new_id == kInvalidId) continue;
                         nd[new_id] = swa_dev_mask[s][old_id];
+                        nh[new_id] = swa_host_mask[s][old_id];
                         nr[new_id] = swa_ram_mask[s][old_id];
                         nk[new_id] = swa_disk_mask[s][old_id];
                         ndo[new_id] = swa_disk_only_mask[s][old_id];
                     }
                     swa_dev_mask[s].swap(nd);
+                    swa_host_mask[s].swap(nh);
                     swa_ram_mask[s].swap(nr);
                     swa_disk_mask[s].swap(nk);
                     swa_disk_only_mask[s].swap(ndo);
@@ -1148,6 +1078,10 @@ struct GdsRankWorker::MirrorState {
                 swa_dev_mask[s][bnode_id] |= bit_mask;
             else
                 swa_dev_mask[s][bnode_id] &= ~bit_mask;
+            if (new_host)
+                swa_host_mask[s][bnode_id] |= bit_mask;
+            else
+                swa_host_mask[s][bnode_id] &= ~bit_mask;
             if (new_ram)
                 swa_ram_mask[s][bnode_id] |= bit_mask;
             else
@@ -1393,6 +1327,7 @@ struct GdsRankWorker::MirrorState {
         active_mem_ckpts.clear();
         for (std::size_t s = 0; s < swa_dev_mask.size(); ++s) {
             swa_dev_mask[s].assign(1, 0u);
+            swa_host_mask[s].assign(1, 0u);
             swa_ram_mask[s].assign(1, 0u);
             swa_disk_mask[s].assign(1, 0u);
             swa_disk_only_mask[s].assign(1, 0u);
@@ -1651,21 +1586,24 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                         m.updateBlockMask(ev.key, 0, kBitDisk);
                         break;
                     }
-                    const bool has_mem_copy = (old_mask & (kBitDevice | kBitHost | kBitPromise)) != 0;
+                    // Host / Promise strictly dominate Disk at every block, so erasing Disk while
+                    // Host or Promise holds the key cannot break any route. A Device copy alone
+                    // does NOT dominate Disk unless [0, page] is a valid Device prefix.
+                    const bool has_host_or_promise = (old_mask & (kBitHost | kBitPromise)) != 0;
                     affected_ckpts.clear();
                     if (m.cfg.group_is_state[g]) {
                         const std::uint32_t cid = m.bnodes[bnode_id].ckpt_id;
                         if (cid != kInvalidId && m.ckpts[cid].alive) {
                             affected_ckpts.push_back(cid);
                         }
-                    } else if (!has_mem_copy) {
+                    } else if (!has_host_or_promise) {
                         m.collectSubtreeCkpts(bnode_id, /*only_disk_broken=*/false, /*only_disk_ok=*/false,
                                               affected_ckpts);
                     } else {
                         m.collectSubtreeCkpts(bnode_id, /*only_disk_broken=*/false, /*only_disk_ok=*/true,
                                               affected_ckpts);
                     }
-                    if (!has_mem_copy) {
+                    if (!has_host_or_promise) {
                         was_avail.resize(affected_ckpts.size());
                         for (std::size_t i = 0; i < affected_ckpts.size(); ++i) {
                             was_avail[i] = m.evaluateCkptAvailable(affected_ckpts[i], /*disk_only=*/false) ? 1 : 0;
@@ -1674,7 +1612,8 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                     m.updateBlockMask(ev.key, 0, kBitDisk);
                     for (std::size_t i = 0; i < affected_ckpts.size(); ++i) {
                         const std::uint32_t cid = affected_ckpts[i];
-                        if (!has_mem_copy && was_avail[i] != 0 && !m.evaluateCkptAvailable(cid, /*disk_only=*/false)) {
+                        if (!has_host_or_promise && was_avail[i] != 0 &&
+                            !m.evaluateCkptAvailable(cid, /*disk_only=*/false)) {
                             ++m.disk_route_losses;
                         }
                         if (m.ckpts[cid].disk_only_ok) {
@@ -1846,6 +1785,10 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                         (!disconnected_root && nb_sc.dev_prefix_ok)
                             ? b
                             : ((p == kInvalidId || disconnected_root) ? kInvalidId : ns[p].closed_dev_split_node);
+                    nb_sc.closed_last_missing_host =
+                        disconnected_root
+                            ? page_start
+                            : (host_ready_here ? (p == kInvalidId ? -1 : ns[p].closed_last_missing_host) : page_start);
                     nb_sc.closed_last_missing_ram =
                         disconnected_root
                             ? page_start
@@ -1865,9 +1808,11 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                         SwaNodeScratch st;
                         if (p == kInvalidId) {
                             st.last_missing_dev = -1;
+                            st.last_missing_host = -1;
                             st.last_missing_ram = -1;
                             st.last_missing_disk = -1;
                             st.sink_first_missing_dev = sink_blocks;
+                            st.sink_last_missing_host = -1;
                             st.sink_last_missing_ram = -1;
                             st.sink_last_missing_disk = -1;
                         } else {
@@ -1876,10 +1821,12 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
 
                         if (disconnected_root) {
                             st.last_missing_dev = base_block - 1;
+                            st.last_missing_host = base_block - 1;
                             st.last_missing_ram = base_block - 1;
                             st.last_missing_disk = base_block - 1;
                             if (sink_blocks > 0) {
                                 st.sink_first_missing_dev = 0;
+                                st.sink_last_missing_host = std::min(sink_blocks, base_block) - 1;
                                 st.sink_last_missing_ram = std::min(sink_blocks, base_block) - 1;
                                 st.sink_last_missing_disk = std::min(sink_blocks, base_block) - 1;
                             }
@@ -1889,6 +1836,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                             const std::uint64_t full_mask =
                                 (per_page == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << per_page) - 1);
                             const std::uint64_t miss_dev = full_mask & ~m.swa_dev_mask[s][b];
+                            const std::uint64_t miss_host = full_mask & ~m.swa_host_mask[s][b];
                             const std::uint64_t miss_ram = full_mask & ~m.swa_ram_mask[s][b];
                             const std::uint64_t miss_disk = full_mask & ~m.swa_disk_mask[s][b];
                             if (miss_dev != 0) {
@@ -1898,6 +1846,17 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                                     if (first_blk < sink_blocks) {
                                         st.sink_first_missing_dev = std::min(st.sink_first_missing_dev, first_blk);
                                     }
+                                }
+                            }
+                            if (miss_host != 0) {
+                                st.last_missing_host = base_block + (63 - std::countl_zero(miss_host));
+                                if (base_block < sink_blocks) {
+                                    const std::int32_t cap = std::min(per_page, sink_blocks - base_block);
+                                    const std::uint64_t s_mask =
+                                        (cap == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << cap) - 1);
+                                    const std::uint64_t m_sink = miss_host & s_mask;
+                                    if (m_sink != 0)
+                                        st.sink_last_missing_host = base_block + (63 - std::countl_zero(m_sink));
                                 }
                             }
                             if (miss_ram != 0) {
@@ -1927,13 +1886,18 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                                 const std::int32_t blk = base_block + off;
                                 const std::uint8_t mask = m.blockMask(b, g, off);
                                 const bool has_dev = (mask & kBitDevice) != 0;
-                                const bool has_ram = (mask & (kBitHost | kBitPromise)) != 0;
+                                const bool has_host = (mask & kBitHost) != 0;
+                                const bool has_ram = has_host || ((mask & kBitPromise) != 0);
                                 const bool has_disk = has_ram || ((mask & kBitDisk) != 0);
                                 if (!has_dev) {
                                     st.last_missing_dev = blk;
                                     if (blk < sink_blocks) {
                                         st.sink_first_missing_dev = std::min(st.sink_first_missing_dev, blk);
                                     }
+                                }
+                                if (!has_host) {
+                                    st.last_missing_host = blk;
+                                    if (blk < sink_blocks) st.sink_last_missing_host = blk;
                                 }
                                 if (!has_ram) {
                                     st.last_missing_ram = blk;
@@ -1950,6 +1914,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                 } else if (p != kInvalidId) {
                     nb_sc.closed_dev_split = ns[p].closed_dev_split;
                     nb_sc.closed_dev_split_node = ns[p].closed_dev_split_node;
+                    nb_sc.closed_last_missing_host = ns[p].closed_last_missing_host;
                     nb_sc.closed_last_missing_ram = ns[p].closed_last_missing_ram;
                     nb_sc.closed_last_missing_disk = ns[p].closed_last_missing_disk;
                     for (std::size_t s = 0; s < num_swa; ++s) {
@@ -1958,11 +1923,12 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                 } else {
                     nb_sc.closed_dev_split = 0;
                     nb_sc.closed_dev_split_node = kInvalidId;
+                    nb_sc.closed_last_missing_host = -1;
                     nb_sc.closed_last_missing_ram = -1;
                     nb_sc.closed_last_missing_disk = -1;
                     for (std::size_t s = 0; s < num_swa; ++s) {
                         const std::uint32_t g = m.active_swa_groups[s];
-                        swa_sc[s][b] = SwaNodeScratch{-1, -1, -1, cfg.group_sink_blocks[g], -1, -1};
+                        swa_sc[s][b] = SwaNodeScratch{-1, -1, -1, -1, cfg.group_sink_blocks[g], -1, -1, -1};
                     }
                 }
             }
@@ -2146,6 +2112,25 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                 sc.eval_ckpts.push_back(cid);
             }
         }
+        // Pull in logical parent checkpoints along CheckpointTree (e.g., Disk-only non-aligned
+        // tail ancestors that are siblings rather than physical ancestors in BoundaryTree) so
+        // Pass 3 computes exact fallback_tokens and benefit matching the full-tree oracle.
+        for (std::size_t idx = 0; idx < sc.eval_ckpts.size(); ++idx) {
+            std::uint32_t p = m.ckpts[sc.eval_ckpts[idx]].parent_ckpt_id;
+            std::size_t guard = 0;
+            while (p != kInvalidId && guard++ < nc) {
+                const CkptNode& pc = m.ckpts[p];
+                if (!pc.alive || pc.bnode_id == kInvalidId) {
+                    p = pc.parent_ckpt_id;
+                    continue;
+                }
+                if (sc.ckpt_eval_gen[p] == cur_gen) break;
+                visit_bnode_chain(pc.bnode_id);
+                sc.ckpt_eval_gen[p] = cur_gen;
+                sc.eval_ckpts.push_back(p);
+                break;
+            }
+        }
     }
 
     std::size_t eval_disk_only_broken = 0;
@@ -2181,102 +2166,44 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
             if (full == 0) split = 0;
 
             for (std::size_t s = 0; s < num_swa; ++s) {
-                const std::uint32_t g = m.active_swa_groups[s];
-                const std::int32_t grain = cfg.group_block_granularity[g];
-                const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
-                const std::int32_t W = cfg.group_sliding_window[g];
-                const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
-                const std::int32_t past_end = CeilDiv(tokens, grain);
-                const std::int32_t first_row = std::max(0, tokens - W + 1);
-                const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
-                const std::int32_t win_end = past_end;
-                const std::int32_t sink_end = std::min(sink_blocks, win_first);
-
-                if (full_bnode != kInvalidId) {
-                    const SwaNodeScratch& full_swa = swa_sc[s][full_bnode];
-                    const std::int32_t s_end = std::min(sink_end, split / grain);
-                    if (s_end > 0) {
-                        const std::int32_t m_sink = full_swa.sink_first_missing_dev;
-                        if (m_sink < s_end) {
-                            const std::int64_t at = std::int64_t{m_sink} * grain;
-                            split = static_cast<std::int32_t>(at - at % page);
+                const MirrorState::SwaWindow w = m.swaWindowFor(s, tokens);
+                if (full_bnode == kInvalidId) continue;
+                const SwaNodeScratch& full_swa = swa_sc[s][full_bnode];
+                const std::int32_t s_end = std::min(w.sink_end, split / w.grain);
+                if (s_end > 0 && full_swa.sink_first_missing_dev < s_end) {
+                    const std::int64_t at = std::int64_t{full_swa.sink_first_missing_dev} * w.grain;
+                    split = static_cast<std::int32_t>(at - at % page);
+                }
+                const std::int32_t w_end = std::min(w.win_end, split / w.grain);
+                if (w.win_first < w_end && full_swa.last_missing_dev >= w.win_first) {
+                    std::int32_t first_miss = w_end;
+                    std::size_t guard = 0;
+                    for (std::uint32_t cur = full_bnode; cur != kInvalidId && guard++ < nb;
+                         cur = m.bnodes[cur].parent_id) {
+                        const BNode& pn = m.bnodes[cur];
+                        if (pn.tail_tokens != 0 || pn.boundary_tokens < page) break;
+                        const std::int32_t p_base = (pn.boundary_tokens - page) / w.grain;
+                        const std::int32_t p_end = p_base + w.per_page;
+                        if (p_end <= w.win_first) break;
+                        if (p_base < w_end) {
+                            const std::int32_t lo = std::max(w.win_first, p_base);
+                            const std::int32_t hi = std::min(w_end, p_end);
+                            first_miss =
+                                std::min(first_miss, m.swaFirstMissingInPage(cur, s, p_base, lo, hi, kBitDevice));
                         }
                     }
-                    const std::int32_t w_end = std::min(win_end, split / grain);
-                    if (win_first < w_end && full_swa.last_missing_dev >= win_first) {
-                        std::int32_t first_miss = w_end;
-                        std::uint32_t cur = full_bnode;
-                        std::size_t guard = 0;
-                        while (cur != kInvalidId && guard++ < nb) {
-                            const BNode& pn = m.bnodes[cur];
-                            if (pn.tail_tokens != 0 || pn.boundary_tokens < page) break;
-                            const std::int32_t p_base = (pn.boundary_tokens - page) / grain;
-                            const std::int32_t p_end = p_base + per_page;
-                            if (p_end <= win_first) break;
-                            if (p_base < w_end) {
-                                const std::int32_t lo = std::max(win_first, p_base);
-                                const std::int32_t hi = std::min(w_end, p_end);
-                                if (m.swa_slot_use_bitmask[s]) {
-                                    const std::uint32_t off_lo = static_cast<std::uint32_t>(lo - p_base);
-                                    const std::uint32_t width = static_cast<std::uint32_t>(hi - lo);
-                                    const std::uint64_t range_mask =
-                                        ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1))
-                                        << off_lo;
-                                    const std::uint64_t miss = range_mask & ~m.swa_dev_mask[s][cur];
-                                    if (miss != 0) {
-                                        first_miss = std::min(first_miss, p_base + std::countr_zero(miss));
-                                    }
-                                } else {
-                                    for (std::int32_t blk = lo; blk < hi; ++blk) {
-                                        if ((m.blockMask(cur, g, blk - p_base) & kBitDevice) == 0) {
-                                            first_miss = std::min(first_miss, blk);
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            cur = pn.parent_id;
-                        }
-                        if (first_miss < w_end) {
-                            const std::int64_t at = std::int64_t{first_miss} * grain;
-                            split = static_cast<std::int32_t>(at - at % page);
-                        }
+                    if (first_miss < w_end) {
+                        const std::int64_t at = std::int64_t{first_miss} * w.grain;
+                        split = static_cast<std::int32_t>(at - at % page);
                     }
                 }
             }
 
-            auto tail_swa_has = [&](std::uint8_t tier_mask) -> bool {
-                for (std::size_t s = 0; s < num_swa; ++s) {
-                    const std::uint32_t g = m.active_swa_groups[s];
-                    const std::int32_t grain = cfg.group_block_granularity[g];
-                    const std::int32_t W = cfg.group_sliding_window[g];
-                    const std::int32_t first_off = std::max(0, tail - W + 1) / grain;
-                    const std::int32_t end_off = CeilDiv(tail, grain);
-                    if (m.swa_slot_use_bitmask[s] && end_off <= 64) {
-                        if (first_off < end_off) {
-                            const std::uint32_t width = static_cast<std::uint32_t>(end_off - first_off);
-                            const std::uint64_t req =
-                                ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1))
-                                << static_cast<unsigned>(first_off);
-                            const std::uint64_t have = (tier_mask == kBitDevice)
-                                                           ? m.swa_dev_mask[s][c.bnode_id]
-                                                           : ((tier_mask & kBitDisk) ? m.swa_disk_mask[s][c.bnode_id]
-                                                                                     : m.swa_ram_mask[s][c.bnode_id]);
-                            if ((have & req) != req) return false;
-                        }
-                    } else {
-                        for (std::int32_t off = first_off; off < end_off; ++off) {
-                            if ((m.blockMask(c.bnode_id, g, off) & tier_mask) == 0) return false;
-                        }
-                    }
-                }
-                return true;
-            };
-
             bool device_tail = (split == full);
             if (tail > 0 && device_tail) {
                 const std::int32_t exp_tail_closed = m.expectedClosedBlocks(tail);
-                if ((exp_tail_closed > 0 && bn.dev_closed_blocks < exp_tail_closed) || !tail_swa_has(kBitDevice)) {
+                if ((exp_tail_closed > 0 && bn.dev_closed_blocks < exp_tail_closed) ||
+                    !m.swaTailCovered(c.bnode_id, tail, kBitDevice)) {
                     device_tail = false;
                 }
             }
@@ -2297,57 +2224,53 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
 
             dev_ok = dev_state_ok && (split == full) && device_tail;
 
-            auto suffix_covered = [&](bool allow_disk) -> bool {
+            // mode: 0 = published Host only (ready), 1 = Host|Promise (ram/pending), 2 = Host|Promise|Disk
+            auto suffix_covered = [&](int mode) -> bool {
                 if (full > split) {
                     if (full_bnode == kInvalidId) return false;
-                    const std::int32_t closed_miss =
-                        allow_disk ? ns[full_bnode].closed_last_missing_disk : ns[full_bnode].closed_last_missing_ram;
+                    const std::int32_t closed_miss = (mode == 0)
+                                                         ? ns[full_bnode].closed_last_missing_host
+                                                         : ((mode == 1) ? ns[full_bnode].closed_last_missing_ram
+                                                                        : ns[full_bnode].closed_last_missing_disk);
                     if (closed_miss >= split) return false;
                     for (std::size_t s = 0; s < num_swa; ++s) {
-                        const std::uint32_t g = m.active_swa_groups[s];
-                        const std::int32_t grain = cfg.group_block_granularity[g];
-                        const std::int32_t W = cfg.group_sliding_window[g];
-                        const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
-                        const std::int32_t past_end = CeilDiv(tokens, grain);
-                        const std::int32_t first_row = std::max(0, tokens - W + 1);
-                        const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
-                        const std::int32_t win_end = past_end;
-                        const std::int32_t sink_end = std::min(sink_blocks, win_first);
-                        const std::int32_t split_blk = split / grain;
-                        const std::int32_t full_blk = full / grain;
+                        const MirrorState::SwaWindow w = m.swaWindowFor(s, tokens);
+                        const std::int32_t split_blk = split / w.grain;
+                        const std::int32_t full_blk = full / w.grain;
                         const SwaNodeScratch& full_swa = swa_sc[s][full_bnode];
 
-                        const std::int32_t s_lo = split_blk;
-                        const std::int32_t s_hi = std::min(sink_end, full_blk);
-                        if (s_lo < s_hi) {
-                            const std::int32_t s_miss =
-                                allow_disk ? full_swa.sink_last_missing_disk : full_swa.sink_last_missing_ram;
-                            if (s_miss >= s_lo) return false;
+                        if (split_blk < std::min(w.sink_end, full_blk)) {
+                            const std::int32_t s_miss = (mode == 0) ? full_swa.sink_last_missing_host
+                                                                    : ((mode == 1) ? full_swa.sink_last_missing_ram
+                                                                                   : full_swa.sink_last_missing_disk);
+                            if (s_miss >= split_blk) return false;
                         }
-                        const std::int32_t w_lo = std::max(win_first, split_blk);
-                        const std::int32_t w_hi = std::min(win_end, full_blk);
-                        if (w_lo < w_hi) {
+                        const std::int32_t w_lo = std::max(w.win_first, split_blk);
+                        if (w_lo < std::min(w.win_end, full_blk)) {
                             const std::int32_t w_miss =
-                                allow_disk ? full_swa.last_missing_disk : full_swa.last_missing_ram;
+                                (mode == 0) ? full_swa.last_missing_host
+                                            : ((mode == 1) ? full_swa.last_missing_ram : full_swa.last_missing_disk);
                             if (w_miss >= w_lo) return false;
                         }
                     }
                 }
                 if (tail > 0 && !device_tail) {
                     const std::int32_t exp_tail_closed = m.expectedClosedBlocks(tail);
-                    const std::int32_t have_closed = allow_disk ? bn.disk_closed_blocks : bn.ram_closed_blocks;
+                    const std::int32_t have_closed = (mode == 0)
+                                                         ? bn.host_closed_blocks
+                                                         : ((mode == 1) ? bn.ram_closed_blocks : bn.disk_closed_blocks);
                     if (exp_tail_closed > 0 && have_closed < exp_tail_closed) return false;
                     const std::uint8_t tier_mask =
-                        allow_disk ? (kBitHost | kBitPromise | kBitDisk) : (kBitHost | kBitPromise);
-                    if (!tail_swa_has(tier_mask)) return false;
+                        (mode == 0) ? kBitHost
+                                    : ((mode == 1) ? (kBitHost | kBitPromise) : (kBitHost | kBitPromise | kBitDisk));
+                    if (!m.swaTailCovered(c.bnode_id, tail, tier_mask)) return false;
                 }
                 return true;
             };
 
-            ram_ok = dev_ok || (ram_state_ok && suffix_covered(/*allow_disk=*/false));
-            ready_ok = dev_ok || (ready_state_ok && ram_ok && bn.promise_state_blocks == 0 &&
-                                  (ns[c.bnode_id].host_ready_prefix_ok != 0));
-            disk_ok = !ram_ok && cfg.has_disk_tier && disk_state_ok && suffix_covered(/*allow_disk=*/true);
+            ready_ok = dev_ok || (ready_state_ok && suffix_covered(/*mode=*/0));
+            ram_ok = ready_ok || (ram_state_ok && suffix_covered(/*mode=*/1));
+            disk_ok = !ram_ok && cfg.has_disk_tier && disk_state_ok && suffix_covered(/*mode=*/2);
         }
 
         const bool avail_now = (ram_ok || disk_ok);

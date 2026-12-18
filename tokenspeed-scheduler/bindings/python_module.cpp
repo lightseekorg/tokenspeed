@@ -1178,7 +1178,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
              "Empty Host L2 pool parents; a parent with any occupied slot counts as used.")
         .def("host_pool_total_blocks", &tokenspeed::Scheduler::HostPoolTotalBlocks,
              "Host L2 pool parents (0 without a Host pool).")
-        .def("host_cache_stats", &tokenspeed::Scheduler::GetHostCacheStats,
+        .def("host_cache_stats", &tokenspeed::Scheduler::GetHostCacheStats, nb::arg("sync_gds_ranker") = true,
              "Host L2 counters and the Device evictions they are read against, cumulative since start. "
              "Accounting only, for tests and inspection: no scheduling decision reads them, the runtime "
              "exports selected counters, and reading them changes nothing.")

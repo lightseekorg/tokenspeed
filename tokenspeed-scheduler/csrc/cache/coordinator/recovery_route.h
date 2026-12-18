@@ -160,6 +160,7 @@ struct RecoveryOverlay {
     std::unordered_set<CacheKey, CacheKeyHash> removed_dev;
     std::unordered_set<CacheKey, CacheKeyHash> added_host;
     std::unordered_set<CacheKey, CacheKeyHash> removed_host;
+    std::unordered_set<CacheKey, CacheKeyHash> removed_disk;
 };
 
 struct BoundaryRecoveryResult {
@@ -218,6 +219,7 @@ inline BoundaryRecoveryResult ResolveBoundaryRecovery(const CacheStore& store, c
         return store.HostPool() != nullptr && store.Groups()[key.group_id].Index().Contains(*store.HostPool(), key);
     };
     const auto disk_has = [&](const CacheKey& key) -> bool {
+        if (overlay && overlay->removed_disk.contains(key)) return false;
         return store.DiskPool() != nullptr && store.Groups()[key.group_id].Index().Contains(*store.DiskPool(), key);
     };
 

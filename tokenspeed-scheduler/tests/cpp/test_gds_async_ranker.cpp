@@ -2521,5 +2521,556 @@ TEST(GdsAsyncRankerTest, UnifiedActiveSetMatchesFullTreeOracle) {
     run_scenario(/*use_swa=*/true);
 }
 
+TEST(GdsAsyncRankerTest, TwoHostSegmentsResumesCleanSuffixWithoutLogicalLoss) {
+    // A02: Host full, Device empty. A is Host-only (1 page + State), B is clean on Host+Disk
+    // (4 pages + State). Requesting 2 blocks split across {1, 2} segments must resume B's
+    // remaining clean pages on segment 2 instead of spilling into logical eviction of A.
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{7, {1, 1}};
+    BlockPool disk{32, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto chain_a = TestChain::Make(100, 1);
+    const auto chain_b = TestChain::Make(500, 4);
+    PublishChain(cache, chain_a);
+    PublishChain(cache, chain_b);
+    CopyChainToHost(cache, host, chain_a);
+    CopyChainToHost(cache, host, chain_b);
+    CopyChainToDisk(cache, disk, chain_b);
+
+    // Evict both A and B off Device so both are Host-resident.
+    for (const auto& c : {chain_a, chain_b}) {
+        const auto st = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = c.Hash()});
+        ASSERT_TRUE(st);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *st));
+        for (auto it = c.hashes.rbegin(); it != c.hashes.rend(); ++it) {
+            const auto kv = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{*it}});
+            ASSERT_TRUE(kv);
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
+        }
+    }
+    ASSERT_EQ(host.NumEmptyLcmBlocks(), 0);
+    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+
+    const std::array<std::uint32_t, 2> groups{0, 0};
+    const std::array<std::int32_t, 2> buckets{0, 0};
+    const std::array<std::size_t, 2> ends{1, 2};
+    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_loss=*/true, /*prefix=*/true);
+    ASSERT_EQ(alloc.accepted_segments, 2u);
+    ASSERT_TRUE(alloc.plan);
+    EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
+    EXPECT_DOUBLE_EQ(alloc.plan->stats.host_watermark, 0.0);
+
+    std::pmr::monotonic_buffer_resource arena;
+    auto victims = TieredVictims(alloc.plan, &arena);
+    CacheCoordinatorTestAccess::CommitVictims(cache, victims);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, chain_a.Hash()).Available());
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, chain_b.Hash()).Available());
+}
+
+TEST(GdsAsyncRankerTest, DirtyStateCleanKvUsesSharedCleanBeforeLogicalLoss) {
+    // A03 + P0-2: Two branches share 3 clean Host+Disk pages (0..2), while their leaf pages
+    // and States are dirty on Host only. With allow_loss=true, Stage 3 must reclaim the
+    // deepest shared clean page (page 2) instead of logically dropping a branch or page 0.
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{7, {1, 1}};
+    BlockPool disk{32, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto branch_a = TestChain::Make(100, 4);
+    TestChain branch_b;
+    branch_b.tokens.assign(branch_a.tokens.begin(), branch_a.tokens.begin() + 3 * kPage);
+    for (int t = 0; t < kPage; ++t) branch_b.tokens.push_back(9000 + t);
+    {
+        ContentHash prior;
+        for (int p = 0; p < 4; ++p) {
+            prior =
+                HashPrefixPage(std::span{branch_b.tokens}.subspan(static_cast<std::size_t>(p) * kPage, kPage), prior);
+            branch_b.hashes.push_back(prior.ToString());
+        }
+    }
+
+    PublishChain(cache, branch_a);
+    PublishChain(cache, branch_b);
+    CopyChainToHost(cache, host, branch_a);
+    CopyChainToHost(cache, host, branch_b);
+    // Persist ONLY shared pages 0..2 KV to Disk (leaf page 3 + both States stay dirty on Host).
+    for (int p = 0; p < 3; ++p) {
+        auto blk = disk.AcquireBlock(0);
+        cache.Disk().CacheDiskBlock(blk, CacheKey{.group_id = 0, .content_hash = ContentHash{branch_a.hashes[p]}}, {});
+    }
+    // Evict both branches off Device so Host holds them.
+    for (const auto& c : {branch_a, branch_b}) {
+        const auto st = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = c.Hash()});
+        ASSERT_TRUE(st);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *st));
+        for (auto it = c.hashes.rbegin(); it != c.hashes.rend(); ++it) {
+            if (const auto kv =
+                    store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{*it}})) {
+                ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
+            }
+        }
+    }
+    ASSERT_EQ(host.NumEmptyLcmBlocks(), 0);
+    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+
+    const std::array<std::uint32_t, 1> groups{0};
+    const std::array<std::int32_t, 1> buckets{0};
+    const std::array<std::size_t, 1> ends{1};
+    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_loss=*/true, /*prefix=*/true);
+    ASSERT_EQ(alloc.accepted_segments, 1u);
+    ASSERT_TRUE(alloc.plan);
+    EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
+    EXPECT_DOUBLE_EQ(alloc.plan->stats.host_watermark, 0.0);
+
+    std::pmr::monotonic_buffer_resource arena;
+    auto victims = TieredVictims(alloc.plan, &arena);
+    CacheCoordinatorTestAccess::CommitVictims(cache, victims);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, branch_a.Hash()).Available());
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, branch_b.Hash()).Available());
+    // Deepest shared clean page (page 2) is released before page 0!
+    EXPECT_TRUE(
+        cache.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{branch_a.hashes[0]}}));
+    EXPECT_FALSE(
+        cache.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{branch_a.hashes[2]}}));
+}
+
+TEST(GdsAsyncRankerTest, DiskMemBackedProtectsDiskOnlyKvAndEvictsBackupCheckpoint) {
+    // A04: A has Device State + Disk-only KV + Disk State; B has full Device+Disk 4-page chain.
+    // Full Disk requesting 2 blocks may release A's redundant Disk State but MUST preserve A's
+    // unique Disk KV and take the remaining block from B.
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{32, {1, 1}};
+    BlockPool disk{7, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto chain_a = TestChain::Make(100, 1);
+    const auto chain_b = TestChain::Make(500, 4);
+    PublishChain(cache, chain_a);
+    PublishChain(cache, chain_b);
+    CopyChainToDisk(cache, disk, chain_a);
+    CopyChainToDisk(cache, disk, chain_b);
+    // Evict A's KV from Device (leaving A's State on Device, A's KV Disk-only).
+    const auto a_dev_kv =
+        store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{chain_a.hashes[0]}});
+    ASSERT_TRUE(a_dev_kv);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *a_dev_kv));
+    ASSERT_EQ(disk.NumEmptyLcmBlocks(), 0);
+
+    const std::array<std::uint32_t, 2> groups{0, 0};
+    const std::array<std::int32_t, 2> buckets{0, 0};
+    auto batch = cache.Disk().AcquireDiskBlocksPrefix(groups, buckets);
+    EXPECT_EQ(batch.allocated, 2u);
+    EXPECT_TRUE(
+        cache.Disk().ContainsDiskCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{chain_a.hashes[0]}}));
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, chain_a.Hash()).Available());
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, chain_b.Hash()).Available());
+}
+
+TEST(GdsAsyncRankerTest, DiskGdsDoesNotFallbackToUnguardedLruOnPartialHistory) {
+    // A05: Two Host checkpoints C1 and C2 share Disk-only Page 0 KV (no Disk State at all).
+    // Full Disk under GDS must NOT let block-level LRU evict shared ancestor Page 0 and
+    // cascade-break both live Host checkpoints.
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{32, {1, 1}};
+    BlockPool disk{1, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto branch_a = TestChain::Make(100, 2);
+    TestChain branch_b;
+    branch_b.tokens.assign(branch_a.tokens.begin(), branch_a.tokens.begin() + kPage);
+    for (int t = 0; t < kPage; ++t) branch_b.tokens.push_back(8000 + t);
+    {
+        ContentHash prior;
+        for (int p = 0; p < 2; ++p) {
+            prior =
+                HashPrefixPage(std::span{branch_b.tokens}.subspan(static_cast<std::size_t>(p) * kPage, kPage), prior);
+            branch_b.hashes.push_back(prior.ToString());
+        }
+    }
+    PublishChain(cache, branch_a);
+    PublishChain(cache, branch_b);
+    CopyChainToHost(cache, host, branch_a);
+    CopyChainToHost(cache, host, branch_b);
+    // Put shared Page 0 on Disk only; keep Page 1 + States on Host only.
+    {
+        auto dkv = disk.AcquireBlock(0);
+        cache.Disk().CacheDiskBlock(dkv, CacheKey{.group_id = 0, .content_hash = ContentHash{branch_a.hashes[0]}}, {});
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(
+            cache, CacheKey{.group_id = 0, .content_hash = ContentHash{branch_a.hashes[0]}}));
+    }
+    for (const auto& c : {branch_a, branch_b}) {
+        const auto dst = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = c.Hash()});
+        ASSERT_TRUE(dst);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *dst));
+        for (auto it = c.hashes.rbegin(); it != c.hashes.rend(); ++it) {
+            if (const auto dkv =
+                    store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{*it}})) {
+                ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *dkv));
+            }
+        }
+    }
+    ASSERT_EQ(disk.NumEmptyLcmBlocks(), 0);
+
+    const std::array<std::uint32_t, 1> groups{0};
+    const std::array<std::int32_t, 1> buckets{0};
+    auto batch = cache.Disk().AcquireDiskBlocksPrefix(groups, buckets);
+    EXPECT_EQ(batch.allocated, 0u);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, branch_a.Hash()).Available());
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, branch_b.Hash()).Available());
+}
+
+TEST(GdsAsyncRankerTest, DiskHeapSurvivesAvoidRetryAndNonDiskChildRemoval) {
+    // A06: (1) Avoiding all Disk victims and retrying without avoid must preserve all candidates.
+    // (2) Removing a Device-only child checkpoint must promote its Disk-only parent into the heap.
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{32, {1, 1}};
+    BlockPool disk{3, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto child = TestChain::Make(100, 3);
+    const auto parent = child.Prefix(2);
+    PublishChain(cache, parent);
+    PublishChain(cache, child);
+    CopyChainToDisk(cache, disk, parent);
+    // Evict parent from Device so parent is Disk-only while child stays Device-only.
+    {
+        const auto pst = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = parent.Hash()});
+        ASSERT_TRUE(pst);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *pst));
+    }
+    ASSERT_EQ(disk.NumEmptyLcmBlocks(), 0);
+
+    // While child lives on Device, parent is not an all-tier leaf -> cannot evict parent.
+    const std::array<std::uint32_t, 1> groups{0};
+    const std::array<std::int32_t, 1> buckets{0};
+    EXPECT_EQ(cache.Disk().AcquireDiskBlocksPrefix(groups, buckets).allocated, 0u);
+
+    // Now evict Device-only child -> BoundaryTree observer must auto-promote Disk parent!
+    {
+        const auto cst = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = child.Hash()});
+        ASSERT_TRUE(cst);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *cst));
+    }
+
+    // First attempt avoids all victims -> 0 allocated, heap must NOT lose parent!
+    auto declined =
+        cache.Disk().AcquireDiskBlocksPrefix(groups, buckets, [](std::uint32_t, CacheBlockLocation) { return true; });
+    EXPECT_EQ(declined.allocated, 0u);
+    EXPECT_TRUE(declined.declined_eviction);
+
+    // Second attempt without avoid -> must succeed and allocate 1 block by evicting parent!
+    auto ok = cache.Disk().AcquireDiskBlocksPrefix(groups, buckets);
+    EXPECT_EQ(ok.allocated, 1u);
+}
+
+TEST(GdsAsyncRankerTest, DiskRouteLossCountedWhenDeviceCopyIsUnusable) {
+    // A08 residual: Page 0 Disk-only, Page 1 Device+Disk, Page 2 + State Disk-only.
+    // Erasing Page 1 from Disk breaks the route (Device lacks Page 0) and must increment disk_route_losses.
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{32, {1, 1}};
+    BlockPool disk{32, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto chain = TestChain::Make(100, 3);
+    PublishChain(cache, chain);
+    CopyChainToDisk(cache, disk, chain);
+    // Evict State, Page 2, and Page 0 from Device, leaving ONLY Page 1 on Device + Disk.
+    {
+        const auto st = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = chain.Hash()});
+        ASSERT_TRUE(st);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *st));
+        for (int p : {2, 0}) {
+            const auto kv =
+                store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[p]}});
+            ASSERT_TRUE(kv);
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
+        }
+    }
+    auto snap_before = store.GdsRanker()->SyncAndSnapshot();
+    ASSERT_TRUE(snap_before);
+    EXPECT_EQ(snap_before->disk_route_losses, 0u);
+    EXPECT_EQ(snap_before->broken_units, 0u);
+
+    ASSERT_TRUE(
+        cache.Disk().DropUnreadableEntry(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[1]}}));
+    auto snap_after = store.GdsRanker()->SyncAndSnapshot();
+    ASSERT_TRUE(snap_after);
+    EXPECT_EQ(snap_after->broken_units, 1u);
+    EXPECT_EQ(snap_after->disk_route_losses, 1u);
+}
+
+TEST(GdsAsyncRankerTest, DeviceOnlyPageZeroWithDiskSuffixMigratesWithoutLogicalLoss) {
+    // A09 residual: Page 0 is on Device ONLY (not on Disk!), Pages 1..3 + State are Disk-only.
+    // Under write-back with free Host capacity, evicting Page 0 must write back Page 0 to Host
+    // without requiring State to be on Device, keeping 0 logical evictions and a valid route.
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{32, {1, 1}};
+    BlockPool disk{32, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto chain = TestChain::Make(100, 4);
+    PublishChain(cache, chain);
+    // Persist ONLY Pages 1..3 KV and State to Disk (Page 0 stays Device-only!).
+    for (int p = 1; p < 4; ++p) {
+        auto blk = disk.AcquireBlock(0);
+        cache.Disk().CacheDiskBlock(blk, CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[p]}}, {});
+    }
+    {
+        auto blk = disk.AcquireBlock(1);
+        cache.Disk().CacheDiskBlock(blk, CacheKey{.group_id = 1, .content_hash = chain.Hash()}, {});
+    }
+    // Evict State and Pages 1..3 from Device so Page 0 is Device-only.
+    {
+        const auto st = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = chain.Hash()});
+        ASSERT_TRUE(st);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *st));
+        for (int p = 3; p >= 1; --p) {
+            const auto kv =
+                store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[p]}});
+            ASSERT_TRUE(kv);
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
+        }
+    }
+    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+
+    auto dev_pins = DrainEmptyBlocks(device);
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    auto demands = EmptyBlockDemands(store);
+    demands[0].any_bucket_blocks = 1;
+    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_TRUE(plan->gds && plan->gds->tiered);
+    EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u);
+    EXPECT_EQ(plan->gds->tiered->stats.logical_evictions, 0u);
+    ASSERT_EQ(plan->gds->tiered->host_copies.size(), 1u);
+    EXPECT_EQ(plan->gds->tiered->host_copies[0],
+              (CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[0]}}));
+}
+
+TEST(GdsAsyncRankerTest, DiskOnlyTailLogicalAncestorMatchesFullTreeBenefit) {
+    // Gemini P1-1: 6-token Disk-only tail parent and 8-token Device child are siblings in
+    // BoundaryTree (both hang off page 0) but parent->child in CheckpointTree. Production
+    // snapshot must pull in the Disk-only tail logical ancestor and match full-tree benefit.
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{32, {1, 1}};
+    BlockPool disk{32, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto full_chain = TestChain::Make(100, 2);  // 8 tokens
+    const std::vector<std::int32_t> tail_tokens(full_chain.tokens.begin(), full_chain.tokens.begin() + 6);
+    const ContentHash p0_hash{full_chain.hashes[0]};
+    const ContentHash tail_hash = HashPrefixPage(std::span{tail_tokens}.subspan(kPage, 2), p0_hash);
+
+    // Publish 6-token tail checkpoint.
+    {
+        const std::vector<std::string> full_page_hashes{full_chain.hashes[0]};
+        const TailPublication tail_pub{.tail_tokens = 2, .hash = tail_hash};
+        std::vector<BlockTable> tables(cache.NumGroups());
+        auto admitted = AdmitForTest(cache, tables, 6);
+        ASSERT_TRUE(admitted);
+        cache.CacheCompletedBlocks(
+            tables,
+            RequestProgress{.completed_pages = CompletedPages{.tokens = tail_tokens,
+                                                              .prefix_hashes = full_page_hashes,
+                                                              .tail = tail_pub,
+                                                              .publish_state = true,
+                                                              .boundary_kind = CacheBoundaryKind::kEndpoint},
+                            .num_computed_tokens = 6},
+            admitted->access_epoch);
+        cache.Free(tables);
+    }
+    // Copy 6-token tail + page 0 to Disk and evict tail KV & State from Device.
+    {
+        auto d0 = disk.AcquireBlock(0);
+        cache.Disk().CacheDiskBlock(d0, CacheKey{.group_id = 0, .content_hash = p0_hash}, {});
+        auto dt = disk.AcquireBlock(0);
+        cache.Disk().CacheDiskBlock(dt, CacheKey{.group_id = 0, .content_hash = tail_hash}, {});
+        auto ds = disk.AcquireBlock(1);
+        cache.Disk().CacheDiskBlock(ds, CacheKey{.group_id = 1, .content_hash = tail_hash}, {});
+        const auto st = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = tail_hash});
+        ASSERT_TRUE(st);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *st));
+        if (const auto kv = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = tail_hash})) {
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
+        }
+        const auto tail_rec = ResolveBoundaryRecovery(store, tail_hash);
+        ASSERT_TRUE(tail_rec.Available());
+        ASSERT_FALSE(tail_rec.ready);
+    }
+
+    // Now publish 8-token full-page child on Device.
+    PublishChain(cache, full_chain);
+
+    auto act = store.GdsRanker()->SyncAndSnapshot();
+    auto full = store.GdsRanker()->SnapshotFullTreeForTest();
+    ASSERT_TRUE(act);
+    ASSERT_TRUE(full);
+    ExpectSnapshotsEquivalent(*act, *full);
+    const auto mit = act->ckpt_meta.find(full_chain.Hash());
+    ASSERT_NE(mit, act->ckpt_meta.end());
+    EXPECT_EQ(mit->second.fallback_tokens, 6);
+}
+
+TEST(GdsAsyncRankerTest, HostLosslessMinimizePreservesContiguousPrefix) {
+    // Gemini P2-2: With packing=2 on Host KV, page 2 shares a parent with a pinned slot while
+    // pages 0 and 1 fill one parent. Minimizing removals for 1 parent (2 slots) must NOT
+    // restore page 2 while leaving pages 0 & 1 removed (no shallow prefix hole).
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = kPage},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    BlockPool device{16, {2, 1}};
+    BlockPool host{3, {2, 1}};
+    BlockPool disk{16, {2, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto chain = TestChain::Make(100, 3);
+    PublishChain(cache, chain);
+    CopyChainToHost(cache, host, chain);
+    CopyChainToDisk(cache, disk, chain);
+    // Pin the remaining slot in page 2's parent so freeing page 2 alone cannot free a parent.
+    auto host_pin = host.AcquireBlock(0);
+    ASSERT_TRUE(host_pin);
+    ASSERT_EQ(host.NumEmptyLcmBlocks(), 0);
+
+    // Move chain off Device so it is Host-only (clean on Disk).
+    {
+        const auto st = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = chain.Hash()});
+        ASSERT_TRUE(st);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *st));
+        for (auto it = chain.hashes.rbegin(); it != chain.hashes.rend(); ++it) {
+            const auto kv = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{*it}});
+            ASSERT_TRUE(kv);
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
+        }
+    }
+    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+
+    const std::array<std::uint32_t, 2> groups{0, 0};
+    const std::array<std::int32_t, 2> buckets{0, 0};
+    const std::array<std::size_t, 1> ends{2};
+    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_loss=*/false, /*prefix=*/true);
+    ASSERT_EQ(alloc.accepted_segments, 1u);
+    ASSERT_TRUE(alloc.plan);
+
+    std::pmr::monotonic_buffer_resource arena;
+    auto victims = TieredVictims(alloc.plan, &arena);
+    CacheCoordinatorTestAccess::CommitVictims(cache, victims);
+    const bool p0 =
+        cache.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[0]}});
+    const bool p1 =
+        cache.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[1]}});
+    const bool p2 =
+        cache.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[2]}});
+    // If page 0 or page 1 was evicted, page 2 must NOT remain cached as an island!
+    if (!p0 || !p1) {
+        EXPECT_FALSE(p2);
+    }
+}
+
+TEST(GdsAsyncRankerTest, SwaPromiseReadinessMatchesDirectResolution) {
+    // Gemini P2-4: Verify both directions of SWA + Promise readiness against ResolveBoundaryRecovery:
+    // (a) SWA KV has Promise only -> pending_units == 1, ready_units == 0.
+    // (b) State on Device + Promise + published Host KV -> ready_units == 1, pending_units == 0.
+    GdsRankConfig cfg;
+    cfg.prefix_granularity = kPage;
+    cfg.num_groups = 3;
+    cfg.num_state_groups = 1;
+    cfg.group_is_state = {false, false, true};
+    cfg.group_is_prefix_closed = {true, false, false};
+    cfg.group_is_sliding = {false, true, false};
+    cfg.group_is_replayable = {false, false, false};
+    cfg.group_sliding_window = {0, kPage, 0};
+    cfg.group_sink_blocks = {0, 0, 0};
+    cfg.group_blocks_per_boundary = {1, 1, 1};
+    cfg.group_block_granularity = {kPage, kPage, 0};
+    cfg.device_group_weights = {1, 1, 1};
+    cfg.device_scale = 1;
+    cfg.host_group_weights = {1, 1, 1};
+    cfg.host_scale = 1;
+    cfg.host_group_packing = {1, 1, 1};
+    cfg.has_host_tier = true;
+    cfg.has_disk_tier = false;
+    cfg.write_back_evictions = true;
+    cfg.prefill_cost = {1.0, 0.0};
+
+    GdsRankWorker worker(cfg);
+    const auto chain = TestChain::Make(42, 1);
+    const ContentHash h{chain.hashes[0]};
+
+    // Case A: Full KV + State published on Host, SWA KV has Promise ONLY -> pending, NOT ready!
+    worker.PushEvent(
+        GdsMutationEvent{.kind = GdsMutationKind::kBoundaryLink, .hash = h, .tokens = kPage, .tail_tokens = 0});
+    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
+                                      .tier = CacheTier::kHost,
+                                      .key = CacheKey{.group_id = 0, .content_hash = h}});
+    worker.PushEvent(GdsMutationEvent{
+        .kind = GdsMutationKind::kHostPromise, .flag = true, .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
+                                      .tier = CacheTier::kHost,
+                                      .key = CacheKey{.group_id = 2, .content_hash = h}});
+    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kCheckpointObserve,
+                                      .flag = false,
+                                      .hash = h,
+                                      .tokens = kPage,
+                                      .sequence = 1,
+                                      .touch_seq = 1});
+
+    auto snap_a = worker.SyncAndSnapshot();
+    ASSERT_TRUE(snap_a);
+    EXPECT_EQ(snap_a->ready_units, 0u);
+    EXPECT_EQ(snap_a->pending_units, 1u);
+    ExpectSnapshotsEquivalent(*snap_a, *worker.SnapshotFullTreeForTest());
+
+    // Case B: Publish SWA KV on Host, move State to Device + add write-back Promise on State -> ready, NOT pending!
+    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
+                                      .tier = CacheTier::kHost,
+                                      .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(GdsMutationEvent{
+        .kind = GdsMutationKind::kHostPromise, .flag = false, .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryErase,
+                                      .tier = CacheTier::kHost,
+                                      .key = CacheKey{.group_id = 2, .content_hash = h}});
+    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
+                                      .tier = CacheTier::kDevice,
+                                      .key = CacheKey{.group_id = 2, .content_hash = h}});
+    worker.PushEvent(GdsMutationEvent{
+        .kind = GdsMutationKind::kHostPromise, .flag = true, .key = CacheKey{.group_id = 2, .content_hash = h}});
+
+    auto snap_b = worker.SyncAndSnapshot();
+    ASSERT_TRUE(snap_b);
+    EXPECT_EQ(snap_b->ready_units, 1u);
+    EXPECT_EQ(snap_b->pending_units, 0u);
+    ExpectSnapshotsEquivalent(*snap_b, *worker.SnapshotFullTreeForTest());
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

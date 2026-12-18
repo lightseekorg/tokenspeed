@@ -187,8 +187,9 @@ public:
             host_orphan_cursor_ = 0;
             host_backed_cursor_ = 0;
             clean_victim_cursor_ = 0;
-            deferred_clean_indices_.clear();
-            deferred_clean_cursor_ = 0;
+            staged_clean_window_.clear();
+            staged_clean_cursor_ = 0;
+            active_host_backed_.reset();
             host_ranked_cursor_ = 0;
             promoted_dev_ = {};
             promoted_host_backed_ = {};
@@ -308,14 +309,50 @@ private:
         std::size_t first{0};
         std::size_t count{0};
         bool is_clean_copy{false};
+        // Non-zero when this set belongs to a contiguous leaf-to-root kHostDiskBacked KV suffix:
+        // minimizeLosslessHostRemovals() walks shallowest-to-deepest and stops restoring deeper
+        // pages of the same chain once a shallower page must remain removed (prevents prefix holes).
+        std::uint32_t chain_id{0};
+    };
+
+    enum class PlanCkptState : std::uint8_t {
+        kLive = 0,
+        kHostCleared = 1,   // Host copy released losslessly (route survives on Disk/Device)
+        kLowerCleared = 2,  // Host evicted while Device State still survives
+        kDropped = 3,       // Logically dropped across all tiers
+    };
+
+    struct SubtreeCkptDelta {
+        std::int32_t any{0};
+        std::int32_t lower{0};
+        std::int32_t host{0};
+    };
+
+    struct CkptStateUndoEntry {
+        const BoundaryTree::Node* node{nullptr};
+        PlanCkptState prev{PlanCkptState::kLive};
+    };
+
+    // Tracks an in-progress kHostDiskBacked unit whose State or deepest clean KV pages already
+    // satisfied an earlier segment demand so subsequent segments resume its remaining clean pages
+    // before popping a new unit or spilling into logical Host eviction (A02).
+    struct ActiveHostBackedUnit {
+        GdsRankedUnit unit;
+        const BoundaryTree::Node* leaf_node{nullptr};
+        const BoundaryTree::Node* next_kv_node{nullptr};
+        const BoundaryTree::Node* prev_kv_node{nullptr};
+        bool leaf{false};
+        std::uint32_t chain_id{0};
     };
 
     void minimizeLosslessHostRemovals() {
         if (!host_plan_ || lossless_host_sets_.empty() || host_removals_.empty()) return;
         std::vector<std::uint8_t> cancelled(host_removals_.size(), 0);
+        std::unordered_set<std::uint32_t> blocked_chains;
         bool any_cancelled = false;
         for (auto it = lossless_host_sets_.rbegin(); it != lossless_host_sets_.rend(); ++it) {
             if (it->count == 0 || it->first + it->count > host_removals_.size()) continue;
+            if (it->chain_id != 0 && blocked_chains.contains(it->chain_id)) continue;
             for (std::size_t i = 0; i < it->count; ++i) {
                 const auto& rec = host_removals_[it->first + i];
                 host_plan_->Restore(rec.member.group, rec.member.location);
@@ -336,6 +373,9 @@ private:
                     const auto& rec = host_removals_[it->first + i];
                     host_plan_->Remove(rec.member.group, rec.member.location);
                 }
+                if (it->chain_id != 0) {
+                    blocked_chains.insert(it->chain_id);
+                }
             }
         }
         if (any_cancelled) {
@@ -351,6 +391,12 @@ private:
         lossless_host_sets_.clear();
     }
 
+    struct CleanCandidate {
+        std::int32_t depth{0};
+        ContentHash hash{};
+        std::vector<std::tuple<std::uint32_t, CacheBlockLocation, CacheKey, std::int32_t>> members;
+    };
+
     struct HostUndoMark {
         std::size_t host_removals_size{0};
         std::size_t lossless_host_sets_size{0};
@@ -358,16 +404,16 @@ private:
         std::size_t losses_size{0};
         std::size_t fresh_rejections_size{0};
         std::size_t host_kept_added_size{0};
-        std::size_t dropped_ckpts_added_size{0};
-        std::size_t dropped_lower_nodes_size{0};
-        std::size_t host_cleared_nodes_size{0};
+        std::size_t ckpt_state_log_size{0};
         std::size_t host_orphan_cursor{0};
         std::size_t host_backed_cursor{0};
         std::size_t clean_victim_cursor{0};
-        std::size_t deferred_clean_size{0};
-        std::size_t deferred_clean_cursor{0};
+        std::vector<CleanCandidate> staged_clean_window;
+        std::size_t staged_clean_cursor{0};
         std::size_t host_ranked_cursor{0};
         std::size_t trace_size{0};
+        std::uint32_t next_clean_chain_id{1};
+        std::optional<ActiveHostBackedUnit> active_host_backed;
         std::priority_queue<GdsRankedUnit, std::vector<GdsRankedUnit>, HostBackedUnitGreater> promoted_host_backed;
         std::priority_queue<GdsRankedUnit, std::vector<GdsRankedUnit>, RankedUnitGreater> promoted_host;
         GdsEvictionStats stats;
@@ -381,16 +427,16 @@ private:
             .losses_size = losses_.size(),
             .fresh_rejections_size = fresh_rejections_.size(),
             .host_kept_added_size = host_kept_log_.size(),
-            .dropped_ckpts_added_size = dropped_ckpt_log_.size(),
-            .dropped_lower_nodes_size = dropped_lower_node_log_.size(),
-            .host_cleared_nodes_size = host_cleared_node_log_.size(),
+            .ckpt_state_log_size = ckpt_state_undo_log_.size(),
             .host_orphan_cursor = host_orphan_cursor_,
             .host_backed_cursor = host_backed_cursor_,
             .clean_victim_cursor = clean_victim_cursor_,
-            .deferred_clean_size = deferred_clean_indices_.size(),
-            .deferred_clean_cursor = deferred_clean_cursor_,
+            .staged_clean_window = staged_clean_window_,
+            .staged_clean_cursor = staged_clean_cursor_,
             .host_ranked_cursor = host_ranked_cursor_,
             .trace_size = trace_.size(),
+            .next_clean_chain_id = next_clean_chain_id_,
+            .active_host_backed = active_host_backed_,
             .promoted_host_backed = promoted_host_backed_,
             .promoted_host = promoted_host_,
             .stats = stats_,
@@ -419,32 +465,30 @@ private:
             host_kept_set_.erase(host_kept_log_.back());
             host_kept_log_.pop_back();
         }
-        while (dropped_ckpt_log_.size() > mark.dropped_ckpts_added_size) {
-            const auto& hash = dropped_ckpt_log_.back();
-            dropped_ckpts_.erase(hash);
-            if (const auto* node = store_.Boundaries().Find(hash)) {
-                for (const auto* anc = node; anc != nullptr; anc = anc->parent) {
-                    --dropped_subtree_delta_[anc];
+        while (ckpt_state_undo_log_.size() > mark.ckpt_state_log_size) {
+            const CkptStateUndoEntry entry = ckpt_state_undo_log_.back();
+            ckpt_state_undo_log_.pop_back();
+            const PlanCkptState cur = ckptState(*entry.node);
+            if (cur == PlanCkptState::kDropped && entry.prev != PlanCkptState::kDropped) {
+                dropped_ckpts_.erase(entry.node->hash);
+            }
+            if (entry.prev == PlanCkptState::kLive) {
+                ckpt_plan_state_.erase(entry.node);
+            } else {
+                ckpt_plan_state_[entry.node] = entry.prev;
+            }
+            const SubtreeCkptDelta prev_c = ckptContrib(*entry.node, entry.prev);
+            const SubtreeCkptDelta cur_c = ckptContrib(*entry.node, cur);
+            const SubtreeCkptDelta restore_d{prev_c.any - cur_c.any, prev_c.lower - cur_c.lower,
+                                             prev_c.host - cur_c.host};
+            if (restore_d.any != 0 || restore_d.lower != 0 || restore_d.host != 0) {
+                for (const auto* anc = entry.node; anc != nullptr; anc = anc->parent) {
+                    auto& d = ckpt_subtree_delta_[anc];
+                    d.any -= restore_d.any;
+                    d.lower -= restore_d.lower;
+                    d.host -= restore_d.host;
                 }
             }
-            dropped_ckpt_log_.pop_back();
-        }
-        while (dropped_lower_node_log_.size() > mark.dropped_lower_nodes_size) {
-            const auto* node = dropped_lower_node_log_.back();
-            for (const auto* anc = node; anc != nullptr; anc = anc->parent) {
-                --dropped_lower_subtree_delta_[anc];
-            }
-            dropped_lower_node_log_.pop_back();
-        }
-        while (host_cleared_node_log_.size() > mark.host_cleared_nodes_size) {
-            const auto* node = host_cleared_node_log_.back();
-            host_cleared_nodes_.erase(node);
-            if (node->HasCheckpoint(BoundaryTree::kHost)) {
-                for (const auto* anc = node; anc != nullptr; anc = anc->parent) {
-                    --host_cleared_subtree_delta_[anc];
-                }
-            }
-            host_cleared_node_log_.pop_back();
         }
         losses_.resize(mark.losses_size);
         while (fresh_rejections_.size() > mark.fresh_rejections_size) {
@@ -454,10 +498,12 @@ private:
         host_orphan_cursor_ = mark.host_orphan_cursor;
         host_backed_cursor_ = mark.host_backed_cursor;
         clean_victim_cursor_ = mark.clean_victim_cursor;
-        deferred_clean_indices_.resize(mark.deferred_clean_size);
-        deferred_clean_cursor_ = mark.deferred_clean_cursor;
+        staged_clean_window_ = mark.staged_clean_window;
+        staged_clean_cursor_ = mark.staged_clean_cursor;
         host_ranked_cursor_ = mark.host_ranked_cursor;
         trace_.resize(mark.trace_size);
+        next_clean_chain_id_ = mark.next_clean_chain_id;
+        active_host_backed_ = mark.active_host_backed;
         promoted_host_backed_ = mark.promoted_host_backed;
         promoted_host_ = mark.promoted_host;
         stats_ = mark.stats;
@@ -473,14 +519,60 @@ private:
         return constraints_ != nullptr && constraints_->request_reclaim_locations.contains(loc);
     }
 
+    PlanCkptState ckptState(const BoundaryTree::Node& node) const noexcept {
+        const auto it = ckpt_plan_state_.find(&node);
+        return it == ckpt_plan_state_.end() ? PlanCkptState::kLive : it->second;
+    }
+
+    SubtreeCkptDelta ckptContrib(const BoundaryTree::Node& node, PlanCkptState st) const noexcept {
+        const std::int32_t has_host = node.HasCheckpoint(BoundaryTree::kHost) ? 1 : 0;
+        const std::int32_t has_lower = (has_host || node.HasCheckpoint(BoundaryTree::kDisk)) ? 1 : 0;
+        const std::int32_t has_any = (has_lower || node.HasCheckpoint(BoundaryTree::kDevice)) ? 1 : 0;
+        switch (st) {
+            case PlanCkptState::kLive:
+                return {has_any, has_lower, has_host};
+            case PlanCkptState::kHostCleared:
+                return {has_any, has_lower, 0};
+            case PlanCkptState::kLowerCleared:
+                return {has_any, 0, 0};
+            case PlanCkptState::kDropped:
+                return {0, 0, 0};
+        }
+        return {0, 0, 0};
+    }
+
+    // Single monotonic state-transition driver for all checkpoint subtree counters (any/lower/host).
+    // Guarantees every Host clear / Device drop updates all three dimensions consistently with O(depth)
+    // propagation and a single rollback log entry.
+    void transitionCkpt(const BoundaryTree::Node& node, PlanCkptState target) {
+        const PlanCkptState cur = ckptState(node);
+        if (static_cast<std::uint8_t>(target) <= static_cast<std::uint8_t>(cur)) return;
+        ckpt_state_undo_log_.push_back(CkptStateUndoEntry{&node, cur});
+        ckpt_plan_state_[&node] = target;
+        if (target == PlanCkptState::kDropped) {
+            dropped_ckpts_.insert(node.hash);
+        }
+        const SubtreeCkptDelta before = ckptContrib(node, cur);
+        const SubtreeCkptDelta after = ckptContrib(node, target);
+        const SubtreeCkptDelta removed{before.any - after.any, before.lower - after.lower, before.host - after.host};
+        if (removed.any != 0 || removed.lower != 0 || removed.host != 0) {
+            for (const auto* anc = &node; anc != nullptr; anc = anc->parent) {
+                auto& d = ckpt_subtree_delta_[anc];
+                d.any += removed.any;
+                d.lower += removed.lower;
+                d.host += removed.host;
+            }
+        }
+    }
+
     std::int32_t liveAnySubtreeCkpts(const BoundaryTree::Node& node) const noexcept {
-        const auto it = dropped_subtree_delta_.find(&node);
-        const std::int32_t dropped = it == dropped_subtree_delta_.end() ? 0 : it->second;
+        const auto it = ckpt_subtree_delta_.find(&node);
+        const std::int32_t dropped = it == ckpt_subtree_delta_.end() ? 0 : it->second.any;
         return std::max<std::int32_t>(0, node.AnyTierCheckpointsInSubtree() - dropped);
     }
 
     bool hasLiveCheckpointAt(const BoundaryTree::Node& node) const noexcept {
-        if (dropped_ckpts_.contains(node.hash)) return false;
+        if (ckptState(node) == PlanCkptState::kDropped) return false;
         return node.HasCheckpoint(BoundaryTree::kDevice) || node.HasCheckpoint(BoundaryTree::kHost) ||
                node.HasCheckpoint(BoundaryTree::kDisk);
     }
@@ -547,19 +639,23 @@ private:
     }
 
     std::int32_t liveLowerSubtreeCkpts(const BoundaryTree::Node& node) const noexcept {
-        const auto it = dropped_lower_subtree_delta_.find(&node);
-        const std::int32_t dropped = it == dropped_lower_subtree_delta_.end() ? 0 : it->second;
+        const auto it = ckpt_subtree_delta_.find(&node);
+        const std::int32_t dropped = it == ckpt_subtree_delta_.end() ? 0 : it->second.lower;
         return std::max<std::int32_t>(0, node.LowerTierCheckpointsInSubtree() - dropped);
     }
 
     std::int32_t liveHostSubtreeCkpts(const BoundaryTree::Node& node) const noexcept {
-        const auto it = host_cleared_subtree_delta_.find(&node);
-        const std::int32_t cleared = it == host_cleared_subtree_delta_.end() ? 0 : it->second;
+        const auto it = ckpt_subtree_delta_.find(&node);
+        const std::int32_t cleared = it == ckpt_subtree_delta_.end() ? 0 : it->second.host;
         return std::max<std::int32_t>(0, node.checkpoint_boundaries_in_subtree[BoundaryTree::kHost] - cleared);
     }
 
+    bool isHostCleared(const BoundaryTree::Node& node) const noexcept {
+        return static_cast<std::uint8_t>(ckptState(node)) >= static_cast<std::uint8_t>(PlanCkptState::kHostCleared);
+    }
+
     bool hasLiveHostCheckpointAt(const BoundaryTree::Node& node) const noexcept {
-        if (dropped_ckpts_.contains(node.hash) || host_cleared_nodes_.contains(&node)) return false;
+        if (isHostCleared(node)) return false;
         return node.HasCheckpoint(BoundaryTree::kHost);
     }
 
@@ -575,14 +671,14 @@ private:
     }
 
     void markCheckpointHostCleared(const BoundaryTree::Node& node) {
-        if (!host_cleared_nodes_.insert(&node).second) return;
-        host_cleared_node_log_.push_back(&node);
-        if (node.HasCheckpoint(BoundaryTree::kHost)) {
-            for (const auto* anc = &node; anc != nullptr; anc = anc->parent) {
-                ++host_cleared_subtree_delta_[anc];
-            }
-        }
+        transitionCkpt(node, PlanCkptState::kHostCleared);
     }
+
+    void markCheckpointLowerCleared(const BoundaryTree::Node& node) {
+        transitionCkpt(node, PlanCkptState::kLowerCleared);
+    }
+
+    void markCheckpointDropped(const BoundaryTree::Node& node) { transitionCkpt(node, PlanCkptState::kDropped); }
 
     void markCheckpointDevReleased(const BoundaryTree::Node& node) { dev_released_ckpts_.insert(node.hash); }
 
@@ -708,46 +804,149 @@ private:
         return true;
     }
 
-    void evictNodeOrphanBlocks(const BoundaryTree::Node& node) {
-        CacheKey boundary{.content_hash = node.hash};
-        store_.ForEachBoundaryKey(boundary, node.tail_tokens, [&](std::size_t g, const CacheKey& key) {
-            const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
-            if (!entry || entry->pinned || isDevProtected(entry->location)) return;
-            if (addDeviceRemoval(static_cast<std::uint32_t>(g), entry->location, key, node.boundary_tokens, &node)) {
-                ++stats_.orphan_blocks;
-            }
+    struct CollectedBlock {
+        std::uint32_t group{0};
+        CacheBlockLocation loc{};
+        CacheKey key{};
+    };
+
+    template <typename Heap, typename Greater>
+    static std::optional<GdsRankedUnit> popMergedUnit(const std::vector<GdsRankedUnit>* ranked, std::size_t& cursor,
+                                                      Heap& promoted, Greater greater) {
+        const bool has_snap = ranked != nullptr && cursor < ranked->size();
+        const bool has_prom = !promoted.empty();
+        if (!has_snap && !has_prom) return std::nullopt;
+        if (!has_prom) return (*ranked)[cursor++];
+        if (!has_snap) {
+            auto u = promoted.top();
+            promoted.pop();
+            return u;
+        }
+        const auto& s = (*ranked)[cursor];
+        const auto& p = promoted.top();
+        if (greater(s, p)) {
+            auto u = p;
+            promoted.pop();
+            return u;
+        }
+        return (*ranked)[cursor++];
+    }
+
+    static GdsRankedUnit makePromotedUnit(const GdsRankSnapshot::CkptMeta& meta, GdsActionKind kind, double benefit,
+                                          double size_blocks, double score, std::int32_t depth_tokens) {
+        return GdsRankedUnit{
+            .kind = kind,
+            .hash = meta.hash,
+            .parent_hash = meta.parent_hash,
+            .ordinary = true,
+            .fresh = meta.fresh,
+            .device_ready = meta.device_ready,
+            .mixed_tier = !meta.device_ready,
+            .tokens = meta.tokens,
+            .fallback_tokens = meta.fallback_tokens,
+            .sequence = meta.sequence,
+            .touch_seq = meta.touch_seq,
+            .stamp = meta.stamp,
+            .host_stamp = meta.host_stamp,
+            .benefit = benefit,
+            .size_blocks = size_blocks,
+            .score = score,
+            .disk_read_cost = meta.disk_read_cost,
+            .depth_tokens = depth_tokens,
+        };
+    }
+
+    // Visits live, not-yet-removed blocks on `p` in `pool` (State-only, KV-only, or both).
+    // Returns false and stops early as soon as `on_entry` returns false.
+    template <typename Fn>
+    bool visitBoundaryBlocks(const BoundaryTree::Node& p, const BlockPool& pool, const LocSet& removed_locs,
+                             bool only_state, bool include_state, Fn&& on_entry) const {
+        bool ok = true;
+        CacheKey boundary{.content_hash = p.hash};
+        store_.ForEachBoundaryKey(boundary, p.tail_tokens, [&](std::size_t g, const CacheKey& key) {
+            if (!ok) return;
+            const bool is_st = store_.GroupIsState(g);
+            if (only_state ? !is_st : (!include_state && is_st)) return;
+            const auto entry = store_.Groups()[g].Index().Inspect(pool, key);
+            if (!entry || removed_locs.contains(entry->location)) return;
+            if (!on_entry(static_cast<std::uint32_t>(g), key, *entry, is_st)) ok = false;
         });
+        return ok;
+    }
+
+    bool hasCompleteDeviceState(const BoundaryTree::Node& node) const {
+        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
+            if (!store_.GroupIsState(g)) continue;
+            const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node.hash};
+            const auto e = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
+            if (!e || dev_removed_locs_.contains(e->location)) return false;
+        }
+        return true;
+    }
+
+    bool collectHostStateBlocks(const BoundaryTree::Node& node, bool require_disk, bool abort_on_blocked,
+                                bool& state_remains, std::vector<CollectedBlock>* out,
+                                std::int64_t* out_units = nullptr) const {
+        if (!store_.HostPool()) return true;
+        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
+            if (!store_.GroupIsState(g)) continue;
+            const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node.hash};
+            const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
+            if (!entry || host_removed_locs_.contains(entry->location)) continue;
+            if (entry->pinned || isHostProtected(entry->location) || host_kept_set_.contains(key) ||
+                (require_disk && !hasLiveDisk(key))) {
+                state_remains = true;
+                if (abort_on_blocked) return false;
+                continue;
+            }
+            if (out) out->push_back(CollectedBlock{static_cast<std::uint32_t>(g), entry->location, key});
+            if (out_units) *out_units += host_units_->Weight(static_cast<std::uint32_t>(g));
+        }
+        return true;
+    }
+
+    bool collectHostCleanKvPage(const BoundaryTree::Node& p, std::vector<CollectedBlock>* out,
+                                std::int64_t* out_units = nullptr) const {
+        if (out) out->clear();
+        return visitBoundaryBlocks(p, *store_.HostPool(), host_removed_locs_, /*only_state=*/false,
+                                   /*include_state=*/false,
+                                   [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
+                                       if (entry.pinned || isHostProtected(entry.location) ||
+                                           host_kept_set_.contains(key) || !hasLiveDisk(key)) {
+                                           return false;
+                                       }
+                                       if (out) out->push_back(CollectedBlock{g, entry.location, key});
+                                       if (out_units) *out_units += host_units_->Weight(g);
+                                       return true;
+                                   });
+    }
+
+    void evictNodeOrphanBlocks(const BoundaryTree::Node& node) {
+        visitBoundaryBlocks(node, store_.DevicePool(), dev_removed_locs_, /*only_state=*/false, /*include_state=*/true,
+                            [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
+                                if (!entry.pinned && !isDevProtected(entry.location) &&
+                                    addDeviceRemoval(g, entry.location, key, node.boundary_tokens, &node)) {
+                                    ++stats_.orphan_blocks;
+                                }
+                                return true;
+                            });
     }
 
     void evictHostNodeOrphanBlocks(const BoundaryTree::Node& node) {
         if (!store_.HostPool()) return;
-        CacheKey boundary{.content_hash = node.hash};
-        store_.ForEachBoundaryKey(boundary, node.tail_tokens, [&](std::size_t g, const CacheKey& key) {
-            if (host_kept_set_.contains(key)) return;
-            const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-            if (!entry || entry->pinned || isHostProtected(entry->location)) return;
-            addHostRemoval(static_cast<std::uint32_t>(g), entry->location, key, node.boundary_tokens);
-        });
+        visitBoundaryBlocks(
+            node, *store_.HostPool(), host_removed_locs_, /*only_state=*/false, /*include_state=*/true,
+            [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
+                if (!host_kept_set_.contains(key) && !entry.pinned && !isHostProtected(entry.location)) {
+                    addHostRemoval(g, entry.location, key, node.boundary_tokens);
+                }
+                return true;
+            });
     }
 
     std::optional<GdsRankedUnit> popNextDeviceUnit() {
-        const bool has_snap = snapshot_ && dev_ranked_cursor_ < snapshot_->device_ranked.size();
-        const bool has_prom = !promoted_dev_.empty();
-        if (!has_snap && !has_prom) return std::nullopt;
-        if (!has_prom) return snapshot_->device_ranked[dev_ranked_cursor_++];
-        if (!has_snap) {
-            auto u = promoted_dev_.top();
-            promoted_dev_.pop();
-            return u;
-        }
-        const auto& s = snapshot_->device_ranked[dev_ranked_cursor_];
-        const auto& p = promoted_dev_.top();
-        if (RankedUnitGreater{}(s, p)) {
-            auto u = p;
-            promoted_dev_.pop();
-            return u;
-        }
-        return snapshot_->device_ranked[dev_ranked_cursor_++];
+        return popMergedUnit(snapshot_ ? &snapshot_->device_ranked : nullptr, dev_ranked_cursor_, promoted_dev_,
+                             RankedUnitGreater{});
     }
 
     std::optional<double> peekNextOrdinaryDeviceScore() const {
@@ -781,28 +980,16 @@ private:
             for (const auto* p = &node; p != nullptr && liveAnySubtreeCkpts(*p) <= 1; p = p->parent) {
                 if (p->Entries(BoundaryTree::kDevice) == 0) continue;
                 bool any_protected_kv = false;
-                CacheKey boundary{.content_hash = p->hash};
-                store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                    if (store_.GroupIsState(g)) {
-                        if (p == &node) {
-                            const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
-                            if (entry && !entry->pinned && !isDevProtected(entry->location) &&
-                                !dev_removed_locs_.contains(entry->location)) {
-                                live_units += dev_units_.Weight(static_cast<std::uint32_t>(g));
-                            }
-                        }
-                        return;
-                    }
-                    const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
-                    if (!entry) return;
-                    if (isDevProtected(entry->location) || entry->pinned) {
-                        any_protected_kv = true;
-                        return;
-                    }
-                    if (!dev_removed_locs_.contains(entry->location)) {
-                        live_units += dev_units_.Weight(static_cast<std::uint32_t>(g));
-                    }
-                });
+                visitBoundaryBlocks(*p, store_.DevicePool(), dev_removed_locs_, /*only_state=*/false,
+                                    /*include_state=*/(p == &node),
+                                    [&](std::uint32_t g, const CacheKey&, const auto& entry, bool is_st) {
+                                        if (entry.pinned || isDevProtected(entry.location)) {
+                                            if (!is_st) any_protected_kv = true;
+                                            return true;
+                                        }
+                                        live_units += dev_units_.Weight(g);
+                                        return true;
+                                    });
                 if (any_protected_kv && p != &node) {
                     protected_tokens = std::max(protected_tokens, p->boundary_tokens);
                     break;
@@ -832,20 +1019,16 @@ private:
         std::vector<const BoundaryTree::Node*> deferred_cleared;
         // 1. Release backed Device State blocks first.
         bool dev_state_remains = false;
-        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-            if (!store_.GroupIsState(g)) continue;
-            const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node.hash};
-            const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
-            if (!entry || dev_removed_locs_.contains(entry->location)) continue;
-            if (entry->pinned || isDevProtected(entry->location)) {
-                dev_state_remains = true;
-                continue;
-            }
-            if (addDeviceRemoval(static_cast<std::uint32_t>(g), entry->location, key, node.boundary_tokens, &node,
-                                 &deferred_cleared)) {
-                ++removed_now;
-            }
-        }
+        visitBoundaryBlocks(
+            node, store_.DevicePool(), dev_removed_locs_, /*only_state=*/true, /*include_state=*/true,
+            [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
+                if (entry.pinned || isDevProtected(entry.location)) {
+                    dev_state_remains = true;
+                } else if (addDeviceRemoval(g, entry.location, key, node.boundary_tokens, &node, &deferred_cleared)) {
+                    ++removed_now;
+                }
+                return true;
+            });
 
         // Stop immediately if releasing the State block(s) already satisfied demand!
         if (removed_now > 0 && dev_plan_.Fits(dev_demand_)) {
@@ -867,29 +1050,25 @@ private:
             const BoundaryTree::Node* p = &node;
             const BoundaryTree::Node* prev = nullptr;
             bool stopped_early = false;
-            std::vector<std::tuple<std::uint32_t, CacheBlockLocation, CacheKey>> page_blocks;
+            std::vector<CollectedBlock> page_blocks;
             for (; p != nullptr; prev = p, p = p->parent) {
                 if (prev != nullptr && !canWalkDeviceParent(*p, *prev)) break;
                 if (p->Entries(BoundaryTree::kDevice) == 0) continue;
                 page_blocks.clear();
-                bool page_safe = true;
-                CacheKey boundary{.content_hash = p->hash};
-                store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                    if (store_.GroupIsState(g) || !page_safe) return;
-                    const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
-                    if (!entry || dev_removed_locs_.contains(entry->location)) return;
-                    if (entry->pinned || isDevProtected(entry->location) || !key_backed(key)) {
-                        page_safe = false;
-                        return;
-                    }
-                    page_blocks.emplace_back(static_cast<std::uint32_t>(g), entry->location, key);
-                });
+                const bool page_safe = visitBoundaryBlocks(
+                    *p, store_.DevicePool(), dev_removed_locs_, /*only_state=*/false, /*include_state=*/false,
+                    [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
+                        if (entry.pinned || isDevProtected(entry.location) || !key_backed(key)) return false;
+                        page_blocks.push_back(CollectedBlock{g, entry.location, key});
+                        return true;
+                    });
                 if (!page_safe) {
                     stopped_early = true;
                     break;
                 }
-                for (auto& [g, loc, key] : page_blocks) {
-                    if (addDeviceRemoval(g, loc, std::move(key), p->boundary_tokens, p, &deferred_cleared)) {
+                for (auto& blk : page_blocks) {
+                    if (addDeviceRemoval(blk.group, blk.loc, std::move(blk.key), p->boundary_tokens, p,
+                                         &deferred_cleared)) {
                         ++removed_now;
                     }
                 }
@@ -951,35 +1130,44 @@ private:
         bool any_undemoted = false;
         bool all_copyable = true;
 
-        auto inspect_and_collect = [&](const BoundaryTree::Node& p, bool only_state) {
-            CacheKey boundary{.content_hash = p.hash};
-            store_.ForEachBoundaryKey(boundary, p.tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                const bool is_st = store_.GroupIsState(g);
-                if (is_st != only_state) return;
-                const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
-                if (!entry || dev_removed_locs_.contains(entry->location)) return;
-                if (entry->pinned || isDevProtected(entry->location)) return;
-                const bool dem =
-                    entry->metadata.demoted || (entry->metadata.session && entry->metadata.session->demoted);
-                const bool sup = entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch;
-                if (!dem) any_undemoted = true;
-                if (dem || sup) all_copyable = false;
-                items.push_back(DevItem{
-                    .group = static_cast<std::uint32_t>(g),
-                    .loc = entry->location,
-                    .key = key,
-                    .bnode = &p,
-                    .depth = p.boundary_tokens,
-                    .is_state = is_st,
-                    .copyable = !dem && !sup,
-                    .demoted = dem,
-                    .strict_exclusive = true,
+        std::vector<DevItem> page_items;
+        auto collect_dev_page = [&](const BoundaryTree::Node& p, bool only_state, bool strict_exclusive,
+                                    bool abort_on_blocked) -> bool {
+            page_items.clear();
+            bool page_any_undemoted = false;
+            bool page_all_copyable = true;
+            const bool page_safe = visitBoundaryBlocks(
+                p, store_.DevicePool(), dev_removed_locs_, only_state, /*include_state=*/only_state,
+                [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool is_st) {
+                    if (entry.pinned || isDevProtected(entry.location)) return !abort_on_blocked;
+                    const bool dem =
+                        entry.metadata.demoted || (entry.metadata.session && entry.metadata.session->demoted);
+                    const bool sup = entry.metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch;
+                    if (!dem) page_any_undemoted = true;
+                    if (dem || sup) page_all_copyable = false;
+                    page_items.push_back(DevItem{
+                        .group = g,
+                        .loc = entry.location,
+                        .key = key,
+                        .bnode = &p,
+                        .depth = p.boundary_tokens,
+                        .is_state = is_st,
+                        .copyable = !dem && !sup,
+                        .demoted = dem,
+                        .strict_exclusive = strict_exclusive,
+                    });
+                    return true;
                 });
-            });
+            if (!page_safe) return false;
+            if (page_any_undemoted) any_undemoted = true;
+            if (!page_all_copyable) all_copyable = false;
+            items.insert(items.end(), std::make_move_iterator(page_items.begin()),
+                         std::make_move_iterator(page_items.end()));
+            return true;
         };
 
         // Own State blocks at `node` first.
-        inspect_and_collect(node, /*only_state=*/true);
+        collect_dev_page(node, /*only_state=*/true, /*strict_exclusive=*/true, /*abort_on_blocked=*/false);
 
         // Exclusive Device KV pages deepest-first if `node` has no remaining Device-bearing descendants.
         // Buffer each page so a pinned/protected block on any KV group discards the entire page and stops
@@ -987,61 +1175,23 @@ private:
         const bool is_dev_leaf = isDeviceLeaf(node);
         bool reached_parent_ckpt = false;
         if (is_dev_leaf) {
-            const BoundaryTree::Node* p = &node;
             const BoundaryTree::Node* prev = nullptr;
             bool stopped_early = false;
-            std::vector<DevItem> page_items;
-            for (; p != nullptr; prev = p, p = p->parent) {
+            for (const BoundaryTree::Node* p = &node; p != nullptr; prev = p, p = p->parent) {
                 if (prev != nullptr && !canWalkDeviceParent(*p, *prev)) break;
                 if (p->Entries(BoundaryTree::kDevice) == 0) continue;
-                page_items.clear();
-                bool page_safe = true;
-                bool page_any_undemoted = false;
-                bool page_all_copyable = true;
-                const bool page_strict_exclusive = liveAnySubtreeCkpts(*p) <= 1;
-                CacheKey boundary{.content_hash = p->hash};
-                store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                    if (store_.GroupIsState(g) || !page_safe) return;
-                    const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
-                    if (!entry || dev_removed_locs_.contains(entry->location)) return;
-                    if (entry->pinned || isDevProtected(entry->location)) {
-                        page_safe = false;
-                        return;
-                    }
-                    const bool dem =
-                        entry->metadata.demoted || (entry->metadata.session && entry->metadata.session->demoted);
-                    const bool sup = entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch;
-                    if (!dem) page_any_undemoted = true;
-                    if (dem || sup) page_all_copyable = false;
-                    page_items.push_back(DevItem{
-                        .group = static_cast<std::uint32_t>(g),
-                        .loc = entry->location,
-                        .key = key,
-                        .bnode = p,
-                        .depth = p->boundary_tokens,
-                        .is_state = false,
-                        .copyable = !dem && !sup,
-                        .demoted = dem,
-                        .strict_exclusive = page_strict_exclusive,
-                    });
-                });
-                if (!page_safe) {
+                if (!collect_dev_page(*p, /*only_state=*/false, /*strict_exclusive=*/liveAnySubtreeCkpts(*p) <= 1,
+                                      /*abort_on_blocked=*/true)) {
                     stopped_early = true;
                     break;
                 }
-                if (page_any_undemoted) any_undemoted = true;
-                if (!page_all_copyable) all_copyable = false;
-                items.insert(items.end(), std::make_move_iterator(page_items.begin()),
-                             std::make_move_iterator(page_items.end()));
             }
-            if (!stopped_early) {
-                reached_parent_ckpt = true;
-            }
+            if (!stopped_early) reached_parent_ckpt = true;
         }
 
         if (items.empty()) return false;
 
-        const bool already_backed_host = hasCompleteHostOrPromiseState(node);
+        const bool already_backed_lower = hasCompleteLowerState(node);
 
         // 1. Try Write-Back Migration to Host for ONLY the minimal deepest-first suffix of `items`
         // required to satisfy dev_demand_ (preserving Host-suffix invariant without over-migrating!).
@@ -1094,7 +1244,8 @@ private:
             std::int64_t host_copy_units = 0;
             bool migration_valid = true;
 
-            // Ensure every State group of `node` is on Host (already or copied from Device).
+            // Ensure every State group of `node` is preserved on a lower tier (Host, Promise, Disk,
+            // or copied from Device). A State group already published on Disk does NOT need a Device copy!
             for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
                 if (!store_.GroupIsState(g)) continue;
                 const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node.hash};
@@ -1103,6 +1254,9 @@ private:
                 }
                 if (!host_removed_keys_.contains(key) && store_.Groups()[g].Index().Contains(*store_.HostPool(), key)) {
                     needed_kept.push_back(key);
+                    continue;
+                }
+                if (hasLiveDisk(key)) {
                     continue;
                 }
                 const auto dev_entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
@@ -1116,7 +1270,7 @@ private:
                 host_copy_units += host_units_->Weight(static_cast<std::uint32_t>(g));
             }
 
-            // Every removed KV block in items[0..wb_count) that is not yet on Host/Promise must be copied.
+            // Every removed KV block in items[0..wb_count) that is not yet on Host/Promise/Disk must be copied.
             if (migration_valid) {
                 needed_copies.reserve(needed_copies.size() + wb_count);
                 for (std::size_t k = 0; k < wb_count; ++k) {
@@ -1128,6 +1282,9 @@ private:
                     if (!host_removed_keys_.contains(item.key) &&
                         store_.Groups()[item.group].Index().Contains(*store_.HostPool(), item.key)) {
                         needed_kept.push_back(item.key);
+                        continue;
+                    }
+                    if (hasLiveDisk(item.key)) {
                         continue;
                     }
                     needed_copies.push_back(NeededCopy{CopyRecord{item.key, item.depth, false}, item.loc});
@@ -1169,7 +1326,7 @@ private:
                 } else {
                     rollbackHostState(mark);
                 }
-            } else if (migration_valid && needed_copies.empty() && already_backed_host) {
+            } else if (migration_valid && needed_copies.empty() && already_backed_lower) {
                 migrated_to_host = true;
             }
         }
@@ -1274,41 +1431,24 @@ private:
         return true;
     }
 
-    void markCheckpointDropped(const BoundaryTree::Node& node) {
-        if (!dropped_ckpts_.insert(node.hash).second) return;
-        dropped_ckpt_log_.push_back(node.hash);
-        for (const auto* anc = &node; anc != nullptr; anc = anc->parent) {
-            ++dropped_subtree_delta_[anc];
-        }
-        if (node.HasCheckpoint(BoundaryTree::kHost) || node.HasCheckpoint(BoundaryTree::kDisk)) {
-            dropped_lower_node_log_.push_back(&node);
-            for (const auto* anc = &node; anc != nullptr; anc = anc->parent) {
-                ++dropped_lower_subtree_delta_[anc];
-            }
-        }
-    }
-
     void evictCheckpointExclusiveHostBlocks(const BoundaryTree::Node& node, std::int32_t max_allowed_lower) {
         if (!store_.HostPool()) return;
-        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-            if (!store_.GroupIsState(g)) continue;
-            const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node.hash};
-            const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-            if (entry && !entry->pinned && !isHostProtected(entry->location)) {
-                addHostRemoval(static_cast<std::uint32_t>(g), entry->location, key, node.boundary_tokens);
-            }
-        }
+        std::vector<CollectedBlock> state_blocks;
+        bool ignored_remains = false;
+        collectHostStateBlocks(node, /*require_disk=*/false, /*abort_on_blocked=*/false, ignored_remains,
+                               &state_blocks);
+        for (const auto& blk : state_blocks) addHostRemoval(blk.group, blk.loc, blk.key, node.boundary_tokens);
         if (liveLowerSubtreeCkpts(node) <= max_allowed_lower) {
             for (const auto* p = &node; p != nullptr && liveLowerSubtreeCkpts(*p) <= max_allowed_lower; p = p->parent) {
                 if (p->Entries(BoundaryTree::kHost) == 0) continue;
-                CacheKey boundary{.content_hash = p->hash};
-                store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                    if (store_.GroupIsState(g)) return;
-                    const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-                    if (entry && !entry->pinned && !isHostProtected(entry->location)) {
-                        addHostRemoval(static_cast<std::uint32_t>(g), entry->location, key, p->boundary_tokens);
-                    }
-                });
+                visitBoundaryBlocks(*p, *store_.HostPool(), host_removed_locs_, /*only_state=*/false,
+                                    /*include_state=*/false,
+                                    [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
+                                        if (!entry.pinned && !isHostProtected(entry.location)) {
+                                            addHostRemoval(g, entry.location, key, p->boundary_tokens);
+                                        }
+                                        return true;
+                                    });
             }
         }
     }
@@ -1335,18 +1475,14 @@ private:
             if (p->Entries(BoundaryTree::kDevice) == 0) continue;
             bool page_hb = hb_open;
             std::int64_t page_units = 0;
-            CacheKey boundary{.content_hash = p->hash};
-            store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                const bool is_st = store_.GroupIsState(g);
-                if (is_st && p != pnode) return;
-                const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
-                if (!entry || entry->pinned || isDevProtected(entry->location) ||
-                    dev_removed_locs_.contains(entry->location))
-                    return;
-                const std::int64_t w = dev_units_.Weight(static_cast<std::uint32_t>(g));
-                page_units += w;
-                if (!is_st && page_hb && !hasLiveHostOrPromise(key)) page_hb = false;
-            });
+            visitBoundaryBlocks(*p, store_.DevicePool(), dev_removed_locs_, /*only_state=*/false,
+                                /*include_state=*/(p == pnode),
+                                [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool is_st) {
+                                    if (entry.pinned || isDevProtected(entry.location)) return true;
+                                    page_units += dev_units_.Weight(g);
+                                    if (!is_st && page_hb && !hasLiveHostOrPromise(key)) page_hb = false;
+                                    return true;
+                                });
             total_units += page_units;
             if (page_hb)
                 hb_units += page_units;
@@ -1356,48 +1492,14 @@ private:
         if (hb_units > 0) {
             const double sz = dev_units_.Blocks(hb_units);
             const double eff = meta.benefit / store_.EvictionConfig().host_cost_divisor;
-            promoted_dev_.push(GdsRankedUnit{
-                .kind = GdsActionKind::kHostBacked,
-                .hash = meta.hash,
-                .parent_hash = meta.parent_hash,
-                .ordinary = true,
-                .fresh = meta.fresh,
-                .device_ready = meta.device_ready,
-                .mixed_tier = !meta.device_ready,
-                .tokens = meta.tokens,
-                .fallback_tokens = meta.fallback_tokens,
-                .sequence = meta.sequence,
-                .stamp = meta.stamp,
-                .host_stamp = meta.host_stamp,
-                .benefit = eff,
-                .size_blocks = sz,
-                .score = meta.stamp + eff / sz,
-                .disk_read_cost = meta.disk_read_cost,
-                .depth_tokens = pnode->boundary_tokens,
-            });
+            promoted_dev_.push(makePromotedUnit(meta, GdsActionKind::kHostBacked, eff, sz, meta.stamp + eff / sz,
+                                                pnode->boundary_tokens));
         }
         const std::int64_t rem = total_units - hb_units;
         if ((is_strict_leaf || store_.WritesBackEvictions()) && rem > 0) {
             const double sz = dev_units_.Blocks(rem);
-            promoted_dev_.push(GdsRankedUnit{
-                .kind = GdsActionKind::kUnbacked,
-                .hash = meta.hash,
-                .parent_hash = meta.parent_hash,
-                .ordinary = true,
-                .fresh = meta.fresh,
-                .device_ready = meta.device_ready,
-                .mixed_tier = !meta.device_ready,
-                .tokens = meta.tokens,
-                .fallback_tokens = meta.fallback_tokens,
-                .sequence = meta.sequence,
-                .stamp = meta.stamp,
-                .host_stamp = meta.host_stamp,
-                .benefit = meta.benefit,
-                .size_blocks = sz,
-                .score = meta.stamp + meta.benefit / sz,
-                .disk_read_cost = meta.disk_read_cost,
-                .depth_tokens = pnode->boundary_tokens,
-            });
+            promoted_dev_.push(makePromotedUnit(meta, GdsActionKind::kUnbacked, meta.benefit, sz,
+                                                meta.stamp + meta.benefit / sz, pnode->boundary_tokens));
         }
     }
 
@@ -1419,23 +1521,8 @@ private:
     }
 
     std::optional<GdsRankedUnit> popNextHostBackedUnit() {
-        const bool has_snap = snapshot_ && host_backed_cursor_ < snapshot_->host_backed_ranked.size();
-        const bool has_prom = !promoted_host_backed_.empty();
-        if (!has_snap && !has_prom) return std::nullopt;
-        if (!has_prom) return snapshot_->host_backed_ranked[host_backed_cursor_++];
-        if (!has_snap) {
-            auto u = promoted_host_backed_.top();
-            promoted_host_backed_.pop();
-            return u;
-        }
-        const auto& s = snapshot_->host_backed_ranked[host_backed_cursor_];
-        const auto& p = promoted_host_backed_.top();
-        if (HostBackedUnitGreater{}(s, p)) {
-            auto u = p;
-            promoted_host_backed_.pop();
-            return u;
-        }
-        return snapshot_->host_backed_ranked[host_backed_cursor_++];
+        return popMergedUnit(snapshot_ ? &snapshot_->host_backed_ranked : nullptr, host_backed_cursor_,
+                             promoted_host_backed_, HostBackedUnitGreater{});
     }
 
     void maybePromoteParentOnHostBacked(const GdsRankedUnit& cleared_unit) {
@@ -1443,92 +1530,36 @@ private:
         const ContentHash& phash = *cleared_unit.parent_hash;
         if (dropped_ckpts_.contains(phash)) return;
         const auto* pnode = store_.Boundaries().Find(phash);
-        if (!pnode || host_cleared_nodes_.contains(pnode) || !isHostLeaf(*pnode)) return;
+        if (!pnode || isHostCleared(*pnode) || !isHostLeaf(*pnode)) return;
         const auto mit = snapshot_->ckpt_meta.find(phash);
         if (mit == snapshot_->ckpt_meta.end()) return;
         const auto& meta = mit->second;
 
         std::int64_t hdb_units = 0;
-        bool hdb_open = hasCompleteDiskState(*pnode);
-        if (hdb_open) {
-            for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-                if (!store_.GroupIsState(g)) continue;
-                const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = pnode->hash};
-                const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-                if (!entry || entry->pinned || isHostProtected(entry->location) ||
-                    host_removed_locs_.contains(entry->location) || host_kept_set_.contains(key))
-                    continue;
-                hdb_units += host_units_->Weight(static_cast<std::uint32_t>(g));
-            }
-        }
-
-        if (hdb_open) {
+        if (hasCompleteDiskState(*pnode)) {
+            bool ignored_remains = false;
+            collectHostStateBlocks(*pnode, /*require_disk=*/false, /*abort_on_blocked=*/false, ignored_remains,
+                                   /*out=*/nullptr, &hdb_units);
             const BoundaryTree::Node* prev = nullptr;
             for (const auto* p = pnode; p != nullptr; prev = p, p = p->parent) {
                 if (prev != nullptr && !canWalkHostParent(*p, *prev)) break;
                 if (p->Entries(BoundaryTree::kHost) == 0) continue;
-                bool page_clean = true;
                 std::int64_t page_units = 0;
-                CacheKey boundary{.content_hash = p->hash};
-                store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                    if (store_.GroupIsState(g) || !page_clean) return;
-                    const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-                    if (!entry || host_removed_locs_.contains(entry->location)) return;
-                    if (entry->pinned || isHostProtected(entry->location) || host_kept_set_.contains(key) ||
-                        !hasLiveDisk(key)) {
-                        page_clean = false;
-                        return;
-                    }
-                    page_units += host_units_->Weight(static_cast<std::uint32_t>(g));
-                });
-                if (!page_clean) break;
+                if (!collectHostCleanKvPage(*p, /*out=*/nullptr, &page_units)) break;
                 hdb_units += page_units;
             }
         }
 
         if (hdb_units > 0) {
             const double sz = host_units_->Blocks(hdb_units);
-            promoted_host_backed_.push(GdsRankedUnit{
-                .kind = GdsActionKind::kHostDiskBacked,
-                .hash = meta.hash,
-                .parent_hash = meta.parent_hash,
-                .ordinary = true,
-                .fresh = meta.fresh,
-                .device_ready = meta.device_ready,
-                .mixed_tier = !meta.device_ready,
-                .tokens = meta.tokens,
-                .fallback_tokens = meta.fallback_tokens,
-                .sequence = meta.sequence,
-                .touch_seq = meta.touch_seq,
-                .stamp = meta.stamp,
-                .host_stamp = meta.host_stamp,
-                .benefit = meta.benefit,
-                .size_blocks = sz,
-                .score = meta.host_stamp + meta.benefit / sz,
-                .disk_read_cost = meta.disk_read_cost,
-                .depth_tokens = pnode->boundary_tokens,
-            });
+            promoted_host_backed_.push(makePromotedUnit(meta, GdsActionKind::kHostDiskBacked, meta.benefit, sz,
+                                                        meta.host_stamp + meta.benefit / sz, pnode->boundary_tokens));
         }
     }
 
     std::optional<GdsRankedUnit> popNextHostUnit() {
-        const bool has_snap = snapshot_ && host_ranked_cursor_ < snapshot_->host_ranked.size();
-        const bool has_prom = !promoted_host_.empty();
-        if (!has_snap && !has_prom) return std::nullopt;
-        if (!has_prom) return snapshot_->host_ranked[host_ranked_cursor_++];
-        if (!has_snap) {
-            auto u = promoted_host_.top();
-            promoted_host_.pop();
-            return u;
-        }
-        const auto& s = snapshot_->host_ranked[host_ranked_cursor_];
-        const auto& p = promoted_host_.top();
-        if (RankedUnitGreater{}(s, p)) {
-            auto u = p;
-            promoted_host_.pop();
-            return u;
-        }
-        return snapshot_->host_ranked[host_ranked_cursor_++];
+        return popMergedUnit(snapshot_ ? &snapshot_->host_ranked : nullptr, host_ranked_cursor_, promoted_host_,
+                             RankedUnitGreater{});
     }
 
     // Funds host_demand_ using host_unused (dead orphans, then Device duplicates) ->
@@ -1593,18 +1624,7 @@ private:
             }
 
             // For non-dead State duplicates, verify all State groups at `node` still live on Device.
-            if (!u.dead_orphan && is_state_entry) {
-                bool all_dev_state = true;
-                for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-                    if (!store_.GroupIsState(g)) continue;
-                    const CacheKey sk{.group_id = static_cast<std::uint32_t>(g), .content_hash = node->hash};
-                    if (!is_on_device_unremoved(g, sk)) {
-                        all_dev_state = false;
-                        break;
-                    }
-                }
-                if (!all_dev_state) continue;
-            }
+            if (!u.dead_orphan && is_state_entry && !hasCompleteDeviceState(*node)) continue;
 
             CacheKey boundary{.content_hash = node->hash};
             bool fitted = false;
@@ -1636,17 +1656,63 @@ private:
         if (host_plan_->Fits(host_demand_)) return true;
 
         // 2a. Deepest-first lossless Disk-backed Host offloading (kHostDiskBacked), coldest touch_seq first.
-        // Evicts clean Host State first, then walks exclusive Host KV pages DEEPEST-FIRST (leaf-to-root),
-        // stopping the instant host_demand_ fits and recording each State/page as a LosslessHostSet so
-        // minimizeLosslessHostRemovals() restores any unneeded removals. Never evicts Page 0 while deeper
-        // clean pages exist, preserves contiguous warm prefixes in Host L2 RAM, and never advances
-        // gds_host_watermark.
+        // Supports resumable page-by-page draining across multi-segment Host allocations (A02) and
+        // tags each suffix chain so minimizeLosslessHostRemovals() never punches shallow holes (P2-2).
         if (store_.DiskPool() != nullptr) {
+            auto drain_active_host_backed = [&]() -> bool {
+                if (!active_host_backed_.has_value()) return false;
+                auto active = *active_host_backed_;
+                const BoundaryTree::Node* leaf_node = active.leaf_node;
+                if (!leaf_node || dropped_ckpts_.contains(active.unit.hash)) {
+                    active_host_backed_.reset();
+                    return false;
+                }
+                const BoundaryTree::Node* p = active.next_kv_node;
+                const BoundaryTree::Node* prev = active.prev_kv_node;
+                bool stopped_early = false;
+                std::vector<CollectedBlock> page_blocks;
+                for (; p != nullptr; prev = p, p = p->parent) {
+                    if (prev != nullptr && !canWalkHostParent(*p, *prev)) break;
+                    if (p->Entries(BoundaryTree::kHost) == 0) continue;
+                    if (!collectHostCleanKvPage(*p, &page_blocks)) {
+                        stopped_early = true;
+                        break;
+                    }
+                    if (!page_blocks.empty()) {
+                        const std::size_t first_idx = host_removals_.size();
+                        for (const auto& blk : page_blocks) {
+                            if (addHostRemoval(blk.group, blk.loc, blk.key, p->boundary_tokens)) {
+                                ++stats_.host_clean_copies_released;
+                            }
+                        }
+                        const std::size_t added = host_removals_.size() - first_idx;
+                        if (added > 0) {
+                            lossless_host_sets_.push_back(
+                                LosslessHostSet{first_idx, added, /*is_clean_copy=*/true, active.chain_id});
+                            if (check_fit()) {
+                                active_host_backed_->next_kv_node = p->parent;
+                                active_host_backed_->prev_kv_node = p;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                const GdsRankedUnit done_unit = active.unit;
+                active_host_backed_.reset();
+                if (!stopped_early) {
+                    if (leaf_node->HasCheckpoint(BoundaryTree::kHost)) markCheckpointHostCleared(*leaf_node);
+                    maybePromoteParentOnHostBacked(done_unit);
+                }
+                return false;
+            };
+
+            if (drain_active_host_backed()) return true;
+
             while (auto unit_opt = popNextHostBackedUnit()) {
                 const GdsRankedUnit unit = std::move(*unit_opt);
                 if (dropped_ckpts_.contains(unit.hash)) continue;
                 const auto* node = store_.Boundaries().Find(unit.hash);
-                if (!node || host_cleared_nodes_.contains(node)) continue;
+                if (!node || isHostCleared(*node)) continue;
 
                 const bool has_host_state = node->HasCheckpoint(BoundaryTree::kHost);
                 const bool leaf = isHostLeaf(*node);
@@ -1655,142 +1721,132 @@ private:
                 bool host_state_remains = false;
                 if (has_host_state) {
                     if (hasCompleteDiskState(*node)) {
-                        std::vector<std::tuple<std::uint32_t, CacheBlockLocation, CacheKey>> state_batch;
-                        bool all_state_removable = true;
-                        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-                            if (!store_.GroupIsState(g)) continue;
-                            const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node->hash};
-                            const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-                            if (!entry || host_removed_locs_.contains(entry->location)) continue;
-                            if (entry->pinned || isHostProtected(entry->location) || host_kept_set_.contains(key) ||
-                                !hasLiveDisk(key)) {
-                                all_state_removable = false;
-                                host_state_remains = true;
-                                break;
-                            }
-                            state_batch.emplace_back(static_cast<std::uint32_t>(g), entry->location, key);
-                        }
+                        std::vector<CollectedBlock> state_batch;
+                        const bool all_state_removable = collectHostStateBlocks(
+                            *node, /*require_disk=*/true, /*abort_on_blocked=*/true, host_state_remains, &state_batch);
                         if (all_state_removable && !state_batch.empty()) {
                             const std::size_t first_idx = host_removals_.size();
-                            for (const auto& [g, loc, key] : state_batch) {
-                                if (addHostRemoval(g, loc, key, node->boundary_tokens)) {
+                            for (const auto& blk : state_batch) {
+                                if (addHostRemoval(blk.group, blk.loc, blk.key, node->boundary_tokens)) {
                                     ++stats_.host_clean_copies_released;
                                 }
                             }
                             const std::size_t added = host_removals_.size() - first_idx;
                             if (added > 0) {
                                 lossless_host_sets_.push_back(
-                                    LosslessHostSet{first_idx, added, /*is_clean_copy=*/true});
-                                if (check_fit()) return true;
+                                    LosslessHostSet{first_idx, added, /*is_clean_copy=*/true, /*chain_id=*/0});
+                                if (check_fit()) {
+                                    if (!host_state_remains && leaf) {
+                                        active_host_backed_ = ActiveHostBackedUnit{
+                                            .unit = unit,
+                                            .leaf_node = node,
+                                            .next_kv_node = node,
+                                            .prev_kv_node = nullptr,
+                                            .leaf = true,
+                                            .chain_id = ++next_clean_chain_id_,
+                                        };
+                                    } else if (!host_state_remains && !leaf) {
+                                        markCheckpointHostCleared(*node);
+                                    }
+                                    return true;
+                                }
                             }
                         }
                     } else {
-                        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-                            if (!store_.GroupIsState(g)) continue;
-                            const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node->hash};
-                            const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-                            if (entry && !host_removed_locs_.contains(entry->location)) {
-                                host_state_remains = true;
-                                break;
-                            }
-                        }
+                        visitBoundaryBlocks(*node, *store_.HostPool(), host_removed_locs_, /*only_state=*/true,
+                                            /*include_state=*/true,
+                                            [&](std::uint32_t, const CacheKey&, const auto&, bool) {
+                                                host_state_remains = true;
+                                                return false;
+                                            });
                     }
                 }
 
-                bool reached_parent_ckpt = false;
                 if (!host_state_remains && leaf) {
-                    const BoundaryTree::Node* p = node;
-                    const BoundaryTree::Node* prev = nullptr;
-                    bool stopped_early = false;
-                    std::vector<std::tuple<std::uint32_t, CacheBlockLocation, CacheKey>> page_blocks;
-                    for (; p != nullptr; prev = p, p = p->parent) {
-                        if (prev != nullptr && !canWalkHostParent(*p, *prev)) break;
-                        if (p->Entries(BoundaryTree::kHost) == 0) continue;
-                        page_blocks.clear();
-                        bool page_safe = true;
-                        CacheKey boundary{.content_hash = p->hash};
-                        store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                            if (store_.GroupIsState(g) || !page_safe) return;
-                            const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-                            if (!entry || host_removed_locs_.contains(entry->location)) return;
-                            if (entry->pinned || isHostProtected(entry->location) || host_kept_set_.contains(key) ||
-                                !hasLiveDisk(key)) {
-                                page_safe = false;
-                                return;
-                            }
-                            page_blocks.emplace_back(static_cast<std::uint32_t>(g), entry->location, key);
-                        });
-                        if (!page_safe) {
-                            stopped_early = true;
-                            break;
-                        }
-                        if (!page_blocks.empty()) {
-                            const std::size_t first_idx = host_removals_.size();
-                            for (const auto& [g, loc, key] : page_blocks) {
-                                if (addHostRemoval(g, loc, key, p->boundary_tokens)) {
-                                    ++stats_.host_clean_copies_released;
-                                }
-                            }
-                            const std::size_t added = host_removals_.size() - first_idx;
-                            if (added > 0) {
-                                lossless_host_sets_.push_back(
-                                    LosslessHostSet{first_idx, added, /*is_clean_copy=*/true});
-                                if (check_fit()) return true;
-                            }
-                        }
-                    }
-                    if (!stopped_early) {
-                        reached_parent_ckpt = true;
-                    }
-                }
-
-                if (!host_state_remains && reached_parent_ckpt) {
-                    if (node->HasCheckpoint(BoundaryTree::kHost)) markCheckpointHostCleared(*node);
-                    maybePromoteParentOnHostBacked(unit);
+                    active_host_backed_ = ActiveHostBackedUnit{
+                        .unit = unit,
+                        .leaf_node = node,
+                        .next_kv_node = node,
+                        .prev_kv_node = nullptr,
+                        .leaf = true,
+                        .chain_id = ++next_clean_chain_id_,
+                    };
+                    if (drain_active_host_backed()) return true;
                 } else if (!host_state_remains && !leaf) {
                     if (node->HasCheckpoint(BoundaryTree::kHost)) markCheckpointHostCleared(*node);
                 }
             }
             if (host_plan_->Fits(host_demand_)) return true;
 
-            // Never fall through to a root-first HostCopyCursor over shared ancestor KV pages
-            // while live Host checkpoints still depend on them (which would punch Page-0 holes
-            // across active sessions' prefixes). Only detached clean copies with zero live Host
-            // subtree checkpoints are safe to reclaim here (bounded scan).
-            if (!allow_loss) {
-                std::size_t scanned = 0;
-                constexpr std::size_t kMaxDetachedScan = 256;
-                while (scanned++ < kMaxDetachedScan) {
-                    const HostCopyVictim* copy = nextDiskCleanVictim();
-                    if (!copy) break;
-                    if (copy->members.empty()) continue;
-                    bool valid = true;
-                    std::vector<std::tuple<std::uint32_t, CacheBlockLocation, CacheKey, std::int32_t>> batch;
-                    batch.reserve(copy->members.size());
-                    for (const auto& [g, loc] : copy->members) {
-                        if (host_removed_locs_.contains(loc) || isHostProtected(loc)) {
-                            valid = false;
-                            break;
+            // Stage 3: Unified lossless shared/partial-clean Host fallback (runs for BOTH
+            // allow_loss == false AND allow_loss == true before any logical eviction — A03).
+            // Pulls bounded windows from HostCopyCursor and orders each window deepest-first so
+            // shared deeper clean pages are released before Page 0; preserves unconsumed window
+            // entries across multi-segment Host allocations.
+            constexpr std::size_t kCleanWindowSize = 256;
+            while (true) {
+                if (staged_clean_cursor_ >= staged_clean_window_.size()) {
+                    staged_clean_window_.clear();
+                    staged_clean_cursor_ = 0;
+                    while (staged_clean_window_.size() < kCleanWindowSize) {
+                        const HostCopyVictim* copy = nextDiskCleanVictim();
+                        if (!copy) break;
+                        if (copy->members.empty()) continue;
+                        bool valid = true;
+                        CleanCandidate cand;
+                        cand.members.reserve(copy->members.size());
+                        for (const auto& [g, loc] : copy->members) {
+                            if (host_removed_locs_.contains(loc) || isHostProtected(loc)) {
+                                valid = false;
+                                break;
+                            }
+                            const auto key_opt = store_.Groups()[g].Index().KeyOf(*store_.HostPool(), loc);
+                            if (!key_opt || host_kept_set_.contains(*key_opt) || !hasLiveDisk(*key_opt)) {
+                                valid = false;
+                                break;
+                            }
+                            const auto* bnode = store_.Boundaries().Find(key_opt->content_hash);
+                            const std::int32_t depth = bnode ? bnode->boundary_tokens : 0;
+                            if (depth > cand.depth) {
+                                cand.depth = depth;
+                                cand.hash = key_opt->content_hash;
+                            }
+                            cand.members.emplace_back(g, loc, *key_opt, depth);
                         }
-                        const auto key_opt = store_.Groups()[g].Index().KeyOf(*store_.HostPool(), loc);
-                        if (!key_opt || host_kept_set_.contains(*key_opt) || !hasLiveDisk(*key_opt)) {
-                            valid = false;
-                            break;
+                        if (valid && !cand.members.empty()) {
+                            staged_clean_window_.push_back(std::move(cand));
                         }
-                        const auto* bnode = store_.Boundaries().Find(key_opt->content_hash);
-                        const std::int32_t depth = bnode ? bnode->boundary_tokens : 0;
-                        batch.emplace_back(g, loc, *key_opt, depth);
                     }
-                    if (!valid || batch.empty()) continue;
+                    if (staged_clean_window_.empty()) break;
+                    std::stable_sort(staged_clean_window_.begin(), staged_clean_window_.end(),
+                                     [](const CleanCandidate& a, const CleanCandidate& b) {
+                                         if (a.depth != b.depth) return a.depth > b.depth;
+                                         return ContentHashLess(a.hash, b.hash);
+                                     });
+                }
+                while (staged_clean_cursor_ < staged_clean_window_.size()) {
+                    const auto& cand = staged_clean_window_[staged_clean_cursor_++];
+                    bool still_valid = true;
+                    for (const auto& [g, loc, key, depth] : cand.members) {
+                        (void)g;
+                        (void)depth;
+                        if (host_removed_locs_.contains(loc) || isHostProtected(loc) || host_kept_set_.contains(key) ||
+                            !hasLiveDisk(key)) {
+                            still_valid = false;
+                            break;
+                        }
+                    }
+                    if (!still_valid) continue;
                     const std::size_t first_idx = host_removals_.size();
-                    for (const auto& [g, loc, key, depth] : batch) {
+                    for (const auto& [g, loc, key, depth] : cand.members) {
                         if (addHostRemoval(g, loc, key, depth)) {
                             ++stats_.host_clean_copies_released;
                         }
                     }
                     const std::size_t added = host_removals_.size() - first_idx;
                     if (added > 0) {
-                        lossless_host_sets_.push_back(LosslessHostSet{first_idx, added, /*is_clean_copy=*/true});
+                        lossless_host_sets_.push_back(
+                            LosslessHostSet{first_idx, added, /*is_clean_copy=*/true, /*chain_id=*/0});
                         if (check_fit()) return true;
                     }
                 }
@@ -1823,26 +1879,8 @@ private:
             evictCheckpointExclusiveHostBlocks(*node, /*max_allowed_lower=*/self_counted_in_lower ? 1 : 0);
             if (host_removals_.size() == before_rem) continue;
 
-            bool has_dev_state = true;
-            for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-                if (!store_.GroupIsState(g)) continue;
-                const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node->hash};
-                if (!is_on_device_unremoved(g, key)) {
-                    has_dev_state = false;
-                    break;
-                }
-            }
-            bool has_disk_state = store_.DiskPool() != nullptr;
-            if (has_disk_state) {
-                for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-                    if (!store_.GroupIsState(g)) continue;
-                    const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = node->hash};
-                    if (!hasLiveDisk(key)) {
-                        has_disk_state = false;
-                        break;
-                    }
-                }
-            }
+            const bool has_dev_state = hasCompleteDeviceState(*node);
+            const bool has_disk_state = hasCompleteDiskState(*node);
 
             if (!has_dev_state && !has_disk_state) {
                 markCheckpointDropped(*node);
@@ -1855,19 +1893,13 @@ private:
                     ++stats_.demoted_units;
                 }
             } else {
-                if (self_counted_in_lower) {
-                    dropped_lower_node_log_.push_back(node);
-                    for (const auto* anc = node; anc != nullptr; anc = anc->parent) {
-                        ++dropped_lower_subtree_delta_[anc];
-                    }
-                }
+                markCheckpointLowerCleared(*node);
                 if (unit.ordinary) {
                     ++stats_.evicted_units;
                     stats_.host_watermark = std::max(stats_.host_watermark, unit.score);
                 }
             }
             if (unit.mixed_tier) ++stats_.mixed_tier_units;
-            markCheckpointHostCleared(*node);
             ObserveGdsScore(
                 trace_, {unit.hash, CacheTier::kHost,
                          unit.ordinary ? GdsScoreObservation::Cause::kEviction : GdsScoreObservation::Cause::kDemotion,
@@ -1886,59 +1918,34 @@ private:
         const ContentHash& phash = *dropped_unit.parent_hash;
         if (dropped_ckpts_.contains(phash)) return;
         const auto* pnode = store_.Boundaries().Find(phash);
-        if (!pnode || host_cleared_nodes_.contains(pnode) || liveLowerSubtreeCkpts(*pnode) > 1) return;
+        if (!pnode || isHostCleared(*pnode) || liveLowerSubtreeCkpts(*pnode) > 1) return;
         const auto mit = snapshot_->ckpt_meta.find(phash);
         if (mit == snapshot_->ckpt_meta.end()) return;
         const auto& meta = mit->second;
 
         std::int64_t hub_units = 0;
-        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-            if (!store_.GroupIsState(g)) continue;
-            const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = pnode->hash};
-            const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-            if (!entry || entry->pinned || isHostProtected(entry->location) ||
-                host_removed_locs_.contains(entry->location) || host_kept_set_.contains(key))
-                continue;
-            hub_units += host_units_->Weight(static_cast<std::uint32_t>(g));
-        }
+        bool ignored_remains = false;
+        collectHostStateBlocks(*pnode, /*require_disk=*/false, /*abort_on_blocked=*/false, ignored_remains,
+                               /*out=*/nullptr, &hub_units);
 
         for (const auto* p = pnode; p != nullptr; p = p->parent) {
             if (p != pnode && hasLiveHostCheckpointAt(*p)) break;
             if (liveLowerSubtreeCkpts(*p) > 1) break;
             if (p->Entries(BoundaryTree::kHost) == 0) continue;
-            CacheKey boundary{.content_hash = p->hash};
-            store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                if (store_.GroupIsState(g)) return;
-                const auto entry = store_.Groups()[g].Index().Inspect(*store_.HostPool(), key);
-                if (!entry || entry->pinned || isHostProtected(entry->location) ||
-                    host_removed_locs_.contains(entry->location) || host_kept_set_.contains(key))
-                    return;
-                hub_units += host_units_->Weight(static_cast<std::uint32_t>(g));
-            });
+            visitBoundaryBlocks(
+                *p, *store_.HostPool(), host_removed_locs_, /*only_state=*/false,
+                /*include_state=*/false, [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
+                    if (!entry.pinned && !isHostProtected(entry.location) && !host_kept_set_.contains(key)) {
+                        hub_units += host_units_->Weight(g);
+                    }
+                    return true;
+                });
         }
 
         if (hub_units > 0) {
             const double sz = host_units_->Blocks(hub_units);
-            promoted_host_.push(GdsRankedUnit{
-                .kind = GdsActionKind::kHostLogical,
-                .hash = meta.hash,
-                .parent_hash = meta.parent_hash,
-                .ordinary = true,
-                .fresh = meta.fresh,
-                .device_ready = meta.device_ready,
-                .mixed_tier = !meta.device_ready,
-                .tokens = meta.tokens,
-                .fallback_tokens = meta.fallback_tokens,
-                .sequence = meta.sequence,
-                .touch_seq = meta.touch_seq,
-                .stamp = meta.stamp,
-                .host_stamp = meta.host_stamp,
-                .benefit = meta.benefit,
-                .size_blocks = sz,
-                .score = meta.host_stamp + meta.benefit / sz,
-                .disk_read_cost = meta.disk_read_cost,
-                .depth_tokens = pnode->boundary_tokens,
-            });
+            promoted_host_.push(makePromotedUnit(meta, GdsActionKind::kHostLogical, meta.benefit, sz,
+                                                 meta.host_stamp + meta.benefit / sz, pnode->boundary_tokens));
         }
     }
 
@@ -2099,13 +2106,15 @@ private:
     std::size_t host_orphan_cursor_{0};
     std::size_t host_backed_cursor_{0};
     std::size_t clean_victim_cursor_{0};
-    std::vector<std::size_t> deferred_clean_indices_;
-    std::size_t deferred_clean_cursor_{0};
+    std::vector<CleanCandidate> staged_clean_window_;
+    std::size_t staged_clean_cursor_{0};
     std::size_t host_ranked_cursor_{0};
     std::unique_ptr<HostCopyCursor> host_disk_clean_cursor_;
     bool clean_cursor_exhausted_{false};
     std::vector<HostCopyVictim> clean_victims_;
     std::vector<LosslessHostSet> lossless_host_sets_;
+    std::uint32_t next_clean_chain_id_{1};
+    std::optional<ActiveHostBackedUnit> active_host_backed_;
     std::priority_queue<GdsRankedUnit, std::vector<GdsRankedUnit>, RankedUnitGreater> promoted_dev_;
     std::priority_queue<GdsRankedUnit, std::vector<GdsRankedUnit>, HostBackedUnitGreater> promoted_host_backed_;
     std::priority_queue<GdsRankedUnit, std::vector<GdsRankedUnit>, RankedUnitGreater> promoted_host_;
@@ -2128,17 +2137,13 @@ private:
     std::vector<CacheKey> host_kept_log_;
 
     std::unordered_set<ContentHash> dropped_ckpts_;
-    std::vector<ContentHash> dropped_ckpt_log_;
     std::unordered_set<ContentHash> dev_released_ckpts_;
-    std::unordered_map<const BoundaryTree::Node*, std::int32_t> dropped_subtree_delta_;
+    std::unordered_map<const BoundaryTree::Node*, PlanCkptState> ckpt_plan_state_;
+    std::unordered_map<const BoundaryTree::Node*, SubtreeCkptDelta> ckpt_subtree_delta_;
+    std::vector<CkptStateUndoEntry> ckpt_state_undo_log_;
     std::unordered_map<const BoundaryTree::Node*, std::int32_t> dev_removed_count_by_node_;
     std::unordered_set<const BoundaryTree::Node*> dev_cleared_nodes_;
     std::unordered_map<const BoundaryTree::Node*, std::int32_t> dev_cleared_subtree_delta_;
-    std::unordered_map<const BoundaryTree::Node*, std::int32_t> dropped_lower_subtree_delta_;
-    std::vector<const BoundaryTree::Node*> dropped_lower_node_log_;
-    std::unordered_set<const BoundaryTree::Node*> host_cleared_nodes_;
-    std::unordered_map<const BoundaryTree::Node*, std::int32_t> host_cleared_subtree_delta_;
-    std::vector<const BoundaryTree::Node*> host_cleared_node_log_;
 
     std::vector<ContentHash> losses_;
     std::unordered_set<ContentHash> fresh_rejection_set_;
