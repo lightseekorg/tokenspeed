@@ -811,6 +811,78 @@ def test_a_weight_update_rebuilds_the_rollout_in_place() -> None:
     assert torch.equal(drafter.token_table, expected_table)
 
 
+def _fp8_head_drafter(rows: int) -> tuple:
+    """A drafter whose draft holds an FP8 copy of a 64-wide target head (the
+    narrowest a dedicated FP8 GEMV takes), with ``rows`` hidden states."""
+    torch.manual_seed(rows)
+    head = ParallelLMHead(
+        _VOCAB,
+        64,
+        params_dtype=torch.bfloat16,
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+    ).to("cuda")
+    with torch.no_grad():
+        head.weight.copy_(torch.randn_like(head.weight))
+    draft = DFlash2DominoDraftModel.__new__(DFlash2DominoDraftModel)
+    torch.nn.Module.__init__(draft)
+    draft.fp8_head = quantize_fp8_weight_rows(head.weight[:_VOCAB])
+    drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter.model, drafter.lm_head = draft, head
+    hidden = torch.randn(rows, 64, device="cuda", dtype=torch.bfloat16)
+    return drafter, head, hidden
+
+
+@_CUDA_ONLY
+def test_the_head_projects_through_the_fp8_copy_where_a_dedicated_gemv_serves() -> None:
+    """Rows a dedicated FP8 GEMV serves (this platform's, or a stand-in where
+    there is none) project through the FP8 head copy."""
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.ops.gemm import mv_fp8_weight_supported
+
+    drafter, _, hidden = _fp8_head_drafter(7)
+    q, scale = drafter.model.fp8_head
+    served = (
+        nullcontext()
+        if mv_fp8_weight_supported(hidden, q)
+        else mock.patch.object(
+            domino_drafter, "mv_fp8_weight_supported", return_value=True
+        )
+    )
+    with served:
+        logits = drafter._head_logits(hidden)
+    dequantized = q.double() * scale.double()[:, None]
+    torch.testing.assert_close(
+        logits, (hidden.double() @ dequantized.T).bfloat16(), rtol=2**-7, atol=1e-3
+    )
+
+
+@_CUDA_ONLY
+@pytest.mark.parametrize(
+    "rows,supported",
+    [(40, None), (7, False)],
+    ids=["past_one_launch", "no_dedicated_kernel"],
+)
+def test_the_head_keeps_16_bits_where_no_dedicated_fp8_gemv_serves(
+    rows: int, supported: bool | None
+) -> None:
+    """Rows past one FP8 GEMV launch, and rows on a platform without a
+    dedicated FP8 GEMV, project through the 16-bit head. The copy's scales are
+    zeroed, so projecting through it would fail the match."""
+    drafter, head, hidden = _fp8_head_drafter(rows)
+    drafter.model.fp8_head[1].zero_()
+    if supported is None:
+        logits = drafter._head_logits(hidden)
+    else:
+        with mock.patch.object(
+            domino_drafter, "mv_fp8_weight_supported", return_value=supported
+        ):
+            logits = drafter._head_logits(hidden)
+    torch.testing.assert_close(logits, hidden @ head.weight.T)
+
+
 def test_a_weight_update_requantizes_the_fp8_head_in_place() -> None:
     drafter = _block_drafter(torch.device("cpu"))
     embedding = torch.randn(_VOCAB, _HIDDEN)

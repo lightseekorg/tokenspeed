@@ -47,7 +47,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.gemm import mv_fp8_weight
+from tokenspeed_kernel.ops.gemm import mv_fp8_weight, mv_fp8_weight_supported
 from tokenspeed_kernel.ops.sampling.triton import domino_merge_pool, domino_shard_pool
 from typing_extensions import override
 
@@ -365,8 +365,15 @@ class DFlash2Domino(DFlash):
         return context, valid
 
     def _head_logits(self, rows: torch.Tensor) -> torch.Tensor:
-        """This rank's ``[rows, shard]`` target-head logits, unscaled."""
-        if self.model.fp8_head is not None:
+        """This rank's ``[rows, shard]`` target-head logits, unscaled.
+
+        The FP8 head copy projects only the rows a dedicated FP8 GEMV serves
+        in one launch; others keep the 16-bit head, whose padded width the
+        callers slice to the shard's columns.
+        """
+        if self.model.fp8_head is not None and mv_fp8_weight_supported(
+            rows, self.model.fp8_head[0]
+        ):
             weight, scale = self.model.fp8_head
             return mv_fp8_weight(rows, weight, scale)
         head = self.lm_head

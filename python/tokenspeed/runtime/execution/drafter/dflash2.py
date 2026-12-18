@@ -41,6 +41,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.gemm import (
+    MV_FP8_WEIGHT_MAX_M,
+    mv_fp8_weight,
+    mv_fp8_weight_supported,
+)
 from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
 from typing_extensions import override
 
@@ -51,11 +56,14 @@ from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
 from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import takes_head
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
+from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+
+logger = get_colorful_logger(__name__)
 
 
 class DFlash2(DFlash):
@@ -91,6 +99,9 @@ class DFlash2(DFlash):
         self.final_logit_softcapping = self.model.final_logit_softcapping
         self.candidate_logits_processor: LogitsProcessor | None = None
         self.candidate_topk: VocabParallelTopK | None = None
+        # Whether the candidates the vocabulary-parallel top-k does not score
+        # project through the draft's FP8 head copy; set by wire_target.
+        self.candidates_use_fp8_head = False
 
         # The walk's per-request sampling parameters. Until the flag binds the
         # verifier's pools (bind_sampling_backend), every row reads row 0 of
@@ -215,6 +226,33 @@ class DFlash2(DFlash):
             dp_sampling_enabled=processor.dp_sampling_enabled,
             fp8_weight=self.model.fp8_head,
         )
+        # The FP8 copy holds the target head shard's real rows. It stands in
+        # for that head only: a whole-vocabulary head replicated under
+        # attention DP or a head with added-token rows keeps the 16-bit
+        # projection, as the vocabulary-parallel top-k does. The head identity
+        # is the attention-DP test: _replicate_head_over_attention_dp, inside
+        # super().wire_target(), swaps in the replicated head together with a
+        # processor whose dp_lm_head_tp is False, so that flag no longer tells.
+        self.candidates_use_fp8_head = (
+            self.model.fp8_head is not None
+            and self.lm_head is target_model.lm_head
+            and int(self.lm_head.num_embeddings) == int(self.lm_head.org_vocab_size)
+        )
+        if self.candidates_use_fp8_head and not self.candidate_topk.enabled:
+            weight = self.model.fp8_head[0]
+            row = weight.new_empty(
+                (1, weight.shape[1]), dtype=self.lm_head.weight.dtype
+            )
+            if mv_fp8_weight_supported(row, weight):
+                logger.info(
+                    f"DFlash2 scores up to {MV_FP8_WEIGHT_MAX_M} draft rows "
+                    "through the FP8 head copy; more rows keep the 16-bit head"
+                )
+            else:
+                logger.info(
+                    "DFlash2 keeps the 16-bit head for its candidates: no "
+                    "dedicated FP8 GEMV serves the head's shape here"
+                )
         monokernels = self.model.monokernel_state
         if monokernels is not None:
             # --decode-monokernel: the top 16 and the selector of the blocks
@@ -261,17 +299,53 @@ class DFlash2(DFlash):
             raise RuntimeError("DFlash2 must be wired to the target before drafting.")
         if self.candidate_topk.enabled:
             return self.candidate_topk(hidden_states)
-        # Replicated draft rows: no query shard.
-        metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
-        logits = self.candidate_logits_processor._get_logits(
-            hidden_states, self.lm_head, metadata, require_full_vocab=False
-        )
+        processor = self.candidate_logits_processor
+        if self.candidates_use_fp8_head and mv_fp8_weight_supported(
+            hidden_states, self.model.fp8_head[0]
+        ):
+            # --speculative-draft-model-quantization fp8_weight_only: project
+            # through the draft's FP8 copy of the head rows, as the
+            # vocabulary-parallel top-k does when it applies; the processor
+            # then gathers, slices, scales and softcaps as for the 16-bit head.
+            # Rows no dedicated FP8 GEMV serves in one launch keep the 16-bit
+            # head: past one launch the FP8 projection re-reads the weight per
+            # chunk and measured slower. A captured graph has fixed rows, so
+            # it records one of the two.
+            logits = processor._finish_logits(
+                self._fp8_head_logits(hidden_states),
+                self.lm_head,
+                plan=None,
+                lm_head_tp_row_counts=None,
+                local_dp_rows=None,
+                require_full_vocab=False,
+            )
+        else:
+            # Replicated draft rows: no query shard.
+            metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+            logits = processor._get_logits(
+                hidden_states, self.lm_head, metadata, require_full_vocab=False
+            )
         unary_logits, candidate_ids = torch.topk(
             logits, self.selector_top_k, dim=-1, sorted=False
         )
         # Match DFlash2's selector contract: unary scores are accumulated in
         # FP32 even when the vocabulary-parallel head emits BF16 logits.
         return candidate_ids, unary_logits.float()
+
+    def _fp8_head_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's raw ``[rows, shard]`` head logits through the draft's FP8
+        head copy, laid out like the 16-bit head's projection."""
+        weight, scale = self.model.fp8_head
+        real, width = int(weight.shape[0]), int(self.lm_head.weight.shape[0])
+        if real == width:
+            return mv_fp8_weight(hidden_states, weight, scale)
+        # The copy holds the shard's real rows only. The 16-bit head loads its
+        # padding rows as zeros, so zero logits keep its projection's layout;
+        # the GEMV writes the real columns in place.
+        logits = hidden_states.new_empty((hidden_states.shape[0], width))
+        logits[:, real:].zero_()
+        mv_fp8_weight(hidden_states, weight, scale, out=logits[:, :real])
+        return logits
 
     @nvtx_range("dflash2_sample_block", color="purple")
     def _sample_block(
