@@ -64,8 +64,11 @@ export default defineConfig({
         text: "Get started",
         items: [
           { text: "Documentation home", link: "/" },
-          { text: "Getting started", link: "/guides/getting-started" },
-          { text: "Launching a server", link: "/guides/launching" },
+          {
+            text: "Get started with TokenSpeed",
+            link: "/guides/getting-started"
+          },
+          { text: "Launch a server", link: "/guides/launching" },
           {
             text: "Install on Hopper with CUDA 12.9",
             link: "/guides/hopper-cu129"
@@ -84,11 +87,11 @@ export default defineConfig({
           },
           { text: "GLM-5.3", link: "/recipes/glm-5-3" },
           { text: "GLM-5.3-Flash", link: "/recipes/glm-5-3-flash" },
-          { text: "gpt-oss-20b / gpt-oss-120b", link: "/recipes/gpt-oss" },
+          { text: "gpt-oss-20b and gpt-oss-120b", link: "/recipes/gpt-oss" },
           { text: "Inkling", link: "/recipes/inkling" },
           { text: "Inkling 2", link: "/recipes/inkling-2" },
           {
-            text: "Kimi K2.5 / K2.6 / K2.7 Code",
+            text: "Kimi K2.5, K2.6, and K2.7 Code",
             link: "/recipes/kimi-k2-5-k2-6"
           },
           { text: "Kimi K3", link: "/recipes/kimi-k3" },
@@ -134,7 +137,7 @@ export default defineConfig({
             collapsed: true,
             items: [
               { text: "Backend selection", link: "/configuration/backends" },
-              { text: "Parallelism", link: "/configuration/parallelism" },
+              { text: "Parallelism parameters", link: "/configuration/parallelism" },
               { text: "PD transport", link: "/configuration/pd-transport" },
               { text: "Speculative decoding", link: "/configuration/speculative-decoding" }
             ]
@@ -228,7 +231,7 @@ export default defineConfig({
                 link: "/serving/weight-memory"
               },
               {
-                text: "Ascend ACL graph memory saver",
+                text: "Use Ascend ACL Graph Memory Saver",
                 link: "/serving/ascend-memory-saver"
               },
               {
@@ -244,7 +247,7 @@ export default defineConfig({
         items: [
           { text: "Reload the forward pass during development", link: "/guides/forward-reload" },
           { text: "Measure startup timing", link: "/guides/startup-timing" },
-          { text: "Sampling probability calibration", link: "/guides/sampling-calibration" },
+          { text: "Calibrate sampling probabilities", link: "/guides/sampling-calibration" },
           { text: "Metric output plugins", link: "/guides/metrics-plugins" }
         ]
       },
@@ -292,7 +295,7 @@ export default defineConfig({
               { text: "FlatQuant W4A4", link: "/design/w4a4" },
               { text: "Distributed immutable expert weights", link: "/design/distributed-weights" },
               {
-                text: "Ascend ACL Graph Memory Saver",
+                text: "Ascend ACL Graph Memory Saver design",
                 link: "/design/ascend-acl-graph-memory-saver"
               }
             ]
@@ -315,7 +318,7 @@ export default defineConfig({
             collapsed: true,
             items: [
               { text: "Plugin registration", link: "/design/plugin-registration" },
-              { text: "Plugin server arguments", link: "/design/plugin-server-args" },
+              { text: "Plugin server argument design", link: "/design/plugin-server-args" },
               { text: "Multiprocess metric ownership", link: "/design/metrics" },
               { text: "OTLP trace export", link: "/design/tracing" }
             ]
@@ -329,7 +332,7 @@ export default defineConfig({
                 link: "/rfcs/0002-rust-control-plane"
               },
               {
-                text: "RFC 0003: Forward reload",
+                text: "RFC 0003: Forward pass reload",
                 link: "/rfcs/0003-forward-reload"
               },
               {

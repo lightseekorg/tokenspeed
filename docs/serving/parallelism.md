@@ -68,7 +68,7 @@ the resulting server with the following pages.
 <a id="stopping"></a>
 - [Stop every node](parallelism/multi-node.md#stop-every-node)
 
-## Emulating rank 0 on one GPU
+## Emulate rank 0 on one GPU
 
 - [Emulate rank 0 on one GPU](parallelism/emulation.md)
 

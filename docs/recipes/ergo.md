@@ -11,7 +11,7 @@ window.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Get access to one of the target checkpoints:
   - [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo): MXFP4 routed
     experts, 626 GB.

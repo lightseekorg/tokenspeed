@@ -7,7 +7,7 @@ pattern with Qwen3.5.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - For Qwen3.8-2.4T-A95B, use two eight-GPU nodes and make
   `Qwen/Qwen3.8-2.4T-A95B` available on both. Make TCP port `25000` on node 0
   reachable from node 1, and TCP port `8000` on node 0 reachable from the

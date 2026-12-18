@@ -9,4 +9,4 @@ registration does not add per-field flags. Python callers pass the same dictiona
 `ServerArgs(extra_server_args=...)`. TokenSpeed rejects unknown fields, invalid values,
 and duplicate field registrations. HF overrides remain for model definitions.
 For more information about registration and model-construction contracts, see
-[Plugin server arguments](../design/plugin-server-args.md).
+[Plugin server argument design](../design/plugin-server-args.md).

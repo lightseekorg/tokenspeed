@@ -9,7 +9,7 @@ most have the same builder for that model.
 ## Use the builder
 
 Every recipe assumes a TokenSpeed installation from
-[Getting started](../guides/getting-started.md), access to the checkpoints
+[Get started with TokenSpeed](../guides/getting-started.md), access to the checkpoints
 that its command names, and `curl` for the verification requests.
 
 - The builder offers only the hardware that has a command for the selected

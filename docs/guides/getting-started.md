@@ -1,4 +1,4 @@
-# Getting started
+# Get started with TokenSpeed
 
 Install TokenSpeed with nightly wheels or from source, verify the runtime, and
 then launch a server.
@@ -71,6 +71,8 @@ Run the installation commands in this shell, or in an activated environment on
 the host if you do not use the container.
 
 ## Install packages
+
+Install TokenSpeed from nightly wheels or from source.
 
 ### Nightly wheels
 

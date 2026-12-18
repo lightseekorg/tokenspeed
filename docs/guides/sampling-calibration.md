@@ -262,6 +262,8 @@ configuration (`--engine-config`, `--num-engines`, `--routing`, and
 
 ## Results and limits
 
+The following sections describe the output of a run and how to interpret it.
+
 ### Output artifacts
 
 The runner writes the following files to the output directory, which must
