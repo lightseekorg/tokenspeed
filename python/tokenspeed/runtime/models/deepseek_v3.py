@@ -1469,74 +1469,82 @@ class DeepseekV3AttentionMLA(nn.Module):
                     "an absorbed query nor a partial latent write"
                 )
 
-            def launch(**mla) -> None:
-                ctx.token_to_kv_pool.set_index_k_buffer_and_pack_query(
-                    self.attn_mqa.layer_id, index_pack, **mla
-                )
-                # The round's top-k branches from here, beside the
-                # preparation that follows on this stream.
-                fork.record_fork()
-
             num_tokens = q.shape[0]
             cache = None
             if not exchanges and ctx.query_shard is None and self.rotary_emb is None:
                 cache = self.attn_mqa._local_target(out_cache_loc[:num_tokens], ctx)
-            if not isinstance(cache, LatentKVCache) or not mla_write_folds(
+            if isinstance(cache, LatentKVCache) and mla_write_folds(
                 q.dtype, num_tokens, self.num_local_heads, cache
             ):
-                launch()
-                return self.forward_absorb_qkv_proj(
-                    q, latent_cache, positions, ctx, out_cache_loc
+                rank = self.kv_lora_rank
+                fp8 = cache.format is KVCacheFormat.FP8
+                q_nope, q_pe = q.view(-1, self.num_local_heads, self.qk_head_dim).split(
+                    [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
                 )
-            rank = self.kv_lora_rank
-            fp8 = cache.format is KVCacheFormat.FP8
-            q_nope, q_pe = q.view(-1, self.num_local_heads, self.qk_head_dim).split(
-                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-            )
-            shape = (num_tokens, self.num_local_heads, rank + self.qk_rope_head_dim)
-            if (
-                projection is None
-                and self.absorption_kernel_plan is None
-                and mla_query_absorb_folds(q_nope, self.w_kc)
-            ):
-                query = torch.empty(
-                    shape,
-                    dtype=torch.float8_e4m3fn if fp8 else q.dtype,
-                    device=q.device,
+                shape = (
+                    num_tokens,
+                    self.num_local_heads,
+                    rank + self.qk_rope_head_dim,
                 )
-                # The check reads the layout of the BF16 query mla_prologue
-                # takes, which this launch never materializes.
-                check_mla_request(
-                    torch.empty(shape, dtype=q.dtype, device="meta"),
-                    q_pe,
-                    latent_cache,
-                    None,
-                    None,
-                    cache,
-                )
+                if (
+                    projection is None
+                    and self.absorption_kernel_plan is None
+                    and mla_query_absorb_folds(q_nope, self.w_kc)
+                ):
+                    # The launch makes the absorption and the MLA write.
+                    query = torch.empty(
+                        shape,
+                        dtype=torch.float8_e4m3fn if fp8 else q.dtype,
+                        device=q.device,
+                    )
+                    # The check reads the layout of the BF16 query mla_prologue
+                    # takes, which this launch never materializes.
+                    check_mla_request(
+                        torch.empty(shape, dtype=q.dtype, device="meta"),
+                        q_pe,
+                        latent_cache,
+                        None,
+                        None,
+                        cache,
+                    )
+                    query, write = mla_prologue_write_args(
+                        query, q_pe, latent_cache, None, cache
+                    )
+                    ctx.token_to_kv_pool.set_index_k_buffer_and_pack_query(
+                        self.attn_mqa.layer_id,
+                        index_pack,
+                        mla_rope=write,
+                        mla_absorb=(q_nope, self.w_kc, query[..., :rank]),
+                    )
+                    # The round's top-k branches from here, beside the
+                    # preparation that follows on this stream.
+                    fork.record_fork()
+                    return query
+                # The launch makes the MLA write, assembling an FP8 cache's
+                # query from its absorbed prefix; a native cache's prefix is
+                # absorbed after it.
+                if projection is not None:
+                    query, q_pe = projection()
+                elif fp8:
+                    query, q_pe = self.absorb_query(q, None)
+                else:
+                    query = torch.empty(shape, dtype=q.dtype, device=q.device)
+                check_mla_request(query, q_pe, latent_cache, None, None, cache)
                 query, write = mla_prologue_write_args(
                     query, q_pe, latent_cache, None, cache
                 )
-                launch(
-                    mla_rope=write, mla_absorb=(q_nope, self.w_kc, query[..., :rank])
+                ctx.token_to_kv_pool.set_index_k_buffer_and_pack_query(
+                    self.attn_mqa.layer_id, index_pack, mla_rope=write
                 )
+                fork.record_fork()
+                if projection is None and not fp8:
+                    self.absorb_query(q_nope, query)
                 return query
-            # The launch assembles an FP8 cache's query from its absorbed
-            # prefix; a native cache's prefix is absorbed after it.
-            if projection is not None:
-                query, q_pe = projection()
-            elif fp8:
-                query, q_pe = self.absorb_query(q, None)
-            else:
-                query = torch.empty(shape, dtype=q.dtype, device=q.device)
-            check_mla_request(query, q_pe, latent_cache, None, None, cache)
-            query, write = mla_prologue_write_args(
-                query, q_pe, latent_cache, None, cache
+            # The launch makes no MLA work; the preparation below follows it.
+            ctx.token_to_kv_pool.set_index_k_buffer_and_pack_query(
+                self.attn_mqa.layer_id, index_pack
             )
-            launch(mla_rope=write)
-            if projection is None and not fp8:
-                self.absorb_query(q_nope, query)
-            return query
+            fork.record_fork()
         Q, q_pe = (
             self.absorb_query(q, absorbed_query) if projection is None else projection()
         )
