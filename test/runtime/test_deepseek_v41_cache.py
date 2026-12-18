@@ -990,6 +990,11 @@ def _check_cuda_workspace_release():
         TorchMemorySaverAdapter,
     )
 
+    # The E4M3 twin of the prefill workspace exists only where a kernel reads
+    # it (gfx950, which this native-CUDA check does not run on): stand in for
+    # that kernel so the backend allocates the twin here too.
+    dsv41.supports_e4m3_prefill_workspace = lambda heads: True
+    os.environ["TOKENSPEED_DSV41_PREFILL_FP8"] = "1"
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     recipe = _recipe("cuda")
     pool = _pool(recipe, "cuda", enable_memory_saver=True)
@@ -1016,8 +1021,11 @@ def _check_cuda_workspace_release():
         # storage to release, alongside the workspace and index tensors.
         workspace = backend._prefill_kv[: batch.kv_rows]
         workspace.fill_(count)
+        twin = backend._prefill_kv_fp8[: batch.kv_rows].view(torch.uint8)
+        twin.fill_(count)
         views = [
             workspace,
+            twin,
             batch.swa_indices,
             batch.history_base,
             decode_positions.fill_(count),
@@ -1785,6 +1793,31 @@ def test_workspace_reserves_windowless_paged_prefill_scores():
     # context-sized KV workspace cannot hide a missing paged prefill reserve.
     extra_score_bytes = (256 - 128) * context * 2
     assert workspace(256) - workspace(128) >= 2 * extra_score_bytes
+
+
+@pytest.mark.parametrize("kernel", [True, False])
+def test_workspace_reserves_the_e4m3_prefill_twin(monkeypatch, kernel):
+    # TOKENSPEED_DSV41_PREFILL_FP8 keeps a one-byte E4M3 copy of every row of
+    # the persistent BF16 prefill KV workspace (512 channels a row) beside it,
+    # where a kernel takes the rank's query heads over E4M3 rows (gfx950).
+    asked = []
+
+    def supports(heads):
+        asked.append(heads)
+        return kernel
+
+    monkeypatch.setattr(dsv41, "supports_e4m3_prefill_workspace", supports)
+    recipe = _recipe("cpu")
+    spec = recipe.attn_config.component(DeepseekV41Config)
+    rows = spec.prefill_kv_workspace_rows(recipe.attn_config.context_len)
+    assert rows > 0
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "0")
+    bf16_only = recipe.workspace_bytes()
+    assert not asked
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "1")
+    assert recipe.workspace_bytes() - bf16_only == (rows * 512 if kernel else 0)
+    # Prefill attention takes the rank's own heads, unpadded.
+    assert set(asked) == {spec.num_attention_heads // spec.attn_tp_size}
 
 
 def test_pool_reports_the_whole_arena_as_kv_bytes():
@@ -3110,6 +3143,95 @@ def test_gpu_quantized_joint_attention_and_reindex_reuse():
     )
     assert backend.sparse_topk.prefill is None and backend.sparse_topk.decode is None
     torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="the E4M3 prefill workspace's kernel is gfx950 only",
+)
+@pytest.mark.parametrize("layer", [0, 20])
+def test_gpu_prefill_fp8_workspace_matches_reference(monkeypatch, layer):
+    """At 64 query heads on gfx950 the backend gathers histories to E4M3,
+    casts the SWA keys into the E4M3 workspace and runs the FP8-dot kernel;
+    the output agrees with the torch reference over the cached values within
+    E4M3 rounding of q, K, V and P (each at most 2**-4 relative): the worst
+    cosine similarity per token and head measured 0.9967 on layer 20 (gfx950,
+    first run), so the check is at least 0.99, about three times that
+    deviation. Layer 0 is SWA-only; layer 20 owns the ratio-1 history, whose
+    compressed rows are the tokens' own (the reference indexes them so)."""
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "1")
+    heads = 64
+    recipe = _recipe("cuda")
+    spec = replace(
+        recipe.attn_config.component(DeepseekV41Config), num_attention_heads=heads
+    )
+    recipe.attn_config = replace(recipe.attn_config, components=(spec,))
+    backend = DeepseekV41AttentionBackend(recipe.attn_config, spec)
+    backend.set_cache_pool(_pool(recipe, "cuda"))
+    backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
+    assert backend._prefill_kv_fp8 is not None
+    tables = _tables("cuda")
+    meta = _extend(backend, tables, [150, 3], [0, 0], [0, 0], _final([150, 3], [0, 0]))
+    torch.manual_seed(11)
+    n = meta.positions.numel()
+    main = torch.randn(n, 512, device="cuda", dtype=torch.bfloat16)
+    index = torch.randn(n, 128, device="cuda", dtype=torch.bfloat16)
+    owner = backend.spec.kv_owners[layer]
+    if owner >= 0:
+        backend.write_global(
+            owner,
+            main,
+            index,
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            main_rope_cache=None,
+        )
+    q = torch.randn(n, heads, 512, device="cuda", dtype=torch.bfloat16)
+    swa = torch.randn(n, 512, device="cuda", dtype=torch.bfloat16)
+    iq = torch.randn(n, 2, 128, device="cuda", dtype=torch.bfloat16)
+    iw = torch.rand(n, 2, device="cuda", dtype=torch.bfloat16)
+    sink = torch.linspace(-2, 2, heads, device="cuda", dtype=torch.float32)
+    out = backend.forward_v41(
+        q,
+        swa,
+        layer_id=layer,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.EXTEND,
+        index_q=iq if owner >= 0 else None,
+        index_weights=iw if owner >= 0 else None,
+        attn_sink=sink,
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        fused_decode_groups=None,
+        key_rows=None,
+    )
+    # The batch read the E4M3 workspace, which only the FP8-dot kernel takes.
+    assert backend._prefill_kv_held_fp8
+    swa_fmt, global_fmt = backend.swa_format, backend.global_format
+    dq_swa = dsv41.cache_unpack(dsv41.cache_pack(swa, swa_fmt, None), swa_fmt, None)
+    dq_main = dsv41.cache_unpack(
+        dsv41.cache_pack(main, global_fmt, None), global_fmt, None
+    )
+    record = backend.sparse_topk.prefill if owner >= 0 else None
+    expected = []
+    for i in range(n):
+        p, r = int(meta.positions[i]), int(meta.request_indices[i])
+        req_rows = torch.where(meta.request_indices == r)[0]
+        kv = dq_swa[req_rows[max(0, p - 127) : p + 1]]
+        if record is not None:
+            ids = record.logical_rows[i, : int(record.lengths[i])].long()
+            kv = torch.cat((kv, dq_main[req_rows[ids]]))
+        logits = q[i].float() @ kv.float().T * 512**-0.5
+        probs = torch.cat((logits, sink[:, None]), 1).softmax(1)[:, :-1]
+        expected.append(probs @ kv.float())
+    expected = torch.stack(expected)
+    cos = torch.nn.functional.cosine_similarity(out.float(), expected, dim=-1)
+    assert cos.min().item() >= 0.99, cos.min().item()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

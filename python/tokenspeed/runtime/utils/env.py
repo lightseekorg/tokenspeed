@@ -450,6 +450,9 @@ class Envs:
     TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE = EnvBool(False)
     TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN = EnvBool(False)
     TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT = EnvBool(False)
+    # Prefill attention with FP8 dots over an E4M3 copy of the prefill KV
+    # workspace, where a kernel takes the rank's query heads.
+    TOKENSPEED_DSV41_PREFILL_FP8 = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.

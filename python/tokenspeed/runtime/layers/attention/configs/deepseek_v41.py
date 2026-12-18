@@ -34,6 +34,7 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     v41_layer_mapping,
     v41_prefill_kv_workspace_rows,
 )
+from tokenspeed.runtime.utils.env import envs
 
 
 def is_deepseek_v41_config(hf_config) -> bool:
@@ -225,6 +226,22 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             return 0
         return v41_prefill_kv_workspace_rows(
             context_len, self.max_query_tokens, self.kv_owners, self.compress_ratios
+        )
+
+    def prefill_kv_fp8(self) -> bool:
+        """Whether prefill attention also keeps an E4M3 copy of the prefill KV
+        workspace.
+
+        Returns:
+            True when ``TOKENSPEED_DSV41_PREFILL_FP8`` is on and a kernel takes
+            this rank's query heads over E4M3 rows.
+        """
+        if not envs.TOKENSPEED_DSV41_PREFILL_FP8.get():
+            return False
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        return dsv41.supports_e4m3_prefill_workspace(
+            self.num_attention_heads // self.attn_tp_size
         )
 
     def row_layout(self):
