@@ -4,6 +4,8 @@ Use `TOKENSPEED_STARTUP_TIMING=1` to measure scheduler initialization phases
 with `startup_timing` JSON records. Keep these phase measurements separate from
 HTTP readiness and first-request latency. Startup timing is off by default and
 adds no device synchronization or distributed collectives.
+CI turns it on for every task and summarizes the records in each task's
+`result.json` (see `serving_startup` in `test/ci/README.md`).
 
 ## Prerequisites
 
@@ -162,17 +164,23 @@ lookup's required runner coverage and profile geometry.
 
 ## Look up startup phases
 
-The scheduler can record the following phases. Your configuration determines
-which spans appear.
+The `ts serve` orchestrator, the engine launcher and the scheduler can record
+the following phases. Your configuration determines which spans appear.
 
 | Phase | Boundary |
 | --- | --- |
+| `serve.tokenizer_prewarm` | Orchestrator prefetch of the tokenizer files, on node 0 |
+| `serve.gateway` | Gateway spawn until its `/liveness` endpoint answers |
+| `serve.engine` | Engine spawn until the gateway's `/readiness` endpoint answers |
+| `launcher.prepare_model` | Launcher resolution or download of the model and tokenizer |
+| `launcher.ranks` | Rank spawn until every rank reports ready, including each rank's `scheduler.init` and the frontend handshake |
 | `scheduler.init` | Enclosing scheduler initialization, from CUPTI preparation through event-loop construction |
 | `model.config` | Model configuration resolution for the target or draft model |
 | `distributed.init` | Device and distributed initialization |
 | `weights.target`, `weights.draft` | Target or draft model-runner construction, including loading |
 | `weights.allocate` | Default loader model construction |
 | `weights.read_copy` | Default loader iterator consumption and weight assignment |
+| `weights.prepare` | Default loader checkpoint location or download, nested in `weights.read_copy` |
 | `weights.postprocess` | Default loader quantization and other post-load transforms |
 | `weights.post_quant_warmup` | Default loader post-quantization warmup |
 | `multimodal.init` | Applicable multimodal runtime preparation |
@@ -184,25 +192,25 @@ which spans appear.
 | `graph.probe_rebind` | Optional partial capture probe, release, and KV rebind |
 | `kernels.rewarm` | AMD kernel warmup on the final pools after the graph probe and rebind |
 | `graph.capture` | Final serving graph capture and post-capture cleanup |
+| `graph.capture.decode`, `graph.capture.prefill` | Decode and prefill graph capture, nested in `graph.capture` or `graph.probe_rebind` |
 | `drafter.profile` | Optional drafter startup profiling after graph capture, nested in `graph.capture` |
 
 Detailed weight phases cover the default loader. Other loaders still have the
 enclosing `weights.target` or `weights.draft` span. `weights.read_copy` includes
 any lazy checkpoint resolution and model-specific transforms that
-`load_weights` performs. It does not isolate disk I/O from host-to-device
-copies. Optional phases can be near-zero no-ops.
+`load_weights` performs. `weights.prepare` separates locating or downloading
+the checkpoint; the rest does not isolate disk I/O from host-to-device copies. Optional phases can be near-zero no-ops.
 
 ## Account for measurement boundaries
 
 The startup spans do not cover the following work:
 
-- Launcher imports.
-- Process spawning.
-- Frontend tokenizer initialization.
+- Orchestrator and launcher imports.
 - The encode-only loop.
-- The final data-parallel barrier.
-- HTTP readiness.
+- JIT compilation by libraries other than Triton and CuTe DSL, such as
+  DeepGEMM and FlashInfer, except as wall time inside the enclosing span.
 
-Use the externally measured launch-to-readiness and
-launch-to-first-successful-generation intervals for those boundaries.
-`scheduler.init` is not an end-to-end server startup metric.
+`serve.engine` ends at HTTP readiness, and `launcher.ranks` covers rank
+spawning and the work each rank does after `scheduler.init`. Use the externally
+measured launch-to-first-successful-generation interval for the first request.
+`scheduler.init` alone is not an end-to-end server startup metric.

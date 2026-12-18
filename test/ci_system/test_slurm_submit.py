@@ -27,6 +27,7 @@ from slurm_submit import (
     result_detail,
     scontrol_states,
     select_tasks,
+    slurm_queue_times,
     slurm_states,
     snapshot,
     source_pr_url,
@@ -621,6 +622,7 @@ def test_retained_bootstrap_retries_and_stops_before_evaluation(
         "PIP_LOG": str(pip_log),
         "SLEEP_LOG": str(sleep_log),
         "PIPELINE_LOG": str(pipeline_log),
+        "SLURMD_NODENAME": "node",
     }.items():
         monkeypatch.setenv(name, value)
     result = subprocess.run(commands[0], capture_output=True, text=True)
@@ -719,6 +721,54 @@ def test_render_multinode_gb300_keeps_devices_out_of_client_step():
         '"${mounts[@]}")' in script
     )
     subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+def test_multi_node_client_step_reads_server_output_from_shared_run_dir(
+    tmp_path, monkeypatch
+):
+    script = render_script(
+        Task("test/ci/eval/example.yaml", "example", "eval", "gb200-4gpu", 4, 2),
+        tmp_path / "source.tar",
+        tmp_path / "runs",
+        tmp_path / "cache",
+        "ghcr.io/example/image@sha256:abc",
+    )
+    # The server step logs a line and keeps serving; the client step passes
+    # only once that line reaches server.log in the job's run directory,
+    # which the client container mounts as /workspace/.ci-artifacts.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "srun").write_text(textwrap.dedent("""\
+        #!/bin/bash
+        for arg; do
+          case "$arg" in
+            tokenspeed-server) echo "0: startup_timing {}"; exec sleep 30 ;;
+            tokenspeed-client)
+              for _ in $(seq 100); do
+                grep -q startup_timing "$RUN/server.log" 2>/dev/null && exit 0
+                sleep 0.1
+              done
+              exit 3 ;;
+          esac
+        done
+        exit 0
+        """))
+    (bin_dir / "scontrol").write_text("#!/bin/bash\necho node-1\n")
+    (bin_dir / "ldconfig").write_text("#!/bin/bash\nexit 0\n")
+    for name in ("srun", "scontrol", "ldconfig"):
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("SLURM_JOB_ID", "7")
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node-[1-2]")
+    monkeypatch.setenv("RUN", str(tmp_path / "runs" / "7"))
+
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, timeout=60
+    )
+
+    assert result.returncode == 0, result.stderr
+    # The job log keeps the server output as well.
+    assert "0: startup_timing {}" in result.stdout
 
 
 def test_render_script_orchestrates_multi_node_server_and_head_client():
@@ -1044,9 +1094,74 @@ def test_scontrol_states_parses_terminal_job(monkeypatch):
     assert scontrol_states(["123"]) == {}
 
 
+def test_slurm_queue_times_reports_wait_and_unstarted_jobs(monkeypatch):
+    def fake_run(command, **kwargs):
+        assert command[-1] == "--format=JobIDRaw,Submit,Start"
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=(
+                "123|2026-12-18T09:00:00|2026-12-18T09:31:15\n"
+                "456|2026-12-18T09:05:00|Unknown\n"
+                "999|2026-12-18T08:00:00|2026-12-18T08:00:01\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr("slurm_submit.subprocess.run", fake_run)
+
+    assert slurm_queue_times(["123", "456"]) == {
+        "123": {
+            "submitted": "2026-12-18T09:00:00",
+            "started": "2026-12-18T09:31:15",
+            "queue_s": 1875,
+        },
+        "456": {
+            "submitted": "2026-12-18T09:05:00",
+            "started": "Unknown",
+            "queue_s": None,
+        },
+    }
+
+
+def test_wait_all_reports_each_jobs_queue_time(monkeypatch, tmp_path):
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr(
+        "slurm_submit.slurm_states",
+        lambda _ids: {
+            "123": {"state": "COMPLETED", "elapsed": "00:01:00", "exit_code": "0:0"}
+        },
+    )
+    monkeypatch.setattr(
+        "slurm_submit.slurm_queue_times",
+        lambda _ids: {
+            "123": {
+                "submitted": "2026-12-18T09:00:00",
+                "started": "2026-12-18T09:02:00",
+                "queue_s": 120,
+            }
+        },
+    )
+    submission = Submission(
+        Task("test/ci/eval/example.yaml", "example", "eval", "gb300-4gpu", 4),
+        "123",
+        tmp_path / "123.log",
+    )
+    report = tmp_path / "report"
+
+    assert wait_all([submission], tmp_path / "runs", report)
+    (row,) = json.loads((report / "manifest.json").read_text())
+    assert (row["state"], row["queue_s"], row["started"]) == (
+        "COMPLETED",
+        120,
+        "2026-12-18T09:02:00",
+    )
+
+
 def test_wait_all_uses_scontrol_when_accounting_is_empty(monkeypatch, tmp_path):
     monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_queue_times", lambda _ids: {})
     monkeypatch.setattr(
         "slurm_submit.scontrol_states",
         lambda _ids: {
@@ -1070,6 +1185,7 @@ def test_wait_all_rejects_missing_required_pack_results(monkeypatch, tmp_path):
     states = {"123": {"state": "COMPLETED", "elapsed": "1s", "exit_code": "0:0"}}
     monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.slurm_queue_times", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.scontrol_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.time.sleep", lambda _seconds: None)
     monkeypatch.setattr("slurm_submit.pack_step_states", lambda job_ids: {"123": {}})
@@ -1088,6 +1204,7 @@ def test_wait_all_collects_delayed_pack_results(monkeypatch, tmp_path):
     states = {"123": {"state": "COMPLETED", "elapsed": "1s", "exit_code": "0:0"}}
     monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.slurm_queue_times", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.scontrol_states", lambda _ids: {})
     runs = tmp_path / "runs"
     submissions = []
@@ -1141,6 +1258,7 @@ def test_failed_pack_waits_for_delayed_sibling_results(monkeypatch, tmp_path, ca
     states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
     monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.slurm_queue_times", lambda _ids: {})
     runs = tmp_path / "runs"
     submissions = make_pack(runs, 3)
     failure = "FAILED test/example.py::test_output - TypeError: missing argument"
@@ -1171,6 +1289,7 @@ def test_failed_pack_reports_test_error_when_exit_code_never_arrives(
     states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
     monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.slurm_queue_times", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.time.sleep", lambda _seconds: None)
     # Slot 0's step failed; slot 1's script never reached its step.
     monkeypatch.setattr(
@@ -1204,6 +1323,7 @@ def test_interrupted_pack_reports_without_waiting(monkeypatch, tmp_path):
     states = {"123": {"state": "TIMEOUT", "elapsed": "1s", "exit_code": "0:0"}}
     monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.slurm_queue_times", lambda _ids: {})
     waits = []
     monkeypatch.setattr("slurm_submit.time.sleep", waits.append)
     monkeypatch.setattr(
@@ -1230,6 +1350,7 @@ def test_pack_without_accounting_record_reports_steps_unknown(monkeypatch, tmp_p
     states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
     monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_queue_times", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.scontrol_states", lambda _ids: states)
     monkeypatch.setattr("slurm_submit.time.sleep", lambda _seconds: None)
 
@@ -1251,6 +1372,7 @@ def test_failed_pack_waits_for_delayed_optional_result(monkeypatch, tmp_path, ca
     states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
     monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.slurm_queue_times", lambda _ids: {})
     runs = tmp_path / "runs"
     required, optional = make_pack(runs, 2)
     optional = Submission(optional.task, "123", optional.log, 1, optional=True)
@@ -1345,3 +1467,45 @@ def test_print_progress_handles_accounting_delay(capsys, tmp_path):
     output = capsys.readouterr().out
     assert "UNKNOWN" in output
     assert "123" in output
+
+
+@pytest.mark.parametrize("nodes", [1, 4])
+def test_each_node_compiles_into_its_own_cache(tmp_path, nodes):
+    """Nodes share the cache mount, so concurrent compiles must not share files."""
+    script = render_script(
+        Task("test/ci/eval/example.yaml", "example", "eval", "gb300-4gpu", 4, nodes),
+        Path("/shared/source.tar"),
+        Path("/shared/runs"),
+        Path("/shared/cache"),
+        "ghcr.io/example/image@sha256:abc",
+    )
+    pattern = r"^(?:container|server)_command=\(\n(.*?)\n\)$"
+    [command] = [shlex.split(s) for s in re.findall(pattern, script, re.M | re.S)]
+    # Stand in for the pipeline at the container boundary: report the caches.
+    (tmp_path / "python3").write_text(
+        '#!/bin/bash\n[ "$1" = -c ] && exit 0\n'
+        'printf "%s\\n" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"\n'
+    )
+    (tmp_path / "python3").chmod(0o755)
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+    caches = []
+    for node in ("gb300-r01-c001", "gb300-r01-c002"):
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            env={**env, "SLURMD_NODENAME": node},
+            check=True,
+        )
+        triton, flashinfer = result.stdout.splitlines()
+        # Both stay on the shared mount, so a node reuses its kernels later.
+        assert Path(triton).is_relative_to("/home/runner/.cache")
+        assert Path(flashinfer).is_relative_to("/home/runner/.cache")
+        caches.append((triton, flashinfer))
+    assert caches[0] == tuple(value.replace("c002", "c001") for value in caches[1])
+    assert set(caches[0]).isdisjoint(caches[1])
+
+    missing = subprocess.run(command, capture_output=True, text=True, env=env)
+    assert missing.returncode != 0
+    assert "SLURMD_NODENAME" in missing.stderr

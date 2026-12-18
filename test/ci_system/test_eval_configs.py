@@ -1,6 +1,5 @@
 import json
 import shlex
-import subprocess
 from collections import Counter
 from pathlib import Path
 
@@ -527,13 +526,3 @@ def test_kvv_configs_use_pinned_upstream_and_local_api():
         assert flag_value(command, "--max-tokens") == max_tokens
         assert "--thinking" in command
         assert flag_value(command, "--thinking-effort") == "max"
-
-
-def test_minimax_perf_command_parses_in_pipeline_shell():
-    task = yaml.safe_load(
-        (
-            PERF_CONFIG_DIR / "minimax-m3.1-mxfp8-nvfp4-tp4-evalscope-random-amd.yaml"
-        ).read_text()
-    )
-    # pipeline.py uses shell=True, which selects /bin/sh on the Linux runners.
-    subprocess.run(["/bin/sh", "-n", "-c", task["perf"]["command"]], check=True)

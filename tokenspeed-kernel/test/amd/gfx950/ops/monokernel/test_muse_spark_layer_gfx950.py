@@ -1575,8 +1575,13 @@ _VARIANTS = [
 _PLAN_ROWS = [1, 2, 8, 9, layer.MAX_ROWS]
 
 
-@pytest.mark.parametrize("variants", _VARIANTS)
-@pytest.mark.parametrize("check_parity", [False, True])
+@pytest.mark.parametrize(
+    "variants, check_parity",
+    # The parity check appends one region to both kinds' regions, whatever
+    # their stages: one variant runs with it.
+    [pytest.param(v, False, id=f"False-variants{i}") for i, v in enumerate(_VARIANTS)]
+    + [pytest.param(_VARIANTS[0], True, id="True-variants0")],
+)
 @pytest.mark.parametrize("rows", _PLAN_ROWS)
 def test_both_kinds_of_layer_lay_the_scratch_out_alike(
     rows: int, variants, check_parity

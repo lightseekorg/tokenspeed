@@ -35,6 +35,10 @@ from ci_system.runtime_suite import (
     suite_invocation,
     tests_reached,
 )
+from ci_system.serving_startup import (
+    STARTUP_TIMING_ENV,
+    TaskTimer,
+)
 
 try:
     import yaml
@@ -602,6 +606,20 @@ def shell_run(
         "returncode": completed.returncode,
         "output": "".join(output_lines),
     }
+
+
+def run_stage_command(
+    command: str,
+    *,
+    pgm: ProcessGroupManager | None,
+    env: Dict[str, str],
+    cwd: Path,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    """Run a stage command in the task's process group, if it has one."""
+    if pgm is not None:
+        return pgm.run(command, cwd=cwd, env=env, dry_run=dry_run)
+    return shell_run(command, env=env, cwd=cwd, dry_run=dry_run)
 
 
 def merge_env(task_env: Dict[str, Any]) -> Dict[str, str]:
@@ -1292,7 +1310,11 @@ def summarize_eval_accept_rate(
             accept_rates.extend(extract_accept_rates(str(result.get("output", ""))))
 
     if server_log_path is not None and server_log_path.exists():
-        accept_rates.extend(extract_accept_rates(server_log_path.read_text()))
+        # An external server's log is still being appended on another node, so
+        # a read can end inside a multibyte character.
+        accept_rates.extend(
+            extract_accept_rates(server_log_path.read_text(errors="replace"))
+        )
 
     if not accept_rates:
         print("[eval-accept-rate] no accept_rate found in eval logs", flush=True)
@@ -1982,6 +2004,9 @@ def execute_task(
         # Not even the task may relax this one (validate_task), and a value
         # inherited from the runner's environment is overridden too.
         env[DATA_PLANE_SYNC_DEBUG_ENV] = "error"
+    # Every server a task starts, including those its tests start, logs its
+    # startup phases so result.json can report its serving startup time.
+    env[STARTUP_TIMING_ENV] = "1"
 
     jit_cache_env = get_jit_cache_env(env) if uses_isolated_jit_cache(runner) else {}
     env.update(jit_cache_env)
@@ -2033,6 +2058,7 @@ def execute_task(
         if dry_run:
             return 0
 
+    timer = TaskTimer()
     runner_env, pgm = setup_runner(
         runner,
         env,
@@ -2061,7 +2087,7 @@ def execute_task(
             stop_server(server_process)
         server_process = None
 
-    def _run_task_stages() -> None:
+    def _run_task_stages(attempt: int) -> None:
         nonlocal server_process, server_log_path
         nonlocal eval_score_check, eval_accept_rate, stages_run, command_results
         for stage_name, stage_payload in stages:
@@ -2077,25 +2103,23 @@ def execute_task(
                 elif not is_amd_runner(runner):
                     ready["timeout"] = max(int(ready.get("timeout", 600)), 3600)
                 if serve_only:
-                    if pgm is not None:
-                        command_result = pgm.run(
-                            server_command,
-                            cwd=repo_root,
-                            env=runner_env,
-                            dry_run=dry_run,
-                        )
-                    else:
-                        command_result = shell_run(
-                            server_command,
-                            env=runner_env,
-                            cwd=repo_root,
-                            dry_run=dry_run,
-                        )
+                    command_result = timer.timed(
+                        run_stage_command,
+                        server_command,
+                        pgm=pgm,
+                        env=runner_env,
+                        cwd=repo_root,
+                        dry_run=dry_run,
+                    )
                     command_result["stage"] = stage_name
                     command_results.append(command_result)
                     continue
                 if external_server:
-                    poll_readiness(ready, dry_run)
+                    # The multi-node Slurm script tees the server step's
+                    # output into the shared artifacts directory.
+                    server_log_path = repo_root / ".ci-artifacts" / "server.log"
+                    with timer.server_wait(attempt):
+                        poll_readiness(ready, dry_run)
                     continue
                 if enable_perf_diagnostics:
                     run_perf_diagnostics(
@@ -2109,30 +2133,32 @@ def execute_task(
                     ensure_ready_port_available(ready, dry_run)
                 else:
                     kill_ready_port_listener(ready, runner_env, repo_root, dry_run)
-                if pgm is not None:
-                    server_process = pgm.start(
-                        wrap_command_with_log(
-                            server_command,
-                            server_log_path,
-                            login_shell=False,
-                        ),
-                        cwd=repo_root,
-                        env=runner_env,
-                        dry_run=dry_run,
-                    )
-                else:
-                    server_process = start_server(
-                        wrap_command_with_log(server_command, server_log_path),
-                        runner_env,
-                        repo_root,
+
+                with timer.server_wait(attempt):
+                    if pgm is not None:
+                        server_process = pgm.start(
+                            wrap_command_with_log(
+                                server_command,
+                                server_log_path,
+                                login_shell=False,
+                            ),
+                            cwd=repo_root,
+                            env=runner_env,
+                            dry_run=dry_run,
+                        )
+                    else:
+                        server_process = start_server(
+                            wrap_command_with_log(server_command, server_log_path),
+                            runner_env,
+                            repo_root,
+                            dry_run,
+                        )
+                    poll_readiness(
+                        ready,
                         dry_run,
+                        process=server_process,
+                        log_path=server_log_path,
                     )
-                poll_readiness(
-                    ready,
-                    dry_run,
-                    process=server_process,
-                    log_path=server_log_path,
-                )
                 if enable_perf_diagnostics:
                     run_perf_diagnostics(
                         "after server ready", runner_env, repo_root, dry_run
@@ -2144,17 +2170,14 @@ def execute_task(
                         "before perf command", runner_env, repo_root, dry_run
                     )
                 command_env = get_stage_command_env(stage_name, runner_env)
-                if pgm is not None:
-                    command_result = pgm.run(
-                        command,
-                        cwd=repo_root,
-                        env=command_env,
-                        dry_run=dry_run,
-                    )
-                else:
-                    command_result = shell_run(
-                        command, env=command_env, cwd=repo_root, dry_run=dry_run
-                    )
+                command_result = timer.timed(
+                    run_stage_command,
+                    command,
+                    pgm=pgm,
+                    env=command_env,
+                    cwd=repo_root,
+                    dry_run=dry_run,
+                )
                 command_result["stage"] = stage_name
                 command_result.update(
                     summarize_command_output(
@@ -2185,10 +2208,13 @@ def execute_task(
         for attempt in range(1, max_attempts + 1):
             stages_run = []
             command_results = []
+            # An attempt that fails before its server stage must not report
+            # the previous attempt's server log.
+            server_log_path = None
             eval_score_check = None
             eval_accept_rate = None
             try:
-                _run_task_stages()
+                _run_task_stages(attempt)
                 error = None
                 break
             except Exception as exc:
@@ -2238,6 +2264,11 @@ def execute_task(
         "executed_stages": stages_run,
         "targets": targets,
         "command_results": command_results,
+        **timer.result_fields(
+            server_log_path,
+            command_results,
+            artifacts_dir=repo_root / ".ci-artifacts",
+        ),
     }
     if error is not None:
         result["error"] = error
