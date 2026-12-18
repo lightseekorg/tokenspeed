@@ -68,6 +68,12 @@ This directory adds what GLM-5.3-Flash does not run:
   are FP8.
 - Shared expert: its MXFP4 gate/up and down projections
   (`gluon_mxfp4_linear_gfx950`).
+- FP8 block-scaled attention projections at GLM-5.3's widths: fused q_a/kv_a
+  (2688 x 6144), o_proj (6144 x 4096 at TP4, 6144 x 2048 at TP8), q_b and the
+  indexer wq_b (4096 x 2048 at TP4) and q_b at TP8 (2048 x 2048). Their
+  launches are tuned per shape (the moderate-M kernel's table, and K-split
+  256x256 tiles and whole-wave row bands of the general kernel), which
+  GLM-5.3-Flash's widths never select.
 - DSA: the sparse decode and prefill cores over the FP8 cache with the 64-dim
   RoPE tail, which compiles other kernels than GLM-5.3-Flash's RoPE-free
   latent; and the indexer's decode top-k over `fp8_scaled` Index-K pages with

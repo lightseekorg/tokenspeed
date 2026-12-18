@@ -757,6 +757,20 @@ extra wave, the launcher runs the whole-wave rows as one 256x256 launch and
 dispatches the remaining rows separately through the same selection (often a
 moderate-M or split-K launch); see `_fp32_full_wave_rows`.
 
+With 16-byte aligned value rows, the 256x256 tile warp-pipelines its K loop:
+while one wave of a SIMD runs a quadrant's MFMAs and scale FMAs, the other
+reads its next operand from LDS and issues the next copy. Both waves must fit
+in 256 VGPRs, so each K tile visits its quadrants in the snake order tl, tr,
+br, bl, where consecutive quadrants share an operand, and reads B-left from
+LDS a second time for bl instead of keeping it through tr and br. That leaves
+48 operand VGPRs live between stages instead of 64. In the plain tl, tr, bl,
+br order the loop spills; without warp pipelining every stage waits on its
+own LDS reads. Smaller tiles, and unaligned rows (copied through registers,
+which spill either way), keep the plain order without warp pipelining, which
+measured faster for them. The 128x128 tile fences instruction scheduling
+between stages, which keeps each stage's MFMAs between its own barriers; the
+64x64 tile measured fastest without the fences.
+
 At full waves the 256x256 tiles are bound by the eight-wave schedule rather
 than by one unit: the MFMA pipe is far from saturated, LDS bank conflicts
 stall the waves, and the waves spend much of their lifetime waiting on
