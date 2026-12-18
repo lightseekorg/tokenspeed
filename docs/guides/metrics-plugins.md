@@ -22,7 +22,7 @@ Before you integrate a plugin, make sure that you have:
   values with your plugin's registered name and settings.
 
 For metric definitions, engine roles, and the Prometheus endpoint, see
-[server observability](../configuration/server.md#observability).
+[server observability](../configuration/observability.md).
 
 ## Register creation callbacks
 
@@ -270,7 +270,7 @@ ranks retain their existing meanings; a plugin must not independently discard
 every nonzero global rank. Request metrics from the client's side (time to
 first token, end-to-end latency) are the frontend's, not the engine's. For metric
 definitions and engine roles, see
-[server observability](../configuration/server.md#observability).
+[server observability](../configuration/observability.md).
 
 ### Gauge updates
 

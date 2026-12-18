@@ -3,7 +3,7 @@
 Use this runbook to validate a Mooncake Store L3 cache tier release candidate
 before enabling L3, and to roll back safely. L3 uses
 `--kvstore-storage-backend mooncake`; for configuration and architecture, see
-[server configuration](../configuration/server.md#host-l2-and-mooncake-store-l3)
+[server configuration](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3)
 and the [asynchronous L3 design](../design/async-l3-cache.md). L3 adds no
 second scheduling or execution path. Validation and rollback change only
 whether the storage backend is attached, not the serving path.

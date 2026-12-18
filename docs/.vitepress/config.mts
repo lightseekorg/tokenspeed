@@ -116,44 +116,53 @@ export default defineConfig({
             text: "Compatible parameters",
             link: "/configuration/compatible-parameters"
           },
-          { text: "Model loading", link: "/configuration/model-loading" },
           {
-            text: "Precision and quantization",
-            link: "/configuration/precision"
+            text: "Model and precision",
+            collapsed: true,
+            items: [
+              { text: "Model loading", link: "/configuration/model-loading" },
+              { text: "Precision and quantization", link: "/configuration/precision" },
+              {
+                text: "FP8 block storage with BF16 computation",
+                link: "/configuration/w8a16-fp8-block"
+              },
+              { text: "Numerics", link: "/configuration/numerics" }
+            ]
           },
           {
-            text: "FP8 block storage with BF16 computation",
-            link: "/configuration/w8a16-fp8-block"
-          },
-          { text: "Backend selection", link: "/configuration/backends" },
-          {
-            text: "Scheduler and memory",
-            link: "/configuration/scheduler-memory"
-          },
-          { text: "KV cache tiers", link: "/configuration/cache-tiers" },
-          {
-            text: "Sparse KV offloading",
-            link: "/configuration/kv-offloading"
-          },
-          { text: "Parallelism", link: "/configuration/parallelism" },
-          { text: "PD transport", link: "/configuration/pd-transport" },
-          {
-            text: "Speculative decoding",
-            link: "/configuration/speculative-decoding"
+            text: "Execution and parallelism",
+            collapsed: true,
+            items: [
+              { text: "Backend selection", link: "/configuration/backends" },
+              { text: "Parallelism", link: "/configuration/parallelism" },
+              { text: "PD transport", link: "/configuration/pd-transport" },
+              { text: "Speculative decoding", link: "/configuration/speculative-decoding" }
+            ]
           },
           {
-            text: "Reasoning and tool calling",
-            link: "/configuration/reasoning-tools"
+            text: "Memory and KV cache",
+            collapsed: true,
+            items: [
+              { text: "Scheduler and memory", link: "/configuration/scheduler-memory" },
+              { text: "Runtime knobs", link: "/configuration/runtime" },
+              { text: "KV cache tiers", link: "/configuration/cache-tiers" },
+              { text: "Sparse KV offloading", link: "/configuration/kv-offloading" }
+            ]
           },
-          { text: "Runtime knobs", link: "/configuration/runtime" },
-          { text: "Weight updates", link: "/configuration/weight-updates" },
-          { text: "Observability", link: "/configuration/observability" },
           {
-            text: "Plugin server arguments",
-            link: "/configuration/plugins"
-          },
-          { text: "API surface", link: "/configuration/api" },
-          { text: "Numerics", link: "/configuration/numerics" }
+            text: "API and operations",
+            collapsed: true,
+            items: [
+              { text: "API surface", link: "/configuration/api" },
+              {
+                text: "Reasoning and tool calling",
+                link: "/configuration/reasoning-tools"
+              },
+              { text: "Weight updates", link: "/configuration/weight-updates" },
+              { text: "Observability", link: "/configuration/observability" },
+              { text: "Plugin server arguments", link: "/configuration/plugins" }
+            ]
+          }
         ]
       },
       {

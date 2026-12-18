@@ -62,9 +62,9 @@ value. A matching name can still have TokenSpeed-specific behavior.
 | `--mamba-ssm-cache-dtype` | `--mamba-ssm-dtype` | Accepts `float32` (default) or `bfloat16`; there is no `auto` that follows the checkpoint. |
 
 For scheduling and token-pool details, see
-[Scheduler and memory](./server.md#scheduler-and-memory). For split tensor
-parallelism, see [Parallelism](./server.md#parallelism). For precision
-constraints, see [Precision and quantization](./server.md#precision-and-quantization).
+[Scheduler and memory](./scheduler-memory.md). For split tensor
+parallelism, see [Parallelism](./parallelism.md). For precision
+constraints, see [Precision and quantization](./precision.md).
 
 ## Recipe translation notes
 
@@ -80,8 +80,8 @@ When you adapt a serving recipe, apply the following checks:
   in the preceding section before copying that parameter. For per-iteration
   scheduling, use `--chunked-prefill-size`.
 - Check `--attention-backend` and `--moe-backend` values against
-  [Backend selection](./server.md#backend-selection).
+  [Backend selection](./backends.md).
 - Keep TokenSpeed-specific `--attn-tp-size`, `--moe-tp-size`,
   `--disaggregation-*`, and `--kvstore-*` only when the deployment needs those
   features. For their runtime behavior, see
-  [TokenSpeed-specific runtime knobs](./server.md#tokenspeed-specific-runtime-knobs).
+  [Runtime knobs](./runtime.md).
