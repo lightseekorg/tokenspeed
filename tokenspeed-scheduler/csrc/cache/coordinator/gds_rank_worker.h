@@ -109,8 +109,13 @@ public:
     // telemetry/metrics export so periodic stat scrapes do not stall the event loop.
     std::shared_ptr<const GdsRankSnapshot> LatestSnapshot() const;
 
-    // Deterministic wait for an exact epoch (from the ring buffer or latest if already >= epoch).
+    // Deterministic wait for an exact epoch from the snapshot ring buffer.
     std::shared_ptr<const GdsRankSnapshot> SnapshotAt(std::uint64_t target_epoch);
+
+    // Test-only reference oracle: synchronizes the worker to a quiescent epoch and builds a
+    // full-tree snapshot directly from MirrorState to verify equivalence with the unified
+    // production O(N_mem) snapshot path.
+    std::shared_ptr<const GdsRankSnapshot> SnapshotFullTreeForTest();
 
     const GdsRankConfig& Config() const noexcept { return config_; }
 
@@ -124,7 +129,7 @@ private:
 
     void workerLoop();
     void applyBatch(const PendingBatch& batch);
-    std::shared_ptr<const GdsRankSnapshot> buildSnapshot(std::uint64_t epoch);
+    std::shared_ptr<const GdsRankSnapshot> buildSnapshot(std::uint64_t epoch, bool force_full_tree = false) const;
 
     GdsRankConfig config_;
     bool accepting_{true};
@@ -144,8 +149,9 @@ private:
     std::uint64_t completed_epoch_{0};
     std::optional<std::uint64_t> pinned_epoch_;
     std::optional<std::uint64_t> waiting_epoch_;
+    std::shared_ptr<const GdsRankSnapshot> empty_snapshot_;
     std::shared_ptr<const GdsRankSnapshot> latest_snapshot_;
-    static constexpr std::size_t kRingSize = 8;
+    static constexpr std::size_t kRingSize = 32;
     std::deque<std::shared_ptr<const GdsRankSnapshot>> snapshot_ring_;
 
     std::unique_ptr<MirrorState> mirror_;

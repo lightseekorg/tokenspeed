@@ -65,8 +65,9 @@ struct PackedBlockKeyHash {
     }
 };
 
-// Hot 64-byte (single cache line) boundary node layout for Pass 1 / Pass 2b / Pre-Pass 3 / Pass 4.
-// Cold metadata (ContentHash, checkpoint-only State counts, mutation-only bookkeeping) lives in
+// Hot <=64-byte (single cache line) boundary node layout for Pass 1 / Pass 2b / Pre-Pass 3 / Pass 4.
+// 64-bit KV capacity units live in parallel `bnode_kv_units`, cold metadata (ContentHash,
+// checkpoint-only State counts, intrusive child list, mutation-only bookkeeping) lives in
 // parallel `bnode_cold`, and Disk KV costs live in `bnode_kv_costs` (allocated only with Disk).
 struct BNode {
     std::uint32_t parent_id{kInvalidId};
@@ -74,8 +75,6 @@ struct BNode {
     std::int32_t tail_tokens{0};
     std::uint32_t ckpt_id{kInvalidId};
     std::int32_t ckpts_in_subtree{0};
-    std::int32_t dev_kv_units{0};
-    std::int32_t host_kv_units{0};
     std::int16_t dev_kv_blocks{0};
     std::int16_t dev_state_blocks{0};
     std::int16_t host_kv_blocks{0};
@@ -86,6 +85,8 @@ struct BNode {
     std::int16_t host_closed_blocks{0};
     std::int16_t ram_closed_blocks{0};
     std::int16_t disk_closed_blocks{0};
+    std::int16_t disk_only_closed_blocks{0};
+    std::int16_t mem_only_kv_blocks{0};
     std::int16_t dev_kv_backed_host{0};
     std::int16_t dev_kv_backed_disk{0};
     std::int16_t host_kv_backed_disk{0};
@@ -94,7 +95,12 @@ struct BNode {
     std::int16_t host_kv_demoted{0};
     std::uint8_t alive{0};
 };
-static_assert(sizeof(BNode) == 64, "BNode hot struct must fit in one 64-byte cache line");
+static_assert(sizeof(BNode) <= 64, "BNode hot struct must fit in one 64-byte cache line");
+
+struct BNodeKvUnits {
+    std::int64_t dev_kv_units{0};
+    std::int64_t host_kv_units{0};
+};
 
 struct BNodeKvCost {
     double disk_only_kv_cost{0.0};
@@ -104,9 +110,13 @@ struct BNodeKvCost {
 struct BNodeCold {
     ContentHash hash{};
     std::uint32_t mem_active_pos{kNotInActive};
+    std::uint32_t first_child_bnode{kInvalidId};
+    std::uint32_t prev_sibling_bnode{kInvalidId};
+    std::uint32_t next_sibling_bnode{kInvalidId};
     std::int32_t child_count{0};
-    std::int32_t dev_state_units{0};
-    std::int32_t host_state_units{0};
+    std::int32_t disk_only_broken_in_subtree{0};
+    std::int64_t dev_state_units{0};
+    std::int64_t host_state_units{0};
     std::int16_t disk_kv_blocks{0};
     std::int16_t disk_state_blocks{0};
     std::int16_t host_or_promise_state_blocks{0};
@@ -138,7 +148,7 @@ struct CkptNode {
     double host_stamp{0.0};
     bool fresh{true};
     bool alive{false};
-    bool prev_available{false};
+    bool disk_only_ok{false};
     std::uint64_t sequence{0};
     std::uint64_t last_touch_seq{0};
 };
@@ -152,9 +162,10 @@ inline bool HasMemBlocks(const BNode& n) noexcept {
 
 struct GdsRankWorker::MirrorState {
     GdsRankConfig cfg;
-    std::vector<BNode> bnodes;                // 1-based hot 64B nodes; index 0 is sentinel
-    std::vector<BNodeCold> bnode_cold;        // parallel cold metadata & State counts
-    std::vector<BNodeKvCost> bnode_kv_costs;  // parallel Disk KV costs (allocated only when has_disk_tier)
+    std::vector<BNode> bnodes;                 // 1-based hot <=64B nodes; index 0 is sentinel
+    std::vector<BNodeKvUnits> bnode_kv_units;  // parallel 64-bit KV capacity units
+    std::vector<BNodeCold> bnode_cold;         // parallel cold metadata & State counts
+    std::vector<BNodeKvCost> bnode_kv_costs;   // parallel Disk KV costs (allocated only when has_disk_tier)
     std::vector<std::uint32_t> free_bnodes;
     std::unordered_map<ContentHash, std::uint32_t> bnode_by_hash;
 
@@ -176,9 +187,15 @@ struct GdsRankWorker::MirrorState {
         std::uint8_t ram_prefix_ok{0};
         std::uint8_t disk_prefix_ok{0};
         std::uint8_t is_live_dev_node{0};
+        std::uint8_t in_init_forest{0};
+        std::uint8_t anc_mem_only_kv{0};
+        std::uint8_t unblocked_dev_anc{0};
+        std::uint8_t has_host_kv_anc{0};
+        std::int32_t init_live_dev_desc{0};
         std::int32_t avail_ckpts_in_subtree{0};
         std::int32_t non_dev_ready_ckpts_in_subtree{0};
         std::int32_t mem_ckpts_in_subtree{0};
+        std::int32_t eval_disk_only_broken_in_subtree{0};
         std::int32_t host_state_users{0};
         std::int32_t host_kv_users{0};
         std::uint32_t host_kv_single_owner{0};
@@ -279,7 +296,8 @@ struct GdsRankWorker::MirrorState {
             chain.clear();
             bfs_q.clear();
         }
-    } scratch;
+    };
+    mutable SnapshotScratch scratch;
 
     std::unordered_map<PackedBlockKey, std::uint8_t, PackedBlockKeyHash> block_flags;
 
@@ -292,11 +310,12 @@ struct GdsRankWorker::MirrorState {
     // Flat per-BNode bitmasks for fast O(1) SWA residency checks without block_flags hash lookups.
     std::vector<std::vector<std::uint64_t>> swa_dev_mask;
     std::vector<std::vector<std::uint64_t>> swa_ram_mask;
-    std::vector<std::vector<std::uint64_t>> swa_disk_mask;
+    std::vector<std::vector<std::uint64_t>> swa_disk_mask;       // host || promise || disk
+    std::vector<std::vector<std::uint64_t>> swa_disk_only_mask;  // strict kBitDisk
     double device_watermark{0.0};
     double host_watermark{0.0};
     std::uint64_t disk_route_losses{0};
-    bool batch_had_disk_erase{false};
+    std::size_t disk_only_broken_count{0};
 
     explicit MirrorState(const GdsRankConfig& config) : cfg{config} {
         _assert(cfg.group_is_state.size() == cfg.num_groups, "GdsRankConfig::group_is_state size mismatch");
@@ -315,12 +334,17 @@ struct GdsRankWorker::MirrorState {
             _assert(cfg.host_group_weights.size() == cfg.num_groups, "GdsRankConfig::host_group_weights size mismatch");
             _assert(cfg.host_group_packing.size() == cfg.num_groups, "GdsRankConfig::host_group_packing size mismatch");
         }
-        bnodes.emplace_back();      // sentinel 0
-        bnode_cold.emplace_back();  // sentinel 0
+        bnodes.emplace_back();          // sentinel 0
+        bnode_kv_units.emplace_back();  // sentinel 0
+        bnode_cold.emplace_back();      // sentinel 0
         if (cfg.has_disk_tier) bnode_kv_costs.emplace_back();
         ckpts.emplace_back();  // sentinel 0
         group_to_swa_slot.assign(cfg.num_groups, -1);
+        std::int64_t total_kv_blocks_per_boundary = 0;
         for (std::size_t g = 0; g < cfg.num_groups; ++g) {
+            if (!cfg.group_is_state[g]) {
+                total_kv_blocks_per_boundary += cfg.group_blocks_per_boundary[g];
+            }
             if (cfg.group_is_prefix_closed[g]) {
                 closed_blocks_per_page += cfg.group_blocks_per_boundary[g];
             }
@@ -333,10 +357,15 @@ struct GdsRankWorker::MirrorState {
                 swa_slot_use_bitmask.push_back(cfg.group_blocks_per_boundary[g] <= 64 ? 1 : 0);
             }
         }
+        _assert(total_kv_blocks_per_boundary <= std::numeric_limits<std::int16_t>::max(),
+                "GdsRankWorker per-boundary KV block count exceeds int16_t");
+        _assert(cfg.num_state_groups <= std::numeric_limits<std::int16_t>::max(),
+                "GdsRankWorker per-boundary State block count exceeds int16_t");
         const std::size_t n_swa = active_swa_groups.size();
         swa_dev_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_ram_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_disk_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
+        swa_disk_only_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
     }
 
     std::uint8_t blockMask(std::uint32_t bnode_id, std::uint32_t group_id, std::int32_t page_offset) const noexcept {
@@ -365,22 +394,26 @@ struct GdsRankWorker::MirrorState {
             id = free_bnodes.back();
             free_bnodes.pop_back();
             bnodes[id] = BNode{};
+            bnode_kv_units[id] = BNodeKvUnits{};
             bnode_cold[id] = BNodeCold{};
             if (cfg.has_disk_tier) bnode_kv_costs[id] = BNodeKvCost{};
             for (std::size_t s = 0; s < swa_dev_mask.size(); ++s) {
                 swa_dev_mask[s][id] = 0u;
                 swa_ram_mask[s][id] = 0u;
                 swa_disk_mask[s][id] = 0u;
+                swa_disk_only_mask[s][id] = 0u;
             }
         } else {
             id = static_cast<std::uint32_t>(bnodes.size());
             bnodes.emplace_back();
+            bnode_kv_units.emplace_back();
             bnode_cold.emplace_back();
             if (cfg.has_disk_tier) bnode_kv_costs.emplace_back();
             for (std::size_t s = 0; s < swa_dev_mask.size(); ++s) {
                 swa_dev_mask[s].push_back(0u);
                 swa_ram_mask[s].push_back(0u);
                 swa_disk_mask[s].push_back(0u);
+                swa_disk_only_mask[s].push_back(0u);
             }
         }
         bnodes[id].alive = 1;
@@ -399,6 +432,397 @@ struct GdsRankWorker::MirrorState {
             if (n.ckpts_in_subtree < 0) n.ckpts_in_subtree = 0;
             cur = n.parent_id;
         }
+    }
+
+    void addSubtreeDiskBroken(std::uint32_t start_bnode, std::int32_t broken_delta) noexcept {
+        if (broken_delta == 0) return;
+        std::uint32_t cur = start_bnode;
+        std::size_t guard = 0;
+        while (cur != kInvalidId && guard++ < bnodes.size()) {
+            BNodeCold& nc = bnode_cold[cur];
+            nc.disk_only_broken_in_subtree += broken_delta;
+            if (nc.disk_only_broken_in_subtree < 0) nc.disk_only_broken_in_subtree = 0;
+            cur = bnodes[cur].parent_id;
+        }
+    }
+
+    void attachBNodeParent(std::uint32_t id, std::uint32_t parent_id) noexcept {
+        BNode& n = bnodes[id];
+        BNodeCold& nc = bnode_cold[id];
+        n.parent_id = parent_id;
+        nc.prev_sibling_bnode = kInvalidId;
+        nc.next_sibling_bnode = kInvalidId;
+        if (parent_id != kInvalidId && parent_id < bnodes.size()) {
+            BNodeCold& pc = bnode_cold[parent_id];
+            const std::uint32_t old_head = pc.first_child_bnode;
+            nc.next_sibling_bnode = old_head;
+            if (old_head != kInvalidId) {
+                bnode_cold[old_head].prev_sibling_bnode = id;
+            }
+            pc.first_child_bnode = id;
+            ++pc.child_count;
+        }
+    }
+
+    void detachBNodeParent(std::uint32_t id) noexcept {
+        BNode& n = bnodes[id];
+        BNodeCold& nc = bnode_cold[id];
+        const std::uint32_t parent_id = n.parent_id;
+        if (parent_id != kInvalidId && parent_id < bnodes.size()) {
+            BNodeCold& pc = bnode_cold[parent_id];
+            if (nc.prev_sibling_bnode != kInvalidId) {
+                bnode_cold[nc.prev_sibling_bnode].next_sibling_bnode = nc.next_sibling_bnode;
+            } else if (pc.first_child_bnode == id) {
+                pc.first_child_bnode = nc.next_sibling_bnode;
+            }
+            if (nc.next_sibling_bnode != kInvalidId) {
+                bnode_cold[nc.next_sibling_bnode].prev_sibling_bnode = nc.prev_sibling_bnode;
+            }
+            if (pc.child_count > 0) --pc.child_count;
+        }
+        n.parent_id = kInvalidId;
+        nc.prev_sibling_bnode = kInvalidId;
+        nc.next_sibling_bnode = kInvalidId;
+    }
+
+    void setCkptDiskOnlyOk(std::uint32_t cid, bool ok) noexcept {
+        CkptNode& c = ckpts[cid];
+        if (!c.alive || c.disk_only_ok == ok) return;
+        c.disk_only_ok = ok;
+        const std::int32_t broken_delta = ok ? -1 : 1;
+        if (broken_delta > 0) {
+            ++disk_only_broken_count;
+        } else if (disk_only_broken_count > 0) {
+            --disk_only_broken_count;
+        }
+        if (c.bnode_id != kInvalidId) {
+            addSubtreeDiskBroken(c.bnode_id, broken_delta);
+        }
+    }
+
+    void collectSubtreeCkpts(std::uint32_t root_bnode, bool only_disk_broken, bool only_disk_ok,
+                             std::vector<std::uint32_t>& out) const {
+        out.clear();
+        if (root_bnode == kInvalidId || root_bnode >= bnodes.size()) return;
+        if (!bnodes[root_bnode].alive || bnodes[root_bnode].ckpts_in_subtree <= 0) return;
+        if (only_disk_broken && bnode_cold[root_bnode].disk_only_broken_in_subtree <= 0) return;
+        if (only_disk_ok && bnodes[root_bnode].ckpts_in_subtree <= bnode_cold[root_bnode].disk_only_broken_in_subtree) {
+            return;
+        }
+        std::vector<std::uint32_t> stack;
+        stack.push_back(root_bnode);
+        std::size_t guard = 0;
+        const std::size_t max_steps = bnodes.size();
+        while (!stack.empty() && guard++ < max_steps) {
+            const std::uint32_t u = stack.back();
+            stack.pop_back();
+            const BNode& un = bnodes[u];
+            if (!un.alive || un.ckpts_in_subtree <= 0) continue;
+            if (only_disk_broken && bnode_cold[u].disk_only_broken_in_subtree <= 0) continue;
+            if (only_disk_ok && un.ckpts_in_subtree <= bnode_cold[u].disk_only_broken_in_subtree) continue;
+            if (un.ckpt_id != kInvalidId) {
+                const CkptNode& c = ckpts[un.ckpt_id];
+                if (c.alive) {
+                    if ((!only_disk_broken || !c.disk_only_ok) && (!only_disk_ok || c.disk_only_ok)) {
+                        out.push_back(un.ckpt_id);
+                    }
+                }
+            }
+            for (std::uint32_t ch = bnode_cold[u].first_child_bnode; ch != kInvalidId;
+                 ch = bnode_cold[ch].next_sibling_bnode) {
+                if (bnodes[ch].alive && bnodes[ch].ckpts_in_subtree > 0) {
+                    stack.push_back(ch);
+                }
+            }
+        }
+    }
+
+    bool evaluateCkptAvailable(std::uint32_t cid, bool disk_only) const {
+        if (cid == kInvalidId || cid >= ckpts.size()) return false;
+        const CkptNode& c = ckpts[cid];
+        if (!c.alive || c.bnode_id == kInvalidId) return false;
+        const std::uint32_t b = c.bnode_id;
+        const BNode& bn = bnodes[b];
+        const BNodeCold& bc = bnode_cold[b];
+        const bool has_swa = !active_swa_groups.empty();
+        const std::int32_t page = cfg.prefix_granularity;
+
+        if (disk_only) {
+            if (!cfg.has_disk_tier) return false;
+            if (bc.disk_state_blocks < cfg.num_state_groups) return false;
+            if (!has_swa) {
+                std::uint32_t cur = b;
+                std::size_t guard = 0;
+                while (cur != kInvalidId && guard++ < bnodes.size()) {
+                    const BNode& n = bnodes[cur];
+                    const std::int32_t exp = expectedClosedBlocks(n.tail_tokens);
+                    if (exp > 0 && n.disk_only_closed_blocks < exp) return false;
+                    cur = n.parent_id;
+                }
+                return true;
+            }
+            const std::int32_t tokens = c.tokens;
+            const std::int32_t tail = tokens % page;
+            const std::int32_t full = tokens - tail;
+            const std::uint32_t full_bnode = (tail == 0) ? b : bn.parent_id;
+            if (tail > 0) {
+                const std::int32_t exp_tail = expectedClosedBlocks(tail);
+                if (exp_tail > 0 && bn.disk_only_closed_blocks < exp_tail) return false;
+                for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
+                    const std::uint32_t g = active_swa_groups[s];
+                    const std::int32_t grain = cfg.group_block_granularity[g];
+                    const std::int32_t W = cfg.group_sliding_window[g];
+                    const std::int32_t first_off = std::max(0, tail - W + 1) / grain;
+                    const std::int32_t end_off = CeilDiv(tail, grain);
+                    if (swa_slot_use_bitmask[s] && end_off <= 64) {
+                        if (first_off < end_off) {
+                            const std::uint32_t width = static_cast<std::uint32_t>(end_off - first_off);
+                            const std::uint64_t req =
+                                ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1))
+                                << static_cast<unsigned>(first_off);
+                            if ((swa_disk_only_mask[s][b] & req) != req) return false;
+                        }
+                    } else {
+                        for (std::int32_t off = first_off; off < end_off; ++off) {
+                            if ((blockMask(b, g, off) & kBitDisk) == 0) return false;
+                        }
+                    }
+                }
+            }
+            if (full > 0) {
+                if (full_bnode == kInvalidId) return false;
+                std::uint32_t cur = full_bnode;
+                std::size_t guard = 0;
+                while (cur != kInvalidId && guard++ < bnodes.size()) {
+                    const BNode& n = bnodes[cur];
+                    if (n.tail_tokens != 0 || n.boundary_tokens < page) return false;
+                    const std::int32_t page_start = n.boundary_tokens - page;
+                    if (n.parent_id == kInvalidId && page_start > 0) return false;
+                    if (closed_blocks_per_page > 0 && n.disk_only_closed_blocks < closed_blocks_per_page) return false;
+                    for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
+                        const std::uint32_t g = active_swa_groups[s];
+                        const std::int32_t grain = cfg.group_block_granularity[g];
+                        const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
+                        const std::int32_t W = cfg.group_sliding_window[g];
+                        const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
+                        const std::int32_t past_end = CeilDiv(tokens, grain);
+                        const std::int32_t first_row = std::max(0, tokens - W + 1);
+                        const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
+                        const std::int32_t sink_end = std::min(sink_blocks, win_first);
+                        const std::int32_t p_base = page_start / grain;
+                        const std::int32_t p_end = p_base + per_page;
+                        auto check_range = [&](std::int32_t lo, std::int32_t hi) -> bool {
+                            if (lo >= hi) return true;
+                            if (swa_slot_use_bitmask[s]) {
+                                const std::uint32_t off_lo = static_cast<std::uint32_t>(lo - p_base);
+                                const std::uint32_t width = static_cast<std::uint32_t>(hi - lo);
+                                const std::uint64_t req =
+                                    ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1)) << off_lo;
+                                return (swa_disk_only_mask[s][cur] & req) == req;
+                            }
+                            for (std::int32_t blk = lo; blk < hi; ++blk) {
+                                if ((blockMask(cur, g, blk - p_base) & kBitDisk) == 0) return false;
+                            }
+                            return true;
+                        };
+                        if (!check_range(std::max(0, p_base), std::min(sink_end, p_end))) return false;
+                        if (!check_range(std::max(win_first, p_base), std::min(past_end, p_end))) return false;
+                    }
+                    cur = n.parent_id;
+                }
+            }
+            return true;
+        }
+
+        // Full multi-tier availability (Device + Host/Promise + Disk).
+        const bool dev_state_ok = bn.dev_state_blocks >= cfg.num_state_groups;
+        const bool ram_state_ok = bc.ram_union_state_blocks >= cfg.num_state_groups;
+        const bool disk_state_ok = bc.any_union_state_blocks >= cfg.num_state_groups;
+        if (!ram_state_ok && !(cfg.has_disk_tier && disk_state_ok)) return false;
+
+        if (!has_swa) {
+            std::vector<std::uint32_t> path;
+            for (std::uint32_t cur = b; cur != kInvalidId && path.size() < bnodes.size(); cur = bnodes[cur].parent_id) {
+                path.push_back(cur);
+            }
+            bool dev_p = true;
+            bool ram_p = true;
+            bool disk_p = true;
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                const BNode& n = bnodes[*it];
+                const std::int32_t exp = expectedClosedBlocks(n.tail_tokens);
+                dev_p = dev_p && (exp == 0 || n.dev_closed_blocks >= exp);
+                ram_p = dev_p || (ram_p && (exp == 0 || n.ram_closed_blocks >= exp));
+                disk_p = ram_p || (disk_p && (exp == 0 || n.disk_closed_blocks >= exp));
+            }
+            return (dev_state_ok && dev_p) || (ram_state_ok && ram_p) || (cfg.has_disk_tier && disk_state_ok && disk_p);
+        }
+
+        // Exact SWA multi-tier availability matching Pass 2.
+        const std::int32_t tokens = c.tokens;
+        const std::int32_t tail = tokens % page;
+        const std::int32_t full = tokens - tail;
+        const std::uint32_t full_bnode = (tail == 0) ? b : bn.parent_id;
+        std::vector<std::uint32_t> path;
+        if (full > 0 && full_bnode != kInvalidId) {
+            for (std::uint32_t cur = full_bnode; cur != kInvalidId && path.size() < bnodes.size();
+                 cur = bnodes[cur].parent_id) {
+                path.push_back(cur);
+            }
+        }
+        std::int32_t split = 0;
+        if (full > 0 && !path.empty()) {
+            bool dev_p = true;
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                const BNode& n = bnodes[*it];
+                if (n.tail_tokens != 0 || n.boundary_tokens < page) {
+                    dev_p = false;
+                    continue;
+                }
+                const std::int32_t page_start = n.boundary_tokens - page;
+                const bool disc = (n.parent_id == kInvalidId && page_start > 0);
+                const bool dev_here = (closed_blocks_per_page == 0) || (n.dev_closed_blocks >= closed_blocks_per_page);
+                dev_p = !disc && dev_p && dev_here;
+                if (dev_p) split = n.boundary_tokens;
+            }
+            for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
+                const std::uint32_t g = active_swa_groups[s];
+                const std::int32_t grain = cfg.group_block_granularity[g];
+                const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
+                const std::int32_t W = cfg.group_sliding_window[g];
+                const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
+                const std::int32_t past_end = CeilDiv(tokens, grain);
+                const std::int32_t first_row = std::max(0, tokens - W + 1);
+                const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
+                const std::int32_t sink_end = std::min(sink_blocks, win_first);
+                std::int32_t first_miss = split / grain;
+                for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                    const BNode& n = bnodes[*it];
+                    if (n.tail_tokens != 0 || n.boundary_tokens < page) continue;
+                    const std::int32_t page_start = n.boundary_tokens - page;
+                    if (page_start >= split) break;
+                    const std::int32_t p_base = page_start / grain;
+                    const std::int32_t p_end = p_base + per_page;
+                    auto scan_dev = [&](std::int32_t lo, std::int32_t hi) {
+                        if (lo >= hi) return;
+                        if (swa_slot_use_bitmask[s]) {
+                            const std::uint32_t off_lo = static_cast<std::uint32_t>(lo - p_base);
+                            const std::uint32_t width = static_cast<std::uint32_t>(hi - lo);
+                            const std::uint64_t range =
+                                ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1)) << off_lo;
+                            const std::uint64_t miss = range & ~swa_dev_mask[s][*it];
+                            if (miss != 0) first_miss = std::min(first_miss, p_base + std::countr_zero(miss));
+                        } else {
+                            for (std::int32_t blk = lo; blk < hi; ++blk) {
+                                if ((blockMask(*it, g, blk - p_base) & kBitDevice) == 0) {
+                                    first_miss = std::min(first_miss, blk);
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    scan_dev(std::max(0, p_base), std::min(sink_end, std::min(p_end, first_miss)));
+                    scan_dev(std::max(win_first, p_base), std::min(past_end, std::min(p_end, first_miss)));
+                }
+                if (first_miss < split / grain) {
+                    const std::int64_t at = std::int64_t{first_miss} * grain;
+                    split = static_cast<std::int32_t>(at - at % page);
+                }
+            }
+        }
+        auto tail_swa_has = [&](std::uint8_t tier_mask) -> bool {
+            for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
+                const std::uint32_t g = active_swa_groups[s];
+                const std::int32_t grain = cfg.group_block_granularity[g];
+                const std::int32_t W = cfg.group_sliding_window[g];
+                const std::int32_t first_off = std::max(0, tail - W + 1) / grain;
+                const std::int32_t end_off = CeilDiv(tail, grain);
+                if (swa_slot_use_bitmask[s] && end_off <= 64) {
+                    if (first_off < end_off) {
+                        const std::uint32_t width = static_cast<std::uint32_t>(end_off - first_off);
+                        const std::uint64_t req =
+                            ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1))
+                            << static_cast<unsigned>(first_off);
+                        const std::uint64_t have =
+                            (tier_mask == kBitDevice)
+                                ? swa_dev_mask[s][b]
+                                : ((tier_mask & kBitDisk) ? swa_disk_mask[s][b] : swa_ram_mask[s][b]);
+                        if ((have & req) != req) return false;
+                    }
+                } else {
+                    for (std::int32_t off = first_off; off < end_off; ++off) {
+                        if ((blockMask(b, g, off) & tier_mask) == 0) return false;
+                    }
+                }
+            }
+            return true;
+        };
+        bool device_tail = (split == full);
+        if (tail > 0 && device_tail) {
+            const std::int32_t exp_tail = expectedClosedBlocks(tail);
+            if ((exp_tail > 0 && bn.dev_closed_blocks < exp_tail) || !tail_swa_has(kBitDevice)) {
+                device_tail = false;
+            }
+        }
+        if (dev_state_ok && split == full && device_tail) return true;
+        auto suffix_covered = [&](bool allow_disk) -> bool {
+            if (full > split) {
+                if (path.empty()) return false;
+                for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                    const BNode& n = bnodes[*it];
+                    if (n.tail_tokens != 0 || n.boundary_tokens < page) return false;
+                    const std::int32_t page_start = n.boundary_tokens - page;
+                    if (n.parent_id == kInvalidId && page_start > 0 && page_start >= split) return false;
+                    if (page_start < split) continue;
+                    const std::int32_t have_closed = allow_disk ? n.disk_closed_blocks : n.ram_closed_blocks;
+                    if (closed_blocks_per_page > 0 && have_closed < closed_blocks_per_page) return false;
+                    for (std::size_t s = 0; s < active_swa_groups.size(); ++s) {
+                        const std::uint32_t g = active_swa_groups[s];
+                        const std::int32_t grain = cfg.group_block_granularity[g];
+                        const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
+                        const std::int32_t W = cfg.group_sliding_window[g];
+                        const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
+                        const std::int32_t past_end = CeilDiv(tokens, grain);
+                        const std::int32_t first_row = std::max(0, tokens - W + 1);
+                        const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
+                        const std::int32_t sink_end = std::min(sink_blocks, win_first);
+                        const std::int32_t p_base = page_start / grain;
+                        const std::int32_t p_end = p_base + per_page;
+                        const std::uint8_t tier_mask =
+                            allow_disk ? (kBitHost | kBitPromise | kBitDisk) : (kBitHost | kBitPromise);
+                        auto check_range = [&](std::int32_t lo, std::int32_t hi) -> bool {
+                            if (lo >= hi) return true;
+                            if (swa_slot_use_bitmask[s]) {
+                                const std::uint32_t off_lo = static_cast<std::uint32_t>(lo - p_base);
+                                const std::uint32_t width = static_cast<std::uint32_t>(hi - lo);
+                                const std::uint64_t req =
+                                    ((width == 64) ? ~std::uint64_t{0} : ((std::uint64_t{1} << width) - 1)) << off_lo;
+                                const std::uint64_t have = allow_disk ? swa_disk_mask[s][*it] : swa_ram_mask[s][*it];
+                                return (have & req) == req;
+                            }
+                            for (std::int32_t blk = lo; blk < hi; ++blk) {
+                                if ((blockMask(*it, g, blk - p_base) & tier_mask) == 0) return false;
+                            }
+                            return true;
+                        };
+                        if (!check_range(std::max(0, p_base), std::min(sink_end, p_end))) return false;
+                        if (!check_range(std::max(win_first, p_base), std::min(past_end, p_end))) return false;
+                    }
+                }
+            }
+            if (tail > 0 && !device_tail) {
+                const std::int32_t exp_tail = expectedClosedBlocks(tail);
+                const std::int32_t have_closed = allow_disk ? bn.disk_closed_blocks : bn.ram_closed_blocks;
+                if (exp_tail > 0 && have_closed < exp_tail) return false;
+                const std::uint8_t tier_mask =
+                    allow_disk ? (kBitHost | kBitPromise | kBitDisk) : (kBitHost | kBitPromise);
+                if (!tail_swa_has(tier_mask)) return false;
+            }
+            return true;
+        };
+        if (ram_state_ok && suffix_covered(/*allow_disk=*/false)) return true;
+        if (cfg.has_disk_tier && disk_state_ok && suffix_covered(/*allow_disk=*/true)) return true;
+        return false;
     }
 
     void setActiveBNode(std::uint32_t bnode_id, bool active) {
@@ -500,14 +924,23 @@ struct GdsRankWorker::MirrorState {
             }
             if (!creates_cycle) {
                 const std::int32_t sub_ckpts = node.ckpts_in_subtree;
+                const std::int32_t sub_broken = bnode_cold[id].disk_only_broken_in_subtree;
                 if (old_parent != kInvalidId) {
-                    --bnode_cold[old_parent].child_count;
                     addSubtreeCkpts(old_parent, -sub_ckpts);
+                    addSubtreeDiskBroken(old_parent, -sub_broken);
+                    detachBNodeParent(id);
                 }
-                node.parent_id = new_parent;
                 if (new_parent != kInvalidId) {
-                    ++bnode_cold[new_parent].child_count;
+                    attachBNodeParent(id, new_parent);
                     addSubtreeCkpts(new_parent, sub_ckpts);
+                    addSubtreeDiskBroken(new_parent, sub_broken);
+                }
+                if (sub_ckpts > 0 && cfg.has_disk_tier) {
+                    std::vector<std::uint32_t> sub_list;
+                    collectSubtreeCkpts(id, /*only_disk_broken=*/false, /*only_disk_ok=*/false, sub_list);
+                    for (const std::uint32_t cid : sub_list) {
+                        setCkptDiskOnlyOk(cid, evaluateCkptAvailable(cid, /*disk_only=*/true));
+                    }
                 }
             }
         }
@@ -525,10 +958,7 @@ struct GdsRankWorker::MirrorState {
             n.promise_state_blocks > 0) {
             return;
         }
-        if (n.parent_id != kInvalidId) {
-            if (bnode_cold[n.parent_id].child_count > 0) --bnode_cold[n.parent_id].child_count;
-            n.parent_id = kInvalidId;
-        }
+        detachBNodeParent(id);
         setActiveBNode(id, false);
         n.alive = 0;
         bnode_by_hash.erase(it);
@@ -539,12 +969,15 @@ struct GdsRankWorker::MirrorState {
         if (bnodes.size() > 1024 && free_bnodes.size() * 2 > bnodes.size()) {
             std::vector<std::uint32_t> remap(bnodes.size(), kInvalidId);
             std::vector<BNode> new_bnodes;
+            std::vector<BNodeKvUnits> new_kv_units;
             std::vector<BNodeCold> new_cold;
             std::vector<BNodeKvCost> new_kv_costs;
             new_bnodes.reserve(bnode_by_hash.size() + 1);
+            new_kv_units.reserve(bnode_by_hash.size() + 1);
             new_cold.reserve(bnode_by_hash.size() + 1);
-            new_bnodes.emplace_back();  // sentinel 0
-            new_cold.emplace_back();    // sentinel 0
+            new_bnodes.emplace_back();    // sentinel 0
+            new_kv_units.emplace_back();  // sentinel 0
+            new_cold.emplace_back();      // sentinel 0
             if (cfg.has_disk_tier) {
                 new_kv_costs.reserve(bnode_by_hash.size() + 1);
                 new_kv_costs.emplace_back();
@@ -554,7 +987,13 @@ struct GdsRankWorker::MirrorState {
                 const auto new_id = static_cast<std::uint32_t>(new_bnodes.size());
                 remap[old_id] = new_id;
                 new_bnodes.push_back(bnodes[old_id]);
+                new_kv_units.push_back(bnode_kv_units[old_id]);
                 new_cold.push_back(std::move(bnode_cold[old_id]));
+                new_cold[new_id].first_child_bnode = kInvalidId;
+                new_cold[new_id].prev_sibling_bnode = kInvalidId;
+                new_cold[new_id].next_sibling_bnode = kInvalidId;
+                new_cold[new_id].child_count = 0;
+                new_cold[new_id].mem_active_pos = kNotInActive;
                 if (cfg.has_disk_tier) {
                     new_kv_costs.push_back(bnode_kv_costs[old_id]);
                 }
@@ -584,25 +1023,33 @@ struct GdsRankWorker::MirrorState {
                     std::vector<std::uint64_t> nd(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> nr(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> nk(new_bnodes.size(), 0u);
+                    std::vector<std::uint64_t> ndo(new_bnodes.size(), 0u);
                     for (std::uint32_t old_id = 1; old_id < bnodes.size(); ++old_id) {
                         const std::uint32_t new_id = remap[old_id];
                         if (new_id == kInvalidId) continue;
                         nd[new_id] = swa_dev_mask[s][old_id];
                         nr[new_id] = swa_ram_mask[s][old_id];
                         nk[new_id] = swa_disk_mask[s][old_id];
+                        ndo[new_id] = swa_disk_only_mask[s][old_id];
                     }
                     swa_dev_mask[s].swap(nd);
                     swa_ram_mask[s].swap(nr);
                     swa_disk_mask[s].swap(nk);
+                    swa_disk_only_mask[s].swap(ndo);
                 }
             }
             bnodes.swap(new_bnodes);
+            bnode_kv_units.swap(new_kv_units);
             bnode_cold.swap(new_cold);
             if (cfg.has_disk_tier) bnode_kv_costs.swap(new_kv_costs);
             free_bnodes.clear();
             active_mem_bnodes.clear();
             for (std::uint32_t id = 1; id < bnodes.size(); ++id) {
-                bnode_cold[id].mem_active_pos = kNotInActive;
+                const std::uint32_t p = bnodes[id].parent_id;
+                bnodes[id].parent_id = kInvalidId;
+                if (p != kInvalidId) {
+                    attachBNodeParent(id, p);
+                }
                 if (bnodes[id].alive && HasMemBlocks(bnodes[id])) {
                     setActiveBNode(id, true);
                 }
@@ -709,6 +1156,10 @@ struct GdsRankWorker::MirrorState {
                 swa_disk_mask[s][bnode_id] |= bit_mask;
             else
                 swa_disk_mask[s][bnode_id] &= ~bit_mask;
+            if (new_disk)
+                swa_disk_only_mask[s][bnode_id] |= bit_mask;
+            else
+                swa_disk_only_mask[s][bnode_id] &= ~bit_mask;
         }
         const int old_ram_union = (old_dev || old_ram) ? 1 : 0;
         const int new_ram_union = (new_dev || new_ram) ? 1 : 0;
@@ -724,6 +1175,8 @@ struct GdsRankWorker::MirrorState {
         const int new_clean = (new_host && new_disk) ? 1 : 0;
         const int old_host_dirty = (old_host && !old_disk) ? 1 : 0;
         const int new_host_dirty = (new_host && !new_disk) ? 1 : 0;
+        const int old_mem_only = ((old_dev || old_ram) && !old_disk) ? 1 : 0;
+        const int new_mem_only = ((new_dev || new_ram) && !new_disk) ? 1 : 0;
         const int old_disk_only = (old_disk && !old_ram) ? 1 : 0;
         const int new_disk_only = (new_disk && !new_ram) ? 1 : 0;
         const int old_dev_dem = (old_dev && (old_mask & kBitDevDemoted)) ? 1 : 0;
@@ -744,6 +1197,7 @@ struct GdsRankWorker::MirrorState {
         const int d_dev_db = new_dev_db - old_dev_db;
         const int d_clean = new_clean - old_clean;
         const int d_host_dirty = new_host_dirty - old_host_dirty;
+        const int d_mem_only = new_mem_only - old_mem_only;
         const int d_disk_only = new_disk_only - old_disk_only;
         const int d_dev_dem = new_dev_dem - old_dev_dem;
         const int d_host_dem = new_host_dem - old_host_dem;
@@ -774,8 +1228,8 @@ struct GdsRankWorker::MirrorState {
             nc.host_state_dirty_blocks = static_cast<std::int16_t>(nc.host_state_dirty_blocks + d_host_dirty);
             nc.dev_state_demoted = static_cast<std::int16_t>(nc.dev_state_demoted + d_dev_dem);
             nc.host_state_demoted = static_cast<std::int16_t>(nc.host_state_demoted + d_host_dem);
-            nc.dev_state_units += static_cast<std::int32_t>(static_cast<std::int64_t>(d_dev) * dev_w);
-            nc.host_state_units += static_cast<std::int32_t>(static_cast<std::int64_t>(d_host) * host_w);
+            nc.dev_state_units += static_cast<std::int64_t>(d_dev) * dev_w;
+            nc.host_state_units += static_cast<std::int64_t>(d_host) * host_w;
             if (disk_c > 0.0) {
                 nc.disk_only_state_cost += static_cast<double>(d_disk_only) * disk_c;
                 nc.host_state_disk_cost += static_cast<double>(d_host) * disk_c;
@@ -792,15 +1246,17 @@ struct GdsRankWorker::MirrorState {
                 n.host_closed_blocks = static_cast<std::int16_t>(n.host_closed_blocks + d_host);
                 n.ram_closed_blocks = static_cast<std::int16_t>(n.ram_closed_blocks + d_ram);
                 n.disk_closed_blocks = static_cast<std::int16_t>(n.disk_closed_blocks + d_any_lower);
+                n.disk_only_closed_blocks = static_cast<std::int16_t>(n.disk_only_closed_blocks + d_disk);
             }
+            n.mem_only_kv_blocks = static_cast<std::int16_t>(n.mem_only_kv_blocks + d_mem_only);
             n.dev_kv_backed_host = static_cast<std::int16_t>(n.dev_kv_backed_host + d_dev_hb);
             n.dev_kv_backed_disk = static_cast<std::int16_t>(n.dev_kv_backed_disk + d_dev_db);
             n.host_kv_backed_disk = static_cast<std::int16_t>(n.host_kv_backed_disk + d_clean);
             n.host_kv_dirty_blocks = static_cast<std::int16_t>(n.host_kv_dirty_blocks + d_host_dirty);
             n.dev_kv_demoted = static_cast<std::int16_t>(n.dev_kv_demoted + d_dev_dem);
             n.host_kv_demoted = static_cast<std::int16_t>(n.host_kv_demoted + d_host_dem);
-            n.dev_kv_units += static_cast<std::int32_t>(static_cast<std::int64_t>(d_dev) * dev_w);
-            n.host_kv_units += static_cast<std::int32_t>(static_cast<std::int64_t>(d_host) * host_w);
+            bnode_kv_units[bnode_id].dev_kv_units += static_cast<std::int64_t>(d_dev) * dev_w;
+            bnode_kv_units[bnode_id].host_kv_units += static_cast<std::int64_t>(d_host) * host_w;
             if (disk_c > 0.0) {
                 auto& kc = bnode_kv_costs[bnode_id];
                 kc.disk_only_kv_cost += static_cast<double>(d_disk_only) * disk_c;
@@ -852,6 +1308,11 @@ struct GdsRankWorker::MirrorState {
             bn.tail_tokens = ev.tokens % cfg.prefix_granularity;
         }
         addSubtreeCkpts(bnode_id, 1);
+        c.disk_only_ok = evaluateCkptAvailable(cid, /*disk_only=*/true);
+        if (!c.disk_only_ok) {
+            ++disk_only_broken_count;
+            addSubtreeDiskBroken(bnode_id, 1);
+        }
         syncMemActive(bnode_id);
     }
 
@@ -888,16 +1349,17 @@ struct GdsRankWorker::MirrorState {
             }
         }
         setActiveCkpt(cid, false);
+        if (!c.disk_only_ok) {
+            if (disk_only_broken_count > 0) --disk_only_broken_count;
+            if (bnode_id != kInvalidId) addSubtreeDiskBroken(bnode_id, -1);
+        }
         if (bnode_id != kInvalidId && bnodes[bnode_id].ckpt_id == cid) {
             BNode& bn = bnodes[bnode_id];
             bn.ckpt_id = kInvalidId;
             addSubtreeCkpts(bnode_id, -1);
         }
-        if (batch_had_disk_erase && c.prev_available) {
-            ++disk_route_losses;
-        }
         c.alive = false;
-        c.prev_available = false;
+        c.disk_only_ok = false;
         ckpt_by_hash.erase(it);
         free_ckpts.push_back(cid);
     }
@@ -915,6 +1377,8 @@ struct GdsRankWorker::MirrorState {
     void applyClear() {
         bnodes.clear();
         bnodes.emplace_back();
+        bnode_kv_units.clear();
+        bnode_kv_units.emplace_back();
         bnode_cold.clear();
         bnode_cold.emplace_back();
         bnode_kv_costs.clear();
@@ -931,6 +1395,7 @@ struct GdsRankWorker::MirrorState {
             swa_dev_mask[s].assign(1, 0u);
             swa_ram_mask[s].assign(1, 0u);
             swa_disk_mask[s].assign(1, 0u);
+            swa_disk_only_mask[s].assign(1, 0u);
         }
         block_flags.clear();
         device_indexed_blocks = 0;
@@ -938,14 +1403,15 @@ struct GdsRankWorker::MirrorState {
         device_watermark = 0.0;
         host_watermark = 0.0;
         disk_route_losses = 0;
-        batch_had_disk_erase = false;
+        disk_only_broken_count = 0;
     }
 };
 
 GdsRankWorker::GdsRankWorker(GdsRankConfig config)
     : config_{std::move(config)}, mirror_{std::make_unique<MirrorState>(config_)} {
-    latest_snapshot_ = std::make_shared<GdsRankSnapshot>();
-    snapshot_ring_.push_back(latest_snapshot_);
+    empty_snapshot_ = std::make_shared<GdsRankSnapshot>();
+    latest_snapshot_ = empty_snapshot_;
+    snapshot_ring_.push_back(empty_snapshot_);
     worker_ = std::thread([this] { workerLoop(); });
 }
 
@@ -1012,6 +1478,8 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::SyncAndSnapshot() {
     const std::uint64_t target = FlushAsync();
     if (round_target_epoch_.has_value() && target > *round_target_epoch_) {
         round_target_epoch_ = target;
+        std::lock_guard<std::mutex> lock(mutex_);
+        pinned_epoch_ = target;
     }
     return SnapshotAt(target);
 }
@@ -1029,6 +1497,9 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::LatestSnapshot() const {
 }
 
 std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::SnapshotAt(std::uint64_t target_epoch) {
+    if (target_epoch == 0) {
+        return empty_snapshot_;
+    }
     std::unique_lock<std::mutex> lock(mutex_);
     if (completed_epoch_ < target_epoch && !stop_) {
         waiting_epoch_ = target_epoch;
@@ -1042,48 +1513,49 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::SnapshotAt(std::uint64_t t
             return *it;
         }
     }
+    if (stop_) {
+        return latest_snapshot_;
+    }
+    _assert(false, "GdsRankWorker::SnapshotAt: exact target_epoch missing from snapshot_ring_");
     return latest_snapshot_;
 }
 
+std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::SnapshotFullTreeForTest() {
+    const std::uint64_t target = FlushAsync();
+    (void)SnapshotAt(target);
+    std::lock_guard<std::mutex> lock(mutex_);
+    _assert(queue_.empty() && completed_epoch_ == target,
+            "SnapshotFullTreeForTest requires quiescent worker at target epoch");
+    return buildSnapshot(target, /*force_full_tree=*/true);
+}
+
 void GdsRankWorker::workerLoop() {
-    std::vector<PendingBatch> drained;
     for (;;) {
-        drained.clear();
-        std::uint64_t build_epoch = 0;
+        PendingBatch batch;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             worker_cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
             if (stop_ && queue_.empty()) return;
-            // Coalesce unpinned intermediate batches so we never build unused snapshots while
-            // preserving exact snapshot boundaries at pinned_epoch_ / waiting_epoch_ (TP8 safe).
-            std::optional<std::uint64_t> stop_at;
-            if (pinned_epoch_.has_value() && queue_.front().epoch <= *pinned_epoch_) {
-                stop_at = *pinned_epoch_;
-            }
-            if (waiting_epoch_.has_value() && queue_.front().epoch <= *waiting_epoch_) {
-                stop_at = stop_at ? std::min(*stop_at, *waiting_epoch_) : *waiting_epoch_;
-            }
-            while (!queue_.empty()) {
-                if (stop_at.has_value() && queue_.front().epoch > *stop_at) break;
-                drained.push_back(std::move(queue_.front()));
-                queue_.pop_front();
-            }
-            build_epoch = drained.back().epoch;
+            // Process exactly one submitted logical epoch per iteration so every FlushAsync()
+            // epoch produces an exact snapshot in snapshot_ring_ with zero coalescing dependence.
+            batch = std::move(queue_.front());
+            queue_.pop_front();
         }
-        for (const auto& batch : drained) {
-            applyBatch(batch);
-        }
-        auto snap = buildSnapshot(build_epoch);
+        applyBatch(batch);
+        auto snap = buildSnapshot(batch.epoch, /*force_full_tree=*/false);
         // Usually the last reference to a whole snapshot: free it after unlocking and waking the
         // scheduler thread, not while that thread waits for the mutex.
-        std::shared_ptr<const GdsRankSnapshot> retired;
+        std::vector<std::shared_ptr<const GdsRankSnapshot>> retired;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            completed_epoch_ = build_epoch;
+            completed_epoch_ = batch.epoch;
             latest_snapshot_ = snap;
             snapshot_ring_.push_back(std::move(snap));
-            if (snapshot_ring_.size() > kRingSize) {
-                retired = std::move(snapshot_ring_.front());
+            while (snapshot_ring_.size() > kRingSize) {
+                const std::uint64_t front_epoch = snapshot_ring_.front()->epoch;
+                if (pinned_epoch_.has_value() && front_epoch >= *pinned_epoch_) break;
+                if (waiting_epoch_.has_value() && front_epoch >= *waiting_epoch_) break;
+                retired.push_back(std::move(snapshot_ring_.front()));
                 snapshot_ring_.pop_front();
             }
         }
@@ -1093,60 +1565,15 @@ void GdsRankWorker::workerLoop() {
 
 void GdsRankWorker::applyBatch(const PendingBatch& batch) {
     MirrorState& m = *mirror_;
-    // Refresh prev_available before the first Disk erasure in a batch so
-    // disk_route_losses is exact even when publish + Disk copy + Disk drop occur in one batch.
-    auto refresh_prev_available = [&]() {
-        const std::size_t nb = m.bnodes.size();
-        const std::size_t nc = m.ckpts.size();
-        if (nc <= 1 || nb <= 1) return;
-        std::vector<std::uint8_t> vis(nb, 0);
-        std::vector<std::uint8_t> dev_ok(nb, 0);
-        std::vector<std::uint8_t> ram_ok(nb, 0);
-        std::vector<std::uint8_t> disk_ok(nb, 0);
-        std::vector<std::uint32_t> chain;
-        for (std::uint32_t id = 1; id < nb; ++id) {
-            if (!m.bnodes[id].alive || vis[id]) continue;
-            chain.clear();
-            for (std::uint32_t cur = id; cur != kInvalidId && !vis[cur]; cur = m.bnodes[cur].parent_id) {
-                vis[cur] = 1;
-                chain.push_back(cur);
-            }
-            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-                const std::uint32_t b = *it;
-                const BNode& n = m.bnodes[b];
-                const std::uint32_t p = n.parent_id;
-                const std::int32_t exp = m.expectedClosedBlocks(n.tail_tokens);
-                const bool p_dev = (p == kInvalidId) || (dev_ok[p] != 0);
-                const bool p_ram = (p == kInvalidId) || (ram_ok[p] != 0);
-                const bool p_disk = (p == kInvalidId) || (disk_ok[p] != 0);
-                dev_ok[b] = (p_dev && (exp == 0 || n.dev_closed_blocks >= exp)) ? 1 : 0;
-                ram_ok[b] = (dev_ok[b] || (p_ram && (exp == 0 || n.ram_closed_blocks >= exp))) ? 1 : 0;
-                disk_ok[b] = (ram_ok[b] || (p_disk && (exp == 0 || n.disk_closed_blocks >= exp))) ? 1 : 0;
-            }
-        }
-        for (std::uint32_t cid = 1; cid < nc; ++cid) {
-            CkptNode& c = m.ckpts[cid];
-            if (!c.alive || c.bnode_id == kInvalidId) continue;
-            const BNode& bn = m.bnodes[c.bnode_id];
-            const BNodeCold& bc = m.bnode_cold[c.bnode_id];
-            const bool d_ok = (bn.dev_state_blocks >= m.cfg.num_state_groups) && (dev_ok[c.bnode_id] != 0);
-            const bool r_ok =
-                d_ok || ((bc.ram_union_state_blocks >= m.cfg.num_state_groups) && (ram_ok[c.bnode_id] != 0));
-            const bool k_ok = !r_ok && m.cfg.has_disk_tier && (bc.any_union_state_blocks >= m.cfg.num_state_groups) &&
-                              (disk_ok[c.bnode_id] != 0);
-            c.prev_available = (r_ok || k_ok);
-        }
-    };
-    bool dirty_before_disk_erase = false;
+    std::vector<std::uint32_t> affected_ckpts;
+    std::vector<std::uint8_t> was_avail;
     for (const auto& ev : batch.events) {
         switch (ev.kind) {
             case GdsMutationKind::kBoundaryLink:
                 m.applyBoundaryLink(ev.hash, ev.parent, ev.tokens, ev.tail_tokens);
-                dirty_before_disk_erase = true;
                 break;
             case GdsMutationKind::kBoundaryErase:
                 m.applyBoundaryErase(ev.hash);
-                dirty_before_disk_erase = true;
                 break;
             case GdsMutationKind::kEntryRegister: {
                 std::uint8_t set_bits = 0;
@@ -1167,25 +1594,94 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                     set_bits |= kBitDisk;
                 }
                 m.updateBlockMask(ev.key, set_bits, clear_bits);
-                dirty_before_disk_erase = true;
+                if (ev.tier == CacheTier::kDisk && m.cfg.has_disk_tier && ev.key.group_id < m.cfg.num_groups) {
+                    const auto bit = m.bnode_by_hash.find(ev.key.content_hash);
+                    if (bit != m.bnode_by_hash.end()) {
+                        const std::uint32_t bnode_id = bit->second;
+                        const std::uint32_t g = ev.key.group_id;
+                        if (m.cfg.group_is_state[g]) {
+                            const std::uint32_t cid = m.bnodes[bnode_id].ckpt_id;
+                            if (cid != kInvalidId && m.ckpts[cid].alive && !m.ckpts[cid].disk_only_ok &&
+                                m.bnode_cold[bnode_id].disk_state_blocks >= m.cfg.num_state_groups) {
+                                m.setCkptDiskOnlyOk(cid, m.evaluateCkptAvailable(cid, /*disk_only=*/true));
+                            }
+                        } else if ((m.cfg.group_is_prefix_closed[g] || m.group_to_swa_slot[g] >= 0) &&
+                                   m.bnode_cold[bnode_id].disk_only_broken_in_subtree > 0) {
+                            const BNode& bn = m.bnodes[bnode_id];
+                            const bool closed_ready =
+                                !m.cfg.group_is_prefix_closed[g] ||
+                                bn.disk_only_closed_blocks >= m.expectedClosedBlocks(bn.tail_tokens);
+                            if (closed_ready) {
+                                m.collectSubtreeCkpts(bnode_id, /*only_disk_broken=*/true, /*only_disk_ok=*/false,
+                                                      affected_ckpts);
+                                for (const std::uint32_t cid : affected_ckpts) {
+                                    const std::uint32_t cb = m.ckpts[cid].bnode_id;
+                                    if (cb != kInvalidId &&
+                                        m.bnode_cold[cb].disk_state_blocks >= m.cfg.num_state_groups) {
+                                        m.setCkptDiskOnlyOk(cid, m.evaluateCkptAvailable(cid, /*disk_only=*/true));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 break;
             }
             case GdsMutationKind::kEntryErase: {
-                std::uint8_t clear_bits = 0;
                 if (ev.tier == CacheTier::kDevice) {
-                    clear_bits = kBitDevice | kBitDevDemoted;
-                    dirty_before_disk_erase = true;
+                    m.updateBlockMask(ev.key, 0, kBitDevice | kBitDevDemoted);
                 } else if (ev.tier == CacheTier::kHost) {
-                    clear_bits = kBitHost | kBitHostDemoted;
-                    dirty_before_disk_erase = true;
+                    m.updateBlockMask(ev.key, 0, kBitHost | kBitHostDemoted);
                 } else {
-                    if (dirty_before_disk_erase && !m.batch_had_disk_erase && m.bnodes.size() <= 512) {
-                        refresh_prev_available();
+                    const bool check_disk = m.cfg.has_disk_tier && ev.key.group_id < m.cfg.num_groups;
+                    std::uint32_t bnode_id = kInvalidId;
+                    std::uint8_t old_mask = 0;
+                    if (check_disk) {
+                        if (auto bit = m.bnode_by_hash.find(ev.key.content_hash); bit != m.bnode_by_hash.end()) {
+                            bnode_id = bit->second;
+                            old_mask = m.blockMask(bnode_id, ev.key.group_id, ev.key.page_offset);
+                        }
                     }
-                    clear_bits = kBitDisk;
-                    m.batch_had_disk_erase = true;
+                    const std::uint32_t g = ev.key.group_id;
+                    const bool impacts_routes =
+                        check_disk && bnode_id != kInvalidId && (old_mask & kBitDisk) != 0 &&
+                        m.bnodes[bnode_id].ckpts_in_subtree > 0 &&
+                        (m.cfg.group_is_state[g] || m.cfg.group_is_prefix_closed[g] || m.group_to_swa_slot[g] >= 0);
+                    if (!impacts_routes) {
+                        m.updateBlockMask(ev.key, 0, kBitDisk);
+                        break;
+                    }
+                    const bool has_mem_copy = (old_mask & (kBitDevice | kBitHost | kBitPromise)) != 0;
+                    affected_ckpts.clear();
+                    if (m.cfg.group_is_state[g]) {
+                        const std::uint32_t cid = m.bnodes[bnode_id].ckpt_id;
+                        if (cid != kInvalidId && m.ckpts[cid].alive) {
+                            affected_ckpts.push_back(cid);
+                        }
+                    } else if (!has_mem_copy) {
+                        m.collectSubtreeCkpts(bnode_id, /*only_disk_broken=*/false, /*only_disk_ok=*/false,
+                                              affected_ckpts);
+                    } else {
+                        m.collectSubtreeCkpts(bnode_id, /*only_disk_broken=*/false, /*only_disk_ok=*/true,
+                                              affected_ckpts);
+                    }
+                    if (!has_mem_copy) {
+                        was_avail.resize(affected_ckpts.size());
+                        for (std::size_t i = 0; i < affected_ckpts.size(); ++i) {
+                            was_avail[i] = m.evaluateCkptAvailable(affected_ckpts[i], /*disk_only=*/false) ? 1 : 0;
+                        }
+                    }
+                    m.updateBlockMask(ev.key, 0, kBitDisk);
+                    for (std::size_t i = 0; i < affected_ckpts.size(); ++i) {
+                        const std::uint32_t cid = affected_ckpts[i];
+                        if (!has_mem_copy && was_avail[i] != 0 && !m.evaluateCkptAvailable(cid, /*disk_only=*/false)) {
+                            ++m.disk_route_losses;
+                        }
+                        if (m.ckpts[cid].disk_only_ok) {
+                            m.setCkptDiskOnlyOk(cid, m.evaluateCkptAvailable(cid, /*disk_only=*/true));
+                        }
+                    }
                 }
-                m.updateBlockMask(ev.key, 0, clear_bits);
                 break;
             }
             case GdsMutationKind::kEntryDemote: {
@@ -1223,8 +1719,8 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
     m.compactIfNeeded();
 }
 
-std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_t epoch) {
-    MirrorState& m = *mirror_;
+std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_t epoch, bool force_full_tree) const {
+    const MirrorState& m = *mirror_;
     const GdsRankConfig& cfg = m.cfg;
     auto snap = std::make_shared<GdsRankSnapshot>();
     snap->epoch = epoch;
@@ -1239,15 +1735,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
     const std::int32_t page = cfg.prefix_granularity;
     const bool has_swa = !m.active_swa_groups.empty();
     const std::size_t num_swa = m.active_swa_groups.size();
-    // Use O(N_mem) active-set isolation for BOTH non-SWA and SWA models (except tiny
-    // <=512-node trees immediately after a Disk erase so exact Disk-only disk_route_losses
-    // in unit tests are observed).
-    bool use_active_set = !(m.batch_had_disk_erase && nb <= 512);
-    const bool allow_repair_retry =
-        use_active_set && cfg.has_disk_tier && m.ckpt_by_hash.size() > m.active_mem_ckpts.size();
-    bool retried_for_repair = false;
 
-build_passes:
     auto& sc = m.scratch;
     sc.Prepare(nb, nc, num_swa, cfg.has_disk_tier);
     const std::uint32_t cur_gen = sc.gen;
@@ -1297,10 +1785,16 @@ build_passes:
             const std::uint8_t live_dev =
                 (n.ckpts_in_subtree > 0 && (n.dev_kv_blocks + n.dev_state_blocks) > 0) ? 1 : 0;
             nb_sc.is_live_dev_node = live_dev;
+            nb_sc.in_init_forest = 0;
+            nb_sc.anc_mem_only_kv = 0;
+            nb_sc.unblocked_dev_anc = 0;
+            nb_sc.has_host_kv_anc = 0;
+            nb_sc.init_live_dev_desc = 0;
             nb_sc.live_dev_nodes_in_subtree = live_dev;
             nb_sc.avail_ckpts_in_subtree = 0;
             nb_sc.non_dev_ready_ckpts_in_subtree = 0;
             nb_sc.mem_ckpts_in_subtree = 0;
+            nb_sc.eval_disk_only_broken_in_subtree = 0;
             nb_sc.host_state_users = 0;
             nb_sc.host_kv_users = 0;
             nb_sc.host_kv_single_owner = 0;
@@ -1475,19 +1969,160 @@ build_passes:
         }
     };
 
-    if (use_active_set) {
-        for (const std::uint32_t id : m.active_mem_bnodes) {
+    if (force_full_tree) {
+        for (std::uint32_t id = 1; id < nb; ++id) {
             visit_bnode_chain(id);
         }
     } else {
-        for (std::uint32_t id = 1; id < nb; ++id) {
+        for (const std::uint32_t id : m.active_mem_bnodes) {
             visit_bnode_chain(id);
+        }
+        // Unified O(N_mem) Disk-frontier expansion: include pure-Disk checkpoints directly
+        // coupled to memory-bearing ancestors so production ranking matches full-tree evaluation
+        // without scanning TB-scale clean Disk archives:
+        //   (A) Ancestor has memory-only KV (dirty Host / Device-only / Promise not yet on Disk)
+        //       or ambiguous SWA missing-Device window -> expand all unvisited pure-Disk subtrees.
+        //   (B1) Ancestor has unblocked Device KV (no checkpoint and no live Device descendants
+        //        below it) -> expand to the first checkpoint on each pure-Disk branch for device_ranked.
+        //   (B2) Ancestor has clean Host KV and exactly 1 available pure-Disk descendant -> follow
+        //        the unique branch to that sole owner for host_backed_ranked / host_ranked.
+        const std::size_t init_visited_n = sc.visited_bnodes.size();
+        for (std::size_t i = init_visited_n; i > 0; --i) {
+            const std::uint32_t b = sc.visited_bnodes[i - 1];
+            ns[b].in_init_forest = 1;
+            const std::uint32_t p = m.bnodes[b].parent_id;
+            if (p != kInvalidId && ns[p].vis_gen == cur_gen) {
+                ns[p].init_live_dev_desc += ns[b].is_live_dev_node + ns[b].init_live_dev_desc;
+            }
+        }
+        for (std::size_t i = 0; i < init_visited_n; ++i) {
+            const std::uint32_t b = sc.visited_bnodes[i];
+            const BNode& bn = m.bnodes[b];
+            auto& nb_sc = ns[b];
+            const std::uint32_t p = bn.parent_id;
+            bool swa_ambig_host = false;
+            if (has_swa && cfg.has_host_tier && bn.host_kv_blocks > 0 && nb_sc.dev_prefix_ok) {
+                for (std::size_t s = 0; s < num_swa; ++s) {
+                    const std::uint32_t g = m.active_swa_groups[s];
+                    const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
+                    const auto& st = swa_sc[s][b];
+                    if (st.sink_first_missing_dev < sink_blocks) {
+                        continue;
+                    }
+                    if (st.last_missing_dev >= 0) {
+                        const std::int64_t end_tok =
+                            std::int64_t{st.last_missing_dev + 1} * cfg.group_block_granularity[g] +
+                            cfg.group_sliding_window[g] - 1;
+                        if (bn.boundary_tokens < end_tok) {
+                            swa_ambig_host = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            nb_sc.anc_mem_only_kv =
+                (bn.mem_only_kv_blocks > 0 || swa_ambig_host || (p != kInvalidId && ns[p].anc_mem_only_kv != 0)) ? 1
+                                                                                                                 : 0;
+            nb_sc.unblocked_dev_anc = (bn.ckpt_id == kInvalidId && nb_sc.init_live_dev_desc == 0 &&
+                                       (bn.dev_kv_blocks > 0 || (p != kInvalidId && ns[p].unblocked_dev_anc != 0)))
+                                          ? 1
+                                          : 0;
+            nb_sc.has_host_kv_anc =
+                (cfg.has_host_tier && (bn.host_kv_blocks > 0 || (p != kInvalidId && ns[p].has_host_kv_anc != 0))) ? 1
+                                                                                                                  : 0;
+        }
+        auto is_in_init_forest = [&](std::uint32_t id) -> bool {
+            return ns[id].vis_gen == cur_gen && ns[id].in_init_forest != 0;
+        };
+        auto& q = sc.bfs_q;
+        for (std::size_t i = 0; i < init_visited_n; ++i) {
+            const std::uint32_t b = sc.visited_bnodes[i];
+            if (m.bnodes[b].ckpts_in_subtree <= 0) continue;
+            if (ns[b].anc_mem_only_kv != 0) {
+                q.clear();
+                for (std::uint32_t ch = m.bnode_cold[b].first_child_bnode; ch != kInvalidId;
+                     ch = m.bnode_cold[ch].next_sibling_bnode) {
+                    if (m.bnodes[ch].alive && m.bnodes[ch].ckpts_in_subtree > 0 && ns[ch].vis_gen != cur_gen) {
+                        q.push_back(ch);
+                    }
+                }
+                for (std::size_t head = 0; head < q.size(); ++head) {
+                    const std::uint32_t u = q[head];
+                    if (m.bnodes[u].ckpt_id != kInvalidId) {
+                        visit_bnode_chain(u);
+                    }
+                    for (std::uint32_t ch = m.bnode_cold[u].first_child_bnode; ch != kInvalidId;
+                         ch = m.bnode_cold[ch].next_sibling_bnode) {
+                        if (m.bnodes[ch].alive && m.bnodes[ch].ckpts_in_subtree > 0 && ns[ch].vis_gen != cur_gen) {
+                            q.push_back(ch);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (ns[b].unblocked_dev_anc != 0) {
+                q.clear();
+                for (std::uint32_t ch = m.bnode_cold[b].first_child_bnode; ch != kInvalidId;
+                     ch = m.bnode_cold[ch].next_sibling_bnode) {
+                    if (m.bnodes[ch].alive && m.bnodes[ch].ckpts_in_subtree > 0 && !is_in_init_forest(ch) &&
+                        ns[ch].vis_gen != cur_gen) {
+                        q.push_back(ch);
+                    }
+                }
+                for (std::size_t head = 0; head < q.size(); ++head) {
+                    const std::uint32_t u = q[head];
+                    if (m.bnodes[u].ckpt_id != kInvalidId) {
+                        visit_bnode_chain(u);
+                        continue;  // Pass 3 stops at first checkpoint ancestor; no need to descend further.
+                    }
+                    for (std::uint32_t ch = m.bnode_cold[u].first_child_bnode; ch != kInvalidId;
+                         ch = m.bnode_cold[ch].next_sibling_bnode) {
+                        if (m.bnodes[ch].alive && m.bnodes[ch].ckpts_in_subtree > 0 && ns[ch].vis_gen != cur_gen) {
+                            q.push_back(ch);
+                        }
+                    }
+                }
+            }
+            if (ns[b].has_host_kv_anc != 0) {
+                std::int32_t unvis_avail = 0;
+                std::uint32_t ch_only = kInvalidId;
+                for (std::uint32_t ch = m.bnode_cold[b].first_child_bnode; ch != kInvalidId;
+                     ch = m.bnode_cold[ch].next_sibling_bnode) {
+                    if (!m.bnodes[ch].alive || is_in_init_forest(ch)) continue;
+                    const std::int32_t avail =
+                        m.bnodes[ch].ckpts_in_subtree - m.bnode_cold[ch].disk_only_broken_in_subtree;
+                    if (avail > 0) {
+                        unvis_avail += avail;
+                        ch_only = ch;
+                        if (unvis_avail > 1) break;
+                    }
+                }
+                if (unvis_avail == 1 && ch_only != kInvalidId) {
+                    std::uint32_t u = ch_only;
+                    std::size_t guard = 0;
+                    while (u != kInvalidId && guard++ < nb) {
+                        const std::uint32_t cid = m.bnodes[u].ckpt_id;
+                        if (cid != kInvalidId && m.ckpts[cid].alive && m.ckpts[cid].disk_only_ok) {
+                            visit_bnode_chain(u);
+                            break;
+                        }
+                        std::uint32_t next = kInvalidId;
+                        for (std::uint32_t ch = m.bnode_cold[u].first_child_bnode; ch != kInvalidId;
+                             ch = m.bnode_cold[ch].next_sibling_bnode) {
+                            if (m.bnodes[ch].alive &&
+                                (m.bnodes[ch].ckpts_in_subtree - m.bnode_cold[ch].disk_only_broken_in_subtree) > 0) {
+                                next = ch;
+                                break;
+                            }
+                        }
+                        u = next;
+                    }
+                }
+            }
         }
     }
 
     // Pass 2: Evaluate each checkpoint's route status & Disk read cost.
-    // Under active-set mode, evaluate active_mem_ckpts PLUS any Disk-only ancestor checkpoint
-    // lying on visited_bnodes so benefit calculation against Disk ancestors stays bit-exact.
     auto& ckpt_available = sc.ckpt_available;
     auto& ckpt_dev_ready = sc.ckpt_dev_ready;
     auto& ckpt_ram_ready = sc.ckpt_ram_ready;
@@ -1496,13 +2131,14 @@ build_passes:
     auto& ckpt_split_stop_node = sc.ckpt_split_stop_node;
     auto& ckpt_device_tail = sc.ckpt_device_tail;
 
-    if (use_active_set) {
-        for (const std::uint32_t cid : m.active_mem_ckpts) {
-            if (m.ckpts[cid].alive && m.ckpts[cid].bnode_id != kInvalidId && sc.ckpt_eval_gen[cid] != cur_gen) {
+    if (force_full_tree) {
+        for (std::uint32_t cid = 1; cid < nc; ++cid) {
+            if (m.ckpts[cid].alive && m.ckpts[cid].bnode_id != kInvalidId) {
                 sc.ckpt_eval_gen[cid] = cur_gen;
                 sc.eval_ckpts.push_back(cid);
             }
         }
+    } else {
         for (const std::uint32_t b : sc.visited_bnodes) {
             const std::uint32_t cid = m.bnodes[b].ckpt_id;
             if (cid != kInvalidId && m.ckpts[cid].alive && sc.ckpt_eval_gen[cid] != cur_gen) {
@@ -1510,17 +2146,12 @@ build_passes:
                 sc.eval_ckpts.push_back(cid);
             }
         }
-    } else {
-        for (std::uint32_t cid = 1; cid < nc; ++cid) {
-            if (m.ckpts[cid].alive && m.ckpts[cid].bnode_id != kInvalidId) {
-                sc.ckpt_eval_gen[cid] = cur_gen;
-                sc.eval_ckpts.push_back(cid);
-            }
-        }
     }
 
+    std::size_t eval_disk_only_broken = 0;
     for (const std::uint32_t cid : sc.eval_ckpts) {
-        CkptNode& c = m.ckpts[cid];
+        const CkptNode& c = m.ckpts[cid];
+        if (!c.disk_only_ok) ++eval_disk_only_broken;
         const BNode& bn = m.bnodes[c.bnode_id];
         const BNodeCold& bc = m.bnode_cold[c.bnode_id];
         const bool dev_state_ok = bn.dev_state_blocks >= cfg.num_state_groups;
@@ -1720,10 +2351,6 @@ build_passes:
         }
 
         const bool avail_now = (ram_ok || disk_ok);
-        if (m.batch_had_disk_erase && c.prev_available && !avail_now) {
-            ++m.disk_route_losses;
-        }
-        c.prev_available = avail_now;
 
         if (ready_ok) ++snap->ready_units;
         if (dev_ok) ++snap->device_ready_units;
@@ -1760,14 +2387,18 @@ build_passes:
         }
     }
 
-    if (use_active_set && snap->total_checkpoints > sc.eval_ckpts.size()) {
-        // Pure Disk-only checkpoints outside the memory-active prefix forest are not ready/pending
-        // and count toward disk_recoverable_units (keeping summary totals consistent).
-        snap->disk_recoverable_units += (snap->total_checkpoints - sc.eval_ckpts.size());
+    if (!force_full_tree && snap->total_checkpoints > sc.eval_ckpts.size()) {
+        // Every unevaluated checkpoint has no memory blocks at itself and no memory-only KV
+        // ancestor, so its exact availability equals its incrementally maintained `disk_only_ok`.
+        const std::size_t uneval_total = snap->total_checkpoints - sc.eval_ckpts.size();
+        const std::size_t uneval_broken = (m.disk_only_broken_count >= eval_disk_only_broken)
+                                              ? std::min(uneval_total, m.disk_only_broken_count - eval_disk_only_broken)
+                                              : 0;
+        snap->broken_units += uneval_broken;
+        snap->disk_recoverable_units += (uneval_total - uneval_broken);
     }
 
     snap->disk_route_losses = m.disk_route_losses;
-    m.batch_had_disk_erase = false;
 
     // Pass 2b + 2c: Compute exact Host-route usage, available-checkpoint subtree counts,
     // and live Device-bearing checkpoint subtree counts in a SINGLE O(|visited_bnodes|)
@@ -1777,6 +2408,9 @@ build_passes:
         const std::uint32_t b = c.bnode_id;
         auto& nb_sc = ns[b];
         ++nb_sc.mem_ckpts_in_subtree;
+        if (!c.disk_only_ok) {
+            ++nb_sc.eval_disk_only_broken_in_subtree;
+        }
         if (!ckpt_available[cid]) continue;
         ++nb_sc.avail_ckpts_in_subtree;
         if (!ckpt_dev_ready[cid]) {
@@ -1829,6 +2463,7 @@ build_passes:
                 const auto& c_sc = ns[id];
                 auto& p_sc = ns[p];
                 p_sc.mem_ckpts_in_subtree += c_sc.mem_ckpts_in_subtree;
+                p_sc.eval_disk_only_broken_in_subtree += c_sc.eval_disk_only_broken_in_subtree;
                 p_sc.avail_ckpts_in_subtree += c_sc.avail_ckpts_in_subtree;
                 p_sc.non_dev_ready_ckpts_in_subtree += c_sc.non_dev_ready_ckpts_in_subtree;
                 p_sc.live_dev_nodes_in_subtree += c_sc.live_dev_nodes_in_subtree;
@@ -1846,50 +2481,39 @@ build_passes:
                 }
             }
         }
-        if ((has_swa && cfg.has_host_tier) || use_active_set) {
-            bool needs_disk_repair = false;
+        if ((has_swa && cfg.has_host_tier) || !force_full_tree) {
             for (const std::uint32_t b : sc.visited_bnodes) {
                 auto& nb_sc = ns[b];
                 if (has_swa && cfg.has_host_tier && nb_sc.host_kv_diff_users > 0) {
                     nb_sc.host_kv_users += nb_sc.host_kv_diff_users;
                     nb_sc.host_kv_single_owner ^= nb_sc.host_kv_diff_owner;
                 }
-                if (use_active_set) {
+                if (!force_full_tree) {
                     const BNode& bn = m.bnodes[b];
-                    const std::int32_t disk_only_desc = bn.ckpts_in_subtree - nb_sc.mem_ckpts_in_subtree;
-                    if (disk_only_desc > 0) {
-                        nb_sc.avail_ckpts_in_subtree += disk_only_desc;
-                        nb_sc.non_dev_ready_ckpts_in_subtree += disk_only_desc;
+                    const std::int32_t uneval_ckpts = bn.ckpts_in_subtree - nb_sc.mem_ckpts_in_subtree;
+                    const std::int32_t uneval_broken_sub = std::max<std::int32_t>(
+                        0, m.bnode_cold[b].disk_only_broken_in_subtree - nb_sc.eval_disk_only_broken_in_subtree);
+                    const std::int32_t uneval_avail = std::max<std::int32_t>(0, uneval_ckpts - uneval_broken_sub);
+                    if (uneval_avail > 0) {
+                        nb_sc.avail_ckpts_in_subtree += uneval_avail;
+                        nb_sc.non_dev_ready_ckpts_in_subtree += uneval_avail;
                         if (cfg.has_host_tier) {
                             bool missing_dev = !nb_sc.dev_prefix_ok;
                             if (!missing_dev && has_swa) {
                                 for (std::size_t s = 0; s < num_swa; ++s) {
-                                    if (swa_sc[s][b].last_missing_dev >= 0) {
+                                    const std::uint32_t g = m.active_swa_groups[s];
+                                    if (swa_sc[s][b].sink_first_missing_dev < cfg.group_sink_blocks[g]) {
                                         missing_dev = true;
                                         break;
                                     }
                                 }
                             }
                             if (missing_dev) {
-                                nb_sc.host_kv_users += disk_only_desc;
+                                nb_sc.host_kv_users += uneval_avail;
                             }
-                        }
-                        if (allow_repair_retry && !retried_for_repair && bn.host_kv_dirty_blocks > 0 &&
-                            nb_sc.mem_ckpts_in_subtree == 0) {
-                            needs_disk_repair = true;
                         }
                     }
                 }
-            }
-            if (needs_disk_repair) {
-                retried_for_repair = true;
-                use_active_set = false;
-                snap->ready_units = 0;
-                snap->device_ready_units = 0;
-                snap->pending_units = 0;
-                snap->disk_recoverable_units = 0;
-                snap->broken_units = 0;
-                goto build_passes;
             }
         }
     }
@@ -1940,13 +2564,14 @@ build_passes:
                 ckpt_dev_ready[owner]) {
                 continue;
             }
+            const std::int64_t host_kv_units = m.bnode_kv_units[b].host_kv_units;
             if (ckpt_hdb_open[owner] && pn.host_kv_backed_disk == pn.host_kv_blocks) {
-                ckpt_hdb_units[owner] += pn.host_kv_units;
+                ckpt_hdb_units[owner] += host_kv_units;
                 ckpt_hdb_blocks[owner] += pn.host_kv_blocks;
                 ckpt_hdb_demoted[owner] += pn.host_kv_demoted;
             } else {
                 ckpt_hdb_open[owner] = 0;
-                ckpt_hub_units[owner] += pn.host_kv_units;
+                ckpt_hub_units[owner] += host_kv_units;
                 ckpt_hub_blocks[owner] += pn.host_kv_blocks;
                 ckpt_hub_demoted[owner] += pn.host_kv_demoted;
             }
@@ -1958,7 +2583,7 @@ build_passes:
     const double k_host = cfg.host_cost_divisor;
     const double k_disk = cfg.disk_cost_divisor;
 
-    const auto& score_ckpts = use_active_set ? m.active_mem_ckpts : sc.eval_ckpts;
+    const auto& score_ckpts = sc.eval_ckpts;
     snap->device_ranked.reserve(score_ckpts.size() * 2);
     if (cfg.has_host_tier) {
         snap->host_backed_ranked.reserve(score_ckpts.size());
@@ -2062,11 +2687,12 @@ build_passes:
                 }
 
                 bool page_backed = false;
+                const std::int64_t dev_kv_units = m.bnode_kv_units[cur].dev_kv_units;
                 if (hb_suffix_open) {
                     if (pn.dev_kv_blocks == 0) {
                         // Already off Device; suffix stays contiguous.
                     } else if (pn.dev_kv_backed_host == pn.dev_kv_blocks) {
-                        hb_kv_units += pn.dev_kv_units;
+                        hb_kv_units += dev_kv_units;
                         hb_kv_blocks += pn.dev_kv_blocks;
                         hb_kv_demoted += pn.dev_kv_demoted;
                         page_backed = true;
@@ -2078,7 +2704,7 @@ build_passes:
                     if (pn.dev_kv_blocks == 0) {
                         // Already off Device; suffix stays contiguous.
                     } else if (pn.dev_kv_backed_disk == pn.dev_kv_blocks) {
-                        db_kv_units += pn.dev_kv_units;
+                        db_kv_units += dev_kv_units;
                         db_kv_blocks += pn.dev_kv_blocks;
                         db_kv_demoted += pn.dev_kv_demoted;
                         page_backed = true;
@@ -2087,7 +2713,7 @@ build_passes:
                     }
                 }
                 if (!page_backed && pn.dev_kv_blocks > 0 && (cfg.write_back_evictions || pn.ckpts_in_subtree == 1)) {
-                    unbacked_elig_units += pn.dev_kv_units;
+                    unbacked_elig_units += dev_kv_units;
                     unbacked_elig_blocks += pn.dev_kv_blocks;
                     unbacked_elig_demoted += pn.dev_kv_demoted;
                 }
@@ -2304,7 +2930,7 @@ build_passes:
         ContentHash hash;
     };
     std::vector<OrphanEntry> dev_orphans;
-    const auto& orphan_bnodes = use_active_set ? m.active_mem_bnodes : sc.visited_bnodes;
+    const auto& orphan_bnodes = force_full_tree ? sc.visited_bnodes : m.active_mem_bnodes;
     for (const std::uint32_t id : orphan_bnodes) {
         const BNode& n = m.bnodes[id];
         if (!n.alive) continue;

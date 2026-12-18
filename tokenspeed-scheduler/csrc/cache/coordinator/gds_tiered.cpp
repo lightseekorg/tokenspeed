@@ -263,8 +263,8 @@ public:
             result->host_copies.reserve(host_copies_.size());
             for (auto& rec : host_copies_) result->host_copies.push_back(std::move(rec.key));
 
-            result->host_kept.reserve(host_kept_set_.size());
-            for (const auto& key : host_kept_set_) {
+            result->host_kept.reserve(host_kept_log_.size());
+            for (const auto& key : host_kept_log_) {
                 if (!host_copy_set_.contains(key) && !host_removed_keys_.contains(key) &&
                     store_.Groups()[key.group_id].Index().Contains(*store_.HostPool(), key)) {
                     result->host_kept.push_back(key);
