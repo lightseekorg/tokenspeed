@@ -1,29 +1,28 @@
 # Kimi K3
 
-Use this recipe to serve `moonshotai/Kimi-K3` on NVIDIA or AMD GPUs. Kimi K3
+This recipe serves `moonshotai/Kimi-K3` on NVIDIA or AMD GPUs. Kimi K3
 combines a MoonViT vision encoder with a hybrid KDA (linear-attention) and
 NoPE-MLA (full-attention) decoder and a DeepSeek-V3-style latent MoE.
 
-For Hopper MXFP4 serving with pipeline prefill, attention-DP decode, DeepEP,
-DSpark, and decode CUDA graphs, see the
-[K3 Hopper PD configuration and validation guide](../guides/kimi-k3-hopper-pd.md).
-For attention-DP serving with independently sharded QKV, output projections,
-and shared experts, see
-[Kimi K3 DP with TP subgroups](../serving/parallelism.md#tensor-parallel-subgroups-within-dp).
+For other deployments, see the following pages:
 
-## Prerequisites
+- Hopper MXFP4 serving with pipeline prefill, attention-DP decode, DeepEP,
+  and DSpark: [Kimi K3 on Hopper](../guides/kimi-k3-hopper-pd.md).
+- Attention-DP serving with independently sharded QKV, output projections,
+  and shared experts:
+  [Kimi K3 DP with TP subgroups](../serving/parallelism.md#tensor-parallel-subgroups-within-dp).
 
-Prepare the model, hardware, and dependencies before starting the server:
+## Before you begin
 
-- **Model and frontend**: Use `moonshotai/Kimi-K3`. The SMG packages pinned by
-  TokenSpeed resolve this checkpoint directly. You no longer need a flattened
-  local checkpoint and a separately staged remote-code cache.
-- **NVIDIA hardware**: The recommended NVIDIA configuration uses 8x B300 GPUs.
-- **AMD hardware**: One node with eight MI350X/MI355X (gfx950) GPUs.
-
-On NVIDIA, the KDA layers use flash-linear-attention kernels. The builder
-prints the command that installs the package; run it in the same Python
-environment as TokenSpeed.
+- Install TokenSpeed. For instructions, see
+  [Getting started](../guides/getting-started.md).
+- Get access to `moonshotai/Kimi-K3`. The SMG packages pinned by TokenSpeed
+  resolve this checkpoint directly.
+- Use eight B300 GPUs on NVIDIA, or one node with eight MI350X or MI355X
+  (gfx950) GPUs on AMD.
+- On NVIDIA, install `flash-linear-attention` for the KDA layers in the same
+  Python environment as TokenSpeed. The builder prints the installation
+  command.
 
 ## Launch the server
 
@@ -31,164 +30,100 @@ Select your hardware, a configuration, and the features you need.
 
 <RecipeBuilder :models="['kimi-k3']" />
 
-## NVIDIA
+`ts serve` selects the `kimi_k3` reasoning and tool-call parsers. Explicit
+parser flags override them.
+
+## Serve on NVIDIA GPUs
 
 The NVIDIA command uses expert parallelism (recommended) and serves the model
-as `kimi-k3` on port `8000`. Plain TP8 works too: turn off
-**Expert parallelism** in the builder to drop `--ep-size 8`.
+as `kimi-k3`. For plain TP8, turn off **Expert parallelism**, which drops
+`--ep-size 8`.
 
-The fused MoE path needs a Blackwell GPU (B200/B300). On other NVIDIA
-platforms, use `--moe-backend triton`.
+- **MoE**: The fused MoE path needs Blackwell. On other NVIDIA GPUs, use
+  `--moe-backend triton`.
+- **Attention**: The default `tokenspeed_mla` backend uses an FP8 KV cache and
+  supports Blackwell. On Hopper, select `--attention-backend flashmla` or
+  `mla` with `--kv-cache-dtype bfloat16`.
 
-## AMD
+### Use the CuTe-DSL dense GEMM backend
 
-On MI355X, choose a configuration in the builder based on whether you need
-speculative decoding or the Gluon Petit MegaMoE backend.
+On Blackwell, **CuTe-DSL dense GEMM** adds
+`--dense-gemm-backend trtllm_cutedsl`. It runs the block-FP8 attention
+projections on TRT-LLM CuTe-DSL: the KDA fused QKV, gates, and output, and the
+MLA fused QKV-a and gate, Q-b, and output.
 
-### Serve with the Eagle3 draft
+- With `auto`, compatible GEMMs prefer CuTe-DSL above 16 rows and FlashInfer
+  at 16 rows or fewer. The row count is the GEMM's, not the request
+  concurrency. Explicit `trtllm_cutedsl` also selects CuTe-DSL for fewer rows.
+- The option applies to standard 128x128 block-FP8 dense linears in any
+  model. BF16 and NVFP4 linears, MXFP8, per-tensor FP8, specialized grouped
+  projections, and routed experts are unchanged.
+- The backend keeps the checkpoint's FP8 values and FP32 block scales, but
+  doesn't guarantee bitwise equality with other GEMMs. Validate model accuracy
+  on your workload.
+- The backend requires CuTe-DSL with TVM-FFI support, BF16 outputs, and
+  aligned local weight dimensions. Unsupported selected linears fail instead
+  of falling back.
 
-On 8x MI350X/MI355X (gfx950), serve with the Eagle3 draft at TP8 and expert
-parallelism disabled. This is the configuration of the per-commit MI35x
-50K-input/500-output perf job. Against the speculator-free TP8/EP8 launch in
-[Serve without speculative decoding](#serve-without-speculative-decoding),
-TP8/EP1 cuts prefill latency enough to improve end-to-end latency at
-concurrency 16, despite a higher per-token decode latency.
+## Serve on AMD GPUs
 
-Use the following constraints and tuning options with this configuration:
+All AMD commands run on eight MI350X or MI355X (gfx950) GPUs. Select the
+configuration that fits your workload:
 
-- `gluon` requires Gluon MLA kernels for both the target and its MLA drafter.
-  The explicit policy fails fast when the current GPU, dtype, or attention
-  shape has no registered Gluon kernel, instead of silently selecting another
-  solution. `--attention-backend mla --drafter-attention-backend mla` lets
-  TokenSpeed select the MLA kernels automatically.
-- `--disable-prefill-graph` skips prefill CUDA graphs, which need 40 buckets on
-  top of the decode ones and run out of memory at this memory fraction.
-  Speculative decoding runs on the decode graphs.
-
-### Serve without speculative decoding
-
-Without speculative decoding, use TP8/EP8. Automatic MoE selection then uses
-the specialized Gluon SiTU kernels.
-
-On gfx950, the replicated 7168↔3584 latent projections automatically select
-among a one-token Triton GEMV, tuned Gluon GEMMs, and the vendor GEMM according
-to the current token count. At TP8/EP8, eligible one-token decode also combines
-the routed MXFP4 experts with the shared-expert down projection, then applies
-their joint reduction before the fused latent up-projection epilogue. Other
-shapes and unsupported layouts retain the ordinary composed path. The fused
-sigmoid-bias top-k route supports the full scheduled token count.
-
-### Serve with Gluon Petit MegaMoE
-
-For Gluon Petit MegaMoE on one node with 8x gfx950 and MXFP4 expert weights,
-the command uses attention DP8 and EP8.
-
-## Configure runtime defaults and backends
-
-The following defaults and backend constraints apply to Kimi K3.
-
-### Runtime and parser defaults
-
-- K3 uses the cache-group scheduler and KDA state groups.
-- `tokenspeed serve` auto-selects the `kimi_k3` reasoning and tool-call
-  parsers. Explicit parser flags override these defaults.
-
-### Attention and KDA backends
-
-- The NVIDIA default selects `tokenspeed_mla` (FP8 KV), whose current kernels
-  support Blackwell. On Hopper, explicitly select `--attention-backend flashmla`
-  or `mla` with `--kv-cache-dtype bfloat16`. AMD uses the `mla` backend.
-- KDA dispatch is vendor-neutral at the runtime boundary. The kernel registry
-  selects the existing FLA-derived NVIDIA implementation or the native AMD
-  implementation, including each backend's preferred recurrent-state layout.
-  The runtime does not transpose or reinterpret that state.
-
-### Blackwell dense GEMM backend
-
-On Blackwell, the **CuTe-DSL dense GEMM** option in the builder adds
-`--dense-gemm-backend trtllm_cutedsl`, which opts the block-FP8
-attention projections into TRT-LLM CuTe-DSL: KDA fused QKV/gates and output,
-and MLA fused QKV-a/gate, Q-b, and output. Consider the following behavior and
-requirements before selecting this backend:
-
-- With `auto`, compatible GEMMs prefer CuTe-DSL at M > 16 rows and FlashInfer
-  at M <= 16. Unsupported CuTe-DSL inputs retain compatible fallback selection.
-  M is the actual GEMM row count, not necessarily request concurrency. Explicit
-  `trtllm_cutedsl` also selects CuTe-DSL for smaller M. This shared option
-  applies across models to standard 128x128 block-FP8 dense linears.
-  BF16/NVFP4 linears, MXFP8, per-tensor FP8, specialized grouped projections,
-  and routed experts are unchanged. It does not change tensor-parallel mapping.
-- This backend preserves checkpoint FP8 values and their FP32 128x128 block
-  scales. It does not requantize weights or convert scales to E8M0. Activations
-  use the existing 1x128 FP8 quantization path. The kernel uses FP32
-  accumulation and BF16 output. Validate model accuracy on your workload.
-  Preserving the quantization contract does not guarantee bitwise equality
-  across GEMM implementations.
-- The backend requires Blackwell, CuTe-DSL with TVM-FFI support, BF16 outputs,
-  and aligned local weight dimensions. Kernel variants compile during
-  preparation before CUDA-graph capture. Unsupported selected linears fail
-  instead of silently falling back. Faster GEMMs alone do not establish an
-  end-to-end speedup.
+- **EAGLE3 draft**: TP8 with expert parallelism disabled, the configuration of
+  the per-commit MI35x 50K-input/500-output performance job. Compared with the
+  TP8/EP8 command, it cuts prefill latency enough to improve end-to-end latency
+  at a concurrency of 16, despite a higher per-token decode latency.
+  - `--attention-backend gluon --drafter-attention-backend gluon` requires
+    Gluon MLA kernels for both the target and its MLA drafter, and fails at
+    startup if the GPU, dtype, or attention shape has none. `--attention-backend mla --drafter-attention-backend mla` lets
+    TokenSpeed select the MLA kernels.
+  - `--disable-prefill-graph` skips prefill CUDA graphs, which would run out
+    of memory at this memory fraction. Speculative decoding runs on the decode
+    graphs.
+- **No draft (TP8/EP8)**: Automatic MoE selection uses the Gluon SiTU
+  kernels.
+- **Gluon Petit MegaMoE**: Attention DP8 and EP8 with MXFP4 expert weights.
 
 ## Configure speculative decoding
 
-Review the following cache, attention, and draft-checkpoint constraints when
-you add a DSpark or DFlash2 draft:
+Review the following constraints when you add a DSpark or DFlash2 draft:
 
-- **Cache dtype**: K3's target and DSpark draft MLA caches follow the shared
-  `--kv-cache-dtype` setting, as with EAGLE3: `fp8` selects FP8; `auto` and
-  `bfloat16` select BF16.
+- **Cache dtype**: The target and draft MLA caches follow `--kv-cache-dtype`:
+  `fp8` selects FP8, and `auto` and `bfloat16` select BF16.
 - **DSpark attention**: DSpark proposal blocks use non-causal MLA draft
-  attention. Both the `mla` and `trtllm_mla` draft backends preserve every
-  block row during eager execution and CUDA graph capture. When K3's 128-token
-  logical cache pages feed the 64-token TRT-LLM MLA kernel, the backend expands
-  each logical page into its two physical kernel pages before draft attention.
-- **KV parallelism**: K3 DSpark context injection supports KVP
-  (`--kv-parallel-size > 1`) by translating virtual slots into shard-local
-  addresses and masking nonowner writes. The selected draft backend must
-  support DCP decode and non-causal block attention on the device and cache
-  dtype in use.
-- **DFlash2 attention**: A K3 DFlash2 draft declares `sliding_attention`
-  layers, so it needs a drafter backend that applies per-layer sliding windows:
-  `--drafter-attention-backend mla`. Those layers dispatch to the CuteDSL
-  windowed decode on Blackwell, which walks the KV from the window rather than
-  from token zero, and fall back to the portable Triton kernel anywhere its
-  shape gate does not hold. The draft's full-attention layer is unaffected
-  either way.
-- **Verify window**: For Kimi K3, an eight-token verify window uses seven
-  DSpark draft queries. The anchor query directly predicts the first draft
-  through the Markov head. Do not pad it with an eighth, unused mask row.
-- **Target feature stream**: The target model captures features from K3's
-  completed-layer prefix stream before the model-level AttnRes mix and final
-  norm, matching the DSpark checkpoint's vLLM training and inference contract.
-  A draft trained instead against the pre-norm AttnRes mixture declares
-  `"aux_hidden_stream": "attn_res"` in its config, and TokenSpeed serves it
-  that stream. Feeding a draft the other stream raises nothing and shows up
-  only as a lower acceptance rate, so the server logs the choice next to the
-  tap IDs at startup.
-- **Feature normalization**: A draft whose config sets `"fc_norm": true`
-  normalizes each target tap on its own before it concatenates and projects
-  the taps, and ships one `fc_norm.N.weight` per tap. Declaring it without the
-  weights (or shipping the weights without declaring it) fails the load rather
-  than serving an identity-weight norm.
-- **Tensor parallelism**: Under tensor parallelism, the TP ranks reduce the
-  draft's final row-parallel MLP output before `final_norm` and shared
-  target-head sampling.
+  attention on the `mla` or `trtllm_mla` draft backend. Under KV parallelism
+  (`--kv-parallel-size` above 1), the draft backend must support DCP decode
+  and non-causal block attention on your device and cache dtype.
+- **DFlash2 attention**: A DFlash2 draft declares `sliding_attention` layers,
+  so it needs `--drafter-attention-backend mla`, which applies per-layer
+  sliding windows.
+- **Verify window**: An eight-token verify window uses seven DSpark draft
+  queries. The anchor query predicts the first draft through the Markov head,
+  so don't pad the window with an unused mask row.
+- **Target features**: The target passes the draft its completed-layer prefix
+  stream before the AttnRes mix and final norm, matching the DSpark
+  checkpoint's training. A draft trained on the pre-norm AttnRes mixture must
+  declare `"aux_hidden_stream": "attn_res"` in its configuration. A draft fed
+  the wrong stream raises no error and shows only a lower acceptance rate, so
+  the server logs the choice at startup.
+- **Feature normalization**: A draft whose configuration sets
+  `"fc_norm": true` must ship one `fc_norm.N.weight` per target tap. A
+  mismatch between the flag and the weights fails the load.
 
 ## Configure multimodal serving
 
-- The vision encoder has 12 attention heads. For an 8-way text TP deployment,
-  use `--mm-encoder-tp-mode data` so each rank runs the vision encoder at TP1
-  on a different whole image.
-- The pinned SMG frontend registers Kimi K3's chat renderer and multimodal
-  processor. Preserve the checkpoint's `media_proc_cfg.in_patch_limit=65536`.
-  Silently falling back to K2.5's 16384-patch default reduces OCR resolution.
+- The vision encoder has 12 attention heads. For eight-way text TP, use
+  `--mm-encoder-tp-mode data` so each rank runs the vision encoder at TP1 on a
+  different whole image.
+- Preserve the checkpoint's `media_proc_cfg.in_patch_limit=65536`. Falling
+  back to K2.5's 16,384-patch default reduces OCR resolution.
 
 ## Tune prefix-cache reuse
 
 KDA recurrent-state pages register for prefix-cache reuse only when a prefill
-chunk ends exactly on a logical cache-page boundary. The engine floors
-`--chunked-prefill-size` to the plan's page grain automatically (logged as a
-warning when it adjusts). The page grain is budget-dependent (such as 1472 at
-32k context, 1536 at 1M), so do not hand-tune the chunk size against a
-hard-coded page value. Prefix hits are page-granular.
+chunk ends exactly on a cache-page boundary. The engine floors
+`--chunked-prefill-size` to the page grain automatically and logs a warning
+when it does. The page grain depends on the memory budget, such as 1,472
+tokens at a 32K context and 1,536 at 1M, so don't tune the chunk size against
+a fixed page size. Prefix hits are page-granular.
