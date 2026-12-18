@@ -82,7 +82,7 @@ def _select_prefill_pools(
     values, scales = _kpool_cache_views(pooled_k_cache, page_size, q.shape[-1])
     pages = torch.div(pool_workspace_slots, page_size, rounding_mode="floor")
     rows = torch.remainder(pool_workspace_slots, page_size)
-    workspace_indices, _ = deep_gemm_dsa_prefill_topk(
+    pool_ids, _ = deep_gemm_dsa_prefill_topk(
         q,
         weights,
         pool_workspace_slots,
@@ -96,15 +96,7 @@ def _select_prefill_pools(
         max_seqlen_k=max(max_num_pools, 1),
         logits_dtype=torch.float32,
     )
-    return (
-        torch.where(
-            workspace_indices >= 0,
-            workspace_indices - row_starts.unsqueeze(1),
-            workspace_indices,
-        )
-        .to(torch.int32)
-        .contiguous()
-    )
+    return pool_ids
 
 
 if current_platform().is_hopper_plus:

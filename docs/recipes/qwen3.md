@@ -1,5 +1,5 @@
 <a id="qwen3-dense-qwen3-30b-a3b"></a>
-# Qwen3 dense / Qwen3 30B-A3B
+# Qwen3 dense / Qwen3-30B-A3B
 
 Use these recipes to serve unquantized Qwen3-0.6B on one Ascend NPU or Qwen3
 30B-A3B with mixture-of-experts (MoE) and expert parallelism.
@@ -14,7 +14,7 @@ Choose the recipe that matches your checkpoint and hardware:
   [NPU kernel setup](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel-npu/README.md#development-environment).
   Load the CANN environment, allocate one NPU to the process, and pre-stage the
   checkpoint before starting. The task does not download the model.
-- **Qwen3 30B-A3B:** Use the `Qwen/Qwen3-30B-A3B` checkpoint and two NVIDIA
+- **Qwen3-30B-A3B:** Use the `Qwen/Qwen3-30B-A3B` checkpoint and two NVIDIA
   GPUs supported by the `flashinfer_cutlass` MoE backend. The command uses
   tensor parallel size 2 and expert parallelism. The checkpoint's Hugging Face
   configuration advertises the model type `qwen3_moe` and the architecture
@@ -107,21 +107,15 @@ reports, see [NPU CI](../npu-operator-ci.md#qwen3-model-evaluation).
 Multi-NPU and ACL Graph configurations need their own validation; the
 single-NPU eager task does not establish their coverage.
 
-## Serve Qwen3 30B-A3B with expert parallelism
+## Serve Qwen3-30B-A3B with expert parallelism
 
-Select your hardware. The builder prints the launch command and the readiness
-request. Hardware without a command for this model is unavailable. The Ascend
-NPU recipe for Qwen3-0.6B is a fixed procedure, so it has no builder.
+Select your hardware. The Ascend NPU recipe for Qwen3-0.6B is a fixed
+procedure, so it has no builder.
 
 <RecipeBuilder :models="['qwen3-30b-a3b']" />
 
-The command starts Qwen3 30B-A3B as an MoE model with tensor parallel size 2,
-expert parallelism, the `flashinfer_cutlass` MoE backend, and the `qwen3`
-reasoning parser. It serves the model as `qwen3-30b-a3b` on port `8000`; no
-placeholder values need replacement.
-
-After the readiness request succeeds, verify the chat endpoint with the served
-model name:
+After the readiness request succeeds, verify the chat endpoint with thinking
+disabled:
 
 ```bash
 curl --fail http://127.0.0.1:8000/v1/chat/completions \
@@ -133,6 +127,3 @@ curl --fail http://127.0.0.1:8000/v1/chat/completions \
     "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
-
-A successful request returns a chat completion for `qwen3-30b-a3b`, confirming
-that the server is ready and the served model name matches the request.

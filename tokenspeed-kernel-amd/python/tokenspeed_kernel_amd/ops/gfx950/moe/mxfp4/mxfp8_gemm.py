@@ -702,8 +702,9 @@ def _mxfp8_stage2(
         # Shifts, unlike masks, carry the alignment through Triton's analysis.
         out_address = out.to(gl.int64)
         lead = ((out_address >> 2) & 3) << 1
-        gl.amd.cdna4.buffer_atomic_add(
-            ((out_address >> 4) << 4).to(gl.pointer_type(gl.bfloat16)),
+        out_block = ((out_address >> 4) << 4).to(gl.pointer_type(gl.bfloat16))
+        gl.amd.cdna4.buffer.atomic_add(
+            gl.amd.cdna4.buffer.make_buffer_descriptor(out_block, 0x7FFFFFFE),
             (offset + lead).to(gl.int32),
             c,
             mask=valid,

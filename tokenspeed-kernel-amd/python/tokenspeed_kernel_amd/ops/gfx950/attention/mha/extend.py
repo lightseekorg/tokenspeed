@@ -196,32 +196,24 @@ def _use_warp_pipeline(
     return prefix >= window_left and 1 <= rounds <= _WARP_PIPELINE_MAX_WINDOW_ROUNDS
 
 
-def _launch_options(
-    num_warps: int, *, element_size: int, window_left: int, share_cus: bool
-) -> dict:
+def _launch_options(num_warps: int, *, element_size: int, share_cus: bool) -> dict:
     """Compile options of an extend launch.
 
-    The launch has num_warps waves a work-group, K/V elements of
-    element_size bytes and window_left (-1: full attention). With share_cus
-    (_shares_cus), the 8-wave tile under full attention with FP8 K/V also
-    takes four waves a SIMD. The warm-up compiles both values of share_cus,
-    so no launch compiles.
+    The launch has num_warps waves a work-group and K/V elements of
+    element_size bytes. With share_cus (_shares_cus), the 8-wave tile with
+    FP8 K/V also takes four waves a SIMD. The warm-up compiles both values of
+    share_cus, so no launch compiles.
     """
     options = dict(num_warps=num_warps, **extern_compile_options())
-    if (
-        num_warps == _WARP_PIPELINE_NUM_WARPS
-        and element_size == 1
-        and window_left < 0
-        and share_cus
-    ):
-        # Left to the compiler, the tile's registers fit one work-group (two
-        # waves a SIMD) on a CU, and little hides its LDS reads and pipeline
-        # waits. Four waves a SIMD cap it at 128 VGPRs, so two work-groups
-        # share a CU (their K/V rings fit in LDS together). The math and its
-        # order are unchanged, so outputs stay bit-identical. The
-        # sliding-window and 16-bit K/V variants keep the compiler's
-        # occupancy: at 128 VGPRs they spill hundreds of bytes a wave.
-        # Which launches take it: see _shares_cus.
+    if num_warps == _WARP_PIPELINE_NUM_WARPS and element_size == 1 and share_cus:
+        # Left to the compiler, the tile's registers (132 VGPRs with a
+        # sliding window) fit one work-group (two waves a SIMD) on a CU, and
+        # little hides its LDS reads and pipeline waits. Four waves a SIMD cap
+        # it at 128 VGPRs, so two work-groups share a CU (their K/V rings fit
+        # in LDS together); the sliding-window variant spills one VGPR outside
+        # its loop. The math and its order are unchanged, so outputs stay
+        # bit-identical. 16-bit K/V keeps the compiler's occupancy: at 128
+        # VGPRs it spills 48 of them. Which launches take it: see _shares_cus.
         options["waves_per_eu"] = 4
     return options
 
@@ -913,9 +905,14 @@ def _softmax_max(program, scores, m_run, start_n, kv_end, MASKED: gl.constexpr):
         shifted = scores * cfg.SM_SCALE - m_new[:, None]
     first_half, second_half = _split_columns(shifted)
     first, second = _split_columns(first_half)
-    p_first = _keep_in_cluster(gl.exp2(first))
-    second = _keep_in_cluster(second)
-    second_half = _keep_in_cluster(second_half)
+    p_first = gl.exp2(first)
+    if cfg.IS_FP8:
+        # Only FP8 pins the values here: unpinned, its 128-VGPR loop measured
+        # 2-6% slower. 16-bit K/V keeps them in this cluster unpinned, where
+        # the pins' tied registers would cost about 20 v_mov_b32 a page.
+        p_first = _keep_in_cluster(p_first)
+        second = _keep_in_cluster(second)
+        second_half = _keep_in_cluster(second_half)
     return m_new, p_first, second, second_half
 
 
@@ -930,13 +927,10 @@ def _softmax_sum(program, p_first, second, second_half, l_i, alpha):
         l_i = l_i + gl.sum(p, axis=1)
     # With 16-bit P (k_width 4) the PV operand matches the score layout
     # register for register, so the conversion moves no data; FP8 (k_width 8)
-    # exchanges columns with the lane-32 partner.
+    # exchanges columns with the lane-32 partner. Either way the conversion
+    # stays in this cluster unpinned.
     p = gl.convert_layout(p.to(program.q_ptr.dtype.element_ty), cfg.p_layout)
-    if cfg.IS_FP8:
-        # Pinning packs four FP8 values per asm operand; the lane exchange that
-        # forms p already keeps it in this cluster (as the MLA 8-wave prefill).
-        return p, l_i
-    return _keep_in_cluster(p), l_i
+    return p, l_i
 
 
 @gluon.jit
@@ -2115,7 +2109,6 @@ def _extend(
                     **_launch_options(
                         tile[3],
                         element_size=k_cache.element_size(),
-                        window_left=window_left,
                         share_cus=share_cus,
                     ),
                 )
@@ -2148,7 +2141,6 @@ def _extend(
     launch_options = _launch_options(
         num_warps,
         element_size=k_cache.element_size(),
-        window_left=window_left,
         share_cus=_shares_cus(batch, grid_num_q_blocks * n_kv_heads * num_kv_splits),
     )
     if num_kv_splits > 1:

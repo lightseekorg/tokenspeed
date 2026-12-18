@@ -1,39 +1,25 @@
-# DeepSeek V4.1-Flash
+# DeepSeek-V4.1-Flash
 
-Serve DeepSeek V4.1-Flash with TokenSpeed, then tune the MoE, speculative
+Serve DeepSeek-V4.1-Flash with TokenSpeed, then tune the MoE, speculative
 decoding, and Engram table configuration for your deployment.
 
 ## Prerequisites
 
-- Install a TokenSpeed build with DeepSeek V4.1 (`deepseek_v41`) support and
-  get access to the `deepseek-ai/DeepSeek-V4.1-Flash` checkpoint.
+- Install a TokenSpeed build with DeepSeek-V4.1 (`deepseek_v41`) support and
+  get access to the `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint.
 - Provide eight GPUs of one supported platform for the baseline
   `--tensor-parallel-size 8` command, or adjust the parallel layout for your
   hardware.
-- To reproduce the validated CI configuration, use
-  `deepseek-ai/DeepSeek-V4.1-Flash-1017`. The B200 and AMD GSM8K CI jobs, the
-  GB300 Slurm 1P1D GSM8K job, and the manual 1P1D smoke test use this
-  checkpoint. The 1P1D CI tasks set `MODEL` explicitly so both serving roles
-  and the evaluation client select the same checkpoint.
+- The CI jobs serve the earlier `deepseek-ai/DeepSeek-V4.1-Flash-1017`
+  checkpoint: the B200 and AMD GSM8K jobs, the GB300 Slurm 1P1D GSM8K job, and
+  the manual 1P1D smoke test. The 1P1D CI tasks set `MODEL` explicitly so both
+  serving roles and the evaluation client select the same checkpoint.
 
 ## Launch the server
 
-Select your hardware, a checkpoint, and the features you need. The builder
-prints the launch command and the request that verifies the server. Hardware
-without a command for this model is unavailable.
+Select your hardware and the features you need.
 
 <RecipeBuilder :models="['deepseek-v4-1-flash']" />
-
-The command uses eight-way tensor parallelism and expert parallelism. It sets a
-32768-token context, a 262144-token total cache budget, and a 32-sequence
-limit, and serves the model as `deepseek-v41-flash` on port `8000`. To
-reproduce CI, select the `DeepSeek-V4.1-Flash-1017` checkpoint.
-
-Run the verification request from a host that can reach the server. When the
-server is ready, the endpoint returns a successful HTTP status and `curl` exits
-with status `0`. If you run `curl` from another host or changed `--port`,
-replace `127.0.0.1:8000` with the server's address. Use `deepseek-v41-flash` as
-the model name in inference requests.
 
 ## Control masked token IDs
 
@@ -52,7 +38,7 @@ draft-model proposals are unchanged. To allow these tokens, turn on
 
 ## Understand FlatKV attention and prefix replay
 
-DeepSeek V4.1 (`deepseek_v41`) runs on its own FlatKV attention backend with a
+DeepSeek-V4.1 (`deepseek_v41`) runs on its own FlatKV attention backend with a
 four-group KV cache: the global KV chains, the SWA rows, and the compressor
 tails. The recipe declares the last two **replayable**: they never enter the
 prefix cache, and a prefix hit re-feeds the cached prefix's last 128 tokens so
@@ -112,7 +98,7 @@ The measurements have the following operational consequences:
   similar check before relying on it.
 
 `--moe-backend marlin` keeps the previous kernel and stays required for DeepEP
-all-to-all layouts and for Kimi-K3's SiTU experts, which the CUTLASS epilogue
+all-to-all layouts and for Kimi K3's SiTU experts, which the CUTLASS epilogue
 does not implement.
 
 ## Optional: Enable same-checkpoint DSpark decoding
