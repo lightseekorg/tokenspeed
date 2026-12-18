@@ -999,10 +999,13 @@ def test_public_ops_select_the_balanced_path_only_with_a_schedule(tmp_path) -> N
     assert names == ["gluon_mha_decode_gfx950", "gluon_mha_decode_balanced_gfx950"]
 
 
-def test_balanced_grid_past_512_items() -> None:
-    """300 requests of two row blocks take more items than the 512 target:
-    every (request, row block) still gets its split."""
-    cache_lens = [(i % 5) * 9 * PAGE_SIZE + 1 + i for i in range(300)]
+def test_balanced_grid_past_the_target() -> None:
+    """More (request, row block) items than _BALANCED_TARGET_PROGRAMS grow the
+    grid past the target: every item still gets its split."""
+    # One query row per request is one row block per KV head; 44 requests
+    # more put 88 items past the target.
+    requests = decode._BALANCED_TARGET_PROGRAMS // VERIFY_KV_HEADS + 44
+    cache_lens = [(i % 5) * 9 * PAGE_SIZE + 1 + i for i in range(requests)]
     inputs = _verify_inputs(cache_lens, 1, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, 41)
     _check_verify(_balanced(inputs), _verify_reference(inputs, -1, None))
 

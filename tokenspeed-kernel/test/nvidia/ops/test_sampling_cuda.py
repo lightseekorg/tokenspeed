@@ -40,6 +40,118 @@ _TOP_K_DISABLED = 1 << 30
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
+def test_compact_late_winners_and_dense_candidates(enable_pdl: bool) -> None:
+    # Only one winner is in the first row's sample.
+    # On the other row, every unsampled token beats the safe sample bound.
+    vocab = 163840
+    probs = torch.ones((2, vocab), device="cuda")
+    probs[0, 0] = 4
+    probs[0, -127:] = 2
+    for start in range(0, vocab, vocab // 16):
+        probs[1, start : start + 1024] = 0
+    probs[1, -1] = 3
+    probs /= probs.sum(-1, keepdim=True)
+    ks = torch.tensor([40, 128], device="cuda", dtype=torch.int32)
+    expected = torch.argsort(probs, dim=-1, descending=True, stable=True)
+    actual = fused_topk_topp_renorm(
+        probs,
+        ks,
+        torch.ones(2, device="cuda"),
+        enable_pdl=enable_pdl,
+        in_place_skip=False,
+    )
+    for row, k in enumerate((40, 128)):
+        ids = actual[row].nonzero().flatten()
+        assert torch.equal(ids, expected[row, :k].sort().values)
+
+
+@pytest.mark.parametrize("src,dst", [(0, 0), (0, 1), (1, 0)])
+def test_compact_rejects_overlapping_output(src: int, dst: int) -> None:
+    storage = torch.ones(4097, device="cuda")
+    ks = torch.tensor([40, _TOP_K_DISABLED], device="cuda", dtype=torch.int32)
+    ps = torch.ones(2, device="cuda")
+    with pytest.raises(Exception, match="must not overlap"):
+        fused_topk_topp_renorm(
+            storage[src : src + 4096].view(2, 2048),
+            ks,
+            ps,
+            out=storage[dst : dst + 4096].view(2, 2048),
+            in_place_skip=False,
+        )
+    assert (storage == 1).all()
+
+
+def test_compact_empty_batch_and_invalid_vocab() -> None:
+    assert fused_topk_topp_workspace_size(0, 2048) == 0
+    with pytest.raises(Exception, match="invalid batch or vocabulary size"):
+        fused_topk_topp_workspace_size(2, 0)
+    out = fused_topk_topp_renorm(
+        torch.empty((0, 2048), device="cuda"),
+        torch.empty(0, dtype=torch.int32, device="cuda"),
+        torch.empty(0, device="cuda"),
+        in_place_skip=False,
+    )
+    assert out.shape == (0, 2048)
+
+
+@pytest.mark.parametrize("vocab", [2047, 2048, 2049, 163840])
+def test_compact_replay_changes_active_rows(vocab: int) -> None:
+    # A previously skipped tile must not leak values on the next replay.
+    probs = torch.zeros((4, vocab), device="cuda")
+    ks = torch.tensor([2, 128, _TOP_K_DISABLED, 64], dtype=torch.int32, device="cuda")
+    ps = torch.ones(4, device="cuda")
+    storage = torch.empty(4 * vocab + 2, device="cuda")
+    out = storage[1:-1].view_as(probs)
+    workspace = torch.empty(
+        fused_topk_topp_workspace_size(4, vocab), device="cuda", dtype=torch.uint8
+    )
+    fused_topk_topp_prepare(probs.device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused_topk_topp_renorm(
+            probs, ks, ps, workspace=workspace, out=out, in_place_skip=False
+        )
+    for step in range(4):
+        ks.copy_(ks.roll(1))
+        probs.zero_()
+        start = 0 if step % 2 else vocab - 256
+        probs[:, start : start + 256] = 1 / 256
+        storage.fill_(-1)
+        workspace.fill_(0xA5)
+        graph.replay()
+        count = ks.clamp_max(256)[:, None]
+        offset = torch.arange(vocab, device="cuda") - start
+        expected = ((offset >= 0) & (offset < count)).float() / count
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        assert storage[0] == -1 and storage[-1] == -1
+
+
+@pytest.mark.parametrize("in_place_skip", [False, True])
+@pytest.mark.parametrize("vocab", [1024, 163841])
+def test_top_k_tied_boundary_and_late_winners(in_place_skip: bool, vocab: int) -> None:
+    ks = torch.tensor([2, 3, 17, 32, 63, 127, 128], device="cuda", dtype=torch.int32)
+    ps = torch.tensor([1, 0.5, 1, 0.5, 0.5, 1, 0.5], device="cuda")
+    storage = torch.empty(ks.numel() * vocab + 1, device="cuda")
+    probs = storage[1:].view(ks.numel(), vocab)
+    workspace = torch.empty(
+        fused_topk_topp_workspace_size(*probs.shape), device="cuda", dtype=torch.uint8
+    )
+    ids = torch.arange(vocab, device="cuda")
+    # One more maximum than the largest K, all maxima, then winners at the
+    # opposite end. Neither a truncated tie list nor stale slots are valid.
+    for start, count in [(vocab - 129, 129), (0, vocab), (0, 129)]:
+        probs.zero_()
+        probs[:, start : start + count] = 1 / count
+        kept = (ks * ps).ceil().int()[:, None]
+        expected = ((ids >= start) & (ids < start + kept)).float() / kept
+        workspace.fill_(0xA5)
+        got = fused_topk_topp_renorm(
+            probs, ks, ps, workspace=workspace, in_place_skip=in_place_skip
+        )
+        torch.testing.assert_close(got, expected, atol=0, rtol=2e-6)
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
 def test_top_p_mantissa_carry(enable_pdl: bool) -> None:
     # The first 4096 values have mass 0.75. Each mantissa is 2**22, so
     # their sum wraps the low word four times and leaves it exactly zero.

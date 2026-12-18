@@ -283,6 +283,23 @@ pub(crate) fn pair_with_waiting_timeout(
     )
 }
 
+fn bootstrap_server(port: u16) -> std::io::Result<BootstrapServer> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match BootstrapServer::start(port, Registry::CacheLayouts) {
+            // A parallel test's ephemeral listener may briefly claim a fixed restart port.
+            Err(error)
+                if port != 0
+                    && error.kind() == std::io::ErrorKind::AddrInUse
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pair_configured(
     library: PathBuf,
@@ -296,7 +313,7 @@ pub(crate) fn pair_configured(
     waiting_timeout: Duration,
     epd_admission: bool,
 ) -> Pair {
-    let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
+    let server = bootstrap_server(port).unwrap();
     let port = server.port();
     let source_base = source.as_ptr() as u64;
     let parse = |wire: String| Contract::from_wire(wire.as_bytes()).unwrap();

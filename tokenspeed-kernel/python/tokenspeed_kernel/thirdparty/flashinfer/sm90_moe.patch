@@ -1,58 +1,58 @@
 diff --git a/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh b/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
-index 3e418c1926bbeb16478fbf7b79c1099be16ba2a5..79501781f8eab13f14a94a9b5e6361613b9e86e1 100644
+index 290baf2dcb98643710f17c6fac34fdc851f9182d..c59b3df42d9950834650ea538bfa43debd5b470e 100644
 --- a/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
 +++ b/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
 @@ -58,0 +59 @@
 +#include "tensorrt_llm/deep_gemm/scheduler.cuh"
-@@ -3215,0 +3217 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX,
+@@ -3411,0 +3413 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX,
 +  size_t deepseek_fc2_scales_size = 0;
-@@ -3230,0 +3233,5 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX,
+@@ -3426,0 +3429,5 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX,
 +    if (is_gated_activation) {
 +      deepseek_fc2_scales_size =
 +          ::deep_gemm::compute_padded_offset(num_rows * experts_per_token, num_experts_per_node) *
 +          ((inter_size + 127) / 128) * sizeof(float);
 +    }
-@@ -3274,0 +3282 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX,
+@@ -3470,0 +3478 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX,
 +  ADD(deepseek_fc2_scales);
-@@ -3394,0 +3403 @@ void CutlassMoeFCRunner<
+@@ -3590,0 +3599 @@ void CutlassMoeFCRunner<
 +  deepseek_fc2_scales_ = getWsPtr(float{}, "deepseek_fc2_scales");
-@@ -3467 +3476,3 @@ void CutlassMoeFCRunner<
+@@ -3663 +3672,3 @@ void CutlassMoeFCRunner<
 -                           bool enable_pdl, cudaStream_t stream) {
 +                           bool enable_pdl, cudaStream_t stream, int64_t expected_m,
 +                           float* fused_fc2_scales) {
 +  bool const fuse_swiglu_quant = fused_fc2_scales != nullptr;
-@@ -3472 +3483,5 @@ void CutlassMoeFCRunner<
+@@ -3668 +3679,5 @@ void CutlassMoeFCRunner<
 -
 +#ifdef FLASHINFER_SM90_MOE_MAX_STAGES_FC1
 +  constexpr int max_num_stages_fc1 = FLASHINFER_SM90_MOE_MAX_STAGES_FC1;
 +#else
 +  constexpr int max_num_stages_fc1 = -1;
 +#endif
-@@ -3476 +3491,3 @@ void CutlassMoeFCRunner<
+@@ -3672 +3687,3 @@ void CutlassMoeFCRunner<
 -                      quant_params.fp8_block_scaling.fc1_scales_ptrs);
 +                      quant_params.fp8_block_scaling.fc1_scales_ptrs, expected_m,
 +                      max_num_stages_fc1, /*paired_rows=*/fuse_swiglu_quant, false,
 +                      fuse_swiglu_quant ? output : nullptr, fused_fc2_scales, enable_pdl);
-@@ -3478,0 +3496,2 @@ void CutlassMoeFCRunner<
+@@ -3674,0 +3692,2 @@ void CutlassMoeFCRunner<
 +  if (fuse_swiglu_quant) return;
 +
-@@ -3509 +3528,2 @@ void CutlassMoeFCRunner<
+@@ -3705 +3724,2 @@ void CutlassMoeFCRunner<
 -                           QuantParams& quant_params, bool enable_pdl, cudaStream_t stream) {
 +                           QuantParams& quant_params, bool enable_pdl, cudaStream_t stream,
 +                           int64_t expected_m, float* fused_fc2_scales) {
-@@ -3511,0 +3532,5 @@ void CutlassMoeFCRunner<
+@@ -3707,0 +3728,5 @@ void CutlassMoeFCRunner<
 +#ifdef FLASHINFER_SM90_MOE_MAX_STAGES_FC2
 +  constexpr int max_num_stages_fc2 = FLASHINFER_SM90_MOE_MAX_STAGES_FC2;
 +#else
 +  constexpr int max_num_stages_fc2 = -1;
 +#endif
-@@ -3515,2 +3540,3 @@ void CutlassMoeFCRunner<
+@@ -3711,2 +3736,3 @@ void CutlassMoeFCRunner<
 -                      num_experts_per_node, shape_n, shape_k, stream, nullptr,
 -                      quant_params.fp8_block_scaling.fc2_scales_ptrs);
 +                      num_experts_per_node, shape_n, shape_k, stream, fused_fc2_scales,
 +                      quant_params.fp8_block_scaling.fc2_scales_ptrs, expected_m,
 +                      max_num_stages_fc2, false, fused_fc2_scales != nullptr, nullptr, nullptr, enable_pdl);
-@@ -3560,23 +3586,21 @@ template <class T, class WeightType, class OutputType, class InputType, class Ba
+@@ -3756,23 +3782,21 @@ template <class T, class WeightType, class OutputType, class InputType, class Ba
 -void CutlassMoeFCRunner<
 -    T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, Sm90Wfp4Afp8Mode,
 -    Enable>::gemm1(MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX,
@@ -97,16 +97,16 @@ index 3e418c1926bbeb16478fbf7b79c1099be16ba2a5..79501781f8eab13f14a94a9b5e636161
 +          bool bias_is_broadcast, cudaStream_t stream, cutlass_extensions::CutlassGemmConfig config,
 +          bool min_latency_mode, int* num_active_experts_per, int* active_expert_global_ids,
 +          bool enable_pdl, int64_t expected_m, float* fused_fc2_scales) {
-@@ -3588,2 +3612,2 @@ void CutlassMoeFCRunner<
+@@ -3784,2 +3808,2 @@ void CutlassMoeFCRunner<
 -                        num_experts_per_node, fc1_activation_type, quant_params, enable_pdl,
 -                        stream);
 +                        num_experts_per_node, fc1_activation_type, quant_params, enable_pdl, stream,
 +                        expected_m, fused_fc2_scales);
-@@ -3845 +3869,2 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
+@@ -4041 +4065,2 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
 -          int* num_active_experts_per, int* active_expert_global_ids, bool enable_pdl) {
 +          int* num_active_experts_per, int* active_expert_global_ids, bool enable_pdl,
 +          int64_t expected_m, float* fused_fc2_scales) {
-@@ -3857,7 +3882,7 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
+@@ -4053,7 +4078,7 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
 -    Self::BlockScaleFC2(*fp8_blockscale_gemm_runner, input, gemm_output, final_output,
 -                        expert_first_token_offset, fc2_expert_weights, fc2_expert_biases,
 -                        unpermuted_final_scales, unpermuted_row_to_permuted_row,
@@ -121,7 +121,7 @@ index 3e418c1926bbeb16478fbf7b79c1099be16ba2a5..79501781f8eab13f14a94a9b5e636161
 +        num_valid_tokens_ptr, num_rows, expanded_num_rows, hidden_size, unpadded_hidden_size,
 +        inter_size, num_experts_per_node, k, parallelism_config, enable_alltoall, quant_params,
 +        enable_pdl, stream, expected_m, fused_fc2_scales);
-@@ -4205 +4230,9 @@ void CutlassMoeFCRunner<
+@@ -4401 +4426,9 @@ void CutlassMoeFCRunner<
 -                    MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream) {
 +                    MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream,
 +                    int64_t expected_m) {
@@ -132,13 +132,13 @@ index 3e418c1926bbeb16478fbf7b79c1099be16ba2a5..79501781f8eab13f14a94a9b5e636161
 +#endif
 +  TLLM_CHECK_WITH_INFO(expected_m == -1 || (use_deepseek_fp8_block_scale && !min_latency_mode),
 +                       "expected_m is supported only by DeepSeek FP8 block-scaled MoE");
-@@ -4409 +4442 @@ void CutlassMoeFCRunner<
+@@ -4605 +4638 @@ void CutlassMoeFCRunner<
 -                min_latency_params.active_expert_global_ids, enable_pdl);
 +                min_latency_params.active_expert_global_ids, enable_pdl, -1, nullptr);
-@@ -4425 +4458 @@ void CutlassMoeFCRunner<
+@@ -4621 +4654 @@ void CutlassMoeFCRunner<
 -                min_latency_params.active_expert_global_ids, enable_pdl);
 +                min_latency_params.active_expert_global_ids, enable_pdl, -1, nullptr);
-@@ -4516,0 +4550,18 @@ void CutlassMoeFCRunner<
+@@ -4726,0 +4760,18 @@ void CutlassMoeFCRunner<
 +    float* fused_fc2_scales = nullptr;
 +#if defined(ENABLE_FP8_BLOCK_SCALE) && defined(FLASHINFER_SM90_MOE_FUSE_SWIGLU_QUANT) && \
 +    FLASHINFER_SM90_MOE_FUSE_SWIGLU_QUANT
@@ -157,10 +157,10 @@ index 3e418c1926bbeb16478fbf7b79c1099be16ba2a5..79501781f8eab13f14a94a9b5e636161
 +      gemm2_result = glu_inter_result_;
 +    }
 +#endif
-@@ -4558 +4609 @@ void CutlassMoeFCRunner<
+@@ -4768 +4819 @@ void CutlassMoeFCRunner<
 -                nullptr, enable_pdl);
 +                nullptr, enable_pdl, expected_m, fused_fc2_scales);
-@@ -4579 +4630,2 @@ void CutlassMoeFCRunner<
+@@ -4789 +4840,2 @@ void CutlassMoeFCRunner<
 -        parallelism_config, enable_alltoall, *gemm2_config_, false, nullptr, nullptr, enable_pdl);
 +        parallelism_config, enable_alltoall, *gemm2_config_, false, nullptr, nullptr,
 +        enable_pdl, expected_m, fused_fc2_scales);
@@ -1277,7 +1277,7 @@ index 65f7df141ec42a26d4da27ba567740fa4a530794..333cb9a89153f187d2b62d73af6269e8
 @@ -1045,0 +1081 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
 +  float* deepseek_fc2_scales_{};
 diff --git a/flashinfer/fused_moe/core.py b/flashinfer/fused_moe/core.py
-index 832c73d17778c09c2a1d9e6c687b53dff3cc7b4d..1f1f2a28e170299d7f4ad32c9ad6d86c68f01bb2 100644
+index 7d70eb10340e1f3f90b868c384fb278897014e33..d0e38802960b840ef8b190db10ad2a704d1eb66a 100644
 --- a/flashinfer/fused_moe/core.py
 +++ b/flashinfer/fused_moe/core.py
 @@ -885,0 +886,23 @@ def convert_to_block_layout(input_tensor: torch.Tensor, blockK: int) -> torch.Te

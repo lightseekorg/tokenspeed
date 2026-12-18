@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.tuning import kernel_warmup
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
+from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import scatter_count
@@ -348,6 +349,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         max_num_tokens_per_gpu,
         do_finalize,
         defer_topk_reduce,
+        routing_prepared,
     ):
         events.append("experts")
         assert num_global_tokens == 2 * capacity
@@ -410,7 +412,9 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     layer = SimpleNamespace(
         mapping=SimpleNamespace(
             world_size=2,
-            attn=SimpleNamespace(dp_rank=rank, dp_size=2, tp_rank=0, tp_size=1),
+            attn=SimpleNamespace(
+                dp_rank=rank, dp_size=2, tp_rank=0, tp_size=1, tp_group=(rank,)
+            ),
             moe=SimpleNamespace(ep_group=group),
         ),
         execution_plan=SimpleNamespace(use_mega_moe=False, owns_ep_communication=False),
@@ -621,27 +625,25 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             return routed, ids, weights
 
         def reduce_scatter_rows(value, group, scattered, own=own):
+            assert value.data_ptr() == replica_rows_out.data_ptr()
             # The shared partials of the replica's TP ranks are equal here.
-            replica_rows_out.copy_(value)
-            return (replica_rows_out * tp_size)[own]
+            return (value * tp_size)[own]
 
         replica_rows_out = torch.zeros_like(hidden)
 
-        def gather_rows(
-            value,
-            group,
-            scattered,
-            dp_rank=dp_rank,
-            out=replica_rows_out,
-            *,
-            safe=True,
-        ):
+        def gather_rows(value, group, scattered, dp_rank=dp_rank, out=replica_rows_out):
             gathered[dp_rank].append(value.clone())
             out[own].copy_(value)
-            return out.clone() if safe else out
+            return out.clone()
 
-        monkeypatch.setattr(kimi_k3, "token_reduce_scatter", reduce_scatter_rows)
-        monkeypatch.setattr(kimi_k3, "token_all_gather", gather_rows)
+        backend = get_global_backend()
+        monkeypatch.setattr(
+            backend,
+            "acquire_token_reduce_scatter_input",
+            lambda like, group: replica_rows_out,
+        )
+        monkeypatch.setattr(backend, "token_reduce_scatter", reduce_scatter_rows)
+        monkeypatch.setattr(backend, "token_all_gather", gather_rows)
         topk = mock.Mock(
             side_effect=lambda value, logits, **_: StandardTopKOutput(
                 torch.full((value.shape[0], 2), 0.5),
@@ -673,6 +675,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             expert_dispatch_info=None,
             experts=SimpleNamespace(
                 plan={"weight_dtype": "unquant"},
+                prepare_mega_moe_inputs=lambda *args: None,
                 input_buffers=lambda rows, max_rows: (
                     torch.empty(rows, 2),
                     torch.empty(rows, 0),
@@ -716,9 +719,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         if hidden.shape[0]:
             expected_residual = result.clone() + 5
             result.add_(5)
-            reduce_scatter_rows(
-                torch.full_like(hidden, -17), layer.mapping.attn.tp_group, slices
-            )
+            replica_rows_out.fill_(-17)
             torch.testing.assert_close(result, expected_residual)
         else:
             assert result.shape == (0, 4)
@@ -741,7 +742,7 @@ class _SharedPartials:
         self.tp_size = tp_size
 
     def __call__(self, value: torch.Tensor, *, down_out) -> torch.Tensor:
-        return value * 3 / self.tp_size
+        return torch.div(value * 3, self.tp_size, out=down_out)
 
 
 def test_attn_dp_forward_bypasses_tp_tail() -> None:
@@ -822,12 +823,6 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     latent = hidden[:, :4].contiguous()
     ids = torch.zeros(rows, 2, dtype=torch.int32)
     weights = torch.full((rows, 2), 0.5, dtype=torch.bfloat16)
-    payload = (
-        torch.ones(rows, 2, dtype=torch.uint8),
-        torch.ones(rows, 1, dtype=torch.uint8),
-    )
-    quantize = mock.Mock(return_value=payload)
-    monkeypatch.setattr(kimi_k3, "fp4_quantize", quantize)
     for name in ("all_gather", "reduce_scatter", "all_reduce"):
         monkeypatch.setattr(kimi_k3, name, mock.Mock(side_effect=AssertionError(name)))
 
@@ -852,7 +847,9 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         execution_plan=SimpleNamespace(use_mega_moe=True, owns_ep_communication=True),
         mapping=SimpleNamespace(
             world_size=2,
-            attn=SimpleNamespace(dp_rank=0, dp_size=2, tp_rank=0, tp_size=1),
+            attn=SimpleNamespace(
+                dp_rank=0, dp_size=2, tp_rank=0, tp_size=1, tp_group=(0,)
+            ),
         ),
         stream_fork=SimpleNamespace(scope=scope),
         topk=mock.Mock(return_value=StandardTopKOutput(weights, ids, None)),
@@ -861,8 +858,8 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         routed_expert_down_proj=mock.Mock(return_value=(latent, None)),
         experts=SimpleNamespace(
             plan={"weight_dtype": weight_dtype},
-            w13_input_scale_quant=torch.ones(1),
-            input_buffers=lambda num_tokens, max_tokens: (*payload, ids, weights),
+            input_buffers=lambda num_tokens, max_tokens: (None, None, ids, weights),
+            prepare_mega_moe_inputs=lambda *args: None,
         ),
         moe_alltoall=None,
         _routed_experts=routed,
@@ -902,15 +899,12 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         assert events == ["join", "experts"]
     routed.assert_called_once()
     call = routed.call_args
-    expert_input = call.args[0][0] if weight_dtype == "nvfp4" else call.args[0]
-    assert expert_input.shape[0] == rows
+    assert call.args[0].shape[0] == rows
     assert call.args[1].topk_ids.shape == (rows, 2)
     assert call.kwargs["max_num_tokens_per_gpu"] == 3
     assert call.kwargs["num_global_tokens"] == 6
-    if weight_dtype == "mxfp4":
-        quantize.assert_not_called()
     if rows:
-        assert call.args[0] is (payload if weight_dtype == "nvfp4" else latent)
+        assert call.args[0] is latent
         torch.testing.assert_close(result, up.forward_add3(latent, prefix, hidden))
     else:
         assert result is prefix

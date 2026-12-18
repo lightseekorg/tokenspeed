@@ -2172,7 +2172,7 @@ def launch_gluon_mha_decode_gfx950(
 # for every layer of the same shape. With row_blocks (KV head, row block)
 # pairs per request, every split covers split_pages pages, except a request's
 # last: the fewest pages per split whose work items fit in
-# _BALANCED_TARGET_PROGRAMS (two work-groups per CU), at least
+# _BALANCED_TARGET_PROGRAMS (four work-groups per CU), at least
 # _BALANCED_MIN_SPLIT_PAGES and at most _BALANCED_MAX_SPLITS splits per
 # request. A padding request takes one split. A slot is one split of one
 # request; its row_blocks work items are adjacent, and the slots of all
@@ -2191,11 +2191,16 @@ def launch_gluon_mha_decode_gfx950(
 # alone, whether its calls should take the balanced path; callers use the
 # split grid otherwise.
 
-_BALANCED_TARGET_PROGRAMS = 2 * _GFX950_SM_COUNT
+# Four work-groups per CU: smaller splits leave less of the last split per
+# request unfilled, and more work-groups per CU hide more load latency. It was
+# faster per call than two per CU at 8-row verify, 32/4 heads, head dim 64,
+# FP8 KV, ~190k mean context and 20-32 requests (MI355X).
+_BALANCED_TARGET_PROGRAMS = 4 * _GFX950_SM_COUNT
 _BALANCED_MIN_SPLIT_PAGES = 2
 _BALANCED_MAX_SPLITS = 128
-# Two LDS buffers: with one round of work-groups, deeper pipelines did not
-# help while address translation dominated the load latency (MI350X).
+# Two LDS buffers: deeper pipelines did not help, at two work-groups per CU
+# while address translation dominated the load latency (MI350X), nor at four
+# (MI355X).
 _BALANCED_STAGES = 2
 # Splits of at least this many pages are rounded to whole pipeline
 # iterations; shorter ones would lose more to the rounding than they save.
@@ -3008,11 +3013,13 @@ def prefers_gluon_mha_decode_balanced_gfx950(
 
     Yes when a request's rows of one KV head (max_seqlen_q x the GQA group)
     take a multi-wave work-group (e.g. speculative verify): there the
-    balanced path matched or beat the split grid at every batch (1-64
-    requests) and length (8k-190k, uniform and mixed) measured, counting its
-    once-per-step schedule. With one-wave work-groups (e.g. plain decode at
-    GQA groups of 16 or less) it lost up to ~20% on uniform batches of 4 or
-    more requests, so those keep the split grid (MI355X).
+    balanced path, at two work-groups per CU, matched or beat the split grid
+    at every batch (1-64 requests) and length (8k-190k, uniform and mixed)
+    measured, counting its once-per-step schedule; four per CU was measured
+    faster than two at 20-32 requests and ~190k mean context. With one-wave
+    work-groups (e.g. plain decode at GQA groups of 16 or less) it lost up to
+    ~20% on uniform batches of 4 or more requests, so those keep the split
+    grid (MI355X).
     """
     _, num_warps = _row_tile(max_seqlen_q, num_q_heads // num_kv_heads)
     return num_warps > 1

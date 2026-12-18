@@ -2730,15 +2730,21 @@ def _launch_pipeline_fp32_or_native(
         SHUFFLED_B_SCALES=shuffled_b_scales,
         num_warps=waves,
         waves_per_eu=waves_per_eu,
-        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
         # The FP32-scale 256x256 tile runs at the register limit and spills;
         # unbounded SLP vectorizer scheduling lengthens live ranges and spills
-        # more. Bounding it removes the spills there, but slows the smaller
-        # tiles and no longer helps the native-scale tile.
+        # more. Bounding it and selecting the max-memory-clause scheduler
+        # remove the spills there; the bound alone still spills. The bound
+        # slows the smaller tiles and no longer helps the native-scale tile.
         **(
-            {"llvm_cl_opts": "slp-schedule-budget=100"}
+            {
+                "llvm_fn_attrs": (
+                    ("amdgpu-agpr-alloc", "0,0"),
+                    ("amdgpu-sched-strategy", "max-memory-clause"),
+                ),
+                "llvm_cl_opts": "slp-schedule-budget=100",
+            }
             if fp32_scales and (block_m, block_n) == (256, 256)
-            else {}
+            else {"llvm_fn_attrs": (("amdgpu-agpr-alloc", "0,0"),)}
         ),
     )
 
@@ -3021,7 +3027,9 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
         )
     if is_fp32_blockscale_decode_problem(m, n, k):
         counters = allocate_zeroed(
-            gluon_mm_mxfp8_decode_num_counters_gfx950(m, n, k, fp32_scales=True),
+            gluon_mm_mxfp8_decode_num_counters_gfx950(
+                m, n, k, fp32_scales=True, preshuffled=False
+            ),
             dtype=torch.int32,
             device=A.device,
         )
@@ -3035,6 +3043,7 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
             block_size=block_size,
             counters=counters,
             out=out,
+            B_preshuffled=None,
         )
     rows = _fp32_full_wave_rows(m, n, k)
     if rows:

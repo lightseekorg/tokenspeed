@@ -707,8 +707,7 @@ def test_fp8_queries_select_the_standard_decode_and_fp8_rows_prefill_scorers() -
 
 
 def test_fp8_pages_prefill_sorted_slot_order_reorders_the_same_selection() -> None:
-    """``slot_order="sorted"`` returns each row's workspace ids of the
-    ``"selection"`` set in ascending order, empty rows included."""
+    """Sorted prefill emits request-relative positions, including on short rows."""
     heads = 32
     generator = _generator(909)
     plane, _ = _fp8_pages(256, generator)
@@ -745,6 +744,9 @@ def test_fp8_pages_prefill_sorted_slot_order_reorders_the_same_selection() -> No
         assert torch.equal(
             ordered[row, :count], torch.sort(selection[row, :count]).values
         )
+        if count < _TOPK:
+            positions = torch.arange(count, device=_DEVICE, dtype=torch.int32)
+            assert torch.equal(ordered[row, :count], positions)
         assert (ordered[row, count:] == -1).all()
 
 

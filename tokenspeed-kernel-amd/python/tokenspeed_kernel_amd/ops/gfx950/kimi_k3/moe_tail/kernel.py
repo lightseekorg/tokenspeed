@@ -43,7 +43,10 @@ License 2.0) at b9f40eb562f449ce08c030df200f97c7ea716511:
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.common import step_tag
+from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.common import (
+    step_tag,
+    tok_stride,
+)
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.down import (
     down_loads,
     load_inter,
@@ -102,22 +105,20 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.contract import (
     LATENT,
     ROUTED,
     SHARED,
-    TAG_OFFSET,
     TP,
     KimiK3MoeTailBuild,
     flags_offset,
     mix_scratch_layout,
     peer_bytes,
     peer_layout,
+    peer_offset,
     scratch_alloc_bytes,
     scratch_layout,
     sent_half_bytes,
     sent_layout,
     sent_offset,
+    tag_offset,
 )
-
-MIX_ROW_OFFSET = gl.constexpr(mix_scratch_layout()["mixrow"][0])
-MIX_READY_OFFSET = gl.constexpr(mix_scratch_layout()["mixrdy"][0])
 
 
 def _launch_metadata(grid, kernel, args):
@@ -202,6 +203,8 @@ def gluon_kimi_k3_moe_tail_gfx950(
     SENT_OFFSET: gl.constexpr,
     SENT_HALF: gl.constexpr,
     FLAGS_OFFSET: gl.constexpr,
+    MIX_ROW_OFFSET: gl.constexpr,
+    MIX_READY_OFFSET: gl.constexpr,
     NEXT_MIX: gl.constexpr,
     MIX_EPS: gl.constexpr,
     GATED_NORM: gl.constexpr,
@@ -226,24 +229,50 @@ def gluon_kimi_k3_moe_tail_gfx950(
         final_regions += (base + SENT_FINAL + parity * SENT_HALF,)
     latr_own = own + SENT_LATR + parity * SENT_HALF
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    VALS: gl.constexpr = triton.next_power_of_2(gl.cdiv(S * (NB + 1) * 32, 512) * 2048)
+    # Past 8 rows the mix's values take their own extent, not a power of
+    # two: at 16 rows and 8 blocks that would take 128 KiB of LDS. Their
+    # view is then the whole union (a view's size is a power of two).
+    VALS: gl.constexpr = (
+        triton.next_power_of_2(gl.cdiv(S * (NB + 1) * 32, 512) * 2048)
+        if S <= 8
+        else gl.cdiv(S * (NB + 1) * 32, 512) * 2048
+    )
     CORE: gl.constexpr = triton.next_power_of_2(S * (1536 + 8))
-    EARLY: gl.constexpr = triton.next_power_of_2(S * (7168 + 8))
+    # Past 8 rows the shared gate/up projection stages half its columns at a
+    # time, so the staged rows stay within the 8-row size; the 16-row latent
+    # up projection's rows (S * 7184 bytes) fit too.
+    EARLY: gl.constexpr = triton.next_power_of_2(min(S, 8) * (7168 + 8))
+    # Past 8 rows the output projection's reduction also gives the dead lanes
+    # of its last round rows of their own (_stage_reduce_wide).
+    DELTA: gl.constexpr = 1024 if S <= 8 else triton.next_power_of_2(S * 128 + 1024)
+    # A view starts at a multiple of its size.
+    DELTA_AT: gl.constexpr = gl.cdiv(VALS, DELTA) * DELTA
     UNION_BYTES: gl.constexpr = triton.next_power_of_2(
-        max((VALS + 1024) * 4, EARLY * 2)
+        max((DELTA_AT + DELTA) * 4, EARLY * 2, S * 7184)
     )
     union = gl.allocate_shared_memory(gl.uint8, [UNION_BYTES], shared)
     xl = union.reinterpret(gl.bfloat16, [CORE], shared)
     floats = union.reinterpret(gl.float32, [UNION_BYTES // 4], shared)
-    vals = floats.slice(0, VALS)
-    delta = floats.slice(VALS, 1024)
+    if S <= 8:
+        vals = floats.slice(0, VALS)
+    else:
+        vals = floats
+    delta = floats.slice(DELTA_AT, DELTA)
     red = gl.allocate_shared_memory(gl.float32, [2048], shared)
     route_rows = gl.allocate_shared_memory(
         gl.int32, [triton.next_power_of_2(S * 32)], shared
     )
     route_flag = gl.allocate_shared_memory(gl.int32, [1024], shared)
-    route_expert = gl.allocate_shared_memory(gl.int32, [128], shared)
-    route_kof = gl.allocate_shared_memory(gl.int32, [1024], shared)
+    # One slot a union expert (at most 16 a row), and the picks of the rows
+    # that chose it, TOKS words a slot.
+    route_expert = gl.allocate_shared_memory(
+        gl.int32, [max(128, triton.next_power_of_2(S * 16))], shared
+    )
+    route_kof = gl.allocate_shared_memory(
+        gl.int32,
+        [max(1024, triton.next_power_of_2(S * 16 * tok_stride(S)))],
+        shared,
+    )
     if bid >= 56:
         stage_oproj(
             core,
@@ -282,11 +311,14 @@ def gluon_kimi_k3_moe_tail_gfx950(
                 tag,
                 S,
                 (epoch, own, peers, rank, FLAGS_OFFSET, 6),
+                scratch + MSQ,
+                OUT_EPS,
             )
         if bid >= 188 and bid < 244:
             latent(
                 w_ld,
-                scratch + XT,
+                (scratch + XROW).to(gl.pointer_type(gl.bfloat16)),
+                scratch + XRDY,
                 scratch + LPART,
                 early_x,
                 red,
@@ -380,23 +412,21 @@ def gluon_kimi_k3_moe_tail_gfx950(
                 S,
                 (epoch, own, peers, rank, FLAGS_OFFSET, 9),
             )
-        if bid >= 8 and bid < 8 + S:
+        # Past 8 rows the activation rows move to workgroups 16 on, off the
+        # routing workgroups (0 to S - 1).
+        H0: gl.constexpr = 8 if S <= 8 else 16
+        if bid >= H0 and bid < H0 + S:
             stage_h(
                 scratch + SGU,
                 scratch + H,
-                bid - 8,
+                bid - H0,
                 tag,
                 (epoch, own, peers, rank, FLAGS_OFFSET, 10),
             )
     peer_parity = gl.load(epoch) % 2
     integers = union.reinterpret(gl.int32, [UNION_BYTES // 4], shared)
-    load_latq(
-        own + peer_parity * PEER_HALF + LATQ,
-        integers,
-        tag,
-        S,
-        (epoch, own, peers, rank, FLAGS_OFFSET, 11),
-    )
+    # The routing first: the first gate/up task's weight loads go out before
+    # the wait for the quantized latent rows, which they then overlap.
     nu = load_route(
         scratch + ROUTE,
         route_rows,
@@ -410,6 +440,13 @@ def gluon_kimi_k3_moe_tail_gfx950(
     total = nu * 12
     task = 255 - bid
     ops_a = ug_loads(w13, w13s, route_expert, gl.minimum(task, total - 1))
+    load_latq(
+        own + peer_parity * PEER_HALF + LATQ,
+        integers,
+        tag,
+        S,
+        (epoch, own, peers, rank, FLAGS_OFFSET, 11),
+    )
     av = floats
     # Alternate full tasks so a prefetch can stay in its matrix operand registers.
     while task + 256 < total:
@@ -629,6 +666,8 @@ def compile_signature(key: KimiK3MoeTailBuild):
     )
     layout = scratch_layout(key)
     play = peer_layout(key.tokens)
+    sent = sent_layout(key.tokens)
+    mix = mix_scratch_layout(key.tokens)
     constants = {
         "S": key.tokens,
         "NB": key.nblocks,
@@ -657,15 +696,17 @@ def compile_signature(key: KimiK3MoeTailBuild):
                 "shp",
             )
         },
-        "XT": TAG_OFFSET,
-        "RLOGP": play["rlogp"][0],
-        "LATQ": play["latq"][0],
+        "XT": tag_offset(key.tokens),
+        "RLOGP": peer_offset(key.tokens) + play["rlogp"][0],
+        "LATQ": peer_offset(key.tokens) + play["latq"][0],
         "PEER_HALF": peer_bytes(key.tokens) // 2,
-        "SENT_OFFSET": sent_offset() + sent_layout()["ars"][0],
-        "SENT_LATR": sent_offset() + sent_layout()["latrs"][0],
-        "SENT_FINAL": sent_offset() + sent_layout()["finals"][0],
-        "SENT_HALF": sent_half_bytes(),
+        "SENT_OFFSET": sent_offset(key.tokens) + sent["ars"][0],
+        "SENT_LATR": sent_offset(key.tokens) + sent["latrs"][0],
+        "SENT_FINAL": sent_offset(key.tokens) + sent["finals"][0],
+        "SENT_HALF": sent_half_bytes(key.tokens),
         "FLAGS_OFFSET": flags_offset(),
+        "MIX_ROW_OFFSET": mix["mixrow"][0],
+        "MIX_READY_OFFSET": mix["mixrdy"][0],
         "NEXT_MIX": key.next_mix,
         "MIX_EPS": 0.0 if key.mix_eps is None else key.mix_eps,
         "GATED_NORM": key.gated_norm,

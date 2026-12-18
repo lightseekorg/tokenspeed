@@ -221,6 +221,7 @@ class TestIdleReplayScrubTest:
         ModelExecutor.execute_idle_forward(
             ex,
             DpForwardMetadata(
+                prompt_logprob_ranks=frozenset(),
                 global_num_tokens=[0],
                 global_batch_size=[0],
                 global_num_decodes=[0],
