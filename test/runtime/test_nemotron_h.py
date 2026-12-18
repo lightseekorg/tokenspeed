@@ -426,8 +426,12 @@ def _super_cache_layer_types() -> tuple[str, ...]:
     return (*labels, *["linear_attention"] * 4)
 
 
-def _super_attn_config(tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device: str):
-    """Nemotron-3 Super's per-rank attention config; a draft has one MTP attention layer."""
+def _super_attn_config(
+    tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device: str, draft_tokens: int
+):
+    """Nemotron-3 Super's per-rank attention config; a draft has one MTP attention layer.
+    ``draft_tokens`` is the verify width the server gives both configs (1 without
+    speculation)."""
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 
@@ -469,18 +473,24 @@ def _super_attn_config(tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device
         max_bs=2,
         max_resident_requests=2,
         is_draft=is_draft,
+        speculative_num_draft_tokens=max(draft_tokens, 1),
     )
 
 
 def _super_cache_recipe(
-    tp: int, kv_dtype: torch.dtype, *, draft_tokens: int, topk: int = 1
+    tp: int,
+    kv_dtype: torch.dtype,
+    *,
+    draft_tokens: int,
+    topk: int = 1,
+    model_free: bool = False,
 ):
-    """The Mamba2 recipe, with one MTP draft layer when ``draft_tokens`` is set."""
+    """Mamba2 with an optional MTP or model-free draft."""
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
         cache_recipe,
     )
 
-    with_draft = draft_tokens > 0
+    with_draft = draft_tokens > 0 and not model_free
     # ReplaySSM is a CUDA path; the plain plan needs no device.
     device = "cuda" if with_draft else "cpu"
     return cache_recipe(
@@ -499,12 +509,16 @@ def _super_cache_recipe(
             hf_config=SimpleNamespace(text_config=SimpleNamespace()),
             num_attention_layers=48,
         ),
-        attn_config=_super_attn_config(tp, kv_dtype, is_draft=False, device=device),
+        attn_config=_super_attn_config(
+            tp, kv_dtype, is_draft=False, device=device, draft_tokens=draft_tokens
+        ),
         draft_model_config=(
             SimpleNamespace(num_attention_layers=1) if with_draft else None
         ),
         draft_attn_config=(
-            _super_attn_config(tp, kv_dtype, is_draft=True, device=device)
+            _super_attn_config(
+                tp, kv_dtype, is_draft=True, device=device, draft_tokens=draft_tokens
+            )
             if with_draft
             else None
         ),
@@ -552,6 +566,17 @@ def test_mamba2_cache_plan_packs_state_and_kv_without_state_padding(tp, kv_dtype
     # A KV page pads only by its share of the conv segments.
     kv_padding = (plan.lcm_block_bytes / kv_packing - 8 * k_bytes) / (8 * k_bytes)
     assert kv_padding < 0.02
+
+
+def test_mamba2_dummy_stages_state_without_draft_layers():
+    recipe = _super_cache_recipe(1, torch.bfloat16, draft_tokens=4, model_free=True)
+    setup = recipe.setup()
+    assert setup.num_draft_layers == 0
+    assert not recipe.replay_ssm
+    # Two requests, four tokens plus one staging row, 40 state layers.
+    conv_bytes = 10240 * 3 * 2
+    ssm_bytes = 128 * 64 * 128 * 4
+    assert setup.fixed_workspace_bytes == 2 * 5 * 40 * (conv_bytes + ssm_bytes)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
