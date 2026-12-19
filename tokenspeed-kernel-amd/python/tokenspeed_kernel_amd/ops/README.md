@@ -3729,9 +3729,11 @@ PyTorch.
   return `-1`. Unsupported inputs fall back to `torch.argmax`, including its
   NaN semantics.
 - The operator isolates scratch by device and stream and reuses it across
-  serialized calls. Graphs sharing warmed scratch must also replay serially.
-  Warm up on the capture stream to avoid scratch initialization during capture;
-  cold captures keep their allocations out of the eager cache.
+  serialized calls (`tokenspeed_kernel_amd._scratch.warmed_stream_scratch`),
+  allocated in the same registered region as the GEMMs' partials. Graphs
+  sharing warmed scratch must also replay serially. Warm up on the capture
+  stream to avoid scratch initialization during capture; cold captures keep
+  their allocations out of the eager cache.
 
 #### Algorithm
 
@@ -5018,6 +5020,8 @@ never reaches memory.
   16, up to 32, up to 192 rows) and one prefill tile.
 - The split-K workspace (FP32 partials and self-resetting arrival counters)
   is shared per device and tiling, so launches must be ordered on one stream.
+  It is allocated in the region registered for cached scratch, so it survives
+  a memory release.
 
 #### Algorithm
 

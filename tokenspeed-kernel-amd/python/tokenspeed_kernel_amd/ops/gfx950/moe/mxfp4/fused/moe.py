@@ -33,6 +33,7 @@ from typing import NamedTuple, Optional
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._scratch import device_constant
 from tokenspeed_kernel_amd._triton import triton
 from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     FnSpecs,
@@ -346,7 +347,6 @@ def _select_direct_stage2_tiles(
     return block_n, block_k
 
 
-_SITU_INTERMEDIATE_SCALES: dict[tuple[torch.device, float], torch.Tensor] = {}
 _A8W4_STAGE1_NUM_BUFFERS = 2
 _A8W4_STAGE2_NUM_WARPS = 1
 # 2..16-row route-direct batches run repeated experts once (verify routes overlap ~28%).
@@ -394,12 +394,12 @@ def _use_a8w4_combined_topk(num_tokens: int, fuse_shared_down: bool) -> bool:
 
 
 def _situ_intermediate_scale(device: torch.device, max_abs: float) -> torch.Tensor:
-    key = (device, max_abs)
-    scale = _SITU_INTERMEDIATE_SCALES.get(key)
-    if scale is None:
-        scale = torch.tensor([max_abs / 448.0], dtype=torch.float32, device=device)
-        _SITU_INTERMEDIATE_SCALES[key] = scale
-    return scale
+    """The FP8 scale ``[1]`` that maps ``max_abs`` to E4M3's largest value."""
+    return device_constant(
+        ("situ_intermediate_scale", max_abs),
+        device,
+        lambda: torch.full((1,), max_abs / 448.0, dtype=torch.float32, device=device),
+    )
 
 
 def _situ_package_prefill(
