@@ -370,6 +370,58 @@ def test_linear_attn_config_gdp_geometry():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gdp_mixer_hands_fp16_gates_in_the_qkv_dtype():
+    """FP16 activations: the BF16 decay/beta projection's gates reach the backend
+    in the q/k/v dtype, as the ReplaySSM payload and conv update require."""
+    hidden_size, heads, head_k_dim, head_v_dim, n, tokens = 64, 2, 128, 64, 3, 5
+    mixer = MistralGDPAttention(
+        hidden_size=hidden_size,
+        num_k_heads=heads,
+        num_v_heads=heads,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        conv_kernel_size=4,
+        num_householder=n,
+        decay_lower_bound=None,
+        rms_norm_eps=1e-5,
+        layer_id=0,
+        tp_rank=0,
+        tp_size=1,
+        tp_group=None,
+        reduce_results=False,
+        params_dtype=torch.float16,
+    ).to("cuda")
+    assert mixer.w_decay_beta.weight.dtype == torch.bfloat16
+    with torch.no_grad():
+        for param in mixer.parameters():
+            param.normal_(0.0, 0.05)
+    seen = {}
+
+    def forward(**kwargs):
+        seen.update(kwargs)
+        return torch.zeros(
+            tokens, heads * head_v_dim, device="cuda", dtype=torch.float16
+        )
+
+    ctx = SimpleNamespace(
+        attn_backend=SimpleNamespace(forward=forward),
+        token_to_kv_pool=None,
+        forward_mode=ForwardMode.DECODE,
+        bs=1,
+    )
+    x = torch.randn(tokens, hidden_size, device="cuda", dtype=torch.float16)
+    with torch.no_grad():
+        mixer(x, ctx)
+    assert seen["mixed_qkv"].dtype == torch.float16
+    assert seen["a"].dtype == seen["b"].dtype == torch.float16
+    with torch.no_grad():
+        expected, _ = mixer.w_decay_beta(x.bfloat16())
+    torch.testing.assert_close(
+        torch.cat([seen["a"], seen["b"]], dim=-1), expected.half(), rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("lower_bound", [None, -20.0])
 def test_fused_gdn_gating_lower_bound(lower_bound: float | None):
     """fused_gdn_gating clamps log decays to lower_bound in FP32."""

@@ -269,6 +269,10 @@ class MistralGDPAttention(nn.Module):
             else hidden_states.to(self.w_decay_beta.weight.dtype)
         )
         decay_beta, _ = self.w_decay_beta(decay_beta_in)
+        if decay_beta.dtype != mixed_qkv.dtype:
+            # The gates share the q/k/v dtype: the ReplaySSM payload (written by
+            # the conv update) holds both, and verify and commit read the same rows.
+            decay_beta = decay_beta.to(mixed_qkv.dtype)
         a, b = decay_beta.split(
             [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
         )
