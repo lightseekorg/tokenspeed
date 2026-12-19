@@ -1354,6 +1354,7 @@ def test_a_narrower_verify_pads_its_outputs_to_the_window() -> None:
             next_token_logits=logits, next_token_ids=ids, hidden_states=hidden
         ),
         NODES,
+        num_requests=1,
     )
     for row, full in (
         (logits, padded.next_token_logits),
@@ -1369,6 +1370,7 @@ def test_a_narrower_verify_pads_its_outputs_to_the_window() -> None:
                 full_vocab_topk=torch.zeros((8, 4), device="cuda"),
             ),
             NODES,
+            num_requests=1,
         )
 
 
