@@ -35,8 +35,6 @@ __all__ = [
 
 @gluon.constexpr_function
 def _score_layout(
-    BLOCK_N: gl.constexpr,
-    BLOCK_D: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     return gl.BlockedLayout([1, 8], [8, 8], [NUM_WARPS, 1], [1, 0])
@@ -68,7 +66,7 @@ def gluon_dsa_decode_topk_fp8_gfx950(
 ):
     token = gl.program_id(0)
     block_id = gl.program_id(1)
-    layout: gl.constexpr = _score_layout(BLOCK_N, BLOCK_D, gl.num_warps())
+    layout: gl.constexpr = _score_layout(gl.num_warps())
     row_layout: gl.constexpr = gl.SliceLayout(1, layout)
     dim_layout: gl.constexpr = gl.SliceLayout(0, layout)
     offsets = block_id * BLOCK_N + gl.arange(0, BLOCK_N, layout=row_layout)
@@ -164,7 +162,7 @@ def gluon_dsa_prefill_topk_fp8_gfx950(
 ):
     token = gl.program_id(0)
     block_id = gl.program_id(1)
-    layout: gl.constexpr = _score_layout(BLOCK_N, BLOCK_D, gl.num_warps())
+    layout: gl.constexpr = _score_layout(gl.num_warps())
     row_layout: gl.constexpr = gl.SliceLayout(1, layout)
     dim_layout: gl.constexpr = gl.SliceLayout(0, layout)
     offsets = block_id * BLOCK_N + gl.arange(0, BLOCK_N, layout=row_layout)

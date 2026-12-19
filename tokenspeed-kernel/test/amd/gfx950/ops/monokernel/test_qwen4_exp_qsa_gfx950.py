@@ -488,23 +488,50 @@ def _topk_scores(kind, blocks):
     return scores
 
 
-@pytest.mark.parametrize(
-    "kind",
-    ["equal", "distinct", "low-bits", "last-chunk", "one-chunk-and-ties", "chunk-ties"],
+_TOPK_KINDS = (
+    "equal",
+    "distinct",
+    "low-bits",
+    "last-chunk",
+    "one-chunk-and-ties",
+    "chunk-ties",
 )
+
+
+def _topk_cases(cases):
+    """``(topk_plan, blocks, kind)`` params of ``(topk_plan, blocks, kinds)``
+    cases, ids ``-{blocks}-{kind}``."""
+    return [
+        pytest.param(topk_plan, blocks, kind, id=f"-{blocks}-{kind}")
+        for topk_plan, blocks, kinds in cases
+        for kind in kinds
+    ]
+
+
+# Every kind at each plan's whole chunks (8, 32 and 24 chunks). The block
+# counts that end in another chunk structure (2 chunks, 2 chunks and a
+# block, 16 chunks, a partial chunk last of all or inside the last group)
+# run the kinds whose selection or ties reach the last chunk, the one
+# whose passes run past the high digits, and at 2 chunks the one whose
+# second chunk holds the lead.
+_TAIL_KINDS = ("distinct", "last-chunk", "chunk-ties")
+_TWO_CHUNK_KINDS = (*_TAIL_KINDS, "one-chunk-and-ties")
+
+
 @pytest.mark.parametrize(
-    ("topk_plan", "blocks"),
-    [
-        (TOPK_PLAN, 16384),
-        (TOPK_PLAN, 65536),
-        (TOPK_PLAN_1M, 16385),
-        (TOPK_PLAN_1M, 131072),
-        (TOPK_PLAN_1M, 260001),
-        (TOPK_PLAN_1M, 262144),
-        (TOPK_PLAN_786K, 140000),
-        (TOPK_PLAN_786K, 196608),
-    ],
-    ids=lambda value: str(value) if isinstance(value, int) else "",
+    ("topk_plan", "blocks", "kind"),
+    _topk_cases(
+        [
+            (TOPK_PLAN, 16384, _TWO_CHUNK_KINDS),
+            (TOPK_PLAN, 65536, _TOPK_KINDS),
+            (TOPK_PLAN_1M, 16385, _TWO_CHUNK_KINDS),
+            (TOPK_PLAN_1M, 131072, _TAIL_KINDS),
+            (TOPK_PLAN_1M, 260001, _TAIL_KINDS),
+            (TOPK_PLAN_1M, 262144, _TOPK_KINDS),
+            (TOPK_PLAN_786K, 140000, _TAIL_KINDS),
+            (TOPK_PLAN_786K, 196608, _TOPK_KINDS),
+        ]
+    ),
 )
 def test_topk_ties_and_digits(topk_plan, blocks, kind):
     """The selection where blocks tie within and across chunks, where one

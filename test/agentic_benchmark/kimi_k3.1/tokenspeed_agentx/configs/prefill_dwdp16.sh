@@ -51,6 +51,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 shared_l2_config=$(sed "s/@HEAD@/$AGENTX_HEAD/" "$SCRIPT_DIR/shared_l2.json")
 unset TOKENSPEED_KIMI_K3_QKV_PROJ_TP_SIZE TOKENSPEED_KIMI_K3_O_PROJ_TP_SIZE
 unset TOKENSPEED_KIMI_K3_SHARED_EXPERT_TP_SIZE
+unset TOKENSPEED_THROWAWAY_PRIMSTS TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR
 
 exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --model "$MODEL_PATH" \
@@ -67,9 +68,10 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --moe-tp-size 1 \
     --moe-backend flashinfer_cutedsl \
     --kv-cache-dtype fp8 \
-    --mamba-ssm-dtype bfloat16 \
+    --mamba-ssm-dtype float32 \
     --dsa-index-k-format mxfp4 \
     --indexer-logits-dtype bfloat16 \
+    --enable-prefill-throwaway \
     --max-model-len 1048576 \
     --disaggregation-transfer-backend mooncake \
     --disaggregation-layerwise-interval 0 \

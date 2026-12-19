@@ -24,7 +24,7 @@ MLA attention leaf using fused kernels optimized for SM100 (Blackwell) GPUs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -163,11 +163,13 @@ class TRTLLMMLAChunkedPrefillMetadata:
     max_extend_seq_len: int
     # Per-prefix-chunk arrays for non-causal cross-attention (built once per
     # iteration in _init_prefill_metadata, indexed by loop_idx in the model).
-    chunked_loop_num: int
-    chunk_kv_indices_list: list  # List[torch.Tensor], one per loop_idx
-    chunked_seq_len: torch.Tensor  # (chunked_loop_num, num_extends) int32 GPU
-    cu_chunked_seq_len: torch.Tensor  # (chunked_loop_num, num_extends+1) int32 GPU
-    max_chunk_len_per_loop: list  # List[int], one per loop_idx
+    # None when not planned (init_forward_metadata_without_prefix_loops).
+    chunked_loop_num: int | None
+    chunk_kv_indices_list: list | None  # List[torch.Tensor], one per loop_idx
+    chunked_seq_len: torch.Tensor | None  # (chunked_loop_num, num_extends) int32 GPU
+    # (chunked_loop_num, num_extends+1) int32 GPU
+    cu_chunked_seq_len: torch.Tensor | None
+    max_chunk_len_per_loop: list | None  # List[int], one per loop_idx
     # The extend rows' batch-ordered [num_extends, max_num_pages] kernel page
     # table; the DSA wrapper maps its sparse-prefill top-k through it.
     page_table: torch.Tensor | None = None
@@ -252,6 +254,53 @@ class TRTLLMMLABackend(PagedMLABackend):
         extend_with_prefix: bool,
         page_table_cpu: torch.Tensor | None,
     ):
+        self._init_prefill_lengths(
+            seq_lens=seq_lens,
+            page_table=page_table,
+            extend_prefix_lens=extend_prefix_lens,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_seq_lens=extend_seq_lens,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            extend_with_prefix=extend_with_prefix,
+            page_table_cpu=page_table_cpu,
+        )
+        # The host chunk boundaries only feed the distributed prefix-history
+        # gather (KVP), which this backend does not support: it reads every
+        # history row from its own pool, so the boundaries are not needed here.
+        (
+            chunked_loop_num,
+            chunk_kv_indices_list,
+            chunked_seq_len,
+            cu_chunked_seq_len,
+            max_chunk_len_per_loop,
+            _chunk_bounds_cpu,
+        ) = build_chunked_prefill_metadata_arrays(
+            extend_prefix_lens,
+            extend_prefix_lens_cpu,
+            page_table,
+            self.kernel_page_size,
+        )
+        self.chunked_prefill_metadata = replace(
+            self.chunked_prefill_metadata,
+            chunked_loop_num=chunked_loop_num,
+            chunk_kv_indices_list=chunk_kv_indices_list,
+            chunked_seq_len=chunked_seq_len,
+            cu_chunked_seq_len=cu_chunked_seq_len,
+            max_chunk_len_per_loop=max_chunk_len_per_loop,
+        )
+
+    def _init_prefill_lengths(
+        self,
+        *,
+        seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        extend_prefix_lens: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+        extend_seq_lens: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        extend_with_prefix: bool,
+        page_table_cpu: torch.Tensor | None,
+    ) -> None:
         del extend_with_prefix, page_table_cpu  # Unused: no ragged path or KVP gather.
         max_seq_len = self.max_context_len
         cum_seq_lens = torch.zeros(
@@ -273,22 +322,6 @@ class TRTLLMMLABackend(PagedMLABackend):
         )
         torch.cumsum(extend_seq_lens, dim=0, out=cum_extend_seq_lens[1:])
         max_extend_seq_len = extend_seq_lens_cpu.max().item()
-        # The host chunk boundaries only feed the distributed prefix-history
-        # gather (KVP), which this backend does not support: it reads every
-        # history row from its own pool, so the boundaries are not needed here.
-        (
-            chunked_loop_num,
-            chunk_kv_indices_list,
-            chunked_seq_len,
-            cu_chunked_seq_len,
-            max_chunk_len_per_loop,
-            _chunk_bounds_cpu,
-        ) = build_chunked_prefill_metadata_arrays(
-            extend_prefix_lens,
-            extend_prefix_lens_cpu,
-            page_table,
-            self.kernel_page_size,
-        )
         self.chunked_prefill_metadata = TRTLLMMLAChunkedPrefillMetadata(
             extend_prefix_lens=extend_prefix_lens,
             extend_prefix_lens_cpu=extend_prefix_lens_cpu,
@@ -296,11 +329,11 @@ class TRTLLMMLABackend(PagedMLABackend):
             extend_seq_lens_cpu=extend_seq_lens_cpu,
             cum_extend_seq_lens=cum_extend_seq_lens,
             max_extend_seq_len=max_extend_seq_len,
-            chunked_loop_num=chunked_loop_num,
-            chunk_kv_indices_list=chunk_kv_indices_list,
-            chunked_seq_len=chunked_seq_len,
-            cu_chunked_seq_len=cu_chunked_seq_len,
-            max_chunk_len_per_loop=max_chunk_len_per_loop,
+            chunked_loop_num=None,
+            chunk_kv_indices_list=None,
+            chunked_seq_len=None,
+            cu_chunked_seq_len=None,
+            max_chunk_len_per_loop=None,
             page_table=page_table,
         )
 

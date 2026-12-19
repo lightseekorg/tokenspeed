@@ -193,7 +193,7 @@ def eagle_harness_policy_select_verify(
 ) -> None:
     """A tree round's cumulative ranked scores and verify width. The scores
     of ``t = top_scores[:live rows, :verify count]`` (fp32, unit column
-    stride, at most 32 rows and 64 columns) are, bit for bit,
+    stride, at most ``max_rows()`` rows and 64 columns) are, bit for bit,
     ``torch.cumsum(t.mean(dim=0), dim=0)``, or ``torch.cumsum(t.view(-1),
     dim=0)`` for a flat round, on the contiguous ``t``. ``published`` (fp32)
     holds the previous round's, which size the verify (this round's in the
@@ -215,3 +215,12 @@ def eagle_harness_policy_select_verify(
         tree_depth,
         exec_mode,
     )
+
+
+def _select_verify_max_rows() -> int:
+    """The most live rows ``eagle_harness_policy_select_verify`` ranks, as
+    the extension declares it (``kRankMaxRows``)."""
+    return int(_module().eagle_harness_policy_select_verify_max_rows())
+
+
+eagle_harness_policy_select_verify.max_rows = _select_verify_max_rows

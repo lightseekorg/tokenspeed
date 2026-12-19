@@ -56,6 +56,7 @@ from tokenspeed.runtime.sampling.backends.flashinfer import (
 )
 from tokenspeed.runtime.sampling.backends.full_base import counts_for_sampling_rows
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
+from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
@@ -391,6 +392,9 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
 
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        raw_draft_probs = self._validate_draft_probs(
+            sampling_info.draft_probs, num_tokens_per_req
+        )
         per_request_stream = self.config.sampling_stream == "per-request"
         has_draft_candidates = num_tokens_per_req > 1
         if per_request_stream and not has_draft_candidates:
@@ -446,23 +450,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         target_probs = self._verify_softmax(
             logits, temperature=temperatures.view(-1, 1)
         )
-        if _FUSED_TOPK_TOPP_AVAILABLE:
-            # Fused replacement for the back-to-back top_k_renorm_prob +
-            # top_p_renorm_prob(is_deterministic=True) pair. Sentinel
-            # K = 1<<30 in top_ks routes per-row through the radix top-p
-            # only path.
-            target_probs = fused_topk_topp_renorm(
-                target_probs,
-                top_ks,
-                top_ps,
-                in_place_skip=False,
-            )
-        else:
-            target_probs = top_k_renorm_prob(target_probs, top_ks)
-            target_probs = top_p_renorm_prob(
-                target_probs, top_ps, is_deterministic=True
-            )
-
+        target_probs = self._filter_target_probs(logits, target_probs, top_ks, top_ps)
         target_probs = min_p_renorm_prob(target_probs, min_ps)
 
         target_probs = target_probs.reshape(bs, num_tokens_per_req, -1)
@@ -474,11 +462,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             row_offset=sampling_info.batch_row_offset,
         )
 
-        raw_draft_probs = sampling_info.draft_probs
-        use_draft_prob = raw_draft_probs is not None
-        if use_draft_prob:
-            assert raw_draft_probs is not None
-            self._validate_draft_probs(raw_draft_probs, num_tokens_per_req)
+        use_draft_prob = num_tokens_per_req > 1
         if raw_logits is not None and num_tokens_per_req > 1:
             # The verifier writes the prefix and bonus; seed the unscored tail.
             predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
@@ -490,7 +474,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             uniform_samples=coins,
             uniform_samples_for_final_sampling=coins_for_final_sampling,
             target_probs=target_probs,
-            draft_probs=raw_draft_probs if use_draft_prob else None,
+            draft_probs=raw_draft_probs,
             threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
             threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
             deterministic=True,
@@ -500,7 +484,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
                 if use_draft_prob
                 else None
             ),
-            reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
+            reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
         )
         if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
             canonical_greedy_verify(
@@ -517,7 +501,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         # TP-rank sync BEFORE _accumulate_counts so per-rank counts stay aligned.
         # For fused top-k + top-p, the results are bit-identical across ranks.
         # So we don't need to broadcast the results.
-        if not _FUSED_TOPK_TOPP_AVAILABLE:
+        if not self._uses_fused_filter(logits):
             self.broadcast_verify_outputs()
 
         # Accumulate accepted tokens into counts. accept_index is [bs, N]

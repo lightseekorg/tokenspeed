@@ -146,7 +146,6 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         # The samplers' verify outputs: every rank ends with the first rank's pack.
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=MAX_BS,

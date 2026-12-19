@@ -163,7 +163,7 @@ and the longest expected encode step.
 
 The native crates target Linux and need a C++ compiler, CMake, OpenSSL
 development headers, and Python development headers. Set `PYO3_PYTHON` to
-an interpreter with `nanobind>=2.13.0` and `tokenspeed-spdlog==1.15.1`
+an interpreter with `nanobind>=3.1.0` and `tokenspeed-spdlog==1.17.0`
 installed. The scheduler source is bundled in its crate; the grammar build
 downloads the pinned, SHA256-checked tokenspeed-xgrammar source release and needs
 network access (or `FETCHCONTENT_SOURCE_DIR_XGRAMMAR` for a local copy).
@@ -216,7 +216,7 @@ Engine wheels are released in three ways:
   fails the run unless `replace_nightly` replaces its wheels and refreshes
   their index hashes.
 * With a stable release. The **Biweekly release**
-  ([biweekly releases](../docs/guides/weekly-release.md)) bumps the engine's
+  ([biweekly releases](../docs/operations/weekly-release.md)) bumps the engine's
   base version through a version PR and publishes the engine wheels from
   `release/engine-<version>` to `lightseekorg/whl` and PyPI. TokenSpeed then
   pins `tokenspeed-engine==<version>`. A stable TokenSpeed release builds no

@@ -44,11 +44,24 @@ def test_counter_publishes_progress_on_selected_device(device):
         pytest.skip(f"{device} is unavailable")
     index = module.current_device()
     counter = StepCounter(device, index)
+    address = counter.d_ready_cache_step.data_ptr()
     assert counter.d_ready_cache_step.device == torch.device(device, index)
     assert counter.d_ready_cache_step.item() == 0
     counter.record_cache()
     module.synchronize()
     assert counter.h_ready_cache_step.item() == 1
+    assert counter.d_ready_cache_step.data_ptr() == address
+    with pytest.raises(RuntimeError, match="dummy forward"):
+        with counter.suspend_publication():
+            with counter.suspend_publication():
+                counter.record_cache()
+            counter.record_cache()
+            raise RuntimeError("dummy forward")
+    module.synchronize()
+    assert counter.h_ready_cache_step.item() == counter.d_ready_cache_step.item() == 1
+    counter.record_cache()
+    module.synchronize()
+    assert counter.h_ready_cache_step.item() == 2
     counter.d_ready_cache_step.fill_(counter.COUNT_NUM_MAX - 1)
     counter.record_cache()
     module.synchronize()
@@ -59,6 +72,7 @@ class _HostStepCounter(StepCounter):
     # Substitute only the device and pinned allocations, which need an
     # accelerator; record_cache's arithmetic and host publication are retained.
     def __init__(self):
+        self._suspended = False
         self.d_ready_cache_step = torch.tensor(0, dtype=torch.int64)
         self.h_ready_cache_step = torch.tensor(0, dtype=torch.int64)
 

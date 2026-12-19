@@ -362,14 +362,14 @@ def gluon_hyperconnection_mix_up_gfx950(
 
 
 @gluon.constexpr_function
-def _prefill_a_layout(block_m, block_k, num_warps):
+def _prefill_a_layout(block_k, num_warps):
     """16-byte lanes along K; each warp copies whole contiguous K rows."""
     lanes_k = min(64, block_k // 8)
     return gl.BlockedLayout([1, 8], [64 // lanes_k, lanes_k], [num_warps, 1], [1, 0])
 
 
 @gluon.constexpr_function
-def _prefill_b_layout(block_k, block_n, num_warps):
+def _prefill_b_layout(block_k, num_warps):
     """16-byte lanes along K of each weight row."""
     lanes_k = min(64, block_k // 8)
     return gl.BlockedLayout([8, 1], [lanes_k, 64 // lanes_k], [1, num_warps], [0, 1])
@@ -459,8 +459,8 @@ def gluon_hyperconnection_mix_up_prefill_gfx950(
     )
     dot_a: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
     dot_b: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
-    a_layout: gl.constexpr = _prefill_a_layout(BLOCK_M, BLOCK_K, NUM_WARPS)
-    b_layout: gl.constexpr = _prefill_b_layout(BLOCK_K, BLOCK_N, NUM_WARPS)
+    a_layout: gl.constexpr = _prefill_a_layout(BLOCK_K, NUM_WARPS)
+    b_layout: gl.constexpr = _prefill_b_layout(BLOCK_K, NUM_WARPS)
     smem_a = gl.allocate_shared_memory(
         act_ptr.dtype.element_ty,
         [STAGES, BLOCK_M, BLOCK_K],

@@ -1558,7 +1558,7 @@ publications of a live request and the finish-time flush (write-through only)
 are issued with
 `StoreSourceGuard::kPinnedUntilAck`: the ticket holds a `CacheBlockRef` on
 each source, so the block stays cached and unevictable — the admission planner
-cannot take it, `ClearDeviceCache` refuses, `NumNewlyReleasableLcmBlocks` does
+cannot take it, `ClearDeviceCache` refuses, `EstimateReleasableCapacity` does
 not count it — until `CompleteWriteBack` publishes the Host entry and drops the
 pin. Nothing else needs to know the copy is in flight, so the runtime copies
 on its own stream and no forward waits. A cached block is never written again

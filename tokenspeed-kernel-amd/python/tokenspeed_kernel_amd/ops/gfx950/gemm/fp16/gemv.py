@@ -251,7 +251,7 @@ def _gemv_launch_metadata(grid, kernel, args):
 
 
 @gluon.constexpr_function
-def _fma_layout(block_n: int, chunk: int, num_warps: int):
+def _fma_layout(chunk: int, num_warps: int):
     # [rows, chunk / 8, 8]: lane l holds 8 * (chunk // 512) consecutive
     # elements of each row; waves own interleaved rows.
     return gl.BlockedLayout(
@@ -269,7 +269,7 @@ def _fma_weight_offsets(
     KC: gl.constexpr,
 ):
     """Offsets and mask of chunk 0 of the tile's weight rows."""
-    L3: gl.constexpr = _fma_layout(BLOCK_N, KC, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(KC, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     rn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, LW))
     rc = gl.arange(0, KC // 8, gl.SliceLayout(0, LW))
@@ -308,7 +308,7 @@ def _fma_tile(
     BLOCK_N: gl.constexpr,
     KC: gl.constexpr,
 ):
-    L3: gl.constexpr = _fma_layout(BLOCK_N, KC, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(KC, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
     CHUNKS: gl.constexpr = (K + KC - 1) // KC
@@ -380,7 +380,7 @@ def _staged_tile(
     CHUNK: gl.constexpr = _STAGED_CHUNK
     CHUNKS: gl.constexpr = (K + CHUNK - 1) // CHUNK
     XCHUNKS: gl.constexpr = _next_power_of_2(CHUNKS)
-    L3: gl.constexpr = _fma_layout(BLOCK_N, CHUNK, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(CHUNK, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
     # The first STAGES chunks of the weight rows, one commit group each.

@@ -131,6 +131,7 @@ struct Target {
 struct Landed {
     bootstrap_token: Option<i32>,
     spec_candidate_ids: Option<Vec<i32>>,
+    draft_bootstrap: Option<bytes::Bytes>,
     bootstrap_logprob: Option<f64>,
     bootstrap_topk_row: Option<Vec<u8>>,
 }
@@ -182,6 +183,10 @@ struct State {
     /// When this rank last published a room's manifest: its admission queue
     /// moved. A room waiting for admission waits on while it does.
     admitted_at: Option<Instant>,
+    /// When one of the room's Prefill ranks last reported that it still
+    /// works toward the room's KV (`wire::prefill_progress_frames`): the
+    /// waits for the Prefill node restart there.
+    prefill_progress_at: HashMap<u64, Instant>,
     cancellations: HashMap<u64, Cancellation>,
     retiring: HashMap<u64, Retiring>,
     /// Bootstrap address -> the rooms reading from it.
@@ -224,6 +229,31 @@ impl State {
                     .get(&room)
                     .is_some_and(|notices| expected.is_subset(notices))
             })
+    }
+
+    /// Prefill rank `rank` still works toward `rooms`' KV: restart the waits
+    /// for it. Only a room's own Prefill ranks count, and only for a room
+    /// the loop still tracks.
+    fn note_prefill_progress(&mut self, rank: i64, rooms: &[u64], now: Instant) {
+        for &room in rooms {
+            if self.tracked.contains(&room)
+                && !self.cancellations.contains_key(&room)
+                && self
+                    .expected
+                    .get(&room)
+                    .is_some_and(|expected| expected.contains(&rank))
+            {
+                self.prefill_progress_at.insert(room, now);
+            }
+        }
+    }
+
+    /// When a wait for the Prefill node on `room` that began at `since`
+    /// last restarted: at the room's latest progress report, if later.
+    fn prefill_wait_start(&self, room: u64, since: Instant) -> Instant {
+        self.prefill_progress_at
+            .get(&room)
+            .map_or(since, |&at| at.max(since))
     }
 
     /// Apply one Prefill rank's report.
@@ -283,7 +313,12 @@ impl State {
                     pending.bootstrap_token.get_or_insert(token);
                 }
                 if let Some(ids) = message.spec_candidate_ids {
-                    pending.spec_candidate_ids.get_or_insert(ids);
+                    if pending.spec_candidate_ids.is_none()
+                        || (pending.draft_bootstrap.is_none() && message.draft_bootstrap.is_some())
+                    {
+                        pending.spec_candidate_ids = Some(ids);
+                        pending.draft_bootstrap = message.draft_bootstrap;
+                    }
                 }
                 if let Some(logprob) = message.bootstrap_logprob {
                     pending.bootstrap_logprob.get_or_insert(logprob);
@@ -465,6 +500,7 @@ impl State {
         self.attached_caches.remove(&room);
         self.admissions.remove(&room);
         self.waiting_since.remove(&room);
+        self.prefill_progress_at.remove(&room);
         self.announced.remove(&room);
         self.notices.remove(&room);
         if let Some(rooms) = self.addr_rooms.get_mut(addr) {
@@ -1345,12 +1381,73 @@ pub struct DecodePeer {
     active_rooms: HashMap<u64, String>,
     timeout_logged: bool,
     drain_logged_at: Option<Instant>,
+    /// When the scheduling loop last reported its rooms waiting for
+    /// admission to their Prefill ranks ([`DecodePeer::report_waiting`]).
+    waiting_reported_at: Option<Instant>,
 }
 
 impl DecodePeer {
+    /// Tell each room's Prefill ranks, at most every
+    /// [`crate::PROGRESS_REPORT_INTERVAL`], that this rank still holds the
+    /// rooms connected to them whose destination it has not allocated yet:
+    /// their requests wait in this node's admission queue, and the Prefill
+    /// ranks' bootstrap clocks restart at the report. A room announced to a
+    /// deferring Prefill node is reported only once its notices arrived:
+    /// before that the Prefill node waits for nothing from here. The report
+    /// goes out from the scheduling loop, so it stops when the loop does.
+    fn report_waiting(&mut self, now: Instant) {
+        if self
+            .waiting_reported_at
+            .is_some_and(|at| now - at < crate::PROGRESS_REPORT_INTERVAL)
+        {
+            return;
+        }
+        self.waiting_reported_at = Some(now);
+        let mut reports: BTreeMap<(String, u16, String), Vec<u64>> = BTreeMap::new();
+        {
+            let state = self.shared.state();
+            for rid in &self.order {
+                let receiver = &self.receivers[rid];
+                let room = receiver.room;
+                if receiver.concluded.is_some()
+                    || state.rooms.get(room) != Some(TransferPoll::Bootstrapped)
+                    || state.cancellations.contains_key(&room)
+                    || state.awaiting_notice(room)
+                {
+                    continue;
+                }
+                let (Some(targets), Some(cache_id)) =
+                    (state.targets.get(&room), state.attached_caches.get(&room))
+                else {
+                    continue;
+                };
+                for target in targets.iter() {
+                    reports
+                        .entry((target.host.clone(), target.port, cache_id.clone()))
+                        .or_default()
+                        .push(room);
+                }
+            }
+        }
+        for ((host, port, cache_id), rooms) in reports {
+            for rooms in rooms.chunks(wire::MAX_REPORT_ROOMS) {
+                // A full queue drops this report; the next one repeats it.
+                let _ = self.shared.transport.sockets.send_coalesced(
+                    &host,
+                    port,
+                    wire::decode_waiting_frames(&cache_id, rooms),
+                );
+            }
+        }
+    }
+
     /// Start the transfer engine, register the cache, open the status
     /// socket and start the threads.
     pub fn start(config: DecodeConfig) -> Result<(Self, DecodeOutbox), StartError> {
+        crate::warn_if_shorter_than_reports(
+            "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT",
+            config.waiting_timeout,
+        );
         let cancel_ack_timeout = config
             .retirement_timeout
             .unwrap_or(DEFAULT_CANCEL_ACK_TIMEOUT);
@@ -1406,6 +1503,12 @@ impl DecodePeer {
                                 Err(error) => tracing::error!(%error, "rejecting a malformed cancellation acknowledgment"),
                             }
                         }
+                        Ok(frames) if wire::is_prefill_progress(&frames) => {
+                            match wire::prefill_progress(&frames) {
+                                Ok((rank, rooms)) => shared.state().note_prefill_progress(rank, &rooms, Instant::now()),
+                                Err(error) => tracing::error!(%error, "rejecting a malformed Prefill progress report"),
+                            }
+                        }
                         Ok(frames) => match StatusMessage::from_frames(&frames) {
                             Ok(message) => {
                                 tracing::debug!(room = message.room, status = ?message.status, "status");
@@ -1448,6 +1551,7 @@ impl DecodePeer {
                 active_rooms: HashMap::new(),
                 timeout_logged: false,
                 drain_logged_at: None,
+                waiting_reported_at: None,
             },
             outbox,
         ))
@@ -1636,16 +1740,16 @@ impl TransferPeer for DecodePeer {
                 if !awaiting_notice && state.announced.contains(&receiver.room) {
                     receiver.noticed.get_or_insert(now);
                 }
-                // Once its notices arrived, and from registration under early
-                // allocation, a room waits for this node's own admission,
+                // Until its notices arrive, an announced room waits for the
+                // Prefill node's queue and computation, restarted by its
+                // progress reports. After them, and from registration under
+                // early allocation, it waits for this node's own admission,
                 // restarted whenever this rank admits another room.
-                let admission_since = {
+                let admission_since = if awaiting_notice {
+                    state.prefill_wait_start(receiver.room, receiver.started)
+                } else {
                     let since = receiver.noticed.unwrap_or(receiver.started);
-                    if awaiting_notice {
-                        since
-                    } else {
-                        state.admitted_at.map_or(since, |at| at.max(since))
-                    }
+                    state.admitted_at.map_or(since, |at| at.max(since))
                 };
                 let poll = match receiver.concluded {
                     Some(TransferPoll::Success)
@@ -1677,19 +1781,23 @@ impl TransferPeer for DecodePeer {
                             TransferPoll::Failed
                         }
                         TransferPoll::WaitingForInput => {
+                            // The Prefill node's queue, computation and
+                            // transfer: restarted by its progress reports,
+                            // which stop once the transfer starts.
                             let waited = state
                                 .waiting_since
                                 .get(&receiver.room)
-                                .map(|since| now - *since);
+                                .map(|&since| now - state.prefill_wait_start(receiver.room, since));
                             match waited {
                                 Some(waited) if waited >= self.waiting_timeout => {
                                     if !self.timeout_logged {
                                         self.timeout_logged = true;
                                         tracing::warn!(
                                             "Some requests never received their KV after \
-                                             bootstrapping. Raise \
-                                             TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT if a \
-                                             longer TTFT is acceptable."
+                                             bootstrapping, and their Prefill ranks stopped \
+                                             reporting progress on them. \
+                                             TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT bounds \
+                                             that silence and the transfer itself."
                                         );
                                     }
                                     state.rooms.record_failure(
@@ -1858,6 +1966,7 @@ impl TransferPeer for DecodePeer {
                     bootstrap_logprob: landed.bootstrap_logprob,
                     bootstrap_topk_row: landed.bootstrap_topk_row,
                     spec_candidate_ids: landed.spec_candidate_ids,
+                    draft_bootstrap: landed.draft_bootstrap,
                     request_pool_index,
                     kv_ready_at,
                 }));
@@ -1880,6 +1989,7 @@ impl TransferPeer for DecodePeer {
                 .transport
                 .report_retirement_stall("pd_receive", &stalled);
         }
+        self.report_waiting(now);
         Ok(events)
     }
 
@@ -1931,6 +2041,7 @@ mod tests {
             cached_tokens: 0,
             bootstrap_logprob: None,
             bootstrap_topk_row: None,
+            draft_bootstrap: None,
         }
     }
 
@@ -2012,6 +2123,22 @@ mod tests {
         state.apply(success(1, 1, -1));
         assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
         assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+    }
+
+    #[test]
+    fn a_later_rank_can_supply_the_proposals_with_their_probabilities() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        let mut first = success(1, 0, 7);
+        first.spec_candidate_ids = Some(vec![7, 8]);
+        state.apply(first);
+        let mut last = success(1, 1, 7);
+        last.spec_candidate_ids = Some(vec![7, 9]);
+        last.draft_bootstrap = Some(bytes::Bytes::from_static(&[0; 41]));
+        state.apply(last.clone());
+        let landed = &state.landed[&1];
+        assert_eq!(landed.spec_candidate_ids, last.spec_candidate_ids);
+        assert_eq!(landed.draft_bootstrap, last.draft_bootstrap);
     }
 
     #[test]

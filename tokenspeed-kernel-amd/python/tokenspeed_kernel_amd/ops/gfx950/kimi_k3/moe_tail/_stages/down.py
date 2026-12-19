@@ -168,7 +168,6 @@ def stage_down(
     w2,
     w2s,
     workspace,
-    red,
     route,
     experts,
     kof,

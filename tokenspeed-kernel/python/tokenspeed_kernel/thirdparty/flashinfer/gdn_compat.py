@@ -33,7 +33,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Literal
 
-_VERSION = "0.7.7"
+_VERSION = "0.7.8"
 # SHA256 of the official PyPI wheel sources. Update with ABI review and GPU
 # validation; a version string alone does not identify locally patched code.
 _SOURCES = {
@@ -50,7 +50,7 @@ _SOURCES = {
 }
 # The other modules whose code gdn_pdl copies.
 _PDL_SOURCES = {
-    "gdn_decode": "bc479cb63214c574d6b22fe8897f0da19a8fc0117db1587f2b6f50f7b3f36d6d",
+    "gdn_decode": "04a9f0c831ac61e6aa3d2d91c8208688e4e1fec5312ef4508442822a063b88c5",
     "gdn_kernels.gdn_decode_mtp": "a4961632a76eb36917f81b352becef8b5fd441c8f61ee9bf54b3acb1b7699139",
     "gdn_kernels.gdn_decode_bf16_state": "81b2ce5e19433ccb697a648ab216a488ed70b541e2d4851600417e8e7d08c3df",
     "gdn_kernels.gdn_decode_pretranspose": "3c6fd4497b649302172414eb8eb36db32b76b2a851f5c76438f8bdd6208933b6",

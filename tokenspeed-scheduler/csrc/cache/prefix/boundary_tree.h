@@ -22,17 +22,21 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <unordered_set>
+#include <vector>
 
 #include "cache/core/cache_types.h"
 #include "cache/core/fixed_slot_resource.h"
@@ -116,12 +120,13 @@ public:
     struct RouteSummary {
         std::vector<GroupRouteSummary> groups;
         std::int32_t boundary_tokens{0};
-        bool full_chain{false};
-        bool history_on_host_or_disk{false};
-        bool endpoint_ram{false};
-        bool endpoint_disk{false};
-        bool ram_route{false};
-        bool disk_route{false};
+        // Pack the route flags so the segment iterator fits without growing every node.
+        bool full_chain : 1 {false};
+        bool history_on_host_or_disk : 1 {false};
+        bool endpoint_ram : 1 {false};
+        bool endpoint_disk : 1 {false};
+        bool ram_route : 1 {false};
+        bool disk_route : 1 {false};
         std::size_t ram_children{0};
         std::size_t disk_children{0};
 
@@ -134,8 +139,54 @@ public:
 
     class Hold;
 
+    struct Node;
+    // All cached groups are prefix-closed. Without a reclaim, the first
+    // block of a boundary in eviction order decides its entire subtree.
+    // The rank fields common to all such blocks drop out of evictionKey.
+    struct DeviceRank {
+        std::uint64_t last_access_epoch{0};
+        std::int32_t position_rank{0};
+        std::uint32_t group_id{0};
+        std::int32_t lcm_block_id{0};
+        std::int32_t slot_index{0};
+
+        auto operator<=>(const DeviceRank&) const noexcept = default;
+    };
+    struct DeviceMember {
+        const CacheBlockRef* block;
+        const std::uint64_t* epoch;
+        std::int32_t position_rank;
+        std::uint32_t group_id;
+        std::int32_t page_offset;
+
+        DeviceRank Rank() const noexcept {
+            const auto location = (*block)->Location();
+            return DeviceRank{
+                .last_access_epoch = *epoch,
+                .position_rank = position_rank,
+                .group_id = group_id,
+                .lcm_block_id = location.lcm_block_id,
+                .slot_index = location.slot_index,
+            };
+        }
+    };
+    // Keep the blocking reference with the rank so skipping a pinned root
+    // needs neither a separate allocation nor a lookup through the node.
+    struct DeviceSegment {
+        const Node* node;
+        const CacheBlockRef* pinned_block{nullptr};
+        std::pmr::vector<DeviceMember> members;
+
+        const CacheBlockRef* LivePin() const noexcept {
+            return pinned_block && !pinned_block->unique() ? pinned_block : nullptr;
+        }
+    };
+    using DeviceOrder = std::pmr::map<DeviceRank, DeviceSegment>;
+
     struct Node {
-        Node(const ContentHash& hash, BoundaryTree& tree) : hash{hash}, tree_{&tree} {}
+        Node(const ContentHash& hash, BoundaryTree& tree) : hash{hash}, tree_{&tree} {
+            if (tree.device_ranking_) device_segment_ = tree.device_ranking_->order.end();
+        }
 
         // Some group indexes this hash on the Device tier.
         bool OnDevice() const noexcept { return entries_[kDevice] > 0; }
@@ -201,6 +252,59 @@ public:
         std::int32_t PendingHostStores() const noexcept { return pending_stores_; }
         std::int32_t PendingCheckpointStores() const noexcept { return pending_checkpoint_stores_; }
 
+        std::span<const DeviceMember> DeviceMembers() const noexcept {
+            if (!tree_->device_ranking_ || device_segment_ == tree_->device_ranking_->order.end()) return {};
+            return device_segment_->second.members;
+        }
+
+        // A ranked index entry owns its membership. It borrows the entry's
+        // block and epoch until that entry detaches, before its hold is dropped.
+        void AttachDeviceMember(DeviceMember member) {
+            auto& ranking = *tree_->device_ranking_;
+            if (device_segment_ == ranking.order.end()) {
+                DeviceSegment segment{.node = this, .members = std::pmr::vector<DeviceMember>{&ranking.memory}};
+                segment.members.reserve(static_cast<std::size_t>(tree_->config_.closed_blocks_per_page));
+                segment.members.push_back(member);
+                auto [it, inserted] = ranking.order.emplace(member.Rank(), std::move(segment));
+                FatalCheck(inserted, "a Device block ranks only one boundary");
+                device_segment_ = it;
+                return;
+            }
+            auto& members = device_segment_->second.members;
+            const auto key = [](const DeviceMember& m) { return std::pair{m.group_id, m.page_offset}; };
+            members.insert(std::ranges::lower_bound(members, key(member), {}, key), member);
+            if (member.Rank() < device_segment_->first) rekeyDeviceSegment();
+        }
+
+        void DetachDeviceMember(const CacheBlockRef& block) noexcept {
+            tree_->forgetDevicePins(this);
+            auto& members = device_segment_->second.members;
+            auto member = std::ranges::find(members, &block, &DeviceMember::block);
+            FatalCheck(member != members.end(), "a registered Device block has a boundary member");
+            const bool was_first = member->Rank() == device_segment_->first;
+            members.erase(member);
+            if (members.empty()) {
+                auto& ranking = *tree_->device_ranking_;
+                if (ranking.hint == device_segment_) ranking.hint = ranking.order.end();
+                ranking.order.erase(device_segment_);
+                device_segment_ = ranking.order.end();
+            } else if (was_first) {
+                rekeyDeviceSegment();
+            }
+        }
+
+        // A non-leading member touched past the current minimum cannot
+        // change it. Relocation keeps the epoch, so a moving leader always
+        // reaches the full check, as do ties and demotions.
+        void OnDeviceMemberChange(std::uint64_t epoch, CacheBlockLocation location) noexcept {
+            const DeviceRank& first = device_segment_->first;
+            if (epoch > first.last_access_epoch &&
+                (location.lcm_block_id != first.lcm_block_id || location.slot_index != first.slot_index)) {
+                return;
+            }
+            rekeyDeviceSegment();
+        }
+
         // The node's key in the tree's index, fixed for its lifetime.
         const ContentHash hash;
         // Null for page 0, and for a node started without a known parent until
@@ -245,6 +349,32 @@ public:
         friend class BoundaryTree;
         friend class Hold;
 
+        void rekeyDeviceSegment() noexcept {
+            const auto& members = device_segment_->second.members;
+            // Compare the epoch and position before loading the physical
+            // locations. Usually only the winning member needs that lookup.
+            const DeviceMember* first = &members.front();
+            for (const auto& member : std::span{members}.subspan(1)) {
+                if (*member.epoch > *first->epoch) continue;
+                if (*member.epoch < *first->epoch || member.position_rank < first->position_rank ||
+                    (member.position_rank == first->position_rank && member.Rank() < first->Rank())) {
+                    first = &member;
+                }
+            }
+            const auto rank = first->Rank();
+            if (rank == device_segment_->first) return;
+            auto& order = tree_->device_ranking_->order;
+            auto& hint = tree_->device_ranking_->hint;
+            if (hint == device_segment_) hint = order.end();
+            auto handle = order.extract(device_segment_);
+            handle.key() = rank;
+            hint = order.insert(hint, std::move(handle));
+            FatalCheck(hint->second.node == this, "a Device boundary has a unique eviction rank");
+            device_segment_ = hint;
+        }
+
+        DeviceOrder::iterator device_segment_;
+
         // What holds the node, written only through its holds: index entries
         // by tier, and those of State and of prefix-closed groups among them;
         // prefix-closed blocks indexed on both tiers; eviction write-backs, and
@@ -261,6 +391,49 @@ public:
         bool locally_dead_or_gap_{false};
         BoundaryTree* tree_;
     };
+
+    void EnableDeviceSegmentRanking(bool reuse_device_pins) {
+        _assert(node_storage_.empty(), "Device ranking starts before publication");
+        _assert(config_.closed_blocks_per_page > 0, "a ranked Device page needs prefix-closed blocks");
+        device_ranking_.emplace(reuse_device_pins);
+    }
+    bool RanksDeviceSegments() const noexcept { return device_ranking_.has_value(); }
+    const DeviceOrder& RankedDeviceSegments() const noexcept {
+        if (device_ranking_) return device_ranking_->order;
+        static const DeviceOrder empty;
+        return empty;
+    }
+    bool ReusesDevicePins() const noexcept { return device_ranking_ && device_ranking_->reuse_pins; }
+
+    // Borrow one index entry per blocked subtree. Its external owners can
+    // change between admissions, so check the live reference on every hit.
+    const CacheBlockRef* DeviceSubtreePin(const Node* node) const {
+        if (!node || !device_ranking_ || node->device_segment_ == device_ranking_->order.end()) return nullptr;
+        return node->device_segment_->second.LivePin();
+    }
+    bool IsDeviceSubtreePinned(const Node* node) const { return DeviceSubtreePin(node) != nullptr; }
+
+    struct DevicePin {
+        const Node* node;
+        const CacheBlockRef* block;
+    };
+
+    void RememberDevicePin(DevicePin pin) {
+        if (!ReusesDevicePins()) return;
+        // A sibling's release or removal can leave a live pin below an
+        // expired or missing ancestor. Walk past the initial live entries.
+        bool updated = false;
+        for (const Node* node = pin.node; node && node->device_segment_ != device_ranking_->order.end();
+             node = node->parent) {
+            auto& segment = node->device_segment_->second;
+            if (segment.LivePin()) {
+                if (updated) break;
+                continue;
+            }
+            segment.pinned_block = pin.block;
+            updated = true;
+        }
+    }
 
     // One holder's claim on one node: while it lives the node stays, and what
     // it stands for -- an index entry, an eviction write-back on its way to the
@@ -1019,7 +1192,30 @@ private:
         }
     }
 
+    // Every path to a borrowed pin is contiguous, even after the pin is
+    // released. On detach, clear ancestors up to the first unmarked node
+    // before the path breaks or the index entry goes away.
+    void forgetDevicePins(const Node* node) noexcept {
+        while (node && node->device_segment_ != device_ranking_->order.end() &&
+               node->device_segment_->second.pinned_block) {
+            node->device_segment_->second.pinned_block = nullptr;
+            node = node->parent;
+        }
+    }
+
     Config config_;
+    // One control-thread pool per ranked tree. Each segment reserves the
+    // configured page width, so nodes and member arrays reuse two size classes.
+    // The order and all its segments must die before the backing resource.
+    struct DeviceRanking {
+        explicit DeviceRanking(bool reuse_device_pins) : reuse_pins{reuse_device_pins} {}
+        const bool reuse_pins;
+        std::pmr::unsynchronized_pool_resource memory;
+        DeviceOrder order{&memory};
+        // A hit refreshes consecutive boundaries in the same access epoch.
+        DeviceOrder::iterator hint{order.end()};
+    };
+    std::optional<DeviceRanking> device_ranking_;
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
     bool invalidating_disk_entries_{false};

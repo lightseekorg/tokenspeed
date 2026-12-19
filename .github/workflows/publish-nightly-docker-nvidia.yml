@@ -65,6 +65,8 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile.nvidia
+          target: source
+          build-args: TOKENSPEED_REF=${{ github.sha }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           no-cache: true

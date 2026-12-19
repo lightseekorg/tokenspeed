@@ -440,6 +440,12 @@ been queued on the producer stream. Splitting a layer's DSA index-cache write
 into kernel-sized chunks does not add producer steps: only the final chunk
 publishes cache readiness.
 
+The layerwise device counter lives in the CPU-backed cache transfer region.
+It advances in place so sleep and wake preserve its address and value. The
+host keeps polling the same pinned word. During online graph recapture and
+forward reload the counter stays attached for attention routing, but dummy
+forwards publish no progress because the host has armed no transfers.
+
 Common MoE weight processing reserves persistent DeepEP communication
 storage, before attention/cache construction profiles available memory. The
 kernel package owns allocation and compatible reuse. Every DeepEP backend
@@ -779,7 +785,7 @@ those collections, and any automatic one during a decode capture, walk only
 what the captures created; an enforce-eager boot runs none of this.
 `--enable-cudagraph-gc` keeps the heap unfrozen.
 
-### Profiling the issuing thread
+### Issuing-thread profiling
 
 Profiling must include the forward thread that issues device work. Batch and
 request annotations describe the immutable submitted work, not its later
@@ -972,8 +978,9 @@ flight, and satisfying it meant draining the whole queue — under PP,
 emptying the chunk pipeline every time a prompt finished prefill. The
 dependency was real. The right fix was upstream, not a drain.
 
-A Prefill result's completion fence covers target KV, drafter KV, and the
-bootstrap candidates (`next_input_ids`). Once that result commits, `EventLoop`
+A Prefill result's completion fence covers target KV, drafter KV, bootstrap
+candidates (`next_input_ids`), and any sampled draft probabilities. Once
+that result commits, `EventLoop`
 publishes `plan.remote_decode` directly on the control thread through the
 transfer peer, off the forward FIFO (and a plan carrying only `remote_decode`
 does not enter the data plane). Decode receives still wait for destination
@@ -1102,7 +1109,7 @@ Plugin discovery and creation happen outside the loop. The metrics adapter
 (`ts-metrics`) sends every value change and re-sends an unchanged gauge at
 most once a second; this policy belongs to the adapter, not the scheduler
 loop or individual plugins. See
-[metric output plugins](../metrics-plugins.md) for event semantics,
+[metric output plugins](../guides/metrics-plugins.md) for event semantics,
 registration, and output lifecycle contracts.
 
 Every P/D request owns monotonic first-occurrence lifecycle timestamps on every
@@ -1735,7 +1742,7 @@ The special cases, one sentence each, with where the code is:
   owner refuses a rank whose cache geometry or deployment identity differs
   from the first rank's (`Owner::hello` in
   `ts-control/src/shared_l2/owner.rs`); the
-  [server configuration](../configuration/server.md#shared-l2-pool) has the
+  [server configuration](../configuration/cache-tiers.md#shared-l2-pool) has the
   operator's list.
 * *A hit the proxy Host tier has no room for.* It is a fatal check and not
   a miss: the tier holds at most what the pool pins and is sized past the
@@ -1743,7 +1750,7 @@ The special cases, one sentence each, with where the code is:
 
 Known limit: nothing guards a rank process that was frozen for longer than
 the owner's client timeout; the
-[server configuration](../configuration/server.md#shared-l2-pool) says what
+[server configuration](../configuration/cache-tiers.md#shared-l2-pool) says what
 it can read and write after it resumes, and what an operator does about it.
 
 Without a pool the loop makes none of these calls.
@@ -1998,13 +2005,29 @@ A late announcement receives the pages-held notice immediately. On the decode
 side the waiting timeout runs from registration to the notice, restarted at
 the notice. A request that fails on the prefill side tells its announcing
 ranks as well as those that pre-allocated.
+The timeouts that wait on the other node bound its silence, not its queue,
+under either policy. Each peer's `poll`, from its scheduling loop and at most
+once a second (`PROGRESS_REPORT_INTERVAL`), reports the rooms it still works
+toward to the ranks that wait on them, one message per endpoint naming every
+room: a decode rank sends `["DecodeWaiting", cache, room...]` for its
+connected rooms whose manifest has not gone out (an announced room only once
+noticed), and a prefill rank sends `["PrefillProgress", rank, room...]` for
+its rooms whose remote decode has not gone out, leaving out a deferring
+rank's rooms past the pages-held mark. A prefill rank restarts a tracked
+room's bootstrap clock, or an unclaimed room's clock, at each report, and
+answers a room it already failed with `Failed`; a decode rank restarts the
+wait for the notice and the wait for the KV at each report from one of the
+room's own prefill ranks. Because the reports come from the loops, a loop
+that stops (a hung forward, a dead process) stops them, and the wait fails a
+timeout later. The decode's wait for its own admission and the transfer
+itself stay bounded from their start.
 A peer keeps state only
 for the rooms of requests the loop tracks (a sleep waits for those alone),
 with one exception on the prefill side: a room the decode node pre-allocated
 for before its request registered here, or one this rank failed first (an
 EPD embedding timeout), waits unclaimed; one still unclaimed after the
-bootstrap timeout is dropped, and the decode ranks that pre-allocated for it
-are told it failed.
+bootstrap timeout, with no waiting report from its decode rank meanwhile, is
+dropped, and the decode ranks that pre-allocated for it are told it failed.
 
 Each Decode receiver counts one success per expected Prefill rank. Replays
 from that rank cannot change pending metadata or replace a completed result

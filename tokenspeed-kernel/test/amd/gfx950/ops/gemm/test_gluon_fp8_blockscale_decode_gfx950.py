@@ -26,7 +26,12 @@ import importlib
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    is_cdna4,
+    recorded_triton_launches,
+)
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -35,7 +40,6 @@ from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.ops.quantization.triton import _fp8_token_group_quantize_kernel
 from tokenspeed_kernel.workspace import capture_session, zeroed_state
-from torch.profiler import ProfilerActivity, profile
 
 decode = importlib.import_module(
     "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode"
@@ -275,10 +279,8 @@ def test_mm_passes_bf16_activations_to_the_decode_kernel(m, n, k, quantizes_in_k
         )
 
     run()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as launched:
         actual = run()
-        torch.cuda.synchronize()
-    launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     assert actual is out
     assert any("gluon_mm_fp8_blockscale_decode_gfx950" in name for name in launched)
     # Shapes the kernel quantizes itself launch no standalone quantizer.

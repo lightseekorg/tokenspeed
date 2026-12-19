@@ -212,7 +212,7 @@ def _use_coalesced_store(block_m: int, block_n: int, num_warps: int):
 
 
 @gluon.constexpr_function
-def _coalesced_store_layout(block_m: int, block_n: int, num_warps: int):
+def _coalesced_store_layout(block_n: int, num_warps: int):
     lanes_n = min(block_n // 8, 64)
     return gl.BlockedLayout([1, 8], [64 // lanes_n, lanes_n], [num_warps, 1], [1, 0])
 
@@ -307,6 +307,52 @@ def _mfma_lds_shared_layout_b(dot_layout_b, block_n: int, block_k: int, dtype):
     if layout is not None:
         return layout
     return _mfma_lds_manual_shared_layout_b(block_n, block_k)
+
+
+@gluon.constexpr_function
+def _mfma_lds_operand_layout(dot_layout, shape, dtype):
+    """Padded LDS layout of a K-contiguous 16-bit MFMA operand tile, ``[BM, BK]``
+    for A or ``[BK, BN]`` for B: the CDNA4 built-in with its row order, which
+    keeps the 16 rows one ``ds_read_b128`` serves on distinct banks. Shapes
+    without one keep rows in order (``_mfma_lds_manual_shared_layout_*``).
+    Fill it with ``_mfma_lds_copy_layout`` copies."""
+    layout = gl.amd.cdna4.compute_efficient_padded_shared_layout(
+        dot_layout, shape, dtype, is_k_contig=True
+    )
+    if layout is not None:
+        return layout
+    if dot_layout.operand_index == 0:
+        return _mfma_lds_manual_shared_layout_a(shape[0], shape[1])
+    return _mfma_lds_manual_shared_layout_b(shape[1], shape[0])
+
+
+@gluon.constexpr_function
+def _mfma_lds_copy_layout(smem_layout, num_warps: int):
+    """Layout of the direct-to-LDS copies that fill a 16-bit tile in the
+    padded ``smem_layout``, 8 elements (16 bytes) a lane.
+
+    Lanes and then waves follow the layout's offset order, so every wave
+    writes one contiguous 1 KB run, as ``buffer_load_to_shared`` requires;
+    the remaining offset bits become registers. Waves beyond the tile repeat
+    the first waves' copies.
+    """
+    bases = [list(b) for b in smem_layout.offset_bases]
+    warp_bits = num_warps.bit_length() - 1
+    assert num_warps == 1 << warp_bits
+    # 8 elements a lane (3 bits), 64 lanes (6 bits).
+    lane_end = 9
+    assert len(bases) >= lane_end, "tile smaller than one wave's copy"
+    interval = min(i for i, _ in smem_layout.interval_padding_pairs)
+    assert interval >= 512, "padding inside one wave's copy"
+    warp_end = min(lane_end + warp_bits, len(bases))
+    broadcast = [[0] * len(bases[0])] * (lane_end + warp_bits - warp_end)
+    return gl.DistributedLinearLayout(
+        reg_bases=bases[:3] + bases[warp_end:],
+        lane_bases=bases[3:lane_end],
+        warp_bases=bases[lane_end:warp_end] + broadcast,
+        block_bases=[],
+        shape=list(smem_layout.shape),
+    )
 
 
 @gluon.jit(launch_metadata=_dense16_bmm_launch_metadata)
@@ -765,9 +811,6 @@ def gluon_mm_a16w16_medium_gfx950(
             BLOCK_M == 16 and BLOCK_N == 16 and NUM_BUFFERS == 2,
             "1024-depth tiled MFMA GEMM fits LDS only as 16x16x1024 with two buffers",
         )
-    gLoadLayoutA: gl.constexpr = _mfma_lds_gload_layout_a(BLOCK_M, BLOCK_K, NUM_WARPS)
-    gLoadLayoutB: gl.constexpr = _mfma_lds_gload_layout_b(BLOCK_N, BLOCK_K, NUM_WARPS)
-
     mfmaLayout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 32],
@@ -780,12 +823,14 @@ def gluon_mm_a16w16_medium_gfx950(
     dotOpLayoutB: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=mfmaLayout, k_width=8
     )
-    sharedLayoutA: gl.constexpr = _mfma_lds_shared_layout_a(
-        dotOpLayoutA, BLOCK_M, BLOCK_K, a_ptr.dtype.element_ty
+    sharedLayoutA: gl.constexpr = _mfma_lds_operand_layout(
+        dotOpLayoutA, [BLOCK_M, BLOCK_K], a_ptr.dtype.element_ty
     )
-    sharedLayoutB: gl.constexpr = _mfma_lds_shared_layout_b(
-        dotOpLayoutB, BLOCK_N, BLOCK_K, b_ptr.dtype.element_ty
+    sharedLayoutB: gl.constexpr = _mfma_lds_operand_layout(
+        dotOpLayoutB, [BLOCK_K, BLOCK_N], b_ptr.dtype.element_ty
     )
+    gLoadLayoutA: gl.constexpr = _mfma_lds_copy_layout(sharedLayoutA, NUM_WARPS)
+    gLoadLayoutB: gl.constexpr = _mfma_lds_copy_layout(sharedLayoutB, NUM_WARPS)
 
     smemA = gl.allocate_shared_memory(
         a_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_M, BLOCK_K], sharedLayoutA
@@ -1303,9 +1348,7 @@ def gluon_mm_a16w16_medium_gfx950(
         )
     if QUANT_OUT:
         gl.static_assert(BLOCK_N % 32 == 0, "quantized output needs BLOCK_N % 32")
-        quant_layout: gl.constexpr = _coalesced_store_layout(
-            BLOCK_M, BLOCK_N, NUM_WARPS
-        )
+        quant_layout: gl.constexpr = _coalesced_store_layout(BLOCK_N, NUM_WARPS)
         values = gl.convert_layout(
             acc_store.to(gl.bfloat16).to(gl.float32), layout=quant_layout
         )
@@ -1349,7 +1392,7 @@ def gluon_mm_a16w16_medium_gfx950(
     if _use_coalesced_store(BLOCK_M, BLOCK_N, NUM_WARPS):
         # Rows of 8 contiguous outputs per lane store 16 bytes at a time; the
         # MFMA layout would scatter 4-element column pieces instead.
-        storeLayout: gl.constexpr = _coalesced_store_layout(BLOCK_M, BLOCK_N, NUM_WARPS)
+        storeLayout: gl.constexpr = _coalesced_store_layout(BLOCK_N, NUM_WARPS)
         offs_sm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, storeLayout))
         offs_sn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, storeLayout))
         sm = row_base + offs_sm

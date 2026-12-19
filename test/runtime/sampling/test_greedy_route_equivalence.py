@@ -35,6 +35,8 @@ argmax-equivalent set.
 
 from __future__ import annotations
 
+from test.runtime.sampling.proposal_fixtures import point_proposals
+
 import pytest
 import torch
 
@@ -55,7 +57,6 @@ MAX_N = 4
 def _make_config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -229,9 +230,11 @@ def test_verify_top_k1_equals_greedy_chain(backend_name):
     candidates[1, 1] = target_argmax[1, 0]  # accept one
     # rows 2..: random → likely zero accepts
 
+    info = _sampling_info(req_pool_indices)
+    info.draft_probs = point_proposals(req_pool_indices, candidates, POOL, VOCAB)
     predict, accept_length = backend.verify(
         _logits_output(logits.clone()),
-        _sampling_info(req_pool_indices),
+        info,
         candidates,
         tree=None,
     )
