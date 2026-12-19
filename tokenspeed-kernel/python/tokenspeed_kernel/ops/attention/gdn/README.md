@@ -510,6 +510,11 @@ a BF16 chain with 2–8 positions. The default remains Triton. The backend
 reserves private FP16 state and its history per execution slot when sizing
 the cache. The public checkpoints remain BF16.
 
+`prepare_fp16_history` imports only fresh slots. Each program copies 32
+contiguous rows of a head per iteration, sharing the page lookup across
+those rows. A missing read page seeds zeros. Retained and padded slots
+keep their private state.
+
 `publish_fp16_history` folds accepted K/U/G ring entries
 and writes the final BF16 checkpoint directly to the destination state page.
 It preserves FlashInfer's intermediate FP16 rounding. A row with no history

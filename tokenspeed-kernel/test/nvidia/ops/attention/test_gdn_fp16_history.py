@@ -22,8 +22,56 @@
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention.gdn._triton.fp16_history import (
+    prepare_fp16_history,
     publish_fp16_history,
 )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+@pytest.mark.parametrize("fresh", [0, 1, 2])
+def test_prepare_seeds_only_fresh_slots_from_grouped_pages(fresh):
+    dev = torch.device("cuda")
+    # Keep a gap between public pages and between rows of the group table.
+    pool = torch.randn((2, 4, 4, 128, 128), dtype=torch.bfloat16, device=dev)
+    public = pool[:, :, :3]
+    reads = torch.tensor(
+        [[2, 3, 1, 2, 3], [1, 2, 0, 1, 2]], dtype=torch.int32, device=dev
+    )[:, :4]
+    private = torch.full((2, 6, 3, 128, 128), -7, dtype=torch.float16, device=dev)
+    expected = private.clone()
+    # Rows 0 and 2 can be fresh. Row 1 is retained and row 3 is padding.
+    slots = torch.tensor([3, 1, 4, 2], device=dev)
+    slot_state = torch.ones((6, 2), dtype=torch.int32, device=dev)
+    if fresh >= 1:
+        slot_state[3].zero_()
+        expected[0, 3] = public[0, 1]
+        expected[1, 3] = public[1, 2]
+    if fresh == 2:
+        slot_state[4].zero_()
+        expected[0, 4].zero_()
+        expected[1, 4] = public[1, 1]
+    slot_state[2].zero_()
+    fi_slots, lengths, starts, heads = slot_state.new_empty((4, 4))
+    prepare_fp16_history(
+        slots,
+        slot_state,
+        bases=slot_state.new_zeros(6),
+        fi_slots=fi_slots,
+        lengths=lengths,
+        starts=starts,
+        heads=heads,
+        selected=slot_state.new_empty(5),
+        reads=reads,
+        writes=torch.ones_like(reads),
+        addresses=torch.tensor(
+            [x.data_ptr() for x in public], dtype=torch.uint64, device=dev
+        ),
+        strides=torch.tensor([x.stride(0) for x in public], device=dev),
+        groups=torch.tensor([1, 0], device=dev),
+        private=private,
+        live=3,
+    )
+    assert torch.equal(private, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
