@@ -155,6 +155,9 @@ def get_sampling_backend_class(server_args: ServerArgs) -> type[SamplingBackend]
 
 def ascend_full_supports_dense_chain(server_args: ServerArgs) -> bool:
     """Resolve the registered Ascend implementation before admitting a chain."""
+    from tokenspeed.runtime.plugins import ensure_loaded
+
+    ensure_loaded()
     return (
         "ascend_full" in _BACKEND_REGISTRY
         and get_sampling_backend_class(server_args).supports_dense_chain_verify
