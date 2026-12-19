@@ -1671,10 +1671,13 @@ def matmul(
             {
                 "N_TILES": n_tiles,
                 # Four full N tiles reuse one three-slot activation ring
-                # for 42 to 48 groups of six rows with 16 routes each.
+                # for 7–21 or 42–48 groups of six rows with 16 routes each.
                 "REUSE_X": (
                     n_tiles == 4
-                    and 42 * 6 * 16 <= M <= 48 * 6 * 16
+                    and (
+                        7 * 6 * 16 <= M <= 21 * 6 * 16
+                        or 42 * 6 * 16 <= M <= 48 * 6 * 16
+                    )
                     and M % (6 * 16) == 0
                     and K == 384
                     and N == 3584
