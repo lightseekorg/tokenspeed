@@ -172,26 +172,27 @@ activated Python 3.11 or later environment:
    cd tokenspeed
    ```
 
-2. Install the Python runtime as an editable package:
+2. Install the kernel package first. Its Python package metadata installs the
+   selected backend dependencies automatically, including the backend's
+   Mooncake build. Installing the local package before the runtime also
+   satisfies the runtime's development-version dependency floor:
 
    ```bash
    export PIP_BREAK_SYSTEM_PACKAGES=1
-   pip install -e "./python" --no-build-isolation
-   ```
-
-3. Install the kernel package. Its Python package metadata installs the
-   selected backend dependencies automatically, including the backend's
-   Mooncake build:
-
-   ```bash
    pip install -e tokenspeed-kernel/python/ --no-build-isolation
    ```
 
-4. Install the engine package, which builds the native extensions and C++
+3. Install the engine package, which builds the native extensions and C++
    scheduler together:
 
    ```bash
    pip install -e tokenspeed-engine/
+   ```
+
+4. Install the Python runtime as an editable package:
+
+   ```bash
+   pip install -e "./python" --no-build-isolation
    ```
 
 <a id="verify"></a>

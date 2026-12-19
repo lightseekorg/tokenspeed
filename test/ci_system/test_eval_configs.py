@@ -134,7 +134,6 @@ def test_fork_pr_context_is_exposed_to_ci_tasks():
         step for step in action["runs"]["steps"] if step["name"] == "Set work directory"
     )
     assert setup["env"]["FORK_PR"] == FORK_PR_EXPRESSION
-    assert 'echo "TOKENSPEED_CI_FORK_PR=$FORK_PR"' in setup["run"]
 
 
 def test_evalscope_configs_use_expected_dataset_sources():

@@ -37,7 +37,7 @@ jobs:
 
       - name: Checkout code
         if: steps.gate.outputs.allowed == 'true' && steps.gate.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -83,7 +83,7 @@ jobs:
       matrix: ${{ fromJSON(needs.scan.outputs.matrix || '{"include":[]}') }}
     steps:
       - name: Checkout dispatcher
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -122,7 +122,7 @@ jobs:
 
       - name: Upload Slurm results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gb300-slurm-nightly-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/slurm-report

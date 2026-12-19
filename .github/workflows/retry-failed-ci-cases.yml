@@ -23,7 +23,7 @@ jobs:
       dispatcher_sha: ${{ steps.source.outputs.dispatcher_sha }}
     steps:
       - name: Checkout retry tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
           persist-credentials: false
@@ -52,13 +52,13 @@ jobs:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
     steps:
       - name: Checkout trusted retry tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve.outputs.dispatcher_sha }}
           persist-credentials: false
 
       - name: Download original attempt report
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           github-token: ${{ github.token }}
           run-id: ${{ needs.resolve.outputs.source_run_id }}
@@ -92,7 +92,7 @@ jobs:
 
       - name: Upload retry results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: slurm-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/slurm-report-${{ github.run_id }}-${{ github.run_attempt }}

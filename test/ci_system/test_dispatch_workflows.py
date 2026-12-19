@@ -452,8 +452,6 @@ def run_deepswe_resolve_script(tmp_path: Path, *, pr: str, pr_files: str) -> str
         if step.get("name") == "Resolve trusted source"
     )
     script = step["run"].replace("${{ github.repository }}", "lightseekorg/tokenspeed")
-    for placeholder in ("task_count", "sample_seed", "concurrency"):
-        script = script.replace(f"${{{{ inputs.{placeholder!s} }}}}", "1")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
@@ -494,6 +492,9 @@ esac
             "GITHUB_OUTPUT": str(output),
             "GITHUB_STEP_SUMMARY": str(tmp_path / "step-summary"),
             "PR": pr,
+            "TASK_COUNT": "1",
+            "SAMPLE_SEED": "1",
+            "CONCURRENCY": "1",
         },
         capture_output=True,
         text=True,
@@ -1556,6 +1557,9 @@ def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
         check=True,
     )
     job_env = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+    assert job_env["TOKENSPEED_CI_FORK_PR"] == step_env["FORK_PR"]
+    assert job_env["BASE_REF"] == step_env["BASE_REF"]
+    assert job_env["CANDIDATE_REF"] == step_env["CANDIDATE_REF"]
     if job_local_triton_cache:
         assert Path(job_env["TRITON_CACHE_DIR"]).is_relative_to(
             Path(job_env["WORK_DIR"])

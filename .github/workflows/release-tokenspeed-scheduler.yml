@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   build-wheel:
@@ -38,10 +37,10 @@ jobs:
             build-selector: "cp311-manylinux_aarch64 cp312-manylinux_aarch64"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.1
+        uses: pypa/cibuildwheel@4726cd35bb13f7bde50cf2761f2499ac7b3aa32c # v4.1
         env:
           CIBW_BEFORE_ALL: dnf install -y openssl-devel
           CIBW_BUILD: ${{ matrix.build-selector }}
@@ -52,7 +51,7 @@ jobs:
           output-dir: dist
 
       - name: Set up Python for wheel checks
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -78,7 +77,7 @@ jobs:
           done
 
       - name: Upload wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tokenspeed-scheduler-wheels-${{ matrix.arch }}
           path: dist/*.whl
@@ -88,10 +87,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -103,7 +102,7 @@ jobs:
           python -m twine check ../dist/*
 
       - name: Upload source distribution
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tokenspeed-scheduler-sdist
           path: dist/*.tar.gz
@@ -115,15 +114,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Resolve release metadata
         id: metadata
+        env:
+          TAG_NAME: ${{ inputs.tag_name }}
         run: |
           VERSION=$(python - <<'PY'
           import pathlib
@@ -133,7 +134,6 @@ jobs:
           print(data["project"]["version"])
           PY
           )
-          TAG_NAME="${{ inputs.tag_name }}"
           if [ -z "$TAG_NAME" ]; then
             TAG_NAME="tokenspeed-scheduler-v${VERSION}"
           fi
@@ -143,7 +143,7 @@ jobs:
           echo "Release tag: ${TAG_NAME}"
 
       - name: Download distributions
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           pattern: tokenspeed-scheduler-*
@@ -178,15 +178,17 @@ jobs:
     needs: [build-wheel, build-sdist]
     runs-on: ubuntu-latest
     environment: pypi
+    permissions:
+      id-token: write
     steps:
       - name: Download distributions
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           pattern: tokenspeed-scheduler-*
           merge-multiple: true
 
       - name: Publish distributions to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist
