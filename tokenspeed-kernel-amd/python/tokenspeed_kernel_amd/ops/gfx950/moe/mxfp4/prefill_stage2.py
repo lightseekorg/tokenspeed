@@ -1970,7 +1970,6 @@ def gluon_mxfp4_moe_stage2_reduce_kernel(
 
 def invoke_gluon_mxfp4_moe_stage2_1x2(
     inter_states,
-    w1,
     w2,
     sorted_token_ids,
     sorted_expert_ids,
@@ -1979,16 +1978,12 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     topk,
     do_finalize: bool,
     initialize_unowned_routes: bool,
-    kernelName="",
     w2_scale=None,
     a2_scale=None,
     block_m=None,
     sort_block_m=None,
     sorted_weights=None,
-    quant_type=None,
-    activation=None,
     splitk=1,
-    use_non_temporal_load=False,
     dst_type=None,
     b_preshuffled: bool = False,
     force_reduce: bool | None = None,
@@ -2062,19 +2057,16 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     blocks; ``block_m`` must be 64. Each route's row is bitwise the same as
     the general tile's; other configurations raise ``ValueError``.
 
-    Unsupported: ``quant_type`` and ``activation`` are signature
-    stubs (kernel does the down-projection with no activation);
+    The kernel does the down-projection with no activation. Unsupported:
     ``splitk not in {0, 1, None}``; ``sorted_weights=None``.
     """
     # Step 1: validate inputs and reject unsupported modes.
-    del quant_type, activation  # signature stubs (no activation in stage 2)
     if splitk not in (0, 1, None):
         raise NotImplementedError(f"splitk in {{0, 1}} expected, got {splitk!r}")
     if sorted_weights is None or sorted_weights.numel() == 0:
         raise NotImplementedError("sorted_weights is REQUIRED for stage 2")
     if dst_type is not None and dst_type != torch.bfloat16:
         raise NotImplementedError(f"only dst_type=bfloat16 supported, got {dst_type!r}")
-    del kernelName, use_non_temporal_load, w1
 
     if a_format not in ("e2m1", "e4m3"):
         raise ValueError(f"stage2 a_format must be e2m1 or e4m3, got {a_format}")

@@ -45,7 +45,6 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.kernel import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.peer_memory import (
     PeerBuffer,
-    PeerMemoryError,
 )
 
 __all__ = [
@@ -56,7 +55,6 @@ __all__ = [
     "TP",
     "KimiK3MoeTailBuild",
     "PeerBuffer",
-    "PeerMemoryError",
     "gated_norm_rows",
     "gluon_kimi_k3_moe_tail_gfx950",
     "init_peer_bytes",
