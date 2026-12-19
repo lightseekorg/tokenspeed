@@ -31,25 +31,46 @@ cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
 L2 can hold startup for a long time. Setting any registration
 option, in either the `cuda` or `hip` spelling, keeps your choice.
 
-On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
-nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
-buffers are private anonymous memory that NUMA balancing migrates between NUMA
-nodes, and each migration makes the GPU driver suspend the process's queues
-while it revalidates the registered range, which stalls decoding requests;
-`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
-parallel registration on such a host, disable NUMA balancing
-(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
-on a host that keeps NUMA balancing brings the stalls back.
+Registered buffers are private anonymous memory that the GPU driver tracks
+without pinning it. Whenever the kernel moves one of their pages, the driver
+suspends all of the process's GPU queues while it revalidates the whole
+registered range, which stalls the forward pass. Two kernel mechanisms move
+such pages:
+
+- **Compaction** migrates movable 4 KiB pages whenever an allocation needs
+  contiguous memory the host lacks, which happens routinely on a host whose
+  memory the page cache fills. Compaction does not move transparent huge
+  pages, so the registration default backs the buffers with them where the
+  host allows it: it also sets `glibc.malloc.hugetlb=1` in `GLIBC_TUNABLES`
+  for the engine's processes, so glibc maps the buffers PyTorch registers
+  with transparent huge pages. This needs glibc 2.35 or later, a PMD-sized
+  THP policy of `always` or `madvise`, and Linux 6.1 or later (for
+  `MADV_COLLAPSE`, below); elsewhere ROCm keeps `hipHostMalloc`. Other glibc tunables are kept. An explicit
+  `glibc.malloc.hugetlb` is kept too; `0` keeps 4 KiB pages, so ROCm then
+  keeps `hipHostMalloc`. Registration options set explicitly get no tunable
+  from the launcher: add `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` yourself to
+  keep the huge pages. Pages faulted while the host had no free huge page
+  stay 4 KiB, so after allocating a Host L2 or snapshot pool the engine
+  collapses them into huge pages (`MADV_COLLAPSE`) and logs the coverage; it
+  warns about pages left in 4 KiB, which compaction can still move, and
+  about explicitly chosen registration on an older kernel, which cannot
+  collapse them.
+- **Kernel NUMA balancing** (`/proc/sys/kernel/numa_balancing` nonzero)
+  migrates pages between NUMA nodes, huge pages included, so ROCm keeps the
+  serial `hipHostMalloc` default on such hosts; `hipHostMalloc` memory is a
+  shared mapping that NUMA balancing skips. To keep parallel registration on
+  such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
+  setting the registration options explicitly on a host that keeps NUMA
+  balancing brings the stalls back.
 
 Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
 takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
-and the kernel never moves. Registered pages are also moved by the kernel's
-memory compaction, routinely on a host whose memory the page cache fills, and
-each move suspends the process's GPU queues the same way; registration would
-ignore the variable. The pool is about half the node's memory
-(`mem_info_gtt_total` under the GPU's sysfs device), shared by every process on
-the node, so keep the sum of the ranks' Host L2 and snapshot pools below it; for
-larger ones, unset the variable and keep the registration default.
+and the kernel never moves; registration would ignore the variable. The pool is
+about half the node's memory (`mem_info_gtt_total` under the GPU's sysfs
+device), shared by every process on the node, so keep the sum of the ranks'
+Host L2 and snapshot pools below it; for larger ones, unset the variable and
+keep the registration default.
+
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
