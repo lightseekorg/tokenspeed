@@ -1565,8 +1565,8 @@ std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
     return TieredVictims(std::move(plan), resource);
 }
 
-// O(1) single-key compaction check: allows removing a Device key iff it is unpinned, unprotected,
-// and either an orphan (no live checkpoint depends on it) or already backed by Host/Disk without
+// Single-key compaction check without a full-cache scan: allows removing a Device key iff it is unpinned,
+// unprotected, and either an orphan (no live checkpoint depends on it) or already backed by Host/Disk without
 // breaking the Host-suffix rule.
 std::optional<PlannedEviction> PlanTieredCompaction(const CacheStore& store,
                                                     const AdmissionCandidateConstraints& constraints,

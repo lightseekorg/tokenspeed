@@ -638,11 +638,7 @@ def _effective_scale_load_mode(
     scale_block: int,
     has_x_scale: bool,
     has_w_scale: bool,
-    k: int | None = None,
-    x_format: str | None = None,
-    num_buffers: int | None = None,
 ) -> str:
-    del k, x_format, num_buffers
     if mode != "swizzle":
         return mode
     # CDNA4MXScaleLayout requires BLOCK_K_S >= 8 and BLOCK_{M,N} %
@@ -708,7 +704,6 @@ def _autotune_block(
     K: int,
     *,
     do_swiglu: bool = False,
-    ragged: bool = False,
     x_format: str = "e2m1",
     scale_load_mode: str = "transpose",
     slice_size: int | None = None,
@@ -725,7 +720,6 @@ def _autotune_block(
     Tiers off logical ``M`` and the per-expert ``slice_size`` hint;
     ``BLOCK_K`` must be a multiple of 128 (MFMA 16x16x128).
     """
-    del ragged
     is_fp8 = x_format == "e4m3"
     if slice_size is not None and slice_size <= 16:
         # tinny ragged decode

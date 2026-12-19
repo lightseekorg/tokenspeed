@@ -398,6 +398,22 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
+    if mode != 2 and not chain:
+        # Imported here: the kernel package needs a device at import; ServerArgs does not.
+        from tokenspeed_kernel.ops.sampling.eagle_harness import (
+            eagle_harness_sampled_max_rows,
+        )
+
+        # Serving rounds sample: each depth draws children for requests * topk
+        # rows (a chain's 512 requests always fit).
+        sampled_rows = eagle_harness_sampled_max_rows()
+        if server_args.max_num_seqs * topk > sampled_rows:
+            raise ValueError(
+                f"EAGLE-Harness samples at most {sampled_rows} drafted rows per "
+                "depth (the draft noise key's row bits): --max-num-seqs * "
+                f"--speculative-eagle-topk must be <= {sampled_rows}, got "
+                f"{server_args.max_num_seqs} * {topk}"
+            )
     if chain and mode != 2:
         _validate_chain_rule_domain(server_args)
     steps = server_args.speculative_num_steps

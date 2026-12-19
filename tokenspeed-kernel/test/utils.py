@@ -30,6 +30,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -159,6 +160,33 @@ def assert_no_triton_compile(*kernels: Any) -> Iterator[None]:
             f"{kernel.fn.__name__} compiled {compile_calls.call_count} new "
             "specialization(s); a per-batch value is likely passed as tl.constexpr"
         )
+
+
+@contextmanager
+def recorded_triton_launches() -> Iterator[list[str]]:
+    """Collect the name of every Triton or Gluon kernel launched in the block,
+    in launch order.
+
+    Triton calls its launch hook on the host as it enqueues each kernel, in
+    the launching process, so the record is complete even while other test
+    processes share the GPU. A profiler's device records are not: ROCm's can
+    miss a window's kernels. Kernels replayed from a captured graph do not
+    pass through the hook.
+    """
+    names: list[str] = []
+
+    def record(metadata: Any) -> None:
+        # The compiled kernel's name, as a profiler reports it. Evaluating the
+        # metadata (``get()``) would also run the kernel's own launch_metadata,
+        # which may rename the launch (e.g. append its shape).
+        names.append(metadata.data["name"])
+
+    hooks = triton.knobs.runtime.launch_enter_hook
+    hooks.add(record)
+    try:
+        yield names
+    finally:
+        hooks.remove(record)
 
 
 def assert_warmup_covers(

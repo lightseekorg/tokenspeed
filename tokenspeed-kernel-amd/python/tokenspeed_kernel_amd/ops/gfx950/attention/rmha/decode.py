@@ -196,7 +196,6 @@ class AttentionProgram:
     k_cache_ptr: gl.tensor
     v_cache_ptr: gl.tensor
     page_table_ptr: gl.tensor
-    cache_seqlens_ptr: gl.tensor
     mid_o_ptr: gl.tensor
     mid_lse_ptr: gl.tensor
     q_index: gl.tensor
@@ -218,7 +217,6 @@ class AttentionProgram:
         k_cache_ptr,
         v_cache_ptr,
         page_table_ptr,
-        cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
         q_index,
@@ -237,7 +235,6 @@ class AttentionProgram:
         self.k_cache_ptr = k_cache_ptr
         self.v_cache_ptr = v_cache_ptr
         self.page_table_ptr = page_table_ptr
-        self.cache_seqlens_ptr = cache_seqlens_ptr
         self.mid_o_ptr = mid_o_ptr
         self.mid_lse_ptr = mid_lse_ptr
         self.q_index = q_index
@@ -298,7 +295,6 @@ class AttentionProgram:
             k_cache_ptr,
             v_cache_ptr,
             page_table_ptr,
-            cache_seqlens_ptr,
             mid_o_ptr,
             mid_lse_ptr,
             q_index,
