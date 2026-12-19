@@ -154,7 +154,8 @@ std::optional<RecoveryRoute> ResolveRecoveryRoute(const CacheStore& store, std::
 }
 
 // Lightweight on-demand residency overlay used only on rare cold paths
-// (PlanTieredCompaction, fitDeviceCapacityFallback, and unit tests).
+// (PlanTieredCompaction, fitDeviceCapacityFallback, Disk-eviction Minimize
+// restoration, and unit tests).
 struct RecoveryOverlay {
     std::unordered_set<CacheKey, CacheKeyHash> added_dev;
     std::unordered_set<CacheKey, CacheKeyHash> removed_dev;

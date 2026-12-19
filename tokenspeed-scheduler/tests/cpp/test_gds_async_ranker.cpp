@@ -3380,6 +3380,62 @@ TEST(GdsAsyncRankerTest, DiskGdsMinimizeRestoresSiblingLeafWhenDeviceHoldsShared
     EXPECT_FALSE(ResolveBoundaryRecovery(store, c2.Hash()).Available());
 }
 
+TEST(GdsAsyncRankerTest, DiskGdsMinimizeLargeSiblingFanoutReusesDevicePrefix) {
+    // Regression: S = 128 sibling leaves share a D = 256-page forkless prefix cached on both
+    // Device and Disk, with 1 private KV block + 1 State block per leaf on Disk only.
+    // Requesting 255 blocks pops all 128 leaves (first 127 free 254 < 255; the 128th frees
+    // 2 + 256 = 258 >= 255), then Minimize() restores all 127 earlier siblings in O(S + D)
+    // by reusing memoized Device prefix coverage across siblings.
+    constexpr int kSharedPages = 256;
+    constexpr int kNumSiblings = 128;
+    const auto specs = HybridSpecs();
+    BlockPool device{2048, {1, 1}};
+    BlockPool host{64, {1, 1}};
+    BlockPool disk{1024, {1, 1}};
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto shared = TestChain::Make(100, kSharedPages);
+    std::vector<TestChain> leaves;
+    leaves.reserve(kNumSiblings);
+    for (int i = 0; i < kNumSiblings; ++i) {
+        TestChain leaf = shared;
+        const std::int32_t base_tok = 100000 + i * kPage;
+        std::vector<std::int32_t> tail_page{base_tok, base_tok + 1, base_tok + 2, base_tok + 3};
+        leaf.tokens.insert(leaf.tokens.end(), tail_page.begin(), tail_page.end());
+        leaf.hashes.push_back(HashPrefixPage(tail_page, ContentHash{shared.hashes.back()}).ToString());
+        PublishChain(cache, leaf);
+        CopyChainToDisk(cache, disk, leaf);
+        // Evict ONLY the leaf's State and private page from Device; keep all 256 shared pages on Device!
+        const auto s_loc = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = leaf.Hash()});
+        ASSERT_TRUE(s_loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *s_loc));
+        const auto kv_loc =
+            store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{leaf.hashes.back()}});
+        ASSERT_TRUE(kv_loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv_loc));
+        leaves.push_back(std::move(leaf));
+    }
+
+    auto disk_pins = DrainEmptyBlocks(disk);
+    const std::vector<std::uint32_t> g(255, 0u);
+    const std::vector<std::int32_t> b(255, 0);
+    EXPECT_EQ(cache.Disk().AcquireDiskBlocksPrefix(g, b).allocated, 255u);
+
+    int surviving = 0;
+    for (const auto& leaf : leaves) {
+        const bool has_state =
+            cache.Disk().ContainsDiskCachedBlock(CacheKey{.group_id = 1, .content_hash = leaf.Hash()});
+        if (has_state) {
+            ++surviving;
+            EXPECT_TRUE(ResolveBoundaryRecovery(store, leaf.Hash()).Available());
+        }
+    }
+    EXPECT_EQ(surviving, kNumSiblings - 1);
+}
+
 TEST(GdsAsyncRankerTest, DiskKvWriteBeforeStateTransitionsDiskOnlyOkAndCoalescesRepair) {
     // Regression: writing Disk KV pages before tip State must stay fast and transition
     // disk_only_ok once State arrives; repairing multiple Disk KV pages under a broken

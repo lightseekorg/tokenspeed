@@ -207,6 +207,7 @@ private:
                 }
                 std::unordered_set<const BoundaryTree::Node*> kept_evicted_nodes;
                 RecoveryOverlay kept_disk_overlay;
+                std::uint32_t kept_overlay_gen = 1;
                 auto record_kept_evictions = [&](const VictimGroup& g) {
                     if (remaining_unbacked == 0) return;
                     if (g.dropped_unbacked_node != nullptr) {
@@ -218,26 +219,18 @@ private:
                     for (const auto& m : g.members) {
                         kept_disk_overlay.removed_disk.insert(m.key);
                     }
+                    ++kept_overlay_gen;
                 };
                 for (auto it = planned_groups_.rbegin(); it != planned_groups_.rend(); ++it) {
                     if (it->members.empty()) continue;
                     if (it->dropped_unbacked_node != nullptr && remaining_unbacked > 0) --remaining_unbacked;
-                    bool hits_kept_evicted_node = false;
-                    if (it->dropped_unbacked_node != nullptr && !kept_evicted_nodes.empty()) {
-                        for (const auto* anc = it->dropped_unbacked_node; anc != nullptr; anc = anc->parent) {
-                            if (kept_evicted_nodes.contains(anc)) {
-                                hits_kept_evicted_node = true;
-                                break;
-                            }
-                        }
-                    }
 
                     for (const auto& m : it->members) plan_.Restore(m.victim.group_id, m.victim.location);
                     bool keep_restored = plan_.Fits(demands_);
-                    if (keep_restored && hits_kept_evicted_node) {
-                        keep_restored =
-                            ResolveBoundaryRecovery(owner_.store_, *it->dropped_unbacked_node, &kept_disk_overlay)
-                                .Available();
+                    if (keep_restored && it->dropped_unbacked_node != nullptr &&
+                        pathHitsKeptEvictedNode(it->dropped_unbacked_node, kept_evicted_nodes, kept_overlay_gen)) {
+                        keep_restored = canRestoreUnderRetainedDiskRemovals(*it->dropped_unbacked_node,
+                                                                            kept_disk_overlay, kept_overlay_gen);
                     }
                     if (!keep_restored) {
                         for (const auto& m : it->members) plan_.Remove(m.victim.group_id, m.victim.location);
@@ -263,6 +256,196 @@ private:
             const BoundaryTree::Node* dropped_unbacked_node{nullptr};
             std::vector<const BoundaryTree::Node*> evicted_kv_nodes;
         };
+
+        struct MinimizeNodeMemo {
+            std::uint8_t dev_state{0};  // 0 = unknown, 1 = false, 2 = contiguous Device prefix [0, node]
+            std::uint8_t mem_state{0};  // 0 = unknown, 1 = false, 2 = Dev prefix + (Host|Promise) suffix
+            std::uint32_t pass_gen{0};  // overlay generation where full-attention prefix [0, node] passed
+            std::uint32_t fail_gen{0};  // overlay generation where full-attention prefix [0, node] failed
+            std::uint32_t hit_gen{0};   // overlay generation where ancestor path intersected kept_evicted_nodes
+            std::uint32_t miss_gen{0};  // overlay generation where ancestor path missed kept_evicted_nodes
+        };
+
+        static const BoundaryTree::Node* fullPageParent(const BoundaryTree::Node* n) noexcept {
+            const BoundaryTree::Node* p = n->parent;
+            while (p != nullptr && p->tail_tokens != 0) p = p->parent;
+            return p;
+        }
+
+        bool hasSlidingWindowGroups() {
+            if (!has_sliding_window_groups_.has_value()) {
+                bool any_swa = false;
+                for (std::size_t g : owner_.store_.MatchOrder()) {
+                    if (!owner_.store_.GroupIsState(g) && !owner_.store_.Groups()[g].Matcher().IsPrefixClosed()) {
+                        any_swa = true;
+                        break;
+                    }
+                }
+                has_sliding_window_groups_ = any_swa;
+            }
+            return *has_sliding_window_groups_;
+        }
+
+        bool pageAllRoutingBlocksOnDevice(const BoundaryTree::Node& n) const {
+            for (std::size_t g : owner_.store_.RoutingHistoryGroups()) {
+                const std::int32_t per_page = owner_.store_.BlocksPerBoundary(static_cast<std::int32_t>(g));
+                for (std::int32_t off = 0; off < per_page; ++off) {
+                    const CacheKey key{
+                        .group_id = static_cast<std::uint32_t>(g), .content_hash = n.hash, .page_offset = off};
+                    if (!owner_.keyOnDevice(g, key)) return false;
+                }
+            }
+            return true;
+        }
+
+        bool pageAllRoutingBlocksOnHost(const BoundaryTree::Node& n) const {
+            for (std::size_t g : owner_.store_.RoutingHistoryGroups()) {
+                const std::int32_t per_page = owner_.store_.BlocksPerBoundary(static_cast<std::int32_t>(g));
+                for (std::int32_t off = 0; off < per_page; ++off) {
+                    const CacheKey key{
+                        .group_id = static_cast<std::uint32_t>(g), .content_hash = n.hash, .page_offset = off};
+                    if (!owner_.keyOnHost(g, key)) return false;
+                }
+            }
+            return true;
+        }
+
+        bool pageAllRoutingBlocksOnLower(const BoundaryTree::Node& n, const RecoveryOverlay& kept_disk_overlay) const {
+            for (std::size_t g : owner_.store_.RoutingHistoryGroups()) {
+                const std::int32_t per_page = owner_.store_.BlocksPerBoundary(static_cast<std::int32_t>(g));
+                for (std::int32_t off = 0; off < per_page; ++off) {
+                    const CacheKey key{
+                        .group_id = static_cast<std::uint32_t>(g), .content_hash = n.hash, .page_offset = off};
+                    const bool ok =
+                        owner_.keyOnHost(g, key) || (!kept_disk_overlay.removed_disk.contains(key) &&
+                                                     owner_.store_.Groups()[g].Index().Contains(pool_, key));
+                    if (!ok) return false;
+                }
+            }
+            return true;
+        }
+
+        bool pathHitsKeptEvictedNode(const BoundaryTree::Node* start,
+                                     const std::unordered_set<const BoundaryTree::Node*>& kept_evicted_nodes,
+                                     std::uint32_t gen) {
+            if (kept_evicted_nodes.empty() || start == nullptr) return false;
+            memo_chain_.clear();
+            const BoundaryTree::Node* cur = start;
+            bool hit = false;
+            while (cur != nullptr) {
+                if (const auto it = minimize_memo_.find(cur); it != minimize_memo_.end()) {
+                    if (it->second.hit_gen == gen) {
+                        hit = true;
+                        break;
+                    }
+                    if (it->second.miss_gen == gen) {
+                        hit = false;
+                        break;
+                    }
+                }
+                memo_chain_.push_back(cur);
+                if (kept_evicted_nodes.contains(cur)) {
+                    hit = true;
+                    break;
+                }
+                cur = cur->parent;
+            }
+            for (const BoundaryTree::Node* visited : memo_chain_) {
+                auto& m = minimize_memo_[visited];
+                if (hit) {
+                    m.hit_gen = gen;
+                } else {
+                    m.miss_gen = gen;
+                }
+            }
+            return hit;
+        }
+
+        // Validates whether restoring `target` leaves it with a valid recovery route under
+        // `kept_disk_overlay` in O(S + D) across sibling checks by memoizing contiguous
+        // Device / Memory prefix coverage per boundary; falls back to ResolveBoundaryRecovery
+        // when sliding-window or sub-page tail constraints can shift the Device split.
+        bool canRestoreUnderRetainedDiskRemovals(const BoundaryTree::Node& target,
+                                                 const RecoveryOverlay& kept_disk_overlay, std::uint32_t gen) {
+            const std::int32_t page = owner_.store_.PrefixGranularity();
+            if (hasSlidingWindowGroups() || target.tail_tokens != 0 || target.boundary_tokens <= 0 ||
+                (target.boundary_tokens % page) != 0) {
+                return ResolveBoundaryRecovery(owner_.store_, target, &kept_disk_overlay).Available();
+            }
+
+            for (std::size_t g : owner_.store_.MatchOrder()) {
+                if (!owner_.store_.GroupIsState(g)) continue;
+                const CacheKey skey{.group_id = static_cast<std::uint32_t>(g), .content_hash = target.hash};
+                const bool state_ok = owner_.keyOnDevice(g, skey) || owner_.keyOnHost(g, skey) ||
+                                      (!kept_disk_overlay.removed_disk.contains(skey) &&
+                                       owner_.store_.Groups()[g].Index().Contains(pool_, skey));
+                if (!state_ok) return false;
+            }
+
+            memo_chain_.clear();
+            const BoundaryTree::Node* cur = &target;
+            while (cur != nullptr) {
+                if (const auto it = minimize_memo_.find(cur); it != minimize_memo_.end()) {
+                    const MinimizeNodeMemo& cm = it->second;
+                    if (cm.dev_state == 2 || cm.mem_state == 2 || cm.pass_gen == gen) break;
+                    if (cm.fail_gen == gen) {
+                        for (const BoundaryTree::Node* desc : memo_chain_) {
+                            minimize_memo_[desc].fail_gen = gen;
+                        }
+                        return false;
+                    }
+                }
+                memo_chain_.push_back(cur);
+                cur = fullPageParent(cur);
+            }
+
+            for (auto it = memo_chain_.rbegin(); it != memo_chain_.rend(); ++it) {
+                const BoundaryTree::Node* n = *it;
+                const BoundaryTree::Node* p = fullPageParent(n);
+                auto& nm = minimize_memo_[n];
+                const bool struct_ok = (n->boundary_tokens == page)
+                                           ? (p == nullptr)
+                                           : (p != nullptr && p->boundary_tokens == n->boundary_tokens - page);
+                if (!struct_ok) {
+                    nm.dev_state = 1;
+                    nm.mem_state = 1;
+                    nm.fail_gen = gen;
+                    for (auto rem = it + 1; rem != memo_chain_.rend(); ++rem) {
+                        auto& rm = minimize_memo_[*rem];
+                        rm.dev_state = 1;
+                        rm.mem_state = 1;
+                        rm.fail_gen = gen;
+                    }
+                    return false;
+                }
+
+                const bool parent_dev_ok = (p == nullptr) || (minimize_memo_[p].dev_state == 2);
+                const bool parent_mem_ok = (p == nullptr) || (minimize_memo_[p].mem_state == 2);
+                if (nm.dev_state == 0) {
+                    nm.dev_state = (parent_dev_ok && pageAllRoutingBlocksOnDevice(*n)) ? 2 : 1;
+                }
+                if (nm.mem_state == 0) {
+                    if (nm.dev_state == 2) {
+                        nm.mem_state = 2;
+                    } else {
+                        nm.mem_state = (parent_mem_ok && pageAllRoutingBlocksOnHost(*n)) ? 2 : 1;
+                    }
+                }
+                if (nm.mem_state == 2 || pageAllRoutingBlocksOnLower(*n, kept_disk_overlay)) {
+                    nm.pass_gen = gen;
+                } else {
+                    nm.fail_gen = gen;
+                    for (auto rem = it + 1; rem != memo_chain_.rend(); ++rem) {
+                        auto& rm = minimize_memo_[*rem];
+                        rm.dev_state = 1;
+                        rm.mem_state = 1;
+                        rm.fail_gen = gen;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
 
         std::int32_t liveAnySubtree(const BoundaryTree::Node& n) const {
             const auto it = dropped_subtree_delta_.find(&n);
@@ -568,6 +751,9 @@ private:
         const BoundaryTree::Node* active_kv_root_{nullptr};
         const BoundaryTree::Node* active_kv_cursor_{nullptr};
         std::optional<bool> active_kv_device_ready_;
+        std::optional<bool> has_sliding_window_groups_;
+        std::unordered_map<const BoundaryTree::Node*, MinimizeNodeMemo> minimize_memo_;
+        std::vector<const BoundaryTree::Node*> memo_chain_;
     };
 
     bool hasCompleteDiskState(const BoundaryTree::Node& node) const {
