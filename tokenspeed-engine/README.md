@@ -1,13 +1,15 @@
 # tokenspeed-engine
 
-The engine's control plane, in Rust, as
-[RFC 0002](../docs/rfcs/0002-rust-control-plane.md) describes it: every
-engine rank is a CPython process. The launcher starts `ts-host`, which execs
-`python -m tokenspeed_engine.host`; its main thread enters the native host
-extension and runs the scheduling loop in Rust, and its forward thread runs
-the Python data plane. Frontends such as SMG and Dynamo are separate
-processes that reach the ranks over the msgpack ZMQ wire, so no Python sits
-on the request path. The design rules of the loop are in
+TokenSpeed Engine implements the control plane in Rust, as described in
+[RFC 0002](../docs/rfcs/0002-rust-control-plane.md). Every engine rank is a
+CPython process. The launcher starts `ts-host`, which execs
+`python -m tokenspeed_engine.host`. The main thread enters the native host
+extension and runs the scheduling loop in Rust; the forward thread runs the
+Python data plane.
+
+Frontends such as SMG and Dynamo are separate processes that communicate with
+engine ranks over the msgpack ZMQ wire, so no Python sits on the request path.
+For the scheduling loop's design rules, see
 [`docs/design/event-loop.md`](../docs/design/event-loop.md).
 
 | Source crate | Published package | Role |
@@ -26,9 +28,10 @@ on the request path. The design rules of the loop are in
 | `ts-pd` | `tokenspeed-pd` | The PD transfer peer: the P/D handshake, room states, transfer workers and the per-round agreement on transfer progress; the routes, block manifests and copies between unequal Prefill and Decode rank sets; the bootstrap server the nodes rendezvous through; and EPD's embedding transfers from an encode node to the prefill ranks. |
 | `ts-host` | `tokenspeed-host` | The rank extension: the launching interpreter imports it, has `engine/rust_host.py` build the data plane and the scheduler, and runs the loop on its main thread and the data plane on its forward thread. An EPD encode rank runs the host's encode mode (`epd/encode_host.py`). |
 
-The crates.io packages use the `tokenspeed-` prefix. Their Rust library names
-remain `ts_wire`, `ts_client`, and so on; the Python module remains `_native`,
-and the host launcher remains `ts-host`, backed by the `_host` extension. For example:
+Crates.io package names use the `tokenspeed-` prefix, while Rust library names
+use `ts_`, such as `ts_wire` and `ts_client`. The Python module remains
+`_native`, and the host launcher remains `ts-host`, backed by the `_host`
+extension. For example:
 
 ```toml
 [dependencies]
@@ -161,32 +164,37 @@ and the longest expected encode step.
 
 ## Building
 
-The native crates target Linux and need a C++ compiler, CMake, OpenSSL
-development headers, and Python development headers. Set `PYO3_PYTHON` to
-an interpreter with `nanobind>=3.1.0` and `tokenspeed-spdlog==1.17.0`
-installed. The scheduler source is bundled in its crate; the grammar build
-downloads the pinned, SHA256-checked tokenspeed-xgrammar source release and needs
-network access (or `FETCHCONTENT_SOURCE_DIR_XGRAMMAR` for a local copy).
-Keep that source pin aligned with the Python dependency, which still imports as
-`xgrammar`, and regenerate the tokenizer fixtures with
-`python tokenspeed-engine/crates/ts-grammar/tests/fixtures/generate.py` when upgrading.
-Rebuild the engine alongside the Python dependency so their tokenizer serialization
-formats agree.
-In an existing environment, uninstall the upstream `xgrammar` distribution before
-installing `tokenspeed-xgrammar`; both own the `xgrammar` module.
+The native crates target Linux and require a C++ compiler, CMake, OpenSSL
+development headers, and Python development headers. Set `PYO3_PYTHON` to an
+interpreter with `nanobind>=3.1.0` and `tokenspeed-spdlog==1.17.0` installed.
+For `cargo test --locked`, also install `numpy` and `prometheus-client`; the
+metrics tests read real Prometheus multiprocess files.
 
-For `cargo test --locked`, install `numpy` and `prometheus-client` in that
-interpreter too. The metrics tests read the real Prometheus multiprocess files.
+The scheduler source is bundled in its crate. The grammar build downloads the
+pinned, SHA256-checked `tokenspeed-xgrammar` source release and requires network
+access, unless `FETCHCONTENT_SOURCE_DIR_XGRAMMAR` points to a local copy. Keep
+this source pin aligned with the Python dependency, which still imports as
+`xgrammar`. When upgrading, regenerate the tokenizer fixtures:
 
-Install a development build with `pip install -e tokenspeed-engine` from the
-repository root. It builds both native extensions and the scheduler together.
-`tokenspeed_engine.host_binary()` names the `ts-host` launcher, which execs the
-`--python` interpreter it is given to enter `tokenspeed_engine.host`,
-preserving the PID and inherited descriptors.
-`tokenspeed_engine.scheduler` is the scheduler's Python API, the same names
-`tokenspeed_scheduler` exports, served by the scheduler linked into `_host`.
-TokenSpeed imports it, so it needs no separate `tokenspeed-scheduler` install,
-and a rank's plans and the Python types come from one build.
+```bash
+python tokenspeed-engine/crates/ts-grammar/tests/fixtures/generate.py
+```
+
+Rebuild the engine alongside the Python dependency so their tokenizer
+serialization formats agree. In an existing environment, uninstall the upstream
+`xgrammar` distribution before installing `tokenspeed-xgrammar`; both provide
+the `xgrammar` module.
+
+From the repository root, install a development build with
+`pip install -e tokenspeed-engine`. This builds both native extensions and the
+scheduler together. `tokenspeed_engine.host_binary()` returns the `ts-host`
+launcher path. The launcher execs the `--python` interpreter it receives to
+enter `tokenspeed_engine.host`, preserving the PID and inherited descriptors.
+
+`tokenspeed_engine.scheduler` exposes the scheduler linked into `_host` and
+provides the same Python API as `tokenspeed_scheduler`. TokenSpeed imports this
+module, so no separate `tokenspeed-scheduler` installation is needed. A rank's
+plans and Python types come from the same build.
 
 `TS_HOST_LOG` sets the Rust log
 filter (`info` by default; `ts_control=debug` logs admissions and cache-op
@@ -234,32 +242,33 @@ build and test wheels, or `publish` on `main` to upload them. Choose a
 | `post` | `0.1.0.post20261111` | `lightseekorg/whl` by default |
 | `rc` | `0.1.0rc20261112` | `lightseekorg/whl` only |
 
-For a `post` release, explicitly enable `publish_post_to_pypi` to also upload
-the tested wheels to PyPI after the wheel repository publication succeeds.
-This option defaults to false and is accepted only for `post`. Post versions
-on PyPI sort above their base version and participate in normal pip upgrades.
+For a `post` release, explicitly enable `publish_post_to_pypi` to upload the
+tested wheels to PyPI after publication to the wheel repository succeeds. This
+option defaults to false and is accepted only for `post`. Post versions on PyPI
+sort above their base version and participate in normal pip upgrades.
 
-For `post` and `rc`, `version_date` defaults to the current UTC date
-(`YYYYMMDD`). A `post` run checks existing engine releases in `lightseekorg/whl`
-and advances by calendar days until it finds an unused post version. If
-`0.1.0.post20261111` exists, another run can publish `0.1.0.post20261112`
-on the same day. This date is a version identifier and can be ahead of the
-actual build date. Only an explicit `rc` selection produces an rc; it uses
-the requested date without automatic advancement.
+For `post` and `rc`, `version_date` defaults to the current UTC date in
+`YYYYMMDD` form. A `post` run checks existing engine releases in
+`lightseekorg/whl` and advances by calendar days until it finds an unused post
+version. If `0.1.0.post20261111` exists, another run can publish
+`0.1.0.post20261112` on the same day. The date is a version identifier and can
+be ahead of the actual build date. Only an explicit `rc` selection produces an
+rc; it uses the requested date without automatic advancement.
 
 Leave `version_date` empty for a stable `release`. The workflow resolves the
-version once and changes the Python package version only in the build
-checkout. The committed base version and Rust crate versions stay unchanged.
-A manual stable release publishes the committed base version, so merge its
-bump first.
+version once and changes the Python package version only in the build checkout.
+The committed base version and Rust crate versions remain unchanged. A manual
+stable release publishes the committed base version, so merge its version bump
+first.
 
 Wheels are attached to
 [`lightseekorg/whl` releases](https://github.com/lightseekorg/whl/releases)
 under `tokenspeed-engine-v<VERSION>`. `rc` and nightly releases are marked as
 GitHub prereleases; `post` and `release` use normal GitHub releases. The
 workflow also creates or updates the pip indexes in the wheel repository's
-`gh-pages` branch, retaining historical links and adding SHA256 hashes. No manual directory preparation is needed. GitHub
-Pages serves an index update after its deployment finishes.
+`gh-pages` branch, retaining historical links and adding SHA256 hashes. No
+manual directory preparation is needed. GitHub Pages serves each index update
+after its deployment finishes.
 
 ```bash
 # Stable wheels mirrored from a release.
@@ -280,25 +289,26 @@ original version. Only a nightly with `replace_nightly` overwrites existing
 assets. A different commit requires a new post run, an unused rc date, or a
 new base version for a stable release.
 
-Wheels support Linux with glibc 2.28 or newer on x86_64 and aarch64.
-Each architecture has two wheels: `cp311-cp311` for CPython 3.11 and
-`cp312-abi3` for standard, GIL-enabled CPython 3.12 and later. Python 3.10
-is no longer supported. Both native extensions and the scheduler binding
-use the same ABI contract; no CPython shared library is bundled.
+Wheels support Linux with glibc 2.28 or newer on x86_64 and aarch64. Each
+architecture has two wheels: `cp311-cp311` for CPython 3.11 and `cp312-abi3`
+for standard, GIL-enabled CPython 3.12 and later. Python 3.10 is no longer
+supported. Both native extensions and the scheduler binding use the same ABI
+contract, and neither bundles a CPython shared library.
+
 The release workflow tests the same abi3 wheel on Python 3.12–3.15 in separate
-containers and virtual environments, including scheduler import, process
-naming and failure exit with a lingering Python thread. Installing needs
-no Rust toolchain.
+containers and virtual environments. Coverage includes scheduler import,
+process naming, and failure exit with a lingering Python thread. Installing a
+wheel requires no Rust toolchain.
 
 The build uses a full checkout because the engine also compiles the sibling
-scheduler source. No source distribution is published; source builds must
-use the repository checkout and the dependencies described above.
+scheduler source. No source distribution is published; source builds must use
+the repository checkout and the dependencies described above.
 
-Configure the `tokenspeed-engine` project's PyPI Trusted Publisher with
-owner `lightseekorg`, repository `tokenspeed`, workflow filename
+Configure the `tokenspeed-engine` project's PyPI Trusted Publisher with owner
+`lightseekorg`, repository `tokenspeed`, workflow filename
 `release-tokenspeed-engine.yml`, and GitHub environment `pypi`. Publication
-uses GitHub OIDC and does not require a stored PyPI token.
-The workflow also needs `LIGHTSEEK_BOT_TOKEN` with release and contents write access to
+uses GitHub OIDC and does not require a stored PyPI token. The workflow also
+needs `LIGHTSEEK_BOT_TOKEN` with release and contents write access to
 `lightseekorg/whl`, authenticated as `lightseek-bot`.
 
 ## Releasing Rust crates
@@ -329,8 +339,8 @@ Publishing can be configured. Registry rate limits still apply.
 
 ## Running against an engine
 
-Start a headless engine (one rank process per GPU is launched for you); it
-dials the handshake address the client binds:
+Start a headless engine. TokenSpeed launches one rank process per GPU and dials
+the handshake address that the client binds:
 
 ```bash
 ts serve --headless --model <model> \

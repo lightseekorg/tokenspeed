@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
+from tokenspeed_kernel_amd._scratch import scratch_region
 from tokenspeed_kernel_amd._triton import gl, gluon
 
 cdna4 = gl.amd.cdna4
@@ -562,7 +563,8 @@ def _workspace(
     tiling. The last split of each tile resets its counter, so the counters
     are zero again whenever a launch completes; launches sharing a workspace
     (one per device and tiling) must therefore be ordered on one stream, as
-    the model's hyper-connection layers are.
+    the model's hyper-connection layers are. They are allocated inside the
+    region registered with ``_scratch.set_scratch_region``.
 
     The first request for a tiling must run eagerly: under graph capture the
     counter zero fill would only run when that one graph replays, while every
@@ -579,14 +581,15 @@ def _workspace(
                 "graph capture; run this row count eagerly before capture"
             )
         tiles = -(-MAX_ROWS // block_m) * n_tiles
-        workspace = (
-            torch.empty(
-                (tiles * split_k * block_m * block_n,),
-                dtype=torch.float32,
-                device=device,
-            ),
-            torch.zeros((tiles,), dtype=torch.int32, device=device),
-        )
+        with scratch_region():
+            workspace = (
+                torch.empty(
+                    (tiles * split_k * block_m * block_n,),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                torch.zeros((tiles,), dtype=torch.int32, device=device),
+            )
         _workspaces[key] = workspace
     return workspace
 

@@ -1,17 +1,18 @@
 # Muse Spark decode monokernels
 
-These kernels run one decoder layer of Muse Spark Open (`muse_spark`) as one
-persistent launch per rank of a TP8 group (attention TP8, MoE TP8 / EP1), for
-the rows of a decode step: one decode row, or the 2 to 8 consecutive tokens
-of a speculative verify (`Plan.chain`). The row count is a compile-time
-parameter up to two requests' rows (16), the requests' rows one after
-another. They use the building blocks in [`../README.md`](../README.md).
-That file also gives the launch contract and the rules for writing a stage.
+These kernels run one Muse Spark Open (`muse_spark`) decoder layer as one
+persistent launch per rank of a TP8 group, with attention TP8 and MoE TP8/EP1.
+A launch processes either one decode row or 2 to 8 consecutive tokens of a
+speculative verify (`Plan.chain`). It can serve up to two requests, or 16 rows,
+with request-major rows. The row count is a compile-time parameter.
+
+The kernels use the building blocks in [`../README.md`](../README.md). That
+document also describes the launch contract and the rules for writing a stage.
 
 ## Kernels
 
 | Kernel | Layer |
-|---|---|
+| --- | --- |
 | `gluon_muse_spark_layer_gfx950` | A decoder layer with MXFP4 routed experts: sliding-window (RoPE) or full (NoPE) attention, by the `full` flag. |
 
 `layer.py` holds the kernel, its plans (`layer_plan`) and its launcher
@@ -58,7 +59,7 @@ seam. The switch `--decode-monokernel` enables it.
   and the LM head, and keep the regular path.
 - A model is eligible at attention TP8 and MoE TP8 / EP1, with Muse Spark
   Open's dimensions and the constants the kernel bakes in (`KERNEL_CONSTANTS`),
-  BF16 dense projections and norms, and routed experts on a gluon MXFP4 MoE
+  BF16 dense projections and norms, and routed experts on a Gluon MXFP4 MoE
   kernel. The seam decides this once, at load, and logs every other layer
   with its reasons. Startup fails when no layer is eligible.
 - The seam allocates the mailbox scratch on the Iris symmetric heap before
@@ -81,7 +82,7 @@ One launch has 256 CTAs of 8 warps. The stages, in plan order (each module's
 docstring gives its math and task split):
 
 | Module | Stages | Work |
-|---|---|---|
+| --- | --- | --- |
 | `qkvg.py` | qkvg, gate, qnext | The fused q / k / v / output-gate projection, in two K halves. Between two fused layers (past one row) the q / k / v part moves to the end of the launch before: qnext tasks project the out tasks' rows with the next layer's weights into a global buffer, which the next launch's head and attn tasks read with plain loads, so that launch's attention starts at once. With one request a full layer's attention has a task on every CTA, so each gate block splits into two 8-row tasks over all CTAs (half the bytes a task): no attention task waits on a whole gate task. Past 8 rows the CTAs that run both out and qnext issue their qnext weights before their out task, so the weights land while out waits for its inputs. |
 | `attention.py` | head, attn, merge | k norm, RoPE and the KV write; split attention with an online softmax, its K and V copied to an LDS ring two chunks ahead (on a full layer at long context, each warp group over its own keys of a chunk, combined once a split; a BF16 cache copied a page at a time; an FP8 cache scores the cached keys with FP8 MFMAs and q rounded once to FP8, as the regular path does); the LSE merge and the gated head norm. |
 | `attn_tail.py` | oproj, tail1, tail2 | `o_proj` reduce-scattered to the owners; the post-attention norm, residual gate and pre-FFN norm. |
@@ -107,7 +108,7 @@ docstring gives its math and task split):
   computes. The copies add about 4.3 GB per GPU for 60 layers. The regular
   path keeps its weights for prefill.
 - The routed MXFP4 experts are read in place, in the layout of the regular
-  path's gluon MoE (`preprocess_gluon_mxfp4_gfx950_moe_weights`).
+  path's Gluon MoE (`preprocess_gluon_mxfp4_gfx950_moe_weights`).
 - The router takes the owned columns of the FP32 router weight. The norm
   gains are the FP32 `bf16(w + offset)`. The residual gate coefficients stay
   views of the regular path's tensors.
@@ -119,7 +120,7 @@ docstring gives its math and task split):
 ## Files
 
 | File | Contents |
-|---|---|
+| --- | --- |
 | `layer.py` | The plans, the layer kernel and its launcher. |
 | `dims.py` | The dimensions that several modules use. |
 | `qkvg.py`, `attention.py`, `attn_tail.py` | The attention stages. |
@@ -134,7 +135,7 @@ Tests are in `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/`. All but the
 QKVG and attention tests need 8 GPUs.
 
 | Test | Covers |
-|---|---|
+| --- | --- |
 | `test_muse_spark_qkvg_gfx950.py` | The QKVG and gate stages. |
 | `test_muse_spark_attention_gfx950.py` | The attention stages, sliding and full. |
 | `test_muse_spark_attn_tail_gfx950.py` | The output projection and attention tail. |
@@ -142,7 +143,7 @@ QKVG and attention tests need 8 GPUs.
 | `test_muse_spark_pool_gfx950.py` | The pooler. |
 | `test_muse_spark_experts_gfx950.py` | The experts, on the regular path's preprocessed weights. |
 | `test_muse_spark_moe_tail_gfx950.py` | The combine, post-expert projection and boundary. |
-| `test_muse_spark_draft_layer_gfx950.py` | The whole DFlash2 draft layer in one launch across the 8 ranks: the attention half's output, the hand-off to the MLP half (its input is the ranks' sum of every rank's attention partial) and the MLP half's stages; the last layer's final norm. |
+| `test_muse_spark_draft_layer_gfx950.py` | The whole DFlash2 draft layer in one launch across the 8 ranks: the attention half's output, the handoff to the MLP half (its input is the ranks' sum of every rank's attention partial) and the MLP half's stages; the last layer's final norm. |
 | `test_muse_spark_draft_context_gfx950.py` | The context write in one launch across the 8 ranks: every layer's K and V at the rows' slots against fc, hidden_norm and the K/V projection with k RMSNorm and RoPE. |
 | `test_muse_spark_draft_head_gfx950.py` | The draft head in one launch across the 8 ranks: a valid top 16 of every step (BF16 ties may pick other tokens of the same value), the same on every rank, sorted with ties by token id, and the selector's scores of those candidates. |
 | `test_muse_spark_draft_attn_gfx950.py` | The draft's head stage and block attention on one GPU (window cut, short and empty prefixes), and the whole attention half in one launch across the 8 ranks, each stage on the kernel's own input. |

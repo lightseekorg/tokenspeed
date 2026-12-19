@@ -356,6 +356,7 @@ if current_platform().is_amd:
 
 
 if current_platform().is_amd:
+    from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.hyperconnection import (
         MAX_ROWS as _HC_MIX_MAX_ROWS,
     )
@@ -375,6 +376,8 @@ if current_platform().is_amd:
     )
 
     add_state_region_setter(set_mega_mhc_counters_region)
+    # The hyper-connection mix's cached workspaces.
+    add_state_region_setter(set_scratch_region)
 
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),
