@@ -2668,7 +2668,9 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-    from tokenspeed.runtime.layers.attention.configs.dsa import index_k_row_bytes
+    from tokenspeed.runtime.layers.attention.kv_cache.dsa import IndexKPack
+    from tokenspeed.runtime.layers.layernorm import LayerNorm
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 8192)
@@ -2680,6 +2682,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        dsa_index_k_format="mxfp4",
         dsa_kernel_solution=None,
     )
     packed = torch.zeros(
@@ -2695,6 +2698,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         attention.w_kc[:, 0, :] = 1.0625
         attention.w_kc[:, 1, :] = 1
     latent = torch.randn(tokens, 576, device="cuda", dtype=torch.bfloat16)
+    positions = torch.zeros(tokens, device="cuda", dtype=torch.int64)
     slots = torch.arange(128, 128 + tokens, device="cuda", dtype=torch.int64)
     ctx = ForwardContext(
         attn_backend=router,
@@ -2705,39 +2709,42 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         forward_mode=ForwardMode.DECODE,
         output_layout=ForwardOutputLayout(0, 0, tokens // 5, 5),
     )
-    index_cache = torch.zeros(
-        (512, index_k_row_bytes(128, "mxfp4")), device="cuda", dtype=torch.uint8
-    )
     keys = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
     index_query = torch.randn(tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
-    norm_weight = torch.ones(128, device="cuda")
-    norm_bias = torch.zeros(128, device="cuda")
-
-    def write_index(cache, **kwargs):
-        return index_k_layernorm_scatter_and_pack_query(
-            cache,
-            keys,
-            norm_weight,
-            norm_bias,
-            slots,
-            index_query,
-            eps=1e-6,
-            page_size=64,
-            write_mask=None,
-            **kwargs,
-        )
-
+    key_norm = LayerNorm(128, eps=1e-6).cuda()
+    index_cache = pool.get_index_k_buffer(3)
+    index_cache.zero_()
     reference_cache = torch.zeros_like(index_cache)
-    expected_index = write_index(reference_cache)
+    expected_index = index_k_layernorm_scatter_and_pack_query(
+        reference_cache,
+        keys,
+        key_norm.weight,
+        key_norm.bias,
+        slots,
+        index_query,
+        eps=key_norm.variance_epsilon,
+        page_size=pool.index_k_page_size,
+        write_mask=None,
+    )
+    pack = IndexKPack(
+        loc=slots,
+        index_k=keys,
+        write_mask=None,
+        key_norm=key_norm,
+        query=index_query,
+        codes=torch.empty(tokens, 32, 64, device="cuda", dtype=torch.uint8),
+        scales=torch.empty(tokens, 32, device="cuda", dtype=torch.int32),
+    )
 
     def run():
-        query, write, _ = attention._index_launch_prologue(q, latent, ctx, slots)
-        return query, write_index(index_cache, **write)
+        return attention.forward_absorb_qkv_proj(
+            q, latent, positions, ctx, slots, index_pack=pack, fork=StreamFork(None)
+        )
 
     run()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        query, actual_index = run()
+        query = run()
     graph.replay()
 
     # 1.0625 + 2^-10 rounds directly to FP8 1.125; a BF16 intermediate gives 1.0.
@@ -2751,7 +2758,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         latent.to(torch.float8_e4m3fn).view(torch.uint8),
     )
     assert torch.equal(index_cache, reference_cache)
-    for actual, expected in zip(actual_index, expected_index):
+    for actual, expected in zip((pack.codes, pack.scales), expected_index):
         assert torch.equal(actual, expected)
 
 
@@ -3825,9 +3832,9 @@ def test_kvp_mxfp4_decode_fuses_index_k_write_and_query_pack(monkeypatch) -> Non
     pack_calls = []
     orig_pack = pool.set_index_k_buffer_and_pack_query
 
-    def spy_pack(*args, **kwargs):
-        pack_calls.append(kwargs)
-        return orig_pack(*args, **kwargs)
+    def spy_pack(layer_id, pack, **kwargs):
+        pack_calls.append((pack, kwargs))
+        return orig_pack(layer_id, pack, **kwargs)
 
     def stub_topk(indexer_output, ctx, **kwargs):
         seen_topk.append(indexer_output)
@@ -3871,8 +3878,9 @@ def test_kvp_mxfp4_decode_fuses_index_k_write_and_query_pack(monkeypatch) -> Non
         attention.forward_dsa_core(positions, hidden, q_norm, latent, ctx, comm)
 
     assert len(pack_calls) == 1
-    assert pack_calls[0]["write_mask"].tolist() == [True, True, False, False]
-    assert "mla_rope" not in pack_calls[0]
+    pack, launch_kwargs = pack_calls[0]
+    assert pack.write_mask.tolist() == [True, True, False, False]
+    assert "mla_rope" not in launch_kwargs
     assert len(seen_topk) == 1
     out = seen_topk[0]
     want_q, want_s = dsa_quantize_index_query_mxfp4(out.query_rows(0, rows))
