@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -382,7 +383,7 @@ class TestCacheContractMetadataTest:
                 "cpu",
             ),
         )
-        md = backend.forward_metadata
+        md = backend._eager_prefill_metadata()
         assert (md.state_in_blocks_by_group["linear_attention"].tolist()) == ([0])
         assert (md.state_out_blocks_by_group["linear_attention"].tolist()) == ([2])
         # The metadata builds the host boundary tensor once, next to
@@ -417,7 +418,7 @@ class TestCacheContractMetadataTest:
                 "cpu",
             ),
         )
-        md = backend.forward_metadata
+        md = backend._eager_prefill_metadata()
         # One extend row (5 tokens) plus one decode row padded to
         # spec_num_tokens (= 1): boundaries and the raw cat agree.
         assert (md.cu_extend_seq_lens_cpu.tolist()) == ([0, 5, 6])
@@ -429,6 +430,48 @@ class TestCacheContractMetadataTest:
         assert (md.query_start_loc_int64.tolist()) == ([0, 5, 6])
         assert (md.conv_prefill_metadata.batch_indices.tolist()) == ([0, 1])
         assert (md.conv_prefill_metadata.chunk_offsets.tolist()) == ([0, 0])
+
+    def test_an_eager_extend_plans_on_first_read_and_leaves_nothing_behind(self):
+        """An eager extend builds its convolution metadata on first read, once.
+        Replaced unread, as when a prefill-graph replay's metadata stands in,
+        it is freed with nothing built: only ``forward_metadata`` holds it."""
+        from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+            MambaForwardMetadata,
+        )
+
+        torch = self.torch
+        backend = self.backend
+
+        def extend():
+            backend.init_forward_metadata(
+                bs=1,
+                num_extends=1,
+                req_pool_indices=torch.tensor([0], dtype=torch.int32),
+                seq_lens=torch.tensor([8], dtype=torch.int32),
+                forward_mode=self.ForwardMode.EXTEND,
+                block_tables={
+                    "linear_attention": torch.tensor([[0, 2]], dtype=torch.int32)
+                },
+                **_extend_kwargs(
+                    torch,
+                    torch.tensor([8], dtype=torch.int32),
+                    torch.zeros(1, dtype=torch.int32),
+                    "cpu",
+                ),
+            )
+            return backend.forward_metadata
+
+        live = extend()
+        assert live.conv_prefill_metadata is None
+        built = backend._eager_prefill_metadata().conv_prefill_metadata
+        assert built.batch_indices.tolist() == [0]
+        assert backend._eager_prefill_metadata().conv_prefill_metadata is built
+
+        unread = weakref.ref(extend())
+        backend.forward_metadata = MambaForwardMetadata(
+            query_start_loc=None, scan_query_start_loc=None
+        )
+        assert unread() is None
 
     def test_conv_metadata_is_owned_by_each_forward(self):
         torch = self.torch
@@ -449,7 +492,7 @@ class TestCacheContractMetadataTest:
                 },
                 **_extend_kwargs(torch, lens, torch.zeros(2, dtype=torch.int32), "cpu"),
             )
-            saved.append(self.backend.forward_metadata.conv_prefill_metadata)
+            saved.append(self.backend._eager_prefill_metadata().conv_prefill_metadata)
             boundaries.append(self.backend.forward_metadata.query_start_loc_int64)
         # Same total tokens/programs, different request partition. Keep the
         # first forward alive while preparing the next, as overlap can do.

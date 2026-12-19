@@ -21,10 +21,8 @@
 #include "cache/coordinator/gds_tiered.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <queue>

@@ -58,7 +58,7 @@ exec ts serve \
     --trust-remote-code --language-model-only \
     --attention-backend dsa --kda-backend auto \
     --moe-backend flashinfer_trtllm \
-    --kv-cache-dtype fp8 --mamba-ssm-dtype bfloat16 \
+    --kv-cache-dtype fp8 --mamba-ssm-dtype float32 \
     --dsa-index-k-format mxfp4 --indexer-logits-dtype bfloat16 \
     --linear-attn-history-capacity 16 \
     --kvstore-size 170 --kvstore-release-checkpoint-cache \
@@ -67,7 +67,7 @@ exec ts serve \
     --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
     --speculative-num-steps 5 --speculative-num-draft-tokens 6 --speculative-eagle-topk 1 \
     --drafter-attention-backend mha --sampling-backend flashinfer \
-    --enable-speculative-sampling --speculative-rejection-sample-method synthetic \
+    --speculative-rejection-sample-method synthetic \
     --synthetic-acceptance-length 3.671 \
     --disable-health-check --enable-log-request-stats \
     --enable-metrics --metrics-host 0.0.0.0 --metrics-port 8010 \

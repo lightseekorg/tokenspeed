@@ -65,6 +65,8 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile.amd
+          target: source
+          build-args: TOKENSPEED_REF=${{ github.sha }}
           platforms: linux/amd64
           push: true
           tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}

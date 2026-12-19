@@ -21,39 +21,13 @@
 """Native recurrent proposals over the common fixed-block draft round."""
 
 import torch
-
-# Triton-only Inkling2 step kernels outside the registry; Triton serves every supported vendor.
-from tokenspeed_kernel.ops.activation._triton.gated_recurrence import (
-    capped_logit_sum_key_blocks,
-)
 from tokenspeed_kernel.ops.metadata import gather_last_accepted_rows
-
-# A stateful NVIDIA collective outside the registry; without a state the
-# portable block-key path below runs.
-from tokenspeed_kernel.ops.sampling.cute_dsl import (
-    DistArgmaxState,
-    distributed_argmax,
-    supports_dist_argmax_shape,
-)
-from tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax import (
-    merge_argmax_keys,
-)
 from torch import nn
 
+from tokenspeed.runtime.distributed.comm_ops import all_gather
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.forward_step import get_is_cuda_graph_phase
-from tokenspeed.runtime.layers.logits_processor import _dist_argmax_vetoed
-from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
-
-# The distributed argmax reads rows whose width is a multiple of this.
-_STEP_LOGITS_ALIGNMENT = 32
-_STEP_LOGITS_DTYPE = torch.bfloat16
-
-
-def _step_logits_width(shard: int) -> int:
-    """Columns of a step-logits row: the local vocabulary, padded to the alignment."""
-    return -(-shard // _STEP_LOGITS_ALIGNMENT) * _STEP_LOGITS_ALIGNMENT
 
 
 class Inkling2DSpark(DFlash):
@@ -70,8 +44,7 @@ class Inkling2DSpark(DFlash):
     spec_algorithm = "DSPARK"
     sample_from_anchor = False
     uses_shared_context_projection = False
-    # Its recurrent proposal is greedy: it does not sample from or record a q.
-    supports_speculative_sampling = False
+    supports_speculative_sampling = True
 
     def _init_native_buffers(self) -> None:
         context_length = self.draft_model_runner.model_config.context_len
@@ -108,12 +81,8 @@ class Inkling2DSpark(DFlash):
         self._context_cache_locs: torch.Tensor | None = None
         # Whether this round's context K/V is in flight on the side stream.
         self._context_written = False
-        # Step logits, sized before capture by the first proposal.
+        # Sized by the local vocabulary shard when the target head is wired.
         self._step_logits_buf: torch.Tensor | None = None
-        # Without the distributed argmax: the step logits' block argmax keys
-        # and every rank's gathered ones, sized with the step logits.
-        self._step_keys_buf: torch.Tensor | None = None
-        self._step_keys_landing: torch.Tensor | None = None
 
     def wire_target(self, target_model: nn.Module) -> None:
         if (
@@ -127,6 +96,10 @@ class Inkling2DSpark(DFlash):
         self.embed_tokens = self.model.embed_tokens
         self.lm_head = target_model.lm_head
         self.logits_processor = target_model.logits_processor
+        with self.memory_saver_adapter.named_region("runtime_states"):
+            self._step_logits_buf = self.lm_head.weight.new_empty(
+                self.input_buffers.max_bs, self.lm_head.weight.shape[0]
+            )
 
     def _first_layer_embeds(self, flat_ids: torch.Tensor) -> torch.Tensor:
         return self.model.forward_embed(flat_ids)
@@ -238,94 +211,33 @@ class Inkling2DSpark(DFlash):
         features = self.model.compute_f_rnn(last)
         self._proposal_features_buf[: ctx.bs].copy_(features)
 
-    def _step_logits(self, shard: int) -> torch.Tensor:
-        """The step-logits rows: the local vocabulary padded to the
-        distributed argmax's column alignment."""
-        if self._step_logits_buf is None:
-            width = _step_logits_width(shard)
-            max_bs = self.input_buffers.max_bs
-            self._step_logits_buf = torch.empty(
-                (max_bs, width), dtype=_STEP_LOGITS_DTYPE, device=self.device
-            )
-            blocks = capped_logit_sum_key_blocks(width)
-            tp_size = int(self.logits_processor.tp_size)
-            self._step_keys_buf = torch.empty(
-                (max_bs, blocks), dtype=torch.int64, device=self.device
-            )
-            self._step_keys_landing = torch.empty(
-                (tp_size * max_bs, blocks), dtype=torch.int64, device=self.device
-            )
-        return self._step_logits_buf
-
-    def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
-        """Ask for a state over the step-logits rows: one row per request, over
-        the padded shards of the head's ``compute_base_logits`` projection."""
-        tp_size = int(self.logits_processor.tp_size)
-        width = _step_logits_width(int(self.lm_head.weight.shape[0]))
-        dtype = _STEP_LOGITS_DTYPE
-        if (
-            _dist_argmax_vetoed()
-            or not 2 <= tp_size <= 32
-            or not supports_dist_argmax_shape(width, dtype, tp_size)
-        ):
-            return None
-        return self.logits_processor.acquire_dist_argmax_state(
-            self.lm_head,
-            max_M=self.input_buffers.max_bs,
-            skip_ping_pong=False,
-            dtype=dtype,
-        )
-
     def _sample_block(
         self,
         draft_hidden: torch.Tensor,
         block_ids: torch.Tensor,
         next_tokens: torch.Tensor,
     ) -> torch.Tensor:
+        sampler = self._require_draft_sampler()
         hidden = self.model.proposal_rows(draft_hidden)
         base = self.model.compute_base_logits(hidden)
-        count = self.model.markov_head.vocab_count
-        shard = base.shape[-1]
-        logits_out = self._step_logits(shard)[: hidden.shape[0]]
-        state = self._dist_argmax_state
         rows = hidden.shape[0]
-        keys = None
-        if state is None and logits_out.is_cuda:
-            # The step logits leave their block argmax keys; one gather of
-            # those picks the global argmax, the largest logit's lowest
-            # vocabulary id, as the gather of every shard's maximum does.
-            keys = self._step_keys_buf[:rows]
-            tp_size = int(self.logits_processor.tp_size)
-            landing = self._step_keys_landing[: tp_size * rows]
 
         def sample(logits: torch.Tensor, step: int) -> torch.Tensor:
-            if state is not None:
-                # Indices over the -inf-padded shards; the head maps them back to vocabulary ids.
-                return distributed_argmax(state, logits)[1]
-            if keys is not None:
-                gathered = gather_topk_pairs(
-                    keys, landing, tp_size, self.logits_processor.tp_group
-                )
-                return merge_argmax_keys(
-                    gathered,
-                    out=torch.empty(rows, dtype=torch.int32, device=keys.device),
-                )
-            return self._greedy_argmax_vocab_parallel(
-                hidden[:, step],
-                out=None,
-                bias_fn=None,
-                base_logits=logits[:, :count].contiguous(),
-            )
+            if self.logits_processor.tp_size > 1:
+                logits = all_gather(logits, self.logits_processor.tp_group, dim=1)
+            # The recurrence and final stack retain each step's contiguous IDs.
+            draw = next_tokens.new_empty(rows)
+            return sampler.propose(logits[:, : self.vocab_size], step=step, out=draw)
 
         proposals = self.model.markov_head.sample_block(
             base,
             first_prev_tokens=block_ids[:, 0].clamp(0, self.vocab_size - 1),
             hidden_states=hidden,
-            f_rnn=self._proposal_features_buf[: hidden.shape[0]],
-            logits_out=logits_out,
-            keys_out=keys,
+            f_rnn=self._proposal_features_buf[:rows],
+            logits_out=self._step_logits_buf[:rows],
+            keys_out=None,
             sampler=sample,
-            shard_padding=None if state is None else (logits_out.shape[1], shard),
+            shard_padding=None,
         )
         next_tokens[:, 0].copy_(block_ids[:, 0])
         next_tokens[:, 1:].copy_(proposals)

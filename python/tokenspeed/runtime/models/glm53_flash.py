@@ -37,7 +37,6 @@ from typing import Protocol
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
-from tokenspeed_kernel.ops.attention.dsa.triton import workspace_topk_to_global_slots
 from tokenspeed_kernel.ops.residual import (
     mhc_post,
     mhc_pre,
@@ -69,6 +68,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
 from tokenspeed.runtime.layers.dense.fp8 import (
     GroupFp8Rows,
@@ -111,7 +111,6 @@ from tokenspeed.runtime.models.deepseek_v3 import (
 from tokenspeed.runtime.models.glm5 import (
     GlmDsaDecodeTopK,
     GlmDsaIndexer,
-    GlmDsaPrefillTopK,
     GlmMoeDsaAttention,
     load_fused_indexer_projection,
 )
@@ -1269,8 +1268,8 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         indexer_output: Glm53FlashIndexerOutput,
         ctx: ForwardContext,
         num_prefill_tokens: int,
-    ) -> GlmDsaPrefillTopK | None:
-        selected = ctx.attn_backend.require_kpool_runtime().select_prefill(
+    ) -> DsaPrefillTopK | None:
+        return ctx.attn_backend.require_kpool_runtime().select_prefill(
             query=indexer_output.query,
             weights=indexer_output.weights,
             softmax_scale=self.indexer.weights_softmax_scale,
@@ -1278,21 +1277,6 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
             backend=ctx.attn_backend,
             layer_id=self.attn_mqa.layer_id,
             num_prefill_tokens=num_prefill_tokens,
-        )
-        if selected is None:
-            return None
-        return GlmDsaPrefillTopK(
-            workspace_indices=selected.workspace_indices,
-            topk_lens=selected.topk_lens,
-            page_table=selected.page_table,
-            seq_lens=selected.seq_lens,
-            kv_seq_lens=selected.kv_seq_lens,
-            max_seq_len=selected.max_seq_len,
-            kv_workspace_slots=selected.kv_workspace_slots,
-            topk_slots=workspace_topk_to_global_slots(
-                workspace_indices=selected.workspace_indices,
-                kv_workspace_slots=selected.kv_workspace_slots,
-            ),
         )
 
 

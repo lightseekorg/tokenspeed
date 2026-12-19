@@ -97,12 +97,16 @@ def _fp64_reference(normalized, projection, up, projection_scale):
 def _epilogue_cases():
     """Both sides of each split-K row bucket's bound (<= 16, <= 32, up to
     MAX_ROWS), then one partial, two whole and a multi-tile partial 128-row
-    tile past it, with and without the inject rows, padded or not; the
-    projection scale, a runtime multiplier, once per weight layout."""
+    tile past it, with and without the inject rows, the projection with them
+    padded or not; the projection scale, a runtime multiplier, once per weight
+    layout."""
     cases = []
     # Serving stores the projection padded to eight rows (324 -> 328).
     for padded in (True, False):
         for projection_rows in (LOWRANK + HC_COUNT, LOWRANK):
+            if padded and projection_rows % 8 == 0:
+                # Already aligned: padding returns the same weight.
+                continue
             for scale, rows_list in (
                 (1.0, (1, 16, 17, 32, 33, 192, 193, 256, 1000)),
                 (0.25, (33,)),

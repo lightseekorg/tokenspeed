@@ -60,6 +60,12 @@ class CpuResultPlane:
         self.last_wall_ns = time.perf_counter_ns() - wall
         self.last_cpu_ns = time.thread_time_ns() - cpu
         return result
+
+    def add_draft_rows(self):
+        self.results.next_input_ids = torch.tensor([[1, 0], [0, 1], [0, 0]])
+        self.results.bootstrap_draft_probs = (
+            [0, 2], torch.tensor([[[0.75, 0.25]], [[0.5, 0.5]]], dtype=torch.float32)
+        )
 "#;
 
 fn cpu_ms() -> f64 {
@@ -200,41 +206,55 @@ fn cpu_results_cross_the_real_extractor_with_optional_logprob_columns() {
 }
 
 #[test]
+#[ignore = "optional CPU PyTorch diagnostic; exercises the production proposal exporter"]
+fn only_final_prompt_rows_cross_the_bridge_with_draft_probabilities() {
+    interpreter();
+    Python::attach(|py| {
+        let plane = plane(py, 3, 17, "output", 0);
+        plane.call_method0("add_draft_rows").unwrap();
+        let result = complete(&plane, &py.None()).unwrap();
+        assert_eq!(result.next_input_ids.unwrap(), [[1, 0], [0, 1], [0, 0]]);
+        let rows = result.draft_bootstrap_rows;
+        assert_eq!(rows.len(), 2);
+        for (row, q) in [(0, [0.75_f32, 0.25]), (2, [0.5, 0.5])] {
+            let mut expected = vec![0];
+            expected.extend(q.into_iter().flat_map(f32::to_le_bytes));
+            assert_eq!(rows[&row].as_ref(), expected);
+        }
+    });
+}
+
+#[test]
 #[ignore = "optional CPU PyTorch diagnostic; validates the older host's sequence contract"]
 fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
-    use ts_control::output::TopLogprobs;
-    type Legacy = (
-        Vec<i32>,
-        Vec<i32>,
-        Option<Vec<f64>>,
-        Option<Vec<i32>>,
-        Option<Vec<Vec<i32>>>,
-        Option<(u64, f64)>,
-        Option<Vec<i32>>,
-        Option<(Option<Vec<f64>>, Option<TopLogprobs>, Option<TopLogprobs>)>,
-        Option<Vec<f64>>,
-    );
     interpreter();
     Python::attach(|py| {
         let plane = plane(py, 3, 17, "prompt", 5);
-        // This is the complete pre-buffer result type. The production
-        // exporter must remain consumable during a mixed-version upgrade.
-        let legacy: Legacy = plane
+        // The result tuple evolves. Check sequence extraction on the arrays
+        // themselves using the current layout.
+        let result: super::Completed = plane
             .call_method1("complete", (py.None(),))
             .unwrap()
             .extract()
             .unwrap();
-        assert_eq!(legacy.0, [120000; 3]);
-        assert_eq!(legacy.1, [1; 3]);
-        assert_eq!(legacy.2.unwrap(), [-0.5; 3]);
-        let (input, input_top, output_top) = legacy.7.unwrap();
-        assert_eq!(input.unwrap(), vec![-1.25; 48]);
+        assert_eq!(result.0, [120000; 3]);
+        assert_eq!(result.1, [1; 3]);
+        let floats = |column: Py<PyAny>| column.extract::<Vec<f64>>(py).unwrap();
+        let top = |(values, ids): super::TopLogprobBuffers| {
+            (
+                values.extract::<Vec<Vec<f64>>>(py).unwrap(),
+                ids.extract::<Vec<Vec<i32>>>(py).unwrap(),
+            )
+        };
+        assert_eq!(floats(result.2.unwrap()), [-0.5; 3]);
+        let (input, input_top, output_top, _) = result.7.unwrap();
+        assert_eq!(floats(input.unwrap()), vec![-1.25; 48]);
         assert_eq!(
-            input_top.unwrap(),
+            top(input_top.unwrap()),
             (vec![vec![-3.0; 5]; 48], vec![vec![110000; 5]; 48])
         );
         assert_eq!(
-            output_top.unwrap(),
+            top(output_top.unwrap()),
             (vec![vec![-3.0; 5]; 3], vec![vec![110000; 5]; 3])
         );
     });

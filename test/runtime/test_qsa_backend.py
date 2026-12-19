@@ -1150,7 +1150,6 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
-        enable_speculative_sampling=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
@@ -1165,7 +1164,6 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
         sampler = TritonSamplingBackend(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                enable_speculative_sampling=False,
                 sampling_stream="batch",
                 logprob_order="torch",
                 max_bs=96,

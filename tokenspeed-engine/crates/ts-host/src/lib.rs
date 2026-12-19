@@ -395,6 +395,7 @@ struct HostConfig {
     limits: IngressLimits,
     stream_interval: i64,
     spec_num_tokens: Option<usize>,
+    require_remote_draft_probs: bool,
     ngram_context_len: usize,
     request_token_history: bool,
     request_token_history_lookback: Option<usize>,
@@ -702,6 +703,7 @@ impl HostConfig {
             },
             stream_interval: config.getattr("stream_interval")?.extract()?,
             spec_num_tokens: config.getattr("spec_num_tokens")?.extract()?,
+            require_remote_draft_probs: config.getattr("require_remote_draft_probs")?.extract()?,
             ngram_context_len: config.getattr("ngram_context_len")?.extract()?,
             request_token_history: config.getattr("request_token_history")?.extract()?,
             request_token_history_lookback: config
@@ -997,6 +999,23 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                     role,
                     replica_memory_transitions,
                 )?;
+                if let Some(width) = config
+                    .spec_num_tokens
+                    .filter(|&width| config.require_remote_draft_probs && width > 1)
+                {
+                    let k = config.limits.logprobs.full_vocab_top_k;
+                    ts_pd::validate_draft_status(
+                        width,
+                        config.limits.vocab_size as usize,
+                        config.limits.enable_output_logprobs,
+                        if k == 0 {
+                            0
+                        } else {
+                            ts_wire::topk::row_bytes(k)
+                        },
+                    )
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                }
                 if let Some(peer) = &peer_sharing {
                     config.controls.shared_weight_version = Some(peer.weight_version().to_owned());
                 }
@@ -1164,6 +1183,9 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let loop_config = LoopConfig {
         in_flight_depth: config.in_flight_depth,
         limits: config.limits,
+        required_draft_width: config.spec_num_tokens.filter(|&width| {
+            role == Role::Decode && config.require_remote_draft_probs && width > 1
+        }),
         kv_total_pages: config.kv_total_pages,
         kv_token_capacity: config.kv_token_capacity,
         ngram_context_len: config.ngram_context_len,

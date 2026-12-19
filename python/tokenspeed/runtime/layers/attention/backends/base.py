@@ -232,6 +232,11 @@ class CachePoolBinding:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
 
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        """Route unavailable MTP history rows to the padding slot in every cache group."""
+        for backend in self.child_backends():
+            backend.mask_draft_write_locations(missing)
+
     def replay_retirement_enabled(self) -> bool:
         """Whether the host must order request-exit replay before cache reuse."""
         return any(
@@ -590,10 +595,7 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
-    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
-    # a draft's rows independently of the batch. Left False, the flag is
-    # never read: the launch would look right while the draft's decode
-    # attention stays batch-dependent, so a drafter refuses the pairing.
+    # Bitwise DFLASH requires batch-invariant decode on every attention path.
     supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:

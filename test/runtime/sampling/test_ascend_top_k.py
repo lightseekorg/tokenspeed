@@ -46,7 +46,6 @@ def test_finite_top_k_cap_and_disabled_survive_graph_replay(top_p, implicit_cap)
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             npu_sampling_top_p_top_k_cap=implicit_cap,
@@ -126,7 +125,6 @@ def test_sampling_with_nan_detection_is_graph_safe(verify, implicit_cap, top_k):
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             npu_sampling_top_p_top_k_cap=implicit_cap,
@@ -202,7 +200,6 @@ def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify,
     backend = ascend_full.AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             npu_sampling_top_p_top_k_cap=False,
@@ -256,7 +253,6 @@ def test_graph_logprobs_use_original_logits(width):
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=1,
