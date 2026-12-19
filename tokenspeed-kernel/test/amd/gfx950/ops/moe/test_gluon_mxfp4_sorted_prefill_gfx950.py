@@ -25,8 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
-from torch.profiler import ProfilerActivity, profile
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
     pytest.skip(
@@ -927,16 +926,14 @@ def test_wide_tiles_write_every_route_as_the_general_kernels(
     )
     key = (HIDDEN, INTER, INTER, EXPERTS, EXPERTS, TOP_K)
     monkeypatch.setitem(tuning._GROUPED_MOE_CONFIGS, key, ((1, 1 << 20, wide),))
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as launched:
         block, inter, out = layer()
-        torch.cuda.synchronize()
-    launched = {event.name for event in prof.events()}
     # Both stages ran their wide kernels, not a silent general-kernel fallback.
     for name in (
         "gluon_mxfp4_moe_stage1_e2m1_wide_gfx950",
         "gluon_mxfp4_moe_stage2_e2m1_wide_gfx950",
     ):
-        assert any(event.startswith(name) for event in launched), name
+        assert any(launch.startswith(name) for launch in launched), name
     assert block == 64
     assert today_block == (128 if rows > 1280 else 64)
     assert torch.equal(inter, today_inter)
