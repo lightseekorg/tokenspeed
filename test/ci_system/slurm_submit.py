@@ -43,6 +43,10 @@ PR_RE = re.compile(
 REPOSITORY_RE = re.compile(r"^(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+PYTEST_SUMMARY_RE = re.compile(r"=+ short test summary info =+")
+# pytest puts one space before the test name. Captured log records pad the level
+# ("ERROR    module:file.py:12 message") and do not say which test failed.
+PYTEST_FAILURE_RE = re.compile(r"(?:FAILED|ERROR) \S")
 TERMINAL_STATES = frozenset(
     {
         "BOOT_FAIL",
@@ -1234,13 +1238,22 @@ def failure_excerpt(log: Path) -> tuple[str, bool]:
     tail: deque[str] = deque(maxlen=40)
     failures: list[str] = []
     errors: list[str] = []
+    new_summary = False
     with log.open(errors="replace") as stream:
         for raw in stream:
             line = clean_report_text(raw).rstrip()[:1000]
             if line:
                 tail.append(line)
-            if line.startswith(("FAILED ", "ERROR ")) and len(failures) < 10:
-                failures.append(line)
+            if PYTEST_SUMMARY_RE.fullmatch(line):
+                new_summary = True
+            elif PYTEST_FAILURE_RE.match(line):
+                # A failed test that runs pytest itself prints the inner summary
+                # in its captured output, before the summary that names the test.
+                if new_summary:
+                    failures.clear()
+                    new_summary = False
+                if len(failures) < 10:
+                    failures.append(line)
             elif (line.startswith("error: ") or re.match(r"^E\s{3,}", line)) and len(
                 errors
             ) < 20:

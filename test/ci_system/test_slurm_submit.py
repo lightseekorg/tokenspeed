@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -1317,6 +1318,48 @@ def test_failed_pack_reports_test_error_when_exit_code_never_arrives(
     output = capsys.readouterr().out
     assert f"ut-0: FAILED (exit 1:0). {failure}" in output
     assert f"ut-1: FAILED (exit unknown). {no_step}" in output
+
+
+def test_failed_task_annotation_names_the_test_pytest_reports(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    # The failing test logs an error and runs pytest on a file that fails too,
+    # so its captured output holds both before pytest's own summary.
+    (tmp_path / "inner.py").write_text("def test_inner():\n    assert not True\n")
+    (tmp_path / "outer.py").write_text(textwrap.dedent("""
+            import logging
+            import subprocess
+            import sys
+
+
+            def test_outer():
+                logging.getLogger("cache").error("expected cleanup error")
+                command = [sys.executable, "-m", "pytest", "inner.py"]
+                subprocess.run(command, check=False)
+                raise ValueError("real cause")
+            """))
+    runs = tmp_path / "runs"
+    submissions = make_pack(runs, 1)
+    directory = submissions[0].log.parent
+    (directory / "result.json").write_text('{"ok": false}')
+    (directory / "exit-code").write_text("1")
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "outer.py"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert re.search(r"^ERROR +cache:outer.py", completed.stdout, re.MULTILINE)
+    assert re.search(r"^FAILED inner.py::test_inner", completed.stdout, re.MULTILINE)
+    submissions[0].log.write_text(completed.stdout)
+
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    assert not write_report(submissions, states, runs, tmp_path / "report")
+    failure = "FAILED outer.py::test_outer - ValueError: real cause"
+    assert f"ut-0: FAILED (exit 1:0). {failure}" in capsys.readouterr().out
 
 
 def test_interrupted_pack_reports_without_waiting(monkeypatch, tmp_path):
