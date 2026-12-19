@@ -170,9 +170,11 @@ class GdnStateCheckpoints:
     cu_starts: torch.Tensor
 
 
-# Chunk-prefill kernels whose launch geometry depends only on the sequence count
-# and which read the sequence bounds on device.
-_DEVICE_BOUNDS_CHUNK_PREFILL = frozenset({"flashinfer_gdn_chunk_prefill"})
+# Chunk-prefill kernels whose launch geometry depends only on the token extent
+# and the sequence count, and which read the sequence bounds on device.
+_DEVICE_BOUNDS_CHUNK_PREFILL = frozenset(
+    {"flashinfer_gdn_chunk_prefill", "gluon_gdn_chunk_prefill_gfx950"}
+)
 
 
 def _chunk_prefill_traits(
@@ -204,11 +206,13 @@ def gdn_chunk_prefill_capturable(
     qk_l2norm: bool,
     state_checkpoints: bool,
 ) -> bool:
-    """Whether a CUDA graph can capture ``gdn_chunk_prefill`` at a fixed sequence count.
+    """Whether a CUDA graph can capture ``gdn_chunk_prefill`` at a fixed shape.
 
-    The kernel selected for this geometry must size its launch from the number
-    of sequences alone and read ``cu_seqlens`` on device, so a graph replayed
-    with rewritten bounds of the same sequence count stays valid. With
+    The kernel selected for this geometry must size its launch from the packed
+    token extent and the number of sequences alone and read ``cu_seqlens`` on
+    device, so a graph replayed with rewritten bounds of the same token extent
+    and sequence count stays valid. Output rows past the last bound are
+    unspecified; the caller clears them. With
     ``state_checkpoints`` it must also read ``GdnStateCheckpoints.cu_starts``
     on device; the interval and buffer stay those of the capture.
 

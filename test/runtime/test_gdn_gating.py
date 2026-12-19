@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The GDN prefill decay gate against its FP32 definition."""
+"""The GDN prefill gates: the decay against its FP32 definition, beta
+against ``torch.sigmoid``."""
 
 from __future__ import annotations
 
@@ -47,16 +48,19 @@ def _reference(A_log, a, dt_bias, beta=1.0, threshold=20.0):
 
 
 def _inputs(rows, heads, seed, *, width=None, dtype=torch.bfloat16):
+    """``(A_log, a, dt_bias, b)``; a and b are column views of one projection."""
     generator = torch.Generator(device="cuda").manual_seed(seed)
-    width = heads if width is None else width
-    # A wide projection: the gate reads its last ``heads`` columns as a view.
+    width = 2 * heads if width is None else width
+    # A wide projection: the gates read its first and last ``heads`` columns
+    # as views, as the model's split of its b/a projection hands them over.
     projection = (torch.randn(rows, width, device="cuda", generator=generator) * 4).to(
         dtype
     )
     a = projection[:, width - heads :]
+    b = projection[:, :heads]
     A_log = torch.randn(heads, device="cuda", generator=generator)
     dt_bias = torch.randn(heads, device="cuda", generator=generator)
-    return A_log, a, dt_bias
+    return A_log, a, dt_bias, b
 
 
 @pytest.mark.parametrize("rows", [1, 3, 16, 17, 1000, 16384])
@@ -64,10 +68,11 @@ def _inputs(rows, heads, seed, *, width=None, dtype=torch.bfloat16):
 def test_gate_matches_fp32_definition(rows, heads):
     from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
 
-    A_log, a, dt_bias = _inputs(rows, heads, 7 + rows + heads, width=4 * heads)
-    g = fused_gdn_gating(A_log, a, dt_bias)
+    A_log, a, dt_bias, b = _inputs(rows, heads, 7 + rows + heads, width=4 * heads)
+    g, beta = fused_gdn_gating(A_log, a, dt_bias, b)
     assert g.shape == (rows, heads) and g.dtype == torch.float32
-    assert g.is_contiguous()
+    assert g.is_contiguous() and beta.is_contiguous()
+    assert torch.equal(beta, b.sigmoid())
     # The kernel's exp/log are approximate; softplus of very negative inputs
     # keeps ~1e-4 relative accuracy.
     torch.testing.assert_close(g, _reference(A_log, a, dt_bias), rtol=5e-4, atol=2e-6)
@@ -76,9 +81,9 @@ def test_gate_matches_fp32_definition(rows, heads):
 def test_large_inputs_take_the_linear_branch():
     from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
 
-    A_log, a, dt_bias = _inputs(64, 48, 3)
+    A_log, a, dt_bias, b = _inputs(64, 48, 3)
     a.fill_(40.0)
-    g = fused_gdn_gating(A_log, a, dt_bias)
+    g, _ = fused_gdn_gating(A_log, a, dt_bias, b)
     expected = -torch.exp(A_log) * (40.0 + dt_bias)
     torch.testing.assert_close(g, expected.expand_as(g), rtol=1e-6, atol=0)
 
@@ -86,11 +91,11 @@ def test_large_inputs_take_the_linear_branch():
 def test_strided_view_matches_contiguous_copy_bitwise():
     from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
 
-    A_log, a, dt_bias = _inputs(4099, 48, 11, width=6 * 48)
-    assert not a.is_contiguous()
+    A_log, a, dt_bias, b = _inputs(4099, 48, 11, width=6 * 48)
+    assert not a.is_contiguous() and not b.is_contiguous()
     torch.testing.assert_close(
-        fused_gdn_gating(A_log, a, dt_bias),
-        fused_gdn_gating(A_log, a.contiguous(), dt_bias),
+        fused_gdn_gating(A_log, a, dt_bias, b),
+        fused_gdn_gating(A_log, a.contiguous(), dt_bias, b.contiguous()),
         rtol=0,
         atol=0,
     )
@@ -104,16 +109,15 @@ def test_row_offsets_past_int32():
     # written, so the test stays cheap.
     heads, stride = 48, 2**20
     rows = 2**31 // stride + 1
-    buffer = torch.empty(2**31 + heads, device="cuda", dtype=torch.bfloat16)
+    buffer = torch.empty(2**31 + 2 * heads, device="cuda", dtype=torch.bfloat16)
     a = buffer.as_strided((rows, heads), (stride, 1))
-    A_log, values, dt_bias = _inputs(rows, heads, 13)
+    b = buffer.as_strided((rows, heads), (stride, 1), heads)
+    A_log, values, dt_bias, logits = _inputs(rows, heads, 13)
     a.copy_(values)
-    torch.testing.assert_close(
-        fused_gdn_gating(A_log, a, dt_bias),
-        _reference(A_log, a, dt_bias),
-        rtol=5e-4,
-        atol=2e-6,
-    )
+    b.copy_(logits)
+    g, beta = fused_gdn_gating(A_log, a, dt_bias, b)
+    torch.testing.assert_close(g, _reference(A_log, a, dt_bias), rtol=5e-4, atol=2e-6)
+    assert torch.equal(beta, b.sigmoid())
 
 
 def test_row_counts_compile_no_new_specialization():
@@ -134,11 +138,11 @@ def test_row_counts_compile_no_new_specialization():
     helper = importlib.util.module_from_spec(helper_spec)
     helper_spec.loader.exec_module(helper)
 
-    A_log, a, dt_bias = _inputs(4096, 48, 5, width=2 * 48)
-    fused_gdn_gating(A_log, a[:16], dt_bias)
+    A_log, a, dt_bias, b = _inputs(4096, 48, 5, width=2 * 48)
+    fused_gdn_gating(A_log, a[:16], dt_bias, b[:16])
     with helper.assert_no_triton_compile(fused_gdn_gating_kernel):
         for rows in (1, 17, 31, 32, 4095, 4096):
-            fused_gdn_gating(A_log, a[:rows], dt_bias)
+            fused_gdn_gating(A_log, a[:rows], dt_bias, b[:rows])
 
 
 if __name__ == "__main__":

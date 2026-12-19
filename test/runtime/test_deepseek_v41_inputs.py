@@ -251,6 +251,40 @@ def test_decode_override_clears_only_consumed_flags_without_host_sync(buffers):
     ]
 
 
+def test_decode_inputs_arrive_bounded_by_their_vocabularies(buffers):
+    """A decode forward reads each slot's verify window in one gather: the
+    last verified token bounded by the input vocabulary, the candidates by
+    the output vocabulary, and nothing past the live rows."""
+    device = buffers[0].device
+    ib = InputBuffers(
+        max_bs=4, max_num_tokens=32, state_write_padding_pool_index=5, device=device
+    )
+    runtime = RuntimeStates(
+        req_pool_size=5,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=100,
+        output_length=4,
+        device=device,
+    )
+    runtime.valid_cache_lengths.fill_(2)
+    runtime.future_input_map.fill_(7)
+    runtime.future_input_map[2] = torch.tensor([120, 120, 99, -4], dtype=torch.int32)
+    runtime.future_input_map[4] = torch.tensor([500, 3, 100, 64], dtype=torch.int32)
+    runtime.spec_candidates_ready.fill_(True)
+    states = {"a": _state([10, 11, 12], []), "b": _state([20, 21, 22], [])}
+    op = _op(states, ["a", "b"], [2, 4], [4, 4], [], [], None)
+    ib.input_ids_buf.fill_(-9)
+
+    ids = ib.fill_input_buffers(op, runtime, 8)
+    tail = ib.input_ids_buf[8:].clone()
+    ib.load_round_inputs(op, runtime, 8, ids, ngram_inputs=None)
+
+    assert ib.input_ids_buf[:8].tolist() == [120, 99, 99, 0, 127, 3, 99, 64]
+    assert torch.equal(ib.input_ids_buf[8:], tail)
+    # The slots' windows are the drafter's and stay as written.
+    assert runtime.future_input_map[2].tolist() == [120, 120, 99, -4]
+
+
 def _expected(tokens, positions):
     return [
         [

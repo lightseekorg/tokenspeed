@@ -70,6 +70,7 @@ from tokenspeed.runtime.models.qwen4_exp_monokernel import (
     enable_decode_monokernels,
 )
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.tensor import select_rows
 
 # The draft's embedding input projection, BF16 in every Quark export.
 _MTP_FC_EMBEDDING = "mtp.fc_embedding"
@@ -110,24 +111,33 @@ def _resolve_mtp_quant_config(
     return draft_config
 
 
-# The MTP layer's MoE block: the one module the draft's MXFP4 expert config
-# quantizes (its routed experts).
+# The MTP layer's MoE block. The draft's MXFP4 expert config quantizes its
+# routed experts (the block itself) and its shared expert's two projections,
+# as the target's layers hold theirs.
 _MTP_MOE_PREFIX = "mtp.layers.0.mlp"
-# A routed expert projection of the MTP layer in the checkpoint.
+_MTP_MXFP4_MODULES = (
+    _MTP_MOE_PREFIX,
+    f"{_MTP_MOE_PREFIX}.shared_expert.gate_up_proj",
+    f"{_MTP_MOE_PREFIX}.shared_expert.down_proj",
+)
+# A routed or shared expert projection of the MTP layer in the checkpoint.
 _MTP_EXPERT_WEIGHT = re.compile(
-    r"mtp\.layers\.0\.mlp\.experts\.\d+\.(gate|up|down)_proj\.weight"
+    r"mtp\.layers\.0\.mlp\.(experts\.\d+|shared_expert)"
+    r"\.(gate|up|down)_proj\.weight"
 )
 
 
 def _mtp_mxfp4_experts_config(quant_config: QuantizationConfig | None) -> Mxfp4Config:
-    """The quantization config of a draft whose BF16 routed experts quantize
-    to MXFP4 at load (``--speculative-draft-moe-quantization mxfp4``).
+    """The quantization config of a draft whose BF16 routed and shared
+    experts quantize to MXFP4 at load (``--speculative-draft-moe-quantization
+    mxfp4``).
 
     It is the target's Quark MXFP4 scheme (weights and, when the target has
     them, dynamic MXFP4 or FP8 activations), with every module but the MTP
-    layer's MoE block ignored: the routed experts take the target's MXFP4 MoE
-    kernels, and every other draft module stays BF16 as the checkpoint
-    holds it.
+    layer's MoE block and its shared expert ignored: the experts take the
+    target's MXFP4 MoE kernels (and its decode monokernel, which reads MXFP4
+    routed experts next to an MXFP4 shared expert), and every other draft
+    module stays BF16 as the checkpoint holds it.
     """
     if (
         not isinstance(quant_config, Mxfp4Config)
@@ -140,7 +150,9 @@ def _mtp_mxfp4_experts_config(quant_config: QuantizationConfig | None) -> Mxfp4C
             f"{type(quant_config).__name__}"
         )
     return Mxfp4Config(
-        ignored_layers=[f"re:(?!{re.escape(_MTP_MOE_PREFIX)}$)"],
+        ignored_layers=[
+            f"re:(?!({'|'.join(re.escape(m) for m in _MTP_MXFP4_MODULES)})$)"
+        ],
         is_checkpoint_mxfp4_serialized=True,
         is_w4a8_fp8=quant_config.is_w4a8_fp8,
         use_dynamic_mxfp4_activations=quant_config.use_dynamic_mxfp4_activations,
@@ -165,7 +177,8 @@ def _draft_quant_config(
 def quantize_mtp_experts_to_mxfp4(
     weights: Iterable[tuple[str, torch.Tensor]], device: torch.device
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Serialize the MTP layer's BF16 routed experts as MXFP4 in the stream.
+    """Serialize the MTP layer's BF16 routed and shared experts as MXFP4 in
+    the stream.
 
     Each expert projection's ``weight`` becomes the packed E2M1 codes and a
     ``weight_scale`` of E8M0 exponents, as the target's Quark experts are
@@ -191,17 +204,22 @@ def quantize_mtp_experts_to_mxfp4(
 
 
 def _check_only_experts_quantized(model: nn.Module) -> None:
-    """Fail unless the MXFP4 expert config left every dense linear BF16."""
+    """Fail unless the MXFP4 expert config left every dense linear but the
+    shared expert's projections BF16."""
+    shared = tuple(
+        module.removeprefix(_MTP_MOE_PREFIX) for module in _MTP_MXFP4_MODULES[1:]
+    )
     quantized = [
         name
         for name, module in model.named_modules()
         if isinstance(module, LinearBase)
         and not isinstance(module.quant_method, UnquantizedLinearMethod)
+        and not name.endswith(shared)
     ]
     if quantized:
         raise RuntimeError(
             "the MXFP4 draft expert config quantized dense draft modules "
-            f"{quantized}; only the routed experts take MXFP4"
+            f"{quantized}; only the routed and shared experts take MXFP4"
         )
 
 
@@ -249,23 +267,25 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
                 positions, q, k, v, gate, ctx, topk_indices=topk_indices
             )
         rows = ctx.gather_ids
+        live_gate = None if gate is None else select_rows(gate, rows)
         if topk_indices is None:
             output = self.attn.attend_live_rows(q, k, v, positions, ctx)
-        else:
-            # Sparse QSA attends the live rows in the round's own mode.
-            ctx.draft_narrowing.publish_accepted_prefix()
-            q = self.attn.prologue(q, k, v, positions, ctx).q
-            output = self.attn(
-                q.index_select(0, rows),
-                k=None,
-                v=None,
-                positions=None,
-                ctx=ctx,
-                topk_indices=topk_indices.index_select(0, rows),
-            )
-        if gate is not None:
-            sigmoid_mul(output, gate.index_select(0, rows))
-        return output
+            if live_gate is not None:
+                sigmoid_mul(output, live_gate)
+            return output
+        # Sparse QSA attends the live rows in the round's own mode, and gates
+        # them where it stores the output.
+        ctx.draft_narrowing.publish_accepted_prefix()
+        q = self.attn.prologue(q, k, v, positions, ctx).q
+        return self.attn(
+            select_rows(q, rows),
+            k=None,
+            v=None,
+            positions=None,
+            ctx=ctx,
+            topk_indices=select_rows(topk_indices, rows),
+            sigmoid_output_gate=live_gate,
+        )
 
     def write_kv(
         self,
@@ -298,9 +318,7 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
             else self.self_attention(kwargs["positions"], mixed, ctx)
         )
         if ctx.draft_narrowing is not None and not ctx.forward_mode.is_idle():
-            residuals = tuple(
-                value.index_select(0, ctx.gather_ids) for value in residuals
-            )
+            residuals = tuple(select_rows(value, ctx.gather_ids) for value in residuals)
         mixed, residuals = self._finish_attention(attention_output, residuals, ctx)
         return self._run_mlp(mixed, residuals, ctx)
 
@@ -486,7 +504,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         prefill_topk, decode_topk = dsa_topk
         if decode_topk is None or decode_topk.shape[0] == 0:
             return dsa_topk
-        return prefill_topk, decode_topk.index_select(0, gather_ids)
+        return prefill_topk, select_rows(decode_topk, gather_ids)
 
     def begin_split_round(
         self, ctx: ForwardContext, rows: int
@@ -520,10 +538,13 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
     ) -> torch.Tensor:
         embedded = self.pre_fc_norm_embedding(input_embeds)
         embedded, _ = self.fc_embedding(embedded)
-        hidden = self.pre_fc_norm_hidden(captured_hidden_states).unflatten(
+        streams = self.pre_fc_norm_hidden(captured_hidden_states).unflatten(
             -1, (self.hc_count, self.hidden_size)
         )
-        hidden, _ = self.fc_hidden(hidden)
+        # One projection row per residual stream. The GEMM registry selects its
+        # decode kernels for a 2-D activation only; a 3-D one reaches hipBLASLt.
+        hidden, _ = self.fc_hidden(streams.flatten(0, 1))
+        hidden = hidden.unflatten(0, streams.shape[:2])
         return (hidden + embedded.unsqueeze(-2)).flatten(-2)
 
     @torch.no_grad()

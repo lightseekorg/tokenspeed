@@ -721,7 +721,29 @@ run that needs the bitwise claim of this document across a prefix hit must
 resume at a kernel-chunk multiple -- which the rl-bitwise flows do by
 construction, their prompts being the complete prefix of a finished
 sequence. Within one forward the recurrent kernels keep their batch
-invariance: a request's state does not depend on its co-batch.
+invariance: a request's state does not depend on its co-batch. A GDN prefill
+kernel that splits long sequences into time groups is the exception. The
+number of groups follows how many long sequences share the forward, and the
+group hand-off rounds through BF16. So the rounding of a long request can
+follow its long co-batch. Short requests, bucket padding and unused request
+slots never change it, and chunk boundaries stay counted from the start of
+each sequence.
+
+Prefill graphs run every token-shaped kernel at the row count of the token
+bucket. Row-local kernels match the unpadded call bit for bit, and padding
+rows leave each inline layer at zero. A kernel that selects its
+implementation, tactic or split count by row count can give a live row
+different bits. Then the greedy tokens of a request can differ from the
+unpadded route when its top logits are close. A forward's rounding also
+follows its batch composition and request order on every route, fully eager
+included. The same prompts in the same order and batch split are bitwise
+identical from run to run. To compare concurrent requests across runs or
+builds, keep the request order and the batch split fixed.
+
+The ReplaySSM commit (`gdn_replay_commit`) rebuilds each request's accepted
+state from its own committed state and accepted tokens only, so it is batch
+invariant and deterministic. It applies the sequential FP32 delta rule per
+token and rounds once to the pool dtype.
 
 ## Retraction is a byte copy: the bitwise continuation oracle
 

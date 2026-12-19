@@ -578,6 +578,30 @@ def test_qsa_stream_and_logits_paths_select_alike_on_gfx950() -> None:
     torch.testing.assert_close(by_path["stream"], by_path["logits"], rtol=0, atol=0)
 
 
+def test_registered_stream_raises_a_small_budget_to_whole_chunks() -> None:
+    # The registered op keeps chunks wide enough to fill the GPU, so a budget
+    # below one row of scores (an error for the bare launcher) still selects
+    # what the logits path selects.
+    inputs = _inputs([300], [9000])
+    selected = qsa_block_topk_stream(
+        *inputs,
+        page_size=_PAGE_SIZE,
+        block_topk=512,
+        queries_per_request=None,
+        max_partial_bytes=0,
+        enable_pdl=False,
+        solution=None,
+        override=None,
+    )
+    scores = launch_gluon_qsa_block_scores_gfx950(
+        *inputs, page_size=_PAGE_SIZE, queries_per_request=None
+    )
+    expected = launch_gluon_qsa_block_topk_select_gfx950(
+        scores, 512, lengths=inputs[-1]
+    )
+    torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+
+
 # Small batches (up to 16 rows) of long rows (decode at long context) spread
 # each row over column chunks: histogram and compaction passes list the row's
 # candidates, which the one-program selection then resolves. Rows up to

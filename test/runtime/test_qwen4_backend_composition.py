@@ -24,7 +24,7 @@ Cover target consumer combinations and the draft/width-one allocation gates;
 draft views never own GDN or PLE consumers.
 """
 
-from importlib import import_module
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -40,6 +40,9 @@ from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroup
 from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
     Qwen4ExpBackend,
 )
+from tokenspeed.runtime.layers.attention.backends.support import (
+    resolve_cuda_graph_support,
+)
 from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
@@ -47,8 +50,13 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    FULL_ATTENTION,
+    CacheGroupSpec,
+)
 from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
+from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
 def _config(*, is_draft: bool, width: int):
@@ -128,6 +136,20 @@ def test_composition_uses_local_fields_without_requiring_linear_layers(
     if backend.indexer_backend is not None:
         assert backend.indexer_backend.full_attn_backend is full
         assert backend.indexer_backend.cache_pool is None
+
+
+@pytest.mark.parametrize("enable_memory_saver", [False, True])
+def test_memory_saver_turns_off_prefill_graphs_only(monkeypatch, enable_memory_saver):
+    """Under the memory saver the composite captures no prefill graph, and its
+    decode graphs stay on."""
+    monkeypatch.setitem(
+        global_server_args_dict, "enable_memory_saver", enable_memory_saver
+    )
+    config = _config(is_draft=False, width=4)
+    attention = AttentionBackend(config, config.component(SoftmaxAttnConfig))
+    support = resolve_cuda_graph_support(Qwen4ExpBackend(config, attention, None, None))
+    assert support.prefill_graph is not enable_memory_saver
+    assert support.decode_graph
 
 
 @pytest.mark.parametrize("is_draft", [False, True])
@@ -226,13 +248,13 @@ def test_verify_workspace_counts_each_consumer_once_and_checks_zero_budget(
 def test_hybrid_factory_selects_gdn_only_for_local_state(
     monkeypatch, is_qwen4, has_linear_config, has_local_state
 ):
-    # Load the subclass before replacing its base class with a constructor mock.
-    import_module("tokenspeed.runtime.layers.attention.backends.state.kda")
     full = SimpleNamespace(device="cpu", spec_num_tokens=1)
-    gdn = SimpleNamespace(set_kv_pool=Mock(), commit_verified_state=Mock())
+    gdn = SimpleNamespace(set_kv_pool=Mock(), commit_state_after_acceptance=Mock())
     factory = Mock(return_value=gdn)
+    # The registry's GDN factory constructs this class; its real constructor
+    # reads the model's linear-attention geometry, which this test does not build.
     monkeypatch.setattr(
-        "tokenspeed.runtime.layers.attention.backends.state.mamba.MambaAttnBackend",
+        "tokenspeed.runtime.layers.attention.backends.state.gdn.GdnAttnBackend",
         factory,
     )
     config = _config(is_draft=False, width=1)
@@ -256,11 +278,7 @@ def test_hybrid_factory_selects_gdn_only_for_local_state(
         registry, "_create_attn_backend_with_name", lambda name, arch, config: full
     )
     backend = registry._create_hybrid_linear_attn_backend(
-        SimpleNamespace(
-            speculative_algorithm=None,
-            kda_backend="auto",
-            writes_state_checkpoints_in_forward=False,
-        ),
+        ServerArgs(model="x"),
         SimpleNamespace(
             hf_config=SimpleNamespace(full_attention_layer_ids=[1]),
             attention_arch="mha",
@@ -275,13 +293,20 @@ def test_hybrid_factory_selects_gdn_only_for_local_state(
     if has_local_state:
         assert isinstance(attention, HybridLinearAttnBackend)
         assert attention.full_attn_backend is full
-        factory.assert_called_once_with(config, components[SoftmaxAttnConfig])
+        factory.assert_called_once_with(
+            config,
+            components[SoftmaxAttnConfig],
+            writes_state_checkpoints_in_forward=False,
+            defer_recurrent_state=False,
+        )
         gdn.set_kv_pool.assert_not_called()
         accepted = torch.tensor([1, 3], dtype=torch.int32)
         backend.commit_state_after_acceptance(
             accepted, num_extends=0, accepted_path=None
         )
-        gdn.commit_verified_state.assert_called_once_with(accepted, accepted_path=None)
+        gdn.commit_state_after_acceptance.assert_called_once_with(
+            accepted, num_extends=0, accepted_path=None
+        )
     else:
         factory.assert_not_called()
         assert attention is full
@@ -290,11 +315,18 @@ def test_hybrid_factory_selects_gdn_only_for_local_state(
 @pytest.fixture(params=[False, True], ids=["router", "hybrid"])
 def attention_root(request):
     router = CacheGroupRouter(
-        lambda group, page_size: None,
+        lambda group, page_size: Mock(),
         is_draft=False,
         spec_num_tokens=4,
         device="cpu",
         consumed_group_ids=(FULL_ATTENTION,),
+    )
+    # The router reads group specs and geometry from its bound pool.
+    router.set_cache_pool(
+        make_mha_pool_for_groups(
+            (CacheGroupSpec(FULL_ATTENTION, "full_history", 256, 1, replayable=False),),
+            device="cpu",
+        )
     )
     attention = (
         HybridLinearAttnBackend(
@@ -356,7 +388,8 @@ def test_runtime_and_draft_setup_reach_attention_leaves(attention_root):
     pool = object()
     root.configure_runtime(token_to_kv_pool=pool)
     root.init_prefill_graph_state(16, 4)
-    leaf.configure_runtime.assert_called_once_with(token_to_kv_pool=pool)
+    leaf.configure_runtime.assert_called_once()
+    assert leaf.configure_runtime.call_args.kwargs["token_to_kv_pool"] is pool
     leaf.init_prefill_graph_state.assert_called_once_with(16, 4)
     # A GDN child resets its retained prefill-graph metadata too.
     if isinstance(root.attention_backend, HybridLinearAttnBackend):

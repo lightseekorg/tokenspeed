@@ -29,6 +29,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
@@ -59,6 +60,9 @@ class _Backend:
 
     def gates_decode_output(self, layer: PagedAttention) -> bool:
         return self.gates
+
+    def attention_is_capture_ready(self, layer, forward_mode) -> bool:
+        return False
 
     def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx, **kwargs):
         gate = kwargs.pop("rmsnorm_output_gate", None)
@@ -98,8 +102,97 @@ def test_attend_gates_once_where_the_backend_cannot(mode, gates):
     assert backend.received_gate == (gates and mode.is_decode())
 
 
+class _SigmoidBackend:
+    """A backend that returns fixed attention rows, times sigmoid(gate) when
+    it is handed the gate, as a gating sparse kernel does."""
+
+    def __init__(self, rows: torch.Tensor, gates: bool) -> None:
+        self.rows = rows
+        self.gates = gates
+        self.received_gate = False
+
+    def applies_sigmoid_output_gate(self, layer: PagedAttention) -> bool:
+        return self.gates
+
+    def attention_is_capture_ready(self, layer, forward_mode) -> bool:
+        return False
+
+    def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx, **kwargs):
+        gate = kwargs.pop("sigmoid_output_gate", None)
+        assert not kwargs
+        if gate is None:
+            return self.rows.clone()
+        self.received_gate = True
+        return sigmoid_mul(self.rows.clone(), gate)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("mode", [ForwardMode.DECODE, ForwardMode.EXTEND])
+@pytest.mark.parametrize("gates", [True, False], ids=["gating", "plain"])
+def test_attend_applies_the_sigmoid_gate_once(mode, gates):
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    rows = torch.randn(
+        ROWS, HEADS * HEAD_DIM, device="cuda", generator=generator
+    ).bfloat16()
+    # The gate as a projection packs it: a strided view between query heads.
+    gate = (
+        torch.randn(ROWS, HEADS, 2, HEAD_DIM, device="cuda", generator=generator)
+        .bfloat16()
+        .unbind(dim=2)[1]
+    )
+    backend = _SigmoidBackend(rows, gates)
+    layer = PagedAttention(HEADS, HEAD_DIM, 0.125, 1, 0, rotary_emb=None, qk_norm=None)
+    ctx = SimpleNamespace(
+        forward_mode=mode, attn_backend=backend, token_to_kv_pool=None, bs=1
+    )
+    q = torch.zeros(ROWS, HEADS, HEAD_DIM, device="cuda").bfloat16()
+    output = layer.attend(q, None, None, ctx, sigmoid_output_gate=gate)
+    assert torch.equal(output, sigmoid_mul(rows.clone(), gate))
+    # Either forward mode hands a gating backend the gate.
+    assert backend.received_gate == gates
+    with pytest.raises(ValueError, match="one gate"):
+        layer.attend(
+            q,
+            None,
+            None,
+            ctx,
+            rmsnorm_output_gate=RMSNormOutputGate(gate.reshape(ROWS, -1), 1e-6),
+            sigmoid_output_gate=gate,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_attend_gates_the_live_rows_of_a_padded_replay():
+    """A backend that attends the live rows only gets the live gate rows."""
+    generator = torch.Generator(device="cuda").manual_seed(2)
+    bucket = ROWS + 2
+    rows = torch.randn(
+        ROWS, HEADS * HEAD_DIM, device="cuda", generator=generator
+    ).bfloat16()
+    gate = torch.randn(
+        bucket, HEADS, HEAD_DIM, device="cuda", generator=generator
+    ).bfloat16()
+    backend = _SigmoidBackend(rows, gates=False)
+    layer = PagedAttention(HEADS, HEAD_DIM, 0.125, 1, 0, rotary_emb=None, qk_norm=None)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        attn_backend=backend,
+        token_to_kv_pool=None,
+        bs=1,
+    )
+    q = torch.zeros(bucket, HEADS, HEAD_DIM, device="cuda").bfloat16()
+    output = layer.attend(q, None, None, ctx, sigmoid_output_gate=gate)
+    assert torch.equal(output, sigmoid_mul(rows.clone(), gate[:ROWS].contiguous()))
+
+
 class _QueryBackend:
     """An extend backend whose attention output is its query rows."""
+
+    def __init__(self, capture_ready: bool = False) -> None:
+        self.capture_ready = capture_ready
+
+    def attention_is_capture_ready(self, layer, forward_mode) -> bool:
+        return self.capture_ready
 
     def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx):
         return q.reshape(q.shape[0], -1)
@@ -185,3 +278,37 @@ def test_captured_extend_gates_without_pinning_the_gate():
             inputs[:rows].normal_(generator=generator)
             capture.replay()
             torch.testing.assert_close(outputs[:rows], reference(inputs[:rows]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("capture_ready", [False, True], ids=["break", "inline"])
+def test_attend_breaks_unless_the_backend_metadata_is_capture_ready(capture_ready):
+    """A backend whose metadata for the layer sits at fixed addresses lets the
+    capture record attend inline; otherwise attend is an eager break. Both
+    replay the attention of new inputs."""
+    heads, head_dim, rows = 2, 64, 8
+    layer = PagedAttention(heads, head_dim, 0.125, 1, 0, rotary_emb=None, qk_norm=None)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        attn_backend=_QueryBackend(capture_ready),
+        token_to_kv_pool=None,
+        bs=1,
+    )
+    inputs = torch.zeros(rows, heads * head_dim, device="cuda")
+
+    def forward():
+        q = (inputs * 2).view(rows, heads, head_dim)
+        return layer.attend(q, None, None, ctx) + 1
+
+    with active_forward(ctx):
+        forward()
+        torch.cuda.synchronize()
+        capture = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+        with capture:
+            output = forward()
+        assert capture.num_segments == (1 if capture_ready else 3)
+        inputs.normal_()
+        capture.replay()
+    torch.testing.assert_close(output, inputs * 2 + 1)

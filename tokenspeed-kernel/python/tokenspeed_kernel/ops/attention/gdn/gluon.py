@@ -41,9 +41,6 @@ if current_platform().is_amd:
         GdnChunkPrefillResult,
         GdnStateCheckpoints,
     )
-    from tokenspeed_kernel.ops.attention.gdn._triton.index import (
-        prepare_chunk_indices,
-    )
     from tokenspeed_kernel.ops.tuning import is_warming_up
     from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_mtp import (
         GDN_DECODE_MTP_KEY_DIM,
@@ -246,9 +243,10 @@ if current_platform().is_amd:
         state/output walk (see the kernel module).
 
         The final state is FP32 K-last ``[N, HV, V, K]``, as the Triton
-        backend returns it. The chunk plan reuses the Triton backend's
-        ``prepare_chunk_indices``, which reads the host chunk-count hint the
-        runtime binds to ``cu_seqlens`` instead of synchronizing.
+        backend returns it. The launches are sized from the token extent and
+        the sequence count, and a plan kernel finds the chunks in
+        ``cu_seqlens`` on device, so a CUDA graph captured at one shape
+        replays any bounds of that shape (``gdn_chunk_prefill_capturable``).
         """
         if output_h:
             raise NotImplementedError("gfx950 GDN prefill returns no checkpoints h")
@@ -281,7 +279,6 @@ if current_platform().is_amd:
             scale=k.shape[-1] ** -0.5 if scale is None else scale,
             initial_state=initial_state,
             cu_seqlens=cu_seqlens,
-            chunk_indices=prepare_chunk_indices(cu_seqlens, chunk_size),
             qk_l2norm=qk_l2norm,
             warm_variants=is_warming_up(),
             **checkpoint_kwargs,

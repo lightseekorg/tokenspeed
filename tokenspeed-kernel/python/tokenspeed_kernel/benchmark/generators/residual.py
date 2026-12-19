@@ -744,6 +744,10 @@ def prepare_hyperconnection_mix(
         projection_weight, projection_rows=projection_rows
     )
     load_builtin_kernels()
+    # As model loading does: kernels that read a load-time layout get it.
+    packed_up_weight = residual_ops.prepare_gated_residual_up_weight(
+        up_weight, hc_count, hidden_size, lowrank
+    )
     try:
         kernel, _ = residual_ops.select_gated_residual_mix_kernel(
             normalized,
@@ -755,6 +759,7 @@ def prepare_hyperconnection_mix(
             weights_independent=True,
             override=None,
             solution=None,
+            packed_up_weight=packed_up_weight,
         )
     except NoKernelFoundError as error:
         raise BenchmarkCaseError(BenchmarkStatus.NOT_APPLICABLE, str(error)) from error
@@ -775,6 +780,7 @@ def prepare_hyperconnection_mix(
             lowrank,
             projection_rows=projection_rows,
             weights_independent=True,
+            packed_up_weight=packed_up_weight,
         )
 
     return PreparedBenchmark(

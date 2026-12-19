@@ -113,5 +113,24 @@ def test_empty_inputs(device):
         assert actual.device.type == device.type
 
 
+@pytest.mark.parametrize("num_rows", [1, 8, 16, 17, 64])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_select_rows_equals_index_select(device, num_rows, index_dtype):
+    """Row counts on both sides of index_select's 16-index path, with repeats."""
+    generator = torch.Generator().manual_seed(num_rows)
+    rows = torch.randint(0, 4 * num_rows, (num_rows,), generator=generator)
+    rows = rows.to(device=device, dtype=index_dtype)
+    for values in (
+        torch.randn(4 * num_rows, 3, 5, generator=generator).bfloat16(),
+        torch.randint(-9, 9, (4 * num_rows, 7), generator=generator).int(),
+        # A strided view: every other column of a wider tensor.
+        torch.randn(4 * num_rows, 10, generator=generator)[:, ::2],
+    ):
+        values = values.to(device)
+        selected = _MODULE.select_rows(values, rows)
+        assert selected.is_contiguous()
+        assert torch.equal(selected, values.index_select(0, rows.long()))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -806,8 +806,8 @@ class DeviceHandle:
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
-            # default stream the zeroing runs on, before the zeroing is
-            # enqueued. The copies themselves order behind the execution
+            # default stream, which the zeroing waits on, before the zeroing
+            # is enqueued. The copies themselves order behind the execution
             # stream, where the forwards wrote the pages.
             l2.submit_write_backs(
                 cache_ops,
@@ -816,8 +816,10 @@ class DeviceHandle:
             )
         # Between the stores and the zeroing: a copy's source may be a block
         # this plan re-grants (and zeroes); its destination is already in the
-        # hitter's table and is never zeroed. Stream order on the default
-        # stream, behind the execution stream, is the whole argument.
+        # hitter's table and is never zeroed. The copies run on the default
+        # stream behind the execution stream, and the zeroing (on the
+        # execution stream) waits for the default stream: that order is the
+        # whole argument.
         if copies:
             executor.copy_cache_pages(copies)
         if pages:
@@ -831,10 +833,11 @@ class DeviceHandle:
                 # plan may have neither (a hit whose new tokens fit its tail
                 # block), so the loads wait for them here.
                 executor.default_stream.wait_stream(executor.execution_stream)
-            # Behind the store fence, the zeroing and the forwards in flight,
-            # all on the default stream, the prerequisite the loads order
-            # after. Every plan makes the call, with a load or not: it points the
-            # layerwise load waits at this plan's load or at none, so neither
+            # Behind the store fence, the copies and (through the wait above)
+            # the zeroing and the forwards in flight: the default stream is
+            # the prerequisite the loads order after. Every plan makes the
+            # call, with a load or not: it points the layerwise load waits at
+            # this plan's load or at none, so neither
             # an eager layer nor a prefill graph replay of this plan waits on
             # an earlier plan's load. Without cache ops it enqueues nothing,
             # and a draft round still pending from the previous forward began

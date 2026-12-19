@@ -43,6 +43,9 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_forward_ctx,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
+    qwen4_exp_backend,
+)
 from tokenspeed.runtime.layers.attention.linear.layernorm_gated import rmsnorm_fn
 from tokenspeed.runtime.layers.hyperconnection import (
     GatedResidualSimple,
@@ -257,10 +260,16 @@ class _Qwen4ExpDecoderMixin:
                 not self.mlp.use_deepep
                 and self.mlp.comm_manager.should_fuse(mixed.shape[0])
             )
-            output = self.mlp(mixed, num_global_tokens, max_tokens_per_gpu, ctx)
             if deferred_reduce:
+                output = self.mlp(mixed, num_global_tokens, max_tokens_per_gpu, ctx)
                 output, _ = self.mlp.comm_manager.post_mlp_comm(
                     output, residuals[0], ctx
+                )
+            else:
+                # The next hyper-connection combine may take the MoE finalize
+                # into its own launch.
+                output = self.mlp.forward_deferring_finalize(
+                    mixed, num_global_tokens, max_tokens_per_gpu, ctx
                 )
         else:
             mixed = self.comm_manager.pre_mlp_comm(mixed, ctx)
@@ -432,6 +441,29 @@ class Qwen4ExpAttentionDecoderLayer(
             and self.indexer.can_overlap(ctx, num_rows=hidden_states.shape[0])
         )
 
+    def _attn(
+        self,
+        positions: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        gate: torch.Tensor | None,
+        ctx: ForwardContext,
+        *,
+        topk_indices: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Attention times ``sigmoid(gate)``: the layer hands the gate to its
+        attention, whose sparse kernels apply it where they store the output."""
+        return self.attn(
+            q,
+            k,
+            v,
+            positions,
+            ctx,
+            topk_indices=topk_indices,
+            sigmoid_output_gate=gate,
+        )
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -594,8 +626,16 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _start_ple_prefetch(
         self, ple: Qwen4ExpPLELayer, input_ids: torch.Tensor, ctx: ForwardContext
     ) -> None:
+        # The prefetch reads the same per-request layout as the PLE layer: a
+        # captured shape's fixed index records it inline, any other capture
+        # re-runs it eagerly on every replay over the live layout.
+        backend = qwen4_exp_backend(ctx.attn_backend).ple_backend
         cap = BreakableCapture.current()
-        if cap is not None and cap._capturing:
+        if (
+            cap is not None
+            and cap._capturing
+            and not (backend is not None and backend.prefill_metadata_is_capture_ready)
+        ):
             cap.add_eager(lambda: ple.start_prefetch(input_ids, current_forward_ctx()))
         else:
             ple.start_prefetch(input_ids, ctx)

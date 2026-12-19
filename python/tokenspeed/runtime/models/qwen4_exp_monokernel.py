@@ -99,6 +99,7 @@ from tokenspeed.runtime.models.monokernel import (
     NoMonokernel,
     unserved_error,
 )
+from tokenspeed.runtime.utils.tensor import select_rows
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,9 @@ logger = logging.getLogger(__name__)
 # are the requests, or a speculative verify's requests times their tokens.
 # Larger batches keep the regular path.
 MAX_ROWS = 8
+# The verified rows of a draft's first step that take the monokernels. They
+# are the rows of its prefix launch.
+PREFIX_MAX_ROWS = 8
 
 
 class Qwen4ExpMonokernelState(MonokernelState):
@@ -348,19 +352,20 @@ def forward_chain(rows: int, ctx: ForwardContext) -> int | None:
     Gated DeltaNet layers and ReplaySSM, whose payload the kernels fill; a
     view without them keeps the regular path) or the draft's first step,
     which catches up on the verified rows (a prefix launch over them, then
-    the requests' live rows as a decode launch).
+    the requests' live rows as a decode launch). The first step's verified
+    rows are the prefix launch's: at most ``PREFIX_MAX_ROWS``, of at most
+    ``MAX_ROWS`` requests.
     """
-    if not (
-        ctx.forward_mode.is_decode()
-        and 1 <= ctx.bs
-        and rows <= MAX_ROWS
-        and rows % ctx.bs == 0
-    ):
+    if not (ctx.forward_mode.is_decode() and 1 <= ctx.bs and rows % ctx.bs == 0):
         return None
     chain = rows // ctx.bs
+    if chain > 1 and ctx.draft_narrowing is not None:
+        # The verified rows take the prefix launch, the requests' live rows
+        # the decode launch.
+        return chain if rows <= PREFIX_MAX_ROWS and ctx.bs <= MAX_ROWS else None
+    if rows > MAX_ROWS:
+        return None
     if chain == 1:
-        return chain
-    if ctx.draft_narrowing is not None:
         return chain
     backend = ctx.attn_backend
     if not backend.has_linear_attn:
@@ -505,8 +510,8 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
         del positions
         _refuse_aux_capture(aux_hidden_states)
         state = self.monokernel_state
-        rows = hidden_states.shape[0]
         hidden_states = _streams(hidden_states, residual)
+        rows = hidden_states.shape[0]
         gdn = ctx.attn_backend.linear_attn_backend
         state_in, state_out, conv_state, ssm_state = gdn.layer_state(self.layer_id)
         ple = None
@@ -570,6 +575,8 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         * a QSA indexer,
         * the sigmoid output gate,
         * an FP32 rotary cache of 64 dims,
+        * a rotary cache of at most 1048576 positions (the contexts whose
+          index blocks the launch scores and selects from),
         * BF16 or per-channel FP8 attention and indexer projections (the
           Quark W4A4 checkpoint and its AttnFP8 variant; ``qkv_proj`` and
           ``index_qk_proj`` in one format), and a shared expert in the routed
@@ -642,8 +649,8 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         del input_ids
         _refuse_aux_capture(aux_hidden_states)
         state = self.monokernel_state
-        rows = hidden_states.shape[0]
         hidden_states = _streams(hidden_states, residual)
+        rows = hidden_states.shape[0]
         backend = qwen4_exp_backend(ctx.attn_backend).indexer_backend
         metadata = backend.metadata_for(ctx.forward_mode)
         full = backend.full_attn_backend.group_view(FULL_ATTENTION, ctx.bs)
@@ -788,7 +795,7 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         )
         live = ctx.gather_ids
         return (
-            hidden_states.index_select(0, live),
+            select_rows(hidden_states, live),
             positions.index_select(1, live).contiguous(),
         )
 

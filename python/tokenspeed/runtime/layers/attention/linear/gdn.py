@@ -25,22 +25,25 @@
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
 
-from tokenspeed.runtime.utils.triton import tl, triton
+from tokenspeed.runtime.utils.triton import libdevice, tl, triton
 
 
 @triton.jit(
-    do_not_specialize=["stride_a", "num_rows"],
-    do_not_specialize_on_alignment=["a"],
+    do_not_specialize=["stride_a", "stride_b", "num_rows"],
+    do_not_specialize_on_alignment=["a", "b"],
 )
 def fused_gdn_gating_kernel(
     g,
+    beta_out,
     A_log,
     a,
     stride_a,
+    b,
+    stride_b,
     dt_bias,
     num_rows,
     NUM_HEADS: tl.constexpr,
-    beta: tl.constexpr,
+    softplus_beta: tl.constexpr,
     threshold: tl.constexpr,
     BLK_ROWS: tl.constexpr,
     BLK_HEADS: tl.constexpr,
@@ -61,14 +64,22 @@ def fused_gdn_gating_kernel(
     blk_a = tl.load(a + rows[:, None] * stride_a + heads[None, :], mask=mask)
     x = blk_a.to(tl.float32) + blk_bias.to(tl.float32)[None, :]
     softplus_x = tl.where(
-        beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
+        softplus_beta * x <= threshold,
+        (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
+        x,
     )
     blk_g = -tl.exp(blk_A_log.to(tl.float32))[None, :] * softplus_x
-    tl.store(
-        g + rows[:, None] * NUM_HEADS + heads[None, :],
-        blk_g.to(g.dtype.element_ty),
-        mask=mask,
+    out = rows[:, None] * NUM_HEADS + heads[None, :]
+    tl.store(g + out, blk_g.to(g.dtype.element_ty), mask=mask)
+    # sigmoid(b) as torch evaluates it: 1 / (1 + exp(-b)) in FP32 with the
+    # accurate exp and a correctly rounded division, rounded to b's dtype, so
+    # it matches torch.sigmoid bit for bit.
+    blk_b = tl.load(b + rows[:, None] * stride_b + heads[None, :], mask=mask)
+    sigmoid = tl.div_rn(
+        tl.full(blk_b.shape, 1.0, tl.float32),
+        1.0 + libdevice.exp(-blk_b.to(tl.float32)),
     )
+    tl.store(beta_out + out, sigmoid.to(beta_out.dtype.element_ty), mask=mask)
 
 
 # Tokens per program. One program per token cost ~100 us per layer on a
@@ -80,23 +91,47 @@ def fused_gdn_gating(
     A_log: torch.Tensor,
     a: torch.Tensor,
     dt_bias: torch.Tensor,
-    beta: float = 1.0,
+    b: torch.Tensor,
+    softplus_beta: float = 1.0,
     threshold: float = 20.0,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The GDN prefill gates of every token in one launch.
+
+    Args:
+        A_log: ``[heads]`` log decay rate.
+        a: ``[tokens, heads]`` decay projection; may be a row-strided view
+            with unit inner stride.
+        dt_bias: ``[heads]`` time-step bias.
+        b: ``[tokens, heads]`` beta logits, laid out like ``a``.
+        softplus_beta: Softplus sharpness.
+        threshold: Softplus linear cut-over.
+
+    Returns:
+        ``(g, beta)``: the FP32 log-space decay
+        ``-exp(A_log) * softplus(a + dt_bias)`` and ``sigmoid(b)`` in
+        ``b``'s dtype (bitwise ``b.sigmoid()``), both contiguous.
+    """
     enable_pdl = pdl_enabled()
     num_rows, num_heads = a.shape
+    if b.shape != a.shape or b.stride(-1) != 1:
+        raise ValueError("b must be [tokens, heads] with unit inner stride, like a")
     grid = (triton.cdiv(num_rows, _GATING_BLOCK_ROWS),)
-    # ``a`` may be a row-strided view (unit inner stride); ``g`` is contiguous.
+    # ``a`` and ``b`` may be row-strided views (unit inner stride); the
+    # outputs are contiguous.
     g = torch.empty(a.shape, dtype=torch.float32, device=a.device)
+    beta = torch.empty(b.shape, dtype=b.dtype, device=b.device)
     fused_gdn_gating_kernel[grid](
         g,
+        beta,
         A_log,
         a,
         a.stride(0),
+        b,
+        b.stride(0),
         dt_bias,
         num_rows,
         num_heads,
-        beta,
+        softplus_beta,
         threshold,
         _GATING_BLOCK_ROWS,
         triton.next_power_of_2(num_heads),
@@ -104,4 +139,4 @@ def fused_gdn_gating(
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
-    return g
+    return g, beta

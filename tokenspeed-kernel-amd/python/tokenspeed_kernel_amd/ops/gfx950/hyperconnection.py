@@ -43,6 +43,7 @@ async_copy = gl.amd.cdna4.async_copy
 __all__ = [
     "launch_gluon_hyperconnection_mix_gfx950",
     "launch_gluon_hyperconnection_mix_up_prefill_gfx950",
+    "pack_gluon_hyperconnection_up_weight_gfx950",
     "supports_gluon_hyperconnection_mix_gfx950",
     "supports_gluon_hyperconnection_mix_up_prefill_gfx950",
 ]
@@ -71,6 +72,13 @@ _BOUND_BLOCK_N = 16
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 # Elements between tile counters: 16 int32 are one 64-byte line.
 _COUNTER_STRIDE = 16
+# Packed up weight (``pack_gluon_hyperconnection_up_weight_gfx950``): one MFMA
+# B operand is 16 weight rows by 32 rank elements, each lane holding 8
+# consecutive rank elements of one row. The canonical row-major weight is the
+# same layout with blocks of one row.
+_PACK_ROWS = 16
+_CANONICAL_PACK_ROWS = 1
+_PACK_LANE = 8
 _workspaces: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
@@ -287,6 +295,8 @@ def gluon_hyperconnection_mix_up_gfx950(
     BLOCK_H: gl.constexpr,
     BLOCK_R: gl.constexpr,
     WARPS_M: gl.constexpr,
+    PACK_ROWS: gl.constexpr,
+    PACK_LANE: gl.constexpr,
 ):
     """Up projection with the gated branch sum as its epilogue.
 
@@ -295,6 +305,11 @@ def gluon_hyperconnection_mix_up_gfx950(
     columns are ``(branch, h)`` with one branch per wave column. It rounds
     them to the input dtype as a standalone GEMM would, and writes
     ``mean_b(sigmoid(gate_b) * normalized[:, b * H + h])``.
+
+    ``up_ptr`` is the up weight in blocks of ``PACK_ROWS`` rows. With 16 it is
+    in MFMA operand order (``pack_gluon_hyperconnection_up_weight_gfx950``):
+    each weight load is one contiguous kilobyte that lands in the operand
+    registers, with no LDS pass. With 1 it is the canonical row-major weight.
     """
     pid = gl.program_id(0)
     H_TILES: gl.constexpr = H // BLOCK_H
@@ -320,8 +335,21 @@ def gluon_hyperconnection_mix_up_gfx950(
         R_TAIL == 0 or (R_TAIL >= 32 and (R_TAIL & (R_TAIL - 1)) == 0),
         "rank must be the head tile plus a power-of-two tail of at least 32",
     )
+    # Weight offset of element (rank r, row n): block n // PACK_ROWS, then the
+    # 8-element lane slice r // 8, then row n % PACK_ROWS, then r % 8, so
+    # consecutive lane slices of a row are PACK_ROWS * PACK_LANE elements
+    # apart, LANE_SKIP more than in the canonical layout (blocks of one row,
+    # where every term below that PACK_ROWS adds is zero). The tile's rows
+    # start on a block (H and BLOCK_H are multiples of PACK_ROWS).
+    gl.static_assert(
+        H % PACK_ROWS == 0 and BLOCK_H % PACK_ROWS == 0 and R % 32 == 0,
+        "up weight blocks need whole tiles and a rank of whole MFMA K steps",
+    )
+    LANE_SKIP: gl.constexpr = (PACK_ROWS - 1) * PACK_LANE
     offs_bc = gl.arange(0, BLOCK_N, gl.SliceLayout(0, dot_b))
     b_rows = (offs_bc // BLOCK_H) * H + h_tile * BLOCK_H + offs_bc % BLOCK_H
+    b_cols = b_rows * R - (offs_bc % PACK_ROWS) * (R - PACK_LANE)
+    offs_rh = gl.arange(0, R_HEAD, gl.SliceLayout(1, dot_b))
     head_layout: gl.constexpr = _coalesced_layout(BLOCK_M, R_HEAD, gl.num_warps(), 1)
     head_rows = gl.minimum(
         m_tile * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, head_layout)), M - 1
@@ -333,8 +361,8 @@ def gluon_hyperconnection_mix_up_gfx950(
     )
     b_head = cdna4.buffer_load(
         up_ptr,
-        gl.expand_dims(gl.arange(0, R_HEAD, gl.SliceLayout(1, dot_b)), 1)
-        + gl.expand_dims(b_rows * R, 0),
+        gl.expand_dims(offs_rh + (offs_rh // PACK_LANE) * LANE_SKIP, 1)
+        + gl.expand_dims(b_cols, 0),
     )
     if R_TAIL > 0:
         tail_layout: gl.constexpr = _coalesced_layout(
@@ -349,10 +377,11 @@ def gluon_hyperconnection_mix_up_gfx950(
             gl.expand_dims(tail_rows * stride_actm + R_HEAD, 1)
             + gl.expand_dims(gl.arange(0, R_TAIL, gl.SliceLayout(0, tail_layout)), 0),
         )
+        offs_rt = gl.arange(0, R_TAIL, gl.SliceLayout(1, dot_b))
         b_tail = cdna4.buffer_load(
-            up_ptr,
-            gl.expand_dims(gl.arange(0, R_TAIL, gl.SliceLayout(1, dot_b)), 1)
-            + gl.expand_dims(b_rows * R + R_HEAD, 0),
+            up_ptr + R_HEAD * PACK_ROWS,
+            gl.expand_dims(offs_rt + (offs_rt // PACK_LANE) * LANE_SKIP, 1)
+            + gl.expand_dims(b_cols, 0),
         )
 
     offs_cm = m_tile * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
@@ -668,15 +697,36 @@ def _down_config(rows: int, wide: int) -> _DownConfig:
     return _DownConfig(MAX_SPLIT_K_ROWS, 64, 16, _DOWN_BLOCK_K, 4, 1)
 
 
-def _up_config(rows: int, lowrank: int) -> tuple[int, int, int]:
+def _up_config(rows: int, lowrank: int, packed: bool) -> tuple[int, int, int]:
     """Return the up projection tiling ``(BLOCK_M, BLOCK_H, WARPS_M)``.
 
-    A rank that is a single power-of-two head (Qwen4: 256) wants about 256
-    workgroups: 16-row tiles to 32 rows, then the row tile that keeps that
-    count. A rank with a tail (Flash-Next: 256 + 64) holds more data in flight
-    per workgroup and does better with fewer, wider tiles.
+    A workgroup waits for its activation rows and its slice of every branch's
+    weight. A rank with a tail (Flash-Next: 256 + 64) holds more data in flight
+    per workgroup than a rank that is a single power-of-two head (Qwen4: 256).
+
+    Packed weight (graph-replay sweeps with the weight read from memory, at
+    H2048/R256 and H2560/R320): small tiles win while their workgroups still
+    start together. A single head keeps 16-row, 16-column tiles to 192 rows
+    (within 0.1 us of the best tiling at every row count) and takes 32 by 32
+    above (256 rows: 6.2 us against 6.5 to 7.0 us for the other tilings). A
+    rank with a tail widens its tiles earlier.
+
+    Canonical weight: a single head wants about 256 workgroups, 16-row tiles
+    to 32 rows and then the row tile that keeps that count. A rank with a tail
+    does better with fewer, wider tiles.
     """
-    if _rank_head(lowrank) == lowrank:
+    single_head = _rank_head(lowrank) == lowrank
+    if packed:
+        if single_head:
+            if rows <= 192:
+                return 16, 16, 1
+            return 32, 32, 1
+        if rows <= 64:
+            return 16, 16, 1
+        if rows <= 128:
+            return 16, 32, 1
+        return 32, 32, 1
+    if single_head:
         if rows <= 32:
             return 16, 16, 1
         if rows <= 64:
@@ -715,6 +765,66 @@ def _rank_head(lowrank: int) -> int:
     return min(_MAX_RANK_HEAD, 1 << (lowrank.bit_length() - 1))
 
 
+def _supports_weight_shape(hc_count: int, hidden_size: int, lowrank: int) -> bool:
+    """Whether the two-launch mix supports these weights at some row count."""
+    if lowrank < 32:
+        return False
+    tail = lowrank - _rank_head(lowrank)
+    return (
+        hc_count == 4
+        and hidden_size % 16 == 0
+        and (hc_count * hidden_size) % _DOWN_BLOCK_K == 0
+        and (tail == 0 or (tail >= 32 and tail & (tail - 1) == 0))
+    )
+
+
+def pack_gluon_hyperconnection_up_weight_gfx950(
+    up_weight: torch.Tensor, hc_count: int, hidden_size: int, lowrank: int
+) -> torch.Tensor | None:
+    """Return the up weight in MFMA operand order, or None for other shapes.
+
+    The up projection reads its weight straight into MFMA operand registers:
+    lane ``n + 16 * g`` of rank step ``i`` holds elements ``32 * i + 8 * g``
+    to ``32 * i + 8 * g + 7`` of weight row ``n`` of a 16-row block. Read from
+    the canonical ``[wide, lowrank]`` layout, the four lanes sharing a cache
+    line are 16 lanes apart and every load is 64 separate accesses. The packed
+    layout stores each ``(16-row block, rank step)`` operand as one contiguous
+    kilobyte in lane order, ``[wide / 16, lowrank / 32, 4, 16, 8]``, so a load
+    is 16 whole lines (graph replay, weights read from memory, H2048/R256:
+    0.3 us less per launch at 8 to 32 rows, 0.9 at 128, 0.7 at 256).
+
+    Args:
+        up_weight: Canonical contiguous ``[hc_count * hidden_size, lowrank]``
+            FP16/BF16 up weight.
+        hc_count: Number of branches.
+        hidden_size: Width of one branch.
+        lowrank: Rank of the mix gate bottleneck.
+
+    Returns:
+        A new tensor of the same shape and dtype, the ``packed_up_weight`` of
+        ``launch_gluon_hyperconnection_mix_gfx950``, or None when the
+        two-launch mix serves no row count of this shape. The owner refreshes
+        it whenever ``up_weight`` changes.
+    """
+    wide = hc_count * hidden_size
+    if up_weight.shape != (wide, lowrank):
+        raise ValueError(
+            f"up weight must have shape {(wide, lowrank)}, got {tuple(up_weight.shape)}"
+        )
+    if up_weight.dtype not in _SUPPORTED_DTYPES or not _supports_weight_shape(
+        hc_count, hidden_size, lowrank
+    ):
+        return None
+    return (
+        up_weight.reshape(
+            wide // _PACK_ROWS, _PACK_ROWS, lowrank // 32, 32 // _PACK_LANE, _PACK_LANE
+        )
+        .permute(0, 2, 3, 1, 4)
+        .reshape(wide, lowrank)
+        .contiguous()
+    )
+
+
 def supports_gluon_hyperconnection_mix_gfx950(
     rows: int, hc_count: int, hidden_size: int, lowrank: int
 ) -> bool:
@@ -730,9 +840,6 @@ def supports_gluon_hyperconnection_mix_gfx950(
     32-deep MFMA K step and an optional power-of-two tail that also fills at
     least one K step.
     """
-    if lowrank < 32:
-        return False
-    tail = lowrank - _rank_head(lowrank)
     # The bound is that of the 64-row, 16-column, 1024-deep tiling it was
     # measured with, whatever tiling serves the rows.
     down_workgroups = (
@@ -743,10 +850,7 @@ def supports_gluon_hyperconnection_mix_gfx950(
     return (
         1 <= rows <= MAX_SPLIT_K_ROWS
         and (rows <= MAX_ROWS or down_workgroups <= _MAX_DOWN_WORKGROUPS)
-        and hc_count == 4
-        and hidden_size % 16 == 0
-        and (hc_count * hidden_size) % _DOWN_BLOCK_K == 0
-        and (tail == 0 or (tail >= 32 and tail & (tail - 1) == 0))
+        and _supports_weight_shape(hc_count, hidden_size, lowrank)
     )
 
 
@@ -759,6 +863,8 @@ def launch_gluon_hyperconnection_mix_gfx950(
     lowrank: int,
     projection_rows: int,
     projection_scale: float,
+    *,
+    packed_up_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Mix normalized hyper-connection branches in two launches.
 
@@ -778,6 +884,11 @@ def launch_gluon_hyperconnection_mix_gfx950(
         projection_rows: Logical weight rows: ``lowrank``, or ``lowrank +
             hc_count`` with inject logits.
         projection_scale: Scale applied to the down and inject projections.
+        packed_up_weight: Optional contiguous copy of ``up_weight`` in MFMA
+            operand order (``pack_gluon_hyperconnection_up_weight_gfx950``).
+            The up projection reads it in place of ``up_weight``, as whole
+            cache lines. Without it the up projection reads ``up_weight``, to
+            the same bits.
 
     Returns:
         The mixed ``[rows, hidden_size]`` tensor and the ``[rows, hc_count]``
@@ -785,15 +896,17 @@ def launch_gluon_hyperconnection_mix_gfx950(
     """
     rows, wide = normalized.shape
     padded_rows = -(-projection_rows // 8) * 8
+    packed = packed_up_weight is not None
+    up_weights = (up_weight, packed_up_weight) if packed else (up_weight,)
     if (
         normalized.dtype not in _SUPPORTED_DTYPES
         or projection_weight.dtype != normalized.dtype
-        or up_weight.dtype != normalized.dtype
+        or any(t.dtype != normalized.dtype for t in up_weights)
         or not all(
-            t.is_contiguous() for t in (normalized, projection_weight, up_weight)
+            t.is_contiguous() for t in (normalized, projection_weight, *up_weights)
         )
         or wide != hc_count * hidden_size
-        or up_weight.shape != (wide, lowrank)
+        or any(t.shape != (wide, lowrank) for t in up_weights)
         or projection_rows not in (lowrank, lowrank + hc_count)
         or projection_weight.shape not in ((projection_rows, wide), (padded_rows, wide))
         or not supports_gluon_hyperconnection_mix_gfx950(
@@ -856,12 +969,12 @@ def launch_gluon_hyperconnection_mix_gfx950(
         **extern_compile_options(),
     )
 
-    block_m, block_h, warps_m = _up_config(rows, lowrank)
+    block_m, block_h, warps_m = _up_config(rows, lowrank, packed)
     gluon_hyperconnection_mix_up_gfx950[
         (-(-rows // block_m) * (hidden_size // block_h),)
     ](
         activated,
-        up_weight,
+        packed_up_weight if packed else up_weight,
         normalized,
         mixed,
         rows,
@@ -875,6 +988,8 @@ def launch_gluon_hyperconnection_mix_gfx950(
         BLOCK_H=block_h,
         BLOCK_R=_rank_head(lowrank),
         WARPS_M=warps_m,
+        PACK_ROWS=_PACK_ROWS if packed else _CANONICAL_PACK_ROWS,
+        PACK_LANE=_PACK_LANE,
         num_warps=warps_m * hc_count,
     )
     return mixed, inject

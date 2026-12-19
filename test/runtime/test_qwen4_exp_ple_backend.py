@@ -454,3 +454,68 @@ def test_ple_commit_uses_fused_kernels_and_replays_live_inputs():
             torch.testing.assert_close(field, expected, rtol=0, atol=0)
         assert torch.all(backend._ple_commit_rows[:, 4:] == -99)
     assert backend._verify_commit_ctx is None
+
+
+def _extend(backend, prefixes, lengths, tables):
+    prefix = torch.tensor(prefixes, dtype=torch.int32)
+    new = torch.tensor(lengths, dtype=torch.int32)
+    backend.init_forward_metadata(
+        len(lengths),
+        len(lengths),
+        torch.arange(len(lengths)),
+        prefix + new,
+        ForwardMode.EXTEND,
+        block_tables={
+            QWEN4_EXP_PLE_CACHE_GROUP: torch.tensor(tables, dtype=torch.int32)
+        },
+        extend_seq_lens=new,
+        extend_seq_lens_cpu=new,
+        extend_prefix_lens=prefix,
+        extend_prefix_lens_cpu=prefix,
+        extend_replay_lens_cpu=torch.zeros_like(prefix),
+        extend_prompt_lens_cpu=prefix + new,
+        extend_with_prefix=any(prefixes),
+        query_shard=None,
+    )
+
+
+def test_ple_prefill_index_refreshes_in_place_for_captured_shapes(backend):
+    """A captured (tokens, requests) shape gets the fixed index: live rows
+    first, padding rows continuing the last request, unused slots empty;
+    other shapes and later forwards keep the live layout."""
+    backend.init_prefill_graph_state(16, 4)
+    _extend(backend, [4, 0], [3, 5], [[1, 2], [5, 6]])
+    # An uncaptured shape keeps the live layout.
+    assert backend.prepare_prefill_metadata(12, 4, ForwardMode.EXTEND, capture=False)
+    assert backend.prefill_index() is None
+    assert not backend.prepare_prefill_metadata(12, 4, ForwardMode.MIXED, capture=True)
+    live = backend.forward_metadata
+    assert backend.prepare_prefill_metadata(12, 4, ForwardMode.EXTEND, capture=True)
+    index = backend.prefill_index()
+    assert backend.prefill_metadata_is_capture_ready
+    assert index.req.tolist() == [0, 0, 0] + [1] * 9
+    assert index.col.tolist() == [0, 1, 2] + list(range(9))
+    assert index.lengths.tolist() == [3, 5, 0, 0]
+    assert index.starts.tolist() == [0, 3, 8, 8]
+    assert index.live_rows.tolist() == [8]
+    assert index.input_blocks.tolist() == live.input_blocks.tolist() + [-1, -1]
+    assert index.output_blocks.tolist() == live.output_blocks.tolist() + [-1, -1]
+    addresses = [t.data_ptr() for t in (index.req, index.lengths, index.input_blocks)]
+    # The next forward starts on its live layout until it is prepared.
+    _extend(backend, [0], [7], [[3, 4]])
+    live = backend.forward_metadata
+    assert backend.prefill_index() is None
+    assert backend.prepare_prefill_metadata(12, 4, ForwardMode.EXTEND, capture=False)
+    index = backend.prefill_index()
+    assert [
+        t.data_ptr() for t in (index.req, index.lengths, index.input_blocks)
+    ] == addresses
+    assert index.req.tolist() == [0] * 12
+    assert index.col.tolist() == list(range(12))
+    assert index.lengths.tolist() == [7, 0, 0, 0]
+    assert index.starts.tolist() == [0, 7, 7, 7]
+    assert index.live_rows.tolist() == [7]
+    assert index.input_blocks.tolist() == live.input_blocks.tolist() + [-1] * 3
+    assert index.output_blocks.tolist() == live.output_blocks.tolist() + [-1] * 3
+    assert index.checkpoint_offsets.tolist() == [0] * 4
+    assert index.checkpoint_blocks.tolist() == [-1] * 4

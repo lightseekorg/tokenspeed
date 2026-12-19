@@ -150,6 +150,11 @@ table:
   upgrade. `--disable-prefill-graph` frees more but costs prefill throughput,
   and a shorter `--prefill-graph-capture-token-sizes` ladder sits between
   the two.
+- `--prefill-graph-capture-batch-sizes` sets the request counts whose prefill
+  rounds run the GDN, PLE, QSA indexer and attention layers inside the graph,
+  up to four requests by default. Larger and mixed rounds replay the ordinary
+  capture, with these layers at eager breaks. Each added count costs one more
+  capture per bucket and its graph memory.
 
 ## Override the model configuration
 

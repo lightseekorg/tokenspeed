@@ -140,6 +140,220 @@ def test_qwen4_exp_qsa_prepare_metadata_matches_torch(
     )
 
 
+@pytest.mark.parametrize("uniform", [False, True])
+def test_qwen4_exp_qsa_prepare_metadata_marks_padding_rows(
+    device: str, uniform: bool
+) -> None:
+    """Rows past the requests' rows become padding in place, live rows unchanged."""
+    seq_lens = torch.tensor([10, 7], device=device, dtype=torch.int32)
+    lengths = 3 if uniform else torch.tensor([6, 3], device=device, dtype=torch.int32)
+    live = 6 if uniform else 9
+    tables = [
+        torch.arange(1, 9, device=device, dtype=torch.int32).reshape(2, 4)
+        for _ in range(2)
+    ]
+    args = (tables[0], 256, tables[1], 64, 4)
+    unpadded = qwen4_exp_qsa_prepare_metadata(
+        seq_lens, lengths, live, *args, enable_pdl=False
+    )
+    dtypes = [tensor.dtype for tensor in unpadded]
+    for rows in (live + 1, 37):
+        # Stale contents, as fixed buffers hold the previous forward's rows.
+        out = tuple(
+            torch.full((rows,), 99, device=device, dtype=dtype) for dtype in dtypes
+        )
+        padded = qwen4_exp_qsa_prepare_metadata(
+            seq_lens, lengths, rows, *args, enable_pdl=False, out=out
+        )
+        for value, buffer, reference, pad in zip(
+            padded, out, unpadded, (-1, 0, 0, 0, 0), strict=True
+        ):
+            assert value is buffer
+            assert torch.equal(value[:live], reference)
+            assert torch.equal(value[live:], torch.full_like(value[live:], pad))
+
+
+@pytest.mark.parametrize("uniform", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+def test_qwen4_exp_qsa_prepare_metadata_marks_every_row_of_an_empty_batch(
+    device: str, uniform: bool, masked: bool
+) -> None:
+    """With no request, every row of the padded extent becomes padding."""
+    rows = 37
+    seq_lens = torch.empty(0, device=device, dtype=torch.int32)
+    lengths = 3 if uniform else torch.empty(0, device=device, dtype=torch.int32)
+    table = torch.empty((0, 4), device=device, dtype=torch.int32)
+    dtypes = (torch.int64, torch.int32, torch.int64, torch.int64, torch.int32)
+    # Stale contents, as fixed buffers hold the previous forward's rows.
+    out = tuple(torch.full((rows,), 99, device=device, dtype=dtype) for dtype in dtypes)
+    mask = torch.ones(rows, device=device, dtype=torch.bool)
+    accepted = (
+        {"accepted_seq_lens": seq_lens, "num_extends": 0, "accepted_write_mask": mask}
+        if masked
+        else {}
+    )
+    padded = qwen4_exp_qsa_prepare_metadata(
+        seq_lens,
+        lengths,
+        rows,
+        table,
+        256,
+        table,
+        64,
+        4,
+        enable_pdl=False,
+        out=out,
+        **accepted,
+    )
+    for value, buffer, pad in zip(padded, out, (-1, 0, 0, 0, 0), strict=True):
+        assert value is buffer
+        assert torch.equal(value, torch.full_like(value, pad))
+    assert mask.any() != masked
+
+
+def test_qwen4_exp_qsa_prepare_metadata_rejects_mismatched_outputs(
+    device: str,
+) -> None:
+    seq_lens = torch.tensor([4], device=device, dtype=torch.int32)
+    table = torch.ones((1, 1), device=device, dtype=torch.int32)
+    out = tuple(
+        torch.empty(8, device=device, dtype=dtype)
+        for dtype in (torch.int64, torch.int32, torch.int64, torch.int64, torch.int64)
+    )
+    with pytest.raises(ValueError, match="invalid shapes or dtypes"):
+        qwen4_exp_qsa_prepare_metadata(
+            seq_lens, 4, 8, table, 256, table, 64, 4, enable_pdl=False, out=out
+        )
+
+
+def test_qwen4_exp_qsa_prepare_metadata_padding_reuses_one_binary(
+    device: str,
+) -> None:
+    """Request and row counts vary per forward without new specializations."""
+    table = torch.ones((16, 4), device=device, dtype=torch.int32)
+
+    def run(batch: int, rows: int) -> None:
+        seq_lens = torch.full((batch,), 5, device=device, dtype=torch.int32)
+        lengths = torch.ones(batch, device=device, dtype=torch.int32)
+        qwen4_exp_qsa_prepare_metadata(
+            seq_lens, lengths, rows, table, 256, table, 64, 4, enable_pdl=False
+        )
+
+    run(1, 1)
+    with assert_no_triton_compile(qsa_ops._qwen4_exp_qsa_prepare_metadata_kernel):
+        for batch, rows in ((2, 16), (3, 17), (16, 48), (5, 112)):
+            run(batch, rows)
+
+
+@pytest.mark.parametrize("uniform", [False, True])
+@pytest.mark.parametrize("num_extends", [0, 1, 3])
+@pytest.mark.parametrize("accepted_dtype", [torch.int32, torch.int64])
+def test_qwen4_exp_qsa_prepare_metadata_masks_rows_past_the_accepted_lengths(
+    device: str, uniform: bool, num_extends: int, accepted_dtype: torch.dtype
+) -> None:
+    """A draft's first step writes extend rows and each decode request's
+    rows below its accepted length, where the row has a recent-cache slot."""
+    seq_lens = torch.tensor([9, 14, 23], device=device, dtype=torch.int32)
+    # Request 1 accepts nothing of its window, request 2 all of it.
+    accepted = torch.tensor([7, 10, 23], device=device, dtype=accepted_dtype)
+    lengths = 4 if uniform else torch.tensor([2, 4, 5], device=device)
+    live_rows = 12 if uniform else 11
+    total_tokens = live_rows + 3
+    qsa_table = torch.ones((3, 3), device=device, dtype=torch.int32)
+    # Page 0 marks a hole: rows there have no recent slot and are not written.
+    recent_table = torch.tensor(
+        [[2, 3, 4, 5, 6, 7], [8, 9, 10, 0, 11, 12], [13, 14, 15, 16, 17, 0]],
+        device=device,
+        dtype=torch.int32,
+    )
+    mask = torch.ones(total_tokens, device=device, dtype=torch.bool)
+
+    logical, requests, _, recent_locs, _ = qwen4_exp_qsa_prepare_metadata(
+        seq_lens,
+        lengths,
+        total_tokens,
+        qsa_table,
+        8,
+        recent_table,
+        4,
+        4,
+        enable_pdl=False,
+        accepted_seq_lens=accepted,
+        num_extends=num_extends,
+        accepted_write_mask=mask,
+    )
+
+    frontier = accepted.to(torch.int64)[requests.long()]
+    expected = (recent_locs > 0) & ((requests < num_extends) | (logical < frontier))
+    assert torch.equal(mask, expected)
+    assert not mask[live_rows:].any()
+    # The table hole and the rejected tail are both exercised.
+    assert (recent_locs[:live_rows] == 0).any()
+    assert not expected[:live_rows].all() and expected[:live_rows].any()
+    # The other outputs do not depend on the mask.
+    plain = qwen4_exp_qsa_prepare_metadata(
+        seq_lens,
+        lengths,
+        total_tokens,
+        qsa_table,
+        8,
+        recent_table,
+        4,
+        4,
+        enable_pdl=False,
+    )
+    assert torch.equal(plain[0], logical) and torch.equal(plain[3], recent_locs)
+
+
+def test_qwen4_exp_qsa_prepare_metadata_mask_needs_all_of_its_operands(
+    device: str,
+) -> None:
+    seq_lens = torch.tensor([8, 8], device=device, dtype=torch.int32)
+    table = torch.ones((2, 4), device=device, dtype=torch.int32)
+    mask = torch.empty(8, device=device, dtype=torch.bool)
+
+    def run(**kwargs) -> None:
+        qwen4_exp_qsa_prepare_metadata(
+            seq_lens, 4, 8, table, 256, table, 64, 4, enable_pdl=False, **kwargs
+        )
+
+    with pytest.raises(ValueError, match="together"):
+        run(accepted_seq_lens=seq_lens, num_extends=0)
+    with pytest.raises(ValueError, match="together"):
+        run(accepted_write_mask=mask)
+    with pytest.raises(ValueError, match="invalid shape or dtype"):
+        run(accepted_seq_lens=seq_lens, num_extends=0, accepted_write_mask=mask[:7])
+    with pytest.raises(ValueError, match="num_extends"):
+        run(accepted_seq_lens=seq_lens, num_extends=3, accepted_write_mask=mask)
+
+
+def test_qwen4_exp_qsa_prepare_metadata_mask_reuses_one_binary(device: str) -> None:
+    """Request, row and extend counts vary per draft round."""
+    table = torch.ones((16, 4), device=device, dtype=torch.int32)
+
+    def run(batch: int, num_extends: int) -> None:
+        seq_lens = torch.full((batch,), 9, device=device, dtype=torch.int32)
+        qwen4_exp_qsa_prepare_metadata(
+            seq_lens,
+            4,
+            4 * batch,
+            table,
+            256,
+            table,
+            64,
+            4,
+            enable_pdl=False,
+            accepted_seq_lens=seq_lens - 2,
+            num_extends=num_extends,
+            accepted_write_mask=torch.empty(4 * batch, device=device, dtype=torch.bool),
+        )
+
+    run(1, 0)
+    with assert_no_triton_compile(qsa_ops._qwen4_exp_qsa_prepare_metadata_kernel):
+        for batch, num_extends in ((2, 1), (3, 0), (16, 5), (5, 5)):
+            run(batch, num_extends)
+
+
 def test_qwen4_exp_qsa_prepare_metadata_slots_pass_int32(device: str) -> None:
     # FlatKV atom pages times the 256-token page pass int32 on large pools.
     far_page = (1 << 23) + 5
