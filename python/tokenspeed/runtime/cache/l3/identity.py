@@ -30,6 +30,7 @@ id this module computes at startup.
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import fnmatch
 import functools
 import glob
@@ -987,6 +988,8 @@ def _hash_local_checkpoint(
     extra_config = json.loads(extra_config_json)
     if not isinstance(extra_config, dict):
         raise TypeError("model_loader_extra_config must be a dict")
+    # Weights enter the hash as per-file digests, computed in parallel.
+    hasher.update(b"weight-digests-v1")
     if weight_names is None:
         selected_weights, extra_weight_files = _selected_weight_targets(
             model_dir, names=names, load_format=load_format, extra_config=extra_config
@@ -995,26 +998,38 @@ def _hash_local_checkpoint(
         # Rank-specific filenames can hold identical state on independent replicas.
         # Frame each part by its content digest in the order used by the loader.
         hasher.update(b"rank-shards-v1")
-        for name in weight_names:
-            hasher.update(_file_digest(os.path.join(model_dir, name)).encode())
+        for digest in _file_digests(
+            [os.path.join(model_dir, name) for name in weight_names]
+        ):
+            hasher.update(digest.encode())
         selected_weights, extra_weight_files = (), ()
+    weight_paths = [
+        path
+        for name in names
+        if name in selected_weights
+        and os.path.isfile(path := os.path.join(model_dir, name))
+    ]
+    weight_paths += [path for _, path in extra_weight_files]
+    # Code files first: an unreadable code directory fails before any weight
+    # is read. Their bytes still enter the hash ahead of the weight digests.
     for rel, path in _local_checkpoint_code_files(model_dir, onerror):
         hasher.update(rel.encode())
         _update_file_digest(hasher, path)
+    weight_digests = dict(zip(weight_paths, _file_digests(weight_paths)))
     for name in names:
         path = os.path.join(model_dir, name)
-        if not os.path.isfile(path):
-            continue
         if name in _CHECKPOINT_METADATA_FILES:
-            hasher.update(name.encode())
-            _update_file_digest(hasher, path)
+            if os.path.isfile(path):
+                hasher.update(name.encode())
+                _update_file_digest(hasher, path)
             continue
-        if name in selected_weights:
+        # The weights hashed above, not a second listing of the directory.
+        if name in selected_weights and path in weight_digests:
             hasher.update(name.encode())
-            _update_file_digest(hasher, path)
+            hasher.update(weight_digests[path].encode())
     for rel, path in extra_weight_files:
         hasher.update(rel.encode())
-        _update_file_digest(hasher, path)
+        hasher.update(weight_digests[path].encode())
     return hasher.hexdigest()
 
 
@@ -1137,6 +1152,21 @@ def _file_digest(path: str) -> str:
     hasher = hashlib.sha256()
     _update_file_digest(hasher, path)
     return hasher.hexdigest()
+
+
+# SHA-256 runs near 2 GB/s per thread and releases the GIL on large updates,
+# so one thread takes over ten minutes on a terabyte-scale checkpoint. Every
+# rank on a node hashes at once, so keep each rank's share of the cores small.
+_WEIGHT_DIGEST_WORKERS = 8
+
+
+def _file_digests(paths: Sequence[str]) -> list[str]:
+    """Each file's SHA-256 hex digest, in ``paths`` order."""
+    if len(paths) <= 1:
+        return [_file_digest(path) for path in paths]
+    workers = min(_WEIGHT_DIGEST_WORKERS, len(paths), os.cpu_count() or 1)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_file_digest, paths))
 
 
 # Bump when a runtime change alters produced KV for the same checkpoint,
