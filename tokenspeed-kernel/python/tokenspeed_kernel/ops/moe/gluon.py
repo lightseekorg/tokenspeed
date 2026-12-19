@@ -2817,7 +2817,7 @@ if platform.is_amd:
         "moe",
         "apply",
         name="gluon_mxfp4_a8w4_situ_gfx1250_precomputed_moe_apply",
-        features={"live_prefix"},
+        features={"live_prefix", "latent_fp8_eight_rows"},
         solution="gluon",
         weight_preprocessor=gluon_mxfp4_gfx1250_situ_moe_weights,
         capability=CapabilityRequirement(
@@ -2857,9 +2857,12 @@ if platform.is_amd:
         shared_out: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
         live_rows: torch.Tensor | None = None,
+        x_quantized: tuple[torch.Tensor, ...] | None = None,
     ):
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
+        if x_quantized is not None and len(x_quantized) != 1:
+            raise ValueError("expected one unscaled E4M3 latent")
         if not do_finalize:
             raise ValueError("gfx1250 A8W4 SiTU MoE cannot defer finalization")
         if topk_weights is None or topk_ids is None:
@@ -2908,6 +2911,7 @@ if platform.is_amd:
                 if getattr(w, "_gluon_w2_bias_is_zero", False)
                 else getattr(w, "w2_weight_bias", None)
             ),
+            projected_fp8=None if x_quantized is None else x_quantized[0],
             w13_mx_scale=w13_pc.b_mx_scale,
             w2_mx_scale=w2_pc.b_mx_scale,
             activation_dtype="fp8",
@@ -4243,6 +4247,7 @@ if platform.is_amd:
             packed_weight,
             beta=kwargs["gate_clamp"],
             linear_beta=kwargs["up_clamp"],
+            routed_fp8=kwargs.get("routed_fp8"),
         )
 
     @register_kernel(

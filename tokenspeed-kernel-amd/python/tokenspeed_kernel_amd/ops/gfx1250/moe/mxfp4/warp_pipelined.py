@@ -730,10 +730,12 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
     block_k: int = 256,
     num_buffers: int = 3,
     x_in_place: bool = False,
+    projected_fp8: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Gate/up GEMM of up to 16 tokens read straight from their top-k ids.
 
     Args:
+        projected_fp8: Optional unscaled E4M3 copy for the eight-row gate.
         x: ``(tokens, K)`` BF16 or FP16 activations; the kernel casts them to
             E4M3 after dividing by ``x_global_scale``, as the routing launch
             would.
@@ -778,6 +780,24 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
     # within 53248 B: two in-place slots of K-plane W padded every 512 bytes
     # take 52760 B, every 256 bytes 53784 B (five per CU).
     w_pad_interval = 512 if kplane_rows and x_in_place and num_buffers == 2 else 256
+    gather_all = (
+        tokens == 8
+        and (int(w.shape[0]), k, n, top_k) == (896, 3584, 768, 16)
+        and kplane_rows == n
+        and block_k == 256
+        and num_buffers == 4
+        and x.dtype == torch.bfloat16
+    )
+    if projected_fp8 is not None and gather_all and x_global_scale is None:
+        if (
+            projected_fp8.shape != x.shape
+            or projected_fp8.dtype != torch.float8_e4m3fn
+            or projected_fp8.device != x.device
+            or not projected_fp8.is_contiguous()
+            or projected_fp8.data_ptr() % 16
+        ):
+            raise ValueError("invalid projected FP8 gate input")
+        x = projected_fp8
     gluon_moe_decode_routes_gate_up_gfx1250[(tokens * top_k * triton.cdiv(n, 128),)](
         y,
         y.stride(0),
@@ -811,14 +831,7 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
         # Eight-row token slots leave LDS for one more ring slot per program.
         X_ROWS=8 if tokens <= 8 else 16,
         X_IN_PLACE=x_in_place,
-        GATHER_ALL_ROWS=(
-            tokens == 8
-            and (int(w.shape[0]), k, n, top_k) == (896, 3584, 768, 16)
-            and kplane_rows == n
-            and block_k == 256
-            and num_buffers == 4
-            and x.dtype == torch.bfloat16
-        ),
+        GATHER_ALL_ROWS=gather_all,
         W_KPLANE_ROWS=kplane_rows,
         W_PAD_INTERVAL=w_pad_interval,
         num_warps=8,

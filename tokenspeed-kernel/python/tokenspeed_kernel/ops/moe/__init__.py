@@ -651,6 +651,7 @@ def try_latent_moe_input_projections(
     *,
     gate_clamp: float,
     up_clamp: float | None,
+    routed_fp8: torch.Tensor | None = None,
     override: str | None = None,
     solution: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
@@ -659,7 +660,9 @@ def try_latent_moe_input_projections(
     Arguments and outputs match :func:`latent_moe_input_projections`. A caller
     that schedules separate projections can retain that scheduling when no
     fused implementation supports the inputs. Automatic selection declines
-    correctness references; explicit backend requests are preserved.
+    correctness references. Explicit backend requests are preserved.
+    With ``routed_fp8``, also write the eight BF16 routed rows to this
+    output in unscaled E4M3. Decline before launching if unsupported.
     """
     if hidden_states.ndim != 2 or hidden_states.shape[0] < 1:
         raise ValueError("hidden_states must have shape [tokens, hidden_size]")
@@ -722,6 +725,10 @@ def try_latent_moe_input_projections(
             return None
 
     if kernel is not None:
+        if routed_fp8 is not None and (
+            tokens != 8 or kernel.name != "gluon_latent_input_decode_gfx1250"
+        ):
+            return None
         ShapeCapture.get().record(
             "moe",
             "latent_input",
@@ -743,6 +750,7 @@ def try_latent_moe_input_projections(
                 shared_gate_up_weight=shared_gate_up_weight,
                 gate_clamp=gate_clamp,
                 up_clamp=up_clamp,
+                **({"routed_fp8": routed_fp8} if routed_fp8 is not None else {}),
             )
 
     return None
@@ -2871,6 +2879,7 @@ def moe_plan(
         "features": features,
         "supports_valid_token_mask": "valid_token_mask" in apply_spec.features,
         "supports_live_prefix": "live_prefix" in apply_spec.features,
+        "latent_fp8_eight_rows": "latent_fp8_eight_rows" in apply_spec.features,
         "decode_low_latency_rows": (
             kernel.impl._tokenspeed_decode_low_latency_rows
             if "decode_low_latency" in apply_spec.features

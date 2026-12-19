@@ -3816,6 +3816,7 @@ def _route_free_decode_moe(
     w13_weight: torch.Tensor,
     w2_weight: torch.Tensor,
     *,
+    projected_fp8: torch.Tensor | None = None,
     w13_mx_scale: torch.Tensor,
     w2_mx_scale: torch.Tensor,
     w13_bias: torch.Tensor | None,
@@ -3869,6 +3870,7 @@ def _route_free_decode_moe(
         _raw(w13_mx_scale),
         w13_bias,
         topk_ids,
+        projected_fp8=projected_fp8,
         x_global_scale=getattr(w13_weight, "act_scale", None),
         y_global_scale=getattr(w2_weight, "act_scale", None),
         activation=warp_pipelined.make_activation(
@@ -3924,6 +3926,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     w13_weight: torch.Tensor,
     w2_weight: torch.Tensor,
     *,
+    projected_fp8: torch.Tensor | None = None,
     w13_mx_scale: torch.Tensor,
     w2_mx_scale: torch.Tensor,
     activation_dtype: str,
@@ -3945,6 +3948,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     """Dispatch + combine for gfx1250 MXFP4-weight MoE with precomputed top-k.
 
     Args:
+        projected_fp8: Optional unscaled E4M3 copy of eight BF16 gate input rows.
         hidden_states: Token activations in bf16/fp16/fp8, shaped
             ``(n_tokens, hidden_size)``. The MXFP4 path takes bf16/fp16 only.
         topk_weights: Route weights, shaped ``(n_tokens, top_k)``.
@@ -4045,6 +4049,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             topk_ids,
             w13_weight,
             w2_weight,
+            projected_fp8=projected_fp8,
             w13_mx_scale=w13_mx_scale,
             w2_mx_scale=w2_mx_scale,
             w13_bias=w13_bias,

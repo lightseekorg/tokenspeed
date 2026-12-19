@@ -988,3 +988,65 @@ def test_gfx1250_situ_live_reduction_span() -> None:
         check(2**30 - 3584 + 1)
     with pytest.raises(ValueError, match="32-bit buffer offsets"):
         check(2**31)
+
+
+def test_eight_row_projected_gate_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import warp_pipelined as wp
+
+    gen = torch.Generator(device="cuda").manual_seed(879)
+    module, raw = _make_mxfp4_module(
+        num_experts=896,
+        hidden_size=3584,
+        intermediate_size=384,
+        top_k=16,
+        generator=gen,
+    )
+    del raw
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    assert plan["latent_fp8_eight_rows"]
+    kernel = wp.gluon_moe_decode_routes_gate_up_gfx1250
+    seen = []
+
+    class Tap:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                seen.append(args[3].data_ptr())
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(wp, "gluon_moe_decode_routes_gate_up_gfx1250", Tap())
+    for n, scaled in ((8, False), (7, False), (9, False), (8, True), (8, False)):
+        scale = torch.tensor([0.75], device="cuda") if scaled else None
+        module.w13_weight_triton_tensor.act_scale = scale
+        x = torch.randn(n, 3584, device="cuda", dtype=torch.bfloat16, generator=gen)
+        logits = torch.randn(n, 896, device="cuda", generator=gen)
+        scores, ids = logits.topk(16, dim=1)
+        ids[:, 0] = 0
+        ids[::2, 1] = 0
+        apply = partial(
+            kernel_moe_apply,
+            plan,
+            x,
+            module,
+            logits,
+            topk_ids=ids.int(),
+            topk_weights=scores.softmax(dim=1),
+            routing_staged=False,
+        )
+        ref = apply().clone()
+        assert torch.isfinite(ref).all() and torch.count_nonzero(ref) > 0
+        use = n == 8 and not scaled
+        fp8 = (
+            x.to(torch.float8_e4m3fn)
+            if use
+            else torch.zeros_like(x, dtype=torch.float8_e4m3fn)
+        )
+        seen.clear()
+        got = apply(x_quantized=(fp8,))
+        assert seen == [(fp8 if use else x).data_ptr()]
+        assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
+        if use:
+            with pytest.raises(ValueError, match="projected FP8"):
+                apply(x_quantized=(x,))

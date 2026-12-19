@@ -1107,17 +1107,21 @@ def _route_step(
         cfg, x_desc, x_buffer, gathered_m, refill, refill % cfg.NUM_BUFFERS, pred
     )
     slot = k_tile % cfg.NUM_BUFFERS
-    CAST_LAYOUT: gl.constexpr = gl.BlockedLayout(
-        [1, 8], [1, 32], [cfg.NUM_WARPS, 1], [1, 0]
-    )
-    rows = x_buffer.index(slot).load(CAST_LAYOUT)
-    if len(x_fp8.shape) == 3:
-        x_tile = x_fp8.index(slot).slice(0, cfg.BLOCK_K, 1)
+    if x_fp8 is None:
+        # Projection already wrote the token rows in the WMMA input format.
+        x_tile = x_buffer.index(slot)
     else:
-        x_tile = x_fp8
-    x_tile.slice(0, x_buffer.shape[1], 0).store(
-        (rows.to(gl.float32) * inv_x_scale).to(gl.float8e4nv)
-    )
+        CAST_LAYOUT: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [1, 32], [cfg.NUM_WARPS, 1], [1, 0]
+        )
+        rows = x_buffer.index(slot).load(CAST_LAYOUT)
+        if len(x_fp8.shape) == 3:
+            x_tile = x_fp8.index(slot).slice(0, cfg.BLOCK_K, 1)
+        else:
+            x_tile = x_fp8
+        x_tile.slice(0, x_buffer.shape[1], 0).store(
+            (rows.to(gl.float32) * inv_x_scale).to(gl.float8e4nv)
+        )
     sub_k: gl.constexpr = cfg.BLOCK_K // cfg.NUM_SUBTILES_K
     for k_idx in gl.static_range(cfg.NUM_SUBTILES_K):
         x = x_tile.slice(k_idx * sub_k, sub_k, 1).load(layout=cfg.dot_layout_x)
@@ -1307,44 +1311,58 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
     repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
     # Masked gathers read one row past X for tokens that skipped this expert.
-    IDX_LAYOUT: gl.constexpr = gl.SliceLayout(
-        0, get_tdm_gather_scatter_idx_layout(X_ROWS, NUM_WARPS)
-    )
-    if GATHER_ALL_ROWS:
-        # All eight input rows are valid. Issue their loads independently of
-        # the route lookup. The store mask still uses the expert matches.
-        gl.static_assert(X_ROWS == 8)
-        gathered = gl.arange(0, X_ROWS, IDX_LAYOUT)
-    elif X_ROWS == BLOCK_M:
-        gathered = gl.where(first_slot < TOPK, tokens, T)
-    else:
-        x_tokens = gl.arange(0, X_ROWS, gl.SliceLayout(1, MATCH_LAYOUT))
-        x_match = (
-            gl.load(
-                TopkIds + x_tokens[:, None] * TOPK + slots[None, :],
-                mask=(x_tokens < T)[:, None],
-                other=-1,
-            )
-            == expt_id
+    PRECAST: gl.constexpr = X.dtype.element_ty == gl.float8e4nv
+    RING_ROWS: gl.constexpr = BLOCK_M if PRECAST else X_ROWS
+    if PRECAST:
+        gl.static_assert(GATHER_ALL_ROWS and X_ROWS == 8 and not X_IN_PLACE)
+        # The descriptor zero-fills rows 8..15. Only the first eight are stored.
+        IDX_LAYOUT: gl.constexpr = gl.SliceLayout(
+            0, get_tdm_gather_scatter_idx_layout(BLOCK_M, NUM_WARPS)
         )
-        gathered = gl.where(gl.max(x_match.to(gl.int32), axis=1) != 0, x_tokens, T)
-    gathered_m = gl.convert_layout(gathered, IDX_LAYOUT).to(cfg.index_type)
-    X_LAYOUT: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_K, 8]], [X_ROWS, BLOCK_K], [1, 0]
-    )
+        fixed = gl.arange(0, BLOCK_M, IDX_LAYOUT)
+        gathered_m = gl.where(fixed < X_ROWS, fixed, T).to(cfg.index_type)
+        X_LAYOUT: gl.constexpr = cfg.shared_layout_x
+    else:
+        IDX_LAYOUT: gl.constexpr = gl.SliceLayout(
+            0, get_tdm_gather_scatter_idx_layout(X_ROWS, NUM_WARPS)
+        )
+        if GATHER_ALL_ROWS:
+            # All eight input rows are valid. Issue their loads independently of
+            # the route lookup. The store mask still uses the expert matches.
+            gl.static_assert(X_ROWS == 8)
+            gathered = gl.arange(0, X_ROWS, IDX_LAYOUT)
+        elif X_ROWS == BLOCK_M:
+            gathered = gl.where(first_slot < TOPK, tokens, T)
+        else:
+            x_tokens = gl.arange(0, X_ROWS, gl.SliceLayout(1, MATCH_LAYOUT))
+            x_match = (
+                gl.load(
+                    TopkIds + x_tokens[:, None] * TOPK + slots[None, :],
+                    mask=(x_tokens < T)[:, None],
+                    other=-1,
+                )
+                == expt_id
+            )
+            gathered = gl.where(gl.max(x_match.to(gl.int32), axis=1) != 0, x_tokens, T)
+        gathered_m = gl.convert_layout(gathered, IDX_LAYOUT).to(cfg.index_type)
+        X_LAYOUT: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[BLOCK_K, 8]], [X_ROWS, BLOCK_K], [1, 0]
+        )
     x_desc = tdm.make_tensor_descriptor(
         base=X,
         shape=(T, K),
         strides=(stride_x_m, 1),
-        block_shape=(X_ROWS, BLOCK_K),
+        block_shape=(RING_ROWS, BLOCK_K),
         layout=X_LAYOUT,
     )
     x_buffer = gl.allocate_shared_memory(
-        X.dtype.element_ty, [NB, X_ROWS, BLOCK_K], X_LAYOUT
+        X.dtype.element_ty, [NB, RING_ROWS, BLOCK_K], X_LAYOUT
     )
     for slot in gl.static_range(NB - 1):
         _route_issue_x(cfg, x_desc, x_buffer, gathered_m, slot, slot, 1)
-    if X_IN_PLACE:
+    if PRECAST:
+        x_fp8 = None
+    elif X_IN_PLACE:
         # E4M3 row t of a slot is the first half of its BF16 row t: a view
         # padded as the ring is keeps the rows on a 528 B stride, four banks
         # apart, and frees the tile's 4 KB (three-slot programs: four per CU).
@@ -1362,7 +1380,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
         )
 
     x_scale = load_scale(XGlobalScale)
-    if XGlobalScale is None:
+    if PRECAST or XGlobalScale is None:
         inv_x_scale = gl.to_tensor(1.0)
     else:
         inv_x_scale = 1.0 / gl.load(XGlobalScale).to(gl.float32)

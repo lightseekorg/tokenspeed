@@ -74,6 +74,7 @@ def _decode_launch_metadata(grid, kernel, args):
         "bytes": m * _HIDDEN * args["a_ptr"].element_size()
         + _TOTAL_N * _HIDDEN * args["b_ptr"].element_size()
         + 2 * partial_bytes
+        + (m * _LATENT_N if args.get("fp8_ptr") is not None else 0)
         + m * _ROUTER_N * args["router_ptr"].element_size()
         + m * _LATENT_N * args["routed_ptr"].element_size()
         + m * _SHARED_N * args["shared_ptr"].element_size(),
@@ -119,6 +120,7 @@ def _store_direct(
     is_router,
     ROUTER_N: gl.constexpr,
     LATENT_N: gl.constexpr,
+    fp8_ptr=None,
 ):
     """Store a router (FP32) or routed (activation dtype) tile."""
     if is_router:
@@ -129,12 +131,13 @@ def _store_direct(
             mask=live,
         )
     else:
-        gl.amd.cdna5.buffer_store(
-            acc.to(routed_ptr.dtype.element_ty),
-            routed_ptr,
-            (row[:, None] * LATENT_N + column[None, :] - ROUTER_N).to(gl.int32),
-            mask=live,
-        )
+        idx = (row[:, None] * LATENT_N + column[None, :] - ROUTER_N).to(gl.int32)
+        routed = acc.to(routed_ptr.dtype.element_ty)
+        gl.amd.cdna5.buffer_store(routed, routed_ptr, idx, mask=live)
+        if fp8_ptr is not None:
+            # Cast from the rounded BF16 result, exactly as the route kernel does.
+            fp8 = routed.to(gl.float32).to(gl.float8e4nv)
+            gl.amd.cdna5.buffer_store(fp8, fp8_ptr, idx, mask=live)
 
 
 @gluon.jit(launch_metadata=_decode_launch_metadata)
@@ -163,6 +166,7 @@ def gluon_latent_input_decode_gfx1250(
     K: gl.constexpr,
     NUM_XCDS: gl.constexpr = 1,
     W_CACHE_MODIFIER: gl.constexpr = "",
+    fp8_ptr=None,
 ):
     """Project one ``BLOCK_N``-row weight slice on a single warp.
 
@@ -352,6 +356,7 @@ def gluon_latent_input_decode_gfx1250(
             b_row < ROUTER_N,
             ROUTER_N,
             LATENT_N,
+            fp8_ptr,
         )
 
 
@@ -643,6 +648,7 @@ def _launch_small_batch(
     beta: float,
     linear_beta: float | None,
     config: _SmallBatchConfig,
+    routed_fp8: torch.Tensor | None = None,
 ) -> None:
     tokens = hidden_states.shape[0]
     if tokens > config.block_m:
@@ -680,6 +686,7 @@ def _launch_small_batch(
         K=_HIDDEN,
         NUM_XCDS=config.num_xcds,
         W_CACHE_MODIFIER=config.weight_cache_modifier,
+        fp8_ptr=routed_fp8,
         num_warps=1,
         **extern_compile_options(),
         num_stages=1,
@@ -734,6 +741,7 @@ def _launch_decode(
     linear_beta: float | None,
     config: _SmallBatchConfig | _NoSplitConfig,
     outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    routed_fp8: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Launch the kernel ``config`` selects into ``outputs`` (contiguous
     rows), allocating them unless given."""
@@ -747,7 +755,7 @@ def _launch_decode(
         )
     if isinstance(config, _SmallBatchConfig):
         _launch_small_batch(
-            hidden_states, packed_weight, outputs, beta, linear_beta, config
+            hidden_states, packed_weight, outputs, beta, linear_beta, config, routed_fp8
         )
     else:
         _launch_nosplit(
@@ -765,10 +773,12 @@ def launch_gluon_latent_input_decode_gfx1250(
     *,
     beta: float,
     linear_beta: float | None,
+    routed_fp8: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Project a decode batch of Kimi-K3 latent-MoE inputs.
 
     Args:
+        routed_fp8: Optional E4M3 destination for eight unscaled routed rows.
         hidden_states: Contiguous BF16 activation shaped ``[tokens, 7168]``.
             Any positive ``tokens`` works; a partial final row tile is
             masked. Automatic dispatch uses this kernel to 640 tokens.
@@ -814,8 +824,30 @@ def launch_gluon_latent_input_decode_gfx1250(
     if beta <= 0.0 or (linear_beta is not None and linear_beta <= 0.0):
         raise ValueError("Kimi K3 SiTU beta values must be positive")
 
+    if routed_fp8 is not None:
+        out = routed_fp8
+        if (
+            tokens != 8
+            or out.shape != (8, _LATENT_N)
+            or out.dtype != torch.float8_e4m3fn
+            or out.device != hidden_states.device
+            or not out.is_contiguous()
+            or out.data_ptr() % 16
+            or out.untyped_storage().data_ptr()
+            in (
+                hidden_states.untyped_storage().data_ptr(),
+                packed_weight.untyped_storage().data_ptr(),
+            )
+        ):
+            raise ValueError("invalid FP8 routed projection destination")
+
     return _launch_decode(
-        hidden_states, packed_weight, beta, linear_beta, _decode_config(tokens)
+        hidden_states,
+        packed_weight,
+        beta,
+        linear_beta,
+        _decode_config(tokens),
+        routed_fp8=routed_fp8,
     )
 
 

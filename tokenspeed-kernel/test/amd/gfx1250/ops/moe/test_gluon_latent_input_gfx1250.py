@@ -388,3 +388,50 @@ def test_prefill_short_batches_keep_their_bits_on_a_deeper_ring(tokens: int) -> 
     assert largem._SMALL_RING == 3
     for output, reference in zip(got, want, strict=True):
         torch.testing.assert_close(output, reference, atol=0.0, rtol=0.0)
+
+
+def test_eight_row_routed_fp8_projection() -> None:
+    from tokenspeed_kernel.ops.moe import try_latent_moe_input_projections
+
+    packed, views = _weights()
+    packed.mul_(0.01)
+    hidden = torch.randn(9, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    storage = torch.full((10, WIDTHS[1]), 37, dtype=torch.uint8, device="cuda")
+    fp8 = storage[1:-1].view(torch.float8_e4m3fn)
+
+    def project(rows, out):
+        return try_latent_moe_input_projections(
+            hidden[:rows],
+            *views,
+            gate_clamp=GATE_CLAMP,
+            up_clamp=UP_CLAMP,
+            routed_fp8=out,
+        )
+
+    for n in (7, 9):
+        assert project(n, fp8) is None
+    assert torch.all(storage == 37)
+    with pytest.raises(ValueError, match="destination"):
+        project(8, fp8[:, :-1])
+    with pytest.raises(ValueError, match="destination"):
+        project(8, fp8.float())
+    with pytest.raises(ValueError, match="destination"):
+        project(
+            8, hidden.view(torch.float8_e4m3fn).flatten()[: fp8.numel()].view_as(fp8)
+        )
+    project(8, fp8)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = project(8, fp8)
+    assert got is not None
+    for _ in range(2):
+        hidden.neg_()
+        storage[1:-1].zero_()
+        graph.replay()
+        ref = _project(hidden[:8], views, "gluon_latent_input_decode_gfx1250")
+        for a, b in zip(got, ref, strict=True):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+        assert torch.equal(
+            fp8.view(torch.uint8), ref[1].to(fp8.dtype).view(torch.uint8)
+        )
+        assert torch.all(storage[[0, -1]] == 37)

@@ -3448,6 +3448,7 @@ class KimiLinearMoE(nn.Module):
         *,
         defer_topk_reduce: bool,
         live_rows: torch.Tensor | None = None,
+        x_quantized: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         """Run the selected SiTU MoE (kernel-routing or precomputed-TopK)."""
         plan = self.execution_plan
@@ -3473,6 +3474,7 @@ class KimiLinearMoE(nn.Module):
             out=out,
             defer_topk_reduce=defer_topk_reduce,
             routing_staged=False,
+            **({"x_quantized": x_quantized} if x_quantized is not None else {}),
             **({"live_rows": live_rows} if live_rows is not None else {}),
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
@@ -3951,12 +3953,40 @@ class KimiLinearMoE(nn.Module):
                 live_rows=live_rows,
             )
             return routed, shared_partial
-        fused_inputs = self._latent_input_projections(
-            hidden_states,
-            shared_out=shared_out,
-            rows_replicated=rows_replicated,
-            defer_shared_down=True,
-        )
+        # Keep the BF16 latent and pass its E4M3 copy only to this invocation.
+        fused_inputs = x_quantized = None
+        if (
+            hidden_states.shape[0] == 8
+            and precompute_topk
+            and self.experts.plan.get("latent_fp8_eight_rows", False)
+            and getattr(self.experts.w13_weight_triton_tensor, "act_scale", None)
+            is None
+            and self.packed_input_projection_weight is not None
+            and not self.routed_expert_down_proj.narrowed
+        ):
+            fp8 = torch.empty(
+                (8, self.routed_hidden),
+                dtype=torch.float8_e4m3fn,
+                device=hidden_states.device,
+            )
+            fused_inputs = try_latent_moe_input_projections(
+                hidden_states,
+                self.gate.weight,
+                self.routed_expert_down_proj.weight,
+                self.shared_experts.gate_up_proj.weight,
+                gate_clamp=self.shared_experts.act_fn.beta,
+                up_clamp=self.shared_experts.act_fn.linear_beta,
+                routed_fp8=fp8,
+            )
+            if fused_inputs is not None:
+                x_quantized = (fp8,)
+        if fused_inputs is None:
+            fused_inputs = self._latent_input_projections(
+                hidden_states,
+                shared_out=shared_out,
+                rows_replicated=rows_replicated,
+                defer_shared_down=True,
+            )
         shared_input = shared_partial = None
         if fused_inputs is not None:
             router_logits, routed_in, shared_input = fused_inputs
@@ -4076,6 +4106,7 @@ class KimiLinearMoE(nn.Module):
                 out=experts_out,
                 defer_topk_reduce=defer_topk_reduce,
                 live_rows=live_rows,
+                **({"x_quantized": x_quantized} if x_quantized is not None else {}),
             )
         return routed, shared_partial
 
