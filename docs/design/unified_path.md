@@ -562,14 +562,16 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
-V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
-and scales, and its fused router the routes, straight into MegaMoE's buffer
-(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
-unpadded and see (1, 1); captured decode graphs and prefill graph segments
-stage through the kernel. Under expert placement the kernel still stages the
-routes, mapping and counting them. The fused router allocates its per-stream
-barrier at its first uncaptured launch on a stream, inside the persistent
-workspace region, so a capture must follow a warmup on its stream.
+V4.1 can skip activation staging: its MegaMHC join writes the FFN input's FP8
+codes and scales straight into MegaMoE's buffer (`MegaMoEStagingBuffers`) on
+uncaptured forwards and captured decode graphs above `_MHC_FFN_MAX_ROWS`, and
+the fused router writes the routes directly on uncaptured forwards without
+expert placement. Captured decode graphs and prefill graph segments still stage
+routing through the kernel so padded replays mask filler rows via
+`mega_moe_live_requests`; under expert placement the kernel also maps and
+counts the routes. The fused router allocates its per-stream barrier at its
+first uncaptured launch on a stream, inside the persistent workspace region, so
+a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.

@@ -3917,6 +3917,9 @@ class V41HCJoined:
 
 
 _MHC_ATTN_MAX_ROWS = 16
+# SM103 decode crossover where MegaMHC FP8 + DeepGEMM wq_a_wkv beats the
+# overlapped Triton mHC + FlashInfer projection path.
+_MHC_ATTN_MEGA_MIN_ROWS = 32
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
 
@@ -4369,17 +4372,23 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         # Decode graphs on HIP run the coefficient branch in line, so the
         # fused join is faster there; eager decode takes it too, which keeps
-        # the warmups on the captured kernels.
-        prefer_ffn_overlap = decode_hc and can_overlap and graph_branches_overlap()
-        # A MegaMHC join can write the FFN's MegaMoE inputs directly, but only
-        # outside graph capture: a replay at a padded batch needs the staging
-        # kernel to mask its filler rows (mega_moe_live_requests).
+        # the warmups on the captured kernels. Above _MHC_FFN_MAX_ROWS on CUDA,
+        # MegaMHC with direct FP8 staging beats the overlapped local path.
+        prefer_ffn_overlap = (
+            decode_hc
+            and can_overlap
+            and graph_branches_overlap()
+            and x.shape[0] <= _MHC_FFN_MAX_ROWS
+        )
+        # A MegaMHC join writes MegaMoE's FP8 activations and scales directly;
+        # under CUDA-graph capture, forward_mega_moe keeps routing_out=None so
+        # stage_mega_moe_routing_inputs still masks filler rows via
+        # mega_moe_live_requests.
         ffn_staging = (
             self.ffn.mega_moe_staging_buffers(residual.shape[0])
             if ffn_packed_weight is None
             and not prefer_ffn_overlap
             and not is_breakable_capture_active()
-            and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
             else None
         )
         residual, x, ffn_mixes, ffn_quantized = _v41_hc_post_pre(
@@ -4754,6 +4763,25 @@ class DeepseekV41DecoderLayer(nn.Module):
         # The FFN fork stays within its segment and is available in every phase.
         attn_overlap = decode_hc and can_overlap
         attn_method = self.attn.wq_a_wkv.quant_method
+        attn_quantize_fp8 = isinstance(attn_method, _ReferenceFp8LinearMethod) and (
+            (
+                attn_method.projection_weight_scales is not None
+                and attn_method.projection_weight_scales.dtype
+                in (torch.int16, torch.int32)
+            )
+            # The prepared join writes the codes _v41_hc_input_fp8 does.
+            or self.hc_attn_shifted_weight is not None
+        )
+        # Above _MHC_ATTN_MEGA_MIN_ROWS on FP8 wq_a_wkv, MegaMHC FP8 feeds
+        # DeepGEMM directly and avoids the overlapped local path and swizzled
+        # quantization; platforms without MegaMHC still fall back to overlap.
+        prefer_attn_overlap = (
+            attn_overlap
+            and graph_branches_overlap()
+            and not (
+                attn_quantize_fp8 and hidden_states.shape[0] >= _MHC_ATTN_MEGA_MIN_ROWS
+            )
+        )
         residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
             hidden_states,
             pre_mix,
@@ -4776,20 +4804,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
-            # The coefficient branch only where graphs overlap it, as
-            # prefer_ffn_overlap in forward.
-            prefer_overlap=attn_overlap and graph_branches_overlap(),
+            prefer_overlap=prefer_attn_overlap,
             # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
-            quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
-            and (
-                (
-                    attn_method.projection_weight_scales is not None
-                    and attn_method.projection_weight_scales.dtype
-                    in (torch.int16, torch.int32)
-                )
-                # The prepared join writes the codes _v41_hc_input_fp8 does.
-                or self.hc_attn_shifted_weight is not None
-            ),
+            quantize_fp8=attn_quantize_fp8,
             fp8_staging=None,
         )
         # The model applies Engram before entry. Taps read the completed stream

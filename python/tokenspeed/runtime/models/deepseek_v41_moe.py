@@ -743,9 +743,13 @@ class DeepseekV4MoE(nn.Module):
         """
         if staging is not None and not self.shared_expert_fused:
             raise ValueError("Pre-staged MegaMoE inputs require a fused shared expert")
+        # Padded CUDA-graph replays must stage routing through the kernel so
+        # filler rows are masked via mega_moe_live_requests.
+        capturing = hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
         routing_out = (
             staging.routing_out
             if staging is not None
+            and not capturing
             and self.eplb_routing is None
             and self.static_dispatch is None
             else None
