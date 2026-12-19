@@ -499,6 +499,7 @@ def test_decode_exact_activation_matches_a8w4_bits_gfx1250(case: Case) -> None:
     "case",
     [
         Case(12, 16, 3584, 384, 16, "situ", False, False),
+        Case(8, 896, 3584, 384, 16, "situ", False, False),
         Case(6, 32, 2048, 768, 8, "situ", True, True),
     ],
     ids=str,
@@ -559,6 +560,10 @@ def test_decode_kplane_gate_up_matches_nmajor_bits_gfx1250(
     pairs = [(routed(w13), routed(planes))]
     for block_k in (256, 512):
         pairs.append((route_free(w13, block_k), route_free(planes, block_k)))
+    if case.tokens == 8:
+        # The four-buffer K-plane kernel reads every token even when a
+        # token skipped the expert. Compare to the masked N-major gather.
+        pairs.append((route_free(w13, 256), route_free(planes, 256, 4)))
     if case.tokens > 8:
         pairs.append((route_free(w13, 256), route_free(planes, 256, 2, True)))
     torch.cuda.synchronize()

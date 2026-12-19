@@ -811,6 +811,14 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
         # Eight-row token slots leave LDS for one more ring slot per program.
         X_ROWS=8 if tokens <= 8 else 16,
         X_IN_PLACE=x_in_place,
+        GATHER_ALL_ROWS=(
+            tokens == 8
+            and (int(w.shape[0]), k, n, top_k) == (896, 3584, 768, 16)
+            and kplane_rows == n
+            and block_k == 256
+            and num_buffers == 4
+            and x.dtype == torch.bfloat16
+        ),
         W_KPLANE_ROWS=kplane_rows,
         W_PAD_INTERVAL=w_pad_interval,
         num_warps=8,

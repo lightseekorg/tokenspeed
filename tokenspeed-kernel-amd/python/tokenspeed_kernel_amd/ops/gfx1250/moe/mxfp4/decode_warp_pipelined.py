@@ -1172,16 +1172,17 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     X_IN_PLACE: gl.constexpr = False,
     W_KPLANE_ROWS: gl.constexpr = 0,
     W_PAD_INTERVAL: gl.constexpr = 256,
+    GATHER_ALL_ROWS: gl.constexpr = False,
 ):
     """Gate/up GEMM of up to X_ROWS (8 or 16) tokens straight from their
     top-k ids.
 
     Program (route r, N tile) takes the expert of route r and exits unless r
     is that expert's first route; with X_ROWS 16 the programs take the
-    routes last to first. Row t of its tile is token t, gathered (BF16 or
-    FP16, cast to E4M3 on the way into the WMMA) when token t selected the
-    expert and zero otherwise, and is stored to every route of token t to
-    the expert: the output is in route order, ``[T * TOPK, N // 2]``. Rows,
+    routes last to first. Row t of its tile holds token t, cast from BF16
+    or FP16 to E4M3 before the WMMA. Rows that skipped this expert normally
+    gather zeros. GATHER_ALL_ROWS reads the full input tile instead. Only
+    matching routes are stored, in route order, ``[T * TOPK, N // 2]``. Rows,
     weights and numerics are those of the routed launch, so each route row
     has the bits of the expert-sorted row it would write. With X_ROWS 8 the
     ring holds 8 token rows; WMMA rows 8-15 are never stored. With
@@ -1305,11 +1306,16 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     match = token_ids == expt_id
     first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
     repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
-    # Tokens that did not select the expert gather one row past X (zeros).
+    # Masked gathers read one row past X for tokens that skipped this expert.
     IDX_LAYOUT: gl.constexpr = gl.SliceLayout(
         0, get_tdm_gather_scatter_idx_layout(X_ROWS, NUM_WARPS)
     )
-    if X_ROWS == BLOCK_M:
+    if GATHER_ALL_ROWS:
+        # All eight input rows are valid. Issue their loads independently of
+        # the route lookup. The store mask still uses the expert matches.
+        gl.static_assert(X_ROWS == 8)
+        gathered = gl.arange(0, X_ROWS, IDX_LAYOUT)
+    elif X_ROWS == BLOCK_M:
         gathered = gl.where(first_slot < TOPK, tokens, T)
     else:
         x_tokens = gl.arange(0, X_ROWS, gl.SliceLayout(1, MATCH_LAYOUT))
