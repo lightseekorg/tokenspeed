@@ -60,7 +60,9 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
 
 ``go_host`` mirrors ``go`` in mapped pinned memory, tagged with the round's
 ``begin_round`` count (``next_round``'s on the host), for polling without a
-CUDA synchronization (``go_ready``). Cost data EAGLE-4's decisions would
+CUDA synchronization (``go_ready``); ``verify_host`` mirrors a tree round's
+``verify_num`` the same way (``verify_ready``), so the host can pick the
+narrowest verify graph that holds the round's tree. Cost data EAGLE-4's decisions would
 reject in some round is refused when the tables are built instead, except a
 model cost ratio above 100 (``_tree_interval_rows``).
 MeasurePolicy (exec mode 2) decides on the host.
@@ -76,6 +78,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
     eagle_harness_policy_begin_round,
     eagle_harness_policy_decide_chain,
     eagle_harness_policy_decide_tree,
@@ -188,6 +191,11 @@ _CHAIN_CLIFF_RATIO = 1.5
 _CHAIN_WIDTH_INDEX = [0, *range(1, 16, 2)]
 # The kernels' limit of measured target widths per interval.
 _MAX_WIDTHS = 32
+# verify_host packs (round << _VERIFY_TAG_SHIFT) | verify_num, as
+# eagle_harness_policy_select_verify stores it; verify_num <= 64.
+_VERIFY_TAG_SHIFT = 8
+
+
 _INT32_MAX = 2**31 - 1
 
 
@@ -720,6 +728,14 @@ class DevicePolicy:
             (self.tree_depth + 1,), dtype=torch.int64, pin_memory=True
         )
         self._go_host_view = self.go_host.numpy()
+        # A tree round's verify_num, tagged as go_host (select_verify stores
+        # it). Only where the host launches each depth: device-chained rounds
+        # (CUDA) never read it, so their select_verify stores nothing.
+        self.publishes_verify_num = (
+            not self.chain and not eagle_harness_device_chain_available()
+        )
+        self.verify_host = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
+        self._verify_host_view = self.verify_host.numpy()
 
         self.past_verify_num = self._state[_PAST_VERIFY_NUM : _PAST_VERIFY_NUM + 1]
         self.widths = self._slots[_WIDTH_ROW]
@@ -865,9 +881,13 @@ class DevicePolicy:
                 "the device ranked scores replicate torch's default cumsum, not its "
                 "deterministic one"
             )
+        self._select_verify(self._state, top_scores)
+
+    def _select_verify(self, state: torch.Tensor, top_scores: torch.Tensor) -> None:
         t = self._tables
+        publish = self.publishes_verify_num
         eagle_harness_policy_select_verify(
-            self._state,
+            state,
             self._recent,
             self._hist,
             self._ranked,
@@ -878,7 +898,29 @@ class DevicePolicy:
             t.verify_f64,
             self.tree_depth,
             self.exec_mode,
+            seq=self._device_rounds if publish else None,
+            verify_host=self.verify_host if publish else None,
         )
+
+    def warm_up_verify_publish(self) -> None:
+        """Compile and load ``select_verify``'s kernel that mirrors
+        ``verify_num`` to the host (a Triton JIT kernel) outside graph
+        capture, whose first launch it cannot hold: launched on a zeroed
+        state, of no live request, it writes nothing."""
+        if not self.publishes_verify_num:
+            return
+        self._select_verify(
+            torch.zeros_like(self._state),
+            torch.zeros((1, 1), dtype=torch.float32, device=self._state.device),
+        )
+
+    def verify_ready(self) -> int | None:
+        """The current tree round's ``verify_num``, from the pinned mirror
+        without a synchronization: None until its ``select_verify`` ran."""
+        value = int(self._verify_host_view[0])
+        if value >> _VERIFY_TAG_SHIFT != self._rounds:
+            return None
+        return value & ((1 << _VERIFY_TAG_SHIFT) - 1)
 
     def go_ready(self, depth: int) -> bool | None:
         """Whether depth ``depth`` drafts in the current round, from the

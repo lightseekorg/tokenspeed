@@ -3741,6 +3741,12 @@ class DeepseekV41MoE(DeepseekV4MoE):
         if out is not None:
             kwargs["out"] = out
             kwargs["topk_indices_dtype"] = out[1].dtype
+        elif self.use_mega_moe:
+            # DeepGEMM's bf16_mega_gate produces int64 IDs and MegaMoE's
+            # routing-staging kernel reads int64 directly, so keeping int64
+            # avoids a per-layer int64->int32 cast under CUDA-graph capture
+            # and EPLB.
+            kwargs["topk_indices_dtype"] = torch.int64
         config = self.topk.topk_config
         try:
             topk_weights, topk_ids = moe_topk(

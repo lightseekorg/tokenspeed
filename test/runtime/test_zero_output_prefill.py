@@ -604,6 +604,7 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
             proposes_on_prefill=proposes_on_prefill,
             prepare_target_forward=lambda ctx: None,
             target_forward_context=lambda ctx: contextlib.nullcontext(),
+            target_forward_outputs=lambda ctx, logits_output: logits_output,
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
         ),
