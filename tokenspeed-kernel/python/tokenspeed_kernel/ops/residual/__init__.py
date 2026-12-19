@@ -24,7 +24,7 @@ import math
 
 import torch as _torch
 from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
-from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_deferred
 from tokenspeed_kernel.ops.layernorm import gated_residual_combine_norm
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
@@ -792,7 +792,7 @@ def gated_residual_finalize_combine_norm(
     except NoKernelFoundError:
         kernel = None
     if kernel is None or rows == 0:
-        block_output = moe_finalize_gate_add(moe_output)
+        block_output = moe_finalize_deferred(moe_output)
         return gated_residual_combine_norm(
             block_output,
             residual,

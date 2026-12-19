@@ -1,12 +1,11 @@
 # SM100 FMHA with relative bias
 
 These kernels ship inside `tokenspeed_kernel` as
-`tokenspeed_kernel.ops.attention.rmha.cute_dsl` (formerly the standalone
-`tokenspeed-mha` package): the two device kernels, their prepass helpers,
-the FA4 compatibility layer, and the runtime-facing `rel_*` operator
-modules. The local validation harnesses referenced later in this document
-(`test_*_local.py`, `compare_prefill_decode_swa.py`) live in the original
-standalone repository, not in this tree. The in-tree coverage is
+`tokenspeed_kernel.ops.attention.rmha.cute_dsl`: two device kernels, their
+prepass helpers, the FA4 compatibility layer, and the runtime-facing `rel_*`
+operator modules. The local validation harnesses referenced in this document
+(`test_*_local.py` and `compare_prefill_decode_swa.py`) live in the standalone
+repository, not in this tree. The in-tree coverage is
 `tokenspeed-kernel/test/nvidia/ops/test_attention_tsmha_*.py` and
 `test_mxfp8_attention.py`.
 
@@ -35,7 +34,7 @@ python -m tokenspeed_kernel.ops.attention.rmha._cute_dsl.flash_fwd_sm100_bias --
 
 ## Prefill caller API and variable lengths
 
-`flash_fwd_sm100_bias.py` now exposes source-shaped `flash_attn_func` and
+`flash_fwd_sm100_bias.py` exposes source-shaped `flash_attn_func` and
 `flash_attn_varlen_func` entry points. Their names, argument order, and defaults
 match the checked-out `flash_attn.cute.interface`; the entry points accept
 features that need unavailable standalone helpers by name and raise a focused
@@ -125,16 +124,16 @@ timeout 120 python test_prefill_wrapper_local.py --storage padded
 timeout 120 python test_prefill_wrapper_local.py --fp8-v
 ```
 
-The standalone caller currently supports `num_splits=1`. The installed FA4
-version does not provide the newer dynamic-persistent-varlen scheduler or
+The standalone caller supports `num_splits=1`. The installed FA4
+version doesn't provide the dynamic-persistent-varlen scheduler or
 scale-aware paged-KV helper; selecting split scheduler, paged, score-mod, or
 block-sparse wrapper options therefore fails explicitly.
 
 External runtime requirements are `tokenspeed-fa4`, PyTorch with CUDA, CUDA
 Python, NVIDIA CuTe/CUTLASS DSL, and the `quack` namespace provided by
 `tokenspeed-quack` through `tokenspeed-fa4`. This copy tracks the in-tree
-`tokenspeed-fa4` pin in `requirements/cuda-thirdparty.txt` (currently
-`4.0.0.post20260923`). Execution requires a Blackwell SM100/SM110 GPU.
+`tokenspeed-fa4` pin in `requirements/cuda-thirdparty.txt`
+(`4.0.0.post20260923`). Execution requires a Blackwell SM100/SM110 GPU.
 
 ## Decode-specialized kernel
 
@@ -191,7 +190,7 @@ attention. The kernel culls KV tiles outside the window before distributing the
 remaining tiles over splits. Atomic mode requires a power-of-two split count;
 zero its output before every independent invocation. The direct
 correctness run does this during allocation, and the runner rejects multi-iteration atomic
-timing to prevent accumulated-output measurements. MXFP8 Q/K currently supports
+timing to prevent accumulated-output measurements. MXFP8 Q/K supports
 `D=128` and one packed query tile (`Sq * grouped_heads <= 32`), which covers the
 intended small-Q decode path. Dense BF16/FP16 supports head dimensions that are
 positive multiples of 64. The runner generates and evaluates validation tensors
@@ -336,9 +335,9 @@ because the ragged TMA helper rejects the rank-5 partial output. The explicit
 
 ### Native packed-varlen Decode
 
-Decode now accepts the same core varlen inputs as Prefill: rank-3 packed Q/K/V/O,
+Decode accepts the same core varlen inputs as Prefill: rank-3 packed Q/K/V/O,
 rank-3 packed compact bias, `cu_seqlens_q`, `cu_seqlens_k`, and maximum Q/K
-sequence lengths. The initial native path uses `reduction_mode="direct"` and
+sequence lengths. The native path uses `reduction_mode="direct"` and
 `kv_splits=1`, so one invocation launches exactly one device kernel and writes
 the normalized output directly. Its tensor contract is:
 
@@ -369,11 +368,11 @@ logical inputs. Dense comparison is true packed on both sides. The protected
 Prefill MXFP8 implementation still has the rank-3 KSF failure, so only its side
 uses the documented packed-Q/padded-K/`seqused_k` adapter; Decode remains native
 packed Q/K/V. The test rejects sibling source-tree kernel imports and uses the
-existing Prefill PyTorch reference without modifying it.
+Prefill PyTorch reference without modifying it.
 
-The initial Decode varlen scope does not include `seqused`, mixed packed/padded
+The native Decode varlen scope doesn't include `seqused`, mixed packed/padded
 Q/K, split-KV workspace reduction, or paged KV. Fixed-length `kernel` and
-`atomic` modes remain available and retain their previous layouts.
+`atomic` modes remain available with their fixed-length layouts.
 
 When the Prefill kernel must remain unchanged, use the local call-side fallback
 test instead:
@@ -393,6 +392,6 @@ is not a true packed-K `cu_seqlens_k` path and uses additional K/V storage. The
 test rejects imports of kernels from the sibling source tree and directly
 instantiates only this directory's Prefill implementation. `--compare-decode`
 also runs this directory's Decode kernel once per logical sequence and compares
-the concatenated Decode output with the single Prefill fallback call. When
-validating the new single-launch Decode path, prefer
+the concatenated Decode output with the single Prefill fallback call. To
+validate the single-launch Decode path, use
 `test_decode_native_varlen_local.py`.

@@ -37,7 +37,7 @@ Read these documents with this one:
 
 ## Adding a model's kernels
 
-These are the gfx950 steps of "Adding a model" in the kernel boundary's
+These are the gfx950 steps of "Add a model" in the kernel boundary's
 README. The [Qwen4-Exp kernels](qwen4_exp/README.md) are the full example,
 also of one stage source serving several checkpoints' dimensions
 (`Plan.dims`). Their README gives the stages, the placement, and the rows and verify

@@ -26,7 +26,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
-from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_deferred
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig
@@ -133,7 +133,7 @@ def test_deferred_output_finalizes_to_forward(tokens):
     expected = block(x, total, capacity, ctx)
     deferred = block.forward_deferring_finalize(x, total, capacity, ctx)
     assert isinstance(deferred, DeferredMoEOutput)
-    assert torch.equal(moe_finalize_gate_add(deferred), expected)
+    assert torch.equal(moe_finalize_deferred(deferred), expected)
 
 
 @torch.inference_mode()
@@ -229,7 +229,7 @@ def test_fused_shared_expert_rows_follow_the_routes(tokens):
     # The unfused twin gives the same bits.
     assert not unfused.shared_expert_fused
     assert torch.equal(
-        moe_finalize_gate_add(deferred), unfused(x, total, capacity, ctx)
+        moe_finalize_deferred(deferred), unfused(x, total, capacity, ctx)
     )
 
 

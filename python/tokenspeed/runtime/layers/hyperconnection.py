@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
-from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_deferred
 from tokenspeed_kernel.ops.layernorm import (
     gated_residual_combine_norm,
     grouped_gemma_rmsnorm,
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 def _finalized(block_output: torch.Tensor | DeferredMoEOutput) -> torch.Tensor:
     """``block_output`` as a tensor, finalizing a deferred MoE output."""
     if isinstance(block_output, DeferredMoEOutput):
-        return moe_finalize_gate_add(block_output)
+        return moe_finalize_deferred(block_output)
     return block_output
 
 

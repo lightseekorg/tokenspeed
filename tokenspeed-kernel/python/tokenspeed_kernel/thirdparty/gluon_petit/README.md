@@ -91,17 +91,17 @@ never read peer-written workspace memory.
 
 ## Retained API
 
-The vendored runtime exposes MegaMoE only. Unused non-MegaMoE launchers and
-their FP8 paths are removed; `Moe2StageConfig` and `fmoe_matmul_2stage_*` are
-no longer exported. The registered Gluon Petit backend is unchanged.
+The vendored runtime exposes only MegaMoE and the registered Gluon Petit
+backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 
 ## Tensor execution
 
 Dispatch, scheduling, both matrix stages, and combine use distributed Gluon
 values with explicit masks for memory side effects. Wave-local polling does
-not require other waves to participate in a reduction. The thread compiler
-and its scalar stage ABI are removed. Matrix tiles use `amd.cdna4.mfma_scaled` with explicit operand and scale
-layouts. The per-wave register contract and K accumulation order are preserved.
+not require other waves to participate in a reduction. Matrix tiles use
+`amd.cdna4.mfma_scaled` with explicit operand and scale layouts. The per-wave
+register contract and K accumulation order are preserved. The implementation
+uses no separate thread compiler or scalar stage ABI.
 
 Prefix sums, subgroup gathers, quantization maxima, and packed scale-byte
 transposes use Gluon tensor operations. Their group axes fit within a wave,
@@ -126,7 +126,7 @@ comparisons to guard performance.
 Run the GFX950 helper tests and the EP8 sparse-weight numerical reference:
 
 ```bash
-pytest tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_tensor.py \
+python -m pytest tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_tensor.py \
   tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_mfma.py
 torchrun --standalone --nproc-per-node=8 -m pytest --import-mode=importlib \
   tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py

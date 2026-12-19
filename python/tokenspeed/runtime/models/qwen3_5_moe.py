@@ -29,7 +29,7 @@ import torch
 from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import (
     fused_gate_sigmoid_mul_add,
-    moe_finalize_gate_add,
+    moe_finalize_deferred,
 )
 from tokenspeed_kernel.ops.moe import try_router_gemm_nvfp4
 from torch import nn
@@ -641,7 +641,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 if defer_shared_gate_finalize:
                     # No communication follows (the rows are this rank's).
                     return deferred
-                final_hidden_states = moe_finalize_gate_add(deferred)
+                final_hidden_states = moe_finalize_deferred(deferred)
             elif self.shared_expert_gate is not None and hidden_states.shape[0] > 0:
                 fused_gate_sigmoid_mul_add(
                     hidden_states,

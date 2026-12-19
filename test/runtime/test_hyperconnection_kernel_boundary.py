@@ -27,7 +27,7 @@ from unittest import mock
 import pytest
 import torch
 from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
-from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_deferred
 from tokenspeed_kernel.ops.layernorm import (
     gated_residual_combine_norm,
     grouped_gemma_rmsnorm,
@@ -769,7 +769,7 @@ class _DeferringMoE(torch.nn.Module):
             shared_gate_weight=self.gate_weight,
             shared_output=self.shared(mixed),
         )
-        return deferred if self.defer else moe_finalize_gate_add(deferred)
+        return deferred if self.defer else moe_finalize_deferred(deferred)
 
 
 class _DeferringMoELayer(_TailFusionLayer):
@@ -877,7 +877,7 @@ def test_combine_mix_finalizes_a_deferred_output_below_the_fused_prefill_rows() 
         shared_output=torch.randn(rows, hidden, device="cuda", dtype=dtype),
     )
     expected, expected_state = mixer.combine_mix(
-        moe_finalize_gate_add(deferred), residuals, ctx
+        moe_finalize_deferred(deferred), residuals, ctx
     )
     actual, actual_state = mixer.combine_mix(deferred, residuals, ctx)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

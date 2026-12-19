@@ -7,11 +7,11 @@ model are in the [Qwen4-Exp ops' README](../../qwen4_exp/monokernel/README.md).
 The gfx950 kernel, its stages and its placement are in
 [`gfx950/monokernel/deepseek_v41/README.md`](../../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/monokernel/deepseek_v41/README.md).
 
-## The ops
+## Operations
 
 Every launch runs on all ranks of the TP group at once, and the ranks
-exchange the attention output's and the MoE output's partials through the
-Iris symmetric heap (`bases`).
+exchange partial attention and MoE outputs through the Iris symmetric heap
+(`bases`).
 
 | Op | Packs or runs |
 |---|---|

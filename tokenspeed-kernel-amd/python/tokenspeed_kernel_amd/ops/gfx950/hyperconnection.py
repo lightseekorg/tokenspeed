@@ -49,10 +49,16 @@ __all__ = [
     "supports_gluon_hyperconnection_mix_up_prefill_gfx950",
 ]
 
+# Every supported shape runs the split-K pair up to this many rows. A caller
+# that selects by row count alone sends each batch of up to ``MAX_ROWS`` rows
+# to the launcher, so this bound does not grow.
+MAX_ROWS = 192
 # Largest decode batch: 256 rows is 64 requests with three speculative tokens.
-# The row count is a runtime value inside each tile bucket; the split-K
-# workspace is sized from the bucket's largest row count (``_workspace``).
-MAX_ROWS = 256
+# Past ``MAX_ROWS``, a shape runs the pair while its down launch stays within
+# ``_MAX_DOWN_WORKGROUPS``. The row count is a runtime value inside each tile
+# bucket; the split-K workspace is sized from the bucket's largest row count
+# (``_workspace``).
+MAX_SPLIT_K_ROWS = 256
 # Past this many down-projection workgroups (about 2.5 per CU) the split-K pair
 # no longer beats a GEMM down projection plus the pipelined up projection: each
 # extra 64-row tile adds ``n_tiles * split_k`` workgroups that each stream 128
@@ -685,10 +691,10 @@ def _down_config(rows: int, wide: int) -> _DownConfig:
             return _DownConfig(128, 16, 16, 512, 1, 1)
         if rows <= 192:
             return _DownConfig(192, 64, 16, _DOWN_BLOCK_K, 4, 1)
-        return _DownConfig(MAX_ROWS, 32, 16, _DOWN_BLOCK_K, 2, 1)
+        return _DownConfig(MAX_SPLIT_K_ROWS, 32, 16, _DOWN_BLOCK_K, 2, 1)
     if rows <= 32:
         return _DownConfig(32, 16, 16, _DOWN_BLOCK_K, 1, 1)
-    return _DownConfig(MAX_ROWS, 64, 16, _DOWN_BLOCK_K, 4, 1)
+    return _DownConfig(MAX_SPLIT_K_ROWS, 64, 16, _DOWN_BLOCK_K, 4, 1)
 
 
 def _up_config(rows: int, lowrank: int) -> tuple[int, int, int]:
@@ -794,7 +800,8 @@ def supports_gluon_hyperconnection_mix_gfx950(
 ) -> bool:
     """Whether the two-launch mix supports this shape.
 
-    Batches of 33 rows or more also need a down launch of at most
+    Every row count up to ``MAX_ROWS`` is supported. Batches of more rows, up
+    to ``MAX_SPLIT_K_ROWS``, also need a down launch of at most
     ``_MAX_DOWN_WORKGROUPS`` workgroups, the measured bound of the split-K
     pair's advantage over the GEMM path, counted for the tiling it was
     measured with. The down projection gives each split one 512- or
@@ -811,8 +818,8 @@ def supports_gluon_hyperconnection_mix_gfx950(
         * (hc_count * hidden_size // _DOWN_BLOCK_K)
     )
     return (
-        1 <= rows <= MAX_ROWS
-        and (rows <= 32 or down_workgroups <= _MAX_DOWN_WORKGROUPS)
+        1 <= rows <= MAX_SPLIT_K_ROWS
+        and (rows <= MAX_ROWS or down_workgroups <= _MAX_DOWN_WORKGROUPS)
         and _supports_weight_shape(hc_count, hidden_size, lowrank)
     )
 
@@ -826,14 +833,17 @@ def launch_gluon_hyperconnection_mix_gfx950(
     lowrank: int,
     projection_rows: int,
     projection_scale: float,
-    workspace_region: Callable[[], contextlib.AbstractContextManager[object]],
+    workspace_region: Callable[
+        [], contextlib.AbstractContextManager[object]
+    ] = contextlib.nullcontext,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Mix normalized hyper-connection branches in two launches.
 
     Args:
         normalized: Contiguous ``[rows, hc_count * hidden_size]`` FP16/BF16
             branches, within the rows ``supports_gluon_hyperconnection_mix_gfx950``
-            accepts (at most ``MAX_ROWS``).
+            accepts (every row count up to ``MAX_ROWS``, at most
+            ``MAX_SPLIT_K_ROWS``).
         projection_weight: Contiguous ``[stored_rows, wide]`` fused mix-down /
             inject weight; ``stored_rows`` is ``projection_rows`` or that
             rounded up to eight rows by model-loading padding, which is never
@@ -848,7 +858,9 @@ def launch_gluon_hyperconnection_mix_gfx950(
         projection_scale: Scale applied to the down and inject projections.
         workspace_region: Factory of the allocation scope entered around each
             new persistent split-K workspace; a runtime that releases memory
-            passes a scope that preserves the storage.
+            passes a scope that preserves the storage. Optional, so that a
+            caller written before this argument still works: without it the
+            workspace comes from the ordinary allocator, as it did then.
 
     Returns:
         The mixed ``[rows, hidden_size]`` tensor and the ``[rows, hc_count]``
@@ -873,7 +885,8 @@ def launch_gluon_hyperconnection_mix_gfx950(
     ):
         raise ValueError(
             "GFX950 hyper-connection mix requires contiguous FP16/BF16 tensors, "
-            f"up to {MAX_ROWS} rows within the split-K launch bound, four "
+            f"up to {MAX_ROWS} rows, or up to {MAX_SPLIT_K_ROWS} rows within the "
+            "split-K launch bound, four "
             f"branches, a wide dimension divisible by {_DOWN_BLOCK_K} and a "
             f"rank of a power-of-two head (at most {_MAX_RANK_HEAD}) of at "
             "least 32 plus an optional power-of-two tail of at least 32"
