@@ -389,7 +389,6 @@ def test_stage1_rejects_rows_past_32_bit_offsets() -> None:
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             torch.empty((rows, k_packed), device="cuda", dtype=torch.uint8),
             _codes(g, 1, 128, k_packed),
-            None,
             torch.zeros(64, device="cuda", dtype=torch.int32),
             torch.zeros(1, device="cuda", dtype=torch.int32),
             torch.zeros(1, device="cuda", dtype=torch.int32),
@@ -444,7 +443,6 @@ def _stage1(
     prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
         packed,
         w13,
-        None,
         sorted_ids,
         expert_ids,
         valid,
@@ -682,7 +680,6 @@ def test_wide_stage1_tile_rejects_what_it_does_not_serve(
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             _codes(g, rows, HIDDEN // 2),
             _codes(g, 1, 2 * INTER, HIDDEN // 2),
-            None,
             torch.zeros(rows, device="cuda", dtype=torch.int32),
             torch.zeros(rows // block_m, device="cuda", dtype=torch.int32),
             torch.tensor([rows], device="cuda", dtype=torch.int32),
@@ -748,7 +745,6 @@ def _stage2(
         out = deferred.view(tokens, TOP_K * HIDDEN)[:, :HIDDEN]
     result = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
         inter,
-        None,
         w2,
         sorted_ids,
         expert_ids,
@@ -1027,7 +1023,6 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
     with pytest.raises(ValueError, match="wide stage-2 tile"):
         prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
             inter,
-            None,
             w2,
             sorted_ids,
             expert_ids,
