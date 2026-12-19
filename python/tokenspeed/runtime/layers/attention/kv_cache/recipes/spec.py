@@ -700,6 +700,20 @@ def apply_pd_transfer_policies(
     ]
 
 
+def peer_transfer_specs(
+    specs: Sequence[CacheGroupSpec], disaggregation_mode: str
+) -> tuple[CacheGroupSpec, ...]:
+    """Fill the unified worker's wire policies without changing its local cache."""
+    if disaggregation_mode != "null":
+        return tuple(specs)
+    # A peer validates every retained slot, also on non-remappable workers.
+    # Preserve explicit recipe policies and the scheduler's original specs.
+    return tuple(
+        default if spec.transfer_policy is None else spec
+        for spec, default in zip(specs, apply_pd_transfer_policies(specs))
+    )
+
+
 __all__ = [
     "FULL_ATTENTION",
     "LINEAR_ATTENTION",
@@ -712,6 +726,7 @@ __all__ = [
     "STATE_LIVE_SLOT",
     "STATE_TABLE_SLOTS",
     "apply_pd_transfer_policies",
+    "peer_transfer_specs",
     "group",
     "compute_max_logical_pages_for_capture",
     "hybrid_slab_group_size",

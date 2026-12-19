@@ -239,6 +239,11 @@ holder already, from its local hit. A partial landing is not kept: a State
 group's slots and a sliding window's retained blocks are shaped for the
 admitted boundary. No failure stops the engine.
 
+Unified workers fill missing transfer policies when publishing the peer
+contract, independently of memory saver. Full history and sliding windows
+advertise the retained suffix. State groups advertise the latest snapshot.
+This leaves explicit recipe policies and the local scheduler layout intact.
+
 ### Faults
 
 **A holder goes down** at any step: a lookup without an answer by its
