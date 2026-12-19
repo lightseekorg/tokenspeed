@@ -1192,7 +1192,7 @@ TEST(ClosedLoopRandomTest, PrefillChunkYieldNeverRaisesAndDrains) {
     LoopKnobs short_budget_ranked_fill_only = short_budget_ranked;
     short_budget_ranked_fill_only.yield_tokens = 0;
     const struct {
-        const char* name;
+        const char* name{nullptr};
         LoopKnobs knobs;
     } variants[] = {
         {"drawn", LoopKnobs{.yield_tokens = 24}},

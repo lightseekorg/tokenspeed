@@ -79,26 +79,26 @@ struct PeerConfig {
     // ids count from it, so no lease of a restarted reader meets a holder's
     // lease of the reader it replaced. Nonzero and 32-bit: the ids count up
     // from incarnation << 32.
-    std::uint64_t incarnation;
+    std::uint64_t incarnation{0};
     // Holder: leases held at once. A lookup past it is answered with a miss.
-    std::int32_t max_leases;
+    std::int32_t max_leases{0};
     // Holder: how long a soft pin (a lookup's) and a hard pin last.
-    std::int64_t soft_pin_us;
-    std::int64_t hard_pin_us;
+    std::int64_t soft_pin_us{0};
+    std::int64_t hard_pin_us{0};
     // Reader: how long a request waits for a lookup's answer.
-    std::int64_t lookup_timeout_us;
+    std::int64_t lookup_timeout_us{0};
     // Reader: the smallest extension of the local hit worth a fetch.
-    std::int32_t min_fetch_tokens;
+    std::int32_t min_fetch_tokens{0};
     // Reader: where landings go.
-    PeerLandingTier landing_tier;
+    PeerLandingTier landing_tier{PeerLandingTier::kDevice};
     // Reader, Host landings: the bytes landings hold per rank, and how
     // long a landed prefix is held for its request's admission. Zero with
     // a Device-only exporter.
-    std::int64_t max_host_landing_bytes;
-    std::int64_t host_ready_timeout_us;
+    std::int64_t max_host_landing_bytes{0};
+    std::int64_t host_ready_timeout_us{0};
     bool versioned_shards{false};
     std::vector<std::int64_t> host_block_bytes;
-    std::int32_t host_rank_count;
+    std::int32_t host_rank_count{0};
     void Validate() const;
 };
 
