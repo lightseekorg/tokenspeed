@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import torch
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -47,6 +48,7 @@ class MSAConfig(SoftmaxAttnConfig):
     not a second component.
     """
 
+    index_cache_dtype: str
     full_attn_backend_name: str | None = None
     # Forward the dense leaf's tuning option without applying it to MSA.
     skip_softmax_threshold: float = 0.0
@@ -82,6 +84,21 @@ class MSAConfig(SoftmaxAttnConfig):
         )
 
         kv_cache_dtype = server_args.kv_cache_dtype
+        index_cache_dtype = server_args.msa_index_cache_dtype or "bfloat16"
+        if index_cache_dtype not in ("bfloat16", "nvfp4"):
+            raise ValueError(f"Unsupported MSA index cache dtype: {index_cache_dtype}")
+        if index_cache_dtype == "nvfp4":
+            if server_args.numerics in BITWISE_ENVELOPES:
+                raise ValueError(
+                    "NVFP4 MSA index cache is not a bitwise-preserving format"
+                )
+            if (
+                int(text_config.index_head_dim) <= 0
+                or int(text_config.index_head_dim) % 16
+            ):
+                raise ValueError(
+                    "NVFP4 index head dimension must be a positive multiple of 16"
+                )
         draft_block_decode = is_block_drafter(
             server_args.speculative_algorithm, is_draft
         )
@@ -97,6 +114,7 @@ class MSAConfig(SoftmaxAttnConfig):
             )
 
         spec = cls(
+            index_cache_dtype=index_cache_dtype,
             backend_name="msa",
             full_attn_backend_name=(
                 server_args.attention_backend
@@ -138,8 +156,10 @@ class MSAConfig(SoftmaxAttnConfig):
             * 2
             * torch._utils._element_size(config.kv_cache_dtype)
         )
-        index_cache_bytes = self.index_head_dim * torch._utils._element_size(
-            config.dtype
+        index_cache_bytes = (
+            self.index_head_dim // 2 + self.index_head_dim // 16
+            if self.index_cache_dtype == "nvfp4"
+            else self.index_head_dim * torch._utils._element_size(config.dtype)
         )
         num_layers = len(self.compute_layer_types)
         if num_layers:
