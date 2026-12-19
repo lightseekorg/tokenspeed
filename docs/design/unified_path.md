@@ -2278,6 +2278,13 @@ buffer after the bias projection consumes it.
 The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
+V4.1 DSpark chooses the Markov projection layout by backend class on both
+Prefill and Decode. The `greedy` backend shards the projection across attention
+TP. Sampled backends replicate it and gather sharded LM head logits once per
+block. Each rank records full-vocabulary proposal probabilities even when
+Sonic verifies sharded target logits. The drafter allocates only the selected
+backend's workspace in `runtime_states`.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap
@@ -3308,19 +3315,14 @@ counts distinguish packed selection, full selection, missing feedback and
 missing calibration without adding device reads or collectives. Startup clears
 these counters before serving.
 
-Sampled V4.1 DSpark uses the same packed-query boundary for full-width and
-shortened verification. That adaptive verifier applies the token-wise rule
-only. Fixed-width sampled drafts verify on Sonic by the token-wise rule or on
-FlashInfer by block or synthetic verification
-(`--speculative-rejection-sample-method block` or `synthetic`), under shared or
-DP-local graphs.
+Adaptive sampled verification requires attention TP1. Full-width and
+shortened verification share the packed-query boundary and token-wise rule.
 
 The sampler returns ordinary fixed-width outputs and an accepted length
 including the residual or bonus token, so runtime frontier and Engram commit
 remain shared. Proposal distributions belong to `RuntimeStates`, are
 invalidated at PD landing and slot reuse, and are exported with retraction
 state. Query capacity does not shorten the scheduler's reserved write extent.
-The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 
