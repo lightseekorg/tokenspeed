@@ -40,7 +40,7 @@ pools. The portable path's `chunk_pools` does not apply.
 
 GFX950 scores a block of query rows per program, sharing each gathered key
 tile across them. For more information, see
-[gfx950 KPool prefill scoring](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
+[gfx950 KPool prefill scoring](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md#gfx950-kpool-prefill-scoring).
 GFX1250 uses Wave32 WMMA-v3 scoring and its Wave32 radix selector.
 
 Production prefill supplies `pool_workspace_slots`, `row_starts`, and
@@ -62,14 +62,14 @@ scratch, through every sort width and the top-k path it did not take.
 The dense decode scores each query row's visible pools into an FP32 row as wide
 as the static pool bound, then selects `topk_pools` of them. On SM 10.0, 10.3
 and 10.7, when `topk_pools` is a multiple of four, it selects with the DSA
-family's [GVR top-k](../dsa/README.md) (`gvr_decode_topk`), which reads only
+family's [GVR top-k](../dsa/README.md#gvr-top-k) (`gvr_decode_topk`), which reads only
 each row's pools; its launch plans follow
 the row count and that static width, as for the DSA decode leaves. Elsewhere it
 takes the architecture's bounded logical selector or `torch.topk`.
 
 GFX950 (32 index heads, 1 to 8 query rows a request, ReLU scores) takes the
 Gluon decode selection instead (see
-[gfx950 KPool decode selection](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md)):
+[gfx950 KPool decode selection](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md#gfx950-kpool-decode-selection)):
 a scorer that splits the batch's index pages over the whole GPU
 and reads each page once for all its request's rows, the DSA decode top-k
 over the rows' pool counts, and a Gluon expansion. Its scorer also scores one

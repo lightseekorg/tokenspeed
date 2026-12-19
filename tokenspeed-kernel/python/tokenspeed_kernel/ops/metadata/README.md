@@ -1,4 +1,6 @@
-# Stop conditions
+# Metadata operations
+
+## Stop conditions
 
 `apply_stop_conditions` validates tensors and dispatches the in-place update
 through `metadata.apply_stop_conditions`. NVIDIA, AMD, and Ascend retain the

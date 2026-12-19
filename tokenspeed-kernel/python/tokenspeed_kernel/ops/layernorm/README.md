@@ -51,8 +51,8 @@ to nearest, no FTZ, no contraction) and stored once as BF16; the K rows are
 stored unchanged. The constants (offset 1, denominator 2048, exponent 0.1) are
 Beam's and fixed in the kernel. A `False` constexpr emits no code for its
 block, so the default specialization of every launch—the
-`qk_rmsnorm` callers of the other models --
-is unchanged (only the Triton cache key gains the two constexprs). The host
+`qk_rmsnorm` callers of the other models—is unchanged (only the Triton cache
+key gains the two constexprs). The host
 checks the positions vector's shape, layout, dtype, and device (the memory
 safety of the in-kernel load); the operator guard states the full admission.
 

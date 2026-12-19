@@ -98,10 +98,10 @@ backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 
 Dispatch, scheduling, both matrix stages, and combine use distributed Gluon
 values with explicit masks for memory side effects. Wave-local polling does
-not require other waves to participate in a reduction. The thread compiler
-and its scalar stage ABI are removed. Matrix tiles use `amd.cdna4.mfma_scaled` with explicit operand and scale
-layouts. The per-wave register contract and K accumulation order are preserved.
-The implementation uses no separate thread compiler or scalar stage ABI.
+not require other waves to participate in a reduction. Matrix tiles use
+`amd.cdna4.mfma_scaled` with explicit operand and scale layouts. The per-wave
+register contract and K accumulation order are preserved. The implementation
+uses no separate thread compiler or scalar stage ABI.
 
 Prefix sums, subgroup gathers, quantization maxima, and packed scale-byte
 transposes use Gluon tensor operations. Their group axes fit within a wave,

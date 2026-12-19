@@ -627,8 +627,8 @@ its index keys: `index_k_layernorm_fp8_scatter_and_quantize_query`
 same order) and of `quantize_index_query_weights`, so the plane's bytes and
 the query and weights are bit-identical to the two separate launches. Mixed
 rounds and prefill keep the separate write; decode rounds of the K3 decode
-chain, KV-parallel or not, run the fused decode front described in the
-following section instead.
+chain, KV-parallel or not, run the fused decode front described in
+[Fused decode front](#fused-decode-front) instead.
 
 A GLM-DSA indexer layer (`GlmDsaIndexer.forward_unrotated`) leaves its key
 LayerNorm and its key and query RoPE to the write:
@@ -925,7 +925,8 @@ block, keys split across programs, partials merged afterwards):
   and four CTAs a CU: native-FP8 prefill, and native-FP8 decode batches from
   32 rows (`_WIDE_TILE_DECODE_MIN_ROWS`; an MTP verify of 8 requests of 6
   rows is 48 decode rows), which split for about 512 CTAs below 128 rows and
-  1024 from 128 (a projected decode uses the same split policy). From 32 rows it is
+  1024 from 128 (for projected decode splitting, see
+  [Projected decode values](#projected-decode-values)). From 32 rows it is
   faster than the 32-key core, and from about 256 rows it streams the
   selected rows at the HBM limit when rows share no keys. It places
   consecutive rows (a request's verify rows) on one XCD at about the same

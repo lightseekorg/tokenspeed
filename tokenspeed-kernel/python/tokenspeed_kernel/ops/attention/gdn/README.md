@@ -36,7 +36,7 @@ trait, so chain-only kernels are excluded without forcing a solution. Explicit
 `solution` and `override` requests still apply. Cache-pool capability queries
 use the same execution traits and state dtype when checking for packed
 projection views. Output-only chains use this same registry entry, including
-the Triton chunked-chain candidate described in the following section.
+the Triton chunked-chain candidate described in [Chain verification](#chain-verification).
 
 Automatic BF16 state-writing verify and ordinary decode require the
 `padding_safe` trait, so the selected kernel preserves the reserved null page.
@@ -308,7 +308,7 @@ state: the chain case of the tree-chunked kernel. With
 power-of-two bucket of the chain's length (at least 4); the products with the
 state and the key/query Gram matrices run on tensor cores in the state dtype,
 with the normalized key's rounding residual folded back in; the window algebra
-stays fp32 (dots from 8 rows and the outer products in the equation) and
+stays fp32 (dot products for 8 or more rows, explicit outer products below 8 rows) and
 decays sum each segment's gates directly. Outputs round differently from the step kernels; the
 pool is never written. The row count and the gates' layout (alignment, row
 stride) are not specialized, and the launch (value tile, key splits, warps,

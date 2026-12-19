@@ -169,7 +169,7 @@ the fabric serves CUs unevenly (with fixed shares the last program finished
 the first phase well after the first), and a row moves on as soon as its
 flags are set. Once some program has more than one slot to send, only the
 first programs to start send (half of them; three quarters for the MoE
-MoE combine) and the rest normalize: fewer concurrent senders use the
+combine) and the rest normalize: fewer concurrent senders use the
 links better, and the local normalization runs under the transfers instead
 of after them. The flags of one launch order every mailbox reuse in the next,
 so launches need no barrier and may change row counts. All state, including

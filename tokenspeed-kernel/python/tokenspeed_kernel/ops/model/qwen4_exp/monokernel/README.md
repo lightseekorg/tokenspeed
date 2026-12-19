@@ -108,7 +108,7 @@ A model calls the ops from its runtime seam,
 3. **Register the ops** in `tokenspeed_kernel/ops/model/<model>/monokernel/`,
    as this directory does: `gluon.py` registers the gfx950 kernels, and
    `__init__.py` holds the public functions.
-4. **Add the monokernel layer classes** as in "How a model uses the ops".
+4. **Add the monokernel layer classes** as in [Runtime integration](#runtime-integration).
    Pass the per-step operands by name.
 
 ## Test coverage
