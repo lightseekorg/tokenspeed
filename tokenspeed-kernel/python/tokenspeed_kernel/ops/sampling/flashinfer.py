@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import functools
 from typing import Optional, Union
 
 import torch
@@ -33,6 +32,10 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 _LARGE_VOCAB_TRITON_THRESHOLD = 24576
 _SUPPORTED_SOFTMAX_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_LARGE_VOCAB_SOFTMAX_SIGNATURES = {
+    dtype: format_signature(logits=dense_tensor_format(dtype))
+    for dtype in _SUPPORTED_SOFTMAX_DTYPES
+}
 
 min_p_sampling_from_probs = error_fn
 softmax = error_fn
@@ -67,14 +70,6 @@ if current_platform().is_nvidia:
         pass
     else:
         del _large_vocab_softmax_module
-
-        @functools.cache
-        def _select_large_vocab_softmax(dtype: torch.dtype):
-            return select_kernel(
-                "sampling",
-                "large_vocab_softmax",
-                format_signature(logits=dense_tensor_format(dtype)),
-            )
 
         def softmax(
             logits: torch.Tensor,
@@ -135,7 +130,11 @@ if current_platform().is_nvidia:
                         "skip_greedy_top_ks must be contiguous int32 on the "
                         "logits device"
                     )
-                kernel = _select_large_vocab_softmax(logits.dtype)
+                kernel = select_kernel(
+                    "sampling",
+                    "large_vocab_softmax",
+                    _LARGE_VOCAB_SOFTMAX_SIGNATURES[logits.dtype],
+                )
                 return kernel(
                     logits,
                     output,
