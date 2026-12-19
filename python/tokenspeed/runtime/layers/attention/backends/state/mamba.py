@@ -2484,6 +2484,12 @@ class MambaAttnBackend(AttentionBackend):
                 num_householder=n,
             )
         else:
+            if n > 1:
+                # The split kernel and its replay payload are n == 1 only.
+                raise NotImplementedError(
+                    f"num_householder={n} needs packed q/k/v views without a "
+                    "replay payload; GDP has no ReplaySSM draft-tree verify"
+                )
             valid_tokens = (
                 query_start_loc[-1:]
                 if current_platform().is_hopper and not is_target_verify

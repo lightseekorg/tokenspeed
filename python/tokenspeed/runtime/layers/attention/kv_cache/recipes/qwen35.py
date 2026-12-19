@@ -493,6 +493,10 @@ class QwenGDNRecipe(CacheRecipe):
             and torch.device(self.attn_config.device).type == "cuda"
         ):
             return False
+        if self.draft_tree and linear.num_householder > 1:
+            # Only GDN captures tree replay payloads (the chunked tree scan and
+            # the n == 1 split kernel), so a GDP tree stages its states.
+            return False
         return self._replay_commit_supported(self.attn_config.dtype)
 
     def _replay_commit_supported(self, dtype: torch.dtype) -> bool:
@@ -602,12 +606,15 @@ class QwenGDNRecipe(CacheRecipe):
 
         Mirrors ``_GDNReplayWorkspace``: one key/value/a/b payload row per
         draft position in the model dtype, plus the per-layer fp32
-        ``A_log``/``dt_bias`` pair.
+        ``A_log``/``dt_bias`` pair. GDP rows hold ``n`` keys, values and betas
+        per token.
         """
         conv_shape, _, ssm_shape, state_dtype = self._state_shapes
         num_v_heads, head_v_dim, head_k_dim = ssm_shape
-        key_width = (conv_shape[0] - num_v_heads * head_v_dim) // 2
-        row_width = key_width + num_v_heads * head_v_dim + 2 * num_v_heads
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        n = linear_attn.num_householder
+        q_width = (conv_shape[0] - n * num_v_heads * head_v_dim) // (1 + n)
+        row_width = n * q_width + n * num_v_heads * head_v_dim + (1 + n) * num_v_heads
         num_layers = sum(
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
@@ -631,7 +638,7 @@ class QwenGDNRecipe(CacheRecipe):
                 deferred_gdn_metadata_bytes,
             )
 
-            geometry = (key_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim)
+            geometry = (q_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim)
             dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[state_dtype]
             request_slot_count = RequestSlotLayout(
                 self.attn_config.max_resident_requests
@@ -641,7 +648,6 @@ class QwenGDNRecipe(CacheRecipe):
                 capacity=self.attn_config.max_bs,
                 request_slot_count=request_slot_count,
             )
-            linear_attn = self.attn_config.component(LinearAttnConfig)
             if gdn_pending_replay_supported(
                 self.attn_config.dtype,
                 geometry=geometry,
