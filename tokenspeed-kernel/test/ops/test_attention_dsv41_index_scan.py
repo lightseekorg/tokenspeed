@@ -39,6 +39,20 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     pack_index_queries,
     prepare_candidate_scores,
 )
+from torch.utils._python_dispatch import TorchDispatchMode
+from utils import recorded_triton_launches
+
+
+class _TorchOps(TorchDispatchMode):
+    """Append the name of every torch op run in the block to ``names``."""
+
+    def __init__(self, names):
+        super().__init__()
+        self.names = names
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.names.append(str(func))
+        return func(*args, **(kwargs or {}))
 
 
 def _inputs(device, dtype):
@@ -172,29 +186,18 @@ def test_index_scan_capacity_launches_and_scratch(device):
             )
 
         run()
-        torch.cuda.synchronize()
+        # Record the work on the host, Triton launches and torch ops in one
+        # sequence: a profiler's device records can miss launches.
         with patch.object(
             implementation,
             "_index_finish_parts",
             wraps=implementation._index_finish_parts,
-        ) as finish:
+        ) as finish, recorded_triton_launches() as launched, _TorchOps(launched):
             results.append(run())
+        launches.append(launched)
         scratch.append([tuple(call.args[0].shape) for call in finish.call_args_list])
-        with torch.profiler.profile(
-            activities=[
-                torch.profiler.ProfilerActivity.CPU,
-                torch.profiler.ProfilerActivity.CUDA,
-            ]
-        ) as prof:
-            run()
-            torch.cuda.synchronize()
-        launches.append(
-            sum(
-                event.device_type == torch.autograd.DeviceType.CUDA
-                for event in prof.events()
-            )
-        )
-    assert launches[0] > 0 and launches[0] == launches[1]
+    assert "_index_scan_kernel" in launches[0]
+    assert launches[0] == launches[1]
     assert (
         scratch[0]
         == scratch[1]
