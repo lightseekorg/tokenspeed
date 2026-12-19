@@ -53,3 +53,11 @@ Backends whose scan reads strided q/k/v views (KDA with `cutedsl_kda` or cuDNN) 
 With `l2norm_head_dim=128` the CuTe DSL kernel also L2-normalizes every q and k head on its way out, bit for bit as `l2norm_fwd` would.
 A 128-channel head is one warp, and each lane pair stands for one thread of `l2norm_fwd`: the same FP32 sum order (its eight channels, then a 16-lane butterfly), eps 1e-6, `sqrt.approx.ftz` and division.
 Only that kernel's trait admits the option; `causal_conv1d_qkv_l2norm_supported` tells a caller whether it applies, and GDN prefill then skips the scan's own q/k L2 norm.
+
+In GDN chain verification, scratch row `i * (verify_width + 1)` holds the
+committed convolution window for request `i`. The first recurrent layer seeds
+all layers and waits before reading its window. Each subsequent scratch-backed
+convolution can load its seeded window and static weights while the preceding
+input projection runs. Projected inputs and replay gates are read after the
+PDL wait. Per-token output windows and replay payloads keep their usual layout.
+Tree verification and retained-ring convolution use their own history mapping.
