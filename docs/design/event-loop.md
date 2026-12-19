@@ -2005,13 +2005,29 @@ A late announcement receives the pages-held notice immediately. On the decode
 side the waiting timeout runs from registration to the notice, restarted at
 the notice. A request that fails on the prefill side tells its announcing
 ranks as well as those that pre-allocated.
+The timeouts that wait on the other node bound its silence, not its queue,
+under either policy. Each peer's `poll`, from its scheduling loop and at most
+once a second (`PROGRESS_REPORT_INTERVAL`), reports the rooms it still works
+toward to the ranks that wait on them, one message per endpoint naming every
+room: a decode rank sends `["DecodeWaiting", cache, room...]` for its
+connected rooms whose manifest has not gone out (an announced room only once
+noticed), and a prefill rank sends `["PrefillProgress", rank, room...]` for
+its rooms whose remote decode has not gone out, leaving out a deferring
+rank's rooms past the pages-held mark. A prefill rank restarts a tracked
+room's bootstrap clock, or an unclaimed room's clock, at each report, and
+answers a room it already failed with `Failed`; a decode rank restarts the
+wait for the notice and the wait for the KV at each report from one of the
+room's own prefill ranks. Because the reports come from the loops, a loop
+that stops (a hung forward, a dead process) stops them, and the wait fails a
+timeout later. The decode's wait for its own admission and the transfer
+itself stay bounded from their start.
 A peer keeps state only
 for the rooms of requests the loop tracks (a sleep waits for those alone),
 with one exception on the prefill side: a room the decode node pre-allocated
 for before its request registered here, or one this rank failed first (an
 EPD embedding timeout), waits unclaimed; one still unclaimed after the
-bootstrap timeout is dropped, and the decode ranks that pre-allocated for it
-are told it failed.
+bootstrap timeout, with no waiting report from its decode rank meanwhile, is
+dropped, and the decode ranks that pre-allocated for it are told it failed.
 
 Each Decode receiver counts one success per expected Prefill rank. Replays
 from that rank cannot change pending metadata or replace a completed result

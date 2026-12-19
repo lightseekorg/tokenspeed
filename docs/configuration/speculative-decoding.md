@@ -139,7 +139,13 @@ children and verifies narrowly. Harness rounds, chains included,
 run on the draft-tree path and share its requirements, with these limits:
 
 - Trees: `--speculative-eagle-topk` 2, 4 or 8 with `high_intensity` or
-  `low_intensity`, at most 32 requests per rank.
+  `low_intensity`, at most 256 requests per rank on AMD CDNA GPUs (32 on
+  others), and within the serving modes' row limit below. The cost data
+  should cover the served batch sizes
+  (`measure_run --max-bs`): a larger batch uses the largest measured one's
+  costs. Speculative serving runs batches above 80 eagerly unless
+  `--max-cudagraph-capture-size` is raised; `measure_run` keeps the default,
+  so its costs above 80 are eager ones.
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
@@ -150,10 +156,11 @@ run on the draft-tree path and share its requirements, with these limits:
 - `--speculative-num-steps` 2 to 32 (64 when measuring), with
   `(steps - 1) * topk` at most 128 and `1 + topk + (steps - 1) * topk^2` at
   most 1024.
-- Serving modes 0 and 1 use `flashinfer` or `triton`. The harness samples
-  siblings without replacement from the parent's conditional distribution
-  and records the probabilities for recursive tree rejection sampling.
-  Mode 2 measures execution costs.
+- Serving modes 0 and 1 use `flashinfer` or `triton`, with at most 1024
+  `--max-num-seqs * --speculative-eagle-topk` rows (128 requests at top-k 8).
+  The harness samples siblings without replacement from the parent's
+  conditional distribution and records the probabilities for recursive tree
+  rejection sampling. Mode 2 measures execution costs.
 
 ## Draft-prob rejection sampling
 

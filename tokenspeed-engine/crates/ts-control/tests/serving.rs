@@ -4549,6 +4549,17 @@ async fn eager_grammar_waits_for_prefill_before_reading_new_requests() {
     warmup_req.sampling_params.regex = Some("a(b|x)".to_owned());
     let warmup = engine.client.generate(warmup_req).await.unwrap();
     assert_eq!(tokens(&collect(warmup).await), [0]);
+    // The warmup's last token arrives while its overlapped decode is still
+    // in flight. Closing the gate on that decode would hold back the next
+    // prefill, whose grammar needs every earlier forward committed.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *engine.ranks[0].commits.lock().unwrap() < engine.ranks[0].plans.lock().unwrap().len()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("warmup forwards never committed");
     let plans_before = engine.ranks[0].plans.lock().unwrap().len();
     let commits_before = *engine.ranks[0].commits.lock().unwrap();
 
