@@ -47,7 +47,11 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=90, suite="runtime-2gpu", exclusive_group="process-groups")
+register_cuda_ci(
+    est_time=90,
+    suite="runtime-2gpu",
+    exclusive_gpu="checks free memory for a 48 GiB gather",
+)
 
 SHARD = 3000
 CAP = 30.0
@@ -385,6 +389,43 @@ def test_sonic_shard_warmup_covers_unfiltered_gather():
     if torch.version.hip is not None:
         pytest.skip("Sonic multicast requires NVIDIA GPUs")
     _run(2, _check_sonic_warmup)
+
+
+def _check_large_vocab_gather(rank, world_size, device, group):
+    from tokenspeed_kernel.ops.communication.triton import (
+        all_gather_inner,
+        create_state,
+    )
+
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+
+    # Row 65536 starts 2**32 uint64 words after the first row.
+    rows, vocab = 65537, 262144
+    shard = vocab // world_size
+    state = create_state(
+        process_group_manager.get_process_group("nccl", group),
+        rank,
+        rows,
+        vocab,
+        device,
+    )
+    logits = torch.empty((rows, shard), dtype=torch.bfloat16, device=device)
+    logits[0].fill_(rank + 1)
+    logits[-1].fill_(rank + 3)
+    result = all_gather_inner(state, logits, tp_hidden_dim=vocab, safe=False)
+    for row, first in ((0, 1), (-1, 3)):
+        edges = result[row].view(world_size, shard)[:, :: shard - 1]
+        assert edges.tolist() == [[first, first], [first + 1, first + 1]]
+
+
+def test_vocab_gather_past_32_bit_word_offsets():
+    if torch.version.hip is not None or torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs with multicast")
+    if min(torch.cuda.mem_get_info(i)[0] for i in range(2)) < 52 * 1024**3:
+        pytest.skip("requires 48 GiB for the input and symmetric output plus workspace")
+    _run(2, _check_large_vocab_gather)
 
 
 if __name__ == "__main__":
