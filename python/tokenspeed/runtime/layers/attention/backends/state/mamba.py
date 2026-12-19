@@ -2599,8 +2599,9 @@ class MambaAttnBackend(AttentionBackend):
         capacity = mixed_qkv.shape[0]
         state_in, _, _, ssm_comp = self.layer_state(layer_id)
         conv_scratch, ssm_scratch = self._verify_scratch[layer_id]
+        read_committed = self.replay_ssm or self._verify_reads_committed_recurrent_state
         if layer_id == self._state_layer_ids()[0]:
-            self._seed_verify_scratch_batched(bs, width)
+            self._seed_verify_scratch_batched(bs, width, reads_committed=read_committed)
         bases = self._verify_scratch_base_rows(bs, width)
         output_indices = metadata.mamba_output_indices
         conv_replay = (
@@ -2628,7 +2629,6 @@ class MambaAttnBackend(AttentionBackend):
             head_k=head_k_dim,
             head_v=head_v_dim,
         )
-        read_committed = self.replay_ssm or self._verify_reads_committed_recurrent_state
         result = gdn_decode_packed(
             q,
             k,
