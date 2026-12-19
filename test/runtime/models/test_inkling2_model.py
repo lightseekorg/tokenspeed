@@ -358,8 +358,8 @@ def test_sampled_rows_stay_fp32_shards_capped_as_the_gathered_rows() -> None:
         return True
 
     assert processor.keep_sampled_logits_vocab_sharded(head, supports)
-    # 60 of 64 head rows: the second shard's 28 real columns.
-    assert asked == [(torch.float32, 28, 2)]
+    # 60 of 64 head rows: both the 32-column first shard and 28-column second shard.
+    assert asked == [(torch.float32, 32, 2), (torch.float32, 28, 2)]
     shard = processor.sampled_vocab_shard(torch.zeros(3, 32), head)
     assert (shard.columns, shard.vocab_start) == (28, 32)
     assert (shard.softcap, shard.softcap_form) == (30.0, "tanh")
