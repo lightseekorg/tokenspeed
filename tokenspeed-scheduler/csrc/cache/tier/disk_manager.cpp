@@ -62,8 +62,10 @@ std::int32_t HostCleanReserveTargetParents(const CacheStore& store, const BlockP
     for (const auto& group : store.Groups()) {
         max_packing = std::max(max_packing, host_pool.Packing(group.Id()));
     }
-    const std::int32_t by_credits = CeilDiv(config.max_write_host_blocks, max_packing);
-    return std::min(host_pool.NumLcmBlocks(), by_credits);
+    const std::int32_t reserve_blocks =
+        config.clean_reserve_host_blocks > 0 ? config.clean_reserve_host_blocks : config.max_write_host_blocks;
+    const std::int32_t by_reserve = CeilDiv(reserve_blocks, max_packing);
+    return std::min(host_pool.NumLcmBlocks(), by_reserve);
 }
 
 bool MetadataIsCleanable(const PrefixCacheIndex::CachedBlockMetadata& metadata) {
@@ -126,6 +128,9 @@ void DiskConfig::Validate() const {
     }
     if (min_clean_tokens < 0) {
         throw std::invalid_argument("Disk tier min_clean_tokens must be non-negative");
+    }
+    if (clean_reserve_host_blocks < 0) {
+        throw std::invalid_argument("Disk tier clean_reserve_host_blocks must be non-negative");
     }
 }
 
@@ -348,7 +353,11 @@ void DiskTransferManager::StartCleaning() {
     }
     CacheStore& store = coordinator_.Store();
     const auto max_ops = static_cast<std::size_t>(config_.max_operations);
-    const std::size_t max_write_ops = std::max<std::size_t>(1, max_ops / 4);
+    std::size_t max_write_ops = std::max<std::size_t>(1, max_ops / 4);
+    if (config_.clean_reserve_host_blocks > 0 && numOperations(DiskOpKind::kRead) == 0 && store.HostPool() != nullptr &&
+        static_cast<std::int64_t>(store.HostPool()->NumEmptyLcmBlocks()) * 10 < store.HostPool()->NumLcmBlocks()) {
+        max_write_ops = std::max<std::size_t>(1, max_ops / 2);
+    }
     const std::size_t read_reserve = max_ops > 1 ? 1 : 0;
     if (operations_.size() + read_reserve >= max_ops || numOperations(DiskOpKind::kWrite) >= max_write_ops) {
         return;
@@ -700,21 +709,24 @@ void DiskTransferManager::StartCleaning() {
             if (std::ranges::any_of(candidate.keys, [&](const CacheKey& key) { return writing.contains(key); })) {
                 return true;
             }
-            std::ranges::sort(candidate.keys, [&](const CacheKey& a, const CacheKey& b) {
-                const auto* an = store.Boundaries().Find(a.content_hash);
-                const auto* bn = store.Boundaries().Find(b.content_hash);
-                return std::tuple{an->boundary_tokens, store.GroupIsState(a.group_id), a.group_id, a.page_offset} <
-                       std::tuple{bn->boundary_tokens, store.GroupIsState(b.group_id), b.group_id, b.page_offset};
-            });
+            // VisitGdsHostCleaningCandidates already yields dirty keys sorted by
+            // (boundary_tokens asc, is_state asc, group_id asc, page_offset asc)
+            // with pre-resolved boundary_tokens, avoiding O(K log K) hash lookups here.
             PlannedBranch branch{};
             if (node != nullptr) {
                 branch.tip_hash = node->hash;
                 branch.tip_boundary_tokens = node->boundary_tokens;
                 branch.tip_tail_tokens = node->tail_tokens;
             }
-            for (const auto& key : candidate.keys) {
-                const auto* bn = store.Boundaries().Find(key.content_hash);
-                const std::int32_t boundary_tokens = bn != nullptr ? bn->boundary_tokens : 0;
+            const bool have_key_toks = candidate.key_boundary_tokens.size() == candidate.keys.size();
+            branch.rows.reserve(candidate.keys.size());
+            for (std::size_t i = 0; i < candidate.keys.size(); ++i) {
+                const auto& key = candidate.keys[i];
+                const std::int32_t boundary_tokens = [&]() -> std::int32_t {
+                    if (have_key_toks) return candidate.key_boundary_tokens[i];
+                    const auto* bn = store.Boundaries().Find(key.content_hash);
+                    return bn != nullptr ? bn->boundary_tokens : 0;
+                }();
                 if (coordinator_.Disk().ContainsDiskCachedBlock(key)) {
                     branch.disk_deps.emplace_back(boundary_tokens, key);
                     continue;
@@ -724,9 +736,17 @@ void DiskTransferManager::StartCleaning() {
                 planned_keys.insert(key);
             }
             if (!branch.rows.empty()) {
-                for (const auto& key : candidate.disk_dependencies) {
-                    const auto* bn = store.Boundaries().Find(key.content_hash);
-                    branch.disk_deps.emplace_back(bn != nullptr ? bn->boundary_tokens : 0, key);
+                const bool have_dep_toks =
+                    candidate.disk_dependency_boundary_tokens.size() == candidate.disk_dependencies.size();
+                branch.disk_deps.reserve(branch.disk_deps.size() + candidate.disk_dependencies.size());
+                for (std::size_t i = 0; i < candidate.disk_dependencies.size(); ++i) {
+                    const auto& key = candidate.disk_dependencies[i];
+                    const std::int32_t boundary_tokens = [&]() -> std::int32_t {
+                        if (have_dep_toks) return candidate.disk_dependency_boundary_tokens[i];
+                        const auto* bn = store.Boundaries().Find(key.content_hash);
+                        return bn != nullptr ? bn->boundary_tokens : 0;
+                    }();
+                    branch.disk_deps.emplace_back(boundary_tokens, key);
                 }
                 branches.push_back(std::move(branch));
             }

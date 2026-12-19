@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/cache_store.h"
@@ -150,5 +151,167 @@ std::optional<RecoveryRoute> ResolveRecoveryRoute(const CacheStore& store, std::
         for (auto b = range.first; b < range.past_end; ++b)
             result.dependencies.push_back({key_at(range.group, b), range.tier});
     return result;
+}
+
+// Lightweight on-demand residency overlay used only on rare cold paths
+// (PlanTieredCompaction, fitDeviceCapacityFallback, and unit tests).
+struct RecoveryOverlay {
+    std::unordered_set<CacheKey, CacheKeyHash> added_dev;
+    std::unordered_set<CacheKey, CacheKeyHash> removed_dev;
+    std::unordered_set<CacheKey, CacheKeyHash> added_host;
+    std::unordered_set<CacheKey, CacheKeyHash> removed_host;
+    std::unordered_set<CacheKey, CacheKeyHash> removed_disk;
+};
+
+struct BoundaryRecoveryResult {
+    bool ready{false};
+    bool device_ready{false};
+    bool pending{false};
+    bool disk_recoverable{false};
+    bool has_host_dep{false};
+    double disk_read_cost{0.0};
+    bool Available() const noexcept { return ready || pending || disk_recoverable; }
+};
+
+// Stateless on-demand recovery route check directly over BoundaryTree + live CacheStore indexes.
+// Replaces persistent RecoveryIndex segment trees on cold paths without holding any per-block state.
+inline BoundaryRecoveryResult ResolveBoundaryRecovery(const CacheStore& store, const BoundaryTree::Node& node,
+                                                      const RecoveryOverlay* overlay = nullptr) {
+    BoundaryRecoveryResult out;
+    if (node.boundary_tokens <= 0) return out;
+
+    const std::int32_t page = store.PrefixGranularity();
+    const std::int32_t tokens = node.boundary_tokens;
+    const std::int32_t tail = tokens % page;
+    const std::int32_t full_pages = tokens / page;
+
+    // Walk up BoundaryTree to assemble full-page prefix hashes in ascending order.
+    std::vector<ContentHash> prefix_hashes;
+    prefix_hashes.reserve(static_cast<std::size_t>(full_pages));
+    const BoundaryTree::Node* cur = (tail > 0) ? node.parent : &node;
+    while (cur != nullptr) {
+        if (cur->tail_tokens == 0) prefix_hashes.push_back(cur->hash);
+        cur = cur->parent;
+    }
+    if (static_cast<std::int32_t>(prefix_hashes.size()) != full_pages) return out;
+    std::reverse(prefix_hashes.begin(), prefix_hashes.end());
+
+    const auto key_at = [&](std::size_t group, std::int32_t block) {
+        if (store.GroupIsState(group)) {
+            return CacheKey{.group_id = static_cast<std::uint32_t>(group), .content_hash = node.hash};
+        }
+        const auto per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(group));
+        const auto page_index = block / per_page;
+        return CacheKey{
+            .group_id = static_cast<std::uint32_t>(group),
+            .content_hash = page_index < full_pages ? prefix_hashes[static_cast<std::size_t>(page_index)] : node.hash,
+            .page_offset = block % per_page};
+    };
+
+    const auto dev_has = [&](const CacheKey& key) -> bool {
+        if (overlay && overlay->removed_dev.contains(key)) return false;
+        if (overlay && overlay->added_dev.contains(key)) return true;
+        return store.Groups()[key.group_id].Index().Contains(store.DevicePool(), key);
+    };
+    const auto host_has = [&](const CacheKey& key) -> bool {
+        if (overlay && overlay->removed_host.contains(key)) return false;
+        if (overlay && overlay->added_host.contains(key)) return true;
+        return store.HostPool() != nullptr && store.Groups()[key.group_id].Index().Contains(*store.HostPool(), key);
+    };
+    const auto disk_has = [&](const CacheKey& key) -> bool {
+        if (overlay && overlay->removed_disk.contains(key)) return false;
+        return store.DiskPool() != nullptr && store.Groups()[key.group_id].Index().Contains(*store.DiskPool(), key);
+    };
+
+    auto eval = [&](bool include_promise, bool include_disk) {
+        return ResolveRecoveryRanges(
+            store, tokens, /*allow_host=*/store.HostPool() != nullptr || store.DiskPool() != nullptr,
+            /*include_state=*/true, [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
+                while (first < end) {
+                    const CacheKey key = key_at(group, first);
+                    bool ok = false;
+                    if (tier == CacheTier::kDevice) {
+                        ok = dev_has(key);
+                    } else {
+                        ok = host_has(key) || (include_promise && store.HasReservedHostKey(key)) ||
+                             (include_disk && disk_has(key));
+                    }
+                    if (!ok) break;
+                    ++first;
+                }
+                return first;
+            });
+    };
+
+    auto route = eval(/*include_promise=*/false, /*include_disk=*/false);
+    out.ready = route.has_value();
+    out.device_ready = route && route->device_only;
+    bool used_promise = false;
+    bool used_disk = false;
+    if (!route) {
+        route = eval(/*include_promise=*/true, /*include_disk=*/false);
+        used_promise = route.has_value();
+    }
+    if (!route && store.DiskPool() != nullptr) {
+        route = eval(/*include_promise=*/false, /*include_disk=*/true);
+        used_disk = route.has_value();
+    }
+    if (!route && store.DiskPool() != nullptr) {
+        route = eval(/*include_promise=*/true, /*include_disk=*/true);
+        if (route) {
+            used_promise = true;
+            used_disk = true;
+        }
+    }
+    out.pending = !out.ready && used_promise;
+    if (!route) return out;
+
+    for (const auto& dep : route->dependencies) {
+        if (dep.tier == CacheTier::kDevice) continue;
+        for (std::int32_t b = dep.first; b < dep.past_end; ++b) {
+            const CacheKey key = key_at(dep.group, b);
+            if (host_has(key) || (used_promise && store.HasReservedHostKey(key))) {
+                out.has_host_dep = true;
+            } else if (used_disk && disk_has(key)) {
+                out.disk_recoverable = true;
+                if (store.UsesGds() && dep.group < store.EvictionConfig().disk_block_costs.size()) {
+                    out.disk_read_cost += store.EvictionConfig().disk_block_costs[dep.group];
+                }
+            }
+        }
+    }
+    return out;
+}
+
+inline BoundaryRecoveryResult ResolveBoundaryRecovery(const CacheStore& store, const ContentHash& hash,
+                                                      const RecoveryOverlay* overlay = nullptr) {
+    const auto* node = store.Boundaries().Find(hash);
+    if (!node) return {};
+    return ResolveBoundaryRecovery(store, *node, overlay);
+}
+
+// Verifies whether removing a single Device KV copy at `key` keeps every currently
+// available checkpoint in its BoundaryTree subtree available.
+inline bool CanRemoveDeviceCopyOnBoundaryTree(const CacheStore& store, const CacheKey& key) {
+    const auto* root = store.Boundaries().Find(key.content_hash);
+    if (!root) return true;
+    RecoveryOverlay overlay;
+    overlay.removed_dev.insert(key);
+    std::vector<const BoundaryTree::Node*> stack{root};
+    while (!stack.empty()) {
+        const BoundaryTree::Node* n = stack.back();
+        stack.pop_back();
+        if (store.Checkpoints().Contains(n->hash)) {
+            const auto before = ResolveBoundaryRecovery(store, *n);
+            if (before.Available()) {
+                const auto after = ResolveBoundaryRecovery(store, *n, &overlay);
+                if (!after.Available()) return false;
+            }
+        }
+        for (const BoundaryTree::Node* child = n->first_child; child != nullptr; child = child->next_sibling) {
+            if (child->AnyTierCheckpointsInSubtree() > 0) stack.push_back(child);
+        }
+    }
+    return true;
 }
 }  // namespace tokenspeed

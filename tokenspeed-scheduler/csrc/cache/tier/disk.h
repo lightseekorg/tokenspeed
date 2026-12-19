@@ -62,6 +62,8 @@ struct DiskConfig {
     //   that have never been reused (`was_acquired == false`, 2-hit filter).
     std::int32_t min_clean_tokens{0};
     bool require_reuse_for_cleaning{false};
+    // Target clean reserve in Host blocks (densest group); 0 falls back to `max_write_host_blocks`.
+    std::int32_t clean_reserve_host_blocks{0};
     void Validate() const;
 };
 

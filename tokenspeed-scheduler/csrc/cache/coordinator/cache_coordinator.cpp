@@ -221,7 +221,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
 void CacheCoordinator::ClearCacheRetainingStorage() {
     FatalCheck(ClearDeviceCache(), "retaining-storage clear keeps its Device preflight valid");
     evictor_.InvalidateHostEntries();
-    evictor_.InvalidateDiskEntries();
+    disk_.InvalidateAll();
     store_.Boundaries().ClearAfterCacheClear();
     boundary_routes_disk_enabled_.reset();
     store_.Checkpoints().Clear();
