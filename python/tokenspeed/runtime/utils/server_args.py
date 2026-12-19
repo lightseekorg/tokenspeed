@@ -731,6 +731,7 @@ class ServerArgs:
     # the node's replica leaders share for external control messages;
     # None turns it off.
     peer_prefix_port: int | None = None
+    peer_prefix_preconnect: bool = False
     # The host other replicas and the router reach this replica's endpoint at;
     # its name is host:port. None takes this host's detected address.
     peer_prefix_host: str | None = None
@@ -3124,6 +3125,13 @@ class ServerArgs:
     def validate_peer_prefix_options(self):
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
+        if self.peer_prefix_preconnect and (
+            self.peer_prefix_port is None or not self.enable_memory_saver
+        ):
+            logger.warning(
+                "Skipping --peer-prefix-preconnect because there are no peer links "
+                "to warm on KV resume"
+            )
         if self.peer_prefix_port is None:
             if self.peer_prefix_max_host_landing_size is not None:
                 raise ValueError(
@@ -4836,6 +4844,11 @@ class ServerArgs:
             help="JSON object of extra L3 backend settings. For mooncake: "
             "master_server_address, local_hostname, metadata_server, "
             "global_segment_size, protocol, device_name, tenant_id.",
+        )
+        parser.add_argument(
+            "--peer-prefix-preconnect",
+            action="store_true",
+            help="Warm peer links on KV resume. Inactive without peer sharing and memory saver.",
         )
         parser.add_argument(
             "--peer-prefix-port",

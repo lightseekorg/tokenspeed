@@ -100,6 +100,12 @@ pub struct RegistrationGeometry {
 
 /// Owns the native transport of a peer that follows KV memory transitions.
 pub trait Registration: Send {
+    /// Complete transport setup after every member has registered and before
+    /// publishing any layout. Called collectively across the memory domain.
+    fn preconnect(&mut self, _mesh: &mut Mesh, _domain: &Group) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Retire the old registrations while their memory is still mapped.
     fn release(&mut self) -> Result<(), String>;
     /// Register the restored arena under a fresh native session.

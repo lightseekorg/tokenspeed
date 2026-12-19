@@ -3386,10 +3386,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .expect("memory peer")
             .install_registration(prepared.expect("all ranks registered their peer cache"));
         self.memory_all(true)?;
-        self.peer
-            .as_mut()
-            .expect("memory peer")
-            .publish_registration();
+        let (mesh, domain) = self.ranks.memory_domain();
+        let peer = self.peer.as_mut().expect("memory peer");
+        peer.preconnect(mesh, domain).map_err(LoopError::Control)?;
+        peer.publish_registration();
         tracing::info!(
             weight_version = version,
             "peer cache registered after KV resume"
