@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import softmax as cuda_softmax
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_hopper_plus, reason="PDL requires NVIDIA SM90+"
@@ -231,14 +232,77 @@ def test_large_vocab_softmax_scalar_temperature_and_all_masked_rows(
     assert torch.isnan(actual[3]).all()
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6, equal_nan=True)
 
-    # Zero temperature matches CUDA's inv_temp = 0.0 uniform fallback.
-    zero_temp = softmax(logits[:2], temperature=0.0, enable_pdl=False)
+    # Zero temperature matches CUDA's scaled = in * 0.0 semantics: finite rows
+    # become uniform and any -inf/+inf/NaN lane turns the row all-NaN.
+    zero_logits = torch.randn(4, vocab, dtype=torch.bfloat16, device=device)
+    zero_logits[1, 10] = float("-inf")
+    zero_logits[2, 2048:4096] = float("-inf")
+    zero_logits[3, 5] = float("inf")
+    zero_actual = softmax(zero_logits, temperature=0.0, enable_pdl=False)
+    zero_cuda = cuda_softmax(zero_logits, temperature=0.0, enable_pdl=False)
     torch.testing.assert_close(
-        zero_temp,
-        torch.full((2, vocab), 1.0 / vocab, dtype=torch.float32, device=device),
+        zero_actual[0],
+        torch.full((vocab,), 1.0 / vocab, dtype=torch.float32, device=device),
         rtol=1e-5,
         atol=1e-6,
     )
+    assert torch.isnan(zero_actual[1:]).all()
+    torch.testing.assert_close(
+        zero_actual, zero_cuda, rtol=1e-5, atol=1e-6, equal_nan=True
+    )
+
+    # Non-2048-multiple vocab at zero temperature must not poison finite rows
+    # from out-of-bounds padding while still propagating in-bounds -inf.
+    ragged_vocab = 151936
+    ragged_zero = torch.randn(2, ragged_vocab, dtype=torch.bfloat16, device=device)
+    ragged_zero[1, ragged_vocab - 1] = float("-inf")
+    ragged_actual = softmax(ragged_zero, temperature=0.0, enable_pdl=False)
+    torch.testing.assert_close(
+        ragged_actual[0],
+        torch.full(
+            (ragged_vocab,),
+            1.0 / ragged_vocab,
+            dtype=torch.float32,
+            device=device,
+        ),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    assert torch.isnan(ragged_actual[1]).all()
+
+
+def test_large_vocab_softmax_propagates_nan_in_masked_and_partial_tiles(
+    device: str,
+) -> None:
+    """NaNs alongside -inf in partial or grammar-masked tiles poison the row."""
+    vocab = 151936  # 74 full 2048-token tiles plus a 384-token final tile.
+    tail_start = 74 * 2048
+    logits = torch.randn(4, vocab, dtype=torch.bfloat16, device=device)
+    # Row 0: NaN inside an otherwise -inf final partial tile.
+    logits[0, tail_start:] = float("-inf")
+    logits[0, vocab - 1] = float("nan")
+    # Row 1: NaN inside an otherwise -inf full middle tile.
+    logits[1, 2048:4096] = float("-inf")
+    logits[1, 3000] = float("nan")
+    # Row 2: grammar-masked -inf final partial tile without NaN stays finite.
+    logits[2, tail_start:] = float("-inf")
+    # Row 3: all -inf except one NaN in the final partial tile.
+    logits[3].fill_(float("-inf"))
+    logits[3, vocab - 1] = float("nan")
+
+    temps = torch.tensor([0.7, 1.0, 0.9, 1.2], dtype=torch.float32, device=device)
+    for temp in (0.8, temps):
+        actual = softmax(logits, temperature=temp, enable_pdl=False)
+        scale = temp if isinstance(temp, float) else temp[:, None]
+        expected = torch.softmax(logits.float() / scale, dim=-1)
+        assert torch.isnan(actual[0]).all()
+        assert torch.isnan(actual[1]).all()
+        assert torch.isfinite(actual[2]).all()
+        assert (actual[2, tail_start:] == 0.0).all()
+        assert torch.isnan(actual[3]).all()
+        torch.testing.assert_close(
+            actual, expected, rtol=1e-5, atol=1e-6, equal_nan=True
+        )
 
 
 def test_large_vocab_softmax_uses_int64_row_offsets(device: str) -> None:
@@ -284,3 +348,83 @@ def test_large_vocab_softmax_rejects_mismatched_output(device: str) -> None:
             logits,
             out=torch.empty(4, 32768, dtype=torch.bfloat16, device=device),
         )
+
+
+def test_triton_large_vocab_softmax_validates_layout_and_padded_rows(
+    device: str,
+) -> None:
+    """Direct kernel validates shapes/unit column strides and keeps row pad."""
+    rows, vocab = 4, 32768
+    padded_logits = torch.randn(rows, vocab + 256, dtype=torch.bfloat16, device=device)[
+        :, :vocab
+    ]
+    padded_out = torch.empty(rows, vocab + 512, dtype=torch.float32, device=device)[
+        :, :vocab
+    ]
+    actual = triton_large_vocab_softmax(
+        padded_logits,
+        padded_out,
+        temp_arr=None,
+        temp_val=0.9,
+        skip_greedy_top_ks=None,
+        enable_pdl=False,
+    )
+    expected = torch.softmax(padded_logits.float() / 0.9, dim=-1)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    logits = torch.randn(rows, vocab, dtype=torch.bfloat16, device=device)
+    out = torch.empty(rows, vocab, dtype=torch.float32, device=device)
+    kwargs = dict(
+        temp_arr=None,
+        temp_val=1.0,
+        skip_greedy_top_ks=None,
+        enable_pdl=False,
+    )
+    # Transposed or non-unit column stride logits are rejected.
+    with pytest.raises(ValueError, match="unit column stride"):
+        triton_large_vocab_softmax(
+            torch.randn(vocab, rows, dtype=torch.bfloat16, device=device).T,
+            out,
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="unit column stride"):
+        triton_large_vocab_softmax(
+            torch.randn(rows, vocab * 2, dtype=torch.bfloat16, device=device)[:, ::2],
+            out,
+            **kwargs,
+        )
+    # Transposed, column-strided, overlapping, or misshaped output is rejected.
+    with pytest.raises(ValueError, match="unit column stride"):
+        triton_large_vocab_softmax(
+            logits,
+            torch.empty(vocab, rows, dtype=torch.float32, device=device).T,
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="unit column stride"):
+        triton_large_vocab_softmax(
+            logits,
+            torch.empty(rows, vocab * 2, dtype=torch.float32, device=device)[:, ::2],
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="non-overlapping rows"):
+        triton_large_vocab_softmax(
+            logits,
+            torch.empty(1, vocab, dtype=torch.float32, device=device).expand(
+                rows, vocab
+            ),
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="shape"):
+        triton_large_vocab_softmax(
+            logits,
+            torch.empty(rows, vocab // 2, dtype=torch.float32, device=device),
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="shape"):
+        triton_large_vocab_softmax(
+            logits[:0],
+            torch.empty(1, vocab, dtype=torch.float32, device=device),
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="2D CUDA tensor"):
+        triton_large_vocab_softmax(logits.reshape(-1), out, **kwargs)

@@ -27,8 +27,7 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 
 
-def uniform32_torch(seed, position, columns):
-    """Torch reference of the position-keyed Murmur3 uniform draw in (0, 1)."""
+def _murmur3_u32_torch(seed, position, columns):
     mask = 0xFFFFFFFF
 
     def mix(h, key):
@@ -48,10 +47,21 @@ def uniform32_torch(seed, position, columns):
     h = (h * 0x85EBCA6B) & mask
     h = h ^ (h >> 13)
     h = (h * 0xC2B2AE35) & mask
-    h = h ^ (h >> 16)
+    return h ^ (h >> 16)
+
+
+def uniform32_torch(seed, position, columns):
+    """Torch reference of the position-keyed Murmur3 uniform draw in (0, 1)."""
+    h = _murmur3_u32_torch(seed, position, columns)
     return (h >> 16).float() * 1.52587890625e-05 + (
         (h & 0xFFFF).float() + 0.5
     ) * 2.3283064365386963e-10
+
+
+def uniform64_torch(seed, position, columns):
+    """Exact FP64 position-keyed 32-bit Murmur3 uniform draw in (0, 1)."""
+    h = _murmur3_u32_torch(seed, position, columns)
+    return (h.to(torch.float64) + 0.5) * 2.3283064365386963e-10
 
 
 def gumbel_noise_torch(seed, position, columns):
@@ -78,7 +88,7 @@ def _mix(h, key):
 
 
 @triton.jit
-def _uniform32(seed, position, columns):
+def _murmur3_u32(seed, position, columns):
     seed = seed.to(tl.int64)
     h = (seed ^ seed).to(tl.uint32)
     h = _mix(h, (seed & 0xFFFFFFFF).to(tl.uint32))
@@ -90,13 +100,26 @@ def _uniform32(seed, position, columns):
     h *= 0x85EBCA6B
     h ^= h >> 13
     h *= 0xC2B2AE35
-    h ^= h >> 16
+    return h ^ (h >> 16)
+
+
+@triton.jit
+def _uniform32(seed, position, columns):
+    h = _murmur3_u32(seed, position, columns)
     hi = (h >> 16).to(tl.int32)
     lo = (h & 0xFFFF).to(tl.int32)
     return (
         hi.to(tl.float32) * 1.52587890625e-05
         + (lo.to(tl.float32) + 0.5) * 2.3283064365386963e-10
     )
+
+
+@triton.jit
+def _uniform64(seed, position, columns):
+    h = _murmur3_u32(seed, position, columns)
+    hi = (h >> 16).to(tl.int32).to(tl.float64)
+    lo = (h & 0xFFFF).to(tl.int32).to(tl.float64)
+    return (hi * 65536.0 + (lo + 0.5)) * 2.3283064365386963e-10
 
 
 @triton.jit

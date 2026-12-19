@@ -36,7 +36,19 @@ from tokenspeed_kernel.signature import format_signatures
     priority=Priority.PORTABLE,
 )
 def torch_synthetic_targets(probs, lengths, slots, seeds, frontiers):
-    from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import uniform32_torch
+    """Torch reference for tiled FP64 inverse-CDF synthetic target draws.
+
+    Args:
+        probs: FP32 ``[rows, width, vocab]`` filtered target probabilities.
+        lengths: ``[rows]`` acceptance lengths in ``[1, width]``.
+        slots: ``[rows]`` request-pool indices in target row order.
+        seeds: Pool-indexed int64 request seeds.
+        frontiers: Pool-indexed accepted input lengths before this forward.
+
+    Returns:
+        Int64 ``[rows]`` sampled target token IDs matching the Triton leaf.
+    """
+    from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import uniform64_torch
 
     rows, _, vocab = probs.shape
     if rows == 0:
@@ -53,10 +65,10 @@ def torch_synthetic_targets(probs, lengths, slots, seeds, frontiers):
         padded[:, :vocab] = selected
     else:
         padded = selected
-    tiled = padded.view(rows, tiles, block)
+    tiled = padded.view(rows, tiles, block).to(torch.float64)
     tile_mass = tiled.sum(dim=-1)
 
-    u = uniform32_torch(
+    u = uniform64_torch(
         seeds[slots],
         frontiers[slots].long() + lengths,
         torch.zeros(rows, device=probs.device, dtype=torch.int64),

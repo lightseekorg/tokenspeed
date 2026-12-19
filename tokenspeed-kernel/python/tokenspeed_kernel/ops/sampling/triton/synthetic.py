@@ -25,7 +25,7 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import _uniform32
+from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import _uniform64
 
 
 @triton.jit(
@@ -56,7 +56,7 @@ def _synthetic_target_partials(
         base + columns.to(tl.int64) * col_stride,
         columns < V,
         other=0.0,
-    )
+    ).to(tl.float64)
     tl.store(tile_mass + row * PAD + tile, tl.sum(p, axis=0))
 
 
@@ -91,7 +91,7 @@ def _synthetic_target_reduce(
     slot = tl.load(slots + row * slot_stride).to(tl.int64)
     seed = tl.load(seeds + slot)
     position = tl.load(frontiers + slot).to(tl.int64) + length
-    u = _uniform32(seed, position, tl.zeros((), dtype=tl.uint32))
+    u = _uniform64(seed, position, tl.zeros((), dtype=tl.uint32))
 
     tile = tl.arange(0, PAD)
     tile_mask = tile < TILES
@@ -111,7 +111,9 @@ def _synthetic_target_reduce(
     columns = win_tile * BLOCK + tl.arange(0, BLOCK)
     col_mask = columns < V
     base = probs + row * row_stride + (length - 1) * step_stride
-    p = tl.load(base + columns.to(tl.int64) * col_stride, col_mask, other=0.0)
+    p = tl.load(base + columns.to(tl.int64) * col_stride, col_mask, other=0.0).to(
+        tl.float64
+    )
     col_cum = tl.cumsum(p, axis=0)
     col_hit = col_mask & (p > 0.0) & (col_cum > rem)
     chosen_col = tl.min(tl.where(col_hit, columns, V), axis=0)
@@ -130,11 +132,24 @@ def _synthetic_target_reduce(
     priority=Priority.PERFORMANT,
 )
 def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
+    """Draw synthetic target tokens via a two-pass FP64 inverse-CDF scan.
+
+    Args:
+        probs: FP32 ``[rows, width, vocab]`` filtered target probabilities.
+        lengths: ``[rows]`` acceptance lengths in ``[1, width]``.
+        slots: ``[rows]`` request-pool indices in target row order.
+        seeds: Pool-indexed int64 request seeds.
+        frontiers: Pool-indexed accepted input lengths before this forward.
+
+    Returns:
+        Int64 ``[rows]`` sampled target token IDs. Zero-probability tokens
+        cannot win.
+    """
     rows, _, vocab = probs.shape
     block = 2048
     tiles = triton.cdiv(vocab, block)
     pad = max(64, triton.next_power_of_2(tiles))
-    tile_mass = torch.empty((rows, pad), device=probs.device, dtype=torch.float32)
+    tile_mass = torch.empty((rows, pad), device=probs.device, dtype=torch.float64)
     out = torch.empty(rows, device=probs.device, dtype=torch.int64)
     if rows:
         _synthetic_target_partials[(rows, tiles)](
