@@ -192,7 +192,6 @@ def _issue_stage(
     stride_bsk,
     b_reg_offsets,
     B_PRESHUFFLED: gl.constexpr,
-    SCALE_TILES: gl.constexpr,
 ):
     """Start loading one K tile: scales into registers, values into LDS.
 
@@ -307,7 +306,6 @@ def _mma_tile(
     smem_bs,
     scale_a: gl.constexpr,
     scale_b: gl.constexpr,
-    SCALE_TILES: gl.constexpr,
 ):
     """Accumulate one K tile with the arithmetic of its scale contract."""
     if B_PRESHUFFLED:
@@ -389,7 +387,6 @@ def _steady_step(
     smem_bs,
     scale_a: gl.constexpr,
     scale_b: gl.constexpr,
-    SCALE_TILES: gl.constexpr,
 ):
     """One steady-state K step: wait for stage t, issue stage t + NUM_BUFFERS - 1, accumulate stage t."""
     # Every iteration issues one stage, so NUM_BUFFERS - 2 stay in flight.
@@ -423,7 +420,6 @@ def _steady_step(
         stride_bsk,
         b_reg_offsets,
         B_PRESHUFFLED,
-        SCALE_TILES,
     )
     acc = _mma_tile(
         smem_a.index(t % NUM_BUFFERS),
@@ -445,7 +441,6 @@ def _steady_step(
         smem_bs,
         scale_a,
         scale_b,
-        SCALE_TILES,
     )
     scales = scales[1:] + (next_scales,)
     return scales, acc
@@ -748,7 +743,6 @@ def gluon_mm_mxfp8_decode_gfx950(
                 stride_bsk,
                 b_reg_offsets,
                 B_PRESHUFFLED,
-                SCALE_TILES,
             ),
         )
 
@@ -807,7 +801,6 @@ def gluon_mm_mxfp8_decode_gfx950(
                     smem_bs,
                     scale_a,
                     scale_b,
-                    SCALE_TILES,
                 )
         for j in gl.static_range(STEADY % UNROLL):
             scales, acc = _steady_step(
@@ -850,7 +843,6 @@ def gluon_mm_mxfp8_decode_gfx950(
                 smem_bs,
                 scale_a,
                 scale_b,
-                SCALE_TILES,
             )
     else:
         for t in range(STEADY):
@@ -894,7 +886,6 @@ def gluon_mm_mxfp8_decode_gfx950(
                 smem_bs,
                 scale_a,
                 scale_b,
-                SCALE_TILES,
             )
     for e in gl.static_range(NUM_BUFFERS - 1):
         t = TILES_PER_SPLIT - (NUM_BUFFERS - 1) + e
@@ -920,7 +911,6 @@ def gluon_mm_mxfp8_decode_gfx950(
             smem_bs,
             scale_a,
             scale_b,
-            SCALE_TILES,
         )
 
     offs_cm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))

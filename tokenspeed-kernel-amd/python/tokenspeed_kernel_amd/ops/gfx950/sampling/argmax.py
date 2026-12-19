@@ -56,9 +56,7 @@ def _normalize_argmax_sentinel(value, index):
 
 
 @gluon.constexpr_function
-def _argmax_layout(
-    BLOCK: gl.constexpr, NUM_WARPS: gl.constexpr, LOAD_ELEMS: gl.constexpr
-):
+def _argmax_layout(NUM_WARPS: gl.constexpr, LOAD_ELEMS: gl.constexpr):
     return gl.BlockedLayout([LOAD_ELEMS], [64], [NUM_WARPS], [0])
 
 
@@ -80,7 +78,7 @@ def _argmax_fixed_block_size_tile(
     LOAD_ELEMS: gl.constexpr,
     SANITIZE_NAN: gl.constexpr,
 ):
-    offs = gl.arange(0, BLOCK, layout=_argmax_layout(BLOCK, gl.num_warps(), LOAD_ELEMS))
+    offs = gl.arange(0, BLOCK, layout=_argmax_layout(gl.num_warps(), LOAD_ELEMS))
     cols = start + offs
     mask = cols < N
     vals = cdna4.buffer_load(
@@ -155,9 +153,7 @@ def gluon_argmax_split_fixed_block_gfx950(
 
     old = gl.atomic_add(counters + row, 1, sem="acq_rel", scope="gpu")
     if old == NUM_SPLITS - 1:
-        offs = gl.arange(
-            0, REDUCE_BLOCK, layout=_argmax_layout(REDUCE_BLOCK, gl.num_warps(), 1)
-        )
+        offs = gl.arange(0, REDUCE_BLOCK, layout=_argmax_layout(gl.num_warps(), 1))
         mask = offs < NUM_SPLITS
         base = row * NUM_SPLITS + offs
         vals = gl.load(
@@ -181,7 +177,7 @@ def _argmax_fixed_split_count_tile(
     BLOCK: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
 ):
-    offs = gl.arange(0, BLOCK, layout=_argmax_layout(BLOCK, gl.num_warps(), LOAD_ELEMS))
+    offs = gl.arange(0, BLOCK, layout=_argmax_layout(gl.num_warps(), LOAD_ELEMS))
     cols = start + offs
     mask = (offs < CHUNK_SIZE) & (cols < N)
     vals = cdna4.buffer_load(
@@ -231,9 +227,7 @@ def gluon_argmax_split_fixed_count_gfx950(
 
     old = gl.atomic_add(counters + row, 1, sem="acq_rel", scope="gpu")
     if old == NUM_SPLITS - 1:
-        offs = gl.arange(
-            0, REDUCE_BLOCK, layout=_argmax_layout(REDUCE_BLOCK, gl.num_warps(), 1)
-        )
+        offs = gl.arange(0, REDUCE_BLOCK, layout=_argmax_layout(gl.num_warps(), 1))
         base = row * NUM_SPLITS + offs
         vals = gl.load(partial_values + base, volatile=True)
         indices = gl.load(partial_indices + base)

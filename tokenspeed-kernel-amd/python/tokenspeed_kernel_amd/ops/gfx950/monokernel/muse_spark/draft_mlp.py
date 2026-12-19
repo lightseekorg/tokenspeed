@@ -378,9 +378,7 @@ def _sum_norm(
 
 
 @gluon.jit
-def proj_issue(
-    task, w, N: gl.constexpr, K: gl.constexpr, NR: gl.constexpr, KS: gl.constexpr
-):
+def proj_issue(task, w, K: gl.constexpr, NR: gl.constexpr, KS: gl.constexpr):
     """Issue the weight loads of task ``task`` of a projection ``x W^T``
     (``W [N, K]``): output rows ``NR (task // KP) ..``, K part ``task % KP``
     (``KP = K / KS``). The task's waves split the rows into 16-row blocks and
@@ -467,7 +465,7 @@ def proj_task(
 ):
     """A projection task: :func:`proj_issue`, :func:`proj_poll`, then
     :func:`proj_compute` (``NR`` output rows, a ``KS``-wide K part)."""
-    tiles = proj_issue(task, w, N, K, NR, KS)
+    tiles = proj_issue(task, w, K, NR, KS)
     x_smem = proj_poll(mb, task, SRC, K, KS, STAGE)
     proj_compute(mb, task, tiles, x_smem, DST, N, K, NR, KS, STAGE)
 

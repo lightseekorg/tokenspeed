@@ -335,7 +335,7 @@ def hproj_stage(mb, task, x, w):
     """Hproj task ``task``: the selector's hidden projection, rows
     ``128 (task // 8) ..``, K part ``task % 8``, into ``hpart``."""
     R: gl.constexpr = schedule.rows(mb.plan)
-    tiles = draft_mlp.proj_issue(task, w, RANK_DIM, HIDDEN, HPROJ_ROWS, HPROJ_KS)
+    tiles = draft_mlp.proj_issue(task, w, HIDDEN, HPROJ_ROWS, HPROJ_KS)
     mb.stamp("hproj", trace.START)
     xs = bf16.load_global_rows(x, HIDDEN, (task % HPROJ_KPARTS) * HPROJ_KS, HPROJ_KS, R)
     draft_mlp.proj_compute(

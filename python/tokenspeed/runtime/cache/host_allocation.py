@@ -832,9 +832,17 @@ def _host_register_lock(filename: str = "tokenspeed-host-register.lock"):
     import fcntl
 
     uid = os.getuid()
+    fallback_dir = f"/tmp/tokenspeed-host-register-{uid}"
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    directory = xdg or f"/tmp/tokenspeed-host-register-{uid}"
-    directory_fd = _open_private_lock_dir(directory, uid, allow_subdir=bool(xdg))
+    if xdg:
+        try:
+            directory_fd = _open_private_lock_dir(xdg, uid, allow_subdir=True)
+        except FileNotFoundError:
+            # Containers may inherit a host XDG_RUNTIME_DIR whose parent
+            # directory (for example /run/user) does not exist inside them.
+            directory_fd = _open_private_lock_dir(fallback_dir, uid, allow_subdir=False)
+    else:
+        directory_fd = _open_private_lock_dir(fallback_dir, uid, allow_subdir=False)
     try:
         fd = os.open(
             filename,

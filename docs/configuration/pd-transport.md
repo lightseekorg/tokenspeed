@@ -198,6 +198,27 @@ is not allocated within that timeout. On the Decode server
 server's notice, which covers the prefill server's queue and computation, and
 then again the wait for the allocation.
 
+Both timeouts bound a peer's silence, not the length of its queue. Every
+second, each server's scheduling loop reports the requests it still works
+toward to the server waiting on them:
+
+- A Decode rank reports the requests that wait in its admission queue for a
+  destination. Each report restarts the prefill server's bootstrap clock of
+  those requests. A request the prefill server already failed is reported
+  failed back at once.
+- A prefill rank reports the requests that are still queued or computing
+  there and whose transfer has not started. Each report restarts the Decode
+  server's wait for the notice under `deferred`, and its wait for the KV after
+  it published the destination under `early`.
+
+A long prefill queue, a long prompt, or a full Decode server therefore adds
+latency rather than a failure, while a server whose loop stopped, or that lost
+the request, fails it one timeout after its last report. The following waits
+remain bounded from their start: the Decode server's wait for its own
+admission (from registration under `early`, from the notice under
+`deferred`), and the KV transfer itself, which starts when the prefill rank
+stops reporting the request.
+
 ### Deferred allocation limits
 
 The `deferred` policy has the following known limits:

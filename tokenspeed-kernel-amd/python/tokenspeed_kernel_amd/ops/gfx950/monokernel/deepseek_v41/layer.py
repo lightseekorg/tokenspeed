@@ -688,22 +688,6 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
 # A KV source's front runs its compressor first: the projection on CTAs
 # 96..127 (no wait), a row's pool and cache writes on CTAs 232.., the tail
 # writes on CTAs 200...
-FRONT_ORDER = (
-    "qkv",
-    "qn",
-    "kv",
-    "iqw",
-    "cpj",
-    "wqb",
-    "iqb",
-    "cwr",
-    "ctl",
-    "isc",
-    "isl",
-    "ibm",
-    "ibs",
-    "imr",
-)
 FRONT_BASES = {"qkv": 0, "qn": 144, "kv": 196, "wqb": 0}
 INDEX_BASES = {"iqb": 128, "iqw": 64}
 COMPRESS_BASES = {"cpj": 96, "cwr": 232, "ctl": 200}
