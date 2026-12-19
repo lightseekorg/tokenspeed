@@ -27,8 +27,10 @@ from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 try:
+    from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.sampling.argmax import (
         launch_gluon_argmax_gfx950 as _argmax_gfx950_impl,
     )
@@ -54,6 +56,8 @@ else:
 
 
 if _IMPORT_ERROR_MESSAGE is None:
+    # The argmax kernels' cached scratch follows the zeroed-state region.
+    add_state_region_setter(set_scratch_region)
 
     @register_kernel(
         "sampling",

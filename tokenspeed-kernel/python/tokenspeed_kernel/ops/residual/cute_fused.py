@@ -23,10 +23,11 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from functools import cache
 
 import torch
-from tokenspeed_kernel.ops.residual.workspace import gated_residual_workspace_region
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -52,6 +53,7 @@ except (ImportError, NotImplementedError):
 _CACHE_LOCK = threading.Lock()
 _WORKSPACES = {}
 _WORKSPACE_LOCK = threading.Lock()
+_WORKSPACE_REGION: Callable[[], AbstractContextManager[object]] = nullcontext
 _PROBE_SPLIT_K = 16
 _MAX_AUTO_TOKENS = 256
 # Paired SM107 measurements regressed from 449 through 512 rows with injection.
@@ -131,6 +133,25 @@ def supports_fused_hc(device: torch.device) -> bool:
     return _resident_clusters(index, stream) >= 6
 
 
+def set_gated_residual_workspace_region(
+    region: Callable[[], AbstractContextManager[object]],
+) -> None:
+    """Allocate later persistent fused mix workspaces inside ``region()``.
+
+    The workspaces are process-wide and keep their contents across calls, so a
+    runtime that releases memory passes a scope that preserves their storage.
+    A process has one such region: the runtime registers it once, before kernel
+    warmup, and a later call replaces it for workspaces allocated afterwards.
+
+    Args:
+        region: Factory of the allocation scope entered around each new
+            workspace, including layouts first reached after warmup. CUDA
+            graph capture never allocates one.
+    """
+    global _WORKSPACE_REGION
+    _WORKSPACE_REGION = region
+
+
 def _workspace_for_plan(
     device: torch.device,
     projection_rows: int,
@@ -181,7 +202,7 @@ def _workspace_for_plan(
                     > _MAX_LAYOUT_BYTES
                 ):
                     raise ValueError("fused CuTe HC workspace exceeds 32-bit offsets")
-                with torch.inference_mode(False), gated_residual_workspace_region():
+                with torch.inference_mode(False), _WORKSPACE_REGION():
                     workspace = _workspace_tensors(
                         device,
                         partial_stride,
