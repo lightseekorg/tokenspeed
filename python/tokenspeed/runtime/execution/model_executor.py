@@ -2414,6 +2414,14 @@ class ModelExecutor:
                 ctx.input_logprob_rows.slots,
                 ctx.num_extends,
             )
+        if logits_output.input_token_ids_logprobs_val is not None:
+            rows = ctx.input_logprob_rows
+            self.nan_guard.audit_input_logprobs(
+                logits_output.input_token_ids_logprobs_val,
+                rows.slots,
+                ctx.num_extends,
+                rows.token_id_rows,
+            )
 
         candidates = self._decode_candidates(ctx)
         if candidates is not None and self.runtime_states.draft_sample_ids is not None:
@@ -3802,9 +3810,10 @@ class ModelExecutor:
             *shard_rows, token_id_rows, token_ids = shard_rows
             self.nan_guard.audit_input_logprob_targets(
                 token_ids,
-                slots[token_id_rows],
+                slots,
                 num_extends,
                 self.runtime_states.vocab_size,
+                token_id_rows,
             )
             token_ids = token_ids.clamp(0, self.runtime_states.vocab_size - 1)
         rows_per_rank = gathered_to_rows = None

@@ -217,6 +217,72 @@ def test_nan_guard_flags_the_slot_of_a_non_finite_prompt_logprob():
     assert logprobs[0].item() == -1.0 and logprobs[2].item() == -2.0
 
 
+def test_nan_guard_flags_the_slot_of_a_non_finite_requested_logprob(monkeypatch):
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+    from tokenspeed.runtime.layers.logits_processor import (
+        LogitsMetadata,
+        LogitsProcessor,
+    )
+
+    # Every row predicts token 0 with logits [0, -inf]. Slot 0 scores no row;
+    # slot 1 scores one row and asks for id 1 there, so the value's result row
+    # (0) differs from its slot (1).
+    plan = InputLogprobPlan(
+        row_starts=(0, 1),
+        counts=(0, 1),
+        position_starts=(0, 0),
+        token_id_counts=(1,),
+        token_ids=np.array([1], dtype="<i4").tobytes(),
+    )
+    executor = _staging_executor(monkeypatch, shifted_ids=[0, 0], vocab_size=2)
+    executor.config.pp_size = 1
+    executor.input_buffers.req_pool_indices_buf = torch.arange(2)
+    executor.runtime_states.valid_cache_lengths = torch.zeros(2, dtype=torch.int32)
+    executor.device_module = torch.cpu
+    executor.attn_backend = CachePoolBinding()
+    executor.grammar_runtime = executor.drafter = executor.tree_spec = None
+    executor.dspark_context_producer = None
+    processor = LogitsProcessor(
+        config=SimpleNamespace(model_type="test", vocab_size=2),
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+    head = torch.nn.Embedding.from_pretrained(torch.tensor([[0.0], [float("-inf")]]))
+    executor._run_target_forward = lambda ctx: processor(
+        None, torch.ones(2, 1), head, LogitsMetadata.from_forward_context(ctx)
+    )
+    executor._run_sampling = lambda out, *_: (
+        out.next_token_logits.argmax(dim=-1),
+        torch.ones(2, dtype=torch.int32),
+    )
+    for enabled in (False, True):
+        executor.nan_guard = NanGuard.create(enabled, max_bs=2, device="cpu")
+        executor.nan_guard.reset(2)
+        ctx = ForwardContext(
+            attn_backend=executor.attn_backend,
+            token_to_kv_pool=None,
+            bs=2,
+            num_extends=2,
+            input_num_tokens=2,
+            forward_mode=ForwardMode.EXTEND,
+            output_layout=ForwardOutputLayout(2, 2, 0, 1),
+            gather_ids=torch.arange(2),
+            input_logprob_rows=executor._input_logprob_rows(plan, 2, 2, None),
+        )
+        result = executor._forward_step(bs=2, ctx=ctx, sampling_info=None)[-1].to_host()
+        assert result.input_token_logprobs.tolist() == [0.0]
+        if enabled:
+            assert executor.nan_guard.flags_cpu.tolist() == [0, 1]
+            assert torch.isfinite(result.input_token_ids_logprobs).item()
+        else:
+            assert executor.nan_guard.flags_cpu is None
+            assert result.input_token_ids_logprobs.item() == float("-inf")
+
+
 def test_sampled_top_logprobs_are_the_prefill_rows_log_softmax_top_k():
     from tokenspeed.runtime.execution.model_executor import _set_sampled_top_logprobs
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput

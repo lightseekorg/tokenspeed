@@ -92,9 +92,10 @@ prefix cache for positions `>= s`, so the engine recomputes those positions
 and always has logits for them. Positions before `s` reuse the cache as
 usual. Mixed prefill/decode batches (`--enable-mixed-batch`) are supported
 where the selected parallelism configuration permits them.
-A NaN or infinite prompt logprob terminates the request with a
-`NumericalError` exactly like NaN logits on a sampled token
-(`--enable-nan-detection`). The response never carries a non-finite value.
+With `--enable-nan-detection`, a NaN or infinite prompt logprob terminates
+the request with a `NumericalError` exactly like NaN logits on a sampled
+token. The same check applies to the logprobs of requested token ids, so
+the response never carries a non-finite value.
 
 The ingress returns an HTTP `400 Bad Request` status code for any request
 with `logprob_start_len >= 0` that asks for at least one prompt logprob when
