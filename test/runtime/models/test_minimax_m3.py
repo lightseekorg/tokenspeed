@@ -197,6 +197,8 @@ def _msa_server_args(**overrides) -> SimpleNamespace:
         device="cuda",
         kv_cache_dtype="fp8_e4m3",
         kv_cache_quant_method="none",
+        msa_index_cache_dtype=None,
+        numerics="auto",
         speculative_algorithm=None,
         speculative_num_draft_tokens=1,
         spec_context_pad=0,
@@ -236,7 +238,10 @@ def test_msa_config_kv_cache_dtype_guards() -> None:
 
 @pytest.mark.parametrize("dense_backend", [None, "triton"])
 @pytest.mark.parametrize("threshold", [0.0, 0.1])
-def test_msa_binds_real_dense_and_sparse_leaves(dense_backend, threshold) -> None:
+@pytest.mark.parametrize("index_cache_dtype", ["bfloat16", "nvfp4"])
+def test_msa_binds_real_dense_and_sparse_leaves(
+    dense_backend, threshold, index_cache_dtype
+) -> None:
     from tokenspeed.runtime.layers.attention.backends.paged.msa import (
         MSAHybridAttnBackend,
     )
@@ -252,6 +257,7 @@ def test_msa_binds_real_dense_and_sparse_leaves(dense_backend, threshold) -> Non
     model_config = _msa_model_config()
     args = _msa_server_args(
         attention_backend=dense_backend,
+        msa_index_cache_dtype=index_cache_dtype,
         skip_softmax_threshold=threshold,
         kv_cache_dtype="bfloat16",
         kv_offload_config=None,
@@ -292,6 +298,13 @@ def test_msa_binds_real_dense_and_sparse_leaves(dense_backend, threshold) -> Non
     assert dense.tp_kv_head_num == sparse.tp_kv_head_num == 1
     assert config.component(MSAConfig) is spec
     assert spec.backend_name == "msa"
+    index_cache = pool.get_index_k_buffer(min(spec.sparse_layer_ids))
+    assert index_cache.dtype == (
+        torch.uint8 if index_cache_dtype == "nvfp4" else torch.bfloat16
+    )
+    assert index_cache.shape[-1] == (72 if index_cache_dtype == "nvfp4" else 128)
+    # Both layouts remain recipe-owned fields, sharing the main cache's pages.
+    assert setup.spec.memory_plan.prefix_granularity == 128
 
 
 @pytest.mark.skipif(
@@ -720,3 +733,73 @@ def test_minimax_m3_dspark_draft_layout_and_checkpoint_names() -> None:
     )
     torch.testing.assert_close(attn.qkv_proj.weight[64:96], k_proj, atol=0, rtol=0)
     torch.testing.assert_close(model.norm.weight, final_norm, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("index_cache_dtype", [None, "bfloat16", "nvfp4", "mxfp4"])
+def test_msa_index_cache_config_and_byte_budget(index_cache_dtype):
+    from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+        index_k_field,
+    )
+
+    model = _msa_model_config()
+    args = _msa_server_args(msa_index_cache_dtype=index_cache_dtype)
+    if index_cache_dtype == "mxfp4":
+        from tokenspeed_kernel.platform import current_platform
+
+        if not current_platform().is_cdna4:
+            with pytest.raises(ValueError, match="registered store and decode kernels"):
+                MSAConfig.generate(args, model)
+            return
+    config = MSAConfig.generate(args, model)
+    spec = config.component(MSAConfig)
+    field = index_k_field(config, 128, min(spec.sparse_layer_ids))
+    baseline = MSAConfig.generate(_msa_server_args(), model)
+    baseline_spec = baseline.component(MSAConfig)
+    if index_cache_dtype in ("nvfp4", "mxfp4"):
+        row_bytes = 72 if index_cache_dtype == "nvfp4" else 68
+        assert field.dtype == "uint8"
+        assert field.shape == (128, row_bytes)
+        layers = len(spec.compute_layer_types)
+        dense_index_bytes = (256 * len(spec.sparse_layer_ids) + layers - 1) // layers
+        packed_index_bytes = (
+            row_bytes * len(spec.sparse_layer_ids) + layers - 1
+        ) // layers
+        assert (
+            spec.cache_cell_size(config)
+            == baseline_spec.cache_cell_size(baseline)
+            - dense_index_bytes
+            + packed_index_bytes
+        )
+    else:
+        assert field.dtype == "bfloat16"
+        assert field.shape == (128, 128)
+        assert spec.cache_cell_size(config) == baseline_spec.cache_cell_size(baseline)
+
+
+@pytest.mark.parametrize("cache_format", ["nvfp4", "mxfp4"])
+def test_msa_index_cache_rejects_invalid_or_bitwise_precision(cache_format):
+    from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+    from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
+
+    model = _msa_model_config()
+    with pytest.raises(ValueError, match="Unsupported MSA index cache dtype"):
+        MSAConfig.generate(_msa_server_args(msa_index_cache_dtype="int8"), model)
+    for numerics in BITWISE_ENVELOPES:
+        with pytest.raises(ValueError, match="bitwise"):
+            MSAConfig.generate(
+                _msa_server_args(msa_index_cache_dtype=cache_format, numerics=numerics),
+                model,
+            )
+
+
+def test_msa_index_cache_option_rejects_other_attention_families():
+    from tokenspeed.runtime.configs.model_config import refuse_untaken_index_k_format
+
+    config = _tiny_config()
+    config.architectures = ["MiniMaxM3SparseForConditionalGeneration"]
+    family = _resolve_attention_family(config, config.text_config)
+    args = ServerArgs(model="x", msa_index_cache_dtype="nvfp4")
+    refuse_untaken_index_k_format(family, config.architectures[0], args)
+    with pytest.raises(ValueError, match="applies only to MiniMax"):
+        refuse_untaken_index_k_format(None, "OtherForCausalLM", args)

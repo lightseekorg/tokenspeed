@@ -17,14 +17,22 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.msa._triton.indexer import (
     SPARSE_BLOCK_SIZE,
+    _decode_block_score_kernel,
     minimax_indexer,
 )
-from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
+    MXFP8_BLOCK_SCALE,
+    NVFP4_BLOCK_SCALE,
     dense_tensor_format,
     format_signature,
     format_signatures,
+    tensor_format,
 )
 
 _is_nvidia = current_platform().is_nvidia
@@ -661,6 +669,39 @@ _MINIMAX_MSA_SIGNATURES = format_signatures(
 )
 
 
+def _minimax_packed_signatures(cache_format, block_scale):
+    return frozenset(
+        format_signature(
+            q=dense_tensor_format(torch.bfloat16),
+            index_q=dense_tensor_format(torch.bfloat16),
+            index_k=dense_tensor_format(torch.bfloat16),
+            k_cache=dense_tensor_format(kv_dtype),
+            v_cache=dense_tensor_format(kv_dtype),
+            index_k_cache=tensor_format(cache_format, torch.uint8, scale=block_scale),
+        )
+        for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+    )
+
+
+_MINIMAX_MSA_SIGNATURES |= _minimax_packed_signatures("nvfp4", NVFP4_BLOCK_SCALE)
+_MINIMAX_MSA_MXFP4_SIGNATURES = _minimax_packed_signatures("mxfp4", MXFP8_BLOCK_SCALE)
+
+
+# Share the compound serving path; MXFP4's nested providers require gfx950.
+@register_kernel(
+    "attention",
+    "msa_decode_with_kvcache",
+    name="triton_minimax_mxfp4_msa_decode_with_kvcache_gfx950",
+    solution="triton",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    signatures=_MINIMAX_MSA_MXFP4_SIGNATURES,
+    traits=_MINIMAX_MSA_TRAITS,
+    priority=Priority.PORTABLE,
+)
 @register_kernel(
     "attention",
     "msa_decode_with_kvcache",
@@ -732,6 +773,21 @@ def triton_minimax_msa_decode_with_kvcache(
     )
 
 
+# Share the compound serving path; MXFP4's nested providers require gfx950.
+@register_kernel(
+    "attention",
+    "msa_extend_with_kvcache",
+    name="triton_minimax_mxfp4_msa_extend_with_kvcache_gfx950",
+    solution="triton",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    signatures=_MINIMAX_MSA_MXFP4_SIGNATURES,
+    traits=_MINIMAX_MSA_TRAITS,
+    priority=Priority.PORTABLE,
+)
 @register_kernel(
     "attention",
     "msa_extend_with_kvcache",
@@ -805,4 +861,87 @@ def triton_minimax_msa_extend_with_kvcache(
         max_query_len=max_seqlen_q,
         k_scale=k_scale,
         v_scale=v_scale,
+    )
+
+
+@register_kernel(
+    "attention",
+    "msa_decode_scores",
+    name="triton_msa_nvfp4_decode_scores",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                index_q=dense_tensor_format(torch.bfloat16),
+                index_k_cache=tensor_format(
+                    "nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE
+                ),
+            )
+        }
+    ),
+    traits={"index_head_dim": frozenset({128})},
+    priority=Priority.PORTABLE,
+)
+def triton_msa_nvfp4_decode_scores(
+    index_q: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    scores: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    decode_query_len: int,
+    scale: float,
+    init_blocks: int,
+    local_blocks: int,
+) -> None:
+    """Portable packed-key scorer with BF16 dot products."""
+    _, num_heads, head_dim = index_q.shape
+    if (
+        index_k_cache.ndim != 3
+        or index_k_cache.shape[1:] != (SPARSE_BLOCK_SIZE, head_dim * 9 // 16)
+        or index_k_cache.stride(-1) != 1
+    ):
+        raise ValueError("Cache must contain 128-token packed NVFP4 pages")
+    if (
+        block_table.ndim != 2
+        or block_table.shape[0] != seq_lens.numel()
+        or block_table.stride(-1) != 1
+    ):
+        raise ValueError("Block table must have one contiguous row per request")
+    if seq_lens.ndim != 1 or not seq_lens.is_contiguous():
+        raise ValueError("Sequence lengths must be a contiguous vector")
+    cache_pages = index_k_cache
+    max_blocks = scores.shape[-1]
+    num_chunks = 64
+    block_q = triton.next_power_of_2(decode_query_len)
+    _decode_block_score_kernel[(seq_lens.numel(), num_chunks)](
+        index_q,
+        cache_pages,
+        scores,
+        block_table,
+        seq_lens,
+        num_index_heads=num_heads,
+        scale=float(scale),
+        init_blocks=int(init_blocks),
+        local_blocks=int(local_blocks),
+        decode_query_len=decode_query_len,
+        max_blocks=max_blocks,
+        num_chunks=num_chunks,
+        stride_q_n=index_q.stride(0),
+        stride_q_h=index_q.stride(1),
+        stride_q_d=index_q.stride(2),
+        stride_k_page=cache_pages.stride(0),
+        stride_k_pos=cache_pages.stride(1),
+        stride_k_d=cache_pages.stride(2),
+        stride_s_n=scores.stride(0),
+        stride_s_h=scores.stride(1),
+        stride_s_b=scores.stride(2),
+        stride_bt_b=block_table.stride(0),
+        head_dim=head_dim,
+        FP4=True,
+        BLOCK_Q=block_q,
+        BLOCK_K=SPARSE_BLOCK_SIZE,
+        num_warps=4,
+        num_stages=2,
     )

@@ -505,8 +505,21 @@ def index_k_field(config, rows: int, layer_id: int) -> CacheFieldSpec:
         index_k_plane_dtype,
         index_k_row_bytes,
     )
+    from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
 
     spec = config.component(SoftmaxAttnConfig)
+    if isinstance(spec, MSAConfig) and spec.index_cache_dtype in ("nvfp4", "mxfp4"):
+        return CacheFieldSpec(
+            f"layer.{layer_id}.index_k",
+            f"layer.{layer_id}.index_k",
+            (
+                rows,
+                spec.index_head_dim // 2
+                + spec.index_head_dim
+                // (16 if spec.index_cache_dtype == "nvfp4" else 32),
+            ),
+            "uint8",
+        )
     if isinstance(spec, DSAConfig):
         # One plane layout per index_k_format: FP8 or MXFP4 keys plus scales
         # as uint8 bytes, or the bf16 keys unquantized (configs/dsa.py).
