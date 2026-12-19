@@ -41,6 +41,7 @@ def _make_topk(correction_bias: torch.Tensor):
         topk_group=1,
         correction_bias=correction_bias,
         routed_scaling_factor=1.0,
+        router_bias_space="score",
     )
 
 
@@ -76,6 +77,7 @@ def test_generic_topk_uses_k3_decode_or_packed_route(
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
+        bias_space="score",
     )
     route_calls = 0
     if num_tokens == 1:
@@ -183,6 +185,7 @@ def test_generic_topk_uses_prefill_gluon_route(
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
+        bias_space="score",
     )
 
     actual_order = actual.topk_ids.argsort(dim=-1)

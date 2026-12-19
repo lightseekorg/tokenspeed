@@ -20,15 +20,31 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
 
-__all__ = ["minimax_biased_grouped_topk"]
+RouterBiasSpace = Literal["logit", "score"]
+_VALID_BIAS_SPACES = frozenset({"logit", "score"})
+
+__all__ = ["RouterBiasSpace", "minimax_biased_grouped_topk"]
 
 
-@triton.jit
+def _validate_bias_space(bias_space: str) -> bool:
+    if bias_space not in _VALID_BIAS_SPACES:
+        raise ValueError(f"bias_space must be 'logit' or 'score', got {bias_space!r}")
+    return bias_space == "logit"
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_gm",
+        "stride_wm",
+        "stride_im",
+        "routed_scaling_factor",
+    ]
+)
 def _minimax_biased_grouped_topk_kernel(
     gating_output_ptr,
     correction_bias_ptr,
@@ -42,15 +58,16 @@ def _minimax_biased_grouped_topk_kernel(
     stride_wk,
     stride_im,
     stride_ik,
+    routed_scaling_factor,
     num_experts: tl.constexpr,
-    routed_scaling_factor: tl.constexpr,
     renormalize: tl.constexpr,
+    BIAS_ON_LOGITS: tl.constexpr,
     has_static_expert_map: tl.constexpr,
     has_non_padded: tl.constexpr,
     BLOCK_E: tl.constexpr,
     TOPK: tl.constexpr,
 ):
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     offs_e = tl.arange(0, BLOCK_E)
     expert_mask = offs_e < num_experts
     if has_non_padded:
@@ -68,7 +85,7 @@ def _minimax_biased_grouped_topk_kernel(
     ).to(tl.float32)
     scores = tl.sigmoid(logits)
     # Squash NaN (padding rows) to -inf so argmax never emits an OOB expert id.
-    choice_scores = scores + bias
+    choice_scores = (logits + bias) if BIAS_ON_LOGITS else (scores + bias)
     choice_scores = tl.where(
         expert_mask & (choice_scores == choice_scores),
         choice_scores,
@@ -127,16 +144,25 @@ def _biased_grouped_topk_reference(
     routed_scaling_factor: Optional[float] = 1.0,
     num_token_non_padded: Optional[torch.Tensor] = None,
     logical_to_physical_map: Optional[torch.Tensor] = None,
+    *,
+    bias_space: RouterBiasSpace,
 ):
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
     assert (
         routed_scaling_factor is not None
     ), "routed_scaling_factor is required for biased_grouped_topk"
+    bias_on_logits = _validate_bias_space(bias_space)
 
-    scores = gating_output.sigmoid()
+    logits = gating_output.float()
+    scores = logits.sigmoid()
     num_token = scores.shape[0]
     num_experts = scores.shape[1]
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.unsqueeze(0)
+    bias = correction_bias.float().unsqueeze(0)
+    scores_for_choice = (
+        logits.view(num_token, -1) + bias
+        if bias_on_logits
+        else scores.view(num_token, -1) + bias
+    )
     group_scores = (
         scores_for_choice.view(num_token, num_expert_group, -1)
         .topk(2, dim=-1)[0]
@@ -202,7 +228,10 @@ def minimax_biased_grouped_topk(
     logical_to_physical_map: Optional[torch.Tensor] = None,
     weights_dtype: torch.dtype = torch.float32,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    bias_space: RouterBiasSpace,
 ):
+    bias_on_logits = _validate_bias_space(bias_space)
     if (
         gating_output.ndim != 2
         or correction_bias.ndim != 1
@@ -229,6 +258,7 @@ def minimax_biased_grouped_topk(
             routed_scaling_factor=routed_scaling_factor,
             num_token_non_padded=num_token_non_padded,
             logical_to_physical_map=logical_to_physical_map,
+            bias_space=bias_space,
         )
         return ref_w.to(weights_dtype), ref_i
 
@@ -267,9 +297,10 @@ def minimax_biased_grouped_topk(
         topk_weights.stride(1),
         topk_ids.stride(0),
         topk_ids.stride(1),
+        float(routed_scaling_factor),
         num_experts=num_experts,
-        routed_scaling_factor=float(routed_scaling_factor),
         renormalize=renormalize,
+        BIAS_ON_LOGITS=bias_on_logits,
         has_static_expert_map=logical_to_physical_map is not None,
         has_non_padded=num_token_non_padded is not None,
         BLOCK_E=block_e,

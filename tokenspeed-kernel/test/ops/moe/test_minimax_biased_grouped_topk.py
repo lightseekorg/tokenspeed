@@ -33,6 +33,7 @@ def _run_both(num_tokens, num_experts, topk, renormalize, scale, seed):
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=scale,
+        bias_space="score",
     )
     ref_w, ref_i = _biased_grouped_topk_reference(
         hidden,
@@ -43,6 +44,7 @@ def _run_both(num_tokens, num_experts, topk, renormalize, scale, seed):
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=scale,
+        bias_space="score",
     )
     return fused_w, fused_i, ref_w, ref_i
 
@@ -101,6 +103,7 @@ def test_nan_padding_rows_stay_in_range(num_experts, topk):
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
+        bias_space="score",
     )
     w, i = minimax_biased_grouped_topk(
         torch.empty(5, 8, device="cuda"), logits, bias, **kw
@@ -131,6 +134,7 @@ def test_static_expert_map_applied_in_range():
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
+        bias_space="score",
     )
     _, mapped = minimax_biased_grouped_topk(
         torch.empty(4, 8, device="cuda"),
@@ -164,6 +168,7 @@ def test_k3_shape_takes_fused_path():
             num_expert_group=1,
             topk_group=1,
             routed_scaling_factor=1.0,
+            bias_space="score",
         )
 
 
@@ -180,6 +185,7 @@ def test_bf16_weights_output(renormalize):
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
+        bias_space="score",
     )
     w32, i32 = minimax_biased_grouped_topk(
         torch.empty(4, 8, device="cuda"), logits, bias, **kw

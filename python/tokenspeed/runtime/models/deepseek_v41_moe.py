@@ -185,6 +185,8 @@ class DeepseekV4TopK(TopK):
             renormalize=renormalize,
             correction_bias=correction_bias,
             routed_scaling_factor=routed_scaling_factor,
+            # The correction bias is added to the sqrt-softplus scores.
+            router_bias_space="score",
         )
         self.hash_routing = hash_routing
         self.weights_dtype = weights_dtype
