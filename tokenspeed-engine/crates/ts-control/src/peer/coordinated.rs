@@ -460,7 +460,10 @@ impl Control {
         }
         if let Some(meter) = self.logical_meter.as_ref().or(self.meter.as_ref()) {
             for (_, reason) in &round.decisions[before..] {
-                meter.decision(reason);
+                // A dispatch closes a stage, not a second lookup decision.
+                if *reason != "landing" {
+                    meter.decision(reason);
+                }
             }
         }
     }

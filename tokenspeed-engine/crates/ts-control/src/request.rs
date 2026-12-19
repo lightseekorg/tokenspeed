@@ -253,6 +253,20 @@ pub struct PeerUsage {
     pub admission_at: Option<std::time::Instant>,
 }
 
+impl PeerUsage {
+    /// The plan and async Host paths both finish admission at dispatch.
+    pub(crate) fn begin_landing(
+        &mut self,
+        now: std::time::Instant,
+        metrics: &ts_metrics::PeerMetrics,
+    ) {
+        if let Some(start) = self.admission_at.take() {
+            metrics.stage("admission", "ok", now.duration_since(start).as_secs_f64());
+        }
+        self.disposition = "landing";
+    }
+}
+
 /// Actual nonempty output blocks on this engine, independent of forward timing.
 /// Present only after a metrics-enabled request emits its first token block.
 #[derive(Debug, Clone)]

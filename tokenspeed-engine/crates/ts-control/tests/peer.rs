@@ -515,8 +515,13 @@ fn a_reader_landing_into_host_admits_the_prefix_as_a_host_hit() {
         .unwrap();
     let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "r");
 
-    // Host destinations are reserved before admission, outside the Device plan.
+    // Host destinations are reserved outside the Device plan. Feedback must
+    // close the admission clock once even though no plan dispatches this fetch.
     assert!(landings.is_empty());
+    assert_eq!(
+        reader.decisions,
+        vec![("r".into(), "admission"), ("r".into(), "landing")]
+    );
     assert!(prefix >= 5 * PAGE);
     assert_eq!(reader.landed, vec![("r".into(), 0, prefix)]);
     let copied = (0..PAGES)

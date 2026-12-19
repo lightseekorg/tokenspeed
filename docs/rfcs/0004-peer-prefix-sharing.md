@@ -523,7 +523,8 @@ contributes consumption.
 
 `tokenspeed:peer_stage_seconds_count` counts visits by stage and outcome.
 Active stages are `lookup_to_ready` (lookup start through ready or fallback),
-`admission` (positive lookup reply through fetch dispatch), and `hard_pin`
+`admission` (positive lookup reply through fetch dispatch, including async
+Host reservation observed by the foreground), and `hard_pin`
 (holder-side hard-pin duration from PIN application until actual release or
 expiry); `lookup`, `landing`, and `ready_hold` are reserved for finer per-hop
 breakdown. `tokenspeed:peer_hard_pin_remaining_seconds` measures
