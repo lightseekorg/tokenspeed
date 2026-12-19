@@ -31,6 +31,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    _hinted_total_chunks,
     prepare_scaled_cu_seqlens,
 )
 
@@ -753,6 +754,16 @@ def test_gdp_mixer_mtp_verify_and_commit_matches_reference(replay_ssm: bool):
     # Refreshing decode metadata (where a draft extend rewrites its offsets
     # in place) drops them too.
     assert prepare_scaled_cu_seqlens(stale_offsets, n) is not stale_plan
+    # It re-binds the host chunk count for the verify width, so the rebuilt
+    # plan (eager, or recorded into a block-graph capture) never reads the
+    # offsets back.
+    verify_offsets = backend.linear_attn_backend.forward_metadata.query_start_loc
+    for chunk_size in (16, 64):
+        assert _hinted_total_chunks(verify_offsets, chunk_size) == 2 * -(
+            -verify_width // chunk_size
+        )
+    scaled_offsets = prepare_scaled_cu_seqlens(verify_offsets, n)
+    assert _hinted_total_chunks(scaled_offsets, 16) == 2 * -(-verify_width * n // 16)
     ctx_v1 = ForwardContext(
         attn_backend=backend,
         token_to_kv_pool=pool,

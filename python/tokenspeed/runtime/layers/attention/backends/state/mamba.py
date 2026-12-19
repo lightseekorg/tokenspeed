@@ -1603,6 +1603,15 @@ class MambaAttnBackend(AttentionBackend):
                 raise ValueError(f"Invalid forward mode: {forward_mode=}")
             self._qsl_dirty[bs - 1] = True
             self._qsl_last_mode[bs - 1] = (forward_mode, self.spec_num_tokens > 1)
+        if is_target_verify or is_draft_extend:
+            # The plans were dropped above. Bind the host chunk count so their
+            # rebuild, eager or recorded into a graph capture, never reads the
+            # offsets back; padded rows span zero tokens.
+            set_total_chunks_hint_uniform(
+                real_bs,
+                self.speculative_num_draft_tokens,
+                self.query_start_loc_list[bs - 1],
+            )
 
         state_in_blocks_by_group = None
         state_out_blocks_by_group = None
