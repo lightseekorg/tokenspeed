@@ -957,7 +957,7 @@ TEST(SchedulerConfigValidateTest, AHostCacheRequiresAnExplicitWritePolicy) {
 // Write-back runs on every role (which parallel layouts run it is the
 // runtime's to decide): it needs a Host tier, takes a sharded group and the
 // fused role's snapshot pool, and supports cached and replayable windows.
-// It refuses L3 and more groups than the 64 bits that mark a
+// It takes L3 storage and refuses more groups than the 64 bits that mark a
 // hash's written-back groups.
 TEST(SchedulerConfigValidateTest, WriteBackOnEveryRole) {
     const auto prefill = [] {
@@ -990,7 +990,8 @@ TEST(SchedulerConfigValidateTest, WriteBackOnEveryRole) {
     SchedulerConfig l3 = prefill();
     l3.enable_l3_storage = true;
     l3.storage_config = StorageConfig{4, 16, 1, 16, 32, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}};
-    ExpectRejectedNamingGroup(l3, "excludes L3 storage");
+    EXPECT_NO_THROW(WithHostPackingFromDevice(l3).Validate());
+    EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(l3)});
     SchedulerConfig sharded = prefill();
     sharded.cache_groups[0].cache_blocks_per_lcm_block = 2;
     sharded.cache_groups[0].shard_count = 2;

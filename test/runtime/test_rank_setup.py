@@ -639,6 +639,32 @@ def test_an_engine_with_l3_passes_its_prefetch_threshold():
     assert cfg.storage_config is not None
 
 
+@pytest.mark.parametrize("role", ["prefill", "null"])
+def test_write_back_takes_an_l3_backend(role):
+    # L3 backs up what eviction writes back to the Host, and its reads land
+    # in Host blocks as a Disk tier's do.
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--disaggregation-mode",
+            role,
+            "--kvstore-write-policy",
+            "write_back",
+            "--kvstore-storage-backend",
+            "memory",
+        ]
+    )
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.host_write_policy == ts.SchedulerConfig.HostWritePolicy.WriteBack
+    assert cfg.enable_l3_storage is True
+    assert cfg.storage_config is not None
+
+
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_pd_roles_configure_their_pools_as_resolved(role):
     # The prefill role resolves to no pool, no forced retraction and early
@@ -991,10 +1017,6 @@ def test_the_host_write_policy_follows_the_flag(flags, policy, pool):
         # An encode engine runs without the KVStore.
         (["--disaggregation-mode", "encode"], "--disable-kvstore (no Host L2)"),
         (
-            ["--disaggregation-mode", "prefill", "--kvstore-storage-backend", "memory"],
-            "--kvstore-storage-backend",
-        ),
-        (
             [
                 "--disaggregation-mode",
                 "prefill",
@@ -1015,11 +1037,11 @@ def test_the_host_write_policy_follows_the_flag(flags, policy, pool):
         ),
         (["--pipeline-parallel-size", "2"], "--pipeline-parallel-size > 1"),
     ],
-    ids=["no_host", "encode", "l3", "qcp", "pp", "fused_pp"],
+    ids=["no_host", "encode", "qcp", "pp", "fused_pp"],
 )
 def test_write_back_is_refused_without_its_prerequisites(flags, refused, monkeypatch):
     # The scheduler writes back on every role; the runtime with
-    # Host L2 and no L3, on one pipeline stage, and not yet under a query
+    # Host L2, on one pipeline stage, and not yet under a query
     # shard. Attention TP and KV parallelism are accepted (above). Each case
     # breaks one prerequisite, which the write_back check names. The debug
     # switch that runs a pipeline on the fused role does not let write_back
