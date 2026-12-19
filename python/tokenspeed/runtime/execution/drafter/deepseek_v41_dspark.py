@@ -405,7 +405,18 @@ class DeepseekV41DSpark(BaseDrafter):
         super().configure_decode_graph_scope(local=local)
 
     def bind_sampling_backend(self, sampling_backend) -> None:
-        if self.runtime_states is None or self.runtime_states.draft_probs is None:
+        if self.runtime_states is None:
+            return
+        if self.runtime_states.draft_probs is None:
+            if self.runtime_states.local_draft_mass is not None:
+                raise ValueError(
+                    "V4.1 DSpark requires dense draft_probs; "
+                    "verifier-owned local_draft_mass is not supported"
+                )
+            if self.runtime_states.context_only_prefill:
+                raise ValueError(
+                    "V4.1 DSpark decode drafting requires dense draft_probs"
+                )
             return
         from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 
@@ -1658,6 +1669,13 @@ class DeepseekV41DSpark(BaseDrafter):
                 "DSpark base logits do not span the Markov projection's "
                 f"vocabulary: {base_logits.shape[-1]} != {markov_vocab}"
             )
+        assert (
+            self.runtime_states is not None
+            and self.runtime_states.draft_probs is not None
+        )
+        write_slots = self.input_buffers.state_write_req_pool_indices_buf[
+            num_extends : base_ctx.bs
+        ]
         if self._sampled_workspace is None:
             assert self.candidates is not None
             sample_dspark_block_greedy(
@@ -1673,25 +1691,12 @@ class DeepseekV41DSpark(BaseDrafter):
                 next_tokens[num_extends:, 1:],
                 mutate_logits=True,
             )
-            if (
-                self.runtime_states is not None
-                and self.runtime_states.draft_probs is not None
-            ):
-                self.runtime_states.record_point_proposals(
-                    self.input_buffers.state_write_req_pool_indices_buf[
-                        num_extends : base_ctx.bs
-                    ],
-                    next_tokens[num_extends:, 1:],
-                )
+            self.runtime_states.record_point_proposals(
+                write_slots,
+                next_tokens[num_extends:, 1:],
+            )
         else:
             slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]
-            write_slots = self.input_buffers.state_write_req_pool_indices_buf[
-                num_extends : base_ctx.bs
-            ]
-            assert (
-                self.runtime_states is not None
-                and self.runtime_states.draft_probs is not None
-            )
             sample_dspark_block_sampled(
                 base_logits,
                 bonus,

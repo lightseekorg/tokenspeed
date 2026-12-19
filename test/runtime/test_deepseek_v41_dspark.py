@@ -2506,13 +2506,13 @@ def test_bind_sampling_backend_contracts_for_sonic():
     states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
     states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
 
-    def _drafter(*, adaptive: bool, attn_tp: int = 1):
+    def _drafter(*, adaptive: bool, attn_tp: int = 1, runtime_states=states):
         drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
         drafter.device = torch.device("cpu")
         drafter.vocab_size = vocab
         drafter.spec_num_tokens = width
         drafter.spec_num_steps = width - 1
-        drafter.runtime_states = states
+        drafter.runtime_states = runtime_states
         drafter.input_buffers = InputBuffers(4, 4 * width, pool, device="cpu")
         drafter.draft_model = SimpleNamespace(
             mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=attn_tp))
@@ -2528,6 +2528,8 @@ def test_bind_sampling_backend_contracts_for_sonic():
             if adaptive
             else None
         )
+        drafter.candidates = None
+        drafter.partials = None
         drafter._sampled_workspace = None
         return drafter
 
@@ -2561,6 +2563,22 @@ def test_bind_sampling_backend_contracts_for_sonic():
         triton_backend = TritonSamplingBackend(sonic_cfg)
     with pytest.raises(ValueError, match="flashinfer, flashinfer_full or sonic"):
         _drafter(adaptive=False).bind_sampling_backend(triton_backend)
+
+    prefill_only_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
+    prefill_only = _drafter(adaptive=False, runtime_states=prefill_only_states)
+    prefill_only.bind_sampling_backend(triton_backend)
+    assert prefill_only.candidates is None and prefill_only._sampled_workspace is None
+
+    local_mass_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
+    local_mass_states.context_only_prefill = True
+    local_mass_states.local_draft_mass = lambda rows, tokens: torch.ones_like(
+        tokens, dtype=torch.float32
+    )
+    local_mass_states.init_draft_sample_ids(width)
+    with pytest.raises(ValueError, match="local_draft_mass"):
+        _drafter(
+            adaptive=False, runtime_states=local_mass_states
+        ).bind_sampling_backend(sonic)
 
 
 def _sampled_v41_draft_model(monkeypatch, rejection_method: str, *, adaptive: bool):
