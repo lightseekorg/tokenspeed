@@ -430,7 +430,7 @@ def gluon_dsa_prefill_union_gfx950(
     dot_q: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
     blk_klora: gl.constexpr = _klora_gather_layout(D_V, TILE_K)
     blk_krope: gl.constexpr = _krope_gather_layout(D_ROPE, TILE_K)
-    sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K)
+    sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K, 16)
     sh_krope: gl.constexpr = _krope_shared_layout(D_ROPE, TILE_K)
     # 8 bytes after each 128-byte row: the value product reads 8 bytes of
     # 16 rows at a time, which then fall in distinct banks.

@@ -217,6 +217,7 @@ def _worker(rank, size, rendezvous):
                 target[name].weight_loader(target[name], source)
             else:
                 target[name].copy_(source)
+        attention.prepare_indexer_projections()
         attention.w_kc, attention.w_vc = _prepare_mla_kv_b_proj_weights(
             attention.kv_b_proj.weight, attention
         )

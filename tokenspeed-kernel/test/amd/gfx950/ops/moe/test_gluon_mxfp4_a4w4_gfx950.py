@@ -1061,18 +1061,20 @@ def _persistent_routes(m: int, seed: int):
     return x, topk_weights, topk_ids
 
 
-# 1100 rows: 8800 routes, past 128 an expert of the 64 experts.
+# 1100 rows: 8800 routes, past 128 an expert of the 64 experts. I = 512 stages
+# 256-byte activation rows in LDS in a different row order than I = 256 does.
+@pytest.mark.parametrize("inter", [SHARED_INTER, 512])
 @pytest.mark.parametrize("with_shared", [False, True])
 @pytest.mark.parametrize("sliced", [False, True])
 def test_persistent_stage2_matches_chunked_programs(
-    with_shared: bool, sliced: bool, monkeypatch
+    inter: int, with_shared: bool, sliced: bool, monkeypatch
 ) -> None:
     m = 1100
-    w = _weights(inter=SHARED_INTER)
-    moe_process_weights(_plan(None, inter=SHARED_INTER), w)
-    shared = _shared_expert(seed=3)[0] if with_shared else None
+    w = _weights(inter=inter)
+    moe_process_weights(_plan(None, inter=inter), w)
+    shared = _shared_expert(seed=3, inter=inter)[0] if with_shared else None
     x, topk_weights, topk_ids = _persistent_routes(m, seed=m)
-    assert mxfp4_gemm._select_config(m * TOP_K, EXPERTS, SHARED_INTER).s2_persistent
+    assert mxfp4_gemm._select_config(m * TOP_K, EXPERTS, inter).s2_persistent
     if sliced:
         # Two 512-column slices of the 1024-wide output.
         monkeypatch.setattr(

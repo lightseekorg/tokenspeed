@@ -18,21 +18,17 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Portable Triton gated delta net chunked prefill + decode/MTP.
+"""Packed CSR Triton gated delta net decode/verify kernel.
 
-The public ``gdn_chunk_prefill`` contract (initial_state/final_state/h) is
-K-last ``[N, H, V, K]`` (v-major), matching the flashinfer backend's native
-layout and the runtime's SSM state pool. This Triton backend's own FLA math
-is natively ``[N, H, K, V]``, so this wrapper (not the ``.jit`` kernel itself)
-transposes K-last -> FLA on the way in and FLA -> K-last on the way out.
-
-``gdn_decode_step``/``gdn_decode_mtp`` (below) are the portable fallback for
-flashinfer's Hopper+-only decode/MTP kernels (see
-``flashinfer/gated_delta_rule.py``): same K-last state-pool contract, but the
-``.jit`` kernel itself addresses the pool K-last directly (no transpose --
-the state pool is large and mutated in place every decode step, so a
-transpose-and-materialize wrapper like the prefill one above would be far too
-expensive here).
+This module implements ``triton_gdn_decode_packed``, addressing K-last
+``[pool_size, HV, V, K]`` state pools directly along CSR-packed query prefixes
+(``query_start_loc``). It intentionally stays separate from native
+``gdn/triton.py`` rather than adding CSR branches to the native decode/MTP
+kernels, isolating Triton compilation specialization, register pressure, and
+dispatch latency when ``--enable-adaptive-verify`` is disabled. Uniform-layout
+parity with native ``gdn/triton.py`` is covered by
+``tokenspeed-kernel/test/ops/test_packed_triton_parity.py`` and
+``tokenspeed-kernel/test/nvidia/ops/attention/test_gdn_packed_verify.py``.
 """
 
 from __future__ import annotations

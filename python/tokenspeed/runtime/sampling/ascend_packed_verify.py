@@ -22,9 +22,11 @@
 
 import torch
 
+from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
+
 
 def packed_acceptance(
-    probs, candidates, indptr, coins, *, recorded, threshold_single, threshold_acc
+    probs, candidates, indptr, coins, *, draft_probs, draft_pool_indices
 ):
     batch, width = candidates.shape
     columns = torch.arange(width - 1, device=probs.device)[None, :]
@@ -33,28 +35,20 @@ def packed_acceptance(
     next_ids = candidates[:, 1:].long()
     px = probs[rows, next_ids]
     valid = columns < lengths[:, None] - 1
-    if recorded is None:
-        accepted = (px >= threshold_single) | (
-            coins[:, :-1] <= px / max(threshold_acc, 1e-9)
-        )
-    else:
-        qx = recorded[:, :-1].gather(2, next_ids[:, :, None]).squeeze(2)
-        accepted = coins[:, :-1] * qx < px
+    qx = draft_probs[draft_pool_indices[:, None], columns, next_ids]
+    available = qx <= DRAFT_REJECT_THRESHOLD
+    accepted = available & (coins[:, :-1] * qx < px)
     count = (accepted & valid).long().cumprod(1).sum(1)
     final_row = (indptr[:-1] + count).clamp_max(probs.shape[0] - 1)
     residual = probs.index_select(0, final_row)
     rejected = count < lengths - 1
-    if recorded is None:
-        rejected_id = candidates.gather(
-            1, (count + 1).clamp_max(width - 1)[:, None]
-        ).long()
-        lanes = torch.arange(probs.shape[-1], device=probs.device)[None, :]
-        residual = residual.masked_fill(rejected[:, None] & (lanes == rejected_id), 0)
-    else:
-        q_final = recorded[torch.arange(batch, device=probs.device), count]
-        residual = torch.where(
-            rejected[:, None], (residual - q_final).clamp_min(0), residual
-        )
+    # Only the first rejected row needs a full proposal, never a bonus row.
+    step = count.clamp_max(width - 2)
+    q_final = draft_probs[draft_pool_indices, step]
+    subtract = rejected & available.gather(1, step[:, None]).squeeze(1)
+    residual = torch.where(
+        subtract[:, None], (residual - q_final).clamp_min(0), residual
+    )
     return count, residual
 
 
@@ -66,9 +60,8 @@ def verify_packed_chain(
     final_coins,
     workspace,
     *,
-    recorded,
-    threshold_single,
-    threshold_acc
+    draft_probs,
+    draft_pool_indices
 ):
     from tokenspeed_kernel.ops.sampling.ascend import sample_from_probs
 
@@ -77,9 +70,8 @@ def verify_packed_chain(
         candidates,
         indptr,
         coins,
-        recorded=recorded,
-        threshold_single=threshold_single,
-        threshold_acc=threshold_acc,
+        draft_probs=draft_probs,
+        draft_pool_indices=draft_pool_indices,
     )
     # The native primitive performs its own CDF normalization; no extra sort.
     bonus = sample_from_probs(residual.contiguous(), final_coins, workspace)

@@ -82,6 +82,8 @@ from tokenspeed.runtime.sampling.dp_sampling_config import (
     slice_dp_vocab_mask,
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
+from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
+from tokenspeed.runtime.sampling.sampling_params import _TOP_K_DISABLED
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
 )
@@ -197,7 +199,7 @@ class FlashInferSamplingBackend(SamplingBackend):
     def __init__(self, config: SamplingBackendConfig) -> None:
         self._dspark_sampling = bool(
             global_server_args_dict["enable_dsv41_adaptive_dspark"]
-            and config.enable_speculative_sampling
+            and config.max_draft_tokens_per_req > 1
         )
         if self._dspark_sampling and (
             config.sampling_stream != "per-request"
@@ -214,17 +216,8 @@ class FlashInferSamplingBackend(SamplingBackend):
         # speculative sampling.
         self._block_verify = (
             global_server_args_dict["speculative_rejection_sample_method"] == "block"
-            and config.enable_speculative_sampling
+            and config.max_draft_tokens_per_req > 1
         )
-        if (
-            config.synthetic_acceptance_length is not None
-            and not config.enable_speculative_sampling
-        ):
-            raise ValueError(
-                "synthetic acceptance on a flashinfer backend requires sampled "
-                "drafts (speculative sampling); otherwise use the greedy "
-                "sampling backend"
-            )
         super().__init__(config)
         # Batch sampling and tree verify need legacy generators and coin
         # refills. Sampled adaptive DSpark uses its own position-keyed sampler.
@@ -330,8 +323,9 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._temperature_pool = torch.ones(
             (pool_rows,), dtype=torch.float32, device=config.device
         )
-        self._top_k_pool = torch.ones(
-            (pool_rows,), dtype=torch.int32, device=config.device
+        # Padding must not trigger a top-k pass on one shard of a top-p batch.
+        self._top_k_pool = torch.full(
+            (pool_rows,), _TOP_K_DISABLED, dtype=torch.int32, device=config.device
         )
         self._top_p_pool = torch.ones(
             (pool_rows,), dtype=torch.float32, device=config.device
@@ -361,6 +355,11 @@ class FlashInferSamplingBackend(SamplingBackend):
             top_p=self._top_p_pool,
             seed=self._seed_pool,
         )
+
+    @property
+    def block_verify(self) -> bool:
+        """Whether verify checks sampled draft chains by block verification."""
+        return self._block_verify
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
@@ -444,9 +443,9 @@ class FlashInferSamplingBackend(SamplingBackend):
         # Every speculative verifier (CuTe, Triton block, native chain, and full
         # backend) addresses the RuntimeStates proposal pool directly via pool
         # indices, so no gather buffer is needed.
-        if config.enable_speculative_sampling and config.vocab_size <= 0:
+        if config.max_draft_tokens_per_req > 1 and config.vocab_size <= 0:
             raise ValueError(
-                "enable_speculative_sampling needs vocab_size > 0 for "
+                "Multi-token verification needs vocab_size > 0 for "
                 f"proposal distributions, got {config.vocab_size}"
             )
 
@@ -455,53 +454,6 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._per_request_out = torch.empty(
             (max_pad_bs,), dtype=torch.int32, device=config.device
         )
-
-    def _validate_draft_probs(
-        self,
-        draft_probs: torch.Tensor,
-        num_tokens_per_req: int,
-    ) -> None:
-        """Validate pool-indexed ``RuntimeStates.draft_probs`` geometry."""
-        if not self.config.enable_speculative_sampling:
-            raise RuntimeError(
-                "verify received draft_probs but the sampling backend was built "
-                "without enable_speculative_sampling"
-            )
-        expected_geometry = (num_tokens_per_req, self.config.vocab_size)
-        if (
-            draft_probs.ndim != 3
-            or num_tokens_per_req > self.config.max_draft_tokens_per_req
-            or tuple(draft_probs.shape[1:]) != expected_geometry
-        ):
-            raise RuntimeError(
-                f"draft_probs geometry {tuple(draft_probs.shape[1:])} / N="
-                f"{num_tokens_per_req} does not match expected {expected_geometry}"
-            )
-
-    @staticmethod
-    def _pack_single_verify_result(
-        tokens: torch.Tensor,
-        *,
-        predict: torch.Tensor,
-        accept_index: torch.Tensor,
-        accept_length: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Write one output per request into caller-owned verify buffers.
-
-        ``tokens`` and ``predict`` are [bs], ``accept_index`` is [bs, 1], and
-        ``accept_length`` is [bs]. Lengths count emitted tokens, including the
-        sole target token. Explicit destinations also serve DP-local buffers;
-        this adapter performs no sampling, communication or count updates.
-        """
-        predict.copy_(tokens)
-        accept_length.fill_(1)
-        torch.arange(
-            tokens.numel(),
-            dtype=accept_index.dtype,
-            device=accept_index.device,
-            out=accept_index.view(-1),
-        )
-        return predict, accept_length
 
     def _verify_softmax(
         self, logits: torch.Tensor, *, temperature: torch.Tensor
@@ -770,7 +722,6 @@ class FlashInferSamplingBackend(SamplingBackend):
             from tokenspeed.runtime.sampling.packed_verify import packed_verify_kind
 
             kind = packed_verify_kind(
-                speculative=self.config.enable_speculative_sampling,
                 dense_q=sampling_info.draft_probs is not None,
                 sparse_q=sampling_info.draft_q is not None,
                 dp_sampling=logits_output.logits_layout_plan is not None,
@@ -786,13 +737,15 @@ class FlashInferSamplingBackend(SamplingBackend):
                 candidates,
                 query_start_loc,
                 dspark=False,
-                use_draft_prob=kind == "dense",
             )
         if tree is not None:
             return self._verify_tree(logits_output, sampling_info, candidates, tree)
 
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        raw_draft_probs = self._validate_draft_probs(
+            sampling_info.draft_probs, num_tokens_per_req
+        )
         vocab_mask = sampling_info.vocab_mask
         logits_layout_plan = logits_output.logits_layout_plan
         dp_sampling = logits_layout_plan is not None
@@ -942,19 +895,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                 logits,
                 temperature=temperatures,
             )
-            use_fused = self._fused_renorm_supported(logits.shape[1])
-            if use_fused:
-                target_probs = fused_topk_topp_renorm(
-                    target_probs,
-                    top_ks,
-                    top_ps,
-                    in_place_skip=False,
-                )
-            else:
-                target_probs = top_k_renorm_prob(target_probs, top_ks)
-                target_probs = top_p_renorm_prob(
-                    target_probs, top_ps, is_deterministic=True
-                )
+            target_probs = self._filter_target_probs(
+                logits, target_probs, top_ks, top_ps
+            )
             target_probs = target_probs.reshape(bs, n, -1)
 
             if self.config.enable_output_logprobs and n > 1:
@@ -962,16 +905,12 @@ class FlashInferSamplingBackend(SamplingBackend):
                 predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
             # Both chain and block verification read the RuntimeStates proposal
             # pool directly via pool_indices.
-            raw_draft_probs = sampling_info.draft_probs
-            use_draft_prob = raw_draft_probs is not None
+            use_draft_prob = n > 1
             if (self._block_verify or synthetic) and not use_draft_prob:
                 raise RuntimeError(
                     "block verification and synthetic acceptance on this backend "
                     "require recorded draft probabilities"
                 )
-            if use_draft_prob:
-                assert raw_draft_probs is not None
-                self._validate_draft_probs(raw_draft_probs, n)
             # Synthetic acceptance mirrors vLLM's rejection_sample_method
             # "synthetic": the standard draft-probability chain rule below runs
             # for its cost, then the forced lengths replace its outcome. The
@@ -988,7 +927,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                     target_probs=target_probs,
                     draft_probs=raw_draft_probs,
                     draft_pool_indices=pool_indices,
-                    reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
+                    reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
                 )
             else:
                 chain_speculative_sampling_target_only(
@@ -999,7 +938,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                     uniform_samples=coins,
                     uniform_samples_for_final_sampling=final_coins,
                     target_probs=target_probs,
-                    draft_probs=raw_draft_probs if use_draft_prob else None,
+                    draft_probs=raw_draft_probs,
                     threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
                     threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
                     deterministic=per_request_stream or not dp_sampling,
@@ -1009,7 +948,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                         if use_draft_prob
                         else None
                     ),
-                    reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
+                    reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
                 )
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
                 canonical_greedy_verify(
@@ -1043,7 +982,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             # verifier meets the same requirement: fixed grids, per-program
             # reductions and no atomics, so equal inputs give equal outputs
             # on every rank.
-            needs_tp_sync = pdl_enabled() or not use_fused
+            needs_tp_sync = pdl_enabled() or not self._uses_fused_filter(logits)
         logprobs_local = None
         if self.config.enable_output_logprobs and dp_sampling:
             # DP verify logits are still sharded by request at this point.
@@ -1160,16 +1099,29 @@ class FlashInferSamplingBackend(SamplingBackend):
         filtered.scatter_(1, maximum, values)
         return filtered
 
-    @staticmethod
-    def _fused_renorm_supported(vocab_size: int) -> bool:
-        return _FUSED_TOPK_TOPP_AVAILABLE and vocab_size >= _FUSED_TOPK_TOPP_MIN_VOCAB
-
     def _verify_probabilities(self, logits, temperatures, top_ks, top_ps):
         """The same target law for native, packed and DSpark verification."""
         if logits.shape[0] == 0:
             return logits.to(torch.float32).contiguous()
         probabilities = softmax(logits, temperature=temperatures)
-        if self._fused_renorm_supported(logits.shape[1]):
+        return self._filter_target_probs(logits, probabilities, top_ks, top_ps)
+
+    @staticmethod
+    def _uses_fused_filter(logits: torch.Tensor) -> bool:
+        return (
+            _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB
+        )
+
+    def _filter_target_probs(
+        self,
+        logits: torch.Tensor,
+        probabilities: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+    ) -> torch.Tensor:
+        # Sub-tile vocabularies need the generic filter; the fused radix
+        # implementation can leave those probability rows empty.
+        if self._uses_fused_filter(logits):
             return fused_topk_topp_renorm(
                 probabilities, top_ks, top_ps, in_place_skip=False
             )
@@ -1247,7 +1199,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             or self.config.synthetic_acceptance_length is not None
         ):
             return frozenset()
-        return frozenset(("dense", "target_only"))
+        return frozenset(("dense",))
 
     def _verify_dspark(self, logits_output, sampling_info, candidates, query_start_loc):
         return self._verify_packed_chain(
@@ -1256,7 +1208,6 @@ class FlashInferSamplingBackend(SamplingBackend):
             candidates,
             query_start_loc,
             dspark=True,
-            use_draft_prob=True,
         )
 
     def _verify_packed_chain(
@@ -1267,7 +1218,6 @@ class FlashInferSamplingBackend(SamplingBackend):
         query_start_loc,
         *,
         dspark,
-        use_draft_prob,
     ):
         """Verify candidate chains against packed target-logit rows.
 
@@ -1283,7 +1233,7 @@ class FlashInferSamplingBackend(SamplingBackend):
 
         if logits_output.logits_layout_plan is not None:
             raise ValueError("packed FlashInfer verify does not support DP sampling")
-        if use_draft_prob and sampling_info.draft_probs is None:
+        if sampling_info.draft_probs is None:
             raise ValueError("packed dense RS requires recorded proposal distributions")
         bs, width = candidates.shape
         logits = logits_output.next_token_logits
@@ -1297,74 +1247,41 @@ class FlashInferSamplingBackend(SamplingBackend):
                 torch.arange(bs + 1, device=logits.device, dtype=torch.int64) * width
             )
         coordinates = packed_row_coordinates(query_start_loc, logits.shape[0])
-        requests, columns, _ = coordinates
+        requests, _, _ = coordinates
         row_slots = slots.index_select(0, requests)
         predict = self._predict_buf[: bs * width]
         indices = self._accept_index_buf[: bs * width].view(bs, width)
         lengths = self._accept_length_buf[:bs]
-        if dspark:
-            target_probs = self._dspark_probabilities(logits, row_slots)
-        else:
-            target_probs, _ = self._verify_row_probabilities(logits, row_slots)
-
-        offsets = self._prepare_sampling_offsets(sampling_info)
-        candidates = candidates.to(torch.int32).contiguous()
-        if use_draft_prob:
-            if not dspark:
-                from tokenspeed.runtime.sampling.packed_verify import (
-                    packed_dense_proposal_status,
-                )
-
-                packed_dense_proposal_status(
-                    sampling_info,
-                    candidates,
-                    query_start_loc,
-                    logits.shape[0],
-                    vocab_size=logits.shape[1],
-                    reject_threshold=self.config.spec_reject_draft_prob_threshold,
-                    coordinates=coordinates,
-                )
-            verify_packed_chain(
-                predicts=predict,
-                accept_index=indices,
-                accept_length=lengths,
-                candidates=candidates,
-                target_probs=target_probs,
-                draft_probs=sampling_info.draft_probs,
-                draft_pool_indices=slots,
-                reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
-                query_start_loc=query_start_loc,
-                seeds=self._seed_pool.index_select(0, slots),
-                positions=offsets.index_select(0, slots),
-            )
-        else:
-            # Sampling the target once and accepting iff it matches the draft
-            # has the same law as native target-only acceptance followed by
-            # drawing from the target distribution excluding a rejected token.
-            from tokenspeed_kernel.ops.sampling.packed_verify import (
-                RNG_TAG_TARGET,
-                sample_probs,
+        if not dspark:
+            self._validate_draft_probs(sampling_info.draft_probs, width)
+            from tokenspeed.runtime.sampling.packed_verify import (
+                packed_dense_proposal_status,
             )
 
-            sampled = torch.empty(
-                logits.shape[0], dtype=torch.int32, device=logits.device
-            )
-            sample_probs(
-                probs=target_probs,
-                seeds=self._seed_pool.index_select(0, row_slots),
-                positions=offsets.index_select(0, row_slots) + columns,
-                output=sampled,
-                rng_tag=RNG_TAG_TARGET,
-            )
-            verify_packed_chain_greedy(
-                predict,
-                indices,
-                lengths,
+            packed_dense_proposal_status(
+                sampling_info,
                 candidates,
-                sampled.to(torch.int64),
                 query_start_loc,
+                logits.shape[0],
+                vocab_size=logits.shape[1],
+                reject_threshold=DRAFT_REJECT_THRESHOLD,
+                coordinates=coordinates,
             )
-
+        verify_packed_chain(
+            predicts=predict,
+            accept_index=indices,
+            accept_length=lengths,
+            candidates=candidates.to(torch.int32),
+            target_probs=self._dspark_probabilities(logits, row_slots),
+            draft_probs=sampling_info.draft_probs,
+            draft_pool_indices=slots,
+            reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+            query_start_loc=query_start_loc,
+            seeds=self._seed_pool.index_select(0, slots),
+            positions=self._prepare_sampling_offsets(sampling_info).index_select(
+                0, slots
+            ),
+        )
         if not dspark and global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
             # Match the native bitwise exact-match overlay, including greedy
             # rows with an unavailable q and tied target logits.
@@ -1424,13 +1341,13 @@ class FlashInferSamplingBackend(SamplingBackend):
         # top-k and top-p and renormalized (a row that cuts nothing keeps its
         # softmax values). The unfused cut reads every row, so only the fused
         # one lets greedy rows skip the softmax and the cut.
-        use_fused = self._fused_renorm_supported(logits.shape[1])
+        fused = self._uses_fused_filter(logits)
         probs = softmax(
             logits,
             temperature=temperatures,
-            skip_greedy_top_ks=top_ks if use_fused else None,
+            skip_greedy_top_ks=top_ks if fused else None,
         )
-        if use_fused:
+        if fused:
             probs = fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
         else:
             cut = top_k_renorm_prob(probs, top_ks)

@@ -18,14 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DFlash2's candidate selector retains a replicated target head.
+"""DFlash shares the target head. DFlash2's selector retains a replica.
 
 The selector consumes rank-local full-vocabulary rows. Its head setup gathers
 the target's vocabulary shards once, before cache capacity is profiled.
 
-Only the process group is missing here, so the gather is substituted by
-concatenating the shards a real ``ParallelLMHead`` built; the heads, processor
-and geometry are the real classes.
+The CPU tests use real heads, processor and shard geometry, substituting the
+process group and, for bitwise drafting, the GPU GEMM.
 """
 
 from __future__ import annotations
@@ -114,6 +113,63 @@ def _processor(
     )
 
 
+@pytest.mark.parametrize("added_vocab,winner", [(4, 19), (36, 51)])
+def test_greedy_dflash_uses_planned_logits_and_excludes_padding(
+    monkeypatch, added_vocab, winner
+):
+    from tokenspeed.runtime.layers import logits_processor
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    vocab = 18 + added_vocab
+    head, _ = _target_head(0, 2, vocab_size=vocab, added_vocab=added_vocab)
+    processor = _processor(2, dp_lm_head_tp=True, vocab_size=vocab)
+    monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+
+    # The GPU plan produces the padded shard. Make padding the largest
+    # value and put one real winner in each of the two vocabulary ranges.
+    def project(layer, hidden, bias):
+        logits = hidden.new_zeros((2, layer.weight.shape[0]))
+        logits[:, 18:32] = 100
+        logits[:, 32 + min(32, added_vocab) :] = 100
+        logits[0, 3] = 2
+        if added_vocab == 4:
+            logits[1, 33] = 2
+        return logits
+
+    def exchange(local, group, *, input_split_sizes):
+        peer = torch.full_like(local, 100)
+        if added_vocab == 36:
+            peer[:, 32:36] = 0
+            peer[1, 33] = 2
+        return torch.cat((local, peer), dim=1)
+
+    class _GreedySampler:
+        def propose(self, logits, *, step, out):
+            assert logits.shape == (1, 2, vocab)
+            assert logits.max().item() == 2
+            return out.copy_(logits.argmax(dim=-1).T)
+
+    monkeypatch.setattr(head.quant_method, "apply", project)
+    monkeypatch.setattr(
+        logits_processor, "token_all_gather", lambda x, group, counts: x
+    )
+    monkeypatch.setattr(logits_processor, "all_to_all_transpose", exchange)
+    drafter = dflash_drafter.DFlash.__new__(dflash_drafter.DFlash)
+    drafter.lm_head = head
+    drafter.logits_processor = processor
+    drafter._configure_target_head()
+    drafter.spec_num_tokens = 2
+    drafter.draft_sampler = _GreedySampler()
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    tokens = drafter._sample_native_block(
+        torch.zeros(2, 2, _HIDDEN),
+        ids,
+        torch.empty_like(ids),
+        base_ctx=SimpleNamespace(global_bs=[2, 0]),
+    )
+    assert tokens[:, 1].tolist() == [3, winner]
+
+
 class _DraftModel(torch.nn.Module):
     """Stands in for the loaded draft network: the method reads its config
     only, and a draft checkpoint's vocabulary may differ from the target's."""
@@ -185,7 +241,7 @@ def test_a_vocab_sharded_head_without_attention_dp_is_left_alone(
 ) -> None:
     """A head sharded over ranks that hold the SAME rows needs no replication:
     the target's forward and the drafter enter that group alike, so the
-    drafter's own all-gather argmax completes."""
+    draft can gather the logits in the same group."""
     head, _ = _target_head(0, _TP)
     processor = _processor(_TP, dp_lm_head_tp=False)
     drafter = _drafter(head, processor)
@@ -214,9 +270,7 @@ def test_the_draft_head_holds_the_whole_vocabulary(gather_shards) -> None:
 
 
 def test_the_draft_processor_needs_no_collective(gather_shards) -> None:
-    """One rank: ``tp_size == 1`` is what makes the draft's argmax local --
-    it takes the early return in ``_greedy_argmax_vocab_parallel`` and
-    disables the sharded argmax probe (``not 2 <= 1``)."""
+    """The replicated head provides all candidate scores on one rank."""
     heads = [_target_head(rank, _TP) for rank in range(_TP)]
     gather_shards["shards"] = [head.weight.detach() for head, _ in heads]
     target_processor = _processor(_TP, dp_lm_head_tp=True)

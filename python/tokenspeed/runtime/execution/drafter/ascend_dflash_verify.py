@@ -140,14 +140,15 @@ class DFlashAdaptiveVerify:
         self.controller = controller
         self.provider = provider
 
-    def validate(self, *, speculative, sampler_kinds, proposal_kind, participants):
+    def validate(self, *, sampler_kinds, proposal_kind, participants):
         if not all(participants):
             raise ValueError(
                 "adaptive DFlash requires packed verification support from its participants"
             )
-        kind = proposal_kind if speculative else "target_only"
-        if kind not in sampler_kinds:
-            raise ValueError(f"sampler does not support packed {kind} verification")
+        if proposal_kind not in sampler_kinds:
+            raise ValueError(
+                f"sampler does not support packed {proposal_kind} verification"
+            )
 
     def select_layout(
         self,
@@ -174,8 +175,7 @@ class DFlashAdaptiveVerify:
         return layout
 
     def global_graph_batch(self, ctx, graph_bs):
-        check = getattr(self.provider, "global_graph_batch", None)
-        return bool(check is not None and check(ctx, graph_bs))
+        return self.provider.global_graph_batch(ctx, graph_bs)
 
 
 @dataclass
@@ -466,23 +466,18 @@ class DefaultDFlashVerifyProvider:
             torch.distributed.broadcast(tensor, src=self.tp_leader, group=self.tp_group)
 
     def prepare_step(self, states, buffers, pools, *, bs, layout):
-        slots = buffers.req_pool_indices_buf[:bs]
+        slots = buffers.verify_slots(buffers.req_pool_indices_buf[:bs])
         tokens = buffers.input_ids_buf[: bs * self.width].view(bs, self.width)[:, 1:]
         greedy = (pools.top_k[slots] == 1) | (pools.temperature[slots] <= 0)
         maxima, selected, excluded, valid = proposal_statistics(
             states, slots, tokens, width=self.width
         )
-        # Compact records describe the greedy head's softmax confidence,
-        # independently of the target sampler's greedy/sampling setting.
-        has_q = valid.all(1)
-        if getattr(states, "draft_confidence", None) is None:
-            has_q = has_q & ~greedy
-        # write_decode_input_ids already consumed candidates_ready; its
-        # force-single-token snapshot is the authoritative guard this round.
-        can_observe = has_q & buffers.active_request_mask_buf[:bs]
-        force = getattr(buffers, "force_single_token_verify_buf", None)
-        if force is not None:
-            can_observe = can_observe & ~force[:bs]
+        eligible = (
+            ~greedy
+            & buffers.active_request_mask_buf[:bs]
+            & ~buffers.force_single_token_verify_buf[:bs]
+        )
+        can_observe = eligible[:, None] & valid.int().cumprod(1).bool()
         feature, surprise = proposal_features(maxima, selected, excluded, can_observe)
         # Replicated TP observations and features must fit the same model.
         self.broadcast(feature)
@@ -1028,6 +1023,8 @@ class DefaultDFlashVerifyProvider:
                     ib.input_lengths_buf[:bs],
                     ib.req_pool_indices_buf[:bs],
                     ib.state_write_req_pool_indices_buf[:bs],
+                    ib.invalid_drafts_buf[:bs],
+                    ib.force_single_token_verify_buf[:bs],
                     ib.seq_lens_buf[:bs],
                     ib.input_start_offsets_buf[: bs + 1],
                 ]
@@ -1044,6 +1041,8 @@ class DefaultDFlashVerifyProvider:
                             bs, device=self.device, dtype=ib.req_pool_indices_buf.dtype
                         )
                         ib.req_pool_indices_buf[:bs].copy_(slots)
+                        ib.invalid_drafts_buf[:bs].zero_()
+                        ib.force_single_token_verify_buf[:bs].zero_()
                         ib.state_write_req_pool_indices_buf[:bs].copy_(slots)
                         for capacity, graph in graphs.items():
 
@@ -1100,7 +1099,7 @@ class DefaultDFlashVerifyProvider:
                                 states.reset_draft_probs(slots)
                                 ib.active_request_mask_buf[:bs].fill_(True)
                                 if states.draft_probs is not None:
-                                    states.draft_probs[slots] = (
+                                    states.draft_probs[slots, :-1] = (
                                         1.0 / states.draft_probs.shape[-1]
                                     )
                                 if states.future_draft_q is not None:
@@ -1112,6 +1111,13 @@ class DefaultDFlashVerifyProvider:
                                         bs, self.width
                                     )[:, 1:] = 0
 
+                                states.record_draft_samples(
+                                    slots,
+                                    ib.input_ids_buf[: bs * self.width].view(
+                                        bs, self.width
+                                    )[:, 1:],
+                                    step=0,
+                                )
                                 states.valid_cache_lengths[:bs].fill_(
                                     measured_context - self.width
                                 )

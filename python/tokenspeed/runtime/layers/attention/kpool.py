@@ -38,8 +38,10 @@ from tokenspeed_kernel.ops.attention.kpool import (
     kpool_prefill_tail_write,
     kpool_prefill_write,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather_single
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
@@ -301,19 +303,6 @@ def select_kpool_prefill_pools(
         gathered.transpose(0, 1)
     )
     return pool_ids[:capacity]
-
-
-@dataclass(frozen=True)
-class KPoolPrefillTopK:
-    """KPool selection output consumed by the generic DSA prefill path."""
-
-    workspace_indices: torch.Tensor
-    topk_lens: torch.Tensor
-    page_table: torch.Tensor
-    seq_lens: torch.Tensor
-    kv_seq_lens: torch.Tensor
-    max_seq_len: int
-    kv_workspace_slots: torch.Tensor
 
 
 def dsa_prefill_host_lengths(metadata: Any, num_extends: int) -> tuple[int, int]:
@@ -587,6 +576,31 @@ def build_kpool_prefill_plan(
     )
 
 
+def _warm_prefill_tail_write(
+    key: torch.Tensor,
+    gate: torch.Tensor,
+    tail_k: torch.Tensor,
+    tail_gate: torch.Tensor,
+    pool_size: int,
+) -> None:
+    """Compile the prefill tail write over one inactive row, which writes
+    nothing: no live count and a negative destination slot. Its metadata
+    take the dtypes of a ``KPoolWritePlan``'s tail arrays."""
+    device = key.device
+    zeros = torch.zeros(1, dtype=torch.int64, device=device)
+    kpool_prefill_tail_write(
+        key,
+        gate,
+        tail_k,
+        tail_gate,
+        zeros,
+        torch.full((1,), -1, dtype=torch.int64, device=device),
+        zeros,
+        torch.zeros(1, dtype=torch.int32, device=device),
+        pool_size=pool_size,
+    )
+
+
 class KPoolRuntime:
     """Own KPool-derived state and operations for a DSA backend.
 
@@ -735,6 +749,9 @@ class KPoolRuntime:
                 plan.tail_write_counts,
                 pool_size=self.pool_size,
             )
+        elif is_warming_up():
+            # The startup's extends fill whole pools and leave no tail.
+            _warm_prefill_tail_write(key, gate, tail_k, tail_gate, self.pool_size)
 
     def write_decode(
         self,
@@ -857,16 +874,12 @@ class KPoolRuntime:
         backend: Any,
         layer_id: int,
         num_prefill_tokens: int,
-    ) -> KPoolPrefillTopK | None:
+    ) -> DsaPrefillTopK | None:
         """Select causal prefill history and return the generic DSA inputs."""
-        metadata = backend.chunked_prefill_metadata
-        prefix_lens = metadata.extend_prefix_lens[: ctx.num_extends].to(torch.int32)
-        extend_lens = metadata.extend_seq_lens[: ctx.num_extends].to(torch.int32)
-        seq_lens = prefix_lens + extend_lens
-        if seq_lens.numel() == 0:
+        if ctx.num_extends == 0:
             return None
         host_token_count, max_seq_len = dsa_prefill_host_lengths(
-            metadata, ctx.num_extends
+            backend.chunked_prefill_metadata, ctx.num_extends
         )
         if host_token_count != num_prefill_tokens:
             raise RuntimeError(
@@ -910,7 +923,7 @@ class KPoolRuntime:
             * 1024
             * 1024,
         )
-        selected_indices, selected_lens = kpool_expand_pools(
+        topk_slots, topk_lens = kpool_expand_pools(
             pool_ids,
             shared_plan.causal_lens,
             shared_plan.req_ids,
@@ -921,19 +934,9 @@ class KPoolRuntime:
             out=None,
             lens_out=None,
         )
-        workspace_indices = torch.arange(
-            selected_indices.numel(),
-            dtype=torch.int32,
-            device=selected_indices.device,
-        ).view_as(selected_indices)
-        workspace_indices.masked_fill_(selected_indices < 0, -1)
-
-        return KPoolPrefillTopK(
-            workspace_indices=workspace_indices,
-            topk_lens=selected_lens,
-            page_table=history_table,
-            seq_lens=seq_lens,
+        return DsaPrefillTopK(
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
             kv_seq_lens=shared_plan.causal_lens,
             max_seq_len=max_seq_len,
-            kv_workspace_slots=selected_indices.reshape(-1).contiguous(),
         )

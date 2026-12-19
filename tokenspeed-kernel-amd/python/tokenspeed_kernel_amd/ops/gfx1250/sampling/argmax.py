@@ -56,9 +56,7 @@ def _normalize_argmax_sentinel(value, index):
 
 
 @gluon.constexpr_function
-def _argmax_layout(
-    BLOCK: gl.constexpr, NUM_WARPS: gl.constexpr, LOAD_ELEMS: gl.constexpr
-):
+def _argmax_layout(NUM_WARPS: gl.constexpr, LOAD_ELEMS: gl.constexpr):
     return gl.BlockedLayout([LOAD_ELEMS], [32], [NUM_WARPS], [0])
 
 
@@ -87,7 +85,7 @@ def gluon_argmax_gfx1250(
             logits, row, 0, stride_m, N, BLOCK, BLOCK, LOAD_ELEMS
         )
     else:
-        layout: gl.constexpr = _argmax_layout(BLOCK, gl.num_warps(), LOAD_ELEMS)
+        layout: gl.constexpr = _argmax_layout(gl.num_warps(), LOAD_ELEMS)
         shared_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
         buffers = gl.allocate_shared_memory(
             logits.dtype.element_ty, [2, BLOCK], shared_layout
@@ -144,7 +142,7 @@ def _argmax_tile(
     BLOCK: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
 ):
-    offs = gl.arange(0, BLOCK, layout=_argmax_layout(BLOCK, gl.num_warps(), LOAD_ELEMS))
+    offs = gl.arange(0, BLOCK, layout=_argmax_layout(gl.num_warps(), LOAD_ELEMS))
     cols = start + offs
     mask = (offs < CHUNK_SIZE) & (cols < N)
     vals = cdna5.buffer_load(
@@ -188,9 +186,7 @@ def gluon_argmax_split_gfx1250(
     # acquires all partials and resets the counter for the next invocation.
     old = gl.atomic_add(counters + row, 1, sem="acq_rel", scope="gpu")
     if old == NUM_SPLITS - 1:
-        offs = gl.arange(
-            0, REDUCE_BLOCK, layout=_argmax_layout(REDUCE_BLOCK, gl.num_warps(), 1)
-        )
+        offs = gl.arange(0, REDUCE_BLOCK, layout=_argmax_layout(gl.num_warps(), 1))
         base = row * NUM_SPLITS + offs
         mask = offs < NUM_SPLITS
         vals = gl.load(

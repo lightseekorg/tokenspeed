@@ -10,8 +10,19 @@ Enabling `--enable-adaptive-verify` on Ascend also requires a target model
 and target attention backend (in-tree or registered through
 `tokenspeed.runtime.plugins`) that declare `supports_packed_verify = True`.
 Current in-tree Ascend attention backends keep `supports_packed_verify = False`
-and fail fast in `DFlash.bind_sampling_backend` until a packed-capable target
+and fail fast in `DFlash.bind_target_verify_backend` until a packed-capable target
 attention backend is selected.
+
+The built-in `ascend_full` verifier rejects multi-token chains. A registered
+override must implement fixed-width rejection and declare
+`supports_dense_chain_verify = True` before a chain can be admitted. Native
+tiers still run during adaptive serving. The packed path reads FP32
+`draft_probs[slot, step]` with the original request slots and the shared
+`DRAFT_REJECT_THRESHOLD`. Greedy draws require one-hot rows. Producers record
+the sampled IDs at the write slots before publishing the draft window.
+The final prefill chunk transfers anchor, candidate IDs and full proposal
+rows to Decode. Calibration reads these same distributions. A confidence
+summary alone cannot establish the proposal law.
 
 | Global graph batch per rank | Physical target capacities |
 | --- | --- |

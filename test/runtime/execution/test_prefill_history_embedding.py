@@ -210,7 +210,6 @@ def _config():
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=32,
         enable_adaptive_verify=False,
-        enable_speculative_sampling=False,
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,

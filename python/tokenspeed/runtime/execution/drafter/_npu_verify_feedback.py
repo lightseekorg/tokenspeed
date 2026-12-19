@@ -36,11 +36,11 @@ class NpuVerifyFeedback:
             self.graphs = {}
             # Keep every Tensor, including optional telemetry counters. Capture
             # runs the same method, so restore its exact live state afterwards.
-            saved = {
-                name: value.clone()
-                for name, value in vars(online).items()
+            saved = [
+                (value, value.clone())
+                for value in vars(online).values()
                 if isinstance(value, torch.Tensor)
-            }
+            ]
             try:
                 for bs in range(max_bs + 1):
 
@@ -58,8 +58,8 @@ class NpuVerifyFeedback:
                     self.graphs[bs] = graph
             finally:
                 torch.npu.synchronize(device)
-                for name, value in saved.items():
-                    getattr(online, name).copy_(value)
+                for tensor, value in saved:
+                    tensor.copy_(value)
                 torch.npu.synchronize(device)
 
     def observe(self, accepted, ended, lengths=None):

@@ -197,7 +197,11 @@ class GdnAttnBackend(CapacityPrefillBackend):
             "output_only": self.replay_ssm
             and not (
                 self.draft_tree
-                and gdn_tree_verify_needs_node_states(self.speculative_num_draft_tokens)
+                and gdn_tree_verify_needs_node_states(
+                    self.speculative_num_draft_tokens,
+                    state_dtype=ssm_dtype,
+                    q_dtype=self.dtype,
+                )
             ),
         }
 

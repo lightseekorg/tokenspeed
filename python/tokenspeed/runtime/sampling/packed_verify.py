@@ -23,17 +23,15 @@
 import torch
 
 
-def packed_verify_kind(*, speculative, dense_q, sparse_q, dp_sampling, grammar):
+def packed_verify_kind(*, dense_q, sparse_q, dp_sampling, grammar):
     """Resolve one proposal law before dispatch; never reinterpret RS as TO."""
     if dp_sampling or grammar:
         raise ValueError("packed verification does not support DP sampling or grammar")
     if dense_q and sparse_q:
         raise ValueError("packed verification requires an unambiguous proposal law")
-    if speculative and not (dense_q or sparse_q):
+    if not (dense_q or sparse_q):
         raise ValueError("packed RS requires recorded proposal distributions")
-    if not speculative and (dense_q or sparse_q):
-        raise ValueError("recorded q requires speculative sampling")
-    return "dense" if dense_q else "sparse" if sparse_q else "target_only"
+    return "dense" if dense_q else "sparse"
 
 
 def packed_row_coordinates(indptr, capacity, *, owners=None):
@@ -115,7 +113,7 @@ def validate_sparse_proposals(
     laws, ids = q.q[slots, safe_record], q.q_ids[slots, safe_record]
     safe_lane = lane.clamp(0, laws.shape[1] - 1)[:, None]
     valid = (
-        (record >= 0)
+        (record == columns)
         & (record < q.q.shape[1])
         & (lane >= 0)
         & (lane < laws.shape[1])
@@ -125,6 +123,7 @@ def validate_sparse_proposals(
         & (ids.gather(1, safe_lane).squeeze(1) == candidates[owners, nodes])
         & (laws.gather(1, safe_lane).squeeze(1) > 0)
     )
+    # Unwritten rows (including the isolation slot) use the native -1 sentinel.
     torch._assert_async(
         (~proposal | (record == -1) | valid).all(), "invalid sparse q record"
     )
@@ -142,7 +141,6 @@ def verify_packed_rows(self, logits_output, info, candidates, indptr, *, tree):
     from tokenspeed.runtime.sampling.utils import gather_packed_token_logprobs
 
     kind = packed_verify_kind(
-        speculative=self.config.enable_speculative_sampling,
         dense_q=info.draft_probs is not None,
         sparse_q=info.draft_q is not None,
         dp_sampling=logits_output.logits_layout_plan is not None,
@@ -190,7 +188,6 @@ def verify_packed_rows(self, logits_output, info, candidates, indptr, *, tree):
         )
         row_accept, row_token = self._verify_packed_rows_with_draft_q(
             logits,
-            None,
             self._req_pool_indices_for_kernels(slots, bs),
             offsets,
             candidates,
@@ -201,33 +198,6 @@ def verify_packed_rows(self, logits_output, info, candidates, indptr, *, tree):
         packed_chain_from_row_decisions(
             row_token,
             row_accept,
-            candidates,
-            indptr,
-            predict,
-            indices,
-            lengths,
-        )
-    elif kind == "target_only":
-        # The native sampler accepts a one-row request table. Map the packed
-        # rows to their original pool parameters and position-keyed RNG.
-        pools = (
-            self._temperature_pool[row_slots],
-            self._top_k_pool[row_slots],
-            self._top_p_pool[row_slots],
-            self._seed_pool[row_slots],
-        )
-        row_token = self._sample_verify_targets(
-            logits,
-            None,
-            torch.arange(logits.shape[0], dtype=torch.int32, device=logits.device),
-            pools,
-            offsets[row_slots] + columns,
-            logits.shape[0],
-            1,
-        )
-        packed_chain_from_row_decisions(
-            row_token,
-            None,
             candidates,
             indptr,
             predict,

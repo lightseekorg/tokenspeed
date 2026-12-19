@@ -145,9 +145,8 @@ def test_csr_acceptance_stops_at_request_boundaries():
         candidates,
         torch.tensor([0, 2, 3, 3]),
         torch.full((3, 8), 0.5),
-        recorded=None,
-        threshold_single=1.0,
-        threshold_acc=1.0,
+        draft_probs=torch.full((4, 8, 2), 0.5),
+        draft_pool_indices=torch.tensor([3, 1, 2]),
     )
     assert count.tolist() == [1, 0, 0]
     assert torch.equal(residual[:2], probs[[1, 2]])
@@ -178,59 +177,23 @@ def test_gpu_prefix_lengths_keeps_argsort_and_matches_ascend_without_force():
     assert int(forced_q.sum()) == 16
 
 
-def test_off_sample_block_preserves_legacy_subclass_greedy_head_signature():
-    from tokenspeed.runtime.execution.drafter.dflash import DFlash
-
-    class LegacySubclass(DFlash):
-        def __init__(self):
-            self.draft_sampler = None
-            self.hidden_size = 4
-            self._pending_confidence_out = None
-            self.calls = []
-
-        # Mirrors downstream subclasses that do not accept confidence_out.
-        def _greedy_sample_from_vocab_parallel_head(
-            self, hidden_states, out=None, *, base_logits=None
-        ):
-            self.calls.append((tuple(hidden_states.shape), base_logits))
-            if out is not None:
-                out.fill_(5)
-            return out
-
-    sub = LegacySubclass()
-    draft_hidden = torch.zeros((2, 8, 4))
-    block_ids = torch.full((2, 8), 3, dtype=torch.int32)
-    next_tokens = torch.zeros((2, 8), dtype=torch.int32)
-    result = sub._sample_block(draft_hidden, block_ids, next_tokens)
-    assert sub.calls == [((14, 4), None)]
-    assert result[:, 0].tolist() == [3, 3]
-    assert (result[:, 1:] == 5).all()
-
-    class ConfidenceAwareSubclass(DFlash):
-        def __init__(self):
-            self.draft_sampler = None
-            self.hidden_size = 4
-            self._pending_confidence_out = None
-            self.seen_conf = None
-
-        def _greedy_sample_from_vocab_parallel_head(
-            self, hidden_states, out=None, *, base_logits=None, confidence_out=None
-        ):
-            self.seen_conf = confidence_out
-            if out is not None:
-                out.fill_(6)
-            return out
-
-    conf = torch.zeros((2, 7, 3))
-    aware = ConfidenceAwareSubclass()
-    aware._sample_block_with_confidence(
-        draft_hidden, block_ids, next_tokens, confidence_out=conf
+def test_packed_rejection_reads_original_slot_and_skips_unavailable_proposals():
+    probs = torch.tensor([[0.6, 0.4], [0.0, 1.0], [0.6, 0.4], [0.0, 1.0]])
+    q = torch.full((4, 2, 2), 3.0)
+    q[3, 0] = torch.tensor([0.1, 0.9])
+    count, residual = packed_acceptance(
+        probs,
+        torch.tensor([[0, 1], [0, 1]]),
+        torch.tensor([0, 2, 4]),
+        torch.full((2, 2), 0.5),
+        draft_probs=q,
+        draft_pool_indices=torch.tensor([3, 1]),
     )
-    assert aware.seen_conf is conf
-    assert aware._pending_confidence_out is None
+    assert count.tolist() == [0, 0]
+    torch.testing.assert_close(residual, torch.tensor([[0.5, 0.0], [0.6, 0.4]]))
 
 
-def test_bind_sampling_backend_rejects_unpacked_target_attention():
+def test_bind_target_verify_backend_rejects_unpacked_target_attention():
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.sampling.backends.ascend_full import (
@@ -247,7 +210,7 @@ def test_bind_sampling_backend_rejects_unpacked_target_attention():
     with pytest.raises(
         ValueError, match="target attention does not support packed verification"
     ):
-        drafter.bind_sampling_backend(sampler)
+        drafter.bind_target_verify_backend(drafter._adaptive_target_backend, sampler)
 
 
 def test_feedback_graph_env_uses_neutral_name():
@@ -273,7 +236,6 @@ def test_ascend_full_capture_variants_gate_packed_full_behind_diag_env(monkeypat
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=2,
@@ -343,10 +305,13 @@ def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix
     monkeypatch.setattr(
         AscendFullSamplingBackend, "maybe_broadcast", agree_on_another_rank
     )
-    backend = AscendFullSamplingBackend(
+
+    class DenseChainBackend(AscendFullSamplingBackend):
+        supports_dense_chain_verify = True
+
+    backend = DenseChainBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=batch,
@@ -371,12 +336,14 @@ def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix
     logits[3, 10] = 20.0
     logits[4, 11] = 20.0
     logits_output = LogitsProcessorOutput(next_token_logits=logits)
-    sampling_info = SamplingBatchInfo(
-        req_pool_indices=torch.tensor([1, 2], dtype=torch.int64, device="npu")
-    )
+
     candidates = torch.tensor(
         [[0, 5, 6, 7], [0, 12, 13, 14]], dtype=torch.int32, device="npu"
     )
+    slots = torch.tensor([1, 2], dtype=torch.int64, device="npu")
+    q = torch.zeros((batch + 1, width, vocab), device="npu")
+    q[slots, :-1] = torch.nn.functional.one_hot(candidates[:, 1:].long(), vocab).float()
+    sampling_info = SamplingBatchInfo(req_pool_indices=slots, draft_probs=q)
     query_start_loc = torch.tensor([0, 3, 5], dtype=torch.int64, device="npu")
 
     pred, lengths = backend.verify(
@@ -535,3 +502,64 @@ def test_sink_positions_uses_cloned_adaptive_verify_positions_surviving_context_
     assert torch.equal(ib.positions_buf, orig_positions)
     assert torch.equal(d._sink_positions, expected_packed_pos)
     assert not torch.equal(d._sink_positions, ib.positions_buf[:extent])
+
+
+def test_ascend_admission_requires_a_registered_dense_chain_verifier(monkeypatch):
+    from tokenspeed.runtime.sampling import registry
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    class DenseChainBackend(AscendFullSamplingBackend):
+        supports_dense_chain_verify = True
+
+    def launch():
+        return ServerArgs(
+            model="x",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            speculative_num_draft_tokens=8,
+            sampling_backend="ascend_full",
+            enable_adaptive_verify=True,
+            disable_prefill_graph=True,
+        )
+
+    monkeypatch.setitem(
+        registry._BACKEND_REGISTRY, "ascend_full", AscendFullSamplingBackend
+    )
+    with pytest.raises(ValueError, match="draft probabilities"):
+        launch()
+    monkeypatch.setitem(registry._BACKEND_REGISTRY, "ascend_full", DenseChainBackend)
+    assert launch().enable_adaptive_verify
+
+
+def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+    from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
+
+    states = RuntimeStates(3, 2, 2, 8, "cpu")
+    states.init_draft_probs(spec_num_tokens=8, reject_threshold=DRAFT_REJECT_THRESHOLD)
+    states.draft_probs[1:, :-1] = torch.tensor([0.75, 0.25])
+    buffers = InputBuffers(2, 16, 3, "cpu")
+    buffers.req_pool_indices_buf[:2] = torch.tensor([3, 1])
+    buffers.active_request_mask_buf.fill_(True)
+    buffers.input_ids_buf.zero_()
+    pools = SpeculativeSamplingPools(
+        torch.ones(4),
+        torch.full((4,), 2, dtype=torch.int32),
+        torch.ones(4),
+        torch.zeros(4, dtype=torch.int64),
+    )
+    provider.prepare_step(states, buffers, pools, bs=2, layout=None)
+    initial = provider.online.pred_a[:2].clone()
+    assert (initial < 1).all()
+    states.draft_probs[3, 2] = torch.tensor([1.0, 0.0])
+    buffers.isolate_invalid_drafts(torch.tensor([False, True]), 0)
+    provider.prepare_step(states, buffers, pools, bs=2, layout=None)
+    torch.testing.assert_close(provider.online.pred_a[0, :2], initial[0, :2])
+    assert (provider.online.pred_a[0, 2:] == 1).all()
+    assert (provider.online.pred_a[1] == 1).all()
+    assert provider.online.feedback_logits(2).isnan().all()

@@ -187,6 +187,9 @@ def test_graph_replay_uses_current_distribution(monkeypatch):
         active_request_mask_buf: torch.Tensor
         seq_lens_buf: torch.Tensor
 
+        def verify_slots(self, slots):
+            return slots
+
     q = torch.full((4, 4, 2), 0.5, device="cuda")
     active = torch.tensor([True, True, False, False], device="cuda")
     states = States(q)
@@ -441,3 +444,55 @@ def test_host_controller_and_device_state_have_independent_lifetimes():
     finally:
         if enabled:
             gc.enable()
+
+
+def test_missing_proposal_law_emits_nan_feedback_and_preserves_prefix_priority():
+    model = OnlineVerifyCalibration(2, 4, "cpu")
+    # Row 0 has a valid low-confidence proposal; row 1 lacks a proposal law.
+    feature = torch.tensor([[-4.0, -4.0, -4.0], [0.62, 0.62, 0.62]])
+    surprise = torch.zeros_like(feature)
+    has_q = torch.tensor([True, False])
+    pred = model.predict(feature, surprise, has_q)
+    torch.testing.assert_close(pred[0], model.logits[0].sigmoid())
+    assert pred[1].tolist() == pytest.approx([1.0, 1.0, 1.0])
+    fb = model.feedback_logits(2)
+    torch.testing.assert_close(fb[0], model.logits[0])
+    assert torch.isnan(fb[1]).all()
+    # If a packed graph replays after a row loses its proposal law mid-round,
+    # prefix allocation must not starve that row behind a low-confidence peer.
+    qlens = prefix_lengths(pred, torch.tensor([True, True]), 5)
+    assert qlens.tolist() == [1, 4]
+    # Observations ignore has_q=False rows; all-False never updates parameters.
+    before = model.params.clone()
+    model.predict(feature, surprise, torch.tensor([False, False]))
+    assert torch.isnan(model.feedback_logits(2)).all()
+    for _ in range(40):
+        model.observe_step(
+            torch.tensor([4, 4]),
+            torch.tensor([False, False]),
+            torch.tensor([4, 4]),
+        )
+    assert model.steps_since_refit == 0
+    torch.testing.assert_close(model.params, before)
+
+
+def test_per_position_causal_validity_keeps_earlier_features_and_scores_unchanged():
+    maximum = torch.tensor([[0.6, 1.0, 0.7], [0.9, 0.9, 0.9]])
+    selected = torch.tensor([[0.4, 1.0, 0.7], [0.9, 0.9, 0.9]])
+    excluded = torch.tensor([[0.4, 0.0, 0.3], [0.1, 0.1, 0.1]])
+    pos_valid = torch.tensor([[True, False, False], [True, True, True]])
+    f, e = proposal_features(maximum, selected, excluded, pos_valid)
+    assert f[0, 0].item() == pytest.approx(math.log(0.6 / 0.4))
+    assert f[0, 1:].tolist() == pytest.approx([0.62, 0.62])
+    assert e[0, 0].item() == 0.0
+    assert e[0, 1].item() == pytest.approx(math.log(0.6 / 0.4))
+    assert e[0, 2].item() == 0.0
+
+    model = OnlineVerifyCalibration(2, 4, "cpu")
+    pred = model.predict(f, e, pos_valid)
+    torch.testing.assert_close(pred[0, 0], model.logits[0, 0].sigmoid())
+    assert pred[0, 1:].tolist() == pytest.approx([1.0, 1.0])
+    torch.testing.assert_close(pred[1], model.logits[1].sigmoid())
+    assert model.has_q[:2].tolist() == [False, True]
+    assert torch.isnan(model.feedback_logits(2)[0]).all()
+    torch.testing.assert_close(model.feedback_logits(2)[1], model.logits[1])

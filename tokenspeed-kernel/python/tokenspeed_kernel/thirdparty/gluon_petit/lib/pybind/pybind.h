@@ -14,12 +14,14 @@ namespace causalflow::petit::pybind {
 // it and any derived tensor views must not outlive the heap.
 class VmmSymmetricHeap {
   public:
+    // Byte sizes and offsets from the heap base; a rank slot alone can pass
+    // 4 GiB, so every field is 64-bit.
     struct Layout {
-        std::uint32_t barrier_record_bytes;
-        std::uint32_t rank_sym_buffer_base;
-        std::uint32_t rank_slot_bytes;
-        std::uint32_t local_offset;
-        std::uint32_t local_bytes;
+        std::uint64_t barrier_record_bytes;
+        std::uint64_t rank_sym_buffer_base;
+        std::uint64_t rank_slot_bytes;
+        std::uint64_t local_offset;
+        std::uint64_t local_bytes;
     };
 
     explicit VmmSymmetricHeap(int world_size);

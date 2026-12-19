@@ -22,30 +22,24 @@
 
 import functools
 import logging
-from pathlib import Path
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import (
+    load_prebuilt_library,
+    prebuilt_library_path,
+)
 
 logger = logging.getLogger(__name__)
 
 
 @functools.cache
 def _load_routing_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "routing"
-    so_path = objs_dir / "routing.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel routing library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("routing")
 
 
 def routing_available() -> bool:
-    so_path = Path(__file__).parent / "objs" / "routing" / "routing.so"
+    so_path = prebuilt_library_path("routing")
     if not so_path.exists():
         return False
     try:

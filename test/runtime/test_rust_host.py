@@ -34,6 +34,7 @@ import sys
 import textwrap
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -341,6 +342,7 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         draft_expert_rebalance=None,
         requires_forward_coordination=False,
         spec_num_steps=0,
+        require_remote_draft_probs=False,
         replay_retirement_enabled=False,
         cache_state_group_ids=(),
         uses_eager_grammar=False,
@@ -855,6 +857,85 @@ def test_spawned_host_inherits_start_context_environment(
         proc.join(timeout=10)
 
 
+@pytest.mark.parametrize(
+    "role,mib,global_mode,per_size,env,set_default",
+    [
+        ("decode", 512, "always [madvise] never", "[inherit]", {}, True),
+        ("prefill", 512, "[never]", "[always]", {}, True),
+        ("null", 512, "[madvise]", "[inherit]", {}, True),
+        ("encode", 512, "[always]", "[inherit]", {}, True),
+        ("decode", 1024, "[never]", "[madvise]", {}, True),
+        ("decode", 512, "[always]", None, {}, True),
+        ("decode", 512, "[always]", "always inherit madvise [never]", {}, False),
+        ("decode", 512, "[never]", "[inherit]", {}, False),
+        ("decode", 512, "[never]", None, {}, False),
+        ("decode", 2, "[always]", "[inherit]", {}, False),
+        ("decode", None, "[always]", None, {}, False),
+        ("decode", 512, None, "[inherit]", {}, False),
+        ("decode", 512, "[always]", "unreadable policy", {}, False),
+        ("decode", 512, "[always]", None, {"MIMALLOC_ALLOW_THP": "1"}, False),
+        ("prefill", 512, "[always]", None, {"mimalloc_allow_thp": "2"}, False),
+    ],
+)
+def test_host_thp_policy(
+    tmp_path, monkeypatch, role, mib, global_mode, per_size, env, set_default
+):
+    """Verify the host launcher's transparent huge page (THP) allocator default.
+
+    Covers per-size and global THP policy precedence, malformed or missing
+    sysfs data, rank roles, and explicit environment overrides.
+    """
+
+    def parent_options():
+        """Return parent THP allocator overrides, matched case-insensitively."""
+        return {
+            k: v for k, v in os.environ.items() if k.upper() == "MIMALLOC_ALLOW_THP"
+        }
+
+    for key in parent_options():
+        monkeypatch.delenv(key)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    monkeypatch.setattr("tokenspeed.runtime.engine.rust_host._THP_ROOT", tmp_path)
+    if mib is not None:
+        (tmp_path / "hpage_pmd_size").write_text(f"{mib << 20}\n")
+    if global_mode is not None:
+        (tmp_path / "enabled").write_text(global_mode)
+    if per_size is not None:
+        directory = tmp_path / f"hugepages-{mib * 1024}kB"
+        directory.mkdir()
+        (directory / "enabled").write_text(per_size)
+
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        connection.recv_bytes()
+        thp = {k: v for k, v in os.environ.items() if k.upper() == "MIMALLOC_ALLOW_THP"}
+        connection.send({"status": "ready", "thp": thp})
+        time.sleep(600)
+        """,
+    )
+    args = ServerArgs(
+        model="x",
+        disaggregation_mode=role,
+        disaggregation_transfer_backend="mooncake",
+    )
+    args.mapping.rank = 0
+    proc, reader = start_rust_host(
+        binary, args, PortArgs.init_new(args), nullcontext(), None, False
+    )
+    try:
+        (ready,) = receive_ready_messages([reader], [proc])
+        assert ready["thp"] == ({"MIMALLOC_ALLOW_THP": "0"} if set_default else env)
+        assert parent_options() == env
+    finally:
+        reader.close()
+        proc.terminate()
+        proc.join(timeout=10)
+
+
 def test_a_host_that_dies_before_ready_fails_the_launch(tmp_path):
     binary = _fake_host(tmp_path, "connection.recv()\nsys.exit(3)\n")
     proc, reader = start_rust_host(binary, *_rank_args(0), nullcontext(), None, False)
@@ -1256,17 +1337,7 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     completed = plane.complete(pending)
     assert completed[2].tolist() == [-0.5]
     # The stand-in executor reports no request ends.
-    assert completed[:2] + completed[3:] == (
-        [100],
-        [1],
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    assert completed[:2] + completed[3:] == ([100], [1]) + (None,) * 8
     ((rids, sampling_params, stop_criteria),) = executor.forwards
     assert rids == ["r1"]
     assert sampling_params == [params]
@@ -1296,13 +1367,7 @@ class _RecordingEpd:
         self.rebuilt.extend(requests)
 
 
-def test_epd_publish_and_rebuild_forward_each_requests_items():
-    executor = _CpuExecutor(output_token_cumulative_probs=None)
-    epd = _RecordingEpd()
-    plane = _data_plane(
-        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
-        epd_publisher=epd,
-    )
+def _admit_epd_request(plane: HostDataPlane) -> None:
     items = [
         MultimodalDataItem(modality=Modality.IMAGE, offsets=[(0, 1)]),
         MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 3)]),
@@ -1321,6 +1386,16 @@ def test_epd_publish_and_rebuild_forward_each_requests_items():
         ),
     ]
     plane.admit([("r1", 1, msgspec.msgpack.encode(params), [], 8, frames)])
+
+
+def test_epd_publish_and_rebuild_forward_each_requests_items():
+    executor = _CpuExecutor(output_token_cumulative_probs=None)
+    epd = _RecordingEpd()
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        epd_publisher=epd,
+    )
+    _admit_epd_request(plane)
 
     landed = [(0, 3, 0, 2, 4), (1, None, 0, 0, 2)]
     plane.epd_publish([("r1", landed)])
@@ -1379,8 +1454,10 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
     )
 
-    *_, logprobs, returned_cumulative_probs, request_ends = plane.complete(pending)
-    assert request_ends is None
+    *_, logprobs, returned_cumulative_probs, request_ends, draft_bootstrap = (
+        plane.complete(pending)
+    )
+    assert request_ends is None and draft_bootstrap is None
     if cumulative_probs is None:
         assert returned_cumulative_probs is None
     else:
@@ -1413,7 +1490,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
     pending = plane.execute(
         _plan_with_one_request("r1"),
-        ([3, 0], [1, 0], [1, 0], False),
+        ([3, 0], [1, 0], [1, 0], [], False),
         None,
         None,
         (None, 0),
@@ -1422,6 +1499,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
     assert plane.complete(pending)[0] == [100]
     (metadata,) = executor.dp_metadata
+    assert not metadata.prompt_logprob_ranks
     assert metadata.global_num_tokens == [3, 0]
     assert metadata.global_forward_mode == [
         int(ForwardMode.EXTEND),
@@ -1439,7 +1517,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert (
         plane.execute(
             _plan_with_one_request("r1"),
-            ([0, 6], [0, 2], [0, 0], True),
+            ([0, 6], [0, 2], [0, 0], [], True),
             None,
             None,
             None,
@@ -1453,6 +1531,13 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert metadata.need_idle_forward
     assert metadata.global_num_decodes == [0, 2]
     assert metadata.all_decode_or_idle
+
+
+def test_frozen_rank_joins_prompt_scoring_for_an_active_peer(executor):
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.idle_forward(([0, 6], [0, 1], [0, 1], [1]))
+    (metadata,) = executor.idle_forwards
+    assert metadata.prompt_logprob_ranks == {1}
 
 
 def test_a_plan_without_a_batch_runs_no_forward(executor):
@@ -1563,6 +1648,27 @@ def test_the_forward_thread_is_named_for_its_role(executor):
     thread.start()
     thread.join()
     assert names == ["tokenspeed::forward"]
+
+
+def test_the_completion_thread_is_named_and_guarded_for_its_role(executor, monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_GUARD_CONTROL_PLANE", "1")
+    data_plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    )
+
+    def completion_thread():
+        guard = data_plane.enter_completion_thread()
+        try:
+            assert threading.current_thread().name == "tokenspeed::complete"
+            assert torch.ones(2, device="cpu").sum().item() == 2
+            # Enter dispatch directly, before torch.empty initializes CUDA.
+            with pytest.raises(RuntimeError, match="Principle 1"):
+                torch.ops.aten.empty.memory_format([2], device=torch.device("cuda"))
+        finally:
+            guard.__exit__(None, None, None)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(completion_thread).result()
 
 
 def test_reused_external_id_binds_the_new_admissions_stops(executor):

@@ -33,8 +33,11 @@ output order become deterministic).
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+from functools import partial
 
 import torch
+from tokenspeed_kernel.ops.attention.dsa._triton.lse import mask_empty_lse_rows
 from tokenspeed_kernel.ops.tuning import untuned
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -45,6 +48,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 platform = current_platform()
 
@@ -65,6 +69,10 @@ if platform.is_nvidia and platform.is_hopper_plus:
 if platform.is_blackwell or platform.is_hopper:
     from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
+if platform.is_blackwell:
+    from flashinfer.batch_invariant.mla import SparseMLAPlan
+    from flashinfer.batch_invariant.mla import plan as _batch_invariant_mla_plan
+
 
 if platform.is_nvidia and platform.is_hopper_plus:
     trtllm_batch_decode_with_kv_cache_mla = with_pdl_default(
@@ -80,6 +88,7 @@ _DSA_SPARSE_WORKSPACE_BYTES = 384 * 1024 * 1024
 _DSA_LSE_STATS_SLOT_BYTES = 256 * 8
 _DSA_LSE_WORKSPACE_BYTES = 1536 * 1024 * 1024
 _DSA_LSE_STATS_BYTES = 1024 * 1024 * 1024
+_BATCH_INVARIANT_LATENT = 512
 
 
 def trtllm_sparse_mla_query_heads(num_heads: int) -> int:
@@ -103,6 +112,7 @@ def _register_flashinfer_trtllm_dsa(
     qk_nope_head_dim: frozenset[int],
     qk_rope_head_dim: frozenset[int],
     topk: frozenset[int],
+    features: frozenset[str],
     return_lse: frozenset[bool] = frozenset({False}),
 ):
     return register_kernel(
@@ -110,6 +120,7 @@ def _register_flashinfer_trtllm_dsa(
         mode,
         name=name,
         solution="flashinfer_trtllm",
+        features=set(features),
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
             vendors=frozenset({"nvidia"}),
@@ -140,11 +151,12 @@ def _get_dsa_sparse_workspace(
     device = torch.device(device)
     workspace = _dsa_sparse_workspace_buffers.get((device, lse))
     if workspace is None:
-        workspace = torch.zeros(
-            _DSA_LSE_WORKSPACE_BYTES if lse else _DSA_SPARSE_WORKSPACE_BYTES,
-            dtype=torch.uint8,
-            device=device,
-        )
+        with persistent_workspace_region():
+            workspace = torch.zeros(
+                _DSA_LSE_WORKSPACE_BYTES if lse else _DSA_SPARSE_WORKSPACE_BYTES,
+                dtype=torch.uint8,
+                device=device,
+            )
         _dsa_sparse_workspace_buffers[(device, lse)] = workspace
     return workspace
 
@@ -202,7 +214,9 @@ def _get_dsa_sparse_counter_buffer(
             )
         if counter is not None:
             _retired_dsa_sparse_counter_buffers.append(counter)
-        counter = torch.zeros(required_bytes, dtype=torch.uint8, device=device)
+        # A forward may grow it past its reservation; keep it in the retained region.
+        with persistent_workspace_region():
+            counter = torch.zeros(required_bytes, dtype=torch.uint8, device=device)
         _dsa_sparse_counter_buffers[device] = counter
     return counter
 
@@ -214,13 +228,14 @@ def reserve_flashinfer_trtllm_dsa_buffers(
     query heads takes and, for an LSE call, its multi-CTA counter, before any
     forward does.
 
-    Left to the first call, they are allocated mid-forward, where the caching
-    allocator may split them off a freed activation block; ``empty_cache``
-    then cannot return the rest of that block's segment while they live, and
-    the startup residue the CUDA-graph reserve charges grows by it. Allocated
-    on an emptied cache, each takes a segment of its own. An LSE call's
-    counter is sized by its chunk, fixed by the head count; a call without an
-    LSE sizes it by its token count, so that one still grows on first use.
+    Both live in the persistent workspace region the runtime registers, so
+    reserving them at startup sizes that region's footprint before the KV
+    cache is budgeted and keeps their allocation out of serving. An LSE
+    call's counter is sized by its chunk, fixed by the head count; a call
+    without an LSE sizes it by its token count, so a longer one still grows it
+    in that region. The ``empty_cache`` below matters only to standalone
+    calls without a registered region, whose buffers then take segments of
+    their own rather than split a freed activation block's.
     """
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
@@ -390,10 +405,8 @@ def _flashinfer_trtllm_dsa_impl(
         result = result[:, :num_heads]
     if lse is not None:
         # Rows with no local slots get LSE -inf, so DCP combines ignore their output.
-        lse = (
-            lse.reshape(num_tokens, kernel_heads)[:, :num_heads]
-            .masked_fill((seq_lens == 0)[:, None], -float("inf"))
-            .contiguous()
+        lse = mask_empty_lse_rows(
+            lse.reshape(num_tokens, kernel_heads), seq_lens, num_heads
         )
     if out is not None:
         if num_heads != kernel_heads:
@@ -405,6 +418,147 @@ def _flashinfer_trtllm_dsa_impl(
     return (result, lse) if lse is not None else result
 
 
+# Batch-invariant plans per (device, heads, query dtype, RoPE width), with the row counts run.
+_batch_invariant_plans: dict[
+    tuple[torch.device, int, torch.dtype, int], tuple[SparseMLAPlan, set[int]]
+] = {}
+
+
+def _batch_invariant_plan(
+    q: torch.Tensor, num_heads: int, qk_rope_head_dim: int
+) -> tuple[SparseMLAPlan, set[int]]:
+    key = (q.device, num_heads, q.dtype, qk_rope_head_dim)
+    found = _batch_invariant_plans.get(key)
+    if found is not None:
+        return found
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "warm up the batch-invariant sparse MLA decode before capture"
+        )
+    with torch.cuda.device(q.device), persistent_workspace_region():
+        plan = _batch_invariant_mla_plan(
+            q.device,
+            num_heads,
+            q_dtype=q.dtype,
+            qk_rope_head_dim=qk_rope_head_dim,
+            softmax_scale=1.0,
+        )
+    return _batch_invariant_plans.setdefault(key, (plan, set()))
+
+
+def _run_first_row_count(launch: Callable[[], object], device: torch.device) -> None:
+    """Run a plan's first call of a row count, whose list, length and LSE
+    scratch buffers FlashInfer allocates in that call and keeps (the API takes
+    no caller-owned buffers): inside the persistent workspace region, so they
+    are released and restored with the runtime's persistent state.
+
+    Raises:
+        RuntimeError: If the same call allocates again outside the region,
+            i.e. FlashInfer no longer keeps a row count's buffers from its
+            first call.
+    """
+    with torch.cuda.device(device), persistent_workspace_region():
+        launch()
+    allocated = torch.cuda.memory_stats(device)["allocated_bytes.all.allocated"]
+    launch()
+    if torch.cuda.memory_stats(device)["allocated_bytes.all.allocated"] != allocated:
+        raise RuntimeError(
+            "FlashInfer's batch-invariant sparse MLA allocated on a row count it "
+            "has run: its plan no longer keeps a count's buffers from the first "
+            "call, so they would escape the persistent workspace region"
+        )
+
+
+def _flashinfer_batch_invariant_dsa_impl(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor | None,
+    sparse_kv_cache: torch.Tensor | None,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor | None,
+    max_seqlen_k: int,
+    qk_nope_head_dim: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    softmax_scale: float,
+    page_size: int,
+    q_len_per_req: int = 1,
+    kv_seq_lens: torch.Tensor | None = None,
+    logit_cap: float = 0.0,
+    k_scale: float = 1.0,
+    *,
+    return_lse: bool = False,
+    out: torch.Tensor | None = None,
+    enable_pdl: bool | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    # Each row reads its own list: lengths and slots stand for the context bounds.
+    del sparse_kv_cache, max_seqlen_k, qk_nope_head_dim, q_len_per_req
+    del kv_seq_lens, page_size, enable_pdl
+    if kv_cache is None:
+        raise RuntimeError("FlashInfer batch-invariant sparse MLA requires kv_cache")
+    if logit_cap != 0.0:
+        raise RuntimeError(
+            "FlashInfer batch-invariant sparse MLA does not support logit_cap"
+        )
+    if kv_lora_rank != _BATCH_INVARIANT_LATENT:
+        raise ValueError(f"kv_lora_rank must be 512, got {kv_lora_rank}")
+    if kv_cache.dtype != q.dtype:
+        raise ValueError(
+            f"the query ({q.dtype}) and the cache ({kv_cache.dtype}) must share "
+            "a dtype"
+        )
+    # The run below skips FlashInfer's validation, so a wrong buffer would take raw BF16 bytes.
+    if out is not None and (out.dtype != torch.bfloat16 or out.device != q.device):
+        raise ValueError("out must have dtype bfloat16 on the query device")
+    num_heads = q.shape[-2]
+    rows = q.numel() // (num_heads * q.shape[-1])
+    plan, seen = _batch_invariant_plan(q, num_heads, qk_rope_head_dim)
+    query = q.view(rows, num_heads, q.shape[-1])
+    cache = kv_cache.view(-1, kv_cache.shape[-1])
+    slots = topk_slots.view(rows, -1)
+    lengths = _topk_lens_or_count(slots, topk_lens)
+    result = (
+        torch.empty(
+            (rows, num_heads, _BATCH_INVARIANT_LATENT),
+            dtype=torch.bfloat16,
+            device=q.device,
+        )
+        if out is None
+        else out.view(rows, num_heads, _BATCH_INVARIANT_LATENT)
+    )
+    lse = (
+        torch.empty((rows, num_heads), dtype=torch.float32, device=q.device)
+        if return_lse
+        else None
+    )
+    launch = partial(
+        plan.run,
+        query,
+        cache,
+        slots,
+        lengths,
+        out=result,
+        lse=lse,
+        return_lse=return_lse,
+        softmax_scale=float(k_scale) * float(softmax_scale),
+        validate=False,
+    )
+    if rows in seen:
+        launch()
+    elif torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"warm up {rows} rows of the batch-invariant sparse MLA decode "
+            "before capture"
+        )
+    else:
+        _run_first_row_count(launch, q.device)
+        seen.add(rows)
+    if lse is None:
+        return result if out is None else out
+    # Rows with no local slots get LSE -inf, so DCP combines ignore their output.
+    lse = lse.masked_fill((lengths == 0)[:, None], -float("inf"))
+    return (result if out is None else out), lse
+
+
 if platform.is_nvidia and platform.is_hopper_plus:
 
     @_register_flashinfer_trtllm_dsa(
@@ -414,6 +568,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({128, 192}),
         qk_rope_head_dim=frozenset({64}),
         topk=frozenset({512, 1024, 2048}),
+        features=frozenset(),
         return_lse=frozenset({False, True}),
     )
     def flashinfer_trtllm_dsa_decode(**kwargs) -> torch.Tensor:
@@ -426,6 +581,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({256}),
         qk_rope_head_dim=frozenset({0}),
         topk=frozenset({2051}),
+        features=frozenset(),
     )
     def flashinfer_trtllm_nope_dsa_decode(**kwargs) -> torch.Tensor:
         return _flashinfer_trtllm_dsa_impl(**kwargs)
@@ -437,6 +593,8 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({128, 192}),
         qk_rope_head_dim=frozenset({64}),
         topk=frozenset({512, 1024, 2048}),
+        # One read of a row's selected KV serves all its heads (MQA latent).
+        features=frozenset({"row_shard"}),
         return_lse=frozenset({False, True}),
     )
     def flashinfer_trtllm_dsa_prefill(**kwargs) -> torch.Tensor:
@@ -449,9 +607,47 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({256}),
         qk_rope_head_dim=frozenset({0}),
         topk=frozenset({2051}),
+        features=frozenset(),
     )
     def flashinfer_trtllm_nope_dsa_prefill(**kwargs) -> torch.Tensor:
         return _flashinfer_trtllm_dsa_impl(**kwargs)
+
+
+if platform.is_blackwell:
+
+    # One launch, LSE in-kernel; on SM107 faster than trtllm-gen for KVP decodes over 2048 slots.
+    @register_kernel(
+        "attention",
+        "dsa_decode",
+        name="flashinfer_batch_invariant_dsa_decode",
+        solution="flashinfer_batch_invariant",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 7),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=format_signatures(
+            "q", "dense", {torch.bfloat16, torch.float8_e4m3fn}
+        ),
+        priority=Priority.SPECIALIZED + 2,
+        traits={
+            # One cluster per row pays off where a row's heads fill it.
+            "num_heads_min": frozenset({96}),
+            "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
+            "qk_nope_head_dim": frozenset({128, 192}),
+            "kv_lora_rank": frozenset({512}),
+            "qk_rope_head_dim": frozenset({64}),
+            "page_size": frozenset({64}),
+            "topk": frozenset({2048}),
+            "has_kv_cache": frozenset({True}),
+            "has_sparse_kv_cache": frozenset({False, True}),
+            "logit_cap": frozenset({False}),
+            "return_lse": frozenset({True}),
+            "topk_layout": frozenset({"global_slots"}),
+        },
+    )
+    def flashinfer_batch_invariant_dsa_decode(**kwargs) -> torch.Tensor:
+        return _flashinfer_batch_invariant_dsa_impl(**kwargs)
 
 
 def has_deterministic_decode_topk() -> bool:

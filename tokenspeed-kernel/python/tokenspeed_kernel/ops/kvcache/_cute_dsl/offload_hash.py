@@ -27,6 +27,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
 _MAX_I64 = (1 << 63) - 1
+_ORDINARY_FLAG = 1 << 62
+_DEST_MASK = _ORDINARY_FLAG - 1
 
 
 @dsl_user_op
@@ -365,7 +367,7 @@ class HashResolve:
                     if protect:
                         cute.arch.atomic_min(
                             dest.iterator + b * self.n + owner,
-                            r * self.s + slot,
+                            Int64(r * self.s + slot) | Int64(_ORDINARY_FLAG),
                             sem="relaxed",
                             scope="cta",
                         )
@@ -397,7 +399,7 @@ class HashResolve:
                     if owner >= 0:
                         cute.arch.atomic_min(
                             dest.iterator + b * self.n + owner,
-                            r * self.s + slot,
+                            Int64(r * self.s + slot),
                             sem="relaxed",
                             scope="cta",
                         )
@@ -458,7 +460,7 @@ class HashResolve:
                     # The bound runtime hot pool fits attention's int32 read ABI;
                     # write destinations and replacement scratch remain int64.
                     output[b * self.n + i] = output.element_type(
-                        dest[b * self.n + owner]
+                        dest[b * self.n + owner] & Int64(_DEST_MASK)
                     )
             for j in range(tid, self.h, 1024):
                 source = Int32(0)

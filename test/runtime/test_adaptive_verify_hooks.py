@@ -28,6 +28,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+
 from tokenspeed.runtime.execution import forward_step as forward_step_mod
 from tokenspeed.runtime.execution.adaptive_verify_layout import (
     AdaptiveVerifyLayout,
@@ -517,40 +518,6 @@ def test_dflash_observe_round_outcomes_skips_full_qlens_when_feedback_graph_acti
     assert observed == [([3], [False], None)]
     assert drafter._full_verify_qlens is None
     assert regions == []
-
-
-def test_native_full_b2_publish_draft_confidence_zeros_stale_slots():
-    """Native-full B2 zeroes draft_confidence so requests upgrading to B4/B8 carry no stale scores."""
-    from tokenspeed.runtime.execution.drafter.dflash import DFlash
-
-    drafter = DFlash.__new__(DFlash)
-    drafter.spec_num_tokens = 8
-    drafter._native_bs1 = True
-    drafter._adaptive_npu = SimpleNamespace(
-        provider=SimpleNamespace(is_native_full_batch=lambda bs: bs in (1, 2))
-    )
-    drafter._next_draft_confidence = torch.full((8, 7, 3), 0.77, dtype=torch.float32)
-    drafter.runtime_states = SimpleNamespace(
-        draft_confidence=torch.full((16, 7, 3), 0.99, dtype=torch.float32)
-    )
-
-    # Native-full B2 step: query_extent == 16, bs == 2 -> must zero slots 2 and 5.
-    drafter._adaptive_query_extent = 16
-    indices = torch.tensor([2, 5], dtype=torch.long)
-    drafter.publish_draft_confidence(indices, slice(0, 2))
-    assert float(drafter.runtime_states.draft_confidence[2].abs().max()) == 0.0
-    assert float(drafter.runtime_states.draft_confidence[5].abs().max()) == 0.0
-    assert float(drafter.runtime_states.draft_confidence[3].min()) == pytest.approx(
-        0.99
-    )
-
-    # Upgrade to B4: query_extent == 32, bs == 4 -> copies real _next_draft_confidence.
-    drafter._adaptive_query_extent = 32
-    idx4 = torch.tensor([2, 5, 6, 7], dtype=torch.long)
-    drafter.publish_draft_confidence(idx4, slice(0, 4))
-    assert float(drafter.runtime_states.draft_confidence[2].min()) == pytest.approx(
-        0.77
-    )
 
 
 def test_forward_step_overlaps_draft_metadata_before_resolve_verify_layout():

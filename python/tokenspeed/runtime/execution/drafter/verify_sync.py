@@ -49,6 +49,7 @@ class HierarchicalVerifyBudgetTransport(LocalVerifyBudgetTransport):
     def __init__(self, *, group, local_group, max_bs, draft_width):
         import torch.distributed as dist
 
+        self.connections = []
         self.leader_socket = None
         self.failed = False
         self.world_rank = dist.get_rank(group)
@@ -204,8 +205,8 @@ class HierarchicalVerifyBudgetTransport(LocalVerifyBudgetTransport):
     def close(self):
         self.failed = True
         for conn in [
-            *getattr(self, "connections", ()),
-            getattr(self, "leader_socket", None),
+            *self.connections,
+            self.leader_socket,
         ]:
             if conn is not None:
                 try:
@@ -314,7 +315,7 @@ def configure_early_native(provider, controller, runner):
     signature = (
         enabled,
         scope_ok,
-        getattr(provider, "partial_feedback", False),
+        provider.partial_feedback,
         tuple(sorted(batches)),
         capture,
         hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),

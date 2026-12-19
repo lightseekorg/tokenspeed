@@ -56,11 +56,10 @@ def _config(
 ) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=synthetic_length,
-        enable_speculative_sampling=sampled,
         sampling_stream=stream,
         logprob_order="torch",
         max_bs=2,
-        max_draft_tokens_per_req=4,
+        max_draft_tokens_per_req=4 if sampled else 1,
         max_req_pool_size=2,
         vocab_size=8,
         device="cpu",

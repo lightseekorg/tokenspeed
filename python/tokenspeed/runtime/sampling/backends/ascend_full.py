@@ -67,6 +67,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     without changing backend state or DP communication.
     """
 
+    # A registered backend must implement fixed-width rejection as well:
+    # native tiers and the first decode after prefill can run at full width.
+    supports_dense_chain_verify = False
     supports_packed_verify = True
     supports_packed_verify_filters = True
     supports_packed_verify_output_logprobs = False
@@ -75,7 +78,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
         if (
-            global_server_args_dict.get("enable_adaptive_verify", False)
+            global_server_args_dict["enable_adaptive_verify"]
             and os.environ.get("TOKENSPEED_VERIFY_DIAG_PACKED_FULL") == "1"
         ):
             return ("default", "packed_full")
@@ -84,6 +87,11 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     def prepare_capture_variant(self, bs, num_tokens_per_req, variant):
         return super().prepare_capture_variant(
             bs, num_tokens_per_req, "default" if variant == "packed_full" else variant
+        )
+
+    def packed_verify_kinds(self):
+        return (
+            frozenset(("dense",)) if self.supports_dense_chain_verify else frozenset()
         )
 
     def packed_profile_variants(self, verify_width):
@@ -379,6 +387,10 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             )
         if tree is not None:
             raise NotImplementedError("Ascend sampling supports chain verify only")
+        if candidates.shape[1] > 1:
+            raise NotImplementedError(
+                "ascend_full has no chain verifier that reads draft probabilities"
+            )
         effective_bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
         vocab_mask = sampling_info.vocab_mask
@@ -635,6 +647,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
                 "Packed Ascend logits DP exchange is not yet implemented"
             )
         batch, width = candidates.shape
+        if sampling_info.draft_q is not None or not self.supports_dense_chain_verify:
+            raise ValueError("Packed Ascend verify requires a dense chain verifier")
+        recorded = self._validate_draft_probs(sampling_info.draft_probs, width)
         rows = torch.arange(
             logits_output.next_token_logits.shape[0], device=candidates.device
         )
@@ -653,9 +668,6 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             logits, temperatures[owners], top_ks[owners], top_ps[owners], min_ps[owners]
         )
         row0 = sampling_info.batch_row_offset
-        recorded = sampling_info.draft_probs
-        if recorded is not None:
-            recorded = recorded.index_select(0, slots)
         predict, lengths = verify_packed_chain(
             probs,
             candidates,
@@ -663,9 +675,8 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             self._coins_buf[row0 : row0 + batch, :width],
             self._final_coins_buf[row0 : row0 + batch],
             self._sampling_workspace,
-            recorded=recorded,
-            threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
-            threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+            draft_probs=recorded,
+            draft_pool_indices=slots,
         )
         predict_out = self._predict_buf[: batch * width]
         lengths_out = self._accept_length_buf[:batch]

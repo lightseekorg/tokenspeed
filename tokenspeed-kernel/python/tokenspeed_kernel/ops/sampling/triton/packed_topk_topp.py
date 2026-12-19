@@ -22,6 +22,17 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+"""Packed CSR top-k/top-p rejection-sampling verify kernels.
+
+This module intentionally stays separate from ``topk_topp.py`` rather than
+adding CSR branches to the native kernels. Keeping packed kernels isolated
+preserves native Triton compilation specialization, register pressure, and
+dispatch latency when ``--enable-adaptive-verify`` is disabled. Shared Philox
+constants (``COIN_OFFSET_SALT``) are imported directly from ``rejection.py``
+to avoid stream drift, and uniform-layout parity is covered by
+``tokenspeed-kernel/test/ops/test_packed_triton_parity.py``.
+"""
+
 # TokenSpeed uses Qrita-style candidate/pivot ideas for candidate-space Gumbel-Max
 # without mutating logits in place.
 
@@ -33,7 +44,7 @@ from tokenspeed_kernel.ops.sampling.triton.packed_common import (
     check_draft_q_inputs,
     verify_row_coordinates,
 )
-from tokenspeed_kernel.ops.sampling.triton.packed_rejection import COIN_OFFSET_SALT
+from tokenspeed_kernel.ops.sampling.triton.rejection import COIN_OFFSET_SALT
 
 
 @triton.jit

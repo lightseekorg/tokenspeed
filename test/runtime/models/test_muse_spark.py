@@ -557,6 +557,8 @@ class _AddLayer(torch.nn.Module):
         self.comm_manager = SimpleNamespace(
             gather_residual=lambda rows, ctx: rows,
             needs_pre_attn_all_gather=lambda: False,
+            gather_final_residual=lambda rows, ctx: rows,
+            needs_final_all_gather=lambda: False,
         )
 
     def forward(
@@ -750,7 +752,12 @@ class _TwoRankGather:
     """Rank 0 of two; the peer's owned rows are this rank's plus 100."""
 
     def all_gather_owned_rows(
-        self, rows: torch.Tensor, global_rows: int, producer_writes_through: bool
+        self,
+        rows: torch.Tensor,
+        global_rows: int,
+        producer_writes_through: bool,
+        *,
+        exit_wait: bool,
     ) -> torch.Tensor:
         return torch.cat((rows, rows + 100))[:global_rows]
 
@@ -758,7 +765,9 @@ class _TwoRankGather:
         self, stream: torch.Tensor, global_rows: int
     ) -> torch.Tensor:
         assert stream.dtype == torch.float32
-        return self.all_gather_owned_rows(stream.bfloat16(), global_rows, False)
+        return self.all_gather_owned_rows(
+            stream.bfloat16(), global_rows, False, exit_wait=True
+        )
 
 
 def test_owned_row_taps_gather_full_rows() -> None:
@@ -847,6 +856,7 @@ def test_muse_spark_moe_matches_torch_reference(bf16_default_dtype) -> None:
         None,
         project=True,
         payload="bf16",
+        exit_wait=True,
     )
     assert sentinel is None
 
@@ -2072,6 +2082,7 @@ def test_experts_combined_prepares_routing_once_per_token_count(
             prepared,
             False,
             payload="bf16",
+            exit_wait=True,
         )
 
     combine(2, None)

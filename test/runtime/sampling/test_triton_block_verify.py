@@ -130,7 +130,6 @@ def test_greedy_rows_are_one_hot_at_the_lowest_index_argmax(route):
 def _config(device: str) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -138,7 +137,6 @@ def _config(device: str) -> SamplingBackendConfig:
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device=device,
-        spec_reject_draft_prob_threshold=THRESHOLD,
         enable_packed_verify=False,
     )
 
@@ -296,10 +294,6 @@ def test_verify_runs_the_block_verifier_over_the_recorded_q(monkeypatch):
     assert int(accept_length[1]) == matched + 1
 
 
-class _TargetOnly(Exception):
-    pass
-
-
 def test_without_recorded_q_verify_refuses_block_verification(monkeypatch):
     backend = _backend(monkeypatch)
     req_pool_indices = _prepare(backend, "cpu")
@@ -314,23 +308,38 @@ def test_without_recorded_q_verify_refuses_block_verification(monkeypatch):
         )
 
 
-def test_the_shard_warmup_runs_the_target_only_rule(monkeypatch):
-    backend = _backend(monkeypatch)
-    req_pool_indices = _prepare(backend, "cpu")
-    logits, _, candidates, valid_cache_lengths = _inputs("cpu")
+@requires_gpu
+@pytest.mark.parametrize("method", ["block", "standard"])
+def test_shard_warmup_reads_the_recorded_distribution(monkeypatch, method):
+    from test.runtime.sampling.test_vocab_shard_sampling import POOL as pool
+    from test.runtime.sampling.test_vocab_shard_sampling import VOCAB as vocab
+    from test.runtime.sampling.test_vocab_shard_sampling import N as width
+    from test.runtime.sampling.test_vocab_shard_sampling import _config as shard_config
+    from test.runtime.sampling.test_vocab_shard_sampling import (
+        _Group,
+        shard_module,
+    )
 
-    def target_only(*args, **kwargs):
-        raise _TargetOnly
-
-    monkeypatch.setattr(backend, "_sample_verify_targets", target_only)
-    monkeypatch.setattr(backend, "_vocab_shard_warmup", True)
-    with pytest.raises(_TargetOnly):
-        backend.verify(
-            LogitsProcessorOutput(next_token_logits=logits),
-            _info(req_pool_indices, valid_cache_lengths, None),
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", method
+    )
+    group = _Group(width, 17, False)
+    monkeypatch.setattr(shard_module, "all_gather_single", group.all_gather_single)
+    backend = tb.TritonSamplingBackend(shard_config())
+    candidates = torch.zeros(1, width, dtype=torch.int32, device="cuda")
+    candidates[0, 1:] = group.whole[:-1].argmax(-1)
+    q = torch.zeros(pool + 1, width, vocab, device="cuda")
+    q[0, :-1].scatter_(1, candidates[0, 1:, None].long(), 1.0)
+    for expected in (width, 1):
+        backend.warmup_vocab_shard_sampling(
+            group.shard(1),
             candidates,
-            tree=None,
+            draft_q=None,
+            with_vocab_mask=True,
+            draft_probs=q,
         )
+        assert backend._accept_length_buf[0].item() == expected
+        q[0, :-1].fill_(3.0)
 
 
 def test_standard_rejection_allocates_no_block_buffers(monkeypatch):

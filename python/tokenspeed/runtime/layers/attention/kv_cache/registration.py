@@ -65,10 +65,6 @@ _RECIPES.update(
             "tokenspeed.runtime.layers.attention.kv_cache.recipes.deepseek_v41",
             "DeepseekV41Recipe",
         ),
-        "dots3_note": ImportRef(
-            "tokenspeed.runtime.layers.attention.kv_cache.recipes.dots3_note",
-            "Dots3NoteRecipe",
-        ),
     }
 )
 
@@ -96,9 +92,6 @@ _POOL_FACTORIES: dict[str, Callable] = {
     ),
     "dsa": ImportRef(
         "tokenspeed.runtime.layers.attention.kv_cache.factory", "_dsa_pool"
-    ),
-    "dots3_note": ImportRef(
-        "tokenspeed.runtime.layers.attention.kv_cache.factory", "_dots3_note_pool"
     ),
     "msa": ImportRef(
         "tokenspeed.runtime.layers.attention.kv_cache.factory", "_msa_pool"

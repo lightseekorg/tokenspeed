@@ -75,7 +75,6 @@ def _config(
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
         enable_adaptive_verify=False,
-        enable_speculative_sampling=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,

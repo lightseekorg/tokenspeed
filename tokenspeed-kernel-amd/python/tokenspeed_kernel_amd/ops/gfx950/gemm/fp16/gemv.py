@@ -93,6 +93,7 @@ __all__ = [
     "supports_gluon_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w8_gfx950",
     "supports_gluon_rmsnorm_gemv_a16w16_gfx950",
+    "warm_gluon_gemv_a16w16_gfx950",
     "warm_gluon_gemv_a16w8_gfx950",
 ]
 
@@ -250,7 +251,7 @@ def _gemv_launch_metadata(grid, kernel, args):
 
 
 @gluon.constexpr_function
-def _fma_layout(block_n: int, chunk: int, num_warps: int):
+def _fma_layout(chunk: int, num_warps: int):
     # [rows, chunk / 8, 8]: lane l holds 8 * (chunk // 512) consecutive
     # elements of each row; waves own interleaved rows.
     return gl.BlockedLayout(
@@ -268,7 +269,7 @@ def _fma_weight_offsets(
     KC: gl.constexpr,
 ):
     """Offsets and mask of chunk 0 of the tile's weight rows."""
-    L3: gl.constexpr = _fma_layout(BLOCK_N, KC, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(KC, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     rn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, LW))
     rc = gl.arange(0, KC // 8, gl.SliceLayout(0, LW))
@@ -307,7 +308,7 @@ def _fma_tile(
     BLOCK_N: gl.constexpr,
     KC: gl.constexpr,
 ):
-    L3: gl.constexpr = _fma_layout(BLOCK_N, KC, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(KC, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
     CHUNKS: gl.constexpr = (K + KC - 1) // KC
@@ -379,7 +380,7 @@ def _staged_tile(
     CHUNK: gl.constexpr = _STAGED_CHUNK
     CHUNKS: gl.constexpr = (K + CHUNK - 1) // CHUNK
     XCHUNKS: gl.constexpr = _next_power_of_2(CHUNKS)
-    L3: gl.constexpr = _fma_layout(BLOCK_N, CHUNK, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(CHUNK, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
     # The first STAGES chunks of the weight rows, one commit group each.
@@ -1356,6 +1357,62 @@ def launch_gluon_gemv_a16w8_gfx950(
         num_warps=num_warps,
     )
     return out
+
+
+_a16w16_warmed: set[tuple[int, int, tuple[int, ...], torch.dtype, torch.device]] = set()
+
+
+def warm_gluon_gemv_a16w16_gfx950(
+    n: int,
+    k: int,
+    row_counts: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    """Compile, without launching, the GEMV of every row count in
+    ``row_counts`` for an ``[n, k]`` weight, once per shape: each row bucket
+    takes its own tile, so no row count a caller sends here compiles in a
+    graph capture or while serving.
+
+    Args:
+        n: Output columns of the weight.
+        k: Reduction width of the weight.
+        row_counts: Row counts ``1 <= m <= MAX_M`` the caller launches.
+        dtype: Activation and weight dtype (BF16 or FP16).
+        device: The GPU the kernel runs on.
+    """
+    key = (n, k, row_counts, dtype, device)
+    if key in _a16w16_warmed:
+        return
+    if not all(supports_gluon_gemv_a16w16_gfx950(m, n, k) for m in row_counts):
+        raise ValueError(
+            f"decode GEMV does not support rows {row_counts}, N={n}, K={k}"
+        )
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    rows_max = max(row_counts)
+    x = torch.empty((rows_max, k), dtype=dtype, device=device)
+    weight = torch.empty((n, k), dtype=dtype, device=device)
+    out = torch.empty((rows_max, n), dtype=dtype, device=device)
+    configs = {_config(m, n, k, cus): m for m in row_counts}
+    for (rows, block_m, block_n, block_k, stages, num_warps), m in configs.items():
+        compile_ahead(
+            gluon_gemv_a16w16_gfx950,
+            x,
+            weight,
+            out,
+            m,
+            n,
+            rows,
+            x.stride(0),
+            out.stride(0),
+            K=k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            STAGES=stages,
+            num_warps=num_warps,
+        )
+    _a16w16_warmed.add(key)
 
 
 _a16w8_warmed: set[tuple[int, int, int, torch.dtype, torch.device]] = set()

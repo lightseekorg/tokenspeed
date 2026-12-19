@@ -23,11 +23,11 @@
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 from typing import Optional, Union
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _WORKSPACE_BYTES = 1 * 1024 * 1024
@@ -35,17 +35,7 @@ _WORKSPACE_BYTES = 1 * 1024 * 1024
 
 @functools.cache
 def _load_module():
-    import tvm_ffi
-
-    so_path = (
-        Path(__file__).parent / "objs" / "flashinfer_softmax" / "flashinfer_softmax.so"
-    )
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel flashinfer_softmax library not found at {so_path}. "
-            "Run: pip install -e tokenspeed-kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("flashinfer_softmax")
 
 
 @functools.cache

@@ -749,6 +749,39 @@ def _make_s0_tmap(state: cute.Tensor):
     )
 
 
+def _tma_s0_f32_supported(checkpoint_state: torch.Tensor) -> bool:
+    """Whether checkpoint_state meets Blackwell 4D TMA 16B alignment and stride bounds."""
+    if checkpoint_state.dtype != torch.float32 or checkpoint_state.ndim != 4:
+        return False
+    s0, s1, s2, s3 = checkpoint_state.stride()
+    return (
+        s3 == 1
+        and s2 == 128
+        and ((s0 | s1) & 3) == 0
+        and (checkpoint_state.data_ptr() & 15) == 0
+        and 0 < checkpoint_state.shape[0] < (1 << 31)
+        and s0 < (1 << 38)
+        and s1 < (1 << 38)
+    )
+
+
+def _make_s0_f32_tmap(state: cute.Tensor):
+    """Build a 4D 128B-swizzled TMA descriptor for [pages, heads, 128, 128] FP32 state."""
+    return tmap.create_tensor_map_tiled(
+        global_address=state.iterator.toint(),
+        dtype=Float32,
+        global_dims=(128, 128, Int32(state.shape[1]), Int32(state.shape[0])),
+        global_strides=(
+            Int64(128 * 4 // 16),
+            Int64(state.stride[1]) * 4 // 16,
+            Int64(state.stride[0]) * 4 // 16,
+        ),
+        box_dims=(32, 128, 1, 1),
+        swizzle=tmap.TensorMapSwizzle.s128b,
+        l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
+    )
+
+
 @dsl_user_op
 def _prefetch_l2_line(byte_addr: Int64, *, loc=None, ip=None):
     """Prefetch the 128-byte line holding a global address into L2."""
@@ -2071,9 +2104,16 @@ class RecoverSsmVerify:
         history = None
         history_addr = None
         if const_expr(self.history_words > 0):
-            history = smem.allocate_tensor(
-                Float32, cute.make_layout((self.history_words,)), byte_alignment=16
-            )
+            if const_expr(self.tensor_product):
+                # Warp 0 writes D only after the small MMA has released plain B.
+                history = cute.make_tensor(
+                    columns.iterator + self.key_dim * self.mma_width,
+                    cute.make_layout((self.history_words,)),
+                )
+            else:
+                history = smem.allocate_tensor(
+                    Float32, cute.make_layout((self.history_words,)), byte_alignment=16
+                )
             history_addr = Int32(history.iterator.toint())
         records = None
         if const_expr(self.copy_records):
@@ -2092,6 +2132,10 @@ class RecoverSsmVerify:
             if self.use_tma_gate
             else (7 if self.use_tma_s0 else (5 if self.copy_records else 4))
         )
+        if const_expr(self.tensor_product):
+            # Whole-head tensor products need only the four full and two empty
+            # barriers here; they use neither peer nor bulk-copy barriers.
+            num_barriers = 6
         barriers = smem.allocate_array(Int64, num_elems=num_barriers)
         mma_barriers = None
         if const_expr(self.tensor_product):
@@ -2113,7 +2157,11 @@ class RecoverSsmVerify:
             tmem_addr=tmem_addr,
             s0=s0,
             s0_addr=s0_addr,
-            s0_barriers=barriers + 4 if self.use_tma_s0 else None,
+            s0_barriers=(
+                barriers
+                if self.tensor_product
+                else (barriers + 4 if self.use_tma_s0 else None)
+            ),
             fb_barriers=barriers + 7 if self.use_tma_gate else None,
             token_barrier=barriers,
             state_barrier=barriers + 1,
@@ -2805,9 +2853,10 @@ class RecoverSsmVerify:
     ):
         """Load this key channel's key and decay of every history row into registers.
 
-        The loads are all in flight at once. Blocks of rows past the count
-        are skipped and the rows past it predicated off (their registers hold
-        values no one reads), and a row's offset within the records is 32-bit.
+        The tensor_product path visits all max_records rows and predicates
+        each load on p < count. Other paths skip whole blocks beyond count
+        and predicate individual loads in the last partial block. Both paths
+        compute row offsets in bytes using 64-bit arithmetic.
         """
         key_field, decay_field = retained[2], retained[3]
         key_row = key_field.iterator + (
@@ -2822,16 +2871,25 @@ class RecoverSsmVerify:
         )
         key_addr = key_row.toint()
         decay_addr = decay_row.toint()
-        key_step = Int32(key_field.stride[2]) * 4
-        decay_step = Int32(decay_field.stride[2]) * 4
-        block = self.history_rows // 4
-        for b in cutlass.range_constexpr(4):
-            if b * block < count:
-                for j in cutlass.range_constexpr(block):
-                    p = b * block + j
-                    present = Int32(p < count)
-                    keys[p] = _ldg_f32_if(present, key_addr + Int64(p * key_step))
-                    decays[p] = _ldg_f32_if(present, decay_addr + Int64(p * decay_step))
+        key_step = Int64(key_field.stride[2]) * 4
+        decay_step = Int64(decay_field.stride[2]) * 4
+        if const_expr(self.tensor_product):
+            # The window itself always reserves the last window positions.
+            for p in cutlass.range_constexpr(self.max_records):
+                present = Int32(p < count)
+                keys[p] = _ldg_f32_if(present, key_addr + Int64(p) * key_step)
+                decays[p] = _ldg_f32_if(present, decay_addr + Int64(p) * decay_step)
+        else:
+            block = self.history_rows // 4
+            for b in cutlass.range_constexpr(4):
+                if b * block < count:
+                    for j in cutlass.range_constexpr(block):
+                        p = b * block + j
+                        present = Int32(p < count)
+                        keys[p] = _ldg_f32_if(present, key_addr + Int64(p) * key_step)
+                        decays[p] = _ldg_f32_if(
+                            present, decay_addr + Int64(p) * decay_step
+                        )
 
     @cute.jit
     def _store_history_rows(
@@ -3747,6 +3805,9 @@ def recoverssm_verify_supported(
     rows = (q, k, v, raw_g, out)
     return (
         all(x.dtype == torch.bfloat16 for x in rows)
+        # The split verify kernel also uses a signed 32-bit page extent.
+        and checkpoint_state.ndim == 4
+        and checkpoint_state.shape[0] < (1 << 31)
         and checkpoint_state.dtype in (torch.float32, torch.bfloat16)
         and correction_cache.dtype == torch.float32
         and all(x.dtype in floats for x in (raw_beta, A_log, dt_bias))

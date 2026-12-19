@@ -655,7 +655,7 @@ class AdaptiveVerifyController:
         )
 
     def local_packet(self, actual_bs: int) -> VerifyBudgetPacket:
-        if getattr(self.provider, "partial_feedback", False) and actual_bs:
+        if self.provider.partial_feedback and actual_bs:
             partial = self.feedback.partial_rows(self.safe_context_uppers)
             if partial is not None:
                 scores, force, bounds = partial

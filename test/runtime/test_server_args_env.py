@@ -60,6 +60,39 @@ def test_resolved_worker_role_reaches_model_initialization(roles):
         global_server_args_dict.update(original)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_layerwise_prefill_graph_is_opt_in_on_the_layerwise_prefill_role(enabled):
+    argv = ["--model", "x", "--disaggregation-mode", "prefill"]
+    if enabled:
+        argv.append("--enable-layerwise-prefill-graph")
+    args = prepare_server_args(argv)
+    # The prefill role streams KV layerwise by default.
+    assert args.streams_kv_layerwise
+    assert args.replays_layerwise_prefill_graphs is enabled
+
+
+@pytest.mark.parametrize(
+    "role_args",
+    [
+        ["--disaggregation-mode", "null"],
+        ["--disaggregation-mode", "decode"],
+        [
+            "--disaggregation-mode",
+            "prefill",
+            "--disaggregation-layerwise-interval",
+            "0",
+        ],
+    ],
+)
+def test_layerwise_prefill_graph_is_refused_where_no_layerwise_prefill_runs(
+    role_args,
+):
+    with pytest.raises(ValueError, match="--enable-layerwise-prefill-graph requires"):
+        prepare_server_args(
+            ["--model", "x", "--enable-layerwise-prefill-graph", *role_args]
+        )
+
+
 def test_prefill_kv_limit_reaches_model_initialization_and_can_be_disabled():
     original = global_server_args_dict.copy()
     try:
@@ -158,19 +191,18 @@ def test_sampled_adaptive_dspark_requires_recorded_proposals():
         "--disable-prefill-graph",
         "--enable-dsv41-adaptive-dspark",
     ]
-    with pytest.raises(ValueError, match="enable-speculative-sampling"):
-        prepare_server_args(argv)
     with pytest.raises(ValueError, match="sampling-stream per-request"):
-        prepare_server_args(argv + ["--enable-speculative-sampling"])
-    args = prepare_server_args(
-        argv + ["--enable-speculative-sampling", "--sampling-stream", "per-request"]
-    )
-    assert args.enable_speculative_sampling
+        prepare_server_args(argv)
+    args = prepare_server_args(argv + ["--sampling-stream", "per-request"])
     assert args.speculative_rejection_sample_method == "standard"
 
 
-def test_sampled_adaptive_dspark_rejects_attention_tp():
-    with pytest.raises(ValueError, match="attention TP1"):
+@pytest.mark.parametrize(
+    "backend, message",
+    [("flashinfer", "attention TP1"), ("sonic", "Sonic requires attention TP1")],
+)
+def test_sampled_adaptive_dspark_rejects_attention_tp(backend, message):
+    with pytest.raises(ValueError, match=message):
         prepare_server_args(
             [
                 "--model",
@@ -178,12 +210,11 @@ def test_sampled_adaptive_dspark_rejects_attention_tp():
                 "--speculative-algorithm",
                 "DSPARK",
                 "--sampling-backend",
-                "flashinfer",
+                backend,
                 "--grammar-backend",
                 "none",
                 "--disable-prefill-graph",
                 "--enable-dsv41-adaptive-dspark",
-                "--enable-speculative-sampling",
                 "--sampling-stream",
                 "per-request",
                 "--tensor-parallel-size",
@@ -237,7 +268,6 @@ def test_dp_local_cuda_graph_accepts_sampled_adaptive(flag):
             "--sampling-backend",
             "flashinfer",
             flag,
-            "--enable-speculative-sampling",
             "--sampling-stream",
             "per-request",
             "--disable-prefill-graph",
@@ -247,11 +277,10 @@ def test_dp_local_cuda_graph_accepts_sampled_adaptive(flag):
     )
     assert args.enable_dp_local_cuda_graph
     assert args.enable_dsv41_adaptive_dspark
-    assert args.enable_speculative_sampling
 
 
 def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
-    with pytest.raises(ValueError, match="enable-speculative-sampling"):
+    with pytest.raises(ValueError, match="sampling-stream per-request"):
         prepare_server_args(
             _dp_local_graph_args()
             + [
@@ -265,8 +294,7 @@ def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
         )
 
 
-@pytest.mark.parametrize("spec_sampling", [False, True])
-def test_dp_local_cuda_graph_accepts_sonic(spec_sampling):
+def test_dp_local_cuda_graph_accepts_sonic():
     argv = _dp_local_graph_args() + [
         "--sampling-backend",
         "sonic",
@@ -276,13 +304,10 @@ def test_dp_local_cuda_graph_accepts_sonic(spec_sampling):
         "--disaggregation-mode",
         "decode",
     ]
-    if spec_sampling:
-        argv += ["--enable-speculative-sampling"]
     args = prepare_server_args(argv)
     assert args.enable_dp_local_cuda_graph
     assert not args.enable_dsv41_adaptive_dspark
     assert args.sampling_backend == "sonic"
-    assert args.enable_speculative_sampling is spec_sampling
 
 
 @pytest.mark.parametrize(
@@ -294,7 +319,7 @@ def test_dp_local_cuda_graph_accepts_sonic(spec_sampling):
         (["--enforce-eager"], "require CUDA graphs"),
         (["--disaggregation-mode", "prefill"], "decode-capable worker"),
         (["--disaggregation-mode", "encode"], "decode-capable worker"),
-        (["--sampling-backend", "flashinfer"], "greedy, sonic, or adaptive"),
+        (["--sampling-backend", "flashinfer"], "sonic sampling, adaptive DSpark"),
         (["--tensor-parallel-size", "2"], "attention/dense/MoE/LM-head TP1"),
         (
             ["--world-size", "2", "--data-parallel-size", "2"],
@@ -523,16 +548,7 @@ def test_adaptive_disallows_fixed_width_output(algorithm, flag):
         prepare_server_args(argv + ["--enable-output-cumulative-probs"])
 
 
-@pytest.mark.parametrize(
-    "sampled, cli_error",
-    [
-        (False, "--synthetic-acceptance-length requires --sampling-backend"),
-        (True, "adaptive verification requires real acceptance"),
-    ],
-)
-def test_dflash_adaptive_rejects_both_simulated_acceptance_modes(
-    monkeypatch, sampled, cli_error
-):
+def test_dflash_adaptive_rejects_both_simulated_acceptance_modes(monkeypatch):
     argv = [
         "--model",
         "x",
@@ -545,12 +561,10 @@ def test_dflash_adaptive_rejects_both_simulated_acceptance_modes(
         "--enable-adaptive-verify",
         "--disable-prefill-graph",
     ]
-    if sampled:
-        argv.append("--enable-speculative-sampling")
     assert prepare_server_args(argv).enable_adaptive_verify
-    # Native sampled DFlash now permits synthetic acceptance; adaptive verify
-    # still requires real observations. Target-only rejects the CLI earlier.
-    with pytest.raises(ValueError, match=cli_error):
+    with pytest.raises(
+        ValueError, match="adaptive verification requires real acceptance"
+    ):
         prepare_server_args(argv + ["--synthetic-acceptance-length", "2"])
     monkeypatch.setenv("TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN", "2")
     with pytest.raises(ValueError, match="real acceptance"):
@@ -594,19 +608,16 @@ def test_dp_local_cuda_graph_accepts_sonic_with_adaptive_dspark(adaptive):
     assert args.enable_dp_local_cuda_graph is True
     assert args.sampling_backend == "sonic"
     assert args.enable_dsv41_adaptive_dspark is adaptive
-    assert args.enable_speculative_sampling is False
 
 
-def test_adaptive_dspark_rejects_sonic_with_speculative_sampling():
-    """Verify adaptive DSpark rejects Sonic with speculative sampling."""
-    with pytest.raises(ValueError):
+def test_adaptive_sonic_requires_disabled_prefill_graph():
+    with pytest.raises(ValueError, match="disable-prefill-graph"):
         prepare_server_args(
             _dp_local_graph_args()
             + [
                 "--sampling-backend",
                 "sonic",
                 "--enable-dsv41-adaptive-dspark",
-                "--enable-speculative-sampling",
             ]
         )
 

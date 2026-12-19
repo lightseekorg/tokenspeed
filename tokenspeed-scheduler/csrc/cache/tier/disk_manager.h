@@ -45,7 +45,7 @@ namespace tokenspeed {
 // request waits in Prefetching, then holds the published Host entries as its
 // Ready hold until its admission acquires them. A cleaning write belongs to
 // no request and retires on its own.
-class DiskTransferManager : public StorageLeaseIssuer {
+class DiskTransferManager final : public StorageLeaseIssuer {
 public:
     DiskTransferManager(CacheCoordinator& coordinator, DiskConfig config);
     DiskTransferManager(const DiskTransferManager&) = delete;

@@ -349,7 +349,6 @@ def _target_prefill_graph() -> prefill_graph_module.PrefillGraph:
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=1024,
         enable_adaptive_verify=False,
-        enable_speculative_sampling=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,

@@ -153,6 +153,14 @@ def get_sampling_backend_class(server_args: ServerArgs) -> type[SamplingBackend]
     return cls
 
 
+def ascend_full_supports_dense_chain(server_args: ServerArgs) -> bool:
+    """Resolve the registered Ascend implementation before admitting a chain."""
+    return (
+        "ascend_full" in _BACKEND_REGISTRY
+        and get_sampling_backend_class(server_args).supports_dense_chain_verify
+    )
+
+
 def create_sampling_backend(
     server_args: ServerArgs,
     *,
