@@ -84,6 +84,7 @@ struct BNode {
     std::int16_t dev_closed_blocks{0};
     std::int16_t host_closed_blocks{0};
     std::int16_t ram_closed_blocks{0};
+    std::int16_t pub_disk_closed_blocks{0};
     std::int16_t disk_closed_blocks{0};
     std::int16_t disk_only_closed_blocks{0};
     std::int16_t mem_only_kv_blocks{0};
@@ -114,6 +115,7 @@ struct BNodeCold {
     std::uint32_t next_sibling_bnode{kInvalidId};
     std::int32_t child_count{0};
     std::int32_t disk_only_broken_in_subtree{0};
+    std::int32_t disk_state_broken_in_subtree{0};
     std::int64_t dev_state_units{0};
     std::int64_t host_state_units{0};
     std::int16_t disk_kv_blocks{0};
@@ -121,6 +123,7 @@ struct BNodeCold {
     std::int16_t host_or_promise_state_blocks{0};
     std::int16_t any_lower_state_blocks{0};
     std::int16_t dev_host_state_blocks{0};
+    std::int16_t dev_host_disk_state_blocks{0};
     std::int16_t ram_union_state_blocks{0};
     std::int16_t any_union_state_blocks{0};
     std::int16_t dev_state_backed_host{0};
@@ -147,6 +150,7 @@ struct CkptNode {
     bool fresh{true};
     bool alive{false};
     bool disk_only_ok{false};
+    bool disk_state_broken{false};
     std::uint64_t sequence{0};
 };
 
@@ -182,6 +186,7 @@ struct GdsRankWorker::MirrorState {
         std::uint8_t has_dev_in_ancestors{0};
         std::uint8_t host_ready_prefix_ok{0};
         std::uint8_t ram_prefix_ok{0};
+        std::uint8_t pub_disk_prefix_ok{0};
         std::uint8_t disk_prefix_ok{0};
         std::uint8_t is_live_dev_node{0};
         std::uint8_t in_init_forest{0};
@@ -204,6 +209,7 @@ struct GdsRankWorker::MirrorState {
         std::uint32_t closed_dev_split_node{kInvalidId};
         std::int32_t closed_last_missing_host{-1};
         std::int32_t closed_last_missing_ram{-1};
+        std::int32_t closed_last_missing_pub_disk{-1};
         std::int32_t closed_last_missing_disk{-1};
     };
 
@@ -216,10 +222,12 @@ struct GdsRankWorker::MirrorState {
         std::int32_t last_missing_dev{-1};
         std::int32_t last_missing_host{-1};
         std::int32_t last_missing_ram{-1};
+        std::int32_t last_missing_pub_disk{-1};
         std::int32_t last_missing_disk{-1};
         std::int32_t sink_first_missing_dev{0};
         std::int32_t sink_last_missing_host{-1};
         std::int32_t sink_last_missing_ram{-1};
+        std::int32_t sink_last_missing_pub_disk{-1};
         std::int32_t sink_last_missing_disk{-1};
     };
 
@@ -321,6 +329,7 @@ struct GdsRankWorker::MirrorState {
     std::vector<std::vector<std::uint64_t>> swa_dev_mask;
     std::vector<std::vector<std::uint64_t>> swa_host_mask;       // strict published kBitHost (excludes promise)
     std::vector<std::vector<std::uint64_t>> swa_ram_mask;        // host || promise
+    std::vector<std::vector<std::uint64_t>> swa_pub_disk_mask;   // host || disk (excludes promise)
     std::vector<std::vector<std::uint64_t>> swa_disk_mask;       // host || promise || disk
     std::vector<std::vector<std::uint64_t>> swa_disk_only_mask;  // strict kBitDisk
     double device_watermark{0.0};
@@ -376,6 +385,7 @@ struct GdsRankWorker::MirrorState {
         swa_dev_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_host_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_ram_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
+        swa_pub_disk_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_disk_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
         swa_disk_only_mask.assign(n_swa, std::vector<std::uint64_t>(1, 0u));
     }
@@ -413,6 +423,7 @@ struct GdsRankWorker::MirrorState {
                 swa_dev_mask[s][id] = 0u;
                 swa_host_mask[s][id] = 0u;
                 swa_ram_mask[s][id] = 0u;
+                swa_pub_disk_mask[s][id] = 0u;
                 swa_disk_mask[s][id] = 0u;
                 swa_disk_only_mask[s][id] = 0u;
             }
@@ -426,6 +437,7 @@ struct GdsRankWorker::MirrorState {
                 swa_dev_mask[s].push_back(0u);
                 swa_host_mask[s].push_back(0u);
                 swa_ram_mask[s].push_back(0u);
+                swa_pub_disk_mask[s].push_back(0u);
                 swa_disk_mask[s].push_back(0u);
                 swa_disk_only_mask[s].push_back(0u);
             }
@@ -457,6 +469,30 @@ struct GdsRankWorker::MirrorState {
             nc.disk_only_broken_in_subtree += broken_delta;
             if (nc.disk_only_broken_in_subtree < 0) nc.disk_only_broken_in_subtree = 0;
             cur = bnodes[cur].parent_id;
+        }
+    }
+
+    void addSubtreeDiskStateBroken(std::uint32_t start_bnode, std::int32_t delta) noexcept {
+        if (delta == 0) return;
+        std::uint32_t cur = start_bnode;
+        std::size_t guard = 0;
+        while (cur != kInvalidId && guard++ < bnodes.size()) {
+            BNodeCold& nc = bnode_cold[cur];
+            nc.disk_state_broken_in_subtree += delta;
+            if (nc.disk_state_broken_in_subtree < 0) nc.disk_state_broken_in_subtree = 0;
+            cur = bnodes[cur].parent_id;
+        }
+    }
+
+    void syncCkptDiskStateBroken(std::uint32_t cid) noexcept {
+        if (cid == kInvalidId || cid >= ckpts.size()) return;
+        CkptNode& c = ckpts[cid];
+        const bool want = cfg.has_disk_tier && c.alive && !c.disk_only_ok && c.bnode_id != kInvalidId &&
+                          bnode_cold[c.bnode_id].disk_state_blocks >= cfg.num_state_groups;
+        if (c.disk_state_broken == want) return;
+        c.disk_state_broken = want;
+        if (c.bnode_id != kInvalidId) {
+            addSubtreeDiskStateBroken(c.bnode_id, want ? 1 : -1);
         }
     }
 
@@ -512,14 +548,15 @@ struct GdsRankWorker::MirrorState {
         if (c.bnode_id != kInvalidId) {
             addSubtreeDiskBroken(c.bnode_id, broken_delta);
         }
+        syncCkptDiskStateBroken(cid);
     }
 
-    void collectSubtreeCkpts(std::uint32_t root_bnode, bool only_disk_broken, bool only_disk_ok,
+    void collectSubtreeCkpts(std::uint32_t root_bnode, bool only_disk_state_broken, bool only_disk_ok,
                              std::vector<std::uint32_t>& out) const {
         out.clear();
         if (root_bnode == kInvalidId || root_bnode >= bnodes.size()) return;
         if (!bnodes[root_bnode].alive || bnodes[root_bnode].ckpts_in_subtree <= 0) return;
-        if (only_disk_broken && bnode_cold[root_bnode].disk_only_broken_in_subtree <= 0) return;
+        if (only_disk_state_broken && bnode_cold[root_bnode].disk_state_broken_in_subtree <= 0) return;
         if (only_disk_ok && bnodes[root_bnode].ckpts_in_subtree <= bnode_cold[root_bnode].disk_only_broken_in_subtree) {
             return;
         }
@@ -532,12 +569,12 @@ struct GdsRankWorker::MirrorState {
             stack.pop_back();
             const BNode& un = bnodes[u];
             if (!un.alive || un.ckpts_in_subtree <= 0) continue;
-            if (only_disk_broken && bnode_cold[u].disk_only_broken_in_subtree <= 0) continue;
+            if (only_disk_state_broken && bnode_cold[u].disk_state_broken_in_subtree <= 0) continue;
             if (only_disk_ok && un.ckpts_in_subtree <= bnode_cold[u].disk_only_broken_in_subtree) continue;
             if (un.ckpt_id != kInvalidId) {
                 const CkptNode& c = ckpts[un.ckpt_id];
                 if (c.alive) {
-                    if ((!only_disk_broken || !c.disk_only_ok) && (!only_disk_ok || c.disk_only_ok)) {
+                    if ((!only_disk_state_broken || c.disk_state_broken) && (!only_disk_ok || c.disk_only_ok)) {
                         out.push_back(un.ckpt_id);
                     }
                 }
@@ -587,6 +624,7 @@ struct GdsRankWorker::MirrorState {
         if (tier_mask == kBitDevice) return swa_dev_mask[slot][bnode_id];
         if (tier_mask == kBitHost) return swa_host_mask[slot][bnode_id];
         if (tier_mask == kBitDisk) return swa_disk_only_mask[slot][bnode_id];
+        if (tier_mask == (kBitHost | kBitDisk)) return swa_pub_disk_mask[slot][bnode_id];
         return (tier_mask & kBitDisk) ? swa_disk_mask[slot][bnode_id] : swa_ram_mask[slot][bnode_id];
     }
 
@@ -730,14 +768,18 @@ struct GdsRankWorker::MirrorState {
                     if (page_start >= split) break;
                     const std::int32_t p_base = page_start / w.grain;
                     const std::int32_t p_end = p_base + w.per_page;
-                    first_miss =
-                        std::min(first_miss,
-                                 swaFirstMissingInPage(*it, s, p_base, std::max(0, p_base),
-                                                       std::min(w.sink_end, std::min(p_end, first_miss)), kBitDevice));
-                    first_miss =
-                        std::min(first_miss,
-                                 swaFirstMissingInPage(*it, s, p_base, std::max(w.win_first, p_base),
-                                                       std::min(w.win_end, std::min(p_end, first_miss)), kBitDevice));
+                    const std::int32_t s_lo = std::max(0, p_base);
+                    const std::int32_t s_hi = std::min(w.sink_end, std::min(p_end, first_miss));
+                    if (s_lo < s_hi) {
+                        const std::int32_t m_idx = swaFirstMissingInPage(*it, s, p_base, s_lo, s_hi, kBitDevice);
+                        if (m_idx < s_hi) first_miss = std::min(first_miss, m_idx);
+                    }
+                    const std::int32_t w_lo = std::max(w.win_first, p_base);
+                    const std::int32_t w_hi = std::min(w.win_end, std::min(p_end, first_miss));
+                    if (w_lo < w_hi) {
+                        const std::int32_t m_idx = swaFirstMissingInPage(*it, s, p_base, w_lo, w_hi, kBitDevice);
+                        if (m_idx < w_hi) first_miss = std::min(first_miss, m_idx);
+                    }
                 }
                 if (first_miss < split / w.grain) {
                     const std::int64_t at = std::int64_t{first_miss} * w.grain;
@@ -859,19 +901,22 @@ struct GdsRankWorker::MirrorState {
             if (!creates_cycle) {
                 const std::int32_t sub_ckpts = node.ckpts_in_subtree;
                 const std::int32_t sub_broken = bnode_cold[id].disk_only_broken_in_subtree;
+                const std::int32_t sub_state_broken = bnode_cold[id].disk_state_broken_in_subtree;
                 if (old_parent != kInvalidId) {
                     addSubtreeCkpts(old_parent, -sub_ckpts);
                     addSubtreeDiskBroken(old_parent, -sub_broken);
+                    addSubtreeDiskStateBroken(old_parent, -sub_state_broken);
                     detachBNodeParent(id);
                 }
                 if (new_parent != kInvalidId) {
                     attachBNodeParent(id, new_parent);
                     addSubtreeCkpts(new_parent, sub_ckpts);
                     addSubtreeDiskBroken(new_parent, sub_broken);
+                    addSubtreeDiskStateBroken(new_parent, sub_state_broken);
                 }
                 if (sub_ckpts > 0 && cfg.has_disk_tier) {
                     std::vector<std::uint32_t> sub_list;
-                    collectSubtreeCkpts(id, /*only_disk_broken=*/false, /*only_disk_ok=*/false, sub_list);
+                    collectSubtreeCkpts(id, /*only_disk_state_broken=*/false, /*only_disk_ok=*/false, sub_list);
                     for (const std::uint32_t cid : sub_list) {
                         setCkptDiskOnlyOk(cid, evaluateCkptAvailable(cid, /*disk_only=*/true));
                     }
@@ -957,6 +1002,7 @@ struct GdsRankWorker::MirrorState {
                     std::vector<std::uint64_t> nd(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> nh(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> nr(new_bnodes.size(), 0u);
+                    std::vector<std::uint64_t> npk(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> nk(new_bnodes.size(), 0u);
                     std::vector<std::uint64_t> ndo(new_bnodes.size(), 0u);
                     for (std::uint32_t old_id = 1; old_id < bnodes.size(); ++old_id) {
@@ -965,12 +1011,14 @@ struct GdsRankWorker::MirrorState {
                         nd[new_id] = swa_dev_mask[s][old_id];
                         nh[new_id] = swa_host_mask[s][old_id];
                         nr[new_id] = swa_ram_mask[s][old_id];
+                        npk[new_id] = swa_pub_disk_mask[s][old_id];
                         nk[new_id] = swa_disk_mask[s][old_id];
                         ndo[new_id] = swa_disk_only_mask[s][old_id];
                     }
                     swa_dev_mask[s].swap(nd);
                     swa_host_mask[s].swap(nh);
                     swa_ram_mask[s].swap(nr);
+                    swa_pub_disk_mask[s].swap(npk);
                     swa_disk_mask[s].swap(nk);
                     swa_disk_only_mask[s].swap(ndo);
                 }
@@ -1074,6 +1122,8 @@ struct GdsRankWorker::MirrorState {
         const int new_prom = bit(new_mask, kBitPromise);
         const int old_ram = (old_host || old_prom) ? 1 : 0;
         const int new_ram = (new_host || new_prom) ? 1 : 0;
+        const int old_pub_disk = (old_host || old_disk) ? 1 : 0;
+        const int new_pub_disk = (new_host || new_disk) ? 1 : 0;
         const int old_any_lower = (old_ram || old_disk) ? 1 : 0;
         const int new_any_lower = (new_ram || new_disk) ? 1 : 0;
         const std::int32_t swa_slot = group_to_swa_slot[g];
@@ -1093,6 +1143,10 @@ struct GdsRankWorker::MirrorState {
                 swa_ram_mask[s][bnode_id] |= bit_mask;
             else
                 swa_ram_mask[s][bnode_id] &= ~bit_mask;
+            if (new_pub_disk)
+                swa_pub_disk_mask[s][bnode_id] |= bit_mask;
+            else
+                swa_pub_disk_mask[s][bnode_id] &= ~bit_mask;
             if (new_any_lower)
                 swa_disk_mask[s][bnode_id] |= bit_mask;
             else
@@ -1106,6 +1160,8 @@ struct GdsRankWorker::MirrorState {
         const int new_ram_union = (new_dev || new_ram) ? 1 : 0;
         const int old_dev_host_union = (old_dev || old_host) ? 1 : 0;
         const int new_dev_host_union = (new_dev || new_host) ? 1 : 0;
+        const int old_dev_host_disk_union = (old_dev || old_pub_disk) ? 1 : 0;
+        const int new_dev_host_disk_union = (new_dev || new_pub_disk) ? 1 : 0;
         const int old_any_union = (old_dev || old_any_lower) ? 1 : 0;
         const int new_any_union = (new_dev || new_any_lower) ? 1 : 0;
         const int old_dev_hb = (old_dev && old_ram) ? 1 : 0;
@@ -1130,9 +1186,11 @@ struct GdsRankWorker::MirrorState {
         const int d_disk = new_disk - old_disk;
         const int d_prom = new_prom - old_prom;
         const int d_ram = new_ram - old_ram;
+        const int d_pub_disk = new_pub_disk - old_pub_disk;
         const int d_any_lower = new_any_lower - old_any_lower;
         const int d_ram_union = new_ram_union - old_ram_union;
         const int d_dev_host_union = new_dev_host_union - old_dev_host_union;
+        const int d_dev_host_disk_union = new_dev_host_disk_union - old_dev_host_disk_union;
         const int d_any_union = new_any_union - old_any_union;
         const int d_dev_hb = new_dev_hb - old_dev_hb;
         const int d_dev_db = new_dev_db - old_dev_db;
@@ -1161,6 +1219,8 @@ struct GdsRankWorker::MirrorState {
             nc.host_or_promise_state_blocks = static_cast<std::int16_t>(nc.host_or_promise_state_blocks + d_ram);
             nc.any_lower_state_blocks = static_cast<std::int16_t>(nc.any_lower_state_blocks + d_any_lower);
             nc.dev_host_state_blocks = static_cast<std::int16_t>(nc.dev_host_state_blocks + d_dev_host_union);
+            nc.dev_host_disk_state_blocks =
+                static_cast<std::int16_t>(nc.dev_host_disk_state_blocks + d_dev_host_disk_union);
             nc.ram_union_state_blocks = static_cast<std::int16_t>(nc.ram_union_state_blocks + d_ram_union);
             nc.any_union_state_blocks = static_cast<std::int16_t>(nc.any_union_state_blocks + d_any_union);
             nc.dev_state_backed_host = static_cast<std::int16_t>(nc.dev_state_backed_host + d_dev_hb);
@@ -1175,6 +1235,9 @@ struct GdsRankWorker::MirrorState {
                 nc.disk_only_state_cost += static_cast<double>(d_disk_only) * disk_c;
                 if (nc.disk_only_state_cost < 1e-12) nc.disk_only_state_cost = 0.0;
             }
+            if (d_disk < 0 && n.ckpt_id != kInvalidId) {
+                syncCkptDiskStateBroken(n.ckpt_id);
+            }
         } else {
             n.dev_kv_blocks = static_cast<std::int16_t>(n.dev_kv_blocks + d_dev);
             n.host_kv_blocks = static_cast<std::int16_t>(n.host_kv_blocks + d_host);
@@ -1184,6 +1247,7 @@ struct GdsRankWorker::MirrorState {
                 n.dev_closed_blocks = static_cast<std::int16_t>(n.dev_closed_blocks + d_dev);
                 n.host_closed_blocks = static_cast<std::int16_t>(n.host_closed_blocks + d_host);
                 n.ram_closed_blocks = static_cast<std::int16_t>(n.ram_closed_blocks + d_ram);
+                n.pub_disk_closed_blocks = static_cast<std::int16_t>(n.pub_disk_closed_blocks + d_pub_disk);
                 n.disk_closed_blocks = static_cast<std::int16_t>(n.disk_closed_blocks + d_any_lower);
                 n.disk_only_closed_blocks = static_cast<std::int16_t>(n.disk_only_closed_blocks + d_disk);
             }
@@ -1249,6 +1313,7 @@ struct GdsRankWorker::MirrorState {
             ++disk_only_broken_count;
             addSubtreeDiskBroken(bnode_id, 1);
         }
+        syncCkptDiskStateBroken(cid);
         syncMemActive(bnode_id);
     }
 
@@ -1289,6 +1354,9 @@ struct GdsRankWorker::MirrorState {
             if (disk_only_broken_count > 0) --disk_only_broken_count;
             if (bnode_id != kInvalidId) addSubtreeDiskBroken(bnode_id, -1);
         }
+        if (c.disk_state_broken) {
+            if (bnode_id != kInvalidId) addSubtreeDiskStateBroken(bnode_id, -1);
+        }
         if (bnode_id != kInvalidId && bnodes[bnode_id].ckpt_id == cid) {
             BNode& bn = bnodes[bnode_id];
             bn.ckpt_id = kInvalidId;
@@ -1296,6 +1364,7 @@ struct GdsRankWorker::MirrorState {
         }
         c.alive = false;
         c.disk_only_ok = false;
+        c.disk_state_broken = false;
         ckpt_by_hash.erase(it);
         free_ckpts.push_back(cid);
     }
@@ -1330,6 +1399,7 @@ struct GdsRankWorker::MirrorState {
             swa_dev_mask[s].assign(1, 0u);
             swa_host_mask[s].assign(1, 0u);
             swa_ram_mask[s].assign(1, 0u);
+            swa_pub_disk_mask[s].assign(1, 0u);
             swa_disk_mask[s].assign(1, 0u);
             swa_disk_only_mask[s].assign(1, 0u);
         }
@@ -1425,7 +1495,7 @@ struct GdsRankWorker::MirrorState {
 
         // --- Pass 1: Top-down route prefix & SWA state along BoundaryTree ---
         void updateSwaNodeScratch(std::uint32_t b, std::uint32_t p, const BNode& n, NodeScratch& nb_sc,
-                                  bool host_ready_here, bool ram_here, bool disk_here) {
+                                  bool host_ready_here, bool ram_here, bool pub_disk_here, bool disk_here) {
             auto& ns = sc_.nodes;
             auto& swa_sc = sc_.swa;
             if (cfg_.has_disk_tier) {
@@ -1442,6 +1512,7 @@ struct GdsRankWorker::MirrorState {
                     nb_sc.closed_dev_split_node = ns[p].closed_dev_split_node;
                     nb_sc.closed_last_missing_host = ns[p].closed_last_missing_host;
                     nb_sc.closed_last_missing_ram = ns[p].closed_last_missing_ram;
+                    nb_sc.closed_last_missing_pub_disk = ns[p].closed_last_missing_pub_disk;
                     nb_sc.closed_last_missing_disk = ns[p].closed_last_missing_disk;
                     for (std::size_t s = 0; s < num_swa_; ++s) swa_sc[s][b] = swa_sc[s][p];
                 } else {
@@ -1449,10 +1520,11 @@ struct GdsRankWorker::MirrorState {
                     nb_sc.closed_dev_split_node = kInvalidId;
                     nb_sc.closed_last_missing_host = -1;
                     nb_sc.closed_last_missing_ram = -1;
+                    nb_sc.closed_last_missing_pub_disk = -1;
                     nb_sc.closed_last_missing_disk = -1;
                     for (std::size_t s = 0; s < num_swa_; ++s) {
-                        swa_sc[s][b] =
-                            SwaNodeScratch{-1, -1, -1, -1, cfg_.group_sink_blocks[m_.active_swa_groups[s]], -1, -1, -1};
+                        swa_sc[s][b] = SwaNodeScratch{
+                            -1, -1, -1, -1, -1, cfg_.group_sink_blocks[m_.active_swa_groups[s]], -1, -1, -1, -1};
                     }
                 }
                 return;
@@ -1474,6 +1546,10 @@ struct GdsRankWorker::MirrorState {
             nb_sc.closed_last_missing_ram =
                 disconnected_root ? page_start
                                   : (ram_here ? (p == kInvalidId ? -1 : ns[p].closed_last_missing_ram) : page_start);
+            nb_sc.closed_last_missing_pub_disk =
+                disconnected_root
+                    ? page_start
+                    : (pub_disk_here ? (p == kInvalidId ? -1 : ns[p].closed_last_missing_pub_disk) : page_start);
             nb_sc.closed_last_missing_disk =
                 disconnected_root ? page_start
                                   : (disk_here ? (p == kInvalidId ? -1 : ns[p].closed_last_missing_disk) : page_start);
@@ -1486,17 +1562,19 @@ struct GdsRankWorker::MirrorState {
                 const std::int32_t base_block = page_start / grain;
 
                 SwaNodeScratch st =
-                    (p == kInvalidId) ? SwaNodeScratch{-1, -1, -1, -1, sink_blocks, -1, -1, -1} : swa_sc[s][p];
+                    (p == kInvalidId) ? SwaNodeScratch{-1, -1, -1, -1, -1, sink_blocks, -1, -1, -1, -1} : swa_sc[s][p];
                 if (disconnected_root) {
                     st.last_missing_dev = base_block - 1;
                     st.last_missing_host = base_block - 1;
                     st.last_missing_ram = base_block - 1;
+                    st.last_missing_pub_disk = base_block - 1;
                     st.last_missing_disk = base_block - 1;
                     if (sink_blocks > 0) {
                         st.sink_first_missing_dev = 0;
                         const std::int32_t sink_miss = std::min(sink_blocks, base_block) - 1;
                         st.sink_last_missing_host = sink_miss;
                         st.sink_last_missing_ram = sink_miss;
+                        st.sink_last_missing_pub_disk = sink_miss;
                         st.sink_last_missing_disk = sink_miss;
                     }
                 }
@@ -1517,6 +1595,8 @@ struct GdsRankWorker::MirrorState {
                                          st.last_missing_host, st.sink_last_missing_host);
                     updateSwaMissingBits(full_mask & ~m_.swa_ram_mask[s][b], base_block, per_page, sink_blocks,
                                          st.last_missing_ram, st.sink_last_missing_ram);
+                    updateSwaMissingBits(full_mask & ~m_.swa_pub_disk_mask[s][b], base_block, per_page, sink_blocks,
+                                         st.last_missing_pub_disk, st.sink_last_missing_pub_disk);
                     updateSwaMissingBits(full_mask & ~m_.swa_disk_mask[s][b], base_block, per_page, sink_blocks,
                                          st.last_missing_disk, st.sink_last_missing_disk);
                 } else {
@@ -1534,6 +1614,10 @@ struct GdsRankWorker::MirrorState {
                         if ((mask & (kBitHost | kBitPromise)) == 0) {
                             st.last_missing_ram = blk;
                             if (blk < sink_blocks) st.sink_last_missing_ram = blk;
+                        }
+                        if ((mask & (kBitHost | kBitDisk)) == 0) {
+                            st.last_missing_pub_disk = blk;
+                            if (blk < sink_blocks) st.sink_last_missing_pub_disk = blk;
                         }
                         if ((mask & (kBitHost | kBitPromise | kBitDisk)) == 0) {
                             st.last_missing_disk = blk;
@@ -1565,11 +1649,13 @@ struct GdsRankWorker::MirrorState {
                 const bool parent_dev = (p == kInvalidId) || (ns[p].dev_prefix_ok != 0);
                 const bool parent_host_ready = (p == kInvalidId) || (ns[p].host_ready_prefix_ok != 0);
                 const bool parent_ram = (p == kInvalidId) || (ns[p].ram_prefix_ok != 0);
+                const bool parent_pub_disk = (p == kInvalidId) || (ns[p].pub_disk_prefix_ok != 0);
                 const bool parent_disk = (p == kInvalidId) || (ns[p].disk_prefix_ok != 0);
 
                 const bool dev_here = (exp_closed == 0) || (n.dev_closed_blocks >= exp_closed);
                 const bool host_ready_here = (exp_closed == 0) || (n.host_closed_blocks >= exp_closed);
                 const bool ram_here = (exp_closed == 0) || (n.ram_closed_blocks >= exp_closed);
+                const bool pub_disk_here = (exp_closed == 0) || (n.pub_disk_closed_blocks >= exp_closed);
                 const bool disk_here = (exp_closed == 0) || (n.disk_closed_blocks >= exp_closed);
 
                 nb_sc.dev_prefix_ok = (parent_dev && dev_here) ? 1 : 0;
@@ -1577,6 +1663,7 @@ struct GdsRankWorker::MirrorState {
                     (n.dev_kv_blocks > 0 || (p != kInvalidId && ns[p].has_dev_in_ancestors != 0)) ? 1 : 0;
                 nb_sc.host_ready_prefix_ok = (nb_sc.dev_prefix_ok || (parent_host_ready && host_ready_here)) ? 1 : 0;
                 nb_sc.ram_prefix_ok = (nb_sc.dev_prefix_ok || (parent_ram && ram_here)) ? 1 : 0;
+                nb_sc.pub_disk_prefix_ok = (nb_sc.host_ready_prefix_ok || (parent_pub_disk && pub_disk_here)) ? 1 : 0;
                 nb_sc.disk_prefix_ok = (nb_sc.ram_prefix_ok || (parent_disk && disk_here)) ? 1 : 0;
 
                 // Fused Pass 2c initialization while `nb_sc` and `n` are hot in L1 cache.
@@ -1618,7 +1705,7 @@ struct GdsRankWorker::MirrorState {
                                 : (((p == kInvalidId) ? 0 : sc_.disk_prefix[p].dirty_blocks) + n.host_kv_dirty_blocks);
                     }
                 } else {
-                    updateSwaNodeScratch(b, p, n, nb_sc, host_ready_here, ram_here, disk_here);
+                    updateSwaNodeScratch(b, p, n, nb_sc, host_ready_here, ram_here, pub_disk_here, disk_here);
                 }
             }
         }
@@ -1797,7 +1884,8 @@ struct GdsRankWorker::MirrorState {
             }
         }
 
-        // mode: 0 = published Host only (ready), 1 = Host|Promise (ram), 2 = Host|Promise|Disk
+        // mode: 0 = published Host only (ready), 1 = Host|Promise (ram), 2 = Host|Promise|Disk,
+        //       3 = published Host|Disk (excludes Promise)
         bool swaSuffixCovered(const CkptNode& c, const BNode& bn, std::uint32_t full_bnode, std::int32_t full,
                               std::int32_t tail, std::int32_t split, bool device_tail, int mode) const noexcept {
             if (full > split) {
@@ -1805,6 +1893,7 @@ struct GdsRankWorker::MirrorState {
                 const auto& full_ns = sc_.nodes[full_bnode];
                 const std::int32_t closed_miss = (mode == 0)   ? full_ns.closed_last_missing_host
                                                  : (mode == 1) ? full_ns.closed_last_missing_ram
+                                                 : (mode == 3) ? full_ns.closed_last_missing_pub_disk
                                                                : full_ns.closed_last_missing_disk;
                 if (closed_miss >= split) return false;
                 for (std::size_t s = 0; s < num_swa_; ++s) {
@@ -1816,6 +1905,7 @@ struct GdsRankWorker::MirrorState {
                     if (split_blk < std::min(w.sink_end, full_blk)) {
                         const std::int32_t s_miss = (mode == 0)   ? full_swa.sink_last_missing_host
                                                     : (mode == 1) ? full_swa.sink_last_missing_ram
+                                                    : (mode == 3) ? full_swa.sink_last_missing_pub_disk
                                                                   : full_swa.sink_last_missing_disk;
                         if (s_miss >= split_blk) return false;
                     }
@@ -1823,6 +1913,7 @@ struct GdsRankWorker::MirrorState {
                     if (w_lo < std::min(w.win_end, full_blk)) {
                         const std::int32_t w_miss = (mode == 0)   ? full_swa.last_missing_host
                                                     : (mode == 1) ? full_swa.last_missing_ram
+                                                    : (mode == 3) ? full_swa.last_missing_pub_disk
                                                                   : full_swa.last_missing_disk;
                         if (w_miss >= w_lo) return false;
                     }
@@ -1832,19 +1923,22 @@ struct GdsRankWorker::MirrorState {
                 const std::int32_t exp_tail_closed = m_.expectedClosedBlocks(tail);
                 const std::int32_t have_closed = (mode == 0)   ? bn.host_closed_blocks
                                                  : (mode == 1) ? bn.ram_closed_blocks
+                                                 : (mode == 3) ? bn.pub_disk_closed_blocks
                                                                : bn.disk_closed_blocks;
                 if (exp_tail_closed > 0 && have_closed < exp_tail_closed) return false;
                 const std::uint8_t tier_mask =
-                    (mode == 0) ? kBitHost
-                                : ((mode == 1) ? (kBitHost | kBitPromise) : (kBitHost | kBitPromise | kBitDisk));
+                    (mode == 0)
+                        ? kBitHost
+                        : ((mode == 1) ? (kBitHost | kBitPromise)
+                                       : ((mode == 3) ? (kBitHost | kBitDisk) : (kBitHost | kBitPromise | kBitDisk)));
                 if (!m_.swaTailCovered(c.bnode_id, tail, tier_mask)) return false;
             }
             return true;
         }
 
         void evaluateSwaRoute(std::uint32_t cid, const CkptNode& c, const BNode& bn, bool dev_state_ok,
-                              bool ready_state_ok, bool ram_state_ok, bool disk_state_ok, bool& dev_ok, bool& ready_ok,
-                              bool& ram_ok, bool& disk_ok) {
+                              bool ready_state_ok, bool ram_state_ok, bool pub_disk_state_ok, bool disk_state_ok,
+                              bool& dev_ok, bool& ready_ok, bool& ram_ok, bool& pub_disk_ok, bool& disk_ok) {
             const std::int32_t tail = c.tokens % page_;
             const std::int32_t full = c.tokens - tail;
             const std::uint32_t full_bnode = (tail == 0) ? c.bnode_id : bn.parent_id;
@@ -1873,8 +1967,10 @@ struct GdsRankWorker::MirrorState {
                         if (p_base < w_end) {
                             const std::int32_t lo = std::max(w.win_first, p_base);
                             const std::int32_t hi = std::min(w_end, p_end);
-                            first_miss =
-                                std::min(first_miss, m_.swaFirstMissingInPage(cur, s, p_base, lo, hi, kBitDevice));
+                            if (lo < hi) {
+                                const std::int32_t m_idx = m_.swaFirstMissingInPage(cur, s, p_base, lo, hi, kBitDevice);
+                                if (m_idx < hi) first_miss = std::min(first_miss, m_idx);
+                            }
                         }
                     }
                     if (first_miss < w_end) {
@@ -1909,8 +2005,10 @@ struct GdsRankWorker::MirrorState {
                                                                      /*mode=*/0));
             ram_ok = ready_ok ||
                      (ram_state_ok && swaSuffixCovered(c, bn, full_bnode, full, tail, split, device_tail, /*mode=*/1));
-            disk_ok = !ram_ok && cfg_.has_disk_tier && disk_state_ok &&
-                      swaSuffixCovered(c, bn, full_bnode, full, tail, split, device_tail, /*mode=*/2);
+            pub_disk_ok = !ram_ok && cfg_.has_disk_tier && pub_disk_state_ok &&
+                          swaSuffixCovered(c, bn, full_bnode, full, tail, split, device_tail, /*mode=*/3);
+            disk_ok = pub_disk_ok || (!ram_ok && cfg_.has_disk_tier && disk_state_ok &&
+                                      swaSuffixCovered(c, bn, full_bnode, full, tail, split, device_tail, /*mode=*/2));
         }
 
         void evaluateCheckpoints() {
@@ -1923,27 +2021,32 @@ struct GdsRankWorker::MirrorState {
                 const bool dev_state_ok = bn.dev_state_blocks >= cfg_.num_state_groups;
                 const bool ready_state_ok = bc.dev_host_state_blocks >= cfg_.num_state_groups;
                 const bool ram_state_ok = bc.ram_union_state_blocks >= cfg_.num_state_groups;
+                const bool pub_disk_state_ok = bc.dev_host_disk_state_blocks >= cfg_.num_state_groups;
                 const bool disk_state_ok = bc.any_union_state_blocks >= cfg_.num_state_groups;
 
                 bool dev_ok = false;
                 bool ready_ok = false;
                 bool ram_ok = false;
+                bool pub_disk_ok = false;
                 bool disk_ok = false;
                 if (!has_swa_) {
                     const auto& b_ns = sc_.nodes[c.bnode_id];
                     dev_ok = dev_state_ok && (b_ns.dev_prefix_ok != 0);
                     ready_ok = dev_ok || (ready_state_ok && (b_ns.host_ready_prefix_ok != 0));
                     ram_ok = ready_ok || (ram_state_ok && (b_ns.ram_prefix_ok != 0));
-                    disk_ok = !ram_ok && cfg_.has_disk_tier && disk_state_ok && (b_ns.disk_prefix_ok != 0);
+                    pub_disk_ok = !ram_ok && cfg_.has_disk_tier && pub_disk_state_ok && (b_ns.pub_disk_prefix_ok != 0);
+                    disk_ok =
+                        pub_disk_ok || (!ram_ok && cfg_.has_disk_tier && disk_state_ok && (b_ns.disk_prefix_ok != 0));
                 } else {
-                    evaluateSwaRoute(cid, c, bn, dev_state_ok, ready_state_ok, ram_state_ok, disk_state_ok, dev_ok,
-                                     ready_ok, ram_ok, disk_ok);
+                    evaluateSwaRoute(cid, c, bn, dev_state_ok, ready_state_ok, ram_state_ok, pub_disk_state_ok,
+                                     disk_state_ok, dev_ok, ready_ok, ram_ok, pub_disk_ok, disk_ok);
                 }
 
                 const bool avail_now = (ram_ok || disk_ok);
+                const bool pending_now = (!ready_ok && ram_ok) || (disk_ok && !pub_disk_ok);
                 if (ready_ok) ++snap_->ready_units;
                 if (dev_ok) ++snap_->device_ready_units;
-                if (!ready_ok && ram_ok) ++snap_->pending_units;
+                if (pending_now) ++snap_->pending_units;
                 if (disk_ok) ++snap_->disk_recoverable_units;
                 if (!avail_now) ++snap_->broken_units;
 
@@ -2615,12 +2718,57 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
     MirrorState& m = *mirror_;
     std::vector<std::uint32_t> affected_ckpts;
     std::vector<std::uint8_t> was_avail;
+    std::vector<std::uint32_t> pending_disk_repair_bnodes;
+
+    // Coalesces consecutive Disk KV registrations that may repair broken checkpoints holding
+    // complete Disk State into a single deduplicated O(|touched subtree|) pass before any
+    // Disk erase or structural mutation so loss accounting stays strictly ordered.
+    auto flush_pending_disk_repairs = [&]() {
+        if (pending_disk_repair_bnodes.empty()) return;
+        std::unordered_set<std::uint32_t> repair_visited;
+        std::vector<std::uint32_t> repair_stack;
+        repair_visited.reserve(pending_disk_repair_bnodes.size() * 2);
+        repair_stack.reserve(pending_disk_repair_bnodes.size());
+        for (const std::uint32_t root : pending_disk_repair_bnodes) {
+            if (root == kInvalidId || root >= m.bnodes.size()) continue;
+            if (!m.bnodes[root].alive || m.bnode_cold[root].disk_state_broken_in_subtree <= 0) continue;
+            if (repair_visited.insert(root).second) repair_stack.push_back(root);
+        }
+        pending_disk_repair_bnodes.clear();
+        affected_ckpts.clear();
+        std::size_t guard = 0;
+        const std::size_t max_steps = m.bnodes.size();
+        while (!repair_stack.empty() && guard++ < max_steps) {
+            const std::uint32_t u = repair_stack.back();
+            repair_stack.pop_back();
+            const BNode& un = m.bnodes[u];
+            if (!un.alive || m.bnode_cold[u].disk_state_broken_in_subtree <= 0) continue;
+            if (un.ckpt_id != kInvalidId && m.ckpts[un.ckpt_id].disk_state_broken) {
+                affected_ckpts.push_back(un.ckpt_id);
+            }
+            for (std::uint32_t ch = m.bnode_cold[u].first_child_bnode; ch != kInvalidId;
+                 ch = m.bnode_cold[ch].next_sibling_bnode) {
+                if (m.bnodes[ch].alive && m.bnode_cold[ch].disk_state_broken_in_subtree > 0 &&
+                    repair_visited.insert(ch).second) {
+                    repair_stack.push_back(ch);
+                }
+            }
+        }
+        for (const std::uint32_t cid : affected_ckpts) {
+            if (m.ckpts[cid].disk_state_broken) {
+                m.setCkptDiskOnlyOk(cid, m.evaluateCkptAvailable(cid, /*disk_only=*/true));
+            }
+        }
+    };
+
     for (const auto& ev : batch.events) {
         switch (ev.kind) {
             case GdsMutationKind::kBoundaryLink:
+                flush_pending_disk_repairs();
                 m.applyBoundaryLink(ev.hash, ev.parent, ev.tokens, ev.tail_tokens);
                 break;
             case GdsMutationKind::kBoundaryErase:
+                flush_pending_disk_repairs();
                 m.applyBoundaryErase(ev.hash);
                 break;
             case GdsMutationKind::kEntryRegister: {
@@ -2652,23 +2800,16 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                             if (cid != kInvalidId && m.ckpts[cid].alive && !m.ckpts[cid].disk_only_ok &&
                                 m.bnode_cold[bnode_id].disk_state_blocks >= m.cfg.num_state_groups) {
                                 m.setCkptDiskOnlyOk(cid, m.evaluateCkptAvailable(cid, /*disk_only=*/true));
+                                m.syncCkptDiskStateBroken(cid);
                             }
                         } else if ((m.cfg.group_is_prefix_closed[g] || m.group_to_swa_slot[g] >= 0) &&
-                                   m.bnode_cold[bnode_id].disk_only_broken_in_subtree > 0) {
+                                   m.bnode_cold[bnode_id].disk_state_broken_in_subtree > 0) {
                             const BNode& bn = m.bnodes[bnode_id];
                             const bool closed_ready =
                                 !m.cfg.group_is_prefix_closed[g] ||
                                 bn.disk_only_closed_blocks >= m.expectedClosedBlocks(bn.tail_tokens);
                             if (closed_ready) {
-                                m.collectSubtreeCkpts(bnode_id, /*only_disk_broken=*/true, /*only_disk_ok=*/false,
-                                                      affected_ckpts);
-                                for (const std::uint32_t cid : affected_ckpts) {
-                                    const std::uint32_t cb = m.ckpts[cid].bnode_id;
-                                    if (cb != kInvalidId &&
-                                        m.bnode_cold[cb].disk_state_blocks >= m.cfg.num_state_groups) {
-                                        m.setCkptDiskOnlyOk(cid, m.evaluateCkptAvailable(cid, /*disk_only=*/true));
-                                    }
-                                }
+                                pending_disk_repair_bnodes.push_back(bnode_id);
                             }
                         }
                     }
@@ -2681,6 +2822,7 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                 } else if (ev.tier == CacheTier::kHost) {
                     m.updateBlockMask(ev.key, 0, kBitHost | kBitHostDemoted);
                 } else {
+                    flush_pending_disk_repairs();
                     const bool check_disk = m.cfg.has_disk_tier && ev.key.group_id < m.cfg.num_groups;
                     std::uint32_t bnode_id = kInvalidId;
                     std::uint8_t old_mask = 0;
@@ -2710,10 +2852,10 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                             affected_ckpts.push_back(cid);
                         }
                     } else if (!has_host_or_promise) {
-                        m.collectSubtreeCkpts(bnode_id, /*only_disk_broken=*/false, /*only_disk_ok=*/false,
+                        m.collectSubtreeCkpts(bnode_id, /*only_disk_state_broken=*/false, /*only_disk_ok=*/false,
                                               affected_ckpts);
                     } else {
-                        m.collectSubtreeCkpts(bnode_id, /*only_disk_broken=*/false, /*only_disk_ok=*/true,
+                        m.collectSubtreeCkpts(bnode_id, /*only_disk_state_broken=*/false, /*only_disk_ok=*/true,
                                               affected_ckpts);
                     }
                     if (!has_host_or_promise) {
@@ -2748,12 +2890,14 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                 m.updateBlockMask(ev.key, ev.flag ? kBitPromise : 0, ev.flag ? 0 : kBitPromise);
                 break;
             case GdsMutationKind::kCheckpointObserve:
+                flush_pending_disk_repairs();
                 m.applyCheckpointObserve(ev);
                 break;
             case GdsMutationKind::kCheckpointReparent:
                 m.applyCheckpointReparent(ev.hash, ev.parent);
                 break;
             case GdsMutationKind::kCheckpointRemove:
+                flush_pending_disk_repairs();
                 m.applyCheckpointRemove(ev.hash);
                 break;
             case GdsMutationKind::kCheckpointStamp:
@@ -2764,10 +2908,12 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                 m.host_watermark = std::max(m.host_watermark, ev.value2);
                 break;
             case GdsMutationKind::kCheckpointClear:
+                pending_disk_repair_bnodes.clear();
                 m.applyClear();
                 break;
         }
     }
+    flush_pending_disk_repairs();
     m.compactIfNeeded();
 }
 

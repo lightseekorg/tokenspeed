@@ -105,8 +105,10 @@ public:
     std::size_t TrackedLeaves() const noexcept { return versions_.size(); }
 
     // Plans Disk victims for the longest satisfiable prefix of [first_miss, group_ids.size())
-    // using O(|orphans|) true Disk orphans -> kDiskMemBacked (State + O(1) Host-backed KV) ->
-    // kDiskUnbacked (all-tier leaf). Never mutates persistent `heap_` or `versions_`.
+    // using O(|orphans|) true Disk orphans -> kDiskMemBacked (State + O(1) lossless KV) ->
+    // kDiskUnbacked (all-tier leaf). Never commits speculative planning mutations against
+    // persistent state; only lazily purges entries whose live state has become ineligible
+    // (re-added automatically when BoundaryTree re-notifies).
     void PlanPrefix(const BlockPool& pool, std::span<const std::uint32_t> group_ids,
                     std::span<const std::int32_t> buckets, std::size_t first_miss,
                     const VictimAvoidPredicate& avoid_victim, std::vector<VictimMember>& out_victims,
@@ -194,29 +196,45 @@ private:
             }
 
             if (!accepted_rows.empty()) {
-                // Minimize redundant trailing victim groups while preserving both atomic
-                // kDiskUnbacked segments and ancestor-child dependencies: never restore a
-                // dropped child checkpoint whose ancestor checkpoint stays evicted.
-                std::unordered_set<const BoundaryTree::Node*> kept_evicted_ancestors;
+                // Minimize redundant trailing victim groups while preserving atomic kDiskUnbacked
+                // segments and all shared KV prefix dependencies (both parent-child checkpoints
+                // and sibling leaves sharing a forkless prefix): never restore a dropped
+                // checkpoint if any node along its boundary path remains evicted in this plan.
+                std::size_t remaining_unbacked = 0;
+                for (const auto& g : planned_groups_) {
+                    if (!g.members.empty() && g.dropped_unbacked_node != nullptr) ++remaining_unbacked;
+                }
+                std::unordered_set<const BoundaryTree::Node*> kept_evicted_nodes;
+                auto record_kept_evictions = [&](const VictimGroup& g) {
+                    if (remaining_unbacked == 0) return;
+                    if (g.dropped_unbacked_node != nullptr) {
+                        kept_evicted_nodes.insert(g.dropped_unbacked_node);
+                    }
+                    for (const auto* kv_node : g.evicted_kv_nodes) {
+                        kept_evicted_nodes.insert(kv_node);
+                    }
+                };
                 for (auto it = planned_groups_.rbegin(); it != planned_groups_.rend(); ++it) {
                     if (it->members.empty()) continue;
-                    bool blocked_by_evicted_ancestor = false;
-                    if (it->dropped_unbacked_node != nullptr && !kept_evicted_ancestors.empty()) {
-                        for (const auto* anc = it->dropped_unbacked_node->parent; anc != nullptr; anc = anc->parent) {
-                            if (kept_evicted_ancestors.contains(anc)) {
-                                blocked_by_evicted_ancestor = true;
+                    if (it->dropped_unbacked_node != nullptr && remaining_unbacked > 0) --remaining_unbacked;
+                    bool blocked_by_evicted_dep = false;
+                    if (it->dropped_unbacked_node != nullptr && !kept_evicted_nodes.empty()) {
+                        for (const auto* anc = it->dropped_unbacked_node; anc != nullptr; anc = anc->parent) {
+                            if (kept_evicted_nodes.contains(anc)) {
+                                blocked_by_evicted_dep = true;
                                 break;
                             }
                         }
                     }
-                    if (blocked_by_evicted_ancestor) continue;
+                    if (blocked_by_evicted_dep) {
+                        record_kept_evictions(*it);
+                        continue;
+                    }
 
                     for (const auto& m : it->members) plan_.Restore(m.group_id, m.location);
                     if (!plan_.Fits(demands_)) {
                         for (const auto& m : it->members) plan_.Remove(m.group_id, m.location);
-                        if (it->dropped_unbacked_node != nullptr) {
-                            kept_evicted_ancestors.insert(it->dropped_unbacked_node);
-                        }
+                        record_kept_evictions(*it);
                     } else {
                         it->members.clear();
                     }
@@ -231,6 +249,7 @@ private:
         struct VictimGroup {
             std::vector<VictimMember> members;
             const BoundaryTree::Node* dropped_unbacked_node{nullptr};
+            std::vector<const BoundaryTree::Node*> evicted_kv_nodes;
         };
 
         std::int32_t liveAnySubtree(const BoundaryTree::Node& n) const {
@@ -460,8 +479,14 @@ private:
                 if (!collectDiskKvPage(*p, page_victims, [](std::size_t, const CacheKey&) { return true; })) {
                     break;
                 }
+                bool added_page_kv = false;
                 for (const auto& vm : page_victims) {
-                    tryAddVictimTo(atomic_leaf, vm.group_id, vm.location);
+                    if (tryAddVictimTo(atomic_leaf, vm.group_id, vm.location)) {
+                        added_page_kv = true;
+                    }
+                }
+                if (added_page_kv) {
+                    atomic_leaf.evicted_kv_nodes.push_back(p);
                 }
             }
             if (!atomic_leaf.members.empty()) {
