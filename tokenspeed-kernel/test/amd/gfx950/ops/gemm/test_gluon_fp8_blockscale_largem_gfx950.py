@@ -26,7 +26,7 @@ import importlib
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -34,7 +34,6 @@ if not is_cdna4():
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.workspace import capture_session
-from torch.profiler import ProfilerActivity, profile
 
 amd_mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
 midm = importlib.import_module(
@@ -167,13 +166,9 @@ def test_band_rows_match_launching_each_part_alone(m, n, k, rows):
 
 def launched(fn) -> list[str]:
     fn()
-    torch.cuda.synchronize()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as names:
         fn()
-        torch.cuda.synchronize()
-    names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
-    # HIP reports kernel descriptor symbols (``<kernel>.kd``).
-    return [name.removesuffix(".kd") for name in names if name.startswith("gluon_mm_")]
+    return [name for name in names if name.startswith("gluon_mm_")]
 
 
 GENERAL = "gluon_mm_mxfp8_gfx950"
