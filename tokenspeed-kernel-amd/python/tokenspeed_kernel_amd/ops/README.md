@@ -5000,10 +5000,11 @@ itself.
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for HC4
 streams (registered for H2048 / H2560 and R256 / R320) at every row count.
 Decode batches run as two Gluon launches: a split-K down projection
-and an up projection whose epilogue applies the gate. A batch takes this path
-when it has at most 256 rows and its down launch has at most 640 workgroups.
-The row maximum is 256 rows at H2048 / R256 and 192 rows at H2560 / R320.
-256 rows are 64 requests with three speculative tokens each.
+and an up projection whose epilogue applies the gate. A batch of up to 192
+rows (`MAX_ROWS`) takes this path. A batch of 193 to 256 rows
+(`MAX_SPLIT_K_ROWS`) takes it when its down launch has at most 640
+workgroups. The row maximum is thus 256 rows at H2048 / R256 and 192 rows at
+H2560 / R320. 256 rows are 64 requests with three speculative tokens each.
 Larger batches run the down projection as a
 dense GEMM followed by `gluon_hyperconnection_mix_up_prefill_gfx950`, which
 fuses the up projection with the gated branch sum so the `[rows, 4 * H]` gate
@@ -5037,8 +5038,16 @@ never reaches memory.
   grows by about 0.03 us per row, since each extra 64-row tile adds
   `n_tiles * split_k` workgroups that each stream 128 KB of activation. Per-bucket
   workspaces are sized from the bucket's largest row count.
+- `MAX_ROWS` keeps its value of 192: every supported shape accepts each row
+  count up to it, so a caller can select by `rows <= MAX_ROWS` alone.
+  `supports_gluon_hyperconnection_mix_gfx950` also gives the bound past it.
 - The split-K workspace (FP32 partials and self-resetting arrival counters)
   is shared per device and tiling, so launches must be ordered on one stream.
+  The launcher allocates each new workspace in the scope that its optional
+  `workspace_region` argument gives. `tokenspeed-kernel` passes the
+  gated-residual workspace region, so a memory release keeps the workspace's
+  address and contents. Without the argument, the workspace comes from the
+  ordinary allocator.
 
 #### Algorithm
 

@@ -47,6 +47,7 @@ __all__ = [
     "fused_swiglu_fp8_ue8m0",
     "fused_swiglu_fp8_ue8m0_masked_packed",
     "moe_finalize_add_shared",
+    "moe_finalize_deferred",
     "moe_finalize_gate_add",
     "relu2",
     "sigmoid_mul",
@@ -334,45 +335,75 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def moe_finalize_gate_add(moe_output: DeferredMoEOutput) -> torch.Tensor:
+def moe_finalize_gate_add(
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor | None,
+    expert_weights: torch.Tensor,
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    shared_output: torch.Tensor,
+) -> torch.Tensor:
     """MoE finalize fused with ``fused_gate_sigmoid_mul_add``.
 
-    ``out[t] = bf16(bf16(sum_k route_weights[t, k] *
-    route_outputs[route_rows[t * top_k + k]]) + sigmoid(moe_input[t] .
-    shared_gate_weight) * shared_output[t])``, bitwise equal to the TRT-LLM
-    finalize followed by ``fused_gate_sigmoid_mul_add``.
+    ``out[t] = bf16(bf16(sum_k w[t, k] * gemm2_out[perm[t, k]]) +
+    sigmoid(hidden_states[t] . gate_weight) * shared_output[t])``, bitwise equal
+    to the TRT-LLM finalize followed by ``fused_gate_sigmoid_mul_add``.
+
+    Args:
+        gemm2_out: ``[permuted_rows, hidden_padded]`` bf16 expert outputs from a
+            ``do_finalize=False`` MoE call.
+        expanded_idx_to_permuted_idx: ``[tokens * top_k]`` int32 row map (-1: not
+            local), or None when row ``token * top_k + k`` holds route ``k`` of
+            ``token`` and every row is defined (``MoELayer``'s token-order
+            deferred output).
+        expert_weights: ``[tokens, top_k]`` routing weights.
+        hidden_states: ``[tokens, hidden]`` MoE input (the gate's input).
+        gate_weight: ``[hidden]`` shared-expert gate weight.
+        shared_output: ``[tokens, hidden]`` shared-expert output.
+
+    Returns:
+        A new ``[tokens, hidden]`` bf16 tensor.
+    """
+    if hidden_states.ndim != 2 or not hidden_states.is_contiguous():
+        raise ValueError("hidden_states must be a contiguous 2D tensor")
+    num_tokens, hidden_dim = hidden_states.shape
+    if hidden_states.dtype != torch.bfloat16 or gemm2_out.dtype != torch.bfloat16:
+        raise ValueError("moe_finalize_gate_add expects bf16 activations")
+    if gate_weight.shape != (hidden_dim,) or not gate_weight.is_contiguous():
+        raise ValueError("gate_weight must be a contiguous [hidden] vector")
+    return _moe_finalize(
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        num_tokens,
+        hidden_dim,
+        shared_output,
+        hidden_states=hidden_states,
+        gate_weight=gate_weight,
+    )
+
+
+def moe_finalize_deferred(moe_output: DeferredMoEOutput) -> torch.Tensor:
+    """Finalize a deferred MoE block output.
+
+    ``moe_finalize_gate_add`` of the operands that ``moe_output`` holds. That
+    function checks them, so its errors use its parameter names. The fields
+    of ``DeferredMoEOutput`` are in the order of those parameters.
 
     Args:
         moe_output: The deferred MoE block output. ``DeferredMoEOutput``
             gives the shape and dtype of each operand.
 
     Returns:
-        A new ``[tokens, hidden]`` bf16 tensor.
+        A new ``[tokens, hidden]`` bf16 tensor, the MoE block output.
     """
-    moe_input = moe_output.moe_input
-    shared_gate_weight = moe_output.shared_gate_weight
-    if moe_input.ndim != 2 or not moe_input.is_contiguous():
-        raise ValueError("moe_input must be a contiguous 2D tensor")
-    num_tokens, hidden_dim = moe_input.shape
-    if (
-        moe_input.dtype != torch.bfloat16
-        or moe_output.route_outputs.dtype != torch.bfloat16
-    ):
-        raise ValueError("moe_finalize_gate_add expects bf16 activations")
-    if (
-        shared_gate_weight.shape != (hidden_dim,)
-        or not shared_gate_weight.is_contiguous()
-    ):
-        raise ValueError("shared_gate_weight must be a contiguous [hidden] vector")
-    return _moe_finalize(
-        moe_output.route_outputs,
-        moe_output.route_rows,
-        moe_output.route_weights,
-        num_tokens,
-        hidden_dim,
-        moe_output.shared_output,
-        hidden_states=moe_input,
-        gate_weight=shared_gate_weight,
+    return moe_finalize_gate_add(
+        gemm2_out=moe_output.route_outputs,
+        expanded_idx_to_permuted_idx=moe_output.route_rows,
+        expert_weights=moe_output.route_weights,
+        hidden_states=moe_output.moe_input,
+        gate_weight=moe_output.shared_gate_weight,
+        shared_output=moe_output.shared_output,
     )
 
 
@@ -445,9 +476,7 @@ def _moe_finalize(
         or gemm2_out.stride(1) != 1
         or gemm2_out.shape[1] < hidden_dim
     ):
-        raise ValueError(
-            "the route outputs must be [rows, >= hidden] with unit column stride"
-        )
+        raise ValueError("gemm2_out must be [rows, >= hidden] with unit column stride")
     out = torch.empty(
         (num_tokens, hidden_dim), dtype=torch.bfloat16, device=gemm2_out.device
     )
@@ -455,15 +484,15 @@ def _moe_finalize(
         return out
     top_k = expert_weights.shape[-1]
     if expert_weights.ndim != 2 or expert_weights.shape[0] < num_tokens:
-        raise ValueError("the route weights must be [tokens, top_k]")
+        raise ValueError("expert_weights must be [tokens, top_k]")
     token_order = expanded_idx_to_permuted_idx is None
     if token_order:
         if gemm2_out.shape[0] < num_tokens * top_k:
-            raise ValueError("token-order route outputs must hold tokens * top_k rows")
+            raise ValueError("token-order gemm2_out must hold tokens * top_k rows")
         # The kernel takes no row map; any int32 tensor fills the argument.
         expanded_idx_to_permuted_idx = gemm2_out.new_empty((1,), dtype=torch.int32)
     elif expanded_idx_to_permuted_idx.numel() < num_tokens * top_k:
-        raise ValueError("the route row map must hold tokens * top_k rows")
+        raise ValueError("expanded_idx_to_permuted_idx must hold tokens * top_k rows")
     # Only the first tokens' rows are read, densely in [token, k] order.
     expert_weights = expert_weights[:num_tokens].contiguous()
     expanded_idx_to_permuted_idx = expanded_idx_to_permuted_idx.reshape(-1).contiguous()

@@ -26,6 +26,7 @@ from tokenspeed_kernel.ops.activation.triton import (
     _relu2_kernel,
     fused_gate_sigmoid_mul_add,
     moe_finalize_add_shared,
+    moe_finalize_deferred,
     moe_finalize_gate_add,
     relu2,
     sigmoid_mul,
@@ -536,7 +537,7 @@ def test_moe_finalize_gate_add_matches_finalize_then_gate(
     )
 
     out = moe_finalize_gate_add(
-        DeferredMoEOutput(gemm2_out, permuted, weights, hidden, gate_weight, shared)
+        gemm2_out, permuted, weights, hidden, gate_weight, shared
     )
 
     assert out.shape == (num_tokens, hidden_dim) and out.dtype == torch.bfloat16
@@ -554,13 +555,37 @@ def test_moe_finalize_gate_add_token_order_matches_identity_map(
     )
     identity = torch.arange(num_tokens * 10, device=device, dtype=torch.int32)
     mapped = moe_finalize_gate_add(
-        DeferredMoEOutput(gemm2_out, identity, weights, hidden, gate_weight, shared)
+        gemm2_out, identity, weights, hidden, gate_weight, shared
     )
     # None: row token * top_k + k holds route k of the token.
     token_order = moe_finalize_gate_add(
-        DeferredMoEOutput(gemm2_out, None, weights, hidden, gate_weight, shared)
+        gemm2_out, None, weights, hidden, gate_weight, shared
     )
     torch.testing.assert_close(token_order, mapped, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("token_order", [False, True])
+def test_moe_finalize_deferred_matches_the_gate_add(
+    token_order: bool, device: str
+) -> None:
+    gemm2_out, permuted, weights, hidden, gate_weight, shared = _moe_finalize_inputs(
+        17, 2560, 10, 0, torch.float32, device
+    )
+    route_rows = None if token_order else permuted
+    expected = moe_finalize_gate_add(
+        gemm2_out, route_rows, weights, hidden, gate_weight, shared
+    )
+    actual = moe_finalize_deferred(
+        DeferredMoEOutput(
+            route_outputs=gemm2_out,
+            route_rows=route_rows,
+            route_weights=weights,
+            moe_input=hidden,
+            shared_gate_weight=gate_weight,
+            shared_output=shared,
+        )
+    )
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("with_shared", [False, True])
@@ -588,9 +613,7 @@ def test_moe_finalize_add_shared_is_the_gate_add_with_a_unit_gate(
     ones = torch.ones(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
     gate = torch.ones(hidden_dim, device=device, dtype=torch.bfloat16)
     added = shared if with_shared else torch.zeros_like(shared)
-    expected = moe_finalize_gate_add(
-        DeferredMoEOutput(gemm2_out, permuted, weights, ones, gate, added)
-    )
+    expected = moe_finalize_gate_add(gemm2_out, permuted, weights, ones, gate, added)
     actual = moe_finalize_add_shared(
         gemm2_out, permuted, weights, shared if with_shared else None, hidden_dim
     )
@@ -599,14 +622,12 @@ def test_moe_finalize_add_shared_is_the_gate_add_with_a_unit_gate(
 
 def test_moe_finalize_gate_add_empty(device: str) -> None:
     out = moe_finalize_gate_add(
-        DeferredMoEOutput(
-            route_outputs=torch.empty(0, 256, device=device, dtype=torch.bfloat16),
-            route_rows=torch.empty(0, device=device, dtype=torch.int32),
-            route_weights=torch.empty(0, 4, device=device, dtype=torch.bfloat16),
-            moe_input=torch.empty(0, 256, device=device, dtype=torch.bfloat16),
-            shared_gate_weight=torch.randn(256, device=device, dtype=torch.bfloat16),
-            shared_output=torch.empty(0, 256, device=device, dtype=torch.bfloat16),
-        )
+        torch.empty(0, 256, device=device, dtype=torch.bfloat16),
+        torch.empty(0, device=device, dtype=torch.int32),
+        torch.empty(0, 4, device=device, dtype=torch.bfloat16),
+        torch.empty(0, 256, device=device, dtype=torch.bfloat16),
+        torch.randn(256, device=device, dtype=torch.bfloat16),
+        torch.empty(0, 256, device=device, dtype=torch.bfloat16),
     )
     assert out.shape == (0, 256)
 
@@ -617,21 +638,15 @@ def test_moe_finalize_gate_add_rejects_bad_shapes(device: str) -> None:
     )
     with pytest.raises(ValueError, match="shared_output"):
         moe_finalize_gate_add(
-            DeferredMoEOutput(
-                gemm2_out, permuted, weights, hidden, gate_weight, shared[:2]
-            )
+            gemm2_out, permuted, weights, hidden, gate_weight, shared[:2]
         )
-    with pytest.raises(ValueError, match="route outputs"):
+    with pytest.raises(ValueError, match="gemm2_out"):
         moe_finalize_gate_add(
-            DeferredMoEOutput(
-                gemm2_out[:, :128], permuted, weights, hidden, gate_weight, shared
-            )
+            gemm2_out[:, :128], permuted, weights, hidden, gate_weight, shared
         )
-    with pytest.raises(ValueError, match="route row map"):
+    with pytest.raises(ValueError, match="expanded_idx_to_permuted_idx"):
         moe_finalize_gate_add(
-            DeferredMoEOutput(
-                gemm2_out, permuted[:-1], weights, hidden, gate_weight, shared
-            )
+            gemm2_out, permuted[:-1], weights, hidden, gate_weight, shared
         )
 
 
@@ -642,7 +657,7 @@ def test_moe_finalize_gate_add_compiles_once_across_batch_sizes(device: str) -> 
         )
         # The expert layout pads gemm2_out with rows that no route reads.
         spare = gemm2_out.new_zeros(spare_rows, gemm2_out.shape[1])
-        moe_finalize_gate_add(DeferredMoEOutput(torch.cat([gemm2_out, spare]), *args))
+        moe_finalize_gate_add(torch.cat([gemm2_out, spare]), *args)
 
     def warm() -> None:
         with kernel_warmup(enabled=True):
@@ -696,9 +711,9 @@ def test_moe_finalize_gate_add_row_programs_match_column_programs(
     recorder = _GridRecorder(_moe_finalize_gate_add_kernel)
     monkeypatch.setattr(activation_triton, "_moe_finalize_gate_add_kernel", recorder)
     _force_finalize_layout(monkeypatch, rows=True)
-    rows = moe_finalize_gate_add(DeferredMoEOutput(*inputs))
+    rows = moe_finalize_gate_add(*inputs)
     _force_finalize_layout(monkeypatch, rows=False)
-    columns = moe_finalize_gate_add(DeferredMoEOutput(*inputs))
+    columns = moe_finalize_gate_add(*inputs)
 
     assert recorder.grids == [
         (num_tokens, 1),
@@ -721,11 +736,7 @@ def test_moe_finalize_gate_add_rows_take_one_program_once_columns_fill_the_gpu(
     below = (floor - 1) // columns
     for num_tokens in (1, below, below + 1):
         moe_finalize_gate_add(
-            DeferredMoEOutput(
-                *_moe_finalize_inputs(
-                    num_tokens, hidden_dim, 8, 0, torch.bfloat16, device
-                )
-            )
+            *_moe_finalize_inputs(num_tokens, hidden_dim, 8, 0, torch.bfloat16, device)
         )
     row_programs = columns >= activation_triton._FINALIZE_ROW_PROGRAM_MIN_COLUMNS
     expected = [(1, columns), (below, columns)]
@@ -758,11 +769,9 @@ def test_moe_finalize_gate_add_reads_gemm2_rows_past_int32_offsets(
     assert far_permuted.dtype == torch.int32
 
     expected = moe_finalize_gate_add(
-        DeferredMoEOutput(near, permuted, weights, hidden, gate_weight, shared)
+        near, permuted, weights, hidden, gate_weight, shared
     )
-    out = moe_finalize_gate_add(
-        DeferredMoEOutput(far, far_permuted, weights, hidden, gate_weight, shared)
-    )
+    out = moe_finalize_gate_add(far, far_permuted, weights, hidden, gate_weight, shared)
 
     assert torch.equal(out, expected)
 

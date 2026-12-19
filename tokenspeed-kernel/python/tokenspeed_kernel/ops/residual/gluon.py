@@ -758,8 +758,8 @@ if current_platform().is_amd:
         """Mix through the split-K decode launches or the prefill up projection.
 
         Batches the split-K pair serves (``supports_gluon_hyperconnection_mix_gfx950``:
-        up to 256 rows, fewer when the down launch would pass its workgroup
-        bound) run the split-K down projection and the gated
+        up to 192 rows, and up to 256 rows while the down launch stays within
+        its workgroup bound) run the split-K down projection and the gated
         up projection. Larger batches, where the weights are no longer the
         dominant traffic, keep the down projection a GEMM with its scale/SiLU
         epilogue and fuse the up projection with the gated branch sum, so the

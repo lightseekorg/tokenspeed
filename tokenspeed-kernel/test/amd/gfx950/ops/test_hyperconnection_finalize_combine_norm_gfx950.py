@@ -94,8 +94,8 @@ def _split(args):
 
 
 def _unfused(args, hidden):
-    moe_output, residual, inject, norm_weight = _split(args)
-    block = moe_finalize_gate_add(moe_output)
+    residual, inject, norm_weight = args[6:]
+    block = moe_finalize_gate_add(*args[:6])
     return gated_residual_combine_norm(
         block,
         residual,

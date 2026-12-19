@@ -26,7 +26,6 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
-from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import (
     fused_gate_sigmoid_mul_add,
     moe_finalize_gate_add,
@@ -530,14 +529,12 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             if fuse_finalize:
                 gemm2_out, expert_weights, expanded_idx = final_hidden_states
                 final_hidden_states = moe_finalize_gate_add(
-                    DeferredMoEOutput(
-                        route_outputs=gemm2_out,
-                        route_rows=expanded_idx,
-                        route_weights=expert_weights,
-                        moe_input=hidden_states,
-                        shared_gate_weight=self.shared_expert_gate.weight.squeeze(0),
-                        shared_output=shared_output,
-                    )
+                    gemm2_out,
+                    expanded_idx,
+                    expert_weights,
+                    hidden_states,
+                    self.shared_expert_gate.weight.squeeze(0),
+                    shared_output,
                 )
             elif self.shared_expert_gate is not None and hidden_states.shape[0] > 0:
                 fused_gate_sigmoid_mul_add(

@@ -96,7 +96,7 @@ hyper-connection streams and normalizes them for the next mixer, taking the
 block output in its deferred form: a `DeferredMoEOutput`
 (`ops/activation/deferred_moe.py`) with the routed experts' per-route BF16
 rows (token order, or a row map) and their FP32 weights, plus the shared
-expert's output and its sigmoid gate. `moe_finalize_gate_add` takes the same
+expert's output and its sigmoid gate. `moe_finalize_deferred` takes the same
 type. The result is bitwise `moe_finalize_gate_add` followed by
 `gated_residual_combine_norm`.
 

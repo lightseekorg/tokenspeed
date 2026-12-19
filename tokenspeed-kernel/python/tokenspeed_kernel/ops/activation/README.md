@@ -16,8 +16,8 @@ or fallback path.
 
 `moe_finalize_gate_add` gathers each token's top-k expert rows, sums them in
 FP32 in top-k slot order, rounds once to BF16, and adds the sigmoid-gated
-shared-expert output. It takes its operands as one `DeferredMoEOutput`
-(`deferred_moe.py`), the type that
+shared-expert output. `moe_finalize_deferred` runs it on the operands of one
+`DeferredMoEOutput` (`deferred_moe.py`), the type that
 `residual.gated_residual_finalize_combine_norm` also takes. Rows wider than
 1024 columns are split into 1024-column programs, so a
 decode-size call has enough CTAs; each program loads the token's gate input
