@@ -4503,7 +4503,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             if prefetch:
                 with side.branch():
                     engram_rows = engram_prefetch.gather()
-            # Submit independent coefficients before the sublayer, also in eager.
+            # Submit independent coefficients before the sublayer (also eager).
             with fork.branch():
                 if ffn_mixes is None:
                     ffn_mixes = v41_hc_mixes(
@@ -4853,7 +4853,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         consumer = torch.cuda.current_stream() if can_overlap else None
         _share_hc_residual(residual, self.hc_stream_fork, overlap)
         with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
-            # Submit independent coefficients before the sublayer, also in eager.
+            # Submit independent coefficients before the sublayer (also eager).
             with fork.branch():
                 if attn_mixes is None:
                     attn_mixes = v41_hc_mixes(

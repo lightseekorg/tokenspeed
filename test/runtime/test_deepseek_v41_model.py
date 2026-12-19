@@ -757,7 +757,9 @@ def test_hc_post_finishes_deferred_reduction_in_post(monkeypatch, fused, with_ad
         sinkhorn_iters=0,
         prefer_overlap=False,
         quantize_fp8=False,
+        quantize_fp8_swizzled=False,
         fp8_staging=None,
+        allow_post_pre_fusion=False,
     )
     assert events == (["fusion"] if fused else ["fusion", "all_reduce"])
     torch.testing.assert_close(joined[0], expected, atol=0, rtol=0)
@@ -6591,7 +6593,9 @@ def test_v41_hc_join_writes_mega_moe_staging_buffers(monkeypatch):
             sinkhorn_iters=1,
             prefer_overlap=False,
             quantize_fp8=False,
+            quantize_fp8_swizzled=False,
             fp8_staging=staging,
+            allow_post_pre_fusion=False,
         )
 
     new_residual, _, mixes, quantized = join()
