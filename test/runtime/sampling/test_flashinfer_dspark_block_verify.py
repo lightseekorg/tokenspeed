@@ -84,6 +84,7 @@ from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
     FlashInferSamplingBackend,
 )
 from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
+    DRAFT_REJECT_THRESHOLD,
     SamplingBatchInfo,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
@@ -101,7 +102,6 @@ POOL = 8
 BLOCK = 2
 WIDTH = BLOCK + 1
 RANK = 16
-THRESHOLD = 2.0
 # Target and draft mass sit on the first SUPPORT tokens.
 SUPPORT = 6
 ITERS = 4000
@@ -134,7 +134,6 @@ def _backend(
     backend = FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=synthetic_acceptance_length,
-            enable_speculative_sampling=True,
             sampling_stream="per-request",
             logprob_order="torch",
             enable_packed_verify=False,
@@ -143,7 +142,6 @@ def _backend(
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
-            spec_reject_draft_prob_threshold=THRESHOLD,
         )
     )
     assert backend.block_verify == (rejection_method == "block")
@@ -197,7 +195,9 @@ def _supported_logits(rows: int, scale: float) -> torch.Tensor:
 
 def _draft_probs() -> torch.Tensor:
     """The runtime's proposal table: no proposal yet, zero bonus row."""
-    table = torch.full((POOL + 1, WIDTH, VOCAB), THRESHOLD + 1, device="cuda")
+    table = torch.full(
+        (POOL + 1, WIDTH, VOCAB), DRAFT_REJECT_THRESHOLD + 1, device="cuda"
+    )
     table[:, -1] = 0.0
     return table
 

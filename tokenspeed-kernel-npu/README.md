@@ -138,7 +138,7 @@ packages before running the complete suite:
 python3 -m pytest -q tokenspeed-kernel-npu/test
 ```
 
-The automated [operator CI](../docs/npu-operator-ci.md) currently selects
+The automated [operator CI](../docs/operations/npu-operator-ci.md) currently selects
 `scatter` and `virtual_slots_to_local` through its
 [manifest](../test/ci/npu/manifest.json). It runs accuracy before performance;
 performance is recorded without a latency threshold. It is not the full pytest
@@ -149,7 +149,7 @@ runs [Qwen3-0.6B GSM8K](../test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml):
 one NPU, BF16, eager prefill and decode, greedy sampling, and a pre-staged local
 checkpoint. It evaluates 100 examples with thinking disabled, four concurrent
 requests and a 1,024-token generation limit, with an accuracy floor of 0.60.
-See the [Qwen3 Ascend recipe](../docs/recipes/qwen3.md#qwen3-06b-on-ascend-npu)
+See [Launch on Ascend NPU](../docs/guides/getting-started.md#ascend-npu)
 for the matching launch and request commands. This task does not establish
 coverage for ACL Graphs, multi-NPU serving or the optional custom-operator paths.
 

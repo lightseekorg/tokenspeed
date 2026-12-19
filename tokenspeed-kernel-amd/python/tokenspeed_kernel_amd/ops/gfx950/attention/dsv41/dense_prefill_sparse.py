@@ -41,6 +41,40 @@ from tokenspeed_kernel_amd._triton import (
 __all__ = ["gluon_dsv41_dense_prefill_sparse_gfx950"]
 
 
+@gluon.jit
+def _gather_kv_tile(
+    dest,
+    kv,
+    rows,
+    valid,
+    empty_row,
+    dims,
+    stride_kvn,
+    stride_kvd,
+    KV_INT64: gl.constexpr,
+):
+    """Copy columns ``dims`` of the KV rows ``rows`` into ``dest``.
+
+    A workspace under 2 GiB takes buffer copies with 32-bit offsets, whose
+    invalid slots read zeros; a larger one (``KV_INT64``) forms each row's
+    address once in 64 bits and adds the column offset to it. There an invalid
+    slot reads ``empty_row`` instead, a finite row whose probability is exactly
+    zero: every lane issues its copy, so the async-wait counts hold.
+    """
+    if KV_INT64:
+        row_ptrs = gl.where(valid, kv + rows.to(tl.int64) * stride_kvn, empty_row)
+        gl.amd.cdna4.async_copy.global_load_to_shared(
+            dest, row_ptrs[None, :] + dims[:, None] * stride_kvd
+        )
+    else:
+        offsets = (
+            dims[:, None] * stride_kvd + gl.where(valid, rows, 0)[None, :] * stride_kvn
+        )
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            dest, kv, offsets, mask=valid[None, :]
+        )
+
+
 # Production H64/D512 sparse-attention path builds on the ROCm/AITER PR #3456
 # pipeline (MIT) with TokenSpeed ABI, lens, masking, and BLOCK_K=32 support.
 @gluon.jit
@@ -69,7 +103,7 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     BLOCK_H: gl.constexpr,
     BLOCK_D: gl.constexpr,
     NUM_XCDS: gl.constexpr,
-    ASSUME_COMPACT_INDICES: gl.constexpr,
+    KV_INT64: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     BLOCK_K: gl.constexpr = 64
@@ -162,12 +196,14 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     head_off = head_block_idx * BLOCK_H + gl.arange(0, BLOCK_H, layout=sl_h_q)
     dim_off = gl.arange(0, BLOCK_D, layout=sl_d_q)
     q_off = head_off[:, None] * stride_qh + dim_off[None, :] * stride_qd
+    # Widen before multiplying: a token's q and o row offsets can exceed 2**31
+    # elements; offsets inside the row stay 32-bit.
     q_smem = gl.allocate_shared_memory(
         q.dtype.element_ty, [BLOCK_H, BLOCK_D], q_smem_layout
     )
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
         q_smem,
-        q + query_idx * stride_qm,
+        q + query_idx.to(tl.int64) * stride_qm,
         q_off,
         cache_modifier=".cg",
     )
@@ -189,7 +225,12 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     k_pos_mfma = gl.arange(0, BLOCK_K, layout=sl_k_mma)
     slot_off = gl.arange(0, BLOCK_K, layout=slot_load_layout)
     dim_kv = gl.arange(0, BLOCK_D, layout=sl_d_kv)
-    topk_base = topk_idxs + query_idx * stride_topk_m
+    topk_base = topk_idxs + query_idx.to(tl.int64) * stride_topk_m
+    # Invalid slots read this query's first head row (finite, same columns).
+    empty_row = q + query_idx.to(tl.int64) * stride_qm
+    # Slots are int32 rows: one unsigned compare rejects holes (-1 wraps
+    # above every bound) and rows past the workspace.
+    row_bound = gl.minimum(num_kv_rows, 2**31 - 1).to(tl.uint32)
 
     index_smem = gl.allocate_shared_memory(
         topk_idxs.dtype.element_ty, [2, BLOCK_K], slot_smem_layout
@@ -219,26 +260,21 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
         index_smem.index(0), sl_k_mma
     )
     valid0_pos = k_pos < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        valid0 = valid0_pos
-    else:
-        valid0 = valid0_pos & (index0 >= 0) & (index0.to(tl.int64) < num_kv_rows)
-    kv_off0 = (
-        dim_kv[:, None] * stride_kvd + gl.where(valid0, index0, 0)[None, :] * stride_kvn
-    )
-    gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        kv_smem.index(0), kv, kv_off0, mask=valid0[None, :]
+    valid0 = valid0_pos & (index0.to(tl.uint32, bitcast=True) < row_bound)
+    _gather_kv_tile(
+        kv_smem.index(0),
+        kv,
+        index0,
+        valid0,
+        empty_row,
+        dim_kv,
+        stride_kvn,
+        stride_kvd,
+        KV_INT64,
     )
     gl.amd.cdna4.async_copy.commit_group()
     valid_mfma_pos = k_pos_mfma < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        valid_mfma = valid_mfma_pos
-    else:
-        valid_mfma = (
-            valid_mfma_pos
-            & (index0_mfma >= 0)
-            & (index0_mfma.to(tl.int64) < num_kv_rows)
-        )
+    valid_mfma = valid_mfma_pos & (index0_mfma.to(tl.uint32, bitcast=True) < row_bound)
 
     # Stage indices two tiles ahead and KV one tile ahead.
     for i in tl.range(0, num_iters - 2):
@@ -268,29 +304,23 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
             index_smem.index(next_buffer), sl_k_mma
         )
         next_valid_pos = next_pos < active_topk_len
-        if ASSUME_COMPACT_INDICES:
-            next_valid = next_valid_pos
-        else:
-            next_valid = (
-                next_valid_pos
-                & (next_index >= 0)
-                & (next_index.to(tl.int64) < num_kv_rows)
-            )
-        next_valid_mfma_pos = next_mfma_pos < active_topk_len
-        if ASSUME_COMPACT_INDICES:
-            next_valid_mfma = next_valid_mfma_pos
-        else:
-            next_valid_mfma = (
-                next_valid_mfma_pos
-                & (next_index_mfma >= 0)
-                & (next_index_mfma.to(tl.int64) < num_kv_rows)
-            )
-        next_kv_off = (
-            dim_kv[:, None] * stride_kvd
-            + gl.where(next_valid, next_index, 0)[None, :] * stride_kvn
+        next_valid = next_valid_pos & (
+            next_index.to(tl.uint32, bitcast=True) < row_bound
         )
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            kv_smem.index(next_buffer), kv, next_kv_off, mask=next_valid[None, :]
+        next_valid_mfma_pos = next_mfma_pos < active_topk_len
+        next_valid_mfma = next_valid_mfma_pos & (
+            next_index_mfma.to(tl.uint32, bitcast=True) < row_bound
+        )
+        _gather_kv_tile(
+            kv_smem.index(next_buffer),
+            kv,
+            next_index,
+            next_valid,
+            empty_row,
+            dim_kv,
+            stride_kvn,
+            stride_kvd,
+            KV_INT64,
         )
         gl.amd.cdna4.async_copy.commit_group()
 
@@ -319,20 +349,19 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
         index_smem.index(final_buffer), sl_k_kv
     )
     final_load_pos_valid = final_pos < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        final_load_valid = final_load_pos_valid
-    else:
-        final_load_valid = (
-            final_load_pos_valid
-            & (final_index >= 0)
-            & (final_index.to(tl.int64) < num_kv_rows)
-        )
-    final_kv_off = (
-        dim_kv[:, None] * stride_kvd
-        + gl.where(final_load_valid, final_index, 0)[None, :] * stride_kvn
+    final_load_valid = final_load_pos_valid & (
+        final_index.to(tl.uint32, bitcast=True) < row_bound
     )
-    gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        kv_smem.index(final_buffer), kv, final_kv_off, mask=final_load_valid[None, :]
+    _gather_kv_tile(
+        kv_smem.index(final_buffer),
+        kv,
+        final_index,
+        final_load_valid,
+        empty_row,
+        dim_kv,
+        stride_kvn,
+        stride_kvd,
+        KV_INT64,
     )
     gl.amd.cdna4.async_copy.commit_group()
 
@@ -346,14 +375,9 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
         index_smem.index(penultimate_buffer), sl_k_mma
     )
     penultimate_pos_valid = penultimate_pos < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        penultimate_valid = penultimate_pos_valid
-    else:
-        penultimate_valid = (
-            penultimate_pos_valid
-            & (penultimate_index >= 0)
-            & (penultimate_index.to(tl.int64) < num_kv_rows)
-        )
+    penultimate_valid = penultimate_pos_valid & (
+        penultimate_index.to(tl.uint32, bitcast=True) < row_bound
+    )
     k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
         kv_smem.index(penultimate_buffer), qk_b
     )
@@ -380,14 +404,9 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
         index_smem.index(final_buffer), sl_k_mma
     )
     final_mfma_pos_valid = final_mfma_pos < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        final_valid = final_mfma_pos_valid
-    else:
-        final_valid = (
-            final_mfma_pos_valid
-            & (final_mfma_index >= 0)
-            & (final_mfma_index.to(tl.int64) < num_kv_rows)
-        )
+    final_valid = final_mfma_pos_valid & (
+        final_mfma_index.to(tl.uint32, bitcast=True) < row_bound
+    )
     k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
         kv_smem.index(final_buffer), qk_b
     )
@@ -428,7 +447,7 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     output_lo = gl.convert_layout(output_lo, store_layout)
     out_off = out_head[:, None] * stride_oh + out_dim[None, :] * stride_od
     gl.store(
-        o + query_idx * stride_om + out_off,
+        o + query_idx.to(tl.int64) * stride_om + out_off,
         output_lo,
     )
     output_hi = gl.convert_layout(output_hi, store_layout)
@@ -436,7 +455,7 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
         out_head[:, None] * stride_oh + (BLOCK_D // 2 + out_dim[None, :]) * stride_od
     )
     gl.store(
-        o + query_idx * stride_om + out_off,
+        o + query_idx.to(tl.int64) * stride_om + out_off,
         output_hi,
     )
 
@@ -467,7 +486,7 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     BLOCK_H: gl.constexpr,
     BLOCK_D: gl.constexpr,
     NUM_XCDS: gl.constexpr,
-    ASSUME_COMPACT_INDICES: gl.constexpr,
+    KV_INT64: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     BLOCK_K: gl.constexpr = 32
@@ -555,12 +574,14 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     head_off = head_block_idx * BLOCK_H + gl.arange(0, BLOCK_H, layout=sl_h_q)
     dim_off = gl.arange(0, BLOCK_D, layout=sl_d_q)
     q_off = head_off[:, None] * stride_qh + dim_off[None, :] * stride_qd
+    # Widen before multiplying: a token's q and o row offsets can exceed 2**31
+    # elements; offsets inside the row stay 32-bit.
     q_smem = gl.allocate_shared_memory(
         q.dtype.element_ty, [BLOCK_H, BLOCK_D], q_smem_layout
     )
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
         q_smem,
-        q + query_idx * stride_qm,
+        q + query_idx.to(tl.int64) * stride_qm,
         q_off,
         cache_modifier=".cg",
     )
@@ -581,7 +602,12 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     k_pos = gl.arange(0, BLOCK_K, layout=sl_k_kv)
     k_pos_mfma = gl.arange(0, BLOCK_K, layout=sl_k_mma)
     dim_kv = gl.arange(0, BLOCK_D, layout=sl_d_kv)
-    topk_base = topk_idxs + query_idx * stride_topk_m
+    topk_base = topk_idxs + query_idx.to(tl.int64) * stride_topk_m
+    # Invalid slots read this query's first head row (finite, same columns).
+    empty_row = q + query_idx.to(tl.int64) * stride_qm
+    # Slots are int32 rows: one unsigned compare rejects holes (-1 wraps
+    # above every bound) and rows past the workspace.
+    row_bound = gl.minimum(num_kv_rows, 2**31 - 1).to(tl.uint32)
 
     gl.amd.cdna4.async_copy.wait_group(0)
     q_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(q_smem, qk_a)
@@ -597,26 +623,21 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
         topk_base + k_pos_mfma * stride_topk_k,
     )
     valid0_pos = k_pos < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        valid0 = valid0_pos
-    else:
-        valid0 = valid0_pos & (index0 >= 0) & (index0.to(tl.int64) < num_kv_rows)
-    kv_off0 = (
-        dim_kv[:, None] * stride_kvd + gl.where(valid0, index0, 0)[None, :] * stride_kvn
-    )
-    gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        kv_smem.index(0), kv, kv_off0, mask=valid0[None, :]
+    valid0 = valid0_pos & (index0.to(tl.uint32, bitcast=True) < row_bound)
+    _gather_kv_tile(
+        kv_smem.index(0),
+        kv,
+        index0,
+        valid0,
+        empty_row,
+        dim_kv,
+        stride_kvn,
+        stride_kvd,
+        KV_INT64,
     )
     gl.amd.cdna4.async_copy.commit_group()
     valid_mfma_pos = k_pos_mfma < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        valid_mfma = valid_mfma_pos
-    else:
-        valid_mfma = (
-            valid_mfma_pos
-            & (index0_mfma >= 0)
-            & (index0_mfma.to(tl.int64) < num_kv_rows)
-        )
+    valid_mfma = valid_mfma_pos & (index0_mfma.to(tl.uint32, bitcast=True) < row_bound)
 
     # Stage indices two tiles ahead and KV one tile ahead.
     for i in tl.range(0, num_iters - 2):
@@ -638,29 +659,23 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
             topk_base + next_mfma_pos * stride_topk_k,
         )
         next_valid_pos = next_pos < active_topk_len
-        if ASSUME_COMPACT_INDICES:
-            next_valid = next_valid_pos
-        else:
-            next_valid = (
-                next_valid_pos
-                & (next_index >= 0)
-                & (next_index.to(tl.int64) < num_kv_rows)
-            )
-        next_valid_mfma_pos = next_mfma_pos < active_topk_len
-        if ASSUME_COMPACT_INDICES:
-            next_valid_mfma = next_valid_mfma_pos
-        else:
-            next_valid_mfma = (
-                next_valid_mfma_pos
-                & (next_index_mfma >= 0)
-                & (next_index_mfma.to(tl.int64) < num_kv_rows)
-            )
-        next_kv_off = (
-            dim_kv[:, None] * stride_kvd
-            + gl.where(next_valid, next_index, 0)[None, :] * stride_kvn
+        next_valid = next_valid_pos & (
+            next_index.to(tl.uint32, bitcast=True) < row_bound
         )
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            kv_smem.index(next_buffer), kv, next_kv_off, mask=next_valid[None, :]
+        next_valid_mfma_pos = next_mfma_pos < active_topk_len
+        next_valid_mfma = next_valid_mfma_pos & (
+            next_index_mfma.to(tl.uint32, bitcast=True) < row_bound
+        )
+        _gather_kv_tile(
+            kv_smem.index(next_buffer),
+            kv,
+            next_index,
+            next_valid,
+            empty_row,
+            dim_kv,
+            stride_kvn,
+            stride_kvd,
+            KV_INT64,
         )
         gl.amd.cdna4.async_copy.commit_group()
 
@@ -688,20 +703,19 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
         topk_base + final_pos * stride_topk_k,
     )
     final_load_pos_valid = final_pos < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        final_load_valid = final_load_pos_valid
-    else:
-        final_load_valid = (
-            final_load_pos_valid
-            & (final_index >= 0)
-            & (final_index.to(tl.int64) < num_kv_rows)
-        )
-    final_kv_off = (
-        dim_kv[:, None] * stride_kvd
-        + gl.where(final_load_valid, final_index, 0)[None, :] * stride_kvn
+    final_load_valid = final_load_pos_valid & (
+        final_index.to(tl.uint32, bitcast=True) < row_bound
     )
-    gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        kv_smem.index(final_buffer), kv, final_kv_off, mask=final_load_valid[None, :]
+    _gather_kv_tile(
+        kv_smem.index(final_buffer),
+        kv,
+        final_index,
+        final_load_valid,
+        empty_row,
+        dim_kv,
+        stride_kvn,
+        stride_kvd,
+        KV_INT64,
     )
     gl.amd.cdna4.async_copy.commit_group()
 
@@ -715,14 +729,9 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
         topk_base + penultimate_pos * stride_topk_k,
     )
     penultimate_pos_valid = penultimate_pos < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        penultimate_valid = penultimate_pos_valid
-    else:
-        penultimate_valid = (
-            penultimate_pos_valid
-            & (penultimate_index >= 0)
-            & (penultimate_index.to(tl.int64) < num_kv_rows)
-        )
+    penultimate_valid = penultimate_pos_valid & (
+        penultimate_index.to(tl.uint32, bitcast=True) < row_bound
+    )
     k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
         kv_smem.index(penultimate_buffer), qk_b
     )
@@ -749,14 +758,9 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
         topk_base + final_mfma_pos * stride_topk_k,
     )
     final_mfma_pos_valid = final_mfma_pos < active_topk_len
-    if ASSUME_COMPACT_INDICES:
-        final_valid = final_mfma_pos_valid
-    else:
-        final_valid = (
-            final_mfma_pos_valid
-            & (final_mfma_index >= 0)
-            & (final_mfma_index.to(tl.int64) < num_kv_rows)
-        )
+    final_valid = final_mfma_pos_valid & (
+        final_mfma_index.to(tl.uint32, bitcast=True) < row_bound
+    )
     k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
         kv_smem.index(final_buffer), qk_b
     )
@@ -797,7 +801,7 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     output_lo = gl.convert_layout(output_lo, store_layout)
     out_off = out_head[:, None] * stride_oh + out_dim[None, :] * stride_od
     gl.store(
-        o + query_idx * stride_om + out_off,
+        o + query_idx.to(tl.int64) * stride_om + out_off,
         output_lo,
     )
     output_hi = gl.convert_layout(output_hi, store_layout)
@@ -805,7 +809,7 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
         out_head[:, None] * stride_oh + (BLOCK_D // 2 + out_dim[None, :]) * stride_od
     )
     gl.store(
-        o + query_idx * stride_om + out_off,
+        o + query_idx.to(tl.int64) * stride_om + out_off,
         output_hi,
     )
 
@@ -829,7 +833,6 @@ def gluon_dsv41_dense_prefill_sparse_gfx950(
     softmax_scale: float,
     out: torch.Tensor | None = None,
     block_k: int | None = None,
-    assume_compact_indices: bool = True,
 ) -> torch.Tensor:
     """Launch the moved H64/D512 sparse-attention kernel for DeepSeek V4.1.
 
@@ -896,7 +899,8 @@ def gluon_dsv41_dense_prefill_sparse_gfx950(
         BLOCK_H=64,
         BLOCK_D=512,
         NUM_XCDS=num_xcds,
-        ASSUME_COMPACT_INDICES=assume_compact_indices,
+        # Two values at most, so a workspace crossing 2 GiB compiles once more.
+        KV_INT64=kv3.numel() * kv3.element_size() >= 2**31,
         num_warps=4,
     )
     return output

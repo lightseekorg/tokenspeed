@@ -27,6 +27,7 @@ and biased sampling are included to verify metadata, not quantile uniformity.
 import sys
 from dataclasses import replace
 from pathlib import Path
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -74,7 +75,6 @@ def backend_pair(request):
     def create(*, logprob_order, width=1):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="per-request",
             logprob_order=logprob_order,
             enable_output_logprobs=True,
@@ -288,6 +288,9 @@ def test_chain_scores_rejected_tail_with_valid_targets(backend_pair, monkeypatch
         if step:
             candidates[0, 1] = VOCAB - 1
         out = LogitsProcessorOutput(next_token_logits=logits.clone())
+        info.draft_probs = point_proposals(
+            info.req_pool_indices, candidates, POOL, VOCAB
+        )
         tokens, lengths = backend.verify(out, info, candidates, tree=None)
         assert lengths.item() == expected_length
         assert torch.equal(tokens[:expected_length], targets[:expected_length])

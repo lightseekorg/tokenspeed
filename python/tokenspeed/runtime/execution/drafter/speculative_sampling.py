@@ -20,8 +20,7 @@
 
 """Sampled draft proposals for draft-prob rejection sampling.
 
-Under ``--enable-speculative-sampling`` a chain drafter no longer proposes the
-argmax of its logits: each step's token is drawn from the drafter's own
+Each chain step draws a token from the drafter's own
 distribution ``q = softmax(logits / T)`` at the request's temperature, and
 ``q`` is recorded per request and step so the next round's verify can run
 the standard accept test ``coin * q(x) < p(x)`` with residual
@@ -111,8 +110,10 @@ class DraftProposalSampler:
         if runtime_states.draft_probs is None:
             raise RuntimeError(
                 "DraftProposalSampler needs RuntimeStates.draft_probs; the executor "
-                "allocates it under enable_speculative_sampling"
+                "allocates it for a dense chain"
             )
+        self._runtime_states = runtime_states
+        self._vocab_map: torch.Tensor | None = None
         self._pools = pools
         self._draft_probs = runtime_states.draft_probs
         self._sentinel = runtime_states.draft_probs_sentinel
@@ -185,6 +186,7 @@ class DraftProposalSampler:
                         f"vector, got {tuple(vocab_map.shape)}"
                     )
                 mapped = vocab_map.to(device=device, dtype=torch.int64)
+                self._vocab_map = mapped
                 draft_columns = torch.arange(
                     draft_vocab_size, device=device, dtype=torch.int32
                 )
@@ -286,7 +288,7 @@ class DraftProposalSampler:
             )
         workspace = self._sample_workspace
         assert workspace is not None
-        return draft_sample_and_record(
+        tokens = draft_sample_and_record(
             logits,
             self._req_pool_indices_buf[:bs],
             self._state_write_req_pool_indices_buf[:bs],
@@ -305,6 +307,12 @@ class DraftProposalSampler:
             out=self._gumbel_out[:bs] if out is None else out,
             next_embedding=next_embedding,
         )
+
+        target_ids = tokens if self._vocab_map is None else self._vocab_map[tokens]
+        self._runtime_states.record_draft_samples(
+            self._state_write_req_pool_indices_buf[:bs], target_ids, step=step
+        )
+        return tokens
 
     def propose_vocab_shard(
         self, shard: SampledVocabShard, *, step: int
@@ -370,5 +378,8 @@ class DraftProposalSampler:
             logit_scale=shard.logit_scale,
             softcap=shard.softcap,
             sentinel=self._sentinel,
+        )
+        self._runtime_states.record_draft_samples(
+            self._state_write_req_pool_indices_buf[:bs], tokens, step=step
         )
         return tokens

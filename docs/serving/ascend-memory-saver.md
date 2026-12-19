@@ -362,7 +362,7 @@ Send full-shaped HF tensors for each rank's required names in the provider's
 target-first model order. Loaders perform rank-local slicing and fusion and
 validate each model's inventory before the all-rank commit. For provider and
 request fields, see
-[Mooncake weight updates](../configuration/server.md#mooncake-weight-updates).
+[Mooncake weight updates](../configuration/weight-updates.md#mooncake-weight-updates).
 
 ## Verify memory release and token restoration
 

@@ -51,7 +51,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, Subsystems,
+        LoopError, PrefillDelay, Ranks, SpeculativeLanding, Subsystems,
     },
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
@@ -150,6 +150,10 @@ enum Tiers {
     L3,
     /// A Host tier that is the proxy of a shared L2 pool.
     SharedL2,
+    /// A shared L2 pool with KV and recurrent State in separate or mixed writes.
+    SharedL2State {
+        max_keys_per_write: usize,
+    },
 }
 
 /// The scheduler over `tiers` for `role`, its KV cache split over
@@ -224,6 +228,14 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
              cfg.shared_l2_config = ts.SharedL2Config(max_writes_in_flight=2, max_keys_per_write=64)"
         }
+        Tiers::SharedL2State { max_keys_per_write } => &format!(
+            "cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = 1025\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
+             cfg.shared_l2_config = ts.SharedL2Config(max_writes_in_flight=4, max_keys_per_write={max_keys_per_write})\n\
+             state = ts.CacheGroupConfig('state', 0, cfg.num_device_pages, ts.AttnKind.State)\n\
+             cfg.cache_groups = [*cfg.cache_groups, state]"
+        ),
     };
     let l3_default_pressure = if setup.l3_default_pressure {
         "True"
@@ -267,7 +279,7 @@ else:
 if cfg.num_host_pages > 1:
     cfg.num_host_pages = {host_blocks} // {kv_shard_count} + 1
 if cfg.num_host_pages > 1 or cfg.num_snapshot_pages > 1:
-    cfg.host_group_packing = [{kv_shard_count}]
+    cfg.host_group_packing = [group.cache_blocks_per_lcm_block for group in cfg.cache_groups]
 result = ts.Scheduler(cfg)
 "#
     );
@@ -553,7 +565,7 @@ fn lowest_allowed_but_not(handle: u64, avoid: i32) -> i32 {
 }
 
 /// A D-role landing: the drafter candidates and the slot made ready.
-type Landing = (Option<(i32, Vec<i32>)>, Option<i32>);
+type Landing = (Option<SpeculativeLanding>, Option<i32>);
 
 /// What two PD engines' stand-in transfer peers share, by room.
 #[derive(Default)]
@@ -576,6 +588,8 @@ struct WireRoom {
     preallocated: Option<i32>,
     /// The prefill engine sent the KV and this first token.
     sent: Option<i32>,
+    candidates: Option<Vec<i32>>,
+    draft_probs_by_rank: Vec<Bytes>,
     /// The prefill ranks that sent their part of the KV.
     sent_by: Vec<usize>,
     /// The transfer breaks.
@@ -773,7 +787,8 @@ impl TransferPeer for FakePeer {
                                 ),
                                 cached_tokens: 0,
                                 bootstrap_logprob: None,
-                                spec_candidate_ids: None,
+                                spec_candidate_ids: room.candidates.clone(),
+                                draft_bootstrap: room.draft_probs_by_rank.get(rank).cloned(),
                                 request_pool_index: room
                                     .preallocated
                                     .expect("admitted before the KV moved"),
@@ -1264,7 +1279,7 @@ impl DataPlane for FakeDevice {
 
     fn land(
         &mut self,
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     ) -> Result<(), DataPlaneError> {
         self.landed
@@ -2068,6 +2083,7 @@ struct Pd {
 struct Setup {
     /// Complete the in-flight forward while Control is admitting this request.
     finish_forward_on_admit: Option<&'static str>,
+    required_draft_width: Option<usize>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
     /// Keep test producers alive through post-run gauge assertions.
@@ -2221,6 +2237,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
     }
     LoopConfig {
         in_flight_depth,
+        required_draft_width: setup.required_draft_width,
         limits: IngressLimits {
             vocab_size: 100_000,
             eos_token_ids: Vec::new(),
@@ -7500,6 +7517,82 @@ fn a_prefill_abort_waits_for_its_outstanding_forward_results() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_missing_remote_draft_aborts_only_requests_needing_first_verify() {
+    let mut payload = vec![0; 1 + 4 * 100_000];
+    let candidate = 1 + 4 * 1001;
+    payload[candidate..candidate + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+    let q = Bytes::from(payload);
+    let mut sentinel = vec![0];
+    sentinel.extend((0..100_000).flat_map(|_| 3.0_f32.to_le_bytes()));
+    let room = |candidates, draft_probs_by_rank| WireRoom {
+        sent: Some(1000),
+        sent_by: vec![0],
+        candidates,
+        draft_probs_by_rank,
+        ..WireRoom::default()
+    };
+    let ids = Some(vec![1000, 1001]);
+    let wire = Wire {
+        prefill_ranks: 1,
+        rooms: HashMap::from([
+            (70, room(ids.clone(), vec![])),
+            (71, room(None, vec![])),
+            (72, room(ids.clone(), vec![q.clone()])),
+            (73, room(None, vec![])),
+            (74, room(ids.clone(), vec![q.clone(), q.clone()])),
+            (75, room(ids, vec![q.clone(), sentinel.into()])),
+        ]),
+        ..Wire::default()
+    };
+    let decode = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: Arc::new(Mutex::new(wire)),
+            }),
+            required_draft_width: Some(2),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let requests = vec![
+        disaggregated("ids-only", 70, 20, 2),
+        disaggregated("no-candidates", 71, 20, 2),
+        disaggregated("missing-on-one-rank", 72, 20, 2),
+        disaggregated("sentinel-on-one-rank", 75, 20, 2),
+        disaggregated("terminal-anchor", 73, 20, 1),
+        disaggregated("complete", 74, 20, 2),
+    ];
+    let results = run_all(&decode.client, requests).await;
+    for chunks in &results[..4] {
+        let last = chunks.last().unwrap();
+        assert_eq!(last.finish_reason.as_deref(), Some("abort"));
+        let details = &last.finish_details.as_ref().unwrap().0;
+        assert!(details.iter().any(|(key, value)| {
+            key == "message" && matches!(value, Value::Str(text) if text.contains("matching candidates and full FP32 q"))
+        }));
+    }
+    assert_eq!(tokens(&results[4]), [1000]);
+    assert_eq!(
+        results[4].last().unwrap().finish_reason.as_deref(),
+        Some("length")
+    );
+    assert_eq!(tokens(&results[5]), [1000, 1001]);
+    decode.settle().await;
+    for rank in &decode.ranks {
+        let landed = rank.landed.lock().unwrap();
+        assert_eq!(landed.len(), 1);
+        let (slot, ids, payload) = landed[0].0.as_ref().unwrap();
+        assert_eq!(Some(*slot), landed[0].1);
+        assert_eq!(ids, &[1000, 1001]);
+        assert_eq!(payload.as_ref(), Some(&q));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_prefills_on_one_engine_and_decodes_on_the_other() {
     for (prefill_layout, depth) in [
         (Layout::Single, 0),
@@ -12444,6 +12537,7 @@ enum PoolEvent {
         op_id: u32,
         blocks: usize,
         commits: usize,
+        state_blocks: usize,
     },
     /// A write was reported finished.
     WriteDone,
@@ -12620,6 +12714,7 @@ impl PoolClient for FakePoolClient {
                         op_id: op.op_id,
                         blocks: op.keys.len(),
                         commits,
+                        state_blocks: op.keys.iter().filter(|key| key.group_id == 1).count(),
                     });
                 }
                 SharedL2OpKind::Release => pool.log.push(PoolEvent::Released(op.ticket)),
@@ -13115,6 +13210,87 @@ fn a_pool_command_planned_while_paused_reaches_the_client() {
     // The frozen round's release reached the client: the engine never
     // resumed.
     assert!(log.contains(&PoolEvent::Released(1)), "{log:?}");
+}
+
+#[test]
+fn aborted_decode_holds_only_the_state_write_until_replay_retires() {
+    assert_aborted_decode_writes(1, &[(1, 0)], &[(1, 0), (0, 1)]);
+}
+
+#[test]
+fn aborted_decode_holds_a_mixed_kv_state_write_until_replay_retires() {
+    // Both keys share an op ID and a single ACK, even though KV is ready.
+    assert_aborted_decode_writes(2, &[], &[(1, 1)]);
+}
+
+/// Each pair counts the (KV, State) blocks submitted in one tail write.
+fn assert_aborted_decode_writes(
+    max_keys_per_write: usize,
+    before_retirement: &[(usize, usize)],
+    after_retirement: &[(usize, usize)],
+) {
+    // Stop the same script just before retirement, at the fence and after the
+    // pool ACK. Inspect the scheduler directly: a pending replay fence alone
+    // would also make a frontend cache flush fail.
+    for (rounds, retired, acknowledged) in [(9, false, false), (10, true, false), (14, true, true)]
+    {
+        let pool = Arc::new(Mutex::new(FakePool {
+            write_polls: 3,
+            ..FakePool::default()
+        }));
+        let scheduler = Arc::new(Mutex::new(None));
+        let setup = Setup {
+            pool: Some(pool.clone()),
+            scheduler: Some(scheduler.clone()),
+            replay_ack_polls: Some(|_| 6),
+            ..Setup::default()
+        };
+        let mut script = vec![Vec::new(); rounds];
+        // Round 0 prefills, 1 rotates the prompt checkpoint and 2 decodes
+        // in place. The client abort on round 3 ends a live decode on the
+        // host. Its release fence completes on the sixth poll, in round 9.
+        script[0].push(add("writer", 1, 16, 20));
+        script[3].push(EngineRequest::Abort(vec!["writer".to_owned()]));
+        let rank = run_scripted(
+            Layout::Single,
+            0,
+            Tiers::SharedL2State { max_keys_per_write },
+            setup,
+            vec![script],
+            no_reaction,
+        )
+        .remove(0);
+        assert_eq!(rank.outcome, Ok(()));
+        assert_eq!(rank.released, [("writer".to_owned(), 4)]);
+
+        // Ignore the earlier prompt checkpoint. The tail is published at
+        // the fourth commit, but its State is still being updated in place.
+        let pool = pool.lock().unwrap();
+        let tail: Vec<_> = pool
+            .log
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::Wrote {
+                    commits: 4,
+                    blocks,
+                    state_blocks,
+                    ..
+                } => Some((blocks - state_blocks, *state_blocks)),
+                _ => None,
+            })
+            .collect();
+        let expected = if retired {
+            after_retirement
+        } else {
+            before_retirement
+        };
+        assert_eq!(tail, expected, "rounds={rounds}: {:?}", pool.log);
+        // The op containing State pins all its sources while held in
+        // Control and after submission, until the pool acknowledges it.
+        assert_eq!(pool.writes.len(), usize::from(retired && !acknowledged));
+        let scheduler = scheduler.lock().unwrap().take().unwrap();
+        assert_eq!(scheduler.lock().can_clear_cache(), acknowledged);
+    }
 }
 
 #[test]

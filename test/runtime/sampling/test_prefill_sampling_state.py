@@ -91,7 +91,6 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
         max_draft_tokens_per_req=4,
         vocab_size=512,
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         device="cuda",

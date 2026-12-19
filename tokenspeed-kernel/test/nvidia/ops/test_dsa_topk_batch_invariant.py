@@ -116,9 +116,9 @@ def test_prefill_selection_uses_each_requests_history(max_logits_bytes: int) -> 
     lengths = [3000, 1700, 2500, 4000]
     starts = [0, 0, 4096, 8192]
     selected, counts = _prefill(lengths, max_logits_bytes, starts)
-    for selection, count, start, length in zip(selected, counts, starts, lengths):
+    for selection, count, length in zip(selected, counts, lengths):
         assert count == min(length, _TOPK)
-        assert selection == {start + offset for offset in _expected(length)}
+        assert selection == _expected(length)
 
 
 def _decode(seq_lens: list[int]) -> list[set[int]]:

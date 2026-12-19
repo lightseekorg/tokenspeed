@@ -82,9 +82,19 @@ def _gdn_kernel(
 
 
 # "fp8": a weight-only FP8 in_proj_qkvzba (E4M3 rows, FP32 row scales), whose
-# projections match TokenSpeed's FP8-weight decode GEMV.
-@pytest.mark.parametrize("weights_format", ["bf16", "fp8"])
-@pytest.mark.parametrize("geo", qref.GEOMETRIES)
+# projections match TokenSpeed's FP8-weight decode GEMV. Widened to BF16,
+# the FP8 tiles take the BF16 tiles' MFMA path: they run at Flash-Next.
+@pytest.mark.parametrize(
+    "geo, weights_format",
+    [
+        pytest.param(geo, fmt, id=f"{geo.name}-{fmt}")
+        for geo, fmt in (
+            (qref.FLASH_NEXT, "bf16"),
+            (qref.FLASH_NEXT, "fp8"),
+            (qref.QWEN4_35B, "bf16"),
+        )
+    ],
+)
 def test_gated_deltanet_matches_tokenspeed_math(geo, weights_format):
     hidden, qkv_width, value, value_heads = (
         geo.hidden,
