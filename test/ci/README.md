@@ -1074,7 +1074,10 @@ later slots can remain running while an earlier slot finishes. Failed tasks
 include a bounded error excerpt in the summary and an Actions annotation
 (a warning for optional tasks). Excerpts prefer failed test names and explicit
 errors, including evaluation scores that do not meet their thresholds, over
-ordinary log output. If an allocation ends before a task records its
+ordinary log output. Failed test names come from pytest's summaries, not from
+captured log records. In a suite run by `run_unittest_files`, only the files it
+reports as failed count, each with its own last summary, so a test that runs
+pytest itself does not hide the real failure. If an allocation ends before a task records its
 result, the report identifies the allocation state and missing result, after
 any explicit error found in the task's log. Each task's container step is named
 `tokenspeed-slot-<slot>`, so the report also adds that step's state and exit
