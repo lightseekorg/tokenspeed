@@ -1984,10 +1984,12 @@ its recurrent child; Qwen4-Exp invokes its attention child, PLE, and QSA.
 Registry retains the recipe's preparation conditions and budget check,
 without opening the recurrent child. Inkling ring accounting and QCP
 history-gather allocation and sharing remain separate from verify preparation.
-Draft roots allocate no target verify workspace. Qwen4-Exp reserves no
-verify workspace when the target width is one, even with a draft model
-attached; this includes the inherited GDN/PLE staging budget and PLE commit
-rows.
+Draft roots allocate no target verify workspace. Qwen4-Exp sizes GDN,
+PLE staging and commit rows, and QSA staging by the target's resolved
+verify width. A model-free `DUMMY` draft has no cache layers but still
+verifies a multi-token window. Width one needs no verify staging even with
+a draft model attached. Retained GDN history and QSA prefill scratch are
+budgeted independently of whether the target verifies multiple tokens.
 
 ## One block-table route: router + leaves
 

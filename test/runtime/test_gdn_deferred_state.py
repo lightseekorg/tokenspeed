@@ -738,7 +738,7 @@ def test_deferred_workspace_budget_matches_owned_storage(
     )
     assert linear.history_capacity == history_capacity
     if history_capacity is None and width > 1:
-        assert recipe._replay_payload_bytes() == replay_bytes
+        assert recipe._replay_payload_bytes(width) == replay_bytes
         return
 
     assert recipe.workspace_bytes() == replay_bytes
