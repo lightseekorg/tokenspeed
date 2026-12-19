@@ -936,8 +936,8 @@ std::int32_t Scheduler::EffectiveEmptyLcmBlocks() const {
     return total - effective_used;
 }
 
-HostCacheStats Scheduler::GetHostCacheStats(bool sync_gds_ranker) const {
-    auto policy_stats = coordinator_.GdsStats(sync_gds_ranker);
+HostCacheStats Scheduler::GetHostCacheStats() const {
+    auto policy_stats = coordinator_.LatestGdsStats();
     policy_stats.checkpoint_planned = checkpoint_stats_->planned;
     policy_stats.checkpoint_allocated = checkpoint_stats_->allocated;
     policy_stats.checkpoint_materialized = checkpoint_stats_->materialized;
@@ -1083,7 +1083,7 @@ bool Scheduler::belowPrefillWatermark() const {
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
-    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
+    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound(/*flush_on_end=*/true);
     std::vector<WriteBackOperation> write_back_operations = std::exchange(pending_write_back_operations_, {});
     // Dropping a finished request drops what it still holds elsewhere -- its
     // session's registration under its access epoch -- with it.

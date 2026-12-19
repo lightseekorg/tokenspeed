@@ -355,7 +355,7 @@ void DiskTransferManager::StartCleaning() {
     const auto max_ops = static_cast<std::size_t>(config_.max_operations);
     std::size_t max_write_ops = std::max<std::size_t>(1, max_ops / 4);
     if (config_.clean_reserve_host_blocks > 0 && numOperations(DiskOpKind::kRead) == 0 && store.HostPool() != nullptr &&
-        store.HostPool()->NumEmptyLcmBlocks() * 10 < store.HostPool()->NumLcmBlocks()) {
+        static_cast<std::int64_t>(store.HostPool()->NumEmptyLcmBlocks()) * 10 < store.HostPool()->NumLcmBlocks()) {
         max_write_ops = std::max<std::size_t>(1, max_ops / 2);
     }
     const std::size_t read_reserve = max_ops > 1 ? 1 : 0;

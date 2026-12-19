@@ -118,25 +118,9 @@ public:
         checkpoints_.SetGdsEnabled(UsesGds());
         initGdsRanker();
     }
-    GdsEvictionStats GdsStats(bool sync = true) const {
-        auto stats = gds_stats_;
-        stats.watermark = checkpoints_.Watermark();
-        stats.host_watermark = checkpoints_.HostWatermark();
-        if (gds_ranker_) {
-            const auto snap = sync ? gds_ranker_->CurrentSnapshot() : gds_ranker_->LatestSnapshot();
-            if (snap) {
-                stats.ready_units = snap->ready_units;
-                stats.device_ready_units = snap->device_ready_units;
-                stats.pending_units = snap->pending_units;
-                stats.disk_recoverable_units = snap->disk_recoverable_units;
-                stats.disk_route_losses = snap->disk_route_losses;
-                stats.broken_units = snap->broken_units;
-                stats.dependency_points = snap->total_checkpoints;
-                stats.dependency_ranges = snap->total_boundary_nodes;
-                stats.dependency_leaves = snap->total_boundary_nodes;
-            }
-        }
-        return stats;
+    GdsEvictionStats GdsStats() const { return gdsStatsFrom(gds_ranker_ ? gds_ranker_->CurrentSnapshot() : nullptr); }
+    GdsEvictionStats LatestGdsStats() const {
+        return gdsStatsFrom(gds_ranker_ ? gds_ranker_->LatestSnapshot() : nullptr);
     }
     void CommitGdsStats(const GdsEvictionStats& stats) { gds_stats_.Add(stats); }
     std::vector<CacheReleaseStats> ReleaseStats() const {
@@ -159,7 +143,7 @@ public:
 
     class GdsPlanningRoundGuard {
     public:
-        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker, bool flush_on_end = true) noexcept
+        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker, bool flush_on_end) noexcept
             : ranker_{ranker}, flush_on_end_{flush_on_end} {
             if (ranker_) ranker_->BeginRound();
         }
@@ -174,7 +158,7 @@ public:
         bool flush_on_end_{true};
     };
 
-    GdsPlanningRoundGuard BeginGdsPlanningRound(bool flush_on_end = true) const noexcept {
+    GdsPlanningRoundGuard BeginGdsPlanningRound(bool flush_on_end) const noexcept {
         return GdsPlanningRoundGuard{gds_ranker_.get(), flush_on_end};
     }
 
@@ -410,14 +394,34 @@ public:
         if (gds_ranker_) {
             gds_ranker_->Shutdown();
         }
-        // Stop dependency observers before destroying matchers/geometry that
-        // their callbacks read. Entry RAII still releases residency afterward.
+        // Stop dependency and Disk-GDS observers before destroying matchers/indexes
+        // that their callbacks read. Entry RAII still releases residency afterward.
+        boundary_tree_.SetDiskGdsObserver({});
         checkpoints_.Clear();
         groups_.clear();
         gds_ranker_.reset();
     }
 
 private:
+    GdsEvictionStats gdsStatsFrom(const std::shared_ptr<const GdsRankSnapshot>& snap) const {
+        auto stats = gds_stats_;
+        stats.watermark = checkpoints_.Watermark();
+        stats.host_watermark = checkpoints_.HostWatermark();
+        if (snap) {
+            stats.ready_units = snap->ready_units;
+            stats.device_ready_units = snap->device_ready_units;
+            stats.pending_units = snap->pending_units;
+            stats.disk_recoverable_units = snap->disk_recoverable_units;
+            stats.disk_route_losses = snap->disk_route_losses;
+            stats.broken_units = snap->broken_units;
+            stats.dependency_points = snap->total_checkpoints;
+            // After converging RecoveryIndex onto BoundaryTree, both legacy range/leaf
+            // counters report the live BoundaryTree node count.
+            stats.dependency_ranges = snap->total_boundary_nodes;
+            stats.dependency_leaves = snap->total_boundary_nodes;
+        }
+        return stats;
+    }
     // Derived once from the group specs; publication never changes this geometry.
     struct GroupMetadata {
         std::vector<GroupGeometry> geometry;

@@ -238,9 +238,9 @@ struct GdsRankWorker::MirrorState {
 
     struct CkptEval {
         double disk_cost{0.0};
-        std::uint8_t available{0};
-        std::uint8_t dev_ready{0};
-        std::uint8_t ram_ready{0};
+        bool available{false};
+        bool dev_ready{false};
+        bool ram_ready{false};
     };
 
     struct HostCkptAccum {
@@ -252,7 +252,7 @@ struct GdsRankWorker::MirrorState {
     struct SwaCkptRoute {
         std::int32_t split_tokens{0};
         std::uint32_t split_stop_node{kInvalidId};
-        std::uint8_t device_tail{0};
+        bool device_tail{false};
     };
 
     struct SnapshotScratch {
@@ -1902,7 +1902,7 @@ struct GdsRankWorker::MirrorState {
                 }
             }
             sc_.ckpt_swa_route[cid] =
-                SwaCkptRoute{.split_tokens = split, .split_stop_node = stop_node, .device_tail = device_tail ? 1 : 0};
+                SwaCkptRoute{.split_tokens = split, .split_stop_node = stop_node, .device_tail = device_tail};
 
             dev_ok = dev_state_ok && (split == full) && device_tail;
             ready_ok = dev_ok || (ready_state_ok && swaSuffixCovered(c, bn, full_bnode, full, tail, split, device_tail,
@@ -1962,9 +1962,9 @@ struct GdsRankWorker::MirrorState {
                 }
                 sc_.ckpt_eval[cid] = CkptEval{
                     .disk_cost = disk_cost,
-                    .available = avail_now ? 1 : 0,
-                    .dev_ready = dev_ok ? 1 : 0,
-                    .ram_ready = ram_ok ? 1 : 0,
+                    .available = avail_now,
+                    .dev_ready = dev_ok,
+                    .ram_ready = ram_ok,
                 };
             }
 
@@ -2156,7 +2156,7 @@ struct GdsRankWorker::MirrorState {
                                const std::optional<ContentHash>& parent_hash, std::int32_t fallback_tokens,
                                GdsActionKind kind, bool ordinary, double unit_benefit, double size_blocks, double score,
                                bool is_host_leaf = true) const {
-            const bool dev_ready = sc_.ckpt_eval[cid].dev_ready != 0;
+            const bool dev_ready = sc_.ckpt_eval[cid].dev_ready;
             return GdsRankedUnit{
                 .kind = kind,
                 .hash = c.hash,
@@ -2245,7 +2245,7 @@ struct GdsRankWorker::MirrorState {
             }
 
             const double dev_scale = static_cast<double>(cfg_.device_scale);
-            const bool avail = sc_.ckpt_eval[cid].available != 0;
+            const bool avail = sc_.ckpt_eval[cid].available;
             if (hb.units > 0) {
                 const double size_blocks = static_cast<double>(hb.units) / dev_scale;
                 const double eff_benefit = avail ? (benefit / cfg_.host_cost_divisor) : 0.0;
@@ -2346,8 +2346,8 @@ struct GdsRankWorker::MirrorState {
                                                      .benefit = benefit,
                                                      .sequence = c.sequence,
                                                      .fresh = c.fresh,
-                                                     .available = sc_.ckpt_eval[cid].available != 0,
-                                                     .device_ready = sc_.ckpt_eval[cid].dev_ready != 0,
+                                                     .available = sc_.ckpt_eval[cid].available,
+                                                     .device_ready = sc_.ckpt_eval[cid].dev_ready,
                                                  });
                 scoreDeviceCheckpoint(cid, c, bn, bc, parent_hash, fallback_tokens, benefit);
                 scoreHostCheckpoint(cid, c, bn, bc, parent_hash, fallback_tokens, benefit);

@@ -1283,26 +1283,22 @@ private:
                     host_copies_.push_back(std::move(nc.rec));
                 }
 
-                if (migration_valid) {
-                    attempted_wb_host = true;
-                    const double incoming_host_size = host_units_->Blocks(host_copy_units);
-                    const double incoming_host_score =
-                        incoming_host_size > 0.0 ? (unit.host_stamp + unit.benefit / incoming_host_size) : 0.0;
-                    bool funded = host_plan_->Fits(host_demand_);
-                    bool host_beat_incoming = false;
-                    if (!funded) {
-                        funded = fundHost(/*allow_loss=*/true, incoming_host_score, unit.fresh, &unit.hash,
-                                          &host_beat_incoming);
-                    }
-                    if (funded) {
-                        migrated_to_host = true;
-                    } else {
-                        rejected_by_host = host_beat_incoming;
-                        rejected_by_host_fresh = host_beat_incoming && unit.fresh;
-                        rejected_incoming_host_score = incoming_host_score;
-                        rollbackHostState(mark);
-                    }
+                attempted_wb_host = true;
+                const double incoming_host_size = host_units_->Blocks(host_copy_units);
+                const double incoming_host_score =
+                    incoming_host_size > 0.0 ? (unit.host_stamp + unit.benefit / incoming_host_size) : 0.0;
+                bool funded = host_plan_->Fits(host_demand_);
+                bool host_beat_incoming = false;
+                if (!funded) {
+                    funded =
+                        fundHost(/*allow_loss=*/true, incoming_host_score, unit.fresh, &unit.hash, &host_beat_incoming);
+                }
+                if (funded) {
+                    migrated_to_host = true;
                 } else {
+                    rejected_by_host = host_beat_incoming;
+                    rejected_by_host_fresh = host_beat_incoming && unit.fresh;
+                    rejected_incoming_host_score = incoming_host_score;
                     rollbackHostState(mark);
                 }
             } else if (migration_valid && needed_copies.empty() && already_backed_lower) {

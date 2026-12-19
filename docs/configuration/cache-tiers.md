@@ -726,10 +726,11 @@ defaults:
 | `queue_depth` | 32 | Requests in flight on the drive; with `psync`, threads. |
 | `write_queue_depth` | 8 | Of those, at most this many writes. |
 | `max_io_bytes` | 4194304 | Longer ranges are issued as several requests; a multiple of 4096. |
-| `max_operations` | 16 | Disk operations in flight, reads and writes. Cleaning writes are capped at `max(1, max_operations / 4)` concurrent operations, and one operation is reserved for reads when `max_operations > 1`. |
+| `max_operations` | 16 | Disk operations in flight, reads and writes. Cleaning writes are capped at `max(1, max_operations / 4)` concurrent operations (or up to `max(1, max_operations / 2)` when `clean_reserve_fraction` is set, no read is in flight, and fewer than 10% of Host parents are empty), and one operation is reserved for reads when `max_operations > 1`. |
 | `max_blocks_per_operation` | 4096 | Blocks one operation moves. |
 | `host_blocks_fraction` | 0.25 | The share of Host L2 blocks Disk operations may hold at once. |
-| `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold; also derives the Host clean-reserve watermark (in whole LCM parents) below which background cleaning runs. |
+| `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold; also derives the default Host clean-reserve watermark (in whole LCM parents) when `clean_reserve_fraction` is unset. |
+| `clean_reserve_fraction` | `null` | Optional share of Host L2 blocks in `(0, 1]` to maintain as clean (Disk-backed or empty) reserve, decoupling the cleaning watermark from `write_host_blocks_fraction`. When unset (`null`), falls back to `host_blocks_fraction * write_host_blocks_fraction`. |
 | `max_queued_cleanings` | 65536 | Deprecated compatibility field (must remain positive); cleaning discovers dirty Host entries directly from residency under both GDS and LRU. |
 | `min_prefetch_tokens` | 256 | The fewest tokens past the local hit worth a read. |
 | `wait_timeout_ms` | 10000 | How long a prompt waits for its read before it runs from the local hit. |

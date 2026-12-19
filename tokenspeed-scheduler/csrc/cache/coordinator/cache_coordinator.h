@@ -119,7 +119,8 @@ public:
         CheckpointTree::MetadataHold checkpoint;
     };
     RecoveryMetadata TrackRecoveryMetadata(const PromptPrefix& prompt, std::int32_t boundary_tokens);
-    GdsEvictionStats GdsStats(bool sync = true) const { return store_.GdsStats(sync); }
+    GdsEvictionStats GdsStats() const { return store_.GdsStats(); }
+    GdsEvictionStats LatestGdsStats() const { return store_.LatestGdsStats(); }
     std::vector<CacheReleaseStats> ReleaseStats() const { return store_.ReleaseStats(); }
     double GdsWatermark() const { return store_.Checkpoints().Watermark(); }
     CacheCoordinator(const CacheCoordinator&) = delete;

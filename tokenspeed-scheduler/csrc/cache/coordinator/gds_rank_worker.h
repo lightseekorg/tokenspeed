@@ -89,7 +89,7 @@ public:
     // EndRound(flush_on_end) submits accumulated mutations asynchronously when flush_on_end is
     // true and a structural cache mutation (or periodic refresh stride) occurred.
     void BeginRound() noexcept;
-    void EndRound(bool flush_on_end = true) noexcept;
+    void EndRound(bool flush_on_end) noexcept;
 
     // Submits pending events asynchronously and returns their assigned commit_epoch.
     std::uint64_t FlushAsync() noexcept;

@@ -65,9 +65,14 @@ class DiskTierTuning:
             may hold at once, counted in the densest group's blocks.
         write_host_blocks_fraction: Of those, the share cleaning writes may
             hold concurrently.
-        clean_reserve_fraction: The share of Host L2 blocks to maintain as
-            clean (Disk-backed or empty) reserve; background cleaning runs
-            whenever clean + empty Host parents fall below this watermark.
+        clean_reserve_fraction: Optional share of Host L2 blocks to maintain as
+            clean (Disk-backed or empty) reserve in (0, 1]. When None (default),
+            falls back to the watermark derived from `max_write_host_blocks`
+            (`host_blocks_fraction * write_host_blocks_fraction`). When set,
+            background cleaning runs whenever clean + empty Host parents fall
+            below this watermark and may burst up to `max(1, max_operations / 2)`
+            concurrent writes when no read is in flight and fewer than 10% of
+            Host parents are empty.
         max_queued_cleanings: Retained for configuration compatibility;
             cleaning discovers dirty Host entries directly from residency
             under both GDS and LRU.
@@ -91,7 +96,7 @@ class DiskTierTuning:
     max_blocks_per_operation: int = 4096
     host_blocks_fraction: float = 0.25
     write_host_blocks_fraction: float = 0.5
-    clean_reserve_fraction: float = 0.5
+    clean_reserve_fraction: float | None = None
     max_queued_cleanings: int = 1 << 16
     min_prefetch_tokens: int = 256
     wait_timeout_ms: int = 10000
@@ -121,7 +126,6 @@ class DiskTierTuning:
         for name, value in (
             ("host_blocks_fraction", self.host_blocks_fraction),
             ("write_host_blocks_fraction", self.write_host_blocks_fraction),
-            ("clean_reserve_fraction", self.clean_reserve_fraction),
         ):
             if (
                 isinstance(value, bool)
@@ -129,6 +133,12 @@ class DiskTierTuning:
                 or not 0 < value <= 1
             ):
                 raise ValueError(f"{name} must be a number in (0, 1]")
+        if self.clean_reserve_fraction is not None and (
+            isinstance(self.clean_reserve_fraction, bool)
+            or not isinstance(self.clean_reserve_fraction, (int, float))
+            or not 0 < self.clean_reserve_fraction <= 1
+        ):
+            raise ValueError("clean_reserve_fraction must be a number in (0, 1]")
         if not isinstance(self.require_reuse_for_cleaning, bool):
             raise ValueError("require_reuse_for_cleaning must be a boolean")
 
@@ -176,8 +186,10 @@ def disk_scheduler_config(tuning: DiskTierTuning, *, num_host_blocks: int):
     from tokenspeed_engine.scheduler import DiskConfig
 
     max_host_blocks = max(1, int(num_host_blocks * tuning.host_blocks_fraction))
-    clean_reserve_host_blocks = max(
-        1, int(num_host_blocks * tuning.clean_reserve_fraction)
+    clean_reserve_host_blocks = (
+        max(1, int(num_host_blocks * tuning.clean_reserve_fraction))
+        if tuning.clean_reserve_fraction is not None
+        else 0
     )
     return DiskConfig(
         max_operations=tuning.max_operations,

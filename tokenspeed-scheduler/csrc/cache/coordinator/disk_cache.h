@@ -108,6 +108,8 @@ public:
     std::int32_t NumFreeLcmBlocks() const {
         return store_.DiskPool() == nullptr ? 0 : store_.DiskPool()->NumEmptyLcmBlocks();
     }
+    std::size_t GdsTrackedLeaves() const noexcept { return gds_eviction_.TrackedLeaves(); }
+    std::size_t GdsHeapSize() const noexcept { return gds_eviction_.HeapSize(); }
     // The keys of the prompt's prefix up to its max_tokens the Disk holds:
     // every group's page keys and the keys of each published tail the
     // prompt's own tokens reach. A prefetch's Host-suffix probe takes them as

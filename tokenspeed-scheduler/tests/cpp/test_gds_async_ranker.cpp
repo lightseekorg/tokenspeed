@@ -256,7 +256,7 @@ TEST(GdsAsyncRankerTest, StaleSnapshotInterceptsPinLostHostCopyAndNewSharedBranc
     ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
 
     // Pin the round to the snapshot BEFORE live mutations happen!
-    const auto round_guard = store.BeginGdsPlanningRound();
+    const auto round_guard = store.BeginGdsPlanningRound(/*flush_on_end=*/true);
 
     // 1. Live mutation: pin chain_a's State & KV blocks on Device.
     auto pin_a_state = store.Groups()[1].Index().Find(device, CacheKey{.group_id = 1, .content_hash = chain_a.Hash()});
@@ -392,8 +392,8 @@ TEST(GdsAsyncRankerTest, MirroredRanksPinExactEpochDeterministically) {
     auto pins0 = DrainEmptyBlocks(dev0);
     auto pins1 = DrainEmptyBlocks(dev1);
     {
-        const auto g0 = store0.BeginGdsPlanningRound();
-        const auto g1 = store1.BeginGdsPlanningRound();
+        const auto g0 = store0.BeginGdsPlanningRound(/*flush_on_end=*/true);
+        const auto g1 = store1.BeginGdsPlanningRound(/*flush_on_end=*/true);
         std::pmr::monotonic_buffer_resource a0, a1;
         AdmissionCandidateConstraints c0{&a0}, c1{&a1};
         auto d0 = EmptyBlockDemands(store0);
@@ -460,7 +460,7 @@ TEST(GdsAsyncRankerTest, PlanTieredHostAllocationSyncRetryPreviewMatchesCommit) 
     auto& store = CacheCoordinatorTestAccess::Store(cache);
     // Establish an empty initial snapshot, then enter a round so snapshot lags behind newly cached Host blocks.
     ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
-    const auto round_guard = store.BeginGdsPlanningRound();
+    const auto round_guard = store.BeginGdsPlanningRound(/*flush_on_end=*/true);
 
     // Publish 3 independent 3-page chains and copy them to Host (filling all 12 Host blocks!).
     for (int i = 0; i < 3; ++i) {
@@ -936,7 +936,7 @@ TEST(GdsAsyncRankerTest, VisitGdsHostCleaningCandidatesSkipsCheckpointEvictedInS
     ASSERT_EQ(snap->cleaning_ranked.size(), 2u);
 
     // Pin the planning round to the snapshot where BOTH c1 and c2 are in cleaning_ranked.
-    const auto round_guard = store.BeginGdsPlanningRound();
+    const auto round_guard = store.BeginGdsPlanningRound(/*flush_on_end=*/true);
 
     // Evict ONLY c1's Host State block (leaving c1's Host KV blocks intact so c1's BoundaryTree::Node
     // remains alive while c1 is removed from CheckpointTree and RecoveryIndex!).
@@ -2561,7 +2561,7 @@ TEST(GdsAsyncRankerTest, TwoHostSegmentsResumesCleanSuffixWithoutLogicalLoss) {
     const std::array<std::uint32_t, 2> groups{0, 0};
     const std::array<std::int32_t, 2> buckets{0, 0};
     const std::array<std::size_t, 2> ends{1, 2};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_loss=*/true, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 2u);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
@@ -2626,7 +2626,7 @@ TEST(GdsAsyncRankerTest, DirtyStateCleanKvUsesSharedCleanBeforeLogicalLoss) {
     const std::array<std::uint32_t, 1> groups{0};
     const std::array<std::int32_t, 1> buckets{0};
     const std::array<std::size_t, 1> ends{1};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_loss=*/true, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 1u);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
@@ -2980,7 +2980,7 @@ TEST(GdsAsyncRankerTest, HostLosslessMinimizePreservesContiguousPrefix) {
     const std::array<std::uint32_t, 2> groups{0, 0};
     const std::array<std::int32_t, 2> buckets{0, 0};
     const std::array<std::size_t, 1> ends{2};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_loss=*/false, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/false, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 1u);
     ASSERT_TRUE(alloc.plan);
 
@@ -3069,6 +3069,99 @@ TEST(GdsAsyncRankerTest, SwaPromiseReadinessMatchesDirectResolution) {
     EXPECT_EQ(snap_b->ready_units, 1u);
     EXPECT_EQ(snap_b->pending_units, 0u);
     ExpectSnapshotsEquivalent(*snap_b, *worker.SnapshotFullTreeForTest());
+}
+
+TEST(GdsAsyncRankerTest, DiskGdsMinimizeNeverRestoresChildAfterEvictingParent) {
+    // Regression: Disk-only chain P (5 pages) -> C (6 pages), requesting 5 KV blocks.
+    // Evicting C promotes P; once P (5 pages) is evicted, Minimize() MUST NOT restore C
+    // while keeping P evicted (which would leave C's State on Disk unrecoverable).
+    const auto specs = HybridSpecs();
+    BlockPool device{64, {1, 1}};
+    BlockPool host{64, {1, 1}};
+    BlockPool disk{32, {1, 1}};
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto c = TestChain::Make(100, 6);
+    const auto p = c.Prefix(5);
+    PublishChain(cache, p);
+    PublishChain(cache, c);
+    CopyChainToDisk(cache, disk, p);
+    CopyChainToDisk(cache, disk, c);
+    for (const auto& h : {c.Hash(), p.Hash()}) {
+        const auto s_loc = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = h});
+        ASSERT_TRUE(s_loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *s_loc));
+    }
+    for (const auto& h : c.hashes) {
+        const auto kv_loc = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{h}});
+        ASSERT_TRUE(kv_loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv_loc));
+    }
+    ASSERT_TRUE(ResolveBoundaryRecovery(store, c.Hash()).Available());
+
+    auto disk_pins = DrainEmptyBlocks(disk);
+    const std::array<std::uint32_t, 5> g{0, 0, 0, 0, 0};
+    const std::array<std::int32_t, 5> b{0, 0, 0, 0, 0};
+    EXPECT_EQ(cache.Disk().AcquireDiskBlocksPrefix(g, b).allocated, 5u);
+
+    const bool c_state = cache.Disk().ContainsDiskCachedBlock(CacheKey{.group_id = 1, .content_hash = c.Hash()});
+    EXPECT_TRUE(!c_state || ResolveBoundaryRecovery(store, c.Hash()).Available());
+    EXPECT_FALSE(c_state);
+}
+
+TEST(GdsAsyncRankerTest, DiskGdsPurgesStaleInteriorEntriesAndClearsOnRetainingStorage) {
+    // Regression: in a multi-turn Disk-only chain, interior Disk checkpoints must be purged from
+    // GdsDiskEvictionIndex rather than remaining stale across PlanPrefix() calls, and
+    // ClearCacheRetainingStorage() must clear the Disk GDS eviction index.
+    const auto specs = HybridSpecs();
+    BlockPool device{64, {1, 1}};
+    BlockPool host{64, {1, 1}};
+    BlockPool disk{64, {1, 1}};
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto full = TestChain::Make(200, 12);
+    for (int len = 1; len <= 12; ++len) {
+        const auto sub = full.Prefix(len);
+        PublishChain(cache, sub);
+        CopyChainToDisk(cache, disk, sub);
+    }
+    // Evict everything off Device so all 12 checkpoints are Disk-only (only len=12 is a leaf).
+    for (int len = 12; len >= 1; --len) {
+        const auto sub = full.Prefix(len);
+        const auto s_loc = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = sub.Hash()});
+        ASSERT_TRUE(s_loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *s_loc));
+    }
+    for (const auto& h : full.hashes) {
+        const auto kv_loc = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{h}});
+        if (kv_loc) {
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv_loc));
+        }
+    }
+
+    // Trigger one declined PlanPrefix() to drain any remaining pre-child leaf entries.
+    {
+        auto disk_pins = DrainEmptyBlocks(disk);
+        const std::array<std::uint32_t, 1> g{0};
+        const std::array<std::int32_t, 1> b{0};
+        auto declined =
+            cache.Disk().AcquireDiskBlocksPrefix(g, b, [](std::uint32_t, CacheBlockLocation) { return true; });
+        EXPECT_EQ(declined.allocated, 0u);
+        EXPECT_TRUE(declined.declined_eviction);
+    }
+    // Only the single true leaf (len=12) should remain tracked in the Disk GDS heap!
+    EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 1u);
+
+    // ClearCacheRetainingStorage() must also clear the Disk GDS heap and tracked leaves.
+    cache.ClearCacheRetainingStorage();
+    EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 0u);
+    EXPECT_EQ(cache.Disk().GdsHeapSize(), 0u);
 }
 
 }  // namespace

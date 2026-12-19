@@ -88,8 +88,9 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
         for (const auto& range : route->dependencies) {
             for (auto b = range.first; b < range.past_end; ++b) {
                 const auto key = key_at(point, range.group, b);
-                const auto& pool = range.tier == CacheTier::kDevice ? store.DevicePool() : *store.HostPool();
-                if (auto location = store.LocationOf(pool, range.group, key))
+                const BlockPool* pool = range.tier == CacheTier::kDevice ? &store.DevicePool() : store.HostPool();
+                if (!pool) continue;
+                if (auto location = store.LocationOf(*pool, range.group, key))
                     protected_.emplace_back(range.tier, *location);
             }
         }

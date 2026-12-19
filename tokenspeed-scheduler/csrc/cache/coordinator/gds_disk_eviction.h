@@ -82,10 +82,15 @@ public:
             !store_.EvictionConfig().prefill_cost) {
             return;
         }
-        if (!hasCompleteDiskState(node)) return;
+        if (!hasCompleteDiskState(node)) {
+            OnDiskStateRemoved(node.hash);
+            return;
+        }
         const GdsCapacityUnits disk_units{*store_.DiskPool(), store_.Groups().size()};
         if (auto entry = buildEntry(node, disk_units, /*planned_dropped=*/nullptr)) {
             pushEntry(std::move(*entry));
+        } else {
+            OnDiskStateRemoved(node.hash);
         }
     }
 
@@ -161,6 +166,7 @@ private:
                     owner_.heap_.push(std::move(e));
                 }
             }
+            owner_.compactHeapIfNeeded();
         }
 
         void Run(std::span<const std::uint32_t> group_ids, std::span<const std::int32_t> buckets,
@@ -188,7 +194,33 @@ private:
             }
 
             if (!accepted_rows.empty()) {
-                planned_groups_ = plan_.Minimize(std::move(planned_groups_), demands_);
+                // Minimize redundant trailing victim groups while preserving both atomic
+                // kDiskUnbacked segments and ancestor-child dependencies: never restore a
+                // dropped child checkpoint whose ancestor checkpoint stays evicted.
+                std::unordered_set<const BoundaryTree::Node*> kept_evicted_ancestors;
+                for (auto it = planned_groups_.rbegin(); it != planned_groups_.rend(); ++it) {
+                    if (it->members.empty()) continue;
+                    bool blocked_by_evicted_ancestor = false;
+                    if (it->dropped_unbacked_node != nullptr && !kept_evicted_ancestors.empty()) {
+                        for (const auto* anc = it->dropped_unbacked_node->parent; anc != nullptr; anc = anc->parent) {
+                            if (kept_evicted_ancestors.contains(anc)) {
+                                blocked_by_evicted_ancestor = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (blocked_by_evicted_ancestor) continue;
+
+                    for (const auto& m : it->members) plan_.Restore(m.group_id, m.location);
+                    if (!plan_.Fits(demands_)) {
+                        for (const auto& m : it->members) plan_.Remove(m.group_id, m.location);
+                        if (it->dropped_unbacked_node != nullptr) {
+                            kept_evicted_ancestors.insert(it->dropped_unbacked_node);
+                        }
+                    } else {
+                        it->members.clear();
+                    }
+                }
                 for (const auto& s : planned_groups_) {
                     for (const auto& vm : s.members) out_victims.push_back(vm);
                 }
@@ -198,6 +230,7 @@ private:
     private:
         struct VictimGroup {
             std::vector<VictimMember> members;
+            const BoundaryTree::Node* dropped_unbacked_node{nullptr};
         };
 
         std::int32_t liveAnySubtree(const BoundaryTree::Node& n) const {
@@ -417,6 +450,7 @@ private:
             }
 
             VictimGroup atomic_leaf;
+            atomic_leaf.dropped_unbacked_node = &node;
             for (const auto& vm : state_victims) {
                 tryAddVictimTo(atomic_leaf, vm.group_id, vm.location);
             }
@@ -447,11 +481,20 @@ private:
                 const Entry top = std::move(*top_opt);
 
                 const auto* node = owner_.store_.Boundaries().Find(top.hash);
-                if (node == nullptr || !owner_.hasCompleteDiskState(*node)) continue;
+                if (node == nullptr || !owner_.hasCompleteDiskState(*node)) {
+                    owner_.versions_.erase(top.hash);
+                    continue;
+                }
 
                 // Lazy freshness check against live residency + speculative dropped deltas.
                 auto live = owner_.buildEntry(*node, disk_units_, &dropped_subtree_delta_);
-                if (!live) continue;
+                if (!live) {
+                    // Permanently ineligible (e.g., became an interior Disk-only node):
+                    // drop from versions_ so ~PrefixPlanner() does not re-push it; BoundaryTree
+                    // re-notifies once descendants leave or memory residency returns.
+                    owner_.versions_.erase(top.hash);
+                    continue;
+                }
                 if (live->is_unbacked != top.is_unbacked || live->ordinary != top.ordinary ||
                     live->score > top.score + 1e-12) {
                     popped_this_call_.erase(top.hash);
