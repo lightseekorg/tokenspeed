@@ -303,22 +303,41 @@ def test_prepare_decode_handoff_int64_draft_probs_offset() -> None:
     fs_buf = torch.zeros((4,), dtype=torch.bool, device=device)
     inv_buf = torch.zeros((4,), dtype=torch.bool, device=device)
 
-    invalid = prepare_decode_handoff(
-        slots=slots,
-        spec_candidates_ready=ready,
-        stopped=stopped,
-        future_input_map=window,
-        draft_sample_ids=dsi,
-        draft_probs=draft_probs,
-        vocab_size=vocab_size,
+    # Warm up on a tiny 8-byte pool like InputBuffers.warmup_kernels, then
+    # verify the >2 GiB proposal pool reuses the compiled kernel without JIT.
+    prepare_decode_handoff(
+        slots=torch.zeros((1,), dtype=torch.int64, device=device),
+        spec_candidates_ready=torch.zeros((1,), dtype=torch.bool, device=device),
+        stopped=torch.zeros((1,), dtype=torch.bool, device=device),
+        future_input_map=torch.zeros((1, 2), dtype=torch.int32, device=device),
+        draft_sample_ids=torch.full((1, 1), -1, dtype=torch.int32, device=device),
+        draft_probs=torch.zeros((1, 2, 1), dtype=torch.float32, device=device),
+        vocab_size=1,
         vocab_start=0,
         ids=None,
         context_only_prefill=True,
-        force_single_buf=fs_buf,
-        invalid_drafts_buf=inv_buf,
+        force_single_buf=torch.zeros((1,), dtype=torch.bool, device=device),
+        invalid_drafts_buf=torch.zeros((1,), dtype=torch.bool, device=device),
         num_extends=0,
         clear_masks=True,
     )
+    with assert_no_triton_compile(_prepare_decode_handoff_kernel):
+        invalid = prepare_decode_handoff(
+            slots=slots,
+            spec_candidates_ready=ready,
+            stopped=stopped,
+            future_input_map=window,
+            draft_sample_ids=dsi,
+            draft_probs=draft_probs,
+            vocab_size=vocab_size,
+            vocab_start=0,
+            ids=None,
+            context_only_prefill=True,
+            force_single_buf=fs_buf,
+            invalid_drafts_buf=inv_buf,
+            num_extends=0,
+            clear_masks=True,
+        )
     assert not bool(invalid[0].item())
     assert torch.equal(
         dsi[far_slot], torch.full((num_steps,), -2, dtype=torch.int32, device=device)

@@ -38,6 +38,7 @@ _BLOCK = 64
 
 @triton.jit(
     do_not_specialize=[
+        "draft_probs_ptr",
         "count",
         "num_extends",
         "buf_len",
@@ -60,7 +61,6 @@ _BLOCK = 64
         "stopped_ptr",
         "window_ptr",
         "draft_sample_ids_ptr",
-        "draft_probs_ptr",
         "ids_ptr",
         "force_single_ptr",
         "invalid_drafts_ptr",
@@ -152,7 +152,9 @@ def _prepare_decode_handoff_kernel(
         loc = cand.to(tl.int64) - vocab_start_64
         clamped_loc = tl.minimum(tl.maximum(loc, zero64), max_col_64)
         dp_off = slot * dp_s0_64 + s_64 * dp_s1_64 + clamped_loc
-        mass = tl.load(draft_probs_ptr + dp_off, mask=in_count, other=0.0)
+        mass = tl.load(
+            draft_probs_ptr + dp_off, mask=in_count & (columns_64 > zero64), other=0.0
+        )
         step_ok = (mass > 0.0) & (mass <= 1.0)
         if sharded != 0:
             step_ok = step_ok | (loc < zero64) | (loc >= columns_64)
@@ -288,9 +290,10 @@ def prepare_decode_handoff(
         or draft_probs.dtype != torch.float32
         or draft_probs.stride(2) != 1
         or draft_probs.shape[1] < num_steps
+        or draft_probs.shape[2] < 1
     ):
         raise ValueError(
-            "draft_probs must be 3D float32 [pool, >=num_steps, columns] with contiguous columns"
+            "draft_probs must be 3D float32 [pool, >=num_steps, >=1] with contiguous columns"
         )
     count = slots.shape[0]
     if ids is not None and (
@@ -326,7 +329,7 @@ def prepare_decode_handoff(
         future_input_map,
         draft_sample_ids,
         draft_probs,
-        ids if ids is not None else future_input_map[0],
+        ids if ids is not None else future_input_map,
         force_single_buf,
         invalid_drafts_buf,
         invalid_out,

@@ -351,3 +351,79 @@ def test_single_token_prefill_sampler_supports_full_width_proposals():
         atol=1e-6,
         rtol=0,
     )
+
+
+@pytest.mark.parametrize("context_only", [False, True])
+@pytest.mark.parametrize("clear_masks", [False, True])
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_prepare_decode_handoff_fused_matches_eager(
+    context_only: bool, clear_masks: bool, with_ids: bool
+) -> None:
+    """Verify fused Triton handoff matches the eager InputBuffers fallback."""
+    pool, vocab, width = 12, 32, 4
+    num_extends = 2
+    slot_list = [1, 3, 5, 7, 9]
+
+    def _make_pair():
+        torch.manual_seed(123)
+        states = RuntimeStates(pool, vocab, vocab, width, "cuda")
+        states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+        states.context_only_prefill = context_only
+        states.spec_candidates_ready.copy_(
+            torch.randint(
+                0,
+                2,
+                states.spec_candidates_ready.shape,
+                dtype=torch.bool,
+                device="cuda",
+            )
+        )
+        states.stopped.copy_(
+            torch.randint(0, 2, states.stopped.shape, dtype=torch.bool, device="cuda")
+        )
+        states.future_input_map.copy_(
+            torch.randint(
+                0,
+                vocab,
+                states.future_input_map.shape,
+                dtype=torch.int32,
+                device="cuda",
+            )
+        )
+        states.draft_sample_ids.copy_(states.future_input_map[:, 1:])
+        states.draft_sample_ids[3].fill_(-1)
+        states.draft_sample_ids[7, 1] = -2
+        states.draft_probs.copy_(
+            torch.rand(states.draft_probs.shape, dtype=torch.float32, device="cuda")
+        )
+        states.draft_probs[5, 0, states.future_input_map[5, 1]] = 0.0
+        buffers = InputBuffers(8, 32, pool, "cuda")
+        buffers.force_single_token_verify_buf.fill_(True)
+        buffers.invalid_drafts_buf.fill_(True)
+        return states, buffers
+
+    s_fused, b_fused = _make_pair()
+    s_eager, b_eager = _make_pair()
+    slots_fused = torch.tensor(slot_list, dtype=torch.int64, device="cuda")
+    # Non-contiguous view takes the eager path while holding identical slots.
+    slots_eager = torch.stack([slots_fused, slots_fused], dim=1)[:, 0]
+    assert not slots_eager.is_contiguous()
+    decode_ids = [11, -1, 13, 15, -1] if with_ids else None
+
+    inv_fused = b_fused._prepare_decode_handoff(
+        s_fused, slots_fused, decode_ids, num_extends, clear_masks=clear_masks
+    )
+    inv_eager = b_eager._prepare_decode_handoff(
+        s_eager, slots_eager, decode_ids, num_extends, clear_masks=clear_masks
+    )
+    if inv_eager is None:
+        assert inv_fused is None or not bool(inv_fused.any().item())
+    else:
+        assert inv_fused is not None and torch.equal(inv_fused, inv_eager)
+    assert torch.equal(s_fused.future_input_map, s_eager.future_input_map)
+    assert torch.equal(s_fused.draft_sample_ids, s_eager.draft_sample_ids)
+    assert torch.equal(s_fused.spec_candidates_ready, s_eager.spec_candidates_ready)
+    assert torch.equal(
+        b_fused.force_single_token_verify_buf, b_eager.force_single_token_verify_buf
+    )
+    assert torch.equal(b_fused.invalid_drafts_buf, b_eager.invalid_drafts_buf)
