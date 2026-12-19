@@ -211,13 +211,10 @@ width counts as the width. One Triton program writes one row, so a captured
 step pays one launch for the override; the CPU path is the torch reference.
 
 For sampled verification, `sample_synthetic_targets` reads each request's
-target probabilities at `L - 1` directly. Two Triton launches perform a
-position-keyed inverse-CDF draw in FP64: the first reduces per-tile probability
-mass into `[rows, pad]` FP64 scratch, and the second draws one 32-bit
-position-keyed uniform scalar in FP64 per row, subtracts the winning tile
-prefix in FP64, and scans that tile in FP64 so tokens narrower than an FP32 ULP
-remain reachable. The ordinary verifier still runs before the synthetic output
-override.
+target probabilities at `L - 1` directly. vLLM-derived position-keyed Gumbel
+sampling reduces candidates per vocabulary block, then selects the winner.
+Its two launches use temporary block-sized scratch rather than a full CDF;
+the ordinary verifier still runs before the synthetic output override.
 
 ## Large-vocabulary softmax (`triton_large_vocab_softmax`)
 
