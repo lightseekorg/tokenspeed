@@ -9,9 +9,8 @@ Python data plane.
 
 Frontends such as SMG and Dynamo are separate processes that communicate with
 engine ranks over the msgpack ZMQ wire, so no Python sits on the request path.
-For the scheduling loop's
-design rules, see [`docs/design/event-loop.md`](../docs/design/event-loop.md).
-design rules, see [`docs/design/event-loop.md`](../docs/design/event-loop.md).
+For the scheduling loop's design rules, see
+[`docs/design/event-loop.md`](../docs/design/event-loop.md).
 
 | Source crate | Published package | Role |
 | --- | --- | --- |
