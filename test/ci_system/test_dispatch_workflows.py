@@ -218,6 +218,81 @@ def test_amd_workflow_builds_architecture_matrices(
         ]
 
 
+def plan_pull_request(group: str, stages: list[str], paths: list[str]) -> dict:
+    """Return the task configs planned for each stage of a pull request."""
+    values = plan.plan(
+        group,
+        stages,
+        "pull_request",
+        {"pull_request": {"number": 1, "draft": False}},
+        paths,
+        False,
+        REPO_ROOT,
+        None,
+        None,
+        "exclude",
+    )
+    return {
+        stage: {
+            entry["config"]
+            for entry in json.loads(values[f"{stage.replace('-', '_')}_matrix"])[
+                "include"
+            ]
+        }
+        for stage in stages
+    }
+
+
+def test_another_vendors_paths_do_not_widen_a_groups_tasks(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
+    group = "nvidia-gb200-slurm"
+    stages = ["unit-test", "model-test"]
+    shared = plan_pull_request(group, stages, ["python/tokenspeed/runtime/new.py"])
+    task = min(shared["model-test"])
+    amd = "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/mhc.py"
+    assert len(shared["model-test"]) > 1
+
+    planned = plan_pull_request(group, stages, [task, amd])
+
+    assert planned == {"unit-test": set(), "model-test": {task}}
+    # 300 paths may be a truncated list, so nothing narrows.
+    truncated = [task] + [f"tokenspeed-kernel-amd/{i}.py" for i in range(299)]
+    assert plan_pull_request(group, stages, truncated) == shared
+
+
+@pytest.mark.parametrize(
+    ("group", "other_arch", "suffix"),
+    [("amd-mi350", "gfx1250", "mi350"), ("amd-mi450", "gfx950", "mi450-sim")],
+)
+def test_other_architecture_keeps_its_import_check_next_to_shared_changes(
+    monkeypatch, group, other_arch, suffix
+):
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
+    ops = "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops"
+    shared = "python/tokenspeed/runtime/new.py"
+    stages = ["import-check", "unit-test"]
+
+    planned = plan_pull_request(group, stages, [f"{ops}/{other_arch}/mhc.py", shared])
+
+    # The unit tests are narrowed as if only the shared file had changed.
+    alone = plan_pull_request(group, stages, [shared])
+    assert alone["import-check"] == set()
+    assert planned == {
+        "import-check": {f"test/ci/ut/import-tokenspeed-kernel-{suffix}.yaml"},
+        "unit-test": alone["unit-test"],
+    }
+
+
+def test_changed_import_check_runs_next_to_another_changed_task(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
+    import_check = "test/ci/ut/import-tokenspeed-kernel-mi350.yaml"
+    other = "test/ci/perf/kernel-benchmark-amd-gfx950.yaml"
+
+    planned = plan_pull_request("amd-mi350", ["import-check"], [import_check, other])
+
+    assert planned["import-check"] == {import_check}
+
+
 def run_slurm_dispatch_script(
     tmp_path: Path, **overrides: str
 ) -> subprocess.CompletedProcess[str]:
@@ -472,7 +547,7 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
         "b200-1gpu",
         "gb200-1gpu",
         "b300-1gpu",
-        "amd-mi35x-1gpu-test",
+        "amd-mi350-1gpu",
     }
     for label in labels:
         executions = Counter()
@@ -534,7 +609,7 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
         "h100-1gpu",
         "b200-1gpu",
         "gb200-1gpu",
-        "amd-mi35x-1gpu-test",
+        "amd-mi350-1gpu",
     }
     for label, parts in partitions.items():
         size = parts[0][1]
@@ -1103,6 +1178,19 @@ def test_only_dedicated_tasks_declare_gb300():
     ]
 
 
+def test_mi35x_tasks_use_the_labels_of_their_gpu_pool():
+    # MI350X pools (amd-mi350-<n>gpu) run eval and unit-test tasks. MI355X
+    # pools (amd-mi355-<n>gpu) run perf tasks only. The old MI350X labels
+    # (amd-mi35x-<n>gpu-test) stay accepted on the runners during the move,
+    # but tasks must not use them.
+    for path in (REPO_ROOT / "test/ci").rglob("*.yaml"):
+        task = load_yaml(path)
+        for label in task["runner"]["labels"]:
+            assert not label.startswith("amd-mi35x-"), (path.name, label)
+            if label.startswith("amd-mi355-"):
+                assert task["type"] == "perf", (path.name, label)
+
+
 def test_kimi_k3_gb300_is_two_node_nightly_tp8():
     task = load_yaml(
         REPO_ROOT / "test/ci/eval/"
@@ -1410,9 +1498,9 @@ def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
     [
         # AMD kernel unit tests share the warm Triton cache; AMD runtime unit
         # tests, NVIDIA unit tests and eval jobs compile into a job-local one.
-        ("ut", "amd-mi35x-1gpu-test", "ut-tokenspeed-kernel", False),
-        ("ut", "amd-mi35x-1gpu-test", "ut-tokenspeed-kernel-part-amd-ops", False),
-        ("ut", "amd-mi35x-1gpu-test", "import-tokenspeed-kernel-mi350", False),
+        ("ut", "amd-mi350-1gpu", "ut-tokenspeed-kernel", False),
+        ("ut", "amd-mi350-1gpu", "ut-tokenspeed-kernel-part-amd-ops", False),
+        ("ut", "amd-mi350-1gpu", "import-tokenspeed-kernel-mi350", False),
         ("ut", "amd-mi355-1gpu", "ut-runtime-1gpu-part-i", True),
         ("ut", "b200-1gpu", "ut-tokenspeed-kernel", True),
         ("eval", "amd-mi355-1gpu", "ut-tokenspeed-kernel", True),
@@ -1735,9 +1823,9 @@ def test_standalone_mi450_setup_loads_shared_stack(tmp_path):
 def test_mi450_sim_pins_one_rocm_nightly():
     env = read_mi450_sim_env(REPO_ROOT / "test/ci_system/mi450_sim_env.sh")
 
-    assert env["ROCM_SDK_VERSION"] == "10.3.0a20261107"
-    assert env["TORCH_VERSION"] == "2.14.0+rocm10.3.0a20261107"
-    assert env["TORCHVISION_VERSION"] == "0.29.0+rocm10.3.0a20261107"
+    assert env["ROCM_SDK_VERSION"] == "10.4.0a20261216"
+    assert env["TORCH_VERSION"] == "2.14.0+rocm10.4.0a20261216"
+    assert env["TORCHVISION_VERSION"] == "0.29.0+rocm10.4.0a20261216"
 
     # PyTorch requires the exact ROCm SDK build it was built against.
     rocm_build = f"+rocm{env['ROCM_SDK_VERSION']}"

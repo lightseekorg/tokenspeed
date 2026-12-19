@@ -39,6 +39,13 @@
 //! event logging the cache ACKs keep the Python completion queues, whose
 //! polls also collect the copies' observations. Python reads the decision
 //! from the handle, and a cache op pushed while the lanes are off is refused.
+//!
+//! The forward results lane, which only the forward stall check reads, is
+//! likewise decided once (`forward_lane`): it is on for an engine that may
+//! commit forwards through async completion
+//! (`ts_control::event_loop::async_complete_eligible`). Elsewhere the forward
+//! thread enqueues no stream wait and signal copy behind each forward, which
+//! slow short decode steps, and a forward signal recorded anyway is refused.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -97,6 +104,7 @@ pub(crate) struct SignalPoller {
     num_lanes: AtomicUsize,
     active: AtomicBool,
     cache_lanes: bool,
+    forward_lane: bool,
     cache_queues: [Mutex<VecDeque<PendingCacheOp>>; NUM_CACHE_LANES],
     replay_queue: Mutex<VecDeque<PendingReplay>>,
     completed_replay: AtomicU64,
@@ -111,13 +119,15 @@ pub(crate) struct SignalPoller {
 
 impl SignalPoller {
     /// A poller with no host buffer yet; `cache_lanes` decides whether the
-    /// cache ACKs use their lanes or the Python completion queues.
-    pub(crate) fn new(cache_lanes: bool) -> Self {
+    /// cache ACKs use their lanes or the Python completion queues, and
+    /// `forward_lane` whether each forward signals its completion.
+    pub(crate) fn new(cache_lanes: bool, forward_lane: bool) -> Self {
         Self {
             host_addr: AtomicUsize::new(0),
             num_lanes: AtomicUsize::new(0),
             active: AtomicBool::new(false),
             cache_lanes,
+            forward_lane,
             cache_queues: [
                 Mutex::new(VecDeque::new()),
                 Mutex::new(VecDeque::new()),
@@ -431,6 +441,13 @@ impl Handle {
         self.poller.cache_lanes
     }
 
+    /// Whether each forward signals its completion on the forward results
+    /// lane.
+    #[getter]
+    fn forward_lane(&self) -> bool {
+        self.poller.forward_lane
+    }
+
     fn register_host_buffer(&self, addr: usize, num_lanes: usize) -> PyResult<()> {
         self.poller
             .register_host_buffer(addr, num_lanes)
@@ -494,8 +511,14 @@ impl Handle {
         }
     }
 
-    fn record_forward_signal(&self, target_seq: u32) {
+    fn record_forward_signal(&self, target_seq: u32) -> PyResult<()> {
+        if !self.poller.forward_lane {
+            return Err(PyValueError::new_err(
+                "no loop reads forward signals: the forward results lane is off",
+            ));
+        }
         *self.poller.pending_forward_seq.lock() = Some(target_seq);
+        Ok(())
     }
 
     fn clear_cache_ops(&self) {
@@ -519,8 +542,8 @@ mod tests {
             self.0[lane].store(seq, Ordering::Release);
         }
 
-        fn poller(&self, cache_lanes: bool) -> SignalPoller {
-            let poller = SignalPoller::new(cache_lanes);
+        fn poller(&self, cache_lanes: bool, forward_lane: bool) -> SignalPoller {
+            let poller = SignalPoller::new(cache_lanes, forward_lane);
             poller
                 .register_host_buffer(self.0.as_ptr() as usize, NUM_LANES)
                 .unwrap();
@@ -541,7 +564,7 @@ mod tests {
     #[test]
     fn cache_ops_complete_in_order_up_to_the_signalled_sequence() {
         let words = Words::new();
-        let poller = words.poller(true);
+        let poller = words.poller(true, true);
         push_write(&poller, 1, vec![10, 11]);
         push_write(&poller, 2, vec![12]);
         push_write(&poller, 3, vec![13]);
@@ -557,7 +580,7 @@ mod tests {
     #[test]
     fn an_immediate_op_waits_for_the_ops_queued_before_it() {
         let words = Words::new();
-        let poller = words.poller(true);
+        let poller = words.poller(true, true);
         push_write(&poller, 1, vec![1]);
         poller
             .push_cache_op(0, 0, CacheEventKind::WriteBackDone, vec![2], true)
@@ -570,7 +593,7 @@ mod tests {
     #[test]
     fn lanes_complete_independently() {
         let words = Words::new();
-        let poller = words.poller(true);
+        let poller = words.poller(true, true);
         push_write(&poller, 1, vec![1]);
         poller
             .push_cache_op(2, 1, CacheEventKind::StateCommitDone, vec![2], false)
@@ -589,7 +612,7 @@ mod tests {
         assert!(!reached_u16(0xFFFE, 0xFFFF));
         assert!(!reached_u16(0xFFFF, 0x0000));
         let words = Words::new();
-        let poller = words.poller(true);
+        let poller = words.poller(true, true);
         words.signal(0, 0xFFFE);
         push_write(&poller, 0xFFFF, vec![1]);
         push_write(&poller, 0x0000, vec![2]);
@@ -604,19 +627,19 @@ mod tests {
     #[test]
     fn cache_ops_are_refused_while_the_cache_lanes_are_off() {
         let words = Words::new();
-        let poller = words.poller(false);
+        let poller = words.poller(false, true);
         assert!(!poller.cache_lanes_active());
         assert!(poller
             .push_cache_op(0, 1, CacheEventKind::WriteBackDone, vec![1], false)
             .is_err());
-        assert!(words.poller(true).cache_lanes_active());
-        assert!(!SignalPoller::new(true).cache_lanes_active());
+        assert!(words.poller(true, true).cache_lanes_active());
+        assert!(!SignalPoller::new(true, true).cache_lanes_active());
     }
 
     #[test]
     fn replay_retirements_and_epd_slots_follow_their_lanes() {
         let words = Words::new();
-        let poller = words.poller(true);
+        let poller = words.poller(true, true);
         poller.replay_queue.lock().push_back(PendingReplay {
             target_seq: 1,
             immediate: false,
@@ -638,7 +661,7 @@ mod tests {
     #[test]
     fn a_forward_is_ready_once_its_recorded_sequence_lands() {
         let words = Words::new();
-        let poller = words.poller(true);
+        let poller = words.poller(true, true);
         // No sequence recorded for the forward: readiness is unknown.
         assert_eq!(poller.is_forward_ready(0), None);
         *poller.pending_forward_seq.lock() = Some(1);
@@ -651,9 +674,24 @@ mod tests {
     }
 
     #[test]
+    fn forward_signals_are_refused_while_the_forward_lane_is_off() {
+        let words = Words::new();
+        let poller = Arc::new(words.poller(true, false));
+        let handle = Handle::new(poller.clone());
+        assert!(!handle.forward_lane());
+        assert!(handle.record_forward_signal(1).is_err());
+        // Nothing was recorded, so the forward's readiness stays unknown and
+        // its commit blocks in `complete` as before.
+        poller.bind_forward(0);
+        assert_eq!(poller.is_forward_ready(0), None);
+        let on = Arc::new(words.poller(true, true));
+        assert!(Handle::new(on.clone()).record_forward_signal(1).is_ok());
+    }
+
+    #[test]
     fn health_probe_triggers_once_per_stall_interval_and_resets_on_progress() {
         let words = Words::new();
-        let poller = words.poller(true);
+        let poller = words.poller(true, true);
         poller.health_probe_interval_ms.store(15, Ordering::Relaxed);
         *poller.pending_forward_seq.lock() = Some(1);
         poller.bind_forward(0);
@@ -674,7 +712,7 @@ mod tests {
     #[test]
     fn repeated_polls_of_ready_forward_and_other_lane_progress_do_not_starve_stalled_cache_probe() {
         let words = Words::new();
-        let poller = words.poller(true);
+        let poller = words.poller(true, true);
         poller.health_probe_interval_ms.store(20, Ordering::Relaxed);
 
         // Queue a forward that is already locally ready (simulating TP waiting

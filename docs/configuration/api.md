@@ -149,7 +149,7 @@ parallelism, or disaggregated prefill and decode.
 
 ### Scheduler compatibility
 
-This runtime requires a `tokenspeed-scheduler` build that has
+This runtime requires a `tokenspeed-engine` build whose embedded scheduler has
 `RequestSpec.max_cached_prefix_tokens` (the admission-probe bound; see section
 1 of [Scheduler design](../design/scheduler.md)): every admission sets it, so
 an older scheduler fails at the first request, not only at the first

@@ -49,7 +49,6 @@ def test_chunked_prefill_commits_the_same_sample_and_history_as_one_chunk(
         max_draft_tokens_per_req=width,
         vocab_size=128,
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="per-request",
         logprob_order="torch",
         device="npu",

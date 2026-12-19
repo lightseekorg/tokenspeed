@@ -33,11 +33,10 @@ keeps:
   target-head logit at any of the block's slots, and every slot's logit at
   each.
 
-A greedy request takes each slot's best corrected candidate. Under
-``--enable-speculative-sampling`` a sampling request draws each slot's pick
-from ``softmax(scores / T)`` over the pool through the shared proposal
-sampler, which records that q as a whole-vocabulary row, zero off the pool,
-for block verification.
+The shared sampler records a point mass at the best corrected candidate
+for a greedy request. Other requests draw from softmax over the pool at the
+request temperature. Every proposal records a full row with zero mass
+outside the pool.
 """
 
 from __future__ import annotations
@@ -132,24 +131,9 @@ class DFlash2Domino(DFlash):
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
-        """Arm sampled picks under ``--enable-speculative-sampling``.
-
-        Raises:
-            ValueError: The verifier reads only a sparse q, or the dense q
-                would hold this rank's vocabulary columns instead of whole rows.
-        """
-        if (
-            sampling_backend.config.enable_speculative_sampling
-            and sampling_backend.reads_sparse_draft_q()
-        ):
-            raise ValueError(
-                "DFlash2Domino records a dense draft q: with --sampling-backend "
-                "triton, --enable-speculative-sampling needs "
-                "--speculative-rejection-sample-method block"
-            )
+        """Use whole-vocabulary rows containing only the candidate pool's mass."""
         super().bind_sampling_backend(sampling_backend)
-        if self.draft_sampler is None:
-            return
+        self._require_draft_sampler()
         draft_probs = self.runtime_states.draft_probs
         if draft_probs.shape[2] != self.runtime_states.vocab_size:
             raise ValueError(
@@ -177,12 +161,7 @@ class DFlash2Domino(DFlash):
         ``_sample_block``, which the shared-head path bypasses. ``__init__``
         refuses attention DP, so no head is replicated here."""
         self._shares_dp_head = False
-        self._head_max_bs = int(self.input_buffers.max_bs)
         self._replicate_head_over_attention_dp()
-
-    @override
-    def prepare_communication(self) -> None:
-        """The corrector exchanges its own candidate pool; no distributed argmax runs."""
 
     @override
     def wire_target(self, target_model) -> None:
@@ -422,6 +401,7 @@ class DFlash2Domino(DFlash):
         block_ids: torch.Tensor,
         next_tokens: torch.Tensor,
     ) -> torch.Tensor:
+        self._require_draft_sampler()
         if self.token_table is None:
             raise RuntimeError("DFlash2Domino must be wired to the target first.")
         bs = draft_hidden.shape[0]
@@ -443,6 +423,6 @@ class DFlash2Domino(DFlash):
             base_scores=base_scores,
             candidate_ids=candidate_ids,
             out=next_tokens[:, 1:],
-            pick=None if self.draft_sampler is None else self._sampled_pick,
+            pick=self._sampled_pick,
         )
         return next_tokens

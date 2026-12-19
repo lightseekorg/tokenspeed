@@ -25,6 +25,7 @@ from __future__ import annotations
 import socket
 import traceback
 from dataclasses import dataclass
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -151,7 +152,6 @@ def _build_backend(
 ):
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         enable_output_logprobs=output_logprobs,
@@ -279,7 +279,11 @@ def _test_dp_chain_matches_legacy(
         vocab,
     ), f"legacy logits {legacy_logits.shape}, expected {(bs * n, vocab)}"
 
+    q = point_proposals(
+        req_pool_indices, candidates, backend.config.max_req_pool_size, vocab
+    )
     legacy_info = SamplingBatchInfo(
+        draft_probs=q,
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
         device=str(device),
@@ -297,6 +301,7 @@ def _test_dp_chain_matches_legacy(
     assert dp_out.next_token_logits.shape == (reqs_per_rank * n, vocab)
 
     dp_info = SamplingBatchInfo(
+        draft_probs=q,
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
         device=str(device),

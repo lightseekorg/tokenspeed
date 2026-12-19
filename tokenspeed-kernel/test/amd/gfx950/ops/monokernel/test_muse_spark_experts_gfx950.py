@@ -137,7 +137,6 @@ def experts_kernel(
             mb,
             task2,
             loads2,
-            e2,
             union,
             table,
             w2,

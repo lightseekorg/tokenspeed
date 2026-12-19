@@ -11,7 +11,7 @@ The following table summarizes the observability command-line parameters:
 | `--enable-log-request-stats`, `--enable-request-time-stats-logging` | Log a one-line per-request performance summary on finish/abort. For details, see [Per-request stats](#per-request-stats). |
 | `--enable-metrics` | Enable the selected metrics reporters. |
 | `--metrics-reporters` | Select `prometheus` or an installed metric output; repeat for multiple. Defaults to `prometheus`. |
-| `--metrics-reporter-config` | JSON file mapping external reporter names to their settings. See [metric output plugins](../metrics-plugins.md). |
+| `--metrics-reporter-config` | JSON file mapping external reporter names to their settings. See [metric output plugins](../guides/metrics-plugins.md). |
 | `--metrics-port` | Port for the engine's `/metrics` HTTP endpoint. Defaults to an automatically allocated free port (logged at startup). |
 | `--metrics-host` | Bind host for the `/metrics` endpoint. Defaults to `--host`. |
 | `--prefill-execution-time-new-tokens-buckets` | Comma-separated positive integer upper bounds for bucketing `tokenspeed:prefill_execution_time_by_new_tokens_seconds` by uncached prompt tokens (`prompt_tokens - cached_tokens`), e.g. `1024,4096,16384,65536,131072`. Values above the largest bound go into `gt_<max>`. Unset omits bucketed series. |
@@ -89,7 +89,7 @@ Enable it while debugging a page-table fault. The model executor reads it once
 at startup. Prefill-graph capture scans the tables it builds either way.
 
 To send observations to another monitoring system, install and select a
-[metric output plugin](../metrics-plugins.md). Selecting only external outputs
+[metric output plugin](../guides/metrics-plugins.md). Selecting only external outputs
 does not start a Prometheus endpoint.
 
 ## Prometheus metrics
@@ -437,7 +437,7 @@ metrics carry the `model_name` and `app_key` labels.
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `tokenspeed:kv_transfer_latency_seconds` | Histogram | Wall time of one KV transfer send to a peer, recorded on the prefill node (one sample per peer per transferred chunk — per layerwise interval in layerwise mode, except an interval with nothing for that peer; buckets span 1 ms to 60 s). |
-| `tokenspeed:kv_transfer_timeouts_total` | Counter | Transfers that timed out, with a bounded `stage` label: `bootstrapping` (prefill never received the cache manifest; `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`), `waiting_for_admission` (decode never published its manifest; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`), or `waiting_for_input` (decode never received the transfer-done signal; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`). |
+| `tokenspeed:kv_transfer_timeouts_total` | Counter | Transfers that timed out, with a bounded `stage` label: `bootstrapping` (prefill never received the cache manifest, and the decode stopped reporting the request waiting; `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`), `waiting_for_admission` (decode never published its manifest; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`), or `waiting_for_input` (decode never received the transfer-done signal, and the prefill stopped reporting progress on the request; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`). See [Admission timeouts](pd-transport.md#admission-timeouts). |
 | `tokenspeed:kv_transfer_failures_total` | Counter | Transfers aborted on failure: send failures on the prefill node, and rooms failed on prefill-node loss (heartbeat) on the decode node. Timeouts are counted separately. |
 | `tokenspeed:decode_kv_timeout_releases_total` | Counter | Decode rooms the replica agreed to release on timeout without confirming that remote writes had stopped. The replica leader counts each room once by `protocol`. Retirement after receiving all cancellation acknowledgments is excluded. A late write could overwrite reused KV. |
 

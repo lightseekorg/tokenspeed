@@ -32,7 +32,6 @@
 #include <span>
 #include <string>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -50,7 +49,6 @@
 #include "scheduler/operations/group_demands.h"
 #include "scheduler/operations/prefill_chunk.h"
 #include "scheduler/operations/progress.h"
-#include "cache/prefix/prefix_hasher.h"
 #include "scheduler/request.h"
 #include "utils.h"
 
@@ -1627,6 +1625,24 @@ namespace {
 constexpr std::size_t kLiveStateSlot = 1;
 
 }  // namespace
+
+std::vector<std::int32_t> Scheduler::LiveDecodeStatePages(const std::string& id) const {
+    const auto it = requests_by_id_.find(id);
+    if (it == requests_by_id_.end() || !it->second->Is<fsm::Decoding>()) {
+        return {};
+    }
+    // Single-round replay can defer the live update even for groups that
+    // keep no multi-round history. Finish may deduplicate the table later.
+    const auto& tables = it->second->BlockTablesRef();
+    std::vector<std::int32_t> pages(tables.size());
+    for (std::size_t group = 0; group < tables.size(); ++group) {
+        const auto ids = tables[group].PageIds();
+        if (coordinator_.GroupIsState(group) && kLiveStateSlot < ids.size()) {
+            pages[group] = ids[kLiveStateSlot];
+        }
+    }
+    return pages;
+}
 
 Scheduler::StateCommitPages Scheduler::liveDeferredStatePages(const Request& request) const {
     StateCommitPages pages;

@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaPrefillResult,
@@ -119,7 +120,6 @@ def triton_nvidia_kda_fused_paged_verify_split(
 ) -> torch.Tensor:
     """Triton split verify entry: validates operands, runs conv/gate producers if needed, then verifies."""
     records = retained_records
-    from tokenspeed_kernel.ops.attention.kda import _attention_format_signature
     from tokenspeed_kernel.selection import select_kernel
 
     if (conv_qkv is None) == (records.qkv_ring is None):
@@ -151,7 +151,7 @@ def triton_nvidia_kda_fused_paged_verify_split(
     verify = select_kernel(
         "attention",
         "kda_recoverssm_verify",
-        _attention_format_signature(q=q, k=k, v=v),
+        attention_format_signature(q=q, k=k, v=v),
         traits={
             "paged_state": True,
             "recurrent_layout": "v_major",

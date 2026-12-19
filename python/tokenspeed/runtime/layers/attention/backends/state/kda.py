@@ -1302,7 +1302,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             lower_bound=lower_bound,
             solution=self._prefill_solution(),
             recurrent_layout=self.kda_recurrent_layout,
-            plan=self.forward_metadata.prefill_scan_plan,
+            plan=self._eager_prefill_metadata().prefill_scan_plan,
             plan_layer=self._prefill_plan_rows[layer_id],
             conv=conv,
             state_checkpoints=(

@@ -135,6 +135,10 @@ class _WindowAttention:
         return True
 
     @property
+    def supports_mxfp8_output(self) -> bool:
+        return False
+
+    @property
     def supports_canonical_fused_decode(self) -> bool:
         # The draft supplies a BF16 window to the workspace attention kernel.
         return True

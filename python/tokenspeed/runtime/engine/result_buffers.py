@@ -27,6 +27,18 @@ import torch
 
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 
+# Frame 8 uses the same FP32 tag as ts-pd's status parser.
+_DRAFT_PROBS_TAG = b"\x00"
+
+
+def unpack_draft_probs(payload: bytes | None) -> bytes | None:
+    """Return the FP32 rows or None for a candidates-only landing."""
+    if payload is None:
+        return None
+    if not payload.startswith(_DRAFT_PROBS_TAG):
+        raise ValueError("unknown draft bootstrap format")
+    return payload[len(_DRAFT_PROBS_TAG) :]
+
 
 def result_buffer(tensor: torch.Tensor | None) -> np.ndarray | None:
     """Export landed CPU storage without constructing per-element Python objects.
@@ -90,6 +102,18 @@ def completed_result(
                 else None
             ),
         )
+    next_input_ids = (
+        results.next_input_ids.tolist() if results.next_input_ids is not None else None
+    )
+    draft_bootstrap = None
+    if results.bootstrap_draft_probs is not None:
+        indices, probs = results.bootstrap_draft_probs
+        draft_bootstrap = {
+            index: _DRAFT_PROBS_TAG + row.tobytes()
+            for index, row in zip(
+                indices, result_buffer(probs).astype("<f4", copy=False), strict=True
+            )
+        }
     return (
         results.output_tokens.tolist(),
         results.output_lengths.tolist(),
@@ -99,11 +123,7 @@ def completed_result(
             if results.output_nan_flags is not None
             else None
         ),
-        (
-            [list(row) for row in results.next_input_ids.tolist()]
-            if results.next_input_ids is not None
-            else None
-        ),
+        next_input_ids,
         serving_compiles,
         grammar_terminated_at,
         logprobs,
@@ -113,4 +133,5 @@ def completed_result(
             if results.output_request_ends is not None
             else None
         ),
+        draft_bootstrap,
     )

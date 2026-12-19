@@ -57,7 +57,7 @@ def _set_numa_balancing(monkeypatch, tmp_path, mode):
 
 @pytest.fixture(autouse=True)
 def allocator_environment(monkeypatch, tmp_path):
-    for key in KEYS:
+    for key in (*KEYS, launcher.ROCM_GTT_HOST_MEMORY[0]):
         monkeypatch.delenv(key, raising=False)
     # In-process calls see NUMA balancing off unless a test sets a mode.
     _set_numa_balancing(monkeypatch, tmp_path, 0)
@@ -196,6 +196,27 @@ def test_numa_balancing_keeps_rocm_default_allocation(
     _set_numa_balancing(monkeypatch, tmp_path, mode)
     launcher.set_pinned_allocator_default()
     added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+
+
+@pytest.mark.parametrize("value, registers", [("0", False), ("1", True)])
+def test_gtt_host_memory_keeps_rocm_default_allocation(
+    monkeypatch,
+    native_supports_threshold,
+    background_suffix,
+    rocm_suffix,
+    value,
+    registers,
+):
+    # HSA_USERPTR_FOR_PAGED_MEM=0 asks hipHostMalloc for GTT memory, which the
+    # kernel never moves; registration would ignore it, so ROCm keeps
+    # hipHostMalloc. Any other value leaves the registration default.
+    name, _ = launcher.ROCM_GTT_HOST_MEMORY
+    monkeypatch.setenv(name, value)
+    launcher.set_pinned_allocator_default()
+    added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    if registers:
+        added += rocm_suffix
     assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
 
 

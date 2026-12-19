@@ -4,6 +4,9 @@ Use this reference to size scheduler work, prefix and graph execution, and snaps
 
 ## Host memory allocation
 
+The following sections describe how the engine allocates and registers Host
+memory.
+
 ### Host transparent huge pages
 
 On Linux, the launcher defaults `MIMALLOC_ALLOW_THP=0` for all engine ranks
@@ -37,6 +40,16 @@ while it revalidates the registered range, which stalls decoding requests;
 parallel registration on such a host, disable NUMA balancing
 (`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
 on a host that keeps NUMA balancing brings the stalls back.
+
+Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
+takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
+and the kernel never moves. Registered pages are also moved by the kernel's
+memory compaction, routinely on a host whose memory the page cache fills, and
+each move suspends the process's GPU queues the same way; registration would
+ignore the variable. The pool is about half the node's memory
+(`mem_info_gtt_total` under the GPU's sysfs device), shared by every process on
+the node, so keep the sum of the ranks' Host L2 and snapshot pools below it; for
+larger ones, unset the variable and keep the registration default.
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
@@ -160,6 +173,73 @@ the model context.
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
 
+### KDA prefill graphs
+
+KDA prefill graphs capture the KDA scan together with the surrounding
+model operations. For how they work and when a batch falls back, see
+[KDA prefill CUDA graphs](../design/kda-prefill-subgraphs.md). For a supported
+KDA model, add these settings to your serving command. Replace
+`/path/to/model` with your model's local path. Keep the model's other options,
+such as tensor parallelism and quantization, as usual:
+
+```bash
+tokenspeed serve /path/to/model \
+  --kda-backend cudnn \
+  --chunked-prefill-size 4096 \
+  --prefill-graph-max-tokens 4096 \
+  --prefill-graph-capture-token-sizes 128 256 512 1024 2048 4096 \
+  --prefill-graph-capture-batch-sizes 1 2
+```
+
+Prefill graphs must remain enabled: omit `--disable-prefill-graph` and
+`--enforce-eager`. Add `--disable-kda-prefill-graph` to turn off KDA graph capture
+while retaining the ordinary prefill and decode graph settings.
+
+The shared server configuration supplies this setting to every TP worker.
+
+#### Choose token buckets and batch sizes
+
+The following settings control token and request capacities:
+
+| Setting | Meaning |
+|---|---|
+| `--prefill-graph-max-tokens` | Largest captured token capacity. Defaults to `min(8192, chunked-prefill size)`; `0` disables prefill graphs. |
+| `--prefill-graph-capture-token-sizes` | Shared token buckets for outer and KDA captures. There is no separate KDA bucket list. |
+| `--prefill-graph-capture-batch-sizes` | Request capacities captured with inline KDA; replay rounds up to a fitting capacity. Unset: `4`, capped by `--max-num-seqs` per data-parallel rank. Independent of the decode graph's batch-size list. |
+
+The chunked-prefill size caps the token limit. The runtime sorts and
+deduplicates an explicit bucket list, excludes entries outside the positive
+range up to that limit, and always includes the effective limit. Without an
+explicit list, the runtime builds a relative-spacing ladder with a 16-token
+minimum step and a 512-token maximum step.
+
+If you omit capture batch sizes, each token bucket captures 4 requests, capped
+by the scheduler's per-rank request limit and the bucket, and at least the count
+needed to fit within the model context. Explicit counts must
+fit the scheduler's per-rank request limit. For each bucket, the runtime skips
+a count that cannot fill the bucket with positive-length requests within the
+model context. This option does not change `--max-num-seqs` or force the
+scheduler to form batches of those sizes.
+
+The old spelling `--prefill-graph-capture-sizes` remains an alias for
+`--prefill-graph-capture-token-sizes`. Use only one spelling in a command.
+Specifying both is an error.
+
+The preceding example creates **12 merged capture configurations**: six token
+buckets times two request counts, assuming each combination fits the model
+context and request limit. It also retains six ordinary outer configurations
+for fallback. A configuration may contain multiple graph segments, so these
+counts are not counts of individual CUDA graph objects or replay launches.
+
+Choose buckets around the work your forwards actually perform. Sparse buckets
+reduce capture work but pad more tokens, including in projections and MoE
+operations captured by the outer graph. Denser buckets reduce padding at the
+cost of more capture time and retained memory. Additional request counts also
+increase capture work and storage. Shared graph pools reuse scratch, and the
+captures that produce outputs share one set of output and break-handoff buffers
+(narrowing encoders keep a separate handoff map). Graph objects and stable
+metadata remain resident per configuration.
+
 ## Host L2 registration chunks
 
 On NVIDIA with Host L2 enabled, `--kvstore-host-register-chunk-size 1`
@@ -171,13 +251,15 @@ chunk size and preserves KV cache and OS page sizes. Different ranks register
 concurrently. Add `--kvstore-host-register-serialize` to serialize both
 pools' registrations with the same node-local, per-user lock. This requires a
 positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
-same `/tmp` when it is unset. The lock directory must belong to the current
-user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
-`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
-hard-linked files, and unsafe ownership or permissions are rejected. The
-lock file remains in place after release so workers keep using one inode.
-Use an umask that preserves owner access, such as `0077`. Permission validation
-errors also identify the process umask as a possible cause.
+same `/tmp` when it is unset or its parent directory does not exist (such as a
+host `XDG_RUNTIME_DIR` inherited into a container). The lock directory must
+belong to the current user with mode `0700`; when falling back to `/tmp`,
+TokenSpeed creates `/tmp/tokenspeed-host-register-<uid>`. Lock files use mode
+`0600`. Symlinks, hard-linked files, and unsafe ownership or permissions are
+rejected. The lock file remains in place after release so workers keep using
+one inode. Use an umask that preserves owner access, such as `0077`.
+Permission validation errors also identify the process umask as a possible
+cause.
 
 This path bypasses the PyTorch pinned allocator, including its registration
 thread setting and power-of-two reservation buckets. Each pool's reservation

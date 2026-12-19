@@ -36,7 +36,9 @@ PREFILL_BOOTSTRAP_PORT=${PREFILL_BOOTSTRAP_PORT:-19311}
 ENCODE_DIST_PORT=${ENCODE_DIST_PORT:-25000}
 PREFILL_DIST_PORT=${PREFILL_DIST_PORT:-26000}
 DECODE0_DIST_PORT=${DECODE0_DIST_PORT:-32000}
-DECODE1_DIST_PORT=${DECODE1_DIST_PORT:-33000}
+# Below Linux's default ephemeral range (32768+), like the ports above: an
+# outbound connection can otherwise claim it before the worker binds it.
+DECODE1_DIST_PORT=${DECODE1_DIST_PORT:-31000}
 LB_HOST=${LB_HOST:-0.0.0.0}
 LB_PORT=${LB_PORT:-19345}
 PROMETHEUS_PORT=${PROMETHEUS_PORT:-29080}
@@ -169,7 +171,7 @@ python3 -m smg launch \
   --model-path "$MODEL_PATH" \
   --tokenizer-path "$MODEL_PATH" \
   "${ALIAS_ARGS[@]}" \
-  --reasoning-parser passthrough \
+  --reasoning-parser plain \
   --encode-policy "$ENCODE_ROUTING_POLICY" \
   --prefill-policy round_robin \
   --decode-policy round_robin \

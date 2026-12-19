@@ -27,6 +27,7 @@ Lazily creates and caches Triton RS/AG state keyed by (group_tuple, hidden_size)
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.triton import (
+    TritonRSAGState,
     all_gather,
     all_gather_inner,
     create_state,
@@ -71,6 +72,14 @@ class TritonRSAGBackend:
         self._instances[key] = state
         return state
 
+    def token_state(
+        self, group: Group, hidden_size: int, rows: int
+    ) -> TritonRSAGState | None:
+        # Cached history can exceed the scheduled-token budget. Keep captured
+        # pointers stable and let the caller use NCCL for oversized batches.
+        state = self._get_or_create(group, hidden_size)
+        return state if rows <= state.max_token_num else None
+
     def all_gather(
         self,
         tensor: torch.Tensor,
@@ -93,9 +102,8 @@ class TritonRSAGBackend:
             and tensor.dtype == torch.bfloat16
         ):
             hidden_size = tensor.size(-1) * len(group)
-            state = self._get_or_create(group, hidden_size)
-            if tensor.size(0) > state.max_token_num:
-                # Rows past the prefill-sized buffer would trip the kernel's capacity assert.
+            state = self.token_state(group, hidden_size, tensor.size(0))
+            if state is None:
                 return self._fallback.all_gather(tensor, group=group, dim=dim)
             return all_gather_inner(
                 state,
@@ -112,19 +120,11 @@ class TritonRSAGBackend:
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
     ) -> torch.Tensor:
-        state = self._get_or_create(group, tensor.size(-1))
-        # Cached history can exceed the scheduled-token budget used to size
-        # this workspace. Keep captured pointers stable and use NCCL instead.
-        if sum(scattered_num_tokens) > state.max_token_num:
-            return self._fallback.token_all_gather(
-                tensor, group, scattered_num_tokens, safe=safe
-            )
-        return all_gather(
-            state, tensor, token_list_in_group=scattered_num_tokens, safe=safe
-        )
+        state = self.token_state(group, tensor.size(-1), sum(scattered_num_tokens))
+        if state is None:
+            return self._fallback.token_all_gather(tensor, group, scattered_num_tokens)
+        return all_gather(state, tensor, token_list_in_group=scattered_num_tokens)
 
     def token_reduce_scatter(
         self,
@@ -132,8 +132,8 @@ class TritonRSAGBackend:
         group: Group,
         scattered_num_tokens: list[int],
     ) -> torch.Tensor:
-        state = self._get_or_create(group, tensor.size(-1))
-        if sum(scattered_num_tokens) > state.max_token_num:
+        state = self.token_state(group, tensor.size(-1), sum(scattered_num_tokens))
+        if state is None:
             return self._fallback.token_reduce_scatter(
                 tensor, group, scattered_num_tokens
             )
