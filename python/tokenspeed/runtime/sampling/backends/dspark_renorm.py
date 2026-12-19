@@ -29,7 +29,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_available as _FUSED_TOPK_TOPP_AVAILABLE,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
-    fused_topk_topp_renorm,
+    fused_topk_topp_renorm_in_conditional,
     fused_topk_topp_workspace_size,
 )
 
@@ -115,14 +115,13 @@ def renorm_dspark_probabilities(
         and probs.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB
         and _FUSED_TOPK_TOPP_AVAILABLE
     ):
-        return fused_topk_topp_renorm(
+        return fused_topk_topp_renorm_in_conditional(
             probs,
             top_ks,
             top_ps,
             workspace=workspace,
             out=probs,
             in_place_skip=True,
-            conditional_body=True,
         )
     if small_vocab_renorm is not None:
         return small_vocab_renorm(probs, top_ks, top_ps)

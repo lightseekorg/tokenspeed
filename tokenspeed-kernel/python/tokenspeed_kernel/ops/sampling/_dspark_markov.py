@@ -31,6 +31,7 @@ _DSPARK_MARKOV_BLOCK_V: int = 2048
 __all__ = [
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
+    "dspark_markov_sample_workspace_recording_uncut",
 ]
 
 
@@ -86,7 +87,7 @@ class DsparkMarkovSampleWorkspace:
     record_uncut_rows: bool
 
 
-def dspark_markov_sample_workspace(
+def _allocate_dspark_markov_sample_workspace(
     *,
     max_rows: int,
     vocab_size: int,
@@ -95,7 +96,7 @@ def dspark_markov_sample_workspace(
     device: torch.device | str,
     record_uncut_rows: bool,
 ) -> DsparkMarkovSampleWorkspace:
-    """Allocate persistent CUDA-graph-safe workspace for sampled DSpark.
+    """Allocate a ``DsparkMarkovSampleWorkspace`` for the chosen recording mode.
 
     Args:
         max_rows: Maximum batch rows the workspace will serve.
@@ -103,7 +104,8 @@ def dspark_markov_sample_workspace(
         rank: Markov bigram embedding rank dimension (must be positive).
         embed_dtype: Storage dtype of the Markov embedding rows.
         device: Target device for all workspace buffers.
-        record_uncut_rows: See ``DsparkMarkovSampleWorkspace``.
+        record_uncut_rows: Whether the softmax records greedy and uncut rows
+            directly into ``draft_probs``.
 
     Returns:
         An allocated ``DsparkMarkovSampleWorkspace`` with fixed buffer
@@ -138,4 +140,72 @@ def dspark_markov_sample_workspace(
         block_size_v=_DSPARK_MARKOV_BLOCK_V,
         block_p=block_p,
         record_uncut_rows=record_uncut_rows,
+    )
+
+
+def dspark_markov_sample_workspace(
+    *,
+    max_rows: int,
+    vocab_size: int,
+    rank: int,
+    embed_dtype: torch.dtype,
+    device: torch.device | str,
+) -> DsparkMarkovSampleWorkspace:
+    """Allocate persistent CUDA-graph-safe workspace for sampled DSpark.
+
+    Every row of :func:`dspark_markov_softmax` lands in ``workspace.probs``.
+
+    Args:
+        max_rows: Maximum batch rows the workspace will serve.
+        vocab_size: Active vocabulary size (must be positive).
+        rank: Markov bigram embedding rank dimension (must be positive).
+        embed_dtype: Storage dtype of the Markov embedding rows.
+        device: Target device for all workspace buffers.
+
+    Returns:
+        An allocated ``DsparkMarkovSampleWorkspace`` with fixed buffer
+        addresses suitable for CUDA graph capture.
+    """
+    return _allocate_dspark_markov_sample_workspace(
+        max_rows=max_rows,
+        vocab_size=vocab_size,
+        rank=rank,
+        embed_dtype=embed_dtype,
+        device=device,
+        record_uncut_rows=False,
+    )
+
+
+def dspark_markov_sample_workspace_recording_uncut(
+    *,
+    max_rows: int,
+    vocab_size: int,
+    rank: int,
+    embed_dtype: torch.dtype,
+    device: torch.device | str,
+) -> DsparkMarkovSampleWorkspace:
+    """Allocate sampled DSpark workspace that records uncut rows directly.
+
+    Pair this workspace with :func:`dspark_markov_softmax_recording_uncut` and
+    a renorm that leaves greedy and uncut rows untouched.
+
+    Args:
+        max_rows: Maximum batch rows the workspace will serve.
+        vocab_size: Active vocabulary size (must be positive).
+        rank: Markov bigram embedding rank dimension (must be positive).
+        embed_dtype: Storage dtype of the Markov embedding rows.
+        device: Target device for all workspace buffers.
+
+    Returns:
+        An allocated ``DsparkMarkovSampleWorkspace`` with
+        ``record_uncut_rows=True`` and fixed buffer addresses suitable for
+        CUDA graph capture.
+    """
+    return _allocate_dspark_markov_sample_workspace(
+        max_rows=max_rows,
+        vocab_size=vocab_size,
+        rank=rank,
+        embed_dtype=embed_dtype,
+        device=device,
+        record_uncut_rows=True,
     )

@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.sampling._constants import (
 from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
+    dspark_markov_sample_workspace_recording_uncut,
 )
 from tokenspeed_kernel.ops.sampling.draft import (
     DraftSampleWorkspace,
@@ -67,9 +68,12 @@ __all__ = [
     "apply_vocab_mask",
     "argmax",
     "dspark_markov_sample_workspace",
+    "dspark_markov_sample_workspace_recording_uncut",
     "dspark_markov_softmax",
+    "dspark_markov_softmax_recording_uncut",
     "dspark_probs_sample",
     "dspark_probs_scatter",
+    "dspark_probs_scatter_and_sample",
     "eagle4_candidate_supports",
     "eagle4_candidate_tail",
     "eagle4_shard_topk",
@@ -872,10 +876,13 @@ def dspark_markov_softmax(
     vocab_size: int,
     *,
     prepare_step_inputs: bool,
-    write_slots: _torch.Tensor,
-    draft_probs: _torch.Tensor,
 ) -> _torch.Tensor:
     """Compute normalized probabilities for one sampled DSpark Markov step.
+
+    Every row lands in ``workspace.probs[:rows]``. To write greedy and uncut
+    rows directly into ``draft_probs``, allocate the workspace with
+    :func:`dspark_markov_sample_workspace_recording_uncut` and call
+    :func:`dspark_markov_softmax_recording_uncut`.
 
     Args:
         base_logits: ``[rows, block, local_vocab]`` precomputed step logits.
@@ -893,21 +900,86 @@ def dspark_markov_softmax(
         vocab_size: Valid vocabulary width (``<= local_vocab``).
         prepare_step_inputs: Whether to gather per-row scalars and anchor
             embeddings before running the step (required on ``step == 0``).
-        write_slots: ``[rows]`` rows of ``draft_probs`` this step records.
-        draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal
-            table; written here only under ``workspace.record_uncut_rows``.
 
     Returns:
         Normalized ``[rows, vocab_size]`` FP32 probabilities inside
-        ``workspace.probs[:rows]``. Under ``workspace.record_uncut_rows``, a
-        greedy row or a row that cuts nothing is written to
-        ``draft_probs[write_slots, step]`` instead, with its draw statistics
-        in the workspace ``mass_*`` arrays, and its row of the returned view
-        is left unspecified.
+        ``workspace.probs[:rows]``.
     """
     kernel = select_kernel(
         "sampling",
         "dspark_markov_softmax",
+        format_signature(base_logits=dense_tensor_format(base_logits.dtype)),
+    )
+    return kernel(
+        base_logits,
+        step,
+        anchor_ids,
+        embedding,
+        projection,
+        slots,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        workspace,
+        vocab_size,
+        prepare_step_inputs=prepare_step_inputs,
+    )
+
+
+def dspark_markov_softmax_recording_uncut(
+    base_logits: _torch.Tensor,
+    step: int,
+    anchor_ids: _torch.Tensor,
+    embedding: _torch.Tensor,
+    projection: _torch.Tensor,
+    slots: _torch.Tensor,
+    temperature_pool: _torch.Tensor,
+    top_k_pool: _torch.Tensor,
+    top_p_pool: _torch.Tensor,
+    seed_pool: _torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    prepare_step_inputs: bool,
+    write_slots: _torch.Tensor,
+    draft_probs: _torch.Tensor,
+) -> _torch.Tensor:
+    """Compute one Markov step while recording greedy/uncut rows directly.
+
+    Greedy rows and rows that cut nothing land straight in
+    ``draft_probs[write_slots, step]`` with their draw statistics in the
+    workspace ``mass_*`` arrays; cutting rows land in
+    ``workspace.probs[:rows]``.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` precomputed step logits.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices selecting sampling metadata.
+        temperature_pool: Pool-indexed FP32 sampling temperatures.
+        top_k_pool: Pool-indexed int32 Top-K cutoffs (``1`` denotes greedy).
+        top_p_pool: Pool-indexed FP32 Top-P cutoffs.
+        seed_pool: Pool-indexed int64 Philox seeds.
+        workspace: Static batch-sized workspace from
+            :func:`dspark_markov_sample_workspace_recording_uncut`.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        prepare_step_inputs: Whether to gather per-row scalars and anchor
+            embeddings before running the step (required on ``step == 0``).
+        write_slots: ``[rows]`` rows of ``draft_probs`` this step records.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal
+            table.
+
+    Returns:
+        ``workspace.probs[:rows]`` FP32 view of shape ``[rows, vocab_size]``;
+        rows recorded directly into ``draft_probs`` are left unspecified in
+        this view.
+    """
+    kernel = select_kernel(
+        "sampling",
+        "dspark_markov_softmax_recording_uncut",
         format_signature(base_logits=dense_tensor_format(base_logits.dtype)),
     )
     return kernel(
@@ -945,8 +1017,9 @@ def dspark_probs_scatter(
     Args:
         probs: ``[rows, vocab_size]`` normalized FP32 probabilities. Under
             ``workspace.record_uncut_rows``, rows that
-            :func:`dspark_markov_softmax` recorded directly, with their draw
-            statistics, are skipped and their rows of ``probs`` are ignored.
+            :func:`dspark_markov_softmax_recording_uncut` recorded directly,
+            with their draw statistics, are skipped and their rows of
+            ``probs`` are ignored.
         write_slots: ``[rows]`` target pool rows in ``draft_probs``.
         draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal table.
         step: Block step column written in ``draft_probs``.
@@ -1014,6 +1087,68 @@ def dspark_probs_sample(
         format_signature(draft_probs=dense_tensor_format(draft_probs.dtype)),
     )
     kernel(
+        write_slots,
+        draft_probs,
+        step,
+        seeds,
+        base_positions,
+        position_delta,
+        rng_tag,
+        embedding,
+        next_tokens_out,
+        workspace,
+        vocab_size,
+        gather_next_embed=gather_next_embed,
+    )
+
+
+def dspark_probs_scatter_and_sample(
+    probs: _torch.Tensor,
+    write_slots: _torch.Tensor,
+    draft_probs: _torch.Tensor,
+    step: int,
+    seeds: _torch.Tensor,
+    base_positions: _torch.Tensor,
+    position_delta: int,
+    rng_tag: int,
+    embedding: _torch.Tensor,
+    next_tokens_out: _torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    gather_next_embed: bool,
+) -> None:
+    """Record proposal laws in ``draft_probs`` and draw one DSpark Markov token.
+
+    Combines :func:`dspark_probs_scatter` and :func:`dspark_probs_sample` in
+    one call for callers that do not split scatter and sampling across a
+    conditional graph node.
+
+    Args:
+        probs: ``[rows, vocab_size]`` normalized FP32 probabilities.
+        write_slots: ``[rows]`` target pool rows in ``draft_probs``.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal
+            table.
+        step: Block step column written in ``draft_probs`` and
+            ``next_tokens_out``.
+        seeds: ``[rows]`` int64 Philox seeds.
+        base_positions: ``[rows]`` int64 per-row base positions.
+        position_delta: Additive step offset applied modulo ``2**64``.
+        rng_tag: Philox counter namespace tag.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        next_tokens_out: ``[rows, > step]`` int32 destination token table.
+        workspace: Static batch-sized workspace holding the ``mass_*`` arrays
+            and ``markov_embed``.
+        vocab_size: Normalized distribution width.
+        gather_next_embed: Whether to prefetch sampled tokens' embeddings into
+            ``workspace.markov_embed`` for ``step + 1``.
+
+    Returns:
+        None. Updates ``draft_probs``, ``next_tokens_out``, and optionally
+        ``workspace.markov_embed`` in place.
+    """
+    dspark_probs_scatter(probs, write_slots, draft_probs, step, workspace, vocab_size)
+    dspark_probs_sample(
         write_slots,
         draft_probs,
         step,

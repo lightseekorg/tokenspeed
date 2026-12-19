@@ -237,10 +237,15 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   fallback) from the recorded law, writes `next_tokens_out[:, step]`, and
   prefetches the next step's bigram embedding into `workspace.markov_embed`.
 
-A workspace built with `record_uncut_rows` (the runtime sets it whenever the
-fused renorm runs) skips the copy of each row the renorm leaves alone: a greedy
-row, or a row whose top-k is above `FUSED_TOPK_TOPP_MAX_K` with a top-p of
-at least 1. `dspark_markov_softmax` writes such a row straight into
+* `dspark_probs_scatter_and_sample` wraps `dspark_probs_scatter` and
+  `dspark_probs_sample` in one call for callers that do not split them across
+  a conditional graph node.
+
+Allocating the workspace with `dspark_markov_sample_workspace_recording_uncut`
+(which the runtime uses whenever the fused renorm runs) skips the copy of each
+row the renorm leaves alone: a greedy row, or a row whose top-k is above
+`FUSED_TOPK_TOPP_MAX_K` with a top-p of at least 1.
+`dspark_markov_softmax_recording_uncut` writes such a row straight into
 `draft_probs[write_slots, step]` and reduces its draw statistics with the same
 reduction the scatter uses, and the scatter skips the row. A step without
 cutting rows then needs neither the renorm nor the scatter, so the runtime
@@ -264,10 +269,11 @@ greedy rows. One Triton program reduces every row, and the row count is a
 runtime argument. The runtime gates CUDA-graph conditional bodies on this
 flag, so a temperature-only batch launches no renorm.
 
-A fused renorm captured into such a body passes `conditional_body=True`, and
-its top-p radix then runs on a second per-device side stream. A side stream
-that joined the enclosing capture stays in that capture sequence, and each
-conditional body is a capture sequence of its own, so they cannot share one.
+A fused renorm captured into such a body calls
+`fused_topk_topp_renorm_in_conditional`, whose top-p radix runs on a second
+per-device side stream. A side stream that joined the enclosing capture stays
+in that capture sequence, and each conditional body is a capture sequence of
+its own, so they cannot share one.
 
 ## Synthetic verify outputs
 

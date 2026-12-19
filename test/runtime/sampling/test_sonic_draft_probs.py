@@ -595,9 +595,7 @@ def test_torch_small_vocab_topk_topp_renorm_matches_fused_extension():
     fused_in[0] = float("nan")
     torch_in = fused_in.clone()
 
-    fused_out = fused_topk_topp_renorm(
-        fused_in, top_ks, top_ps, in_place_skip=True, conditional_body=False
-    )
+    fused_out = fused_topk_topp_renorm(fused_in, top_ks, top_ps, in_place_skip=True)
     torch_out = torch_small_vocab_topk_topp_renorm(torch_in, top_ks, top_ps)
 
     assert torch_out[0].isnan().all()
