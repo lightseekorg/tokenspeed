@@ -2,13 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 LightSeek Foundation
 # SPDX-License-Identifier: MIT AND Apache-2.0
 
-"""Tensor-parallel DSpark Markov head and greedy block sampler.
-
-The Markov head keeps the checkpoint's BF16 dtypes: its bigram table is
-replicated on every rank so a lookup is a plain gather, and its rank-``R``
-projection is sharded over the vocabulary exactly like the LM head, so the
-bias of a shard column lands on the rank that owns that column's base logit.
-"""
+"""DSpark Markov proposals with a sharded greedy or replicated sampled projection."""
 
 from __future__ import annotations
 
@@ -44,11 +38,24 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+from tokenspeed.runtime.sampling.backends.base import (
+    SamplingBackend,
+    SpeculativeSamplingPools,
+)
+
+
+def uses_sampled_dspark_proposals(backend: type[SamplingBackend]) -> bool:
+    """Whether this backend samples V4.1 proposals over the full vocabulary."""
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+
+    return issubclass(backend, (FlashInferSamplingBackend, SonicSamplingBackend))
 
 
 class DSparkVanillaMarkov(nn.Module):
-    """Low-rank token-bigram correction over a vocab-sharded output."""
+    """Low-rank token-bigram correction for the draft logits."""
 
     def __init__(
         self, embedding: VocabParallelEmbedding, projection: ParallelLMHead
@@ -252,7 +259,7 @@ def dspark_sampled_workspace(
 
 
 def sample_dspark_block_sampled(
-    local_base_logits: torch.Tensor,
+    base_logits: torch.Tensor,
     bonus_token_ids: torch.Tensor,
     markov_head: DSparkVanillaMarkov,
     slots: torch.Tensor,
@@ -266,21 +273,21 @@ def sample_dspark_block_sampled(
     """Sample a block of DSpark proposals and record normalized draft laws in ``draft_probs``.
 
     Args:
-        local_base_logits: ``[rows, block, local_vocab]`` FP32 base logits on rank.
+        base_logits: ``[rows, block, padded_vocab]`` FP32 logits for the full vocabulary.
         bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
-        markov_head: Bigram table and unsharded projection (TP1).
+        markov_head: Replicated bigram table and projection.
         slots: ``[rows]`` request pool indices reading scalars and Philox seeds.
         write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
         start_pos: ``[rows]`` base token positions for Philox proposal keying.
         draft_probs: ``[pool_rows, width, vocab_size]`` verifier proposal table.
         workspace: Static sampled workspace from :func:`dspark_sampled_workspace`.
-        vocab_size: Real vocabulary width clipped from ``local_base_logits``.
+        vocab_size: Real vocabulary width clipped from ``base_logits``.
         output: ``[rows, block]`` int32 destination filled in place.
 
     Returns:
         ``output``, filled in place.
     """
-    rows, block, _ = local_base_logits.shape
+    rows, block, _ = base_logits.shape
     if rows == 0:
         return output
     embedding_weight = markov_head.embedding.weight
@@ -290,7 +297,7 @@ def sample_dspark_block_sampled(
     base_positions = start_pos.to(torch.int64)
     for step in range(block):
         probs = dspark_markov_softmax(
-            local_base_logits,
+            base_logits,
             step,
             bonus_token_ids,
             embedding_weight,

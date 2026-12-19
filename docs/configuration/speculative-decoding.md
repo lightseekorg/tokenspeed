@@ -410,16 +410,15 @@ supports DP sampling. Prefill-only workers perform no verification.
 allocates draft probabilities for handoff. Pipeline parallelism is not
 supported.
 
-The native DeepSeek V4.1 `DSPARK` drafter runs block or synthetic verification
-on the fixed-width FlashInfer verifier (`--sampling-backend flashinfer`), with
-shared or DP-local CUDA graphs (`--enable-dp-local-cuda-graph`). Adaptive
-verification (`--enable-dsv41-adaptive-dspark`) keeps the token-wise rule, and
-this drafter does not record proposals for the Triton backend. Compare throughput at the same
-filter settings. Unfiltered verification on both backends normalizes full
-target rows.
+For native DeepSeek V4.1 `DSPARK`, block verification requires fixed-width
+drafts and `--sampling-backend flashinfer`. It supports shared and DP-local
+CUDA graphs. Adaptive DSpark uses token-wise verification. This drafter
+does not support `triton` or `triton_full`.
 
-Sampled drafts follow the request temperature. Greedy drafts and fixed-width
-DeepSeek V4.1 DSpark drafts with attention TP greater than one record one-hot
+Compare throughput at the same filter settings. Unfiltered block verification
+on both FlashInfer and Triton normalizes full target rows.
+
+Sampled drafts follow the request temperature. Greedy drafts record one-hot
 proposals. Target filtering and grammar masks still apply before
 verification. The verifier uses clipped prefix likelihood ratios, selects the
 longest accepted prefix, and samples a prefix-scaled positive residual (or a
