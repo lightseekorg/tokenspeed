@@ -20,7 +20,7 @@
 
 """Operands of a MoE block output whose finalize has not run yet.
 
-``moe_finalize_gate_add`` (activation) and
+``moe_finalize_deferred`` (activation) and
 ``gated_residual_finalize_combine_norm`` (residual) both take this type. It
 lives in a module without kernel imports, so the MoE, activation and residual
 families can all import it without an import cycle.

@@ -79,7 +79,7 @@ def _largest_split_k_rows(shape):
     hidden_size, lowrank = shape
     return max(
         rows
-        for rows in range(1, hyperconnection.MAX_ROWS + 1)
+        for rows in range(1, hyperconnection.MAX_SPLIT_K_ROWS + 1)
         if hyperconnection.supports_gluon_hyperconnection_mix_gfx950(
             rows, HC_COUNT, hidden_size, lowrank
         )
@@ -129,7 +129,7 @@ def _fp64_reference(normalized, projection, up, projection_scale):
 # projection, including partial tiles.
 def _epilogue_cases():
     """Both sides of every down and up tiling's row bound (<= 16, 32, 48, 64,
-    96, 128, 192, up to MAX_ROWS), then one partial, two whole and a
+    96, 128, 192, up to MAX_SPLIT_K_ROWS), then one partial, two whole and a
     multi-tile partial 128-row tile past it, with and without the inject rows,
     the projection with them padded or not; the projection scale, a runtime
     multiplier, once per weight layout."""
@@ -349,7 +349,6 @@ def test_mix_supports_ranks_that_fill_mfma_steps(lowrank, supported):
                 lowrank,
                 lowrank,
                 1.0,
-                contextlib.nullcontext,
             )
         return
     mixed, _ = hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
@@ -361,7 +360,6 @@ def test_mix_supports_ranks_that_fill_mfma_steps(lowrank, supported):
         lowrank,
         lowrank,
         1.0,
-        contextlib.nullcontext,
     )
     expected, _ = gated_residual_mix(
         normalized,
@@ -388,6 +386,35 @@ def test_split_k_row_bound_follows_down_launch_size(shape, largest):
     assert _largest_split_k_rows(shape) == largest
 
 
+@pytest.mark.parametrize(
+    "shape", [*REGISTERED_SHAPES, pytest.param((4096, 256), id="h4096-r256")]
+)
+def test_launcher_serves_max_rows_at_every_shape(shape):
+    # A caller that selects by row count alone sends each batch of up to
+    # MAX_ROWS rows to the launcher, so the workgroup bound only applies past
+    # MAX_ROWS: H4096 / R256 is over that bound from 129 rows.
+    hidden_size, lowrank = shape
+    rows = hyperconnection.MAX_ROWS
+    assert hyperconnection.supports_gluon_hyperconnection_mix_gfx950(
+        rows, HC_COUNT, hidden_size, lowrank
+    )
+    inputs = _inputs(shape, rows, lowrank + HC_COUNT, torch.bfloat16, seed=16)
+    normalized, projection, up = inputs
+    mixed, inject = hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
+        normalized,
+        projection,
+        up,
+        HC_COUNT,
+        hidden_size,
+        lowrank,
+        lowrank + HC_COUNT,
+        1.0,
+    )
+    ref_mixed, ref_inject = _mix(inputs, "triton_hyperconnection_mix")
+    torch.testing.assert_close(mixed, ref_mixed, rtol=8e-3, atol=4e-3)
+    torch.testing.assert_close(inject, ref_inject, rtol=8e-3, atol=1e-3)
+
+
 @pytest.mark.parametrize("shape", SHAPES)
 def test_mix_leaves_tile_counters_zero(shape):
     # The last split of every tile resets its counter, which sits a cache line
@@ -406,12 +433,45 @@ def test_mix_leaves_tile_counters_zero(shape):
             lowrank,
             lowrank + HC_COUNT,
             1.0,
-            contextlib.nullcontext,
         )
     torch.cuda.synchronize()
     assert hyperconnection._workspaces
     for _, counters in hyperconnection._workspaces.values():
         assert not counters.any()
+
+
+def test_mix_allocates_a_new_workspace_in_the_caller_region(monkeypatch):
+    # A runtime that releases memory passes the scope that keeps the workspace.
+    # The launcher enters it around each new workspace, and not for a cached
+    # one.
+    monkeypatch.setattr(hyperconnection, "_workspaces", {})
+    hidden_size, lowrank = H2048_R256
+    normalized, projection, up = _inputs(
+        H2048_R256, 16, lowrank + HC_COUNT, torch.bfloat16, seed=15
+    )
+    allocated = []
+
+    @contextlib.contextmanager
+    def region():
+        before = torch.cuda.memory_allocated()
+        yield
+        allocated.append(torch.cuda.memory_allocated() - before)
+
+    for _ in range(2):
+        hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
+            normalized,
+            projection,
+            up,
+            HC_COUNT,
+            hidden_size,
+            lowrank,
+            lowrank + HC_COUNT,
+            1.0,
+            region,
+        )
+    ((partial, counters),) = hyperconnection._workspaces.values()
+    assert len(allocated) == 1
+    assert allocated[0] >= partial.nbytes + counters.nbytes
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -431,7 +491,6 @@ def test_mix_row_count_does_not_recompile(shape):
             lowrank,
             lowrank + HC_COUNT,
             1.0,
-            contextlib.nullcontext,
         )
 
     # Row buckets select the tile shape: one warm-up row per bucket of either
