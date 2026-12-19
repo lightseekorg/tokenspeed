@@ -790,6 +790,23 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // junction: the first chunk is cut there so its natural checkpoint lands
     // where the KV is already cached.
     const std::int32_t kv_tokens = std::max(match.probe.device.kv_tokens, match.probe.host.kv_tokens);
+    // A Host landing may have skipped Device-resident KV. Those pages
+    // must remain evictable while the READ is in flight. Repair an actual
+    // full-page gap once under a new lease, never a displaced tail, an
+    // expired hold, or a deliberate clamp. No pages are owned by a forward yet.
+    auto& waiting = request->GetIf<fsm::Submitted>()->admission;
+    if (const auto& landed = waiting.peer_landing;
+        landed && !waiting.peer_repair_attempted && !landed->cache_cleared && !landed->ready_hold_expired &&
+        waiting.storage_hold && peer_host_landings_ && waiting.storage_hold->lease.IssuedBy(*peer_host_landings_) &&
+        match.max_cacheable_tokens >= landed->end_tokens && hit_tokens < landed->end_tokens &&
+        kv_tokens / prefix_granularity < landed->end_tokens / prefix_granularity &&
+        landed->end_tokens - hit_tokens >= config_.peer_config->min_fetch_tokens) {
+        waiting.peer_repair_attempted = true;
+        waiting.storage_hold = std::exchange(waiting.storage_base_hold, std::nullopt);
+        waiting.peer_prepared = false;
+        preparePeer(*request, /*planning_forward=*/true);
+        return FirstChunkOutcome{};
+    }
     std::int32_t junction_tokens = kv_tokens > hit_tokens ? kv_tokens : 0;
     _assert(junction_tokens == 0 || junction_tokens < request->PrefillSize(),
             "a junction lies inside the unmatched prompt");

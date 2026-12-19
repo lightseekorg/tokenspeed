@@ -47,9 +47,10 @@ std::uint64_t PeerHostLandings::nextId() {
 std::vector<const CacheBlockRef*> PeerHostLandings::HeldHostBlockRefs() const {
     std::vector<const CacheBlockRef*> refs;
     for (const auto& [id, landing] : landings_) {
-        for (const CacheBlockRef& block : landing.host_blocks) {
+        for (const auto& block : landing.host_blocks) {
             if (block) refs.push_back(&block);
         }
+        for (const auto& block : landing.warm_host) refs.push_back(&block);
     }
     return refs;
 }
@@ -67,7 +68,7 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
         coordinator_.Storage().SharedPrefixKeys(prompt, std::numeric_limits<std::size_t>::max());
     if (boundary.max_tokens != prompt.max_tokens) return std::nullopt;
     const std::vector<std::int64_t> zero(config_.host_rank_count, 0);
-    HostLandingBudget budget{config_.max_host_landing_bytes, config_.host_block_bytes, zero, zero, zero};
+    HostLandingBudget budget{config_.max_host_landing_bytes, config_.host_block_bytes, zero, zero};
     for (const auto& [id, landing] : landings_) {
         for (std::size_t rank = 0; rank < landing.bytes_by_rank.size(); ++rank)
             budget.held[rank] += landing.bytes_by_rank[rank];
@@ -106,7 +107,8 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
                               .end_tokens = prompt.max_tokens,
                               .keys = std::move(reservation.keys),
                               .host_blocks = std::move(reservation.blocks),
-                              .bytes_by_rank = std::move(budget.destinations),
+                              .warm_host = std::move(reservation.warm_host),
+                              .bytes_by_rank = std::move(budget.requested),
                               .prefix_hashes = std::vector<std::string>(landed_hashes.begin(), landed_hashes.end()),
                               .tail_prior = std::move(reservation.tail_prior),
                               .tail = std::move(reservation.tail),
@@ -164,6 +166,7 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
     } else {
         spdlog::debug("[Peer] rid={} Host landing confirmed {} of {} tokens; its blocks go back", request_id,
                       num_tokens, landing.end_tokens);
+        landing.warm_host.clear();
         landing.host_blocks.clear();
         landing.bytes_by_rank.clear();
     }
@@ -177,6 +180,9 @@ void PeerHostLandings::detach(std::uint64_t id) noexcept {
     const auto it = landings_.find(id);
     FatalCheck(it != landings_.end() && !it->second.detached, "a peer Host landing lease names an attached landing");
     it->second.detached = true;
+    // A cancelled read can still be writing its destinations. The warm
+    // entries are not written and need no retirement fence.
+    it->second.warm_host.clear();
     if (it->second.completed) landings_.erase(it);
 }
 
