@@ -135,6 +135,32 @@ struct SchedulerConfig {
         return HasHostCache() && role != Role::kD && host_write_policy == HostWritePolicy::kWriteThrough;
     }
 
+    // Whether the pinned Host stores of a local Host L2 exist, and with them
+    // the hold below: write-through streaming without a shared L2 pool (whose
+    // writes keep their own bound).
+    bool HoldsPinnedHostStores() const { return StreamsDeviceCacheToHost() && !shared_l2_config; }
+
+    // How long a pinned Host store (a write-through publication or finish,
+    // StoreSourceGuard::kPinnedUntilAck) may wait in the scheduler before a
+    // plan carries it (docs/design/scheduler.md §2). A decode-only plan
+    // holds it back, since a launched copy costs the decode step a fixed
+    // amount whatever its size; the next plan that already carries cache work
+    // or an extend, or has no forward, emits every held store in one batch.
+    // Both 0 emits every store in the plan that started it; otherwise both
+    // positive, on the fused role only (every prefill-role plan extends or
+    // has no forward, so it holds nothing). Required when
+    // HoldsPinnedHostStores; elsewhere unset or both 0 (the server passes 0
+    // and 0 whenever it streams write-through, even to an engine without
+    // Host pages). Negative caps are refused everywhere:
+    //   host_store_hold_max_plans   a held store goes out at the latest this
+    //                               many plans after the plan that started it
+    //                               (a finish's store counts from the plan
+    //                               before the finish settles).
+    //   host_store_hold_max_blocks  the plan whose held stores reach this many
+    //                               transfers (Device pages pinned) emits them.
+    std::optional<std::int32_t> host_store_hold_max_plans;
+    std::optional<std::int32_t> host_store_hold_max_blocks;
+
     // Whether a request's completed pages are published into the Device index
     // as it computes and when it finishes, for later admissions to match.
     // Without prefix caching no admission matches either tier or prefetches

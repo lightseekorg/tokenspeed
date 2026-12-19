@@ -720,6 +720,13 @@ class ServerArgs:
     kvstore_io_backend: str = "kernel"
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
+    # The Host store hold (--kvstore-store-hold-max-plans/-blocks,
+    # docs/design/scheduler.md section 2): how long a write-through store may
+    # wait for a plan that carries other cache work. Wherever such stores
+    # exist, None means 0 (no hold; see store_hold_caps); elsewhere only 0
+    # (no hold) is accepted.
+    kvstore_store_hold_max_plans: int | None = None
+    kvstore_store_hold_max_blocks: int | None = None
     kvstore_evict_tail_checkpoints_first: bool = False
     # Optional L3 storage beneath the compact Host cache.
     kvstore_storage_backend: str | None = None
@@ -1111,6 +1118,49 @@ class ServerArgs:
         if self.speculative_algorithm is None:
             return 0
         return _SPEC_OVERSHOOT_SPANS * int(self.speculative_num_draft_tokens)
+
+    def store_hold_caps(self) -> tuple[int, int] | tuple[None, None]:
+        """The Host store hold's (max plans, max blocks) for the scheduler:
+        None, None where no pinned Host store exists, else the flags, 0 and 0
+        (no hold) when they are not given."""
+        if not self.holds_pinned_host_stores:
+            return None, None
+        if self.kvstore_store_hold_max_plans is None:
+            return 0, 0
+        return self.kvstore_store_hold_max_plans, self.kvstore_store_hold_max_blocks
+
+    def validate_store_hold(self) -> None:
+        """Check the Host store hold's two caps: given together, not
+        negative, both 0 (no hold) or both positive, and positive only on a
+        fused server with pinned Host stores (every prefill-server step
+        carries a prefill chunk or no forward, so it holds nothing)."""
+        hold = (self.kvstore_store_hold_max_plans, self.kvstore_store_hold_max_blocks)
+        if hold == (None, None):
+            return
+        plans, blocks = hold
+        if plans is None or blocks is None:
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "must be given together"
+            )
+        if plans < 0 or blocks < 0:
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                f"must not be negative; got {plans} and {blocks}"
+            )
+        if (plans == 0) != (blocks == 0):
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                f"must both be 0 (no hold) or both positive; got {plans} and {blocks}"
+            )
+        if plans > 0 and (
+            not self.holds_pinned_host_stores or self.disaggregation_mode == "prefill"
+        ):
+            raise ValueError(
+                "positive --kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "apply only to --kvstore-write-policy write_through with the local "
+                "Host L2 on a fused server"
+            )
 
     def validate_prefix_cache_eviction(self) -> None:
         watermark = self.kv_cache_proactive_eviction_watermark
@@ -2125,6 +2175,18 @@ class ServerArgs:
     def retracting_role(self) -> bool:
         """Whether this engine can retract at all: the fused and decode roles."""
         return self.disaggregation_mode not in ("prefill", "encode")
+
+    @property
+    def holds_pinned_host_stores(self) -> bool:
+        """Whether the scheduler streams write-through stores to a local Host
+        L2 (the fused and prefill roles), the stores the Host store hold
+        applies to; mirrors ``SchedulerConfig::HoldsPinnedHostStores``."""
+        return (
+            self.enable_kvstore
+            and self.kvstore_write_policy == "write_through"
+            and self.shared_l2_config is None
+            and self.disaggregation_mode != "decode"
+        )
 
     @property
     def streams_kv_layerwise(self) -> bool:
@@ -3413,6 +3475,7 @@ class ServerArgs:
             self.kvstore_write_policy,
             ("write_through", "write_back"),
         )
+        self.validate_store_hold()
         if self.kvstore_write_policy == "write_back":
             # L3 staging would split what is written back; pipeline stages and query context
             # parallelism have not run write-back. Attention TP and
@@ -4799,6 +4862,27 @@ class ServerArgs:
             "--pipeline-parallel-size > 1 or --query-context-parallel-size > 1, "
             "and at startup for a model with more than 64 cache groups; see "
             "docs/configuration/server.md.",
+        )
+        parser.add_argument(
+            "--kvstore-store-hold-max-plans",
+            type=int,
+            default=ServerArgs.kvstore_store_hold_max_plans,
+            help="Under write_through, the most scheduling steps a Host store "
+            "may wait for a step that already carries other cache work (an "
+            "extend, a step without a forward, or another copy), so a "
+            "decode-only step launches no copy. Give it with "
+            "--kvstore-store-hold-max-blocks; both 0 (the default) hold "
+            "nothing. Positive values are refused without write_through to "
+            "the local Host L2 or on a prefill or decode server; see "
+            "docs/configuration/cache-tiers.md.",
+        )
+        parser.add_argument(
+            "--kvstore-store-hold-max-blocks",
+            type=int,
+            default=ServerArgs.kvstore_store_hold_max_blocks,
+            help="With --kvstore-store-hold-max-plans, the most block transfers "
+            "(GPU pages pinned) held stores may copy before the next step emits "
+            "them all.",
         )
         parser.add_argument(
             "--kvstore-evict-tail-checkpoints-first",
