@@ -1201,6 +1201,23 @@ class TestCacheGroupRouterTest:
         assert narrow.tolist() == [25, 26]
         assert narrow.data_ptr() == window.data_ptr()
 
+        # Two requests: each one's leading slots, request-major.
+        router.refresh_decode_metadata(
+            2,
+            2,
+            torch.arange(2, dtype=torch.int32),
+            torch.tensor([9, 12], dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=self._tables(bs=2),
+        )
+        window = router.write_locations(_layer(FULL), ForwardMode.DECODE)
+        # Request 1, positions 8..11: page 2 slots 0..3.
+        assert window.tolist() == [25, 26, 27, 0, 8, 9, 10, 11]
+        narrow = router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 4)
+        assert narrow.tolist() == [25, 26, 8, 9]
+        with pytest.raises(ValueError, match="8 decode write slots for 3 rows"):
+            router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 3)
+
     def test_a_graph_padded_mixed_round_records_the_persistent_buffer(self):
         router, _ = self._router(spec=1)
         router.init_cuda_graph_state(4, max_extend_tokens=8)

@@ -716,11 +716,12 @@ collective state. EAGLE-Harness chains a round's captured graphs on the GPU,
 behind the decode graph (`BaseDrafter.replay_decode_graph`), so what the
 forward queues after that graph (the verified-state commit, the outputs) runs
 beside the round too; an eager round, and every round on ROCm (no device-side
-graph launch), polls a pinned flag to launch each depth. On ROCm a one-request
-decode also reads the round's `verify_num` from pinned memory after its
+graph launch), polls a pinned flag to launch each depth. On ROCm a tree
+decode with graphs of several verify widths, whose requests a tracked round
+drafted for, also reads the round's `verify_num` from pinned memory after its
 settle, once the finalize's event (an event wait, unflagged) has passed, to
-replay the narrowest decode graph that holds the round's tree
-(`BaseDrafter.prepare_decode_graph_token_layout`).
+replay the narrowest decode graph that holds the round's trees, packed per
+request (`BaseDrafter.prepare_decode_graph_token_layout`).
 Draft graph overlap, on by default for eligible Eagle MTP decode graphs
 (`unified_path.md`), does the same within one captured decode graph: after its
 first draft step, the commit, outputs and next target metadata refresh run

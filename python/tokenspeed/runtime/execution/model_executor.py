@@ -908,7 +908,10 @@ class ModelExecutor:
 
         self.tree_spec: TreeSpec | None = None
         if config.spec_draft_tree:
-            self._init_tree_spec(max_bs)
+            # The tree state, verify inputs and the drafter's policy persist
+            # across memory saver releases, as the runtime states do.
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self._init_tree_spec(max_bs)
 
         self.grammar_runtime = create_grammar_runtime(
             grammar_backend=config.grammar_backend,
@@ -1031,13 +1034,13 @@ class ModelExecutor:
             device=torch.device(self.device),
         )
         self.runtime_states.init_draft_trees(config.spec_num_tokens)
-        self.attn_backend.bind_tree_verify(
-            TreeVerifyInputs(
-                self.tree_spec.mask_buf,
-                config.spec_num_tokens,
-                parent=self.tree_spec.parent_buf,
-            )
+        verify_inputs = TreeVerifyInputs(
+            self.tree_spec.mask_buf,
+            config.spec_num_tokens,
+            parent=self.tree_spec.parent_buf,
         )
+        self.attn_backend.bind_tree_verify(verify_inputs)
+        self.tree_spec.verify_inputs = verify_inputs
         self.drafter.bind_tree(self.tree_spec)
 
     def _compact_accepted_tree(

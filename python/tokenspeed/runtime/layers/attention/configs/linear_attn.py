@@ -32,9 +32,79 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
+import torch
+
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.configs.base import AttnComponentSpec
 from tokenspeed.runtime.utils.server_args import ServerArgs
+
+# The narrowest width a batched draft-tree verify packs (EAGLE-Harness
+# ``_BATCH_MIN_VERIFY_WIDTH``); narrower widths run padded to it.
+PACKED_TREE_VERIFY_MIN_NODES = 4
+
+
+def packed_tree_verify(server_args: ServerArgs) -> bool:
+    """Whether a batch's draft-tree verify may run packed at narrower widths:
+    EAGLE-Harness trees other than ``chain_intensity``, without attention DP
+    (see ``EagleHarness.decode_graph_query_capacities``), on a server with a
+    decode graph of more than one request. Only a decode graph's replay
+    narrows (``prepare_decode_graph_token_layout``): ``--enforce-eager``
+    captures none, and a batch above the capture ladder runs eagerly. Other
+    draft trees (EAGLE3/MTP with ``topk > 1``) always verify the full window."""
+    if not (
+        server_args.eagle_harness
+        and server_args.speculative_compute_intensity != "chain_intensity"
+        and not server_args.mapping.has_attn_dp
+        and not server_args.enforce_eager
+    ):
+        return False
+    from tokenspeed.runtime.execution.forward_step import (
+        DecodeLadderArgs,
+        get_batch_sizes_to_capture,
+    )
+
+    ladder = get_batch_sizes_to_capture(
+        DecodeLadderArgs(
+            cudagraph_capture_sizes=server_args.cudagraph_capture_sizes,
+            max_num_seqs=server_args.max_num_seqs,
+            data_parallel_size=server_args.mapping.attn.dp_size,
+            disable_cuda_graph_padding=server_args.disable_cuda_graph_padding,
+            max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
+        )
+    )
+    return ladder[-1] > 1
+
+
+def tree_node_state_nodes(
+    num_nodes: int,
+    packed_verify: bool,
+    *,
+    state_dtype: torch.dtype,
+    q_dtype: torch.dtype,
+) -> int:
+    """Node states per request a ReplaySSM draft tree of ``num_nodes`` nodes
+    with ``q_dtype`` q/k over a ``state_dtype`` state keeps: the widest of its
+    full and packed verify widths that verifies step by step
+    (``gdn_tree_verify_needs_node_states``), 0 if none does. Packed widths
+    count only with ``packed_verify`` (``packed_tree_verify`` and more than one
+    request per batch) and on platforms without device-side graph launch,
+    which verify the full window only."""
+    from tokenspeed_kernel.ops.attention.gdn import gdn_tree_verify_needs_node_states
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_device_chain_available,
+    )
+
+    dtypes = dict(state_dtype=state_dtype, q_dtype=q_dtype)
+    if gdn_tree_verify_needs_node_states(num_nodes, **dtypes):
+        return num_nodes
+    if (
+        packed_verify
+        and num_nodes > PACKED_TREE_VERIFY_MIN_NODES
+        and gdn_tree_verify_needs_node_states(PACKED_TREE_VERIFY_MIN_NODES, **dtypes)
+        and not eagle_harness_device_chain_available()
+    ):
+        return PACKED_TREE_VERIFY_MIN_NODES
+    return 0
 
 
 @dataclass(kw_only=True)
@@ -67,6 +137,9 @@ class LinearAttnConfig(AttnComponentSpec):
     replay_ssm: bool = False
     # Draft-tree verify windows (topk > 1); a ReplaySSM tree keeps node states in one shared workspace.
     draft_tree: bool = False
+    # Whether a batch's tree verify may run packed at narrower widths
+    # (``packed_tree_verify``); resolved only where a node-state workspace exists.
+    packed_tree_verify: bool = False
     # Explicit records per history slot and layer, including the verify window.
     # None lets the backend use its default replay behavior.
     history_capacity: int | None = None

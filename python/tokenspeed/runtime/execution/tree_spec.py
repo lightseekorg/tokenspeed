@@ -32,11 +32,17 @@ this state exists and the chain path runs unchanged.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling.triton import load_tree_ancestry
 
 from tokenspeed.runtime.utils.triton import tl, triton
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
+        TreeVerifyInputs,
+    )
 
 __all__ = ["TreeSpec", "TreeSpecConfig"]
 
@@ -107,6 +113,8 @@ class TreeSpec:
         ]  # bit 63 is the sign
         self.chain_mask = torch.tensor(chain_mask, dtype=torch.int64, device=device)
         self.mask_buf = self.chain_mask.repeat(max_bs)
+        # The verify leaves' view of these buffers (TreeVerifyInputs), once bound.
+        self.verify_inputs: TreeVerifyInputs | None = None
 
     @property
     def num_nodes(self) -> int:

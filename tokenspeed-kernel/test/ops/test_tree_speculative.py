@@ -30,9 +30,13 @@ from tokenspeed_kernel.numerics.torch.attention.tree import (
 )
 from tokenspeed_kernel.numerics.torch.sampling import torch_verify_tree
 from tokenspeed_kernel.ops.attention.tree import tree_window_attention
-from tokenspeed_kernel.ops.kvcache.triton import compact_window_rows
+from tokenspeed_kernel.ops.kvcache.triton import (
+    _compact_window_rows_kernel,
+    compact_window_rows,
+)
 from tokenspeed_kernel.ops.sampling.triton.logprob_topk import logprob_topk
 from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
+from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -477,3 +481,21 @@ def test_compact_window_rows_moves_every_buffer(nodes):
 
     for got, want in zip(buffers, expected):
         assert torch.equal(got.view(torch.uint8), want)
+
+
+def test_compact_window_rows_compiles_once_across_window_widths():
+    """A narrower verify's window width is a runtime value: once warm at one
+    width, every other width (4, 8, ... below the window) compiles nothing."""
+    rows = torch.zeros(128, 64, dtype=torch.int32, device="cuda")
+    addresses = torch.tensor([rows.data_ptr()], dtype=torch.int64, device="cuda")
+
+    def run(bs, nodes):
+        path = torch.full((bs, nodes), -1, dtype=torch.int32, device="cuda")
+        path[:, :2] = torch.tensor([0, nodes - 1], dtype=torch.int32, device="cuda")
+        locs = torch.randperm(128, device="cuda")[: bs * nodes].int()
+        compact_window_rows(addresses, locs, path, row_bytes=rows.shape[1] * 4)
+
+    run(2, 16)
+    with assert_no_triton_compile(_compact_window_rows_kernel):
+        for bs, nodes in ((4, 4), (3, 8), (1, 32), (5, 5)):
+            run(bs, nodes)
