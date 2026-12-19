@@ -1812,14 +1812,13 @@ class MambaAttnBackend(AttentionBackend):
     def _layer_decay_lower_bound(self, kwargs: dict) -> float | None:
         """The decay floor a layer's scan uses.
 
-        GDP's ReplaySSM commit recomputes decay with the backend's floor, so a
-        GDP layer must pass that same floor; other families keep the layer's.
+        The ReplaySSM commit, the pending-state commit and the kernel traits
+        all use the backend's floor, so a layer must pass that same floor.
         """
         if "lower_bound" not in kwargs:
             return self._decay_lower_bound
         lower_bound = kwargs["lower_bound"]
-        gdp = self._num_householder > 1 or self._decay_lower_bound is not None
-        if gdp and lower_bound != self._decay_lower_bound:
+        if lower_bound != self._decay_lower_bound:
             raise ValueError(
                 f"layer decay lower_bound={lower_bound} disagrees with backend "
                 f"decay_lower_bound={self._decay_lower_bound}"

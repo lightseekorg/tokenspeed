@@ -934,8 +934,9 @@ def test_gdp_mixer_tp2_sharding_matches_tp1():
     torch.testing.assert_close(tp2_sum.float(), tp1_out.float(), atol=2e-2, rtol=2e-2)
 
 
-def _make_gdp_mixer(*, decay_lower_bound, device, seed):
-    hidden_size, num_heads, head_k_dim, head_v_dim, n, kernel = 256, 24, 128, 64, 3, 4
+def _make_gdp_mixer(*, decay_lower_bound, device, seed, num_householder=3):
+    hidden_size, num_heads, head_k_dim, head_v_dim, kernel = 256, 24, 128, 64, 4
+    n = num_householder
     weights = _make_gdp_weights(
         hidden_size=hidden_size,
         num_heads=num_heads,
@@ -971,44 +972,53 @@ def _make_gdp_mixer(*, decay_lower_bound, device, seed):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_gdp_draft_decode_scan_binds_its_own_chunk_hint(monkeypatch):
-    """Graph capture initializes the target's and then the draft's metadata,
-    each dropping every cached plan and hint; the draft's multi-token decode
-    scan still plans from a host count bound to its own offsets."""
+    """Each backend's decode metadata drops every cached plan and hint; a
+    multi-token draft decode scan planned after another backend refreshed
+    still plans from a host count bound to its own offsets."""
     from tokenspeed_kernel.ops.attention.gdn._triton import index
 
     device, width, bs = "cuda", 4, 2
     mixer = _make_gdp_mixer(decay_lower_bound=-20.0, device=device, seed=5000)
-    backends = [
-        _make_gdp_backend(
+
+    def backend(is_draft):
+        return _make_gdp_backend(
             num_heads=24,
             head_k_dim=128,
             head_v_dim=64,
             num_householder=3,
             decay_lower_bound=-20.0,
             spec_tokens=width,
-            is_draft=True,
+            is_draft=is_draft,
             device=device,
         )
-        for _ in range(2)
-    ]
-    for backend, _ in backends:
-        backend.linear_attn_backend.init_forward_metadata_capture_cuda_graph(
-            bs,
-            torch.arange(bs, device=device, dtype=torch.int64),
-            torch.full((bs,), 16, device=device, dtype=torch.int32),
-            ForwardMode.DECODE,
+
+    def refresh(hybrid):
+        hybrid.linear_attn_backend.refresh_decode_metadata(
+            bs=bs,
+            actual_bs=bs,
+            req_pool_indices=torch.arange(bs, device=device, dtype=torch.int64),
+            seq_lens=torch.full((bs,), 16, device=device, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables={
+                "linear_attention": torch.tensor(
+                    [[0, 1], [0, 2]], device=device, dtype=torch.int32
+                )
+            },
         )
+
+    (draft, pool), (target, _) = backend(True), backend(False)
+    refresh(draft)
+    refresh(target)
     hinted = []
     lookup = index._hinted_total_chunks
-    monkeypatch.setattr(
-        index,
-        "_hinted_total_chunks",
-        lambda cu_seqlens, chunk_size: hinted.append(lookup(cu_seqlens, chunk_size))
-        or hinted[-1],
-    )
-    first, pool = backends[0]
+
+    def spy(cu_seqlens, chunk_size):
+        hinted.append(lookup(cu_seqlens, chunk_size))
+        return hinted[-1]
+
+    monkeypatch.setattr(index, "_hinted_total_chunks", spy)
     ctx = ForwardContext(
-        attn_backend=first,
+        attn_backend=draft,
         token_to_kv_pool=pool,
         bs=bs,
         num_extends=0,
@@ -1023,16 +1033,24 @@ def test_gdp_draft_decode_scan_binds_its_own_chunk_hint(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_gdp_backend_refuses_a_layer_decay_floor_it_does_not_commit_with():
-    """ReplaySSM commits recompute decay with the backend's floor, so a GDP
-    layer passing another floor is refused before the scan."""
+@pytest.mark.parametrize("num_householder", [1, 3])
+def test_gdp_backend_refuses_a_layer_decay_floor_it_does_not_commit_with(
+    num_householder,
+):
+    """ReplaySSM commits recompute decay with the backend's floor, so a
+    GDN or GDP layer passing another floor is refused before the scan."""
     device = "cuda"
-    mixer = _make_gdp_mixer(decay_lower_bound=-1.0, device=device, seed=5001)
+    mixer = _make_gdp_mixer(
+        decay_lower_bound=-1.0,
+        device=device,
+        seed=5001,
+        num_householder=num_householder,
+    )
     backend, pool = _make_gdp_backend(
         num_heads=24,
         head_k_dim=128,
         head_v_dim=64,
-        num_householder=3,
+        num_householder=num_householder,
         decay_lower_bound=None,
         device=device,
     )
