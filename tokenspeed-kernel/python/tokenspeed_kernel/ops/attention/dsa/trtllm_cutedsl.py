@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     _PREQUANTIZED_FP8_SIGNATURE,
     MXFP4_INDEX_QUERY_FORMAT,
     SLOT_ORDERS,
+    DSADecodeTopKConfig,
     DSAIndexCandidatePages,
     ScheduledIndexCandidates,
 )
@@ -45,6 +46,7 @@ from tokenspeed_kernel.ops.attention.dsa.gvr_topk import gvr_index_candidates
 from tokenspeed_kernel.ops.attention.dsa.paged_topk import (
     DETERMINISTIC_DECODE_DTYPES,
     PAGED_DECODE_TOPK_FEATURES,
+    decode_topk_policy,
     paged_decode_topk,
 )
 from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_ue8m0
@@ -210,16 +212,27 @@ if _paged_mqa is not None:
     def _trtllm_decode_schedule(
         *,
         seq_lens_2d: torch.Tensor,
-        page_size: int,
+        config: DSADecodeTopKConfig,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
+        # GVR emits the full prefix without consulting scores for short rows.
+        use_gvr, _ = decode_topk_policy(
+            config.logits_dtype,
+            slot_order=config.slot_order,
+            batch_invariant=config.batch_invariant,
+        )
+        return _paged_schedule(seq_lens_2d, config.topk if use_gvr else 0, out)
+
+    def _paged_schedule(
+        seq_lens_2d: torch.Tensor, skip_scoring_up_to: int, out: torch.Tensor | None
+    ) -> torch.Tensor:
         """A complete 32-head window shares one KV pass, including Q=8."""
-        del page_size
         return _paged_mqa.compute_paged_mqa_schedule(
             seq_lens_2d[:, -1],
             num_sms=current_platform().sm_count,
             num_atoms=1,
             next_n_atom=seq_lens_2d.shape[1],
+            skip_scoring_up_to=skip_scoring_up_to,
             enable_pdl=pdl_enabled(),
             arch=_trtllm_arch_tag(),
             out=out,
@@ -252,7 +265,6 @@ if _paged_mqa is not None:
             or not plan.is_contiguous()
         ):
             raise ValueError("TRT-LLM DSA schedule does not match the decode geometry")
-        # TODO: Optimize short rows in larger tables and lengths just above K.
         if block_table.shape[1] * page_size <= topk:
             if index_k_format != "mxfp4":
                 _validate_fp8_inputs(q, weights, softmax_scale)
@@ -334,9 +346,10 @@ if _paged_mqa is not None:
         *,
         page_size: int,
     ) -> torch.Tensor:
-        return _trtllm_decode_schedule(
-            seq_lens_2d=pages.lengths.view(-1, pages.query_group_size),
-            page_size=page_size,
+        # Short local shards may still compete in a global top-k.
+        return _paged_schedule(
+            pages.lengths.view(-1, pages.query_group_size),
+            skip_scoring_up_to=0,
             out=None,
         )
 

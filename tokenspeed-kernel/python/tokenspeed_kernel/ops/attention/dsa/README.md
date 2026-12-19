@@ -172,12 +172,20 @@ its group. Batch size changes neither the compiled kernel nor the size
 of the output buffer.
 
 The two formats have separate registry entries and share one decode launcher.
-When the page table capacity is at most top-k, the launcher maps all visible
-positions to slots and pads the remainder with -1. It skips quantization of
-raw FP8-path queries in this case. Longer tables go through
-the matching paged scorer and selection. When the index-K write has already
-prepared the query, decode consumes the codes, optional scales, weights and
-softmax scale directly. This also avoids repeating the query projection.
+When the page table holds at most top-k keys, the launcher maps all visible
+positions to slots and pads the remainder with -1. This skips quantization
+of raw FP8-path queries, scoring and selection.
+
+With larger tables, GVR returns all positions for any row with at most
+top-k visible keys. When using GVR, the CuTe DSL scheduler checks the last
+query in each verify group on the GPU. If all requests fit, it writes an
+empty schedule for all layers and skips CTA partitioning. If any request
+exceeds top-k, the batch keeps its regular schedule. KVP still needs scores
+from short local shards for the global merge.
+
+When the index-K write has already prepared the query, decode consumes
+the codes, optional scales, weights and softmax scale directly. This
+also avoids repeating the query projection.
 
 Kimi-K3.1 uses the same paged FP8 scorer for writer-quantized queries
 and for decode rows of mixed batches. The FP8 scorer accepts either BF16

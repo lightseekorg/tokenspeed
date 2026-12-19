@@ -53,8 +53,9 @@ from tokenspeed_kernel.platform import pdl_enabled
 __all__ = [
     "DETERMINISTIC_DECODE_DTYPES",
     "PAGED_DECODE_TOPK_FEATURES",
-    "paged_decode_topk",
     "decode_topk_from_logits",
+    "decode_topk_policy",
+    "paged_decode_topk",
 ]
 
 
@@ -68,6 +69,15 @@ DETERMINISTIC_DECODE_DTYPES = frozenset(
 PAGED_DECODE_TOPK_FEATURES = frozenset(
     {"forced_initial_local", "requires_dsa_schedule", "cuda_graph"}
 ) | (frozenset({"batch_invariant"}) if DETERMINISTIC_DECODE_DTYPES else frozenset())
+
+
+def decode_topk_policy(
+    logits_dtype: torch.dtype, *, slot_order: str, batch_invariant: bool
+) -> tuple[bool, bool]:
+    """Return (use_gvr, deterministic) for both scheduling and selection."""
+    deterministic = slot_order == "sorted" or batch_invariant
+    use_gvr = has_gvr_topk() and (not deterministic or logits_dtype == torch.float32)
+    return use_gvr, deterministic
 
 
 def paged_decode_topk(
@@ -217,9 +227,9 @@ def decode_topk_from_logits(
     out, lens_out = _decode_topk_outputs(
         out, lens_out, tokens=logits.shape[0], topk=topk, device=logits.device
     )
-    ordered = slot_order == "sorted"
-    deterministic = ordered or batch_invariant
-    use_gvr = has_gvr_topk() and (not deterministic or logits.dtype == torch.float32)
+    use_gvr, deterministic = decode_topk_policy(
+        logits.dtype, slot_order=slot_order, batch_invariant=batch_invariant
+    )
     use_ragged = (
         not (deterministic or use_gvr)
         and logits.dtype == torch.float32
@@ -263,7 +273,7 @@ def decode_topk_from_logits(
         # Batch-invariant selection, or no ragged CUDA top-k: mask each row
         # to its causal window first.
         row_invariant_topk(logits, row_lengths, local_topk_offsets, topk)
-        if ordered:
+        if slot_order == "sorted":
             # Sort logical positions before translating through recycled pages.
             # Masked columns have offsets >= length and sort to the tail.
             local_topk_offsets = local_topk_offsets.sort(dim=-1).values

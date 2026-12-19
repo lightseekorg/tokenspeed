@@ -72,7 +72,7 @@ def scheduled_decode(fresh_registry):
 
     for name, priority in (("primary", 12), ("secondary", 8), ("no_schedule", 4)):
 
-        def schedule(*, seq_lens_2d, out, page_size, marker=priority):
+        def schedule(*, seq_lens_2d, out, config, marker=priority):
             if out is None:
                 out = torch.empty((len(seq_lens_2d), 2), dtype=torch.int32)
             out[:, 0] = marker

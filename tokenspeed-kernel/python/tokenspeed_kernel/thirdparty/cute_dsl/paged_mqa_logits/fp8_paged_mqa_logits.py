@@ -93,7 +93,7 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import BFloat16, Float16, Int32
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm, vector
+from cutlass._mlir.dialects import llvm, nvvm, vector
 from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
@@ -933,6 +933,9 @@ class FP8MQALogitsKernel:
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
         start_q = mScheduleMeta[(sm_idx, 0)]
+        # The end sentinel assigns this CTA no tiles.
+        if start_q == batch_size:
+            nvvm.exit()
         start_kv_half = mScheduleMeta[(sm_idx, 1)]
         end_q_idx = mScheduleMeta[(sm_idx + 1, 0)]
         end_kv_half = mScheduleMeta[(sm_idx + 1, 1)]
@@ -1258,13 +1261,7 @@ class FP8MQALogitsKernel:
         # load latency for shorter register lifetimes and re-solves to that
         # optimum no matter the IR order; getting the sink from source needs
         # a scheduling barrier (cfence) or a latency-aware cost model fix.
-        # Clamp to avoid OOB when start_q == batch_size (zero-work CTA
-        # sentinel). Zero-work CTAs get a stale current_num_kv, never used
-        # because has_work will be False.
-        start_q_clamped = min(start_q, batch_size - 1)
-        current_num_kv = (
-            mContextLens[start_q_clamped] + self.block_kv - 1
-        ) // self.block_kv
+        current_num_kv = (mContextLens[start_q] + self.block_kv - 1) // self.block_kv
 
         # ===== SCHEDULER STATE: sunk into each warp-role branch =====
         # Each warp role derives its own scheduler-state copy (end_kv_idx,
@@ -1303,7 +1300,6 @@ class FP8MQALogitsKernel:
             cached_blks = [cutlass.Int32(0) for _ in range(NUM_BLOCKS_PER_MMA)]
             kv_blk_ptr = cutlass.Int32(32)  # force prefetch on first use
 
-            # An idle CTA starts at the end sentinel and has no Q consumer.
             if has_work:
                 q_pipeline.producer_acquire(q_prod_state)
                 q_bar = q_pipeline.producer_get_barrier(q_prod_state)

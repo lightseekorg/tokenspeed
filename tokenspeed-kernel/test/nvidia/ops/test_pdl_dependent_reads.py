@@ -1379,6 +1379,7 @@ def _case_dsa_trtllm_cutedsl_schedule():
                 num_sms=num_sms,
                 num_atoms=1,
                 next_n_atom=6,
+                skip_scoring_up_to=0,
                 enable_pdl=True,
                 arch=arch,
             ),
@@ -1420,7 +1421,13 @@ def _case_dsa_trtllm_cutedsl_fp4_mqa_logits():
     arch = f"sm_{ts_platform.current_platform().arch_version.major}{ts_platform.current_platform().arch_version.minor}a"
     num_sms = ts_platform.current_platform().sm_count
     sched = paged_mqa.compute_paged_mqa_schedule(
-        sl, num_sms=num_sms, num_atoms=1, next_n_atom=q_len, enable_pdl=True, arch=arch
+        sl,
+        num_sms=num_sms,
+        num_atoms=1,
+        next_n_atom=q_len,
+        skip_scoring_up_to=0,
+        enable_pdl=True,
+        arch=arch,
     )
 
     def run(q_codes):
@@ -1477,7 +1484,13 @@ def _case_dsa_trtllm_cutedsl_fp8_mqa_logits():
     arch = f"sm_{ts_platform.current_platform().arch_version.major}{ts_platform.current_platform().arch_version.minor}a"
     num_sms = ts_platform.current_platform().sm_count
     sched = paged_mqa.compute_paged_mqa_schedule(
-        sl, num_sms=num_sms, num_atoms=1, next_n_atom=q_len, enable_pdl=True, arch=arch
+        sl,
+        num_sms=num_sms,
+        num_atoms=1,
+        next_n_atom=q_len,
+        skip_scoring_up_to=0,
+        enable_pdl=True,
+        arch=arch,
     )
 
     def run(q_fp8):

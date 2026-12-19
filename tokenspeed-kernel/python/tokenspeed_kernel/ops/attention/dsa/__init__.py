@@ -3052,6 +3052,7 @@ def _decode_schedule(
     spec: KernelSpec,
     seq_lens_2d: torch.Tensor,
     *,
+    config: DSADecodeTopKConfig,
     traits: dict,
     out: torch.Tensor | None,
     platform: PlatformInfo | None,
@@ -3092,7 +3093,7 @@ def _decode_schedule(
     ):
         schedule = kernel(
             seq_lens_2d=seq_lens_2d,
-            page_size=page_size,
+            config=config,
             out=out,
         )
     if schedule is None or (out is not None and schedule is not out):
@@ -3165,6 +3166,7 @@ def dsa_plan(
     schedule = _decode_schedule(
         spec,
         seq_lens_2d,
+        config=config,
         traits=traits,
         out=previous,
         platform=platform,

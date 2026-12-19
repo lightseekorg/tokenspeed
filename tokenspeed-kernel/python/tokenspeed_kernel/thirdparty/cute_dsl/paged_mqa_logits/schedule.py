@@ -33,6 +33,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
+from cutlass._mlir.dialects import nvvm
 from cutlass.utils.smem_allocator import SmemAllocator
 
 SPLIT_KV = 256
@@ -68,10 +69,16 @@ class DynamicPagedMQALogitsScheduleKernel:
         batch_size: cutlass.Int32,
         num_atoms: cutlass.Int32,
         next_n_atom: cutlass.Int32,
+        skip_scoring_up_to: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
-            context_lens, schedule_meta, batch_size, num_atoms, next_n_atom
+            context_lens,
+            schedule_meta,
+            batch_size,
+            num_atoms,
+            next_n_atom,
+            skip_scoring_up_to,
         ).launch(
             grid=(1, 1, 1),
             block=(32, 1, 1),
@@ -80,7 +87,7 @@ class DynamicPagedMQALogitsScheduleKernel:
         )
 
     @cute.jit
-    def _splits(self, context_lens, atom, num_atoms, next_n_atom):
+    def _atom_work(self, context_lens, atom, num_atoms, next_n_atom):
         seq = atom // num_atoms
         remaining = num_atoms - 1 - atom % num_atoms
         length = context_lens[seq] - remaining * next_n_atom
@@ -88,7 +95,7 @@ class DynamicPagedMQALogitsScheduleKernel:
         splits = cutlass.Int32(0)
         if length > 0:
             splits = (length - 1) // self.split_kv + 1
-        return splits
+        return splits, length
 
     @cute.kernel
     def kernel(
@@ -98,6 +105,7 @@ class DynamicPagedMQALogitsScheduleKernel:
         batch_size: cutlass.Int32,
         num_atoms: cutlass.Int32,
         next_n_atom: cutlass.Int32,
+        skip_scoring_up_to: cutlass.Int32,
     ):
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
@@ -116,6 +124,7 @@ class DynamicPagedMQALogitsScheduleKernel:
         span = cutlass.max(1, (total_atoms + _PREFIX_ENTRIES - 1) // _PREFIX_ENTRIES)
         groups = (total_atoms + span - 1) // span
         sum_carry = cutlass.Int64(0)
+        max_length = cutlass.Int32(0)
         base = cutlass.Int32(0)
         while base < groups:
             group = base + lane_idx
@@ -123,7 +132,11 @@ class DynamicPagedMQALogitsScheduleKernel:
             end = cutlass.min(atom + span, total_atoms)
             x = cutlass.Int64(0)
             while atom < end:
-                x = x + self._splits(context_lens, atom, num_atoms, next_n_atom)
+                splits, length = self._atom_work(
+                    context_lens, atom, num_atoms, next_n_atom
+                )
+                max_length = cutlass.max(max_length, length)
+                x = x + splits
                 atom = atom + 1
             for i in cutlass.range_constexpr(5):
                 offset = 1 << i
@@ -136,6 +149,14 @@ class DynamicPagedMQALogitsScheduleKernel:
             prefix_sum[group] = x
             sum_carry = cute.arch.shuffle_sync(x, 31)
             base = base + 32
+
+        # The last query sees the longest prefix in each verify group.
+        # Write every boundary, including the final one, on graph replay.
+        if cute.arch.vote_all_sync(max_length <= skip_scoring_up_to):
+            for sm in cutlass.range(lane_idx, num_sms + 1, 32, unroll=1):
+                schedule_meta[sm, 0] = total_atoms
+                schedule_meta[sm, 1] = cutlass.Int32(0)
+            nvvm.exit()
 
         # The upper-bound searches read prefix entries written by other lanes.
         cute.arch.sync_warp()
@@ -172,7 +193,7 @@ class DynamicPagedMQALogitsScheduleKernel:
                 if span > 1:
                     end = cutlass.min(atom + span, total_atoms)
                     while atom < end:
-                        splits = self._splits(
+                        splits, _ = self._atom_work(
                             context_lens, atom, num_atoms, next_n_atom
                         )
                         if offset < splits:
@@ -209,6 +230,7 @@ def compile_paged_mqa_schedule(
         cutlass.Int32(1),
         cutlass.Int32(1),
         cutlass.Int32(1),
+        cutlass.Int32(0),
         fake_stream,
         options=f"--gpu-arch {arch} --enable-tvm-ffi",
     )
@@ -220,11 +242,16 @@ def compute_paged_mqa_schedule(
     num_sms: int,
     num_atoms: int,
     next_n_atom: int,
+    skip_scoring_up_to: int,
     enable_pdl: bool,
     arch: str,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute or refresh ``[num_sms + 1, 2]`` int32 CTA schedule metadata."""
+    """Refresh CTA boundaries in a ``[num_sms + 1, 2]`` int32 buffer.
+
+    If all requests fit ``skip_scoring_up_to``, every CTA starts at the end.
+    Pass zero when selection requires scores even for short requests.
+    """
     batch_size = int(seq_lens.shape[0])
     if out is None:
         out = torch.empty((num_sms + 1, 2), dtype=torch.int32, device=seq_lens.device)
@@ -240,5 +267,5 @@ def compute_paged_mqa_schedule(
             f"got {tuple(out.shape)} {out.dtype} {out.device}"
         )
     fn = compile_paged_mqa_schedule(SPLIT_KV, int(num_sms), bool(enable_pdl), arch)
-    fn(seq_lens, out, batch_size, int(num_atoms), int(next_n_atom))
+    fn(seq_lens, out, batch_size, int(num_atoms), int(next_n_atom), skip_scoring_up_to)
     return out

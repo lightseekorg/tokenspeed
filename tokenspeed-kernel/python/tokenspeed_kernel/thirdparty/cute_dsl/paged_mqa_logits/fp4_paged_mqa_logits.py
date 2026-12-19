@@ -37,7 +37,7 @@ from cutlass import (
     cute,
     pipeline,
 )
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL, dsl_user_op
@@ -930,9 +930,14 @@ class K31FP4MQALogitsKernel:
             cute.arch.griddepcontrol_wait()
 
         start_q = mScheduleMeta[(sm_idx, 0)]
+        # The end sentinel assigns this CTA no tiles.
+        if start_q == batch_size:
+            nvvm.exit()
         start_kv_half = mScheduleMeta[(sm_idx, 1)]
         end_q_idx = mScheduleMeta[(sm_idx + 1, 0)]
         end_kv_half = mScheduleMeta[(sm_idx + 1, 1)]
+        # Keep the bounded index after the early exit. Removing the clamp
+        # slows the wide MXFP4 verify kernel on SM103.
         start_q_clamped = cutlass.max(Int32(0), min(start_q, batch_size - 1))
         current_num_kv = self._num_kv(start_q_clamped, mContextLens)
 

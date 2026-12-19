@@ -13,6 +13,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     INDEX_CANDIDATE_SCORES_OUT_FEATURE,
     INDEX_K_WORKSPACE_ROWS_FEATURE,
     MXFP4_INDEX_QUERY_FORMAT,
+    DSADecodeTopKConfig,
     DSAIndexCandidatePages,
     ScheduledIndexCandidates,
 )
@@ -556,12 +557,12 @@ if _HAS_DEEP_GEMM:
     )
     def deep_gemm_dsa_plan(
         *,
-        page_size: int,
+        config: DSADecodeTopKConfig,
         seq_lens_2d: torch.Tensor,
         out: object | None = None,
     ) -> torch.Tensor:
         return _deep_gemm_paged_mqa_plan(
-            page_size=page_size,
+            page_size=config.page_size,
             seq_lens_2d=seq_lens_2d,
             out=out,
             operation="DSA paged top-k",

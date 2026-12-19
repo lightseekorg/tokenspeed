@@ -156,6 +156,7 @@ def test_schedule_matches_flattened_splits(num_atoms: int, next_n_atom: int) -> 
             num_sms=sms,
             num_atoms=num_atoms,
             next_n_atom=next_n_atom,
+            skip_scoring_up_to=0,
             enable_pdl=platform.pdl_enabled(),
             arch=arch,
             out=schedule,
@@ -185,6 +186,7 @@ def test_large_schedule_replays_with_empty_rows_and_int64_work() -> None:
         num_sms=sms,
         num_atoms=1,
         next_n_atom=6,
+        skip_scoring_up_to=2048,
         enable_pdl=platform.pdl_enabled(),
         arch=trtllm_cutedsl._trtllm_arch_tag(),
     )
@@ -193,16 +195,24 @@ def test_large_schedule_replays_with_empty_rows_and_int64_work() -> None:
     with assert_no_cute_compile(), torch.cuda.graph(graph):
         refreshed = paged_mqa.compute_paged_mqa_schedule(lengths, out=out, **kwargs)
     assert refreshed is out
-    for length in (1 << 26, 0, 200000):
+    for length in (1 << 26, 0, 2048, 2049, 200000):
         lengths.fill_(length)
         graph.replay()
         splits = (length + paged_mqa.SPLIT_KV - 1) // paged_mqa.SPLIT_KV
+        if length <= 2048:
+            splits = 0
         quota, extra = divmod(count * splits, sms)
         expected = [
             list(divmod(i * quota + min(i, extra), splits)) if splits else [count, 0]
             for i in range(sms + 1)
         ]
         assert out.tolist() == expected
+
+    # A single long request on a later lane must reactivate scoring.
+    lengths.zero_()
+    lengths[-1] = 2049
+    graph.replay()
+    assert out[0].tolist() == [count - 1, 0]
 
 
 @pytest.mark.parametrize("fmt", ["fp8_scaled", "mxfp4"])
@@ -234,6 +244,7 @@ def test_large_kvp_batch_keeps_the_trtllm_scorer(fmt):
         index_k_format=fmt,
     )
     assert plan.kernel_plan.spec.solution == "trtllm_cutedsl"
+    assert plan.schedule[0].tolist() == [0, 0]
     assert plan.schedule[-1].tolist() == [count, 0]
 
 
@@ -265,6 +276,7 @@ def test_paged_logits_reuse_stages_across_queries(
         num_sms=sms,
         num_atoms=1,
         next_n_atom=width,
+        skip_scoring_up_to=0,
         enable_pdl=platform.pdl_enabled(),
         arch=arch,
     )
@@ -382,25 +394,35 @@ def test_default_decode_plan_and_scorer_across_widths(fmt: str, heads: int) -> N
                 assert plan.shape == (lengths.numel(), width)
 
 
-@pytest.mark.parametrize("width,pages,topk", [(6, 3, 512), (8, 32, 2048)])
-def test_mxfp4_short_decode_maps_all_visible_keys(width, pages, topk):
-    lengths = torch.tensor([0, 3, 67, pages * _PAGE], dtype=torch.int32, device="cuda")
+@pytest.mark.parametrize("fmt", ["mxfp4", "fp8_scaled"])
+@pytest.mark.parametrize(
+    "width,pages,topk", [(6, 3, 512), (8, 32, 2048), (1, 4096, 2048), (6, 4096, 2048)]
+)
+def test_short_decode_maps_all_visible_keys(fmt, width, pages, topk):
+    end = min(pages * _PAGE, topk)
+    logits_dtype = torch.float32 if pages * _PAGE > topk else torch.bfloat16
+    lengths = torch.tensor([0, 3, 67, end], dtype=torch.int32, device="cuda")
     rows = lengths.numel() * width
-    plane = torch.zeros((pages * _PAGE, 68), dtype=torch.uint8, device="cuda")
+    row_bytes = 68 if fmt == "mxfp4" else 132
+    plane = torch.zeros((pages * _PAGE, row_bytes), dtype=torch.uint8, device="cuda")
     table = torch.arange(pages, dtype=torch.int32, device="cuda").flip(0)
     table = table.expand(lengths.numel(), -1).contiguous()
-    q, scales, _ = _mxfp4_query(rows, 32)
+    if fmt == "mxfp4":
+        q, scales, _ = _mxfp4_query(rows, 32)
+    else:
+        q = torch.randn(rows, 32, _DIM, device="cuda", dtype=torch.bfloat16)
+        scales = None
     ends = lengths[:, None].expand(-1, width).contiguous()
     decode_config = dsa_ops.DSADecodeTopKConfig(
         index_heads=32,
         head_dim=_DIM,
         page_size=_PAGE,
         topk=topk,
-        index_k_format="mxfp4",
+        index_k_format=fmt,
         index_k_layout="packed",
-        logits_dtype=torch.bfloat16,
+        logits_dtype=logits_dtype,
         q_dtype=q.dtype,
-        weights_dtype=torch.bfloat16,
+        weights_dtype=logits_dtype,
         batch_invariant=False,
         slot_order="selection",
         forced_initial_local=False,
@@ -409,11 +431,13 @@ def test_mxfp4_short_decode_maps_all_visible_keys(width, pages, topk):
     plan = dsa_ops.dsa_plan(
         config=decode_config, seq_lens_2d=ends, solution="trtllm_cutedsl"
     )
+    # Every CTA starts at the end sentinel, even with a large page table.
+    assert (plan.schedule[:, 0] == lengths.numel()).all()
     out = torch.empty((rows, topk + 1), device="cuda", dtype=torch.int32)[:, :topk]
     lens_out = torch.empty(rows, device="cuda", dtype=torch.int32)
     slots, counts = dsa_ops.dsa_decode_topk(
         q,
-        torch.ones(rows, 32, dtype=torch.bfloat16, device="cuda"),
+        torch.ones(rows, 32, dtype=logits_dtype, device="cuda"),
         lengths,
         table,
         softmax_scale=_SCALE,
@@ -442,7 +466,9 @@ def test_mxfp4_decode_topk_matches_reference_and_deep_gemm(
     torch.manual_seed(100 + heads + q_len)
     # Mix zero (padded graph row), short (< q_len), non-page-aligned, non-256-aligned.
     seq_lens = torch.tensor(
-        [0, 1, 3, 63, 64, 129, 777, 2500, 4100], device="cuda", dtype=torch.int32
+        [0, 1, 3, 63, 64, 129, 777, 2500, 2048, 2049, 4100],
+        device="cuda",
+        dtype=torch.int32,
     )
     reqs = seq_lens.numel()
     max_seq = int(seq_lens.max().item())
@@ -618,7 +644,9 @@ def test_fp8_decode_topk_matches_deep_gemm(
 ) -> None:
     heads = 32
     torch.manual_seed(200 + heads + q_len)
-    seq_lens = torch.tensor([64, 777, 2500, 4100], device="cuda", dtype=torch.int32)
+    seq_lens = torch.tensor(
+        [64, 777, 2500, 2048, 2049, 4100], device="cuda", dtype=torch.int32
+    )
     reqs = seq_lens.numel()
     npages = (int(seq_lens.max().item()) + _PAGE - 1) // _PAGE
     pool = reqs * npages + 4
@@ -1006,6 +1034,7 @@ def test_int64_offsets_beyond_2_31() -> None:
         num_sms=num_sms,
         num_atoms=1,
         next_n_atom=6,
+        skip_scoring_up_to=0,
         enable_pdl=platform.pdl_enabled(),
         arch=arch,
     )
@@ -1049,6 +1078,7 @@ def test_int64_offsets_beyond_2_31() -> None:
         num_sms=num_sms,
         num_atoms=1,
         next_n_atom=6,
+        skip_scoring_up_to=0,
         enable_pdl=platform.pdl_enabled(),
         arch=arch,
     )
@@ -1111,6 +1141,7 @@ def test_fp8_ue8m0_scale_decoding_matches_raw_fp32() -> None:
         num_sms=num_sms,
         num_atoms=1,
         next_n_atom=q_len,
+        skip_scoring_up_to=0,
         enable_pdl=platform.pdl_enabled(),
         arch=arch,
     )
