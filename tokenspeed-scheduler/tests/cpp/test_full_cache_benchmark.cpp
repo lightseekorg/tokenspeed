@@ -20,6 +20,7 @@
 
 #include "decode_round_benchmark.h"
 #include "full_cache_benchmark.h"
+#include "hit_and_pinned_benchmark.h"
 #include "host_stats_benchmark.h"
 #include "waiting_queue_benchmark.h"
 
@@ -254,6 +255,44 @@ TEST(WaitingQueueBenchmark, ValidatesSyntheticTokenBudgetsWithoutOverflow) {
                                           .mode = WaitingQueueMode::kFullSlots};
     EXPECT_GE(small_decode.MaxNewTokens(),
               WaitingQueueConfig::kMaxAdmissionReserveTokens + WaitingQueueConfig::kPageSize + 5);
+}
+
+TEST(HitAndPinnedBenchmark, ReacquiresMirroredHitsAndRejectsAllPinnedPool) {
+    const HitAndPinnedConfig hit_config{
+        .branches = 8,
+        .pages_per_branch = 4,
+        .query_pages = 4,
+        .mode = HitAndPinnedMode::kHitReacquire,
+    };
+    HitAndPinnedWorkload hit_workload(hit_config);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto sample = hit_workload.RunSample(4);
+        EXPECT_EQ(sample.cached_device_pages, 32);
+        EXPECT_EQ(sample.pinned_device_pages, 0);
+        EXPECT_EQ(sample.cached_host_pages, 32);
+        EXPECT_GT(sample.checksum, 0U);
+        ExpectConsistent(sample.step, 1, "hit_reacquire");
+    }
+
+    const HitAndPinnedConfig pinned_config{
+        .branches = 8,
+        .pages_per_branch = 4,
+        .query_pages = 2,
+        .mode = HitAndPinnedMode::kAllPinnedReject,
+    };
+    HitAndPinnedWorkload pinned_workload(pinned_config);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto sample = pinned_workload.RunSample(4);
+        EXPECT_EQ(sample.cached_device_pages, 32);
+        EXPECT_EQ(sample.pinned_device_pages, 32);
+        EXPECT_EQ(sample.cached_host_pages, 32);
+        EXPECT_GT(sample.checksum, 0U);
+        ExpectConsistent(sample.step, 1, "all_pinned_reject");
+    }
+
+    EXPECT_THROW((HitAndPinnedConfig{0, 4, 4, HitAndPinnedMode::kHitReacquire}.Validate()), std::runtime_error);
+    EXPECT_THROW((HitAndPinnedConfig{4, 4, 5, HitAndPinnedMode::kHitReacquire}.Validate()), std::runtime_error);
+    EXPECT_NO_THROW((HitAndPinnedConfig{4, 4, 5, HitAndPinnedMode::kAllPinnedReject}.Validate()));
 }
 
 }  // namespace

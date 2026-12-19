@@ -216,6 +216,23 @@ queued prompts neither trigger `CacheCoordinator::Admit` nor cause superlinear
 planning cost). `kv_full` leaves open request slots while pinning all remaining
 Device pages so queued prompts hit sustained KV capacity rejection.
 
+## Prefix hit reacquisition and all-pinned rejection
+
+`tokenspeed_scheduler_hit_and_pinned_benchmark` populates a write-back fused
+scheduler with `BRANCHES` disjoint chains of `PAGES_PER_BRANCH` pages mirrored
+on Device and local Host L2. Build target
+`tokenspeed_scheduler_hit_and_pinned_benchmark`; its arguments are
+
+```text
+BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE WARMUPS REPEATS hit_reacquire|all_pinned_reject
+```
+
+`hit_reacquire` frees setup handles and repeatedly probes, admits, and releases
+100% Device prefix hits (exercising Device touch and paired Host recency refresh
+with zero evictions). `all_pinned_reject` keeps every setup handle alive so 100%
+of Device capacity is pinned, then measures steady-state rejected admissions to
+guard O(groups) all-pinned short-circuiting.
+
 ## CI performance guard
 
 `.github/workflows/scheduler-perf-guard.yml` runs on every change to the
@@ -228,8 +245,12 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   waiting-queue workloads; inside `HostStatsWorkload::RunQueryStep` (with an
   inclusive check on `HostCache::NumPinnedHostCachedBlocks`) and
   `HostStatsWorkload::RunMutationStep` (including `HostCache::CacheHostBlock`)
-  for Host L2 summaries and writes; and inside `AgedCacheWorkload::RunAdmitStep`
-  (checking `CacheCoordinator::Admit`) on multi-group packed aged caches.
+  for Host L2 summaries and writes; inside `AgedCacheWorkload::RunAdmitStep`
+  (checking `CacheCoordinator::Admit`) on multi-group packed aged caches; and
+  inside `HitAndPinnedWorkload::RunHitReacquireStep` and
+  `HitAndPinnedWorkload::RunAllPinnedRejectStep` (each collecting the whole
+  step plus an inclusive check on `CacheCoordinator::Admit`) on write-back
+  mirrored caches.
   Each case runs twice with different sample counts and takes the difference,
   which cancels setup. The counts are exact, so a change of more than 2% fails
   the job. Scaling checks also fail it when the candidate breaks them and the
@@ -239,8 +260,11 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   O(1) across 4x more Host L2 entries (and scale at most linearly with cache
   group count), Host write-side mutations must not regress to scanning the Host
   index, queued prompts must not trigger `Admit` or superlinear planning when
-  request slots are full, and multi-group packed eviction in an aged cache must
-  stay bounded as parent count grows 4x.
+  request slots are full, multi-group packed eviction in an aged cache must
+  stay bounded as parent count grows 4x, mirrored prefix-hit reacquisition
+  (both `Admit` and the full probe/admit/release step) must not scale with
+  total cache size, and steady-state all-pinned rejection must not scan pinned
+  entries.
 - `timing` runs the full-size workloads (full cache with and without KV events,
   256 x 128K-token decode, and 64K-entry Host summary queries) in alternating
   base and candidate processes and reports thread-CPU medians. It sees memory
