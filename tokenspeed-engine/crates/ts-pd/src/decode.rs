@@ -1744,12 +1744,21 @@ impl TransferPeer for DecodePeer {
                 // Prefill node's queue and computation, restarted by its
                 // progress reports. After them, and from registration under
                 // early allocation, it waits for this node's own admission,
-                // restarted whenever this rank admits another room.
+                // restarted whenever this rank admits another room. A room
+                // still connecting is not in that queue yet.
                 let admission_since = if awaiting_notice {
                     state.prefill_wait_start(receiver.room, receiver.started)
                 } else {
                     let since = receiver.noticed.unwrap_or(receiver.started);
-                    state.admitted_at.map_or(since, |at| at.max(since))
+                    match state.admitted_at {
+                        Some(at)
+                            if state.rooms.get(receiver.room)
+                                == Some(TransferPoll::Bootstrapped) =>
+                        {
+                            at.max(since)
+                        }
+                        _ => since,
+                    }
                 };
                 let poll = match receiver.concluded {
                     Some(TransferPoll::Success)
