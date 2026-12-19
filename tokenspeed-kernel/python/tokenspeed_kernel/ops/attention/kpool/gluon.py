@@ -34,10 +34,12 @@ from functools import partial
 
 import torch
 from tokenspeed_kernel._triton import gl, gluon, triton
+from tokenspeed_kernel.ops.attention.kpool._triton.score import (
+    _kpool_sort_topk_kernel,
+)
 from tokenspeed_kernel.ops.attention.kpool.triton import (
     _DEFAULT_CHUNK_POOLS,
     _empty_result,
-    _kpool_sort_topk_kernel,
     _select_part_candidates_dense,
     dense_kpool_decode_topk,
     expand_kpool_to_flat_kv,
