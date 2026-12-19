@@ -2032,7 +2032,11 @@ class HostBootstrap:
                 pg_manager=pg_manager,
             )
             reasoning = (
-                reasoning_grammar(server_args.reasoning_parser, tokenizer)
+                reasoning_grammar(
+                    server_args.reasoning_parser,
+                    tokenizer,
+                    chat_template=server_args.chat_template,
+                )
                 if server_args.reasoning_parser
                 else None
             )

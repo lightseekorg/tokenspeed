@@ -77,6 +77,12 @@ from tokenspeed.cli._proc import (
     zmq_handshake_port,
     zmq_socket_dir,
 )
+from tokenspeed.runtime.grammar.reasoning_structural_tag import (
+    extract_tokenizer_default_template,
+    hy4_template_think_markers,
+    hy4_think_markers_from_vocab,
+    resolve_chat_template_text,
+)
 from tokenspeed.runtime.utils.launcher import _ephemeral_port_range, detect_topology
 from tokenspeed.runtime.utils.network import get_free_port, join_host_port
 from tokenspeed.runtime.utils.process import kill_process_tree
@@ -90,6 +96,8 @@ DEFAULT_REASONING_PARSER = "passthrough"
 DEEPSEEK_V41_REASONING_PARSER = "deepseek_v41"
 GLM_REASONING_PARSER = "glm45"
 GLM_TOOL_CALL_PARSER = "glm47_moe"
+HY4_REASONING_PARSER = "hy_v4"
+HY4_TOOL_CALL_PARSER = "hy_v4"
 INKLING_REASONING_PARSER = "inkling"
 INKLING2_REASONING_PARSER = "inkling2"
 INKLING_TOOL_CALL_PARSER = "inkling"
@@ -225,6 +233,7 @@ _SMG_PARSER_NAMES = {
     "glm45": "glm",
     "glm45_moe": "glm4",
     "glm47_moe": "glm",
+    "hy_v4": "hy4",
     "kimi_k25": "kimi_k2",
     "kimik2": "kimi_k2",
     "longcat_xml": "longcat",
@@ -240,6 +249,7 @@ _SMG_PARSER_NAMES = {
 
 def _smg_parser_args(gateway_args: list[str]) -> list[str]:
     """Convert split_argv's canonical flag/value pairs to SMG launch arguments."""
+    hy4_reasoning_format = _resolve_hy4_gateway_reasoning_format(gateway_args)
     result = []
     args = iter(gateway_args)
     for arg in args:
@@ -253,7 +263,13 @@ def _smg_parser_args(gateway_args: list[str]) -> list[str]:
         if arg in ("--reasoning-parser", "--tool-call-parser"):
             name = next(args, None)
             if name is not None:
-                result.append(_SMG_PARSER_NAMES.get(name, name))
+                lowered = name.lower()
+                if arg == "--reasoning-parser" and lowered in {"hy_v4", "hy4"}:
+                    result.append(hy4_reasoning_format)
+                elif lowered == "hy4":
+                    result.append("hy4")
+                else:
+                    result.append(_SMG_PARSER_NAMES.get(lowered, name))
     return result
 
 
@@ -481,6 +497,27 @@ def _gateway_args_with_engine_identity(
     return result
 
 
+_HY4_TOOL_OPEN_RE = re.compile(r"<tool_calls(:[^\s>]+)?>")
+_HY4_HYTK_RE = re.compile(r"\{%-?\s*set\s+HYTK\s*=\s*(['\"])([^'\"]*)\1\s*-?%\}")
+
+
+def _resolve_tokenizer_dir(tokenizer: str | None) -> str | None:
+    if not tokenizer:
+        return None
+    if os.path.isdir(tokenizer):
+        return tokenizer
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        for filename in ("tokenizer_config.json", "tokenizer.json"):
+            cached = try_to_load_from_cache(tokenizer, filename)
+            if isinstance(cached, str):
+                return os.path.dirname(cached)
+    except Exception:  # noqa: BLE001 - missing package, invalid repo id
+        return None
+    return None
+
+
 def _declares_response_template(tokenizer: str | None) -> bool:
     """Whether ``tokenizer``'s ``tokenizer_config.json`` sets ``response_template``.
 
@@ -491,23 +528,911 @@ def _declares_response_template(tokenizer: str | None) -> bool:
     (``run_smg_from_args`` prewarms the cache first); any miss counts as no
     template.
     """
-    if not tokenizer:
-        return False
-    tokenizer_dir = tokenizer
-    if not os.path.isdir(tokenizer_dir):
-        try:
-            from huggingface_hub import try_to_load_from_cache
-
-            cached = try_to_load_from_cache(tokenizer, "tokenizer_config.json")
-        except Exception:  # noqa: BLE001 - missing package, invalid repo id
-            return False
-        if not isinstance(cached, str):
-            return False
-        tokenizer_dir = os.path.dirname(cached)
-    if not os.path.isfile(os.path.join(tokenizer_dir, "tokenizer.json")):
+    tokenizer_dir = _resolve_tokenizer_dir(tokenizer)
+    if tokenizer_dir is None or not os.path.isfile(
+        os.path.join(tokenizer_dir, "tokenizer.json")
+    ):
         return False
     config = _load_model_config(tokenizer_dir, "tokenizer_config.json")
     return isinstance(config.get("response_template"), dict)
+
+
+def _hy4_template_tool_suffix(template: str) -> str | None:
+    suffixes = {m.group(1) or "" for m in _HY4_TOOL_OPEN_RE.finditer(template)}
+    if len(suffixes) == 1:
+        return next(iter(suffixes))
+    hytk_values = {m.group(2) for m in _HY4_HYTK_RE.finditer(template)}
+    if len(hytk_values) == 1:
+        return next(iter(hytk_values))
+    return None
+
+
+_DEFAULT_THINKING_OFF_STRINGS = (
+    "set thinking = false",
+    "set thinking=false",
+    "set enable_thinking = false",
+    "set enable_thinking=false",
+)
+_DEFAULT_THINKING_OFF_COMPACT = (
+    "setenable_thinking=enable_thinking|default(false)",
+    "setthinking=thinking|default(false)",
+)
+_GENERATION_TAG_RE = re.compile(r"\{%[+-]?\s*(?:end)?generation\s*[+-]?%\}")
+_THINK_LITERAL_RE = re.compile(r"</?think>")
+
+
+def _jinja_code(env, tpl: str) -> str:
+    """Blank non-code Jinja tokens to equal UTF-8 byte widths of ASCII spaces."""
+    try:
+        parts: list[str] = []
+        for _lineno, token_type, value in env.lex(tpl):
+            if (
+                token_type in ("data", "string", "whitespace")
+                or token_type.startswith("comment")
+                or token_type.startswith("raw")
+            ):
+                parts.append(" " * len(value.encode("utf-8")))
+            else:
+                parts.append(value)
+        return "".join(parts)
+    except Exception:  # noqa: BLE001 - fall back to raw template on lex error
+        return tpl
+
+
+def _has_default_thinking_off_literal(code: str) -> bool:
+    if any(s in code for s in _DEFAULT_THINKING_OFF_STRINGS):
+        return True
+    compact = re.sub(r"\s+", "", code)
+    return any(s in compact for s in _DEFAULT_THINKING_OFF_COMPACT)
+
+
+def _mentions_thinking_variable(code: str) -> bool:
+    needle = "thinking"
+    start = 0
+    while (idx := code.find(needle, start)) != -1:
+        start = idx + len(needle)
+        before = code[:idx]
+        if before and (before[-1].isalnum() or before[-1] == "_"):
+            continue
+        after = code[start:]
+        if (
+            after.startswith(" is ")
+            or after.startswith(" ==")
+            or (before.endswith(("if ", "set ")) and after.startswith(" "))
+        ):
+            return True
+    return False
+
+
+def _extract_config_chat_templates(config: dict) -> tuple[str | None, str | None]:
+    """Extract ``(default_template, tool_use_template)`` from ``tokenizer_config.json``.
+
+    Matches SMG's on-disk ``ConfigChatTemplates::read``: only a non-empty string
+    or named list entries ``"default"`` and ``"tool_use"`` are recognized; any
+    other list entry name or dictionary object counts as no config template.
+    """
+    cfg_tpl = config.get("chat_template")
+    if isinstance(cfg_tpl, str) and cfg_tpl:
+        return cfg_tpl, None
+    if isinstance(cfg_tpl, list):
+        default_tpl: str | None = None
+        tool_use_tpl: str | None = None
+        for entry in cfg_tpl:
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("template"), str)
+                and entry["template"]
+            ):
+                name = entry.get("name")
+                if name == "default":
+                    default_tpl = entry["template"]
+                elif name == "tool_use":
+                    tool_use_tpl = entry["template"]
+        return default_tpl, tool_use_tpl
+    return None, None
+
+
+def _raise_jinja_template_exception(message: str = "") -> str:
+    raise RuntimeError(message)
+
+
+def _passthrough_jinja_filter(value, *_args, **_kwargs):
+    return value
+
+
+def _expr_references_add_gen_prompt(node) -> bool:
+    """Match SMG 1.18's ``expr_references_var(expr, 'add_generation_prompt')``."""
+    import jinja2.nodes
+
+    if isinstance(node, jinja2.nodes.Name):
+        return node.name == "add_generation_prompt"
+    if isinstance(node, jinja2.nodes.UnaryExpr):
+        return _expr_references_add_gen_prompt(node.node)
+    if isinstance(node, jinja2.nodes.BinExpr):
+        return _expr_references_add_gen_prompt(
+            node.left
+        ) or _expr_references_add_gen_prompt(node.right)
+    if isinstance(node, jinja2.nodes.Concat):
+        return any(_expr_references_add_gen_prompt(child) for child in node.nodes)
+    if isinstance(node, jinja2.nodes.Compare):
+        return _expr_references_add_gen_prompt(node.expr) or any(
+            _expr_references_add_gen_prompt(op.expr) for op in node.ops
+        )
+    if isinstance(node, jinja2.nodes.Test):
+        return _expr_references_add_gen_prompt(node.node)
+    return False
+
+
+def _generation_prompt_truth(node) -> bool | None:
+    """Match SMG 1.18's ``generation_prompt_truth(expr)``."""
+    import jinja2.nodes
+
+    if isinstance(node, jinja2.nodes.Name) and node.name == "add_generation_prompt":
+        return True
+    if isinstance(node, jinja2.nodes.Not):
+        inner = _generation_prompt_truth(node.node)
+        return (not inner) if inner is not None else None
+    if isinstance(node, jinja2.nodes.Test):
+        inner = _generation_prompt_truth(node.node)
+        if inner is not None:
+            if node.name == "defined":
+                return True
+            if node.name in ("undefined", "none"):
+                return False
+            if node.name == "true":
+                return inner
+            if node.name == "false":
+                return not inner
+        return None
+    if isinstance(node, jinja2.nodes.Compare) and len(node.ops) == 1:
+        op = node.ops[0]
+        if op.op in ("eq", "ne"):
+            sub_expr = None
+            bool_val: bool | None = None
+            if isinstance(op.expr, jinja2.nodes.Const) and isinstance(
+                op.expr.value, bool
+            ):
+                sub_expr = node.expr
+                bool_val = op.expr.value
+            elif isinstance(node.expr, jinja2.nodes.Const) and isinstance(
+                node.expr.value, bool
+            ):
+                sub_expr = op.expr
+                bool_val = node.expr.value
+            if sub_expr is not None and bool_val is not None:
+                inner = _generation_prompt_truth(sub_expr)
+                if inner is not None:
+                    same = (op.op == "eq" and bool_val) or (
+                        op.op == "ne" and not bool_val
+                    )
+                    return inner if same else (not inner)
+        return None
+    if isinstance(node, jinja2.nodes.And):
+        left = _generation_prompt_truth(node.left)
+        right = _generation_prompt_truth(node.right)
+        if left is False or right is False:
+            return False
+        if left is True and right is True:
+            return True
+        return None
+    if isinstance(node, jinja2.nodes.Or):
+        left = _generation_prompt_truth(node.left)
+        right = _generation_prompt_truth(node.right)
+        if left is True or right is True:
+            return True
+        if left is False and right is False:
+            return False
+        return None
+    return None
+
+
+def _if_branches(stmt):
+    """Normalize Jinja2's flat ``elif_`` list into minijinja's ``(test, true_body, false_body)``."""
+    import jinja2.nodes
+
+    if stmt.elif_:
+        first_elif = stmt.elif_[0]
+        nested = jinja2.nodes.If(
+            first_elif.test,
+            first_elif.body,
+            stmt.elif_[1:],
+            stmt.else_,
+        )
+        return stmt.test, stmt.body, [nested]
+    return stmt.test, stmt.body, list(stmt.else_)
+
+
+def _detect_ast_prefill_think(ast) -> tuple[bool, bool]:
+    """Match SMG 1.18's ``ThinkDetector::walk_stmt`` for literal ``<think>`` / ``</think>``."""
+    import jinja2.nodes
+
+    def _stmt_literals(stmt) -> list[str]:
+        if isinstance(stmt, jinja2.nodes.TemplateData):
+            return [stmt.data]
+        if isinstance(stmt, jinja2.nodes.Output):
+            out: list[str] = []
+            for expr in stmt.nodes:
+                if isinstance(expr, jinja2.nodes.TemplateData):
+                    out.append(expr.data)
+                elif isinstance(expr, jinja2.nodes.Const) and isinstance(
+                    expr.value, str
+                ):
+                    out.append(expr.value)
+            return out
+        return []
+
+    def _subtree_has_think(stmts) -> bool:
+        for stmt in stmts:
+            for text in _stmt_literals(stmt):
+                if "<think>" in text:
+                    return True
+            if isinstance(stmt, jinja2.nodes.If):
+                _, true_body, false_body = _if_branches(stmt)
+                if _subtree_has_think(true_body) or _subtree_has_think(false_body):
+                    return True
+        return False
+
+    def _think_block_open_after(stmts, is_open: bool) -> bool:
+        cur = is_open
+        for stmt in stmts:
+            for text in _stmt_literals(stmt):
+                for match in _THINK_LITERAL_RE.finditer(text):
+                    cur = match.group(0) == "<think>"
+            if isinstance(stmt, jinja2.nodes.If):
+                _, true_body, false_body = _if_branches(stmt)
+                cur = _think_block_open_after(
+                    true_body, cur
+                ) or _think_block_open_after(false_body, cur)
+        return cur
+
+    think_in_prefill = False
+    prefill_opens_think_block = False
+
+    def _walk_stmts(stmts) -> None:
+        nonlocal think_in_prefill, prefill_opens_think_block
+        for stmt in stmts:
+            if isinstance(stmt, jinja2.nodes.For):
+                _walk_stmts(stmt.body)
+            elif isinstance(stmt, jinja2.nodes.If):
+                test, true_body, false_body = _if_branches(stmt)
+                if _expr_references_add_gen_prompt(test):
+                    if _subtree_has_think(true_body):
+                        think_in_prefill = True
+                    truth = _generation_prompt_truth(test)
+                    if truth is True:
+                        prefill_opens_think_block = _think_block_open_after(
+                            true_body, prefill_opens_think_block
+                        )
+                    elif truth is False:
+                        prefill_opens_think_block = _think_block_open_after(
+                            false_body, prefill_opens_think_block
+                        )
+                    else:
+                        prefill_opens_think_block = _think_block_open_after(
+                            true_body, prefill_opens_think_block
+                        ) or _think_block_open_after(
+                            false_body, prefill_opens_think_block
+                        )
+                _walk_stmts(true_body)
+                _walk_stmts(false_body)
+
+    _walk_stmts(ast.body)
+    return think_in_prefill, prefill_opens_think_block
+
+
+def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
+    import jinja2.meta
+    import jinja2.nodes
+
+    cleaned_tpl = _GENERATION_TAG_RE.sub("", tpl)
+    ast = env.parse(cleaned_tpl)
+    for filter_node in ast.find_all(jinja2.nodes.Filter):
+        if filter_node.name not in env.filters:
+            env.filters[filter_node.name] = _passthrough_jinja_filter
+    _ = jinja2.meta.find_undeclared_variables(ast)
+    compiled = env.from_string(ast)
+
+    probe_msgs = [{"role": "user", "content": "Hello"}]
+    base_ctx = {"bos_token": "", "eos_token": ""}
+
+    def _render_probe(**extra) -> str | None:
+        try:
+            return compiled.render(messages=probe_msgs, **base_ctx, **extra)
+        except Exception:  # noqa: BLE001 - probe fallback
+            return None
+
+    code_tpl = _jinja_code(env, cleaned_tpl)
+    has_boolean_switch = (
+        "enable_thinking" in cleaned_tpl or _mentions_thinking_variable(code_tpl)
+    )
+    boolean_text_default = (
+        not _has_default_thinking_off_literal(cleaned_tpl)
+        if has_boolean_switch
+        else True
+    )
+
+    text_key: str | None = None
+    text_default: bool = True
+    if (
+        "think_begin_token" in cleaned_tpl
+        and "no_think" in cleaned_tpl
+        and "reasoning_effort" in cleaned_tpl
+    ):
+        text_key = "reasoning_effort"
+        text_default = True
+    elif (
+        "thinking_mode ==" in cleaned_tpl
+        or "if thinking_mode" in cleaned_tpl
+        or "thinking_mode is defined" in cleaned_tpl
+    ):
+        text_key = "thinking_mode"
+        text_default = False
+    elif "enable_thinking" in cleaned_tpl:
+        text_key = "enable_thinking"
+        text_default = boolean_text_default
+    elif _mentions_thinking_variable(code_tpl):
+        text_key = "thinking"
+        text_default = boolean_text_default
+
+    thinking_key: str | None = None
+    enable_thinking_alias = False
+    thinking_mode_words = False
+    toggle_default: bool | None = None
+
+    if text_key == "reasoning_effort":
+        thinking_key = "reasoning_effort"
+        out_def = _render_probe(add_generation_prompt=True)
+        out_on = _render_probe(add_generation_prompt=True, reasoning_effort="high")
+        out_off = _render_probe(add_generation_prompt=True, reasoning_effort="no_think")
+        if (
+            out_def is not None
+            and out_on is not None
+            and out_off is not None
+            and out_on != out_off
+        ):
+            if out_def == out_off:
+                toggle_default = False
+            elif out_def == out_on:
+                toggle_default = True
+        if toggle_default is None:
+            toggle_default = text_default
+    elif text_key is not None:
+        kept_thinking_mode = False
+        if text_key == "thinking_mode":
+            tm_on = _render_probe(add_generation_prompt=True, thinking_mode="enabled")
+            tm_off = _render_probe(add_generation_prompt=True, thinking_mode="disabled")
+            if tm_on is not None and tm_off is not None and tm_on != tm_off:
+                kept_thinking_mode = True
+                thinking_key = "thinking_mode"
+                thinking_mode_words = False
+                out_def = _render_probe(add_generation_prompt=True)
+                toggle_default = (out_def == tm_on) if out_def is not None else False
+
+        if not kept_thinking_mode:
+            et_on = _render_probe(add_generation_prompt=True, enable_thinking=True)
+            et_off = _render_probe(add_generation_prompt=True, enable_thinking=False)
+            et_works = et_on is not None and et_off is not None and et_on != et_off
+
+            th_on = _render_probe(add_generation_prompt=True, thinking=True)
+            th_off = _render_probe(add_generation_prompt=True, thinking=False)
+            th_works = th_on is not None and th_off is not None and th_on != th_off
+
+            check_mode_words = False
+            if et_works and th_works:
+                th_true_et_false = _render_probe(
+                    add_generation_prompt=True, thinking=True, enable_thinking=False
+                )
+                th_false_et_true = _render_probe(
+                    add_generation_prompt=True, thinking=False, enable_thinking=True
+                )
+                if th_true_et_false == th_on and th_false_et_true == th_off:
+                    thinking_key = "thinking"
+                    enable_thinking_alias = True
+                    check_mode_words = True
+                elif th_true_et_false == et_off and th_false_et_true == et_on:
+                    thinking_key = "enable_thinking"
+                    enable_thinking_alias = False
+                    check_mode_words = True
+                else:
+                    thinking_key = text_key
+                    enable_thinking_alias = False
+                    check_mode_words = False
+            elif et_works:
+                thinking_key = "enable_thinking"
+                check_mode_words = True
+            elif th_works:
+                thinking_key = "thinking"
+                check_mode_words = True
+            else:
+                thinking_key = text_key
+
+            if thinking_key in ("enable_thinking", "thinking"):
+                k_on, k_off = (
+                    (et_on, et_off)
+                    if thinking_key == "enable_thinking"
+                    else (th_on, th_off)
+                )
+                if (
+                    check_mode_words
+                    and k_on is not None
+                    and k_off is not None
+                    and k_on != k_off
+                ):
+                    ov_off = _render_probe(
+                        add_generation_prompt=True,
+                        **{thinking_key: True, "thinking_mode": "chat"},
+                    )
+                    ov_on = _render_probe(
+                        add_generation_prompt=True,
+                        **{thinking_key: False, "thinking_mode": "thinking"},
+                    )
+                    thinking_mode_words = (ov_off == k_off) and (ov_on == k_on)
+
+                out_def = _render_probe(add_generation_prompt=True)
+                if (
+                    out_def is not None
+                    and k_on is not None
+                    and k_off is not None
+                    and k_on != k_off
+                ):
+                    if out_def == k_off:
+                        toggle_default = False
+                    elif out_def == k_on:
+                        toggle_default = True
+                if toggle_default is None:
+                    toggle_default = boolean_text_default
+            else:
+                thinking_mode_words = False
+                toggle_default = False
+
+    think_in_prefill, prefill_opens_think_block = _detect_ast_prefill_think(ast)
+
+    def _history_tool_messages(args_val) -> list[dict]:
+        return [
+            {"role": "user", "content": "probe"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "probe", "arguments": args_val},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_0",
+                "content": "probe",
+            },
+        ]
+
+    raw_tool_call_arguments = False
+    try:
+        compiled.render(
+            messages=_history_tool_messages({"probe": 1}),
+            add_generation_prompt=False,
+            **base_ctx,
+        )
+    except Exception:  # noqa: BLE001 - check whether raw JSON string is required
+        with contextlib.suppress(Exception):
+            compiled.render(
+                messages=_history_tool_messages('{"probe": 1}'),
+                add_generation_prompt=False,
+                **base_ctx,
+            )
+            raw_tool_call_arguments = True
+
+    thinking_state = (
+        thinking_key,
+        enable_thinking_alias,
+        thinking_mode_words,
+        toggle_default,
+        think_in_prefill,
+        prefill_opens_think_block,
+    )
+    return thinking_state, raw_tool_call_arguments
+
+
+def _smg_retains_legacy_processor_template(
+    tokenizer_template: str,
+    legacy_json_template: str,
+    *,
+    tool_use_template: str | None = None,
+) -> bool:
+    """Return whether SMG retains ``chat_template.json`` for tool-free requests."""
+    try:
+        import jinja2.sandbox
+    except ImportError:
+        return True
+
+    def _new_env():
+        env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+            extensions=["jinja2.ext.loopcontrols"]
+        )
+        env.globals["raise_exception"] = _raise_jinja_template_exception
+        return env
+
+    try:
+        legacy_thinking, legacy_raw_args = _smg_template_prep_state(
+            _new_env(), legacy_json_template
+        )
+    except Exception:  # noqa: BLE001 - SMG drops uncompilable legacy templates
+        return False
+
+    try:
+        tok_thinking, tok_raw_args = _smg_template_prep_state(
+            _new_env(), tokenizer_template
+        )
+        if tool_use_template is not None and tool_use_template != tokenizer_template:
+            _, expected_raw_args = _smg_template_prep_state(
+                _new_env(), tool_use_template
+            )
+        else:
+            expected_raw_args = tok_raw_args
+    except Exception:  # noqa: BLE001 - keep conflict check if primary analysis fails
+        return True
+
+    return legacy_thinking == tok_thinking and legacy_raw_args == expected_raw_args
+
+
+@dataclasses.dataclass(frozen=True)
+class _CheckpointTemplateInfo:
+    vocab: set[str]
+    single_tokens: set[str]
+    default_template: str | None
+    tool_use_template: str | None
+    processor_template: str | None
+    engine_template: str | None
+
+
+def _load_checkpoint_vocab_and_templates(
+    tokenizer_dir: str,
+    *,
+    inspect_templates: bool = True,
+) -> _CheckpointTemplateInfo:
+    vocab: set[str] = set()
+    token_to_id: dict[str, int] = {}
+    id_to_token: dict[int, str] = {}
+    next_synth_id = 1_000_000
+
+    tok_json_path = Path(tokenizer_dir) / "tokenizer.json"
+    fast_tok = None
+    if tok_json_path.is_file():
+        with contextlib.suppress(Exception):
+            from tokenizers import Tokenizer
+
+            fast_tok = Tokenizer.from_file(str(tok_json_path))
+        try:
+            tok_json = json.loads(tok_json_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            tok_json = None
+        if isinstance(tok_json, dict):
+            model_vocab = (tok_json.get("model") or {}).get("vocab")
+            if isinstance(model_vocab, dict):
+                for k, v in model_vocab.items():
+                    if isinstance(k, str):
+                        vocab.add(k)
+                        if isinstance(v, int):
+                            token_to_id[k] = v
+                            id_to_token[v] = k
+            elif isinstance(model_vocab, list):
+                for idx, entry in enumerate(model_vocab):
+                    if isinstance(entry, list) and entry and isinstance(entry[0], str):
+                        tok_str = entry[0]
+                        vocab.add(tok_str)
+                        token_to_id[tok_str] = idx
+                        id_to_token[idx] = tok_str
+            for item in tok_json.get("added_tokens") or ():
+                if isinstance(item, dict) and isinstance(item.get("content"), str):
+                    tok_str = item["content"]
+                    vocab.add(tok_str)
+                    tid = item.get("id")
+                    if not isinstance(tid, int):
+                        tid = next_synth_id
+                        next_synth_id += 1
+                    token_to_id[tok_str] = tid
+                    id_to_token[tid] = tok_str
+
+    tok_cfg = _load_model_config(tokenizer_dir, "tokenizer_config.json")
+    added_decoder = tok_cfg.get("added_tokens_decoder")
+    decoder_tokens: set[str] = set()
+    if isinstance(added_decoder, dict):
+        for raw_id, item in added_decoder.items():
+            if isinstance(item, dict) and isinstance(item.get("content"), str):
+                tok_str = item["content"]
+                vocab.add(tok_str)
+                decoder_tokens.add(tok_str)
+                try:
+                    tid = int(raw_id)
+                except (TypeError, ValueError):
+                    tid = next_synth_id
+                    next_synth_id += 1
+                token_to_id.setdefault(tok_str, tid)
+                id_to_token.setdefault(tid, tok_str)
+
+    if fast_tok is not None:
+        single_tokens = {
+            tok_str
+            for tok_str in vocab
+            if (
+                (tid := fast_tok.token_to_id(tok_str)) is not None
+                and fast_tok.id_to_token(tid) == tok_str
+            )
+            or (
+                tok_str in decoder_tokens
+                and (dtid := token_to_id.get(tok_str)) is not None
+                and id_to_token.get(dtid) == tok_str
+            )
+        }
+    else:
+        single_tokens = {
+            tok_str
+            for tok_str, tid in token_to_id.items()
+            if id_to_token.get(tid) == tok_str
+        }
+
+    if not inspect_templates:
+        return _CheckpointTemplateInfo(
+            vocab=vocab,
+            single_tokens=single_tokens,
+            default_template=None,
+            tool_use_template=None,
+            processor_template=None,
+            engine_template=None,
+        )
+
+    # Match SMG's tokenizer template precedence:
+    # 1. chat_template.jinja
+    # 2. tokenizer_config.json["chat_template"] (recognizing only string or
+    #    named "default" / "tool_use" list entries)
+    # 3. chat_template.json
+    default_template: str | None = None
+    tool_use_template: str | None = None
+    jinja_content: str | None = None
+    jinja_path = Path(tokenizer_dir) / "chat_template.jinja"
+    json_tpl_path = Path(tokenizer_dir) / "chat_template.json"
+    if jinja_path.is_file():
+        with contextlib.suppress(OSError):
+            content = jinja_path.read_text(encoding="utf-8")
+            if content:
+                jinja_content = content
+                default_template = content
+    if not default_template and not tool_use_template:
+        default_template, tool_use_template = _extract_config_chat_templates(tok_cfg)
+
+    legacy_json_template: str | None = None
+    if json_tpl_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            legacy_json_template = resolve_chat_template_text(str(json_tpl_path))
+
+    primary_template = default_template or tool_use_template
+    if primary_template is None and legacy_json_template:
+        default_template = legacy_json_template
+        primary_template = legacy_json_template
+
+    # Track the template AutoTokenizer loads on the engine when no explicit
+    # --chat-template is passed: chat_template.jinja, else tokenizer_config.json's
+    # chat_template (if present at all). AutoTokenizer never reads chat_template.json.
+    raw_cfg_tpl = tok_cfg.get("chat_template")
+    if jinja_content is not None:
+        engine_template = jinja_content
+    elif raw_cfg_tpl:
+        engine_template = extract_tokenizer_default_template(raw_cfg_tpl)
+    else:
+        engine_template = None
+
+    # SMG only discovers chat_template.json as a legacy processor template for
+    # tool-free requests, and drops it if it fails to compile or disagrees with
+    # the primary tokenizer template on thinking preparation (or with tool_use on
+    # raw tool-call argument formatting when tool_use is configured).
+    processor_template: str | None = None
+    if (
+        legacy_json_template
+        and primary_template
+        and legacy_json_template != primary_template
+        and _smg_retains_legacy_processor_template(
+            primary_template,
+            legacy_json_template,
+            tool_use_template=tool_use_template,
+        )
+    ):
+        processor_template = legacy_json_template
+
+    return _CheckpointTemplateInfo(
+        vocab=vocab,
+        single_tokens=single_tokens,
+        default_template=default_template,
+        tool_use_template=tool_use_template,
+        processor_template=processor_template,
+        engine_template=engine_template,
+    )
+
+
+def _markers_for_hy4_template(
+    vocab: set[str],
+    template: str | None,
+    *,
+    is_override: bool = False,
+    default_template: str | None = None,
+) -> tuple[tuple[str, str] | None, str | None]:
+    think_markers: tuple[str, str] | None = None
+    if is_override:
+        if vocab:
+            think_markers = hy4_think_markers_from_vocab(
+                vocab,
+                override_template=template,
+                default_template=default_template,
+            )
+        elif template is not None:
+            think_markers = hy4_template_think_markers(template)
+    elif vocab:
+        think_markers = hy4_think_markers_from_vocab(vocab, default_template=template)
+    elif template is not None:
+        think_markers = hy4_template_think_markers(template)
+
+    tool_suffix = _hy4_template_tool_suffix(template) if template is not None else None
+    if tool_suffix is None and vocab:
+        if "<tool_calls:opensource>" in vocab or "<tool_call:opensource>" in vocab:
+            tool_suffix = ":opensource"
+        elif "<tool_calls>" in vocab:
+            tool_suffix = ""
+    return think_markers, tool_suffix
+
+
+def _hy4_format_for_markers(
+    think_markers: tuple[str, str] | None,
+    tool_suffix: str | None,
+    *,
+    uses_hy4_reasoning: bool,
+    uses_hy4_tool: bool,
+    raw_tool: str,
+) -> str:
+    opensource_think = ("<think:opensource>", "</think:opensource>")
+    if uses_hy4_tool:
+        if (
+            uses_hy4_reasoning
+            and think_markers is not None
+            and think_markers != opensource_think
+        ) or (tool_suffix is not None and tool_suffix != ":opensource"):
+            raise ServeConfigError(
+                "bundled SMG 'hy4' format recognizes only '<think:opensource>' / "
+                "'</think:opensource>' and ':opensource' tool markers, which does "
+                f"not match resolved markers (reasoning={think_markers!r}, "
+                f"tool_suffix={tool_suffix!r}); use a ':opensource' chat template, "
+                "or pass '--tool-call-parser qwen3' when serving bare <think> "
+                "output without HY4 tool markers"
+            )
+        return "hy4"
+
+    if think_markers is None or think_markers == opensource_think:
+        return "hy4"
+    if think_markers == ("<think>", "</think>"):
+        mapped_tool = _SMG_PARSER_NAMES.get(raw_tool, raw_tool) if raw_tool else ""
+        if mapped_tool == "qwen3":
+            return "qwen3"
+        raise ServeConfigError(
+            "resolved bare '<think>' / '</think>' HY4 reasoning markers require "
+            "'--tool-call-parser qwen3' so the bundled SMG gateway selects the "
+            f"qwen3 format table (got --tool-call-parser={raw_tool or None!r})"
+        )
+    raise ServeConfigError(
+        f"bundled SMG gateway has no format matching HY4 reasoning markers {think_markers!r}"
+    )
+
+
+def _resolve_hy4_gateway_reasoning_format(gateway_args: list[str]) -> str:
+    raw_reasoning = (_get_from_args(gateway_args, "--reasoning-parser") or "").lower()
+    raw_tool = (_get_from_args(gateway_args, "--tool-call-parser") or "").lower()
+    uses_hy4_reasoning = raw_reasoning in {"hy_v4", "hy4"}
+    uses_hy4_tool = raw_tool in {"hy_v4", "hy4"}
+    if not uses_hy4_reasoning and not uses_hy4_tool:
+        return "hy4"
+
+    chat_template = _get_from_args(gateway_args, "--chat-template")
+    override_text: str | None = None
+    if chat_template is not None:
+        try:
+            override_text = resolve_chat_template_text(chat_template)
+        except (OSError, ValueError) as exc:
+            raise ServeConfigError(str(exc)) from exc
+
+    tokenizer_dir = _resolve_tokenizer_dir(_template_tokenizer(gateway_args))
+    info = (
+        _load_checkpoint_vocab_and_templates(
+            tokenizer_dir,
+            inspect_templates=override_text is None,
+        )
+        if tokenizer_dir is not None
+        else _CheckpointTemplateInfo(
+            vocab=set(),
+            single_tokens=set(),
+            default_template=None,
+            tool_use_template=None,
+            processor_template=None,
+            engine_template=None,
+        )
+    )
+
+    if override_text is not None:
+        think_markers, tool_suffix = _markers_for_hy4_template(
+            info.vocab,
+            override_text,
+            is_override=True,
+        )
+        if (
+            uses_hy4_reasoning
+            and info.single_tokens
+            and think_markers is not None
+            and (
+                think_markers[0] not in info.single_tokens
+                or think_markers[1] not in info.single_tokens
+            )
+        ):
+            raise ServeConfigError(
+                f"HY4 --chat-template override resolved reasoning markers {think_markers!r} "
+                "that do not round-trip to single token IDs in the checkpoint vocabulary"
+            )
+        return _hy4_format_for_markers(
+            think_markers,
+            tool_suffix,
+            uses_hy4_reasoning=uses_hy4_reasoning,
+            uses_hy4_tool=uses_hy4_tool,
+            raw_tool=raw_tool,
+        )
+
+    primary_template = info.default_template or info.tool_use_template
+    no_tools_template = (
+        info.processor_template
+        if info.processor_template is not None
+        else primary_template
+    )
+    with_tools_template = (
+        info.tool_use_template
+        if info.tool_use_template is not None
+        else primary_template
+    )
+    no_tools_think, _ = _markers_for_hy4_template(info.vocab, no_tools_template)
+    tools_think, tool_suffix = _markers_for_hy4_template(
+        info.vocab, with_tools_template
+    )
+    engine_think, _ = _markers_for_hy4_template(info.vocab, info.engine_template)
+    if uses_hy4_reasoning and no_tools_think != tools_think:
+        raise ServeConfigError(
+            "checkpoint chat templates for tool-free and tool-enabled requests "
+            f"resolve conflicting HY4 reasoning markers ({no_tools_think!r} vs "
+            f"{tools_think!r}); pass an explicit compatible '--chat-template' "
+            "override to select a single format"
+        )
+    if uses_hy4_reasoning and engine_think != tools_think:
+        raise ServeConfigError(
+            "checkpoint default chat template resolves HY4 reasoning markers "
+            f"{engine_think!r} on the engine while the gateway's active "
+            f"templates resolve {tools_think!r}; pass an explicit compatible "
+            "'--chat-template' override to keep engine and gateway aligned"
+        )
+    if (
+        uses_hy4_reasoning
+        and info.single_tokens
+        and tools_think is not None
+        and (
+            tools_think[0] not in info.single_tokens
+            or tools_think[1] not in info.single_tokens
+        )
+    ):
+        raise ServeConfigError(
+            f"HY4 chat template resolved reasoning markers {tools_think!r} "
+            "that do not round-trip to single token IDs in the checkpoint vocabulary"
+        )
+
+    return _hy4_format_for_markers(
+        tools_think,
+        tool_suffix,
+        uses_hy4_reasoning=uses_hy4_reasoning,
+        uses_hy4_tool=uses_hy4_tool,
+        raw_tool=raw_tool,
+    )
 
 
 def _is_deepseek_v41_model(model_id: str | None) -> bool:
@@ -582,6 +1507,31 @@ def _is_kimi_k3_model(model_id: str | None) -> bool:
             "KimiK3ForConditionalGenerationNextN",
         }
         for arch in architectures
+    )
+
+
+def _is_hy4_model(model_id: str | None) -> bool:
+    if not model_id:
+        return False
+    config = _load_model_config(model_id)
+    if config:
+        architectures = config.get("architectures") or []
+        return config.get("model_type") in {
+            "hy_v4",
+            "hy_v4_flash",
+            "hy_v4_flash_text",
+        } or any(
+            arch
+            in {
+                "HYV4ForCausalLM",
+                "HYV4FlashForConditionalGeneration",
+                "HYV4FlashForCausalLM",
+            }
+            for arch in architectures
+        )
+    basename = os.path.basename(model_id.rstrip("/"))
+    return bool(
+        re.search(r"(?<![a-z0-9])hy[-_]?v?4(?:[-_]|$)", basename, re.IGNORECASE)
     )
 
 
@@ -744,6 +1694,46 @@ def _args_with_default_model_parsers(
             gateway_result.extend(["--reasoning-parser", KIMI_K3_REASONING_PARSER])
         if "--tool-call-parser" not in gateway_result:
             gateway_result.extend(["--tool-call-parser", KIMI_K3_TOOL_CALL_PARSER])
+
+    elif _is_hy4_model(model_id):
+        explicit_reasoning = (
+            _get_from_args(gateway_result, "--reasoning-parser")
+            or _get_from_args(engine_result, "--reasoning-parser")
+            or ""
+        ).lower()
+        explicit_tool = (
+            _get_from_args(gateway_result, "--tool-call-parser") or ""
+        ).lower()
+        if (
+            "--reasoning-parser" not in engine_result
+            and "--reasoning-parser" not in gateway_result
+            and explicit_tool != "hf"
+        ):
+            engine_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
+            gateway_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
+        # Preserve one-sided Symphony overrides: injecting a HY4 tool parser
+        # would override ``--reasoning-parser passthrough``/``plain`` or break ``hf``.
+        if "--tool-call-parser" not in gateway_result and explicit_reasoning not in {
+            "passthrough",
+            "plain",
+            "hf",
+        }:
+            gateway_result.extend(["--tool-call-parser", HY4_TOOL_CALL_PARSER])
+        if "--grammar-backend" not in engine_result and not _args_select_tree_drafting(
+            engine_result
+        ):
+            engine_result.extend(["--grammar-backend", "xgrammar"])
+
+    effective_reasoning = (
+        _get_from_args(engine_result, "--reasoning-parser") or ""
+    ).lower()
+    chat_template = _get_from_args(gateway_result, "--chat-template")
+    if (
+        chat_template is not None
+        and effective_reasoning in {"hy_v4", "hy4"}
+        and "--chat-template" not in engine_result
+    ):
+        engine_result.extend(["--chat-template", chat_template])
 
     return engine_result, gateway_result
 
