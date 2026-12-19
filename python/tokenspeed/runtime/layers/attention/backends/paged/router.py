@@ -863,7 +863,6 @@ class CacheGroupRouter(AttentionBackend):
         padded batches (``0 <= actual_bs <= bs``). Returns ``None`` if any leaf
         requires a custom fallback refresh.
         """
-        del for_graph_replay
         if (
             num_extends != 0
             or forward_mode.is_extend_or_mixed()
@@ -948,6 +947,10 @@ class CacheGroupRouter(AttentionBackend):
                 num_extends=num_extends,
                 tls_gid=tls_gid,
             )
+            if not for_graph_replay or actual_bs == 0:
+                for leaf in self.leaves.values():
+                    if getattr(leaf, "_clip_unbacked_draft_pages", False):
+                        leaf.fill_block_decode_seq_lens(bs, seq_lens)
 
         return {
             "table_entries": table_entries,

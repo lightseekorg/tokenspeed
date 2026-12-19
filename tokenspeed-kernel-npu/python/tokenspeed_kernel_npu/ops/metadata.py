@@ -111,12 +111,12 @@ def mega_interstep_decode_prep(
     total_tokens: int,
     max_bs: int,
     max_num_tokens: int,
-    padding_slot: int = 0,
-    execution_slot_padding: int = 0,
-    state_write_padding_slot: int = 0,
-    col0_max_id: int = 0,
-    tail_max_id: int = 0,
-    fill_input_lengths: bool = True,
+    padding_slot: int,
+    execution_slot_padding: int,
+    state_write_padding_slot: int,
+    fill_input_lengths: bool,
+    col0_max_id: int | None = None,
+    tail_max_id: int | None = None,
     history_padded_bs: int = 0,
     history_width: int = 1,
     draft_padded_bs: int = 0,
@@ -144,7 +144,7 @@ def mega_interstep_decode_prep(
     kda_writes: torch.Tensor | None = None,
     kda_actual_bs: int = 0,
     kda_pad_page: int = -1,
-    kda_verify: bool = True,
+    kda_verify: bool | None = None,
     tls_seq_lens: torch.Tensor | None = None,
     tls_page_table: torch.Tensor | None = None,
     tls_lengths_out: torch.Tensor | None = None,
@@ -163,6 +163,17 @@ def mega_interstep_decode_prep(
         raise RuntimeError(
             "flash_ops does not provide custom::npu_mega_interstep_decode_prep"
         )
+    has_load = future_input_map is not None and int(uniform_input_length) > 0
+    if has_load and (col0_max_id is None or tail_max_id is None):
+        raise ValueError(
+            "col0_max_id and tail_max_id must be specified explicitly when "
+            "future_input_map is provided with uniform_input_length > 0"
+        )
+    has_kda = kda_reads is not None or kda_writes is not None
+    if has_kda and kda_verify is None:
+        raise ValueError(
+            "kda_verify must be specified explicitly when KDA state outputs are provided"
+        )
     scalar_cfg = [
         int(bs),
         int(padded_bs),
@@ -173,8 +184,8 @@ def mega_interstep_decode_prep(
         int(padding_slot),
         int(execution_slot_padding),
         int(state_write_padding_slot),
-        int(col0_max_id),
-        int(tail_max_id),
+        int(col0_max_id) if col0_max_id is not None else 0,
+        int(tail_max_id) if tail_max_id is not None else 0,
         int(bool(fill_input_lengths)),
         int(history_padded_bs),
         int(history_width),
@@ -184,7 +195,7 @@ def mega_interstep_decode_prep(
         int(kda_qsl_step),
         int(kda_actual_bs),
         int(kda_pad_page),
-        int(bool(kda_verify)),
+        int(bool(kda_verify)) if kda_verify is not None else 0,
         int(tls_bs),
         int(tls_spec_num_tokens),
         int(tls_threshold),
@@ -407,7 +418,7 @@ def mega_decode_tables_and_state(
     kda_writes: torch.Tensor | None = None,
     kda_actual_bs: int = 0,
     kda_pad_page: int = -1,
-    kda_verify: bool = True,
+    kda_verify: bool | None = None,
     tls_seq_lens: torch.Tensor | None = None,
     tls_page_table: torch.Tensor | None = None,
     tls_lengths_out: torch.Tensor | None = None,

@@ -184,7 +184,7 @@ class R2ContractAndUnitTests(unittest.TestCase):
             self.assertIn("scalar_cfg", arg_names)
             self.assertEqual(expected_cpp_args, arg_names)
             # Gate-2 blockers fixed in C++ / AscendC kernel:
-            self.assertIn("tls_exempt_len", adapter_src)
+            self.assertIn("tls_exempt_leaf_len", adapter_src)
             self.assertIn("if (live > 0)", adapter_src)
             self.assertIn("static_assert(sizeof(MegaInterstepDecodePrepSpec)", adapter_src)
 
@@ -288,6 +288,10 @@ class R2ContractAndUnitTests(unittest.TestCase):
                     total_tokens=1,
                     max_bs=1,
                     max_num_tokens=1,
+                    padding_slot=0,
+                    execution_slot_padding=0,
+                    state_write_padding_slot=0,
+                    fill_input_lengths=True,
                 )
 
             fmap = torch.tensor([[10, 99, 250], [5, -3, 12]], dtype=torch.int32)
