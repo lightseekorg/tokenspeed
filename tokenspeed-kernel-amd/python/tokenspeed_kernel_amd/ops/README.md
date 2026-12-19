@@ -3837,6 +3837,17 @@ parameter storage. The loader accepts complete local rows and aligned gate/up
 halves, and rejects partial input-column writes before modification. Runtime
 keeps no duplicate linear weight bank or unpacking step.
 
+For paired gate/up projection, sparse batches of at most 16 tokens visit expert
+tiles before advancing the output columns when active tiles outnumber the
+compute units. The device-side padded route count identifies sparse routing
+and active tile count; the launcher supplies the device's CU count. Underfilled,
+dense, and larger batches advance columns within each expert tile.
+
+The paired gate/up pipeline loads four consecutive K128 activation scales
+and gate/up weight scales at a time for two K256 tiles. It applies each scale
+in the original accumulation order. The two-tile-only and split schedules keep
+loading two scales per K256 tile.
+
 For small, fully local batches, warp-level FP32 arithmetic streams packed
 weights and remaps activation loads. Other supported batches quantize the BF16
 input into E4M3 groups and use public scaled matrix multiplication. Both paths
