@@ -37,7 +37,7 @@ from tokenspeed_kernel.ops.attention.dsa._workspace import (
     current_dsa_prefill_workspaces,
     dsa_prefill_workspaces,
 )
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import current_platform, pdl_enabled, resolve_enable_pdl
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
@@ -2665,6 +2665,8 @@ def dsa_paged_score(
     page_size: int,
     q_len_per_req: int,
     out: torch.Tensor | None = None,
+    *,
+    enable_pdl: bool | None = None,
 ) -> torch.Tensor:
     """Compute FP32 DSA scores in logical token order over paged BF16 keys.
 
@@ -2680,6 +2682,8 @@ def dsa_paged_score(
         q_len_per_req: Consecutive queries per request, 1 for plain decode.
             Query row r uses block_table[r // q_len_per_req].
         out: Optional contiguous FP32 output [tokens, max_seq_len].
+        enable_pdl: Signal dependent launches early. None uses the process
+            default. A dependent kernel must wait before reading the scores.
 
     Returns:
         FP32 scores computed as sum_h(weights[h] * relu(dot(q[h], k))).
@@ -2713,6 +2717,7 @@ def dsa_paged_score(
         page_size=page_size,
         q_len_per_req=q_len_per_req,
         out=out,
+        enable_pdl=resolve_enable_pdl(enable_pdl),
     )
 
 
