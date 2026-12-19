@@ -1,103 +1,118 @@
 # AMD LLM kernels
 
+This document describes the contracts, algorithms, numerical behavior, and
+performance tradeoffs of TokenSpeed's AMD kernels. For package installation
+and an overview of the supported architectures, see the
+[package README](../../../README.md).
+
 ## Kernel conventions
 
 ### Names
 
-Profilers show kernel names after the `def` that `@gluon.jit` decorates,
-so the kernel should carry the `tokenspeed-kernel` registration name verbatim
-(for example, `gluon_mm_mxfp8_gfx950`), and the Python launcher calling the
-kernel should be named `launch_<name>` (for example, `launch_gluon_mm_mxfp8_gfx950`).
-Companion kernels launched only by that op insert a role before the arch suffix
-(such as `gluon_dsv41_selected_attention_reduce_gfx950`,
-`gluon_mha_prefill_sliding_gfx950`).
-Kernels shared by several registered ops keep descriptive names. A `repr=` on
-the jit decorator replaces the compiled symbol that profilers report, so its
-base string must be the kernel's `def` name as well (the constexpr suffix it
-appends is fine).
+Profilers use the name of the function decorated by `@gluon.jit`. Give the JIT
+kernel the same name used for `tokenspeed-kernel` registration, such as
+`gluon_mm_mxfp8_gfx950`, and name its Python launcher `launch_<name>`, such as
+`launch_gluon_mm_mxfp8_gfx950`. A companion kernel launched only by that op
+inserts its role before the architecture suffix, as in
+`gluon_dsv41_selected_attention_reduce_gfx950` or
+`gluon_mha_prefill_sliding_gfx950`. Kernels shared by several registered ops
+keep descriptive names.
+
+A `repr=` argument on the JIT decorator replaces the compiled symbol shown by
+profilers. Its base string must also match the kernel's `def` name; the
+appended constexpr suffix is allowed.
 
 ### Barriers
 
-Do not write `gl.barrier()` for shared-memory (LDS) hazards. The Gluon
-compiler's membar analysis tracks every LDS read, write, atomic, async copy,
-and scratch-backed op (layout conversions, reductions, atomic result
-broadcasts), and inserts a CTA barrier immediately before the first conflicting
-access, including across loop back-edges. It also emits a barrier right after
-every `async_copy.wait_group`/`tdm.async_wait`; a `load_shared_relaxed` skips
-only the barrier against the copy that wait covers, not the write-after-read
-against a later copy refilling its slot. The lowering of a `release`/`acq_rel`
-atomic emits one before it (an `acquire` atomic emits one after it). A manual
-barrier next to any of these is a duplicate `s_barrier`, or worse, it lands
-earlier than the compiler's minimal placement and pins the instruction
-schedule.
+Do not add `gl.barrier()` for shared-memory (LDS) hazards that the compiler
+can see. The Gluon compiler's membar analysis tracks every LDS read, write,
+atomic, async copy, and scratch-backed op, including layout conversions,
+reductions, and atomic result broadcasts. It inserts a CTA barrier immediately
+before the first conflicting access, including across loop back-edges.
+
+The compiler also emits a barrier immediately after every
+`async_copy.wait_group` or `tdm.async_wait`. A `load_shared_relaxed` skips only
+the barrier against the copy covered by that wait, not the write-after-read
+hazard against a later copy that refills its slot. Lowering a `release` or
+`acq_rel` atomic emits a barrier before it; an `acquire` atomic emits one after
+it. A manual barrier next to any of these operations duplicates the `s_barrier`.
+If placed earlier than the compiler's minimal placement, it can also constrain
+the instruction schedule.
 
 Keep an explicit `gl.barrier()` only where the compiler cannot see the hazard:
 
-- Ordering global-memory traffic across threads of one workgroup: init stores
-  followed by an overlapping scatter, all-thread stores or atomics that the
-  workgroup must issue before one thread bumps a `relaxed` counter, or
-  re-reading a global buffer other threads just wrote. Say what the barrier
-  orders in a comment.
+- Ordering global-memory traffic across threads of one workgroup. Examples
+  include initialization stores followed by an overlapping scatter, stores or
+  atomics that all threads must issue before one thread increments a `relaxed`
+  counter, and rereading a global buffer that other threads just wrote. Add a
+  comment that explains what the barrier orders.
 
-Iris push collectives also keep explicit workgroup barriers around their
+Iris push collectives also retain explicit workgroup barriers around their
 cross-rank publication protocol. The VMEM drain and system-scope atomics order
-one subgroup's traffic, but the barriers join all producer subgroups before
-they publish a generation and all consumer subgroups before they read the
-peer inbox. Removing either rendezvous can increase cross-rank
-skew and regress performance even when the generated kernel remains correct.
+one subgroup's traffic, but the barriers synchronize all producer subgroups
+before they publish a generation and all consumer subgroups before they read
+the peer inbox. Removing either rendezvous can increase cross-rank skew and
+regress performance even when the generated kernel remains correct.
 
-### Inline asm
+### Inline assembly
 
-Prefer Gluon ops, then LLVM intrinsics through an extern `.ll` library
-(see `_extern.py`), over inline asm. The compiler inserts the wait states
+Prefer Gluon ops, followed by LLVM intrinsics through an extern `.ll` library
+(see `_extern.py`), over inline assembly. The compiler inserts wait states
 between dependent instructions and protects live registers only for
-instructions it can see. It doesn't look inside an asm block. Use inline asm
-only where neither exists, and follow these rules:
+instructions it can see; it does not inspect an assembly block. Use inline
+assembly only when neither alternative provides the required operation, and
+follow these rules:
 
-- Say why at the site with an `# asm:` comment.
-- Declare every register the template writes: outputs and `~{...}` clobbers,
-  including SCC and VCC.
-- Don't read a value inside its producer's hazard window (an MFMA or
-  transcendental result, or an SGPR that a VALU instruction just wrote). Pass
-  it through a compiler-visible op first.
-- Don't pad with `s_nop`.
+- Explain why it is necessary in an `# asm:` comment at the call site.
+- Declare every register that the template writes, including outputs and
+  `~{...}` clobbers such as SCC and VCC.
+- Do not read a value inside its producer's hazard window, such as an MFMA or
+  transcendental result, or an SGPR that a VALU instruction just wrote. Pass
+  the value through a compiler-visible op first.
+- Do not pad with `s_nop`.
 
 `tokenspeed-kernel/test/amd/gfx950/ops/test_inline_asm_gfx950.py` lists the
 allowed helpers and checks these rules on the compiled kernels.
 
 ### Cache hints (gfx950)
 
-A load's non-temporal (`nt`) bit decides how fast a large stream moves and
-whether it evicts the small data other programs re-read. Both
-`cdna4.CachePolicy(nontemporal=True)` and the legacy `cache=".cg"` /
-`cache_modifier=".cg"` set it (`.cg` adds `sc0`; they measure the same).
-Measured on MI350X (cold 1 GB BF16 stream, whole GPU): register loads,
-direct-to-LDS copies and loads in an MFMA operand layout all stop near
-4.2 TB/s without the hint; with it register and direct-to-LDS loads reach
-5.8-5.9 TB/s (operand-layout loads 5.0) once a CU keeps 24-32 KB in flight.
+A load's non-temporal (`nt`) bit affects large-stream throughput and whether
+the stream evicts smaller data that other programs reread. Both
+`cdna4.CachePolicy(nontemporal=True)` and the legacy `cache=".cg"` or
+`cache_modifier=".cg"` set it. The `.cg` form adds `sc0`; measured performance
+is the same.
 
-- Data a launch reads once (weights, recurrent states, the scale words
-  that stream with a weight, single-use logits or values) loads with `nt`.
-  Without it the stream also evicts the activations every column tile
-  re-reads: the GDN verify ran 2x slower at 64 requests, the MoE decode
-  stages 1.15-1.2x, the decode GEMM up to 1.6x.
-- Data several programs re-read (activations, a small weight that several
-  row tiles read from L2) keeps the default policy: `nt` on a 0.3-1 MB
-  shared-expert weight read by 4-8 row tiles was 5-20% slower.
-- Stores gain nothing from `nt` in a streaming copy (4.6 vs 4.8 TB/s plain),
-  and `scope=` coherence bits (`sc1`, `sc0 sc1`) make loads no faster.
+Measurements on MI350X used a cold 1 GB BF16 stream across the whole GPU.
+Without the hint, register loads, direct-to-LDS copies, and loads in an MFMA
+operand layout all plateau near 4.2 TB/s. With the hint, register and
+direct-to-LDS loads reach 5.8–5.9 TB/s, and operand-layout loads reach
+5.0 TB/s, once a CU keeps 24–32 KB in flight.
+
+- Use `nt` for data that a launch reads once, such as weights, recurrent
+  states, scale words streamed with a weight, and single-use logits or values.
+  Without the hint, the stream can also evict activations that every column
+  tile rereads. In measured workloads, omitting it made GDN verify 2x slower
+  at 64 requests, MoE decode stages 1.15–1.2x slower, and decode GEMM up to
+  1.6x slower.
+- Keep the default policy for data that several programs reread, such as
+  activations or a small weight that several row tiles read from L2. Applying
+  `nt` to a 0.3–1 MB shared-expert weight read by 4–8 row tiles was 5–20%
+  slower.
+- Stores gain nothing from `nt` in a streaming copy: 4.6 TB/s with the hint
+  versus 4.8 TB/s without it. The `scope=` coherence bits (`sc1` and
+  `sc0 sc1`) do not make loads faster.
 
 ## GEMM
 
 ### gfx950 BF16 projections with FP32 output
 
-`gfx950/gemm/fp16/fp32_output.py` covers measured `[N,K]` pairs `[8,4608]`,
-`[384,4608]`, `[3792,4608]`, `[3808,4608]` and `[4608,1536]`, and the
-Inkling2 projections of half that width (`[2152,2304]`, `[2168,2304]`,
-`[128,2304]`, `[2304,768]`, K slices by analogy, not timed yet) with the
-QKV rows a looped layer's separate K or V source projects (`[256,2304]`,
-`[264,2304]` with a full layer's taps, on the QKV split), and returns
-genuine FP32 output.
+`gfx950/gemm/fp16/fp32_output.py` returns FP32 output for the measured `[N,K]`
+pairs `[8,4608]`, `[384,4608]`, `[3792,4608]`, `[3808,4608]`, and
+`[4608,1536]`. It also covers the half-width Inkling2 projections
+`[2152,2304]`, `[2168,2304]`, `[128,2304]`, and `[2304,768]`; these K-slice
+variants use the same design but have not been benchmarked. QKV support covers
+the rows that a looped layer projects from a separate K or V source:
+`[256,2304]`, plus `[264,2304]` with a full layer's taps on the QKV split.
 The narrow path widens BF16 products exactly and uses a fixed row-local tree.
 The wide path reuses the existing MFMA/LDS kernel with fixed 16x64x64 tiles.
 The QKV shapes (a local layer's, and a full layer's with its projected
@@ -485,9 +500,10 @@ the router's split-K GEMM and an independent BF16 decode GEMM
 
 - Router operands as for the router GEMV; `mm_a` `[M, K']` and `mm_b`
   `[N', K']` contiguous BF16, `mm_out` an `[M, N']` BF16 destination.
-- `N` a multiple of 16, `K` a multiple of 512, a measured four-wave decode
-  GEMM config for `(M, N', K')`, and `1 <= M <= 16`, or a larger `M` at which
-  the router's standalone plan takes the shared launch's router tile.
+- `N` is a multiple of 16 and `K` is a multiple of 512. The decode GEMM needs
+  a measured four-wave config for `(M, N', K')`. Either `1 <= M <= 16`, or a
+  larger `M` at which the router's standalone plan takes the shared launch's
+  router tile.
 - `mm_out` is bitwise `gemm.mm(mm_a, mm_b)`. The router always runs the
   16 x 16 split-K-by-8 tile, so its logits equal the standalone router's
   wherever that plan takes the same tile, and differ from it in the last bits
@@ -1132,8 +1148,8 @@ up-projection add3 shapes.
 
 - The operation computes `A @ B.T` from contiguous BF16 matrices shaped
   `[M, K]` and `[N, K]`, with `1 <= M <= 64`, `K` divisible by 128, and `N`
-  divisible by 16; from 17 rows `N` must be at most 8192. A and B must share
-  one CUDA device.
+  divisible by 16; from 17 rows `N` must be at most 8192. A and B must be on
+  the same GPU.
 - Output is BF16. A caller-owned output must be on that device, with a unit
   inner stride and a row stride of at least `N`.
 - The fixed K3 shapes accept any `M` from 1 to 64 with `K = 7168`: KDA QKVFAB
@@ -1511,7 +1527,7 @@ the ReLU and head-weight sums); without them the copy pipeline streams close
 to the HBM rate. A request's lengths, page ids and keys are three dependent
 global round trips before the first page is scored.
 
-### gfx950 standard-cache DSA scoring over a bf16 index-K plane
+### gfx950 standard-cache DSA scoring over a BF16 index-K plane
 
 `gluon_dsa_decode_topk_bf16_gfx950` and `gluon_dsa_prefill_topk_bf16_gfx950`
 in `standard_cache_logits.py` share one multi-row scorer body, then the same
@@ -1519,7 +1535,7 @@ radix top-k as the FP8 standard-cache scorers.
 
 #### Contract
 
-- The plane is a contiguous bf16 `[slots, 128]` matrix with no scales; slot
+- The plane is a contiguous BF16 `[slots, 128]` matrix with no scales; slot
   `page * 64 + row` is its row. Queries are BF16 `[tokens, 32 | 64, 128]`
   without `q_scales`; weights are BF16 or FP32 with a contiguous head axis.
 - The score, request-relative positions (prefill) and global slots (decode), the
@@ -1891,8 +1907,8 @@ inside the core, costs more than either core.
 
 ### DeepSeek V4.1 dense prefill
 
-The gfx950 and gfx1250 packages provide dense-workspace selected prefill
-(`dsv41_dense_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
+The gfx950 and gfx1250 packages provide `dsv41_dense_prefill` for DeepSeek
+V4.1 dense-workspace prefill.
 
 #### Contract
 
@@ -1937,7 +1953,7 @@ traffic (LDS writes plus K and V reads), not HBM or MFMA, bounds it. 64- and
 shape-selected 32- or 64-row tile; it gathers rows the same way and masks
 holes and out-of-range indices from the scores.
 
-Gfx1250 selected prefill also gives each (token, 16-head group) one four-wave
+gfx1250 selected prefill also gives each (token, 16-head group) one four-wave
 workgroup, but each wave owns 32 rows of every 128-row step and runs its own
 online softmax in the transposed form `S^T = K Q^T`, `O^T += V^T P^T`, so the
 softmax and P stay inside the wave. Rows arrive by TDM gather, with each
@@ -2659,7 +2675,7 @@ row attends to its own list of physical KV-cache slots (Qwen3.8 QSA selects
   `(slots, kv_heads, head_dim)` of any size with contiguous, 16-byte aligned
   head rows; `head_dim` and `value_head_dim` in {128, 256}; any GQA group
   (blocks of 16 query heads, or 8 for row pairs).
-- Int32 `selected_slots (tokens, width)`, any column order: slots `<= 0` are
+- int32 `selected_slots (tokens, width)`, any column order: slots `<= 0` are
   ignored (slot 0 may hold NaN), rows without a valid slot return zeros.
   Scalar FP8 `k_scale` / `v_scale`. Consecutive rows that select the same slots
   in the same order, as a request's verify rows do with the indexer's
@@ -2848,7 +2864,7 @@ projection and optional sigmoid gate into its split merge.
 
 - Queries are `(batch, 1, heads, 576)` (512 latent plus 64 RoPE dimensions)
   and the cache is a contiguous `(pages, 64, 1, 576)` of the same dtype: FP16,
-  BF16, FP8 E4M3, or FP8 E5M2. The page table and cache lengths are Int32.
+  BF16, FP8 E4M3, or FP8 E5M2. The page table and cache lengths are int32.
   `logit_cap` is unsupported, and the projected-value variant is FP8 only.
 - The output is BF16 `(batch, 1, heads, 512)`, with an optional log-sum-exp
   in natural-log units. The projected-value variant writes BF16
@@ -2903,8 +2919,8 @@ requests of up to four queries.
   128 heads, and a contiguous last dimension. The cache is a contiguous
   `(pages, 64, 1, 576)` of the same dtype: FP16, BF16, FP8 E4M3, or FP8 E5M2.
   `logit_cap` is unsupported.
-- The page table is Int32 `(requests, pages)` with a unit inner stride, one
-  row per request. Cache lengths are a contiguous Int32 `(requests,)`, at
+- The page table is int32 `(requests, pages)` with a unit inner stride, one
+  row per request. Cache lengths are a contiguous int32 `(requests,)`, at
   least `queries` each, and include every query of the block: query `j` sees
   `cache_seqlens - queries + j + 1` tokens.
 - The output is BF16 `(requests, queries, heads, 512)`, with an optional FP32
@@ -3586,7 +3602,7 @@ prepare kernel with `max-ilp`.
 Each physical checkpoint holds a convolution window and a V-major FP32 or BF16
 recurrent base; retained records are stored in the request slot. Each resident
 request slot holds every layer's FP32 correction U, normalized K and
-multiplicative decay, plus one INT32 accepted count H that all its layers
+multiplicative decay, plus one int32 accepted count H that all its layers
 share: the records accepted since the dense base of the request's pages.
 Verify uses the row's physical page indices for dense state, and its record
 slot for the count, the accepted updates it covers and new candidates.
@@ -3595,7 +3611,7 @@ Shared source pages are immutable dense checkpoints. Each active request has a
 private live page.
 
 Each slot also keeps a per-layer pre-convolution ring of `R = T + 3` raw QKV
-rows in `conv_state.dtype`, paired with INT32 `[slots, 2]` `retained_slot_state`
+rows in `conv_state.dtype`, paired with int32 `[slots, 2]` `retained_slot_state`
 `(count, qkv_ring_state)` (`0` when unseeded, else `head + 1`). Seeding fills rows
 `0..2` (`head = 3`); ongoing decode commits never write page `conv_state`. The
 last 3 ring rows materialize into the live page only on request end, retraction
@@ -3713,10 +3729,10 @@ exact `+-1` in BF16.
 ### Argmax
 
 `tokenspeed_kernel.ops.sampling.argmax` returns row-wise indices for `(M, N)`
-logits. The public API selects AMD Gluon kernels automatically on gfx950 and
-gfx1250 when the optional `tokenspeed-kernel-amd` package provides both
-implementations. If either import is unavailable, the public API falls back to
-PyTorch.
+logits. The public API automatically selects the AMD Gluon kernels on gfx950
+and gfx1250 when the optional `tokenspeed-kernel-amd` package provides both
+implementations. If either import is unavailable, the API falls back to
+PyTorch on both architectures.
 
 #### Contract
 
@@ -3978,7 +3994,7 @@ decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
 - BF16 tokens `[M, H]` (unit inner stride), contiguous BF16 weight `[E, H]`,
   `[E]` correction bias; `1 <= M <= 32`, `H % 512 == 0`, `1 <= E <= 512`
   (GLM-5.3 routes 256 experts, GLM-5.3-Flash 288). Returns FP32 weights and
-  INT32 ids `[M, top_k]` ordered by descending choice.
+  int32 ids `[M, top_k]` ordered by descending choice.
 - Logits are FP32 sums rounded to BF16, as the separate GEMM returns them;
   only the FP32 summation order differs from hipBLASLt's. Scores are
   `sigmoid` rounded to BF16, selection is by `score + bias` in FP32 with ties
@@ -4046,7 +4062,7 @@ sort, a softmax and two casts.
 
 - FP16, BF16 or FP32 logits `[tokens, experts]` with a contiguous expert
   dimension, at most 1024 experts and top-k at most 32. Returns FP32 weights
-  and INT32 or INT64 ids `[tokens, topk]`, ordered by descending logit.
+  and int32 or int64 ids `[tokens, topk]`, ordered by descending logit.
 - Ties select the lowest expert id first (`-0.0` ties with `+0.0`), as the
   NVIDIA Triton kernel does; PyTorch leaves the order unspecified.
 - With `renormalize` the weights are a softmax over the selected logits,
@@ -4428,9 +4444,9 @@ weights:
 
 1. **Route** the top-k selections into per-expert row slices, producing ragged
    metadata plus gather and scatter indices.
-2. **Quantize inputs** to E4M3 by the gate/up activation scale, in one pass
-   over the layer input. Multi-token batches the one-launch route covers do
-   this in extra programs of the route launch.
+2. **Quantize inputs** to E4M3 by the gate/up activation scale in one pass
+   over the layer input. For multi-token batches covered by the one-launch
+   route, extra programs in the route launch perform this quantization.
 3. **Gate/up GEMM** gathers routed rows, accumulates in FP32, applies bias and
    the fused activation, then divides by the down GEMM's activation scale and
    casts to E4M3 in the same epilogue. The intermediate therefore never lands
@@ -4640,8 +4656,8 @@ under KVP through `mla_decode_query_rows`.
 - Queries are BF16 or FP8 E4M3 `(requests, queries, heads, 576)` with 1 to 16
   queries and a contiguous last dimension. The cache is a contiguous FP8
   `(pages, 64, 1, 576)`; FP8 queries require an E4M3 cache.
-- The page table is Int32 `(requests, pages)` with a unit inner stride, one
-  row per request. Row lengths are a contiguous Int32 `(requests, queries)`:
+- The page table is int32 `(requests, pages)` with a unit inner stride, one
+  row per request. Row lengths are a contiguous int32 `(requests, queries)`:
   query `j` of request `i` sees the first `row_lengths[i, j]` tokens.
 - The output is BF16 `(requests, queries, heads, 512)`, with an optional FP32
   log-sum-exp `(requests, queries, heads)` in natural-log units. A row with
@@ -4837,13 +4853,13 @@ combination matrix `[..., 4, 4]`. Optional output RMS normalization takes a
 weight vector and its epsilon together.
 
 The kernel flattens and projects the four streams with FP32 accumulation,
-while their squared values provide the residual RMS normalization factor. The
-kernel sums projection partials. Sigmoid transforms produce the pre/post
-coefficients; a stable softmax followed by alternating Sinkhorn row and column
+while their squared values provide the residual RMS normalization factor, and
+then sums the projection partials. Sigmoid transforms produce the pre/post
+coefficients. A stable softmax followed by alternating Sinkhorn row and column
 normalization produces the combination matrix. The pre coefficients mix the
-four residual streams into the layer input, rounded to BF16 before optional
-output RMS normalization. The kernel reuses staged projection weights across
-token rows, and masks the final projection tile for arbitrary token counts.
+four residual streams into the layer input, which is rounded to BF16 before
+optional output RMS normalization. Staged projection weights are reused across
+token rows, and the final projection tile is masked for arbitrary token counts.
 
 #### Decode batches (GLM-5.3-Flash)
 
@@ -5248,10 +5264,11 @@ applies only to queries; keys retain ordinary RMS normalization.
 ## Monokernels
 
 A decode monokernel runs one decoder layer's decode step as one persistent
-launch. The stages of the layer run as tasks on fixed CTAs, and they give
-values to each other through tagged mailbox pairs in a scratch buffer. The
-invariants are in `docs/design/monokernel.md`. The steps to add a model are
-in `tokenspeed_kernel/ops/model/qwen4_exp/monokernel/README.md`.
+launch. The layer's stages run as tasks on fixed CTAs and exchange values
+through tagged mailbox pairs in a scratch buffer. For the invariants, see the
+[monokernel design](../../../../docs/design/monokernel.md). For the ops API and
+steps to add a model, see the
+[Qwen4-Exp monokernel guide](../../../../tokenspeed-kernel/python/tokenspeed_kernel/ops/model/qwen4_exp/monokernel/README.md).
 
 ### gfx950 decode monokernels
 
@@ -5277,10 +5294,11 @@ model directory has a README for its layer kernels.
 
 #### Algorithm
 
-Each CTA walks the stages in plan order and runs its tasks of each stage. A
-stage reads only regions that earlier stages write, so the launch cannot
-deadlock. A task issues its weight loads before it polls its
-inputs. Thus weights stream while earlier stages compute.
+Each CTA walks the stages in plan order and runs its tasks for each stage. A
+stage reads only regions written by earlier stages; because every CTA runs its
+tasks in plan order and all CTAs are resident, the launch cannot deadlock.
+Each task issues its weight loads before polling its inputs, allowing weight
+transfers to overlap earlier computation.
 
 ## gfx950 MXFP8 experts with generalized SwiGLU
 
