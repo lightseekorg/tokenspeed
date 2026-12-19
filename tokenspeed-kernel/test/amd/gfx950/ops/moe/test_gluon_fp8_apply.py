@@ -247,7 +247,33 @@ def test_gluon_block_fp8_decode_matches_torch(
     torch.testing.assert_close(actual.float(), expected, rtol=0.08, atol=0.04)
 
 
-def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16() -> None:
+@pytest.mark.parametrize(
+    ("tokens", "topk", "experts", "block_m"),
+    (
+        (1, 10, 512, 16),
+        (102, 10, 512, 16),
+        (103, 10, 512, 16),
+        (409, 10, 512, 16),
+        (1228, 10, 512, 16),
+        (1229, 10, 512, 64),
+        (767, 8, 256, 16),
+        (768, 8, 256, 64),
+    ),
+)
+def test_gluon_block_fp8_exact_mfma_route_tile(
+    tokens: int, topk: int, experts: int, block_m: int
+) -> None:
+    """The 16-row tile serves up to 24 routed rows per expert, the 64-row
+    tile the rest."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import exact_mfma
+
+    selected = exact_mfma._select_block_fp8_route_block_size(tokens, topk, experts)
+    assert selected == block_m
+
+
+# 40 tokens run the 16-row tile, 64 tokens the 64-row tile.
+@pytest.mark.parametrize("tokens", (40, 64))
+def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16(tokens: int) -> None:
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
         gluon_fp8_block_dequantize,
         gluon_fp8_block_exact_mfma_moe,
@@ -255,7 +281,7 @@ def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16() -> None:
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import gluon_bf16_moe
 
     generator = torch.Generator(device="cuda").manual_seed(17)
-    tokens, hidden, intermediate = 64, 512, 512
+    hidden, intermediate = 512, 512
     experts, topk = 4, 2
     x = torch.randn(
         tokens, hidden, device="cuda", dtype=torch.bfloat16, generator=generator
