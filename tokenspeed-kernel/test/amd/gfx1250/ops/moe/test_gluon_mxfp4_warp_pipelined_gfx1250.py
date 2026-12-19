@@ -652,6 +652,8 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     [
         (Case(1, 32, 2048, 384, 8, "situ", False, False), True, 1, True, False, False),
         (Case(8, 32, 2048, 384, 8, "situ", False, True), False, 2, True, False, False),
+        # Paired down tiles with a repeated expert in the same token.
+        (Case(8, 896, 3584, 384, 16, "situ", False, False), True, 2, True, True, False),
         (Case(16, 16, 2304, 384, 8, "situ", False, True), True, 4, False, False, False),
         (Case(12, 32, 2048, 384, 8, "situ", False, True), True, 2, True, False, True),
     ],

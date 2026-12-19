@@ -1303,11 +1303,16 @@ def _matmul_decode_routes(
     )
     tokens = gl.arange(0, BLOCK_M, gl.SliceLayout(1, MATCH_LAYOUT))
     slots = gl.arange(0, TOPK, gl.SliceLayout(0, MATCH_LAYOUT))
-    token_ids = gl.load(
-        TopkIds + tokens[:, None] * TOPK + slots[None, :],
-        mask=(tokens < T)[:, None],
-        other=-1,
-    )
+    if REUSE_X:
+        # The paired down tiles already read every route to find the first
+        # owner. Keep those masked IDs in registers for the per-token match.
+        token_ids = gl.convert_layout(gl.reshape(ids, [BLOCK_M, TOPK]), MATCH_LAYOUT)
+    else:
+        token_ids = gl.load(
+            TopkIds + tokens[:, None] * TOPK + slots[None, :],
+            mask=(tokens < T)[:, None],
+            other=-1,
+        )
     match = token_ids == expt_id.to(gl.int32)
     first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
     repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
