@@ -57,9 +57,9 @@ time. Timings are **milliseconds per whole batch**, not per request. Setup
 progress goes to stderr.
 
 Report the CPU, compiler, Release build, source revision, affinity, and repeat
-count with the results. When you benchmark millions of real cache entries,
-allocate several GiB of RAM. The reported 200 GiB describes the represented KV
-payload, not the benchmark's resident set size (RSS).
+count with the results. The benchmark needs several GiB of RAM for millions of
+real cache entries. The reported 200 GiB describes the represented KV payload,
+not the benchmark's resident set size (RSS).
 
 ### Understand the full-cache workload
 
@@ -89,17 +89,21 @@ The workload fixes the following geometry and policies:
 
 ### Interpret full-cache measurements
 
-The benchmark runs the following measurements separately against this
-workload:
+The benchmark runs two separate measurement passes against this workload: a
+cache-phase pass (`RunCacheSample`) and a scheduler pass
+(`RunSchedulerSample`). Each pass reports its timings in the following JSON
+output fields:
 
-- `hash`: Hash all prompt pages, matching the scheduler's lazy prompt hashing.
-- `prepare_keys`: Expand candidate hashes into cache-group keys.
-- `prefix_probe`: Run `ProbePromptPrefix` with prepared hashes and keys.
-- `admit_including_eviction`: Run `Admit`, including victim selection,
-  eviction, hit acquisition, and fresh-page allocation.
-- `submit_requests`: Submit the batch to the real scheduler.
-- `next_execution_plan`: Build one real plan, including hashing, probing,
-  admission, and forward-batch construction.
+- Cache-phase pass:
+  - `hash`: prompt-page hashing, matching the scheduler's lazy prompt hashing.
+  - `prepare_keys`: expansion of candidate hashes into cache-group keys.
+  - `prefix_probe`: `ProbePromptPrefix` with prepared hashes and keys.
+  - `admit_including_eviction`: `Admit`, including victim selection, eviction,
+    hit acquisition, and fresh-page allocation.
+- Scheduler pass:
+  - `submit_requests`: batch submission to the real scheduler.
+  - `next_execution_plan`: one real plan build, including hashing, probing,
+    admission, and forward-batch construction.
 
 Phase timings sum each request's call over the batch. `Admit` is one
 transaction, so its timing includes eviction and allocation rather than
@@ -141,18 +145,18 @@ outside the timed region.
 
 ### Accept full-cache performance results
 
-To accept performance results, follow these steps:
+To accept performance results, meet the following requirements:
 
-1. Alternate baseline and candidate processes at least three times per hit
-   rate and mode. Three groups of 34 samples produce 102 samples per revision.
-2. Aggregate raw samples for wall-time and thread-CPU P50/P95. Sum
-   corresponding lifecycle sample rows to compute total API cost; do not sum
-   phase medians.
-3. Record process maximum RSS separately, for example with `/usr/bin/time -v`,
-   and retain the commands, binary hashes, and machine load.
-4. Measure startup with zero warmups separately from the steady-state
-   distribution.
-5. Run `first`, `lifecycle`, and `events` sequentially on the same CPU.
+- Alternate baseline and candidate processes at least three times per hit rate
+  and mode. Three groups of 34 samples produce 102 samples per revision.
+- Run `first`, `lifecycle`, and `events` sequentially on the same CPU.
+- Measure startup with zero warmups separately from the steady-state
+  distribution.
+- Record process maximum RSS separately, for example with `/usr/bin/time -v`,
+  and retain the commands, binary hashes, and machine load.
+- Aggregate raw samples for wall-time and thread-CPU P50/P95. Sum
+  corresponding lifecycle sample rows to compute total API cost; do not sum
+  phase medians.
 
 ### Record lifecycle traces
 
@@ -211,8 +215,9 @@ taskset -c 2 "${full_cache}/tokenspeed_scheduler_aged_cache_benchmark" \
 
 The `tokenspeed_scheduler_decode_rounds_benchmark` target measures the steady
 state of a decode server. Every request in a batch of long-context requests
-decodes in every round and accepts `DECODE_TOKENS` tokens per round, which
-keeps the block tables growing. Build the target as described in
+decodes in every round and accepts `DECODE_TOKENS` tokens per round (the
+verify width), which keeps the block tables growing. Build the target as
+described in
 [Build the full-cache benchmark](#build-the-full-cache-benchmark), but use
 `tokenspeed_scheduler_decode_rounds_benchmark` as the target.
 
@@ -300,15 +305,18 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   Each case runs twice with different sample counts and takes the difference
   to cancel setup. The counts are exact, so a change of more than 2% fails the
   job.
-- Scaling checks fail when the candidate regresses and the base does not,
-  including on a new benchmark's first run. A full-cache admission must not
-  cost more in a 4x larger cache, and a decode round's admission must not cost
-  more with 8x longer contexts. Host summary queries must stay O(1) across 4x
-  more Host L2 entries and scale at most linearly with cache group count. Host
-  write-side mutations must not regress to scanning the Host index. Queued
-  prompts must not trigger `Admit` or superlinear planning when request slots
-  are full. Multi-group packed eviction in an aged cache must stay bounded as
-  parent count grows 4x.
+
+  As part of the `instructions` suite, scaling checks also fail the job when
+  the candidate regresses and the base does not, including on a new
+  benchmark's first run. A full-cache admission must not cost more in a 4x
+  larger cache, and a decode round's admission must not cost more with 8x
+  longer contexts. Host summary queries must stay O(1) across 4x more Host L2
+  entries and scale at most linearly with cache group count. Host write-side
+  mutations must not regress to scanning the Host index. Queued prompts must
+  not trigger `Admit` or superlinear planning when request slots are full.
+  Multi-group packed eviction in an aged cache must stay bounded as parent
+  count grows 4x.
+
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
   with and without KV events, 256 x 128K-token decode, and 64K-entry Host
@@ -358,12 +366,12 @@ value is empty, which disables sanitizers.
 CI (`.github/workflows/scheduler-cpp-test.yml`) runs the whole C++ suite in the
 following configurations on every scheduler change:
 
-- `gcc`: Uses default flags and
+- `gcc` uses default flags and
   `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON`. Any test failure or compiler
   warning fails the job.
-- `asan-ubsan`: Uses `-O1 -g1` and `address;undefined`. AddressSanitizer,
+- `asan-ubsan` uses `-O1 -g1` and `address;undefined`. AddressSanitizer,
   LeakSanitizer, and UBSan reports fail the job.
-- `tsan`: Uses `-O1 -g1` and `thread`. ThreadSanitizer reports fail the job,
+- `tsan` uses `-O1 -g1` and `thread`. ThreadSanitizer reports fail the job,
   including data races, lock-order inversions, and races on freed memory.
 
 The sanitized jobs build without `NDEBUG`, so they also run debug-only
@@ -381,10 +389,12 @@ cmake -S tokenspeed-scheduler -B tokenspeed-scheduler/build/asan \
   "-DTOKENSPEED_SCHEDULER_SANITIZE=address;undefined"
 cmake --build tokenspeed-scheduler/build/asan --target tokenspeed_scheduler_tests
 cd tokenspeed-scheduler/build/asan
-ASAN_OPTIONS="detect_leaks=1:detect_stack_use_after_return=1"
-ASAN_OPTIONS+=":check_initialization_order=1:strict_init_order=1"
-ASAN_OPTIONS+=":strict_string_checks=1"
-ASAN_OPTIONS="${ASAN_OPTIONS}" \
+ASAN_OPTIONS="\
+detect_leaks=1:\
+detect_stack_use_after_return=1:\
+check_initialization_order=1:\
+strict_init_order=1:\
+strict_string_checks=1" \
 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   ctest --output-on-failure -j 8
 ```
@@ -454,20 +464,20 @@ The scheduler C++ lint job builds `scheduler_tidy.so` from
 `tokenspeed-scheduler/tests/clang_tidy/` and loads its `tokenspeed-*` checks
 into the existing `clang-tidy` pass:
 
-- `tokenspeed-ceil-div`: In `tokenspeed-scheduler/csrc/`, use `CeilDiv(n, d)`
+- `tokenspeed-ceil-div`: in `tokenspeed-scheduler/csrc/`, use `CeilDiv(n, d)`
   from `utils.h` for a non-negative count and positive divisor. The check flags
   built-in integer division shaped like `(n + d - 1) / d` or
   `(n + (d - 1)) / d`, including swapped addends, macro expansions, and
   instantiated templates. It compares operand trees, ignores range-preserving
   integer casts, and skips potentially side-effecting divisors and the helper
   itself. It does not prove arithmetic bounds or rewrite code.
-- `tokenspeed-widen-before-multiply`: In `tokenspeed-scheduler/csrc/` and
+- `tokenspeed-widen-before-multiply`: in `tokenspeed-scheduler/csrc/` and
   `tokenspeed-scheduler/bindings/`, the check flags non-constant 32-bit or
   narrower integer multiplications whose result is explicitly or implicitly
   widened to a wider integer type. These cases include `CheckedInt32(a * b)`,
   `static_cast<int64_t>(a * b)`, `int64_t{a * b}`, container indexing, and
   pointer arithmetic or subscripts. Widen a factor before multiplying.
-- `tokenspeed-implicit-narrowing`: In `tokenspeed-scheduler/csrc/` and
+- `tokenspeed-implicit-narrowing`: in `tokenspeed-scheduler/csrc/` and
   `tokenspeed-scheduler/bindings/`, the check flags implicit integer narrowing
   from wider than 32 bits to 32 bits or narrower, including narrowing compound
   assignments. It skips compile-time constants proven to fit in the target
