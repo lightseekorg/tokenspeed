@@ -708,6 +708,7 @@ class DeepseekV4MoE(nn.Module):
                 gate_up_proj.weight,
                 gate_up_proj.weight_scale_inv,
                 self.shared_experts.act_fn.swiglu_limit,
+                gate_up_proj.quant_method.decode_weight,
             )
         if activated is not None:
             shared, _ = down_proj(
