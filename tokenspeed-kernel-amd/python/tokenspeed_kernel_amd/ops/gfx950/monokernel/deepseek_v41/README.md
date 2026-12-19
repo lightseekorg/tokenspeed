@@ -64,10 +64,10 @@ their launchers (`launch_gluon_deepseek_v41_ffn_gfx950`,
 ### Serving
 
 `python/tokenspeed/runtime/models/deepseek_v41_monokernel.py` is the runtime
-seam. With `--decode-monokernel`, a decode step runs as two launches when it
-has a BF16 `wo_a`, does not use KV parallelism, and contains at most 48 rows
-(`k * tokens_per_request`), or 32 rows at TP2. This configuration applies to
-all 40 layers. The front launch runs first, followed by the FFN launch from
+seam. With `--decode-monokernel`, every decoder layer of a decode step of at
+most 48 rows (`k * tokens_per_request`), or 32 rows at TP2, runs as two
+launches when it has a BF16 `wo_a` and runs without KV parallelism; all 40
+layers qualify. The front launch runs first, followed by the FFN launch from
 the rotated query.
 
 A layer entered from the previous launch's boundary takes its input from that
@@ -87,9 +87,9 @@ sublayer with the regular code, leaving its output unreduced, and run their
 FFN half as the launch.
 
 Other forwards use the regular layers, including forwards past 48 rows (8
-requests' DSpark verify blocks) or past 32 rows at TP2, where `woa` runs one
-round. Startup packs every layer and fails with an error that names each layer
-it cannot pack.
+requests' DSpark verify blocks) or past 32 rows at TP2 (the limit at which
+`woa` still runs one round). Startup packs every layer and fails with an error
+that names each layer it cannot pack.
 
 ## Stages
 

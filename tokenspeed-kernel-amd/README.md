@@ -27,8 +27,10 @@ see the [TokenSpeed-Kernel PyTorch blog](https://pytorch.org/blog/lightseek-toke
 The benchmark uses BF16 Q/K/V, head dimension 64, 64 query heads, 8 KV heads,
 full causal attention, and attention sinks. It covers sequence lengths 1K, 4K,
 and 8K with batch sizes from 1 to 16. Bars report throughput in TFLOP/s;
-higher is better. The Gluon kernel is the fastest evaluated backend:
-1.4–2.3x faster than the Triton baseline and 1.1–1.3x faster than AITER.
+higher is better. The Gluon kernel is the fastest evaluated backend at every
+point except 1K sequence length with batch size 1, where AITER leads:
+1.4–2.3x faster than the Triton baseline and 1.1–1.3x faster than AITER
+elsewhere.
 
 ### MoE
 

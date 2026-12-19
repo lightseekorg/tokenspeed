@@ -3729,10 +3729,10 @@ exact `+-1` in BF16.
 ### Argmax
 
 `tokenspeed_kernel.ops.sampling.argmax` returns row-wise indices for `(M, N)`
-logits. When the optional `tokenspeed-kernel-amd` package is available, the
-public API automatically selects its Gluon kernels on gfx950 and gfx1250. If
-either architecture-specific implementation is unavailable, the API uses
-PyTorch on the affected architecture.
+logits. The public API automatically selects the AMD Gluon kernels on gfx950
+and gfx1250 when the optional `tokenspeed-kernel-amd` package provides both
+implementations. If either import is unavailable, the API falls back to
+PyTorch on both architectures.
 
 #### Contract
 
@@ -5291,10 +5291,10 @@ model directory has a README for its layer kernels.
 #### Algorithm
 
 Each CTA walks the stages in plan order and runs its tasks for each stage. A
-stage reads only regions written by earlier stages, which prevents cyclic stage
-dependencies when all CTAs are resident. Each task issues its weight loads
-before polling its inputs, allowing weight transfers to overlap earlier
-computation.
+stage reads only regions written by earlier stages; because every CTA runs its
+tasks in plan order and all CTAs are resident, the launch cannot deadlock.
+Each task issues its weight loads before polling its inputs, allowing weight
+transfers to overlap earlier computation.
 
 ## gfx950 MXFP8 experts with generalized SwiGLU
 
