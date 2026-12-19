@@ -26,7 +26,9 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.quantization.triton import (
     _rmsnorm_fp8_group32_ue8m0,
+    _silu_and_mul_fp8_group32_ue8m0,
     triton_rmsnorm_fp8_group32_ue8m0,
+    triton_silu_and_mul_fp8_group32_ue8m0,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from utils import assert_no_triton_compile
@@ -138,3 +140,52 @@ def test_rmsnorm_fp8_group32_warmup_compiles_both_normalized_variants():
                     return_normalized=return_normalized,
                 )
                 assert (out_norm is None) != return_normalized
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_fp8_group32_row_stride_specialization_and_unaligned_parity():
+    """Verify aligned row strides reuse compiles and unaligned views match."""
+    torch.manual_seed(0)
+    width = 256
+    x = torch.randn(32, width, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(width, dtype=torch.bfloat16, device="cuda")
+
+    ref_norm, ref_q, ref_s = triton_rmsnorm_fp8_group32_ue8m0(
+        x[:17], weight, 1e-6, scale_layout="packed", return_normalized=True
+    )
+    with assert_no_triton_compile(_rmsnorm_fp8_group32_ue8m0):
+        for rows in (1, 16, 17):
+            triton_rmsnorm_fp8_group32_ue8m0(
+                x[::2][:rows],
+                weight,
+                1e-6,
+                scale_layout="packed",
+                return_normalized=True,
+            )
+
+    padded = torch.empty((17, width + 4), dtype=torch.bfloat16, device="cuda")
+    padded[:, :width] = x[:17]
+    unaligned_norm, unaligned_q, unaligned_s = triton_rmsnorm_fp8_group32_ue8m0(
+        padded[:, :width],
+        weight,
+        1e-6,
+        scale_layout="packed",
+        return_normalized=True,
+    )
+    assert torch.equal(unaligned_norm, ref_norm)
+    assert torch.equal(unaligned_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(unaligned_s.contiguous(), ref_s.contiguous())
+
+    gate_up = torch.randn(32, 2 * width, dtype=torch.bfloat16, device="cuda")
+    silu_q, silu_s = triton_silu_and_mul_fp8_group32_ue8m0(gate_up[:17], None)
+    with assert_no_triton_compile(_silu_and_mul_fp8_group32_ue8m0):
+        for rows in (1, 16, 17):
+            triton_silu_and_mul_fp8_group32_ue8m0(gate_up[::2][:rows], None)
+
+    padded_gu = torch.empty((17, 2 * width + 4), dtype=torch.bfloat16, device="cuda")
+    padded_gu[:, : 2 * width] = gate_up[:17]
+    unaligned_sq, unaligned_ss = triton_silu_and_mul_fp8_group32_ue8m0(
+        padded_gu[:, : 2 * width], None
+    )
+    assert torch.equal(unaligned_sq.view(torch.uint8), silu_q.view(torch.uint8))
+    assert torch.equal(unaligned_ss, silu_s)
