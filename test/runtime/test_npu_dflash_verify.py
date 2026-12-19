@@ -535,6 +535,11 @@ def test_ascend_admission_requires_a_registered_dense_chain_verifier(monkeypatch
 
 
 def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
+    from tokenspeed.runtime.execution.drafter.dflash_controller import (
+        AdaptiveVerifyController,
+    )
+    from tokenspeed.runtime.execution.drafter.verify_calibration import VerifyCostTable
+    from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
@@ -563,3 +568,33 @@ def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
     assert (provider.online.pred_a[0, 2:] == 1).all()
     assert (provider.online.pred_a[1] == 1).all()
     assert provider.online.feedback_logits(2).isnan().all()
+
+    # Restore the first law while the second request remains isolated.
+    states.draft_probs[3, 2] = torch.tensor([0.75, 0.25])
+    buffers.seq_lens_buf[:2].fill_(64)
+    scores = torch.empty(2, 7)
+    provider.feedback_ring = [
+        (scores, torch.empty(2, dtype=torch.int32), torch.cpu.Event())
+    ]
+    controller = AdaptiveVerifyController(
+        policy=VerifyBudgetPolicy(True, 1, 8, 0.02),
+        feedback=VerifyFeedback(draft_width=7),
+        costs=VerifyCostTable(),
+        provider=provider,
+    )
+    controller.prepare_requests(["valid", "isolated"], [3, 1], num_extends=0)
+    provider.prepare_step(states, buffers, pools, bs=2, layout=None)
+    assert provider.online.has_q[:2].tolist() == [True, False]
+    provider.finish_round(
+        controller,
+        states,
+        buffers,
+        actual_bs=2,
+        outcomes=(torch.tensor([3, 1]), torch.zeros(2, dtype=torch.bool)),
+        qlens=torch.tensor([8, 8]),
+    )
+    controller.poll()
+    assert scores[1].isnan().all()
+    assert not controller.feedback.slots[1].completed
+    torch.testing.assert_close(scores[0], provider.online.logits[0])
+    assert controller.feedback.slots[3].completed[0] == tuple(scores[0].tolist())
