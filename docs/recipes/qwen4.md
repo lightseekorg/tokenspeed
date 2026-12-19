@@ -51,16 +51,15 @@ MoE layout:
 
 - MXFP4: routed and shared experts in MXFP4 with dynamic MXFP4 activations,
   everything else in BF16 (the `amd/Qwen3.8-Flash-Next-Quark-MXFP4` script).
-  The preparation steps above make this checkpoint.
+  The launch command above serves this checkpoint.
 - MXFP4-AttnFP8-PLEFP8: also FP8 attention and linear-attention projections,
   MXFP4 MTP experts and a per-tensor FP8 PLE table with one scale for all
   shards (the `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` script).
-  To serve it, change the preparation steps as follows:
+  To serve it:
 
-  1. In step 1 of the preparation steps above, quantize with this layout
-     instead. The MTP experts are then MXFP4, not BF16.
-  2. In step 2 of the preparation steps above, use the directory that
-     contains this checkpoint.
+  1. Quantize the model with this layout. The MTP experts are then MXFP4,
+     not BF16.
+  2. Pass this checkpoint to `--model` in the launch command.
   3. Remove `--speculative-draft-moe-quantization mxfp4` from the launch
      command. The server refuses the flag for this checkpoint.
 
