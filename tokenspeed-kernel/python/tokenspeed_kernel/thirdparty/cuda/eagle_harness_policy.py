@@ -190,6 +190,8 @@ def eagle_harness_policy_select_verify(
     verify_f64: torch.Tensor,
     tree_depth: int,
     exec_mode: int,
+    seq: torch.Tensor | None = None,
+    verify_host: torch.Tensor | None = None,
 ) -> None:
     """A tree round's cumulative ranked scores and verify width. The scores
     of ``t = top_scores[:live rows, :verify count]`` (fp32, unit column
@@ -201,7 +203,11 @@ def eagle_harness_policy_select_verify(
     the next before the verify is sized; the width is booked into ``hist``
     and the ``recent`` widths. ``verify_i32`` / ``verify_f64`` hold per batch
     size and interval the tier and the stability thresholds; ``interval_f64``
-    the cost deltas after the stop thresholds."""
+    the cost deltas after the stop thresholds. No host mirror of the width
+    (``verify_host``): CUDA rounds chain on the device, so the host never
+    reads it."""
+    if seq is not None or verify_host is not None:
+        raise ValueError("eagle_harness: no verify_host mirror on CUDA")
     _module().eagle_harness_policy_select_verify(
         state,
         recent,

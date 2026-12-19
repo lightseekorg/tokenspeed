@@ -33,7 +33,9 @@ machine over:
   (1: the depth drafts);
 * ``go_host``: int64 ``[tree_depth + 1]`` in mapped pinned host memory,
   which the host polls; depth ``d``'s flag is ``(seq << 1) | go``, stored
-  write-through.
+  write-through. ``verify_host`` (int64 ``[1]``, the same kind of memory)
+  likewise mirrors a tree round's verify width as
+  ``(seq << VERIFY_TAG_SHIFT) | verify_num``.
 
 Sizes come from device memory, so one compiled launch serves every round.
 Cost comparisons run in fp64 with one IEEE rounding per operation (launched
@@ -64,6 +66,8 @@ MAX_WIDTHS = 32
 MAX_DEPTH = 32
 RANK_MAX_ROWS = 256
 RANK_MAX_COLS = 64
+# verify_host packs (seq << VERIFY_TAG_SHIFT) | verify_num; verify_num <= RANK_MAX_COLS.
+VERIFY_TAG_SHIFT = 8
 
 
 @triton.jit
@@ -811,6 +815,9 @@ def _policy_select_verify_kernel(
     cost_delta_col,
     max_widths,
     exec_mode,
+    seq_ptr,
+    verify_host_ptr,
+    PUBLISH: tl.constexpr,
 ):
     """Publishes a tree round's cumulative ranked scores and sizes its
     verify width (single program; a round of no requests does nothing).
@@ -849,7 +856,9 @@ def _policy_select_verify_kernel(
     from column ``cost_delta_col``) and the stability thresholds of
     ``verify_f64``; the width is written to the state, shifted into
     ``recent`` and the batch size's ``hist`` row, and ``verify_i32`` gives
-    the next tier. All parameters are runtime values.
+    the next tier. With ``PUBLISH``, the width is also stored to
+    ``verify_host`` tagged with ``seq`` (int64 ``[1]``, not read otherwise).
+    All parameters but ``PUBLISH`` are runtime values.
     """
     # Scalars of the int32 state tensor.
     _TIER: tl.constexpr = 1
@@ -862,6 +871,8 @@ def _policy_select_verify_kernel(
     _VERIFY_COUNT: tl.constexpr = 17
     _FLAT: tl.constexpr = 18
     _VERIFY_NUM: tl.constexpr = 19
+    # Must equal VERIFY_TAG_SHIFT.
+    _VERIFY_TAG_SHIFT: tl.constexpr = 8
     # Column of interval_i32 where the measured widths start.
     _WIDTHS_COL: tl.constexpr = 1
     # The ranked-score scan's blocked layout: 128 threads of 16 items each.
@@ -1104,6 +1115,13 @@ def _policy_select_verify_kernel(
         tl.store(state_ptr + _TIER, tier)
         tl.store(state_ptr + _VERIFY_NUM, verify_num)
         tl.store(state_ptr + _RANKED_COUNT, own_count)
+        if PUBLISH:
+            # Write-through, as _publish_go: the store reaches host memory.
+            tl.store(
+                verify_host_ptr,
+                (tl.load(seq_ptr) << _VERIFY_TAG_SHIFT) | verify_num.to(tl.int64),
+                cache_modifier=".wt",
+            )
         tl.store(recent_ptr + r, recent_out, mask=r < recent_len)
         # The history shifted by one, the width last.
         tl.store(
