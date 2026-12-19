@@ -46,13 +46,33 @@ PACKED_TREE_VERIFY_MIN_NODES = 4
 def packed_tree_verify(server_args: ServerArgs) -> bool:
     """Whether a batch's draft-tree verify may run packed at narrower widths:
     EAGLE-Harness trees other than ``chain_intensity``, without attention DP
-    (see ``EagleHarness.decode_graph_query_capacities``). Other draft trees
-    (EAGLE3/MTP with ``topk > 1``) always verify the full window."""
-    return (
+    (see ``EagleHarness.decode_graph_query_capacities``), on a server with a
+    decode graph of more than one request. Only a decode graph's replay
+    narrows (``prepare_decode_graph_token_layout``): ``--enforce-eager``
+    captures none, and a batch above the capture ladder runs eagerly. Other
+    draft trees (EAGLE3/MTP with ``topk > 1``) always verify the full window."""
+    if not (
         server_args.eagle_harness
         and server_args.speculative_compute_intensity != "chain_intensity"
         and not server_args.mapping.has_attn_dp
+        and not server_args.enforce_eager
+    ):
+        return False
+    from tokenspeed.runtime.execution.forward_step import (
+        DecodeLadderArgs,
+        get_batch_sizes_to_capture,
     )
+
+    ladder = get_batch_sizes_to_capture(
+        DecodeLadderArgs(
+            cudagraph_capture_sizes=server_args.cudagraph_capture_sizes,
+            max_num_seqs=server_args.max_num_seqs,
+            data_parallel_size=server_args.mapping.attn.dp_size,
+            disable_cuda_graph_padding=server_args.disable_cuda_graph_padding,
+            max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
+        )
+    )
+    return ladder[-1] > 1
 
 
 def tree_node_state_nodes(
