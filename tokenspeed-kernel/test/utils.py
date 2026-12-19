@@ -176,7 +176,10 @@ def recorded_triton_launches() -> Iterator[list[str]]:
     names: list[str] = []
 
     def record(metadata: Any) -> None:
-        names.append(metadata.get()["name"])
+        # The compiled kernel's name, as a profiler reports it. Evaluating the
+        # metadata (``get()``) would also run the kernel's own launch_metadata,
+        # which may rename the launch (e.g. append its shape).
+        names.append(metadata.data["name"])
 
     hooks = triton.knobs.runtime.launch_enter_hook
     hooks.add(record)

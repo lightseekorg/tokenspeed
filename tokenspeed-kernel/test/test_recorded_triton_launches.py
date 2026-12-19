@@ -40,6 +40,15 @@ def _double(x):
     tl.store(x, tl.load(x) * 2)
 
 
+def _shape_in_name(grid, kernel, args):
+    return {"name": f"_add_one_renamed [grid={grid[0]}]"}
+
+
+@triton.jit(launch_metadata=_shape_in_name)
+def _add_one_renamed(x):
+    tl.store(x, tl.load(x) + 1)
+
+
 def test_records_each_launch_in_the_block_in_order():
     x = torch.zeros(1, device="cuda")
     _add_one[(1,)](x)
@@ -62,3 +71,11 @@ def test_stops_recording_when_the_block_raises():
     _add_one[(1,)](x)
     assert launched == ["_add_one"]
     assert x.item() == 2
+
+
+def test_records_the_compiled_name_when_launch_metadata_renames_the_launch():
+    x = torch.zeros(1, device="cuda")
+    with recorded_triton_launches() as launched:
+        _add_one_renamed[(1,)](x)
+    assert launched == ["_add_one_renamed"]
+    assert x.item() == 1
