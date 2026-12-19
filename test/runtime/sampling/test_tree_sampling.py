@@ -18,12 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Sampled draft-tree verify on the triton backend.
-
-Each tree node's target pick is a Gumbel sample keyed by (seed, vc + depth),
-the key plain decoding uses at that position, so a node samples exactly what
-the chain (and non-speculative decode) would sample there.
-"""
+"""Recursive rejection, accepted paths and target scores for draft trees."""
 
 import pytest
 import torch
@@ -58,7 +53,7 @@ def _config(logprobs: bool) -> SamplingBackendConfig:
         vocab_size=VOCAB,
         device="cuda",
         enable_output_logprobs=logprobs,
-        enable_speculative_sampling=False,
+        draft_tree=True,
         sampling_stream="batch",
         logprob_order="torch",
         enable_packed_verify=False,
@@ -121,92 +116,68 @@ def _batch(tree: TreeSpec) -> TreeVerifyBatch:
 
 @pytest.mark.parametrize("route", list(PARAMS))
 def test_chain_shaped_tree_verifies_like_chain(route):
-    torch.manual_seed(0)
+    # Point targets make the accepted prefix and correction independent of
+    # which random stream each verifier uses. The third proposal must fail.
     offsets = torch.arange(50, 50 + POOL + 1, dtype=torch.int32, device="cuda")
-    logits = torch.randn(BS * N, VOCAB, device="cuda") * 3
-
     backend, req = _backend(route, TritonSamplingBackend)
-    probe = backend._sample_verify_targets(
-        logits,
-        None,
-        req.int(),
-        (
-            backend._temperature_pool,
-            backend._top_k_pool,
-            backend._top_p_pool,
-            backend._seed_pool,
-        ),
-        offsets,
-        BS * N,
-        N,
-    ).view(BS, N)
-    # Candidates follow the target for two steps, then miss, so the path has depth 2.
-    candidates = torch.randint(0, VOCAB, (BS, N), dtype=torch.int32, device="cuda")
-    candidates[:, 1:3] = probe[:, 0:2]
-    candidates[:, 3] = (probe[:, 2] + 1) % VOCAB
-
-    chain_predict, chain_accept = backend.verify(
-        LogitsProcessorOutput(next_token_logits=logits.clone()),
-        _info(req, offsets),
-        candidates,
-        tree=None,
-    )
-    chain_predict, chain_accept = chain_predict.clone(), chain_accept.clone()
-    tree = _tree([-1, 0, 1, 2], req)
-    tree_predict, tree_accept = backend.verify(
-        LogitsProcessorOutput(next_token_logits=logits.clone()),
-        _info(req, offsets),
-        candidates,
-        tree=_batch(tree),
-    )
-    assert torch.equal(chain_accept, tree_accept)
-    assert torch.all(tree_accept == 3)
-    for b in range(BS):
-        n = int(tree_accept[b])
-        assert torch.equal(
-            chain_predict[b * N : b * N + n], tree_predict[b * N : b * N + n]
+    target = torch.arange(BS * N, device="cuda").view(BS, N) + 10
+    logits = torch.full((BS, N, VOCAB), -1000.0, device="cuda")
+    logits.scatter_(2, target.unsqueeze(-1), 0.0)
+    candidates = torch.zeros(BS, N, dtype=torch.int32, device="cuda")
+    candidates[:, 1:] = target[:, :-1]
+    candidates[:, -1] += 1
+    recorded = torch.zeros(POOL + 1, N, VOCAB, device="cuda")
+    recorded[req, :-1] = torch.nn.functional.one_hot(
+        candidates[:, 1:].long(), VOCAB
+    ).float()
+    info = _info(req, offsets)
+    info.draft_probs = recorded
+    for tree in (None, _batch(_tree([-1, 0, 1, 2], req))):
+        predict, lengths = backend.verify(
+            LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1).clone()),
+            info if tree is None else _info(req, offsets),
+            candidates,
+            tree=tree,
         )
-    assert torch.equal(
-        backend.accepted_path(BS, N)[:, :3].cpu(),
-        torch.tensor([[0, 1, 2]] * BS, dtype=torch.int32),
-    )
+        assert lengths.tolist() == [3] * BS
+        assert torch.equal(predict.view(BS, N)[:, :3], target[:, :3])
+    assert backend.accepted_path(BS, N).tolist() == [[0, 1, 2, -1]] * BS
 
 
 @pytest.mark.parametrize("route", list(PARAMS))
-def test_nodes_sample_the_chain_draw_at_their_depth(route):
-    torch.manual_seed(1)
+def test_sibling_rejection_uses_the_accepted_parents_distribution(route):
+    backend, req = _backend(route, TritonSamplingBackend, logprobs=True)
     offsets = torch.arange(70, 70 + POOL + 1, dtype=torch.int32, device="cuda")
-    by_depth = torch.randn(BS, N, VOCAB, device="cuda") * 3
-    backend, req = _backend(route, TritonSamplingBackend)
-    chain = (
-        backend._sample_verify_targets(
-            by_depth.view(BS * N, VOCAB),
-            None,
-            req.int(),
-            (
-                backend._temperature_pool,
-                backend._top_k_pool,
-                backend._top_p_pool,
-                backend._seed_pool,
-            ),
-            offsets,
-            BS * N,
-            N,
+    tree = _batch(_tree([-1, 0, 0, 2], req))
+    # The root rejects child 1, accepts child 2 and continues to node 3.
+    # A draw from the rejected sibling would emit 29, not 13.
+    candidates = torch.tensor(
+        [[5, 9, 11, 13]], dtype=torch.int32, device="cuda"
+    ).repeat(BS, 1)
+    logits = torch.full((BS, N, VOCAB), -1000.0, device="cuda")
+    logits[:, 0, 11] = logits[:, 1, 29] = logits[:, 2, 13] = 0.0
+    logits[:, 3, 17:19] = torch.tensor([0.0, -0.25], device="cuda")
+    raw = logits.log_softmax(-1)
+    observed = []
+    for _ in range(2):
+        output = LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1).clone())
+        predict, lengths = backend.verify(
+            output, _info(req, offsets), candidates, tree=tree
         )
-        .view(BS, N)
-        .clone()
-    )
-
-    # Siblings 1 and 2 share depth 1; node 3 hangs under node 2 at depth 2.
-    tree = _tree([-1, 0, 0, 2], req)
-    depth = tree.depth_buf[:BS].long()
-    logits = torch.gather(by_depth, 1, depth[:, :, None].expand(-1, -1, VOCAB)).view(
-        BS * N, VOCAB
-    )
-    picks = backend._sample_tree_targets(
-        logits, None, req.int(), offsets, _batch(tree), BS
-    ).view(BS, N)
-    assert torch.equal(picks, torch.gather(chain, 1, depth))
+        assert lengths.tolist() == [3] * BS
+        assert backend.accepted_path(BS, N).tolist() == [[0, 2, 3, -1]] * BS
+        tokens = predict.view(BS, N)[:, :3].long()
+        assert tokens[:, :2].tolist() == [[11, 13]] * BS
+        assert ((tokens[:, 2] == 17) | (tokens[:, 2] == 18)).all()
+        expected = raw[:, [0, 2, 3]].gather(2, tokens.unsqueeze(-1)).squeeze(-1)
+        torch.testing.assert_close(
+            output.next_token_logprobs.view(BS, N)[:, :3],
+            expected,
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        observed.append(tokens.clone())
+    assert torch.equal(*observed)
 
 
 @pytest.mark.parametrize("backend_name", ["greedy", "triton", "flashinfer"])

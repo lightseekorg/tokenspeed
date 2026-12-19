@@ -147,6 +147,10 @@ EP8 rank of an H20 with CUDA graph replay:
 To use same-checkpoint DSpark decoding, turn on **DSpark speculative
 decoding**, which adds `--speculative-algorithm DSPARK`. No draft checkpoint
 is needed. The draft seeds its context windows from the decoder's kept rows.
+With fixed-width FlashInfer verification and attention TP greater than one,
+DSpark selects each proposal by distributed Markov argmax and records a
+one-hot distribution. FlashInfer uses these distributions for rejection
+sampling and honors the target request's sampling parameters.
 For adaptive verification, see
 [Adaptive DSpark verification](#adaptive-dspark-verification).
 
@@ -206,14 +210,13 @@ Before enabling adaptive verification, configure the deployment as follows:
    --dsv41-dspark-min-batch-size 4
    ```
 
-   Greedy sampling uses the target argmax verifier. Don't combine this
-   configuration with `--enable-speculative-sampling`.
+   Greedy sampling uses one-hot proposals and the target argmax.
 
    For sampled verification, add:
 
    ```bash
    --speculative-algorithm DSPARK --sampling-backend flashinfer \
-   --enable-speculative-sampling --enable-dsv41-adaptive-dspark \
+   --enable-dsv41-adaptive-dspark \
    --sampling-stream per-request --disable-prefill-graph \
    --dsv41-dspark-min-batch-size 4
    ```
@@ -249,12 +252,9 @@ verification. There is no online exploration or per-step timing calibration.
 Confidence feedback is updated asynchronously, and weight reload invalidates
 the costs.
 
-Greedy sampling uses the target argmax verifier. Sonic chain verification
-(`--sampling-backend sonic`, without `--enable-speculative-sampling`) uses
-Sonic's packed CSR (`query_start_loc`) kernels for target-distribution
-verification. Sampled speculative verification uses the FlashInfer / CuTe DSL
-probability sampler and DeepInfer-style chain rejection. For proposal
-distribution, acceptance, rejection, and random-number details, see
+The greedy verifier uses point proposals. At attention TP1, Sonic and
+FlashInfer support fixed-width and packed verification with recorded
+Markov distributions. For the adaptive FlashInfer sampler, see
 [Sampled verification behavior](#sampled-verification-behavior).
 
 #### Sampled verification behavior
@@ -318,15 +318,12 @@ MegaMoE retains expert communication across ranks, including ranks with no
 local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
-Fixed-width greedy verification, fixed-width Sonic verification, fixed-width
-Sonic sampled verification (`--sampling-backend sonic
---enable-speculative-sampling`), and fixed-width FlashInfer block or synthetic
-verification (`--sampling-backend flashinfer --enable-speculative-sampling`
-with `--speculative-rejection-sample-method block` or
-`--synthetic-acceptance-length`) can use the flag without adaptive
-verification. For the block verification rule and its costs, see
-[Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
-Sampled adaptive verification uses the existing requirements above, including
+Fixed-width greedy and Sonic verification can use this flag independently.
+Fixed-width FlashInfer supports DP-local graphs with
+`--speculative-rejection-sample-method block` or benchmark-only
+`--synthetic-acceptance-length`. For the block verification rule and its
+costs, see [Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
+Adaptive FlashInfer uses the existing requirements above, including
 recorded proposals and the per-request sampling stream. With adaptive DSpark
 enabled at attention TP1, DP-local graphs evaluate the budget policy directly
 on GPU in `finish_round` (`dsv41.select_verify_budget`) using a 3-`int32`

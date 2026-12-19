@@ -1009,6 +1009,32 @@ TEST(PrefixCacheIndexEvictionOrderTest, AnEpochBatchRanksAMovedEntryAtItsNewLoca
     EXPECT_EQ(index.Evict(pool, to), KeyOf("moved"));
 }
 
+TEST(PrefixCacheIndexCommonOrderTest, DistinguishesAnAbsentCopyFromAnUntrackedPool) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BlockPool disk(2, {1});
+    PrefixCacheIndex index(kGroupId);
+    const auto location = Cache(index, device, "page", 1);
+    const auto entry = index.FindEvictable(device, location);
+    ASSERT_TRUE(entry);
+    EXPECT_FALSE(entry.TracksCommonEntries(host));
+    index.TrackCommonEntries(device, host);
+    index.TrackDiskCommonEntries(host, disk);
+    EXPECT_TRUE(entry.TracksCommonEntries(host));
+    EXPECT_FALSE(entry.HasCommonCopy(host));
+    const auto copy = Cache(index, host, "page", 2);
+    EXPECT_TRUE(entry.HasCommonCopy(host));
+    EXPECT_FALSE(entry.HasCommonCopy(disk));
+    EXPECT_FALSE(entry.AcquireCommonCopy(disk));
+    const auto peer = index.FindEvictable(host, copy);
+    ASSERT_TRUE(peer);
+    EXPECT_TRUE(peer.TracksCommonEntries(device));
+    EXPECT_FALSE(peer.TracksCommonEntries(disk));
+    EXPECT_EQ(index.Evict(host, copy), KeyOf("page"));
+    EXPECT_FALSE(entry.HasCommonCopy(host));
+    EXPECT_TRUE(entry.TracksCommonEntries(host));
+}
+
 TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
     BlockPool device(8, {2});
     BoundaryTree tree{BoundaryTree::Config{.prefix_granularity = 4,

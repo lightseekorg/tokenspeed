@@ -1902,11 +1902,13 @@ The gfx950 and gfx1250 packages provide dense-workspace selected prefill
   widths are 128, 133, 384, 512, 640, 768, 1024, and 1152; 133 is the DSpark
   draft window of 128 rows plus the 5-row block. gfx950 runs a ragged width
   in its generic kernel, whose final 32-slot tile reads out-of-range slots as
-  holes. On gfx950,
-  `q` and the workspace must each be smaller than 2 GiB (32-bit buffer
-  offsets).
-- Negative indices are holes. Invalid indices, empty selections, partial
-  tiles, and lengths outside the selected capacity do not read invalid rows.
+  holes. On gfx950, the workspace has no size bound: from 2 GiB on, its rows
+  are gathered through 64-bit row addresses. `q` and the output have no such
+  bound either: each workgroup addresses them from a 64-bit base at its
+  token's row, with 32-bit offsets inside the row.
+- Negative indices are holes, in every kernel. Invalid indices, empty
+  selections, partial tiles, and lengths outside the selected capacity do not
+  read invalid rows.
   Unsupported traits use the portable implementation.
 
 #### Algorithm
@@ -1914,19 +1916,26 @@ The gfx950 and gfx1250 packages provide dense-workspace selected prefill
 On gfx950, selected prefill gives each (token, 16-head group) one four-wave
 workgroup; the 16 heads are the MFMA M dimension, so every gathered 1 KiB KV
 row feeds all of them. Selected rows are sanitized once per token (invalid,
-padded, and out-of-length slots become an out-of-range row that buffer loads
-read as zeros) and 32-row tiles are double-buffered with asynchronous
-buffer-to-LDS copies. Wave w computes the QK^T partial over channels
-`[128w, 128w + 128)`, the partials are summed through LDS, wave w runs the
-online softmax for heads `[4w, 4w + 4)`, and P and the rescale factors return
-through LDS for the PV MFMA, whose output channels the waves split. Full-rate
-16x16x32 MFMAs serve both products; the transposed score layout already is the
-PV A operand. The kernel stays under 80 KiB of LDS so two workgroups share a
-CU, and each XCD processes a contiguous token range so neighboring tokens'
-overlapping rows hit in its L2. The prefill gathers `tokens x width` KV rows
-into LDS once per 16 heads; that on-CU traffic (LDS writes plus K and V
-reads), not HBM or MFMA, bounds it. 64- and 128-head cases with widths above
-128 use a 64-head sparse kernel with a shape-selected 32- or 64-row tile.
+padded, and out-of-length slots become -1) and 32-row tiles are
+double-buffered with asynchronous copies to LDS. A workspace under 2 GiB takes
+buffer copies with 32-bit offsets, whose -1 slots read zeros; a larger one
+forms each row's address once in 64 bits and adds the channel offset to it,
+and a -1 slot then copies the token's first query row instead (finite, its
+probability exactly zero), so every lane issues its copy and the asynchronous
+wait counts stay exact. The choice is a two-valued compile-time parameter, so
+a workspace crossing 2 GiB compiles the kernel once more. Wave w computes the
+QK^T partial over channels `[128w, 128w + 128)`, the partials are summed
+through LDS, wave w runs the online softmax for heads `[4w, 4w + 4)`, and P
+and the rescale factors return through LDS for the PV MFMA, whose output
+channels the waves split. Full-rate 16x16x32 MFMAs serve both products; the
+transposed score layout already is the PV A operand. The kernel stays under 80
+KiB of LDS so two workgroups share a CU, and each XCD processes a contiguous
+token range so neighboring tokens' overlapping rows hit in its L2. The prefill
+gathers `tokens x width` KV rows into LDS once per 16 heads; that on-CU
+traffic (LDS writes plus K and V reads), not HBM or MFMA, bounds it. 64- and
+128-head cases with widths above 128 use a 64-head sparse kernel with a
+shape-selected 32- or 64-row tile; it gathers rows the same way and masks
+holes and out-of-range indices from the scores.
 
 Gfx1250 selected prefill also gives each (token, 16-head group) one four-wave
 workgroup, but each wave owns 32 rows of every 128-row step and runs its own

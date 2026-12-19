@@ -1653,6 +1653,11 @@ class DeepseekV3AttentionMLA(nn.Module):
     ) -> torch.Tensor:
         attn_backend = ctx.attn_backend
         chunk_meta = attn_backend.chunked_prefill_metadata
+        if chunk_meta.chunk_kv_indices_list is None:
+            raise RuntimeError(
+                f"{type(attn_backend).__name__} planned no prefix-chunk loops (a "
+                "sparse leaf's delegate); the dense chunked-prefix path needs them"
+            )
 
         scaling = self.attn_mha.scaling
 

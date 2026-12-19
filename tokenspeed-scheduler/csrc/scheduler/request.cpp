@@ -25,7 +25,6 @@
 #include <stdexcept>
 
 #include "cache/prefix/prefix_hasher.h"
-#include "fsm/forward_events.h"
 #include "scheduler/kv_cache_events.h"
 
 namespace tokenspeed {

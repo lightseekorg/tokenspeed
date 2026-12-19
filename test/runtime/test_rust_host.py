@@ -342,6 +342,7 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         draft_expert_rebalance=None,
         requires_forward_coordination=False,
         spec_num_steps=0,
+        require_remote_draft_probs=False,
         replay_retirement_enabled=False,
         cache_state_group_ids=(),
         uses_eager_grammar=False,
@@ -1336,17 +1337,7 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     completed = plane.complete(pending)
     assert completed[2].tolist() == [-0.5]
     # The stand-in executor reports no request ends.
-    assert completed[:2] + completed[3:] == (
-        [100],
-        [1],
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    assert completed[:2] + completed[3:] == ([100], [1]) + (None,) * 8
     ((rids, sampling_params, stop_criteria),) = executor.forwards
     assert rids == ["r1"]
     assert sampling_params == [params]
@@ -1463,8 +1454,10 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
     )
 
-    *_, logprobs, returned_cumulative_probs, request_ends = plane.complete(pending)
-    assert request_ends is None
+    *_, logprobs, returned_cumulative_probs, request_ends, draft_bootstrap = (
+        plane.complete(pending)
+    )
+    assert request_ends is None and draft_bootstrap is None
     if cumulative_probs is None:
         assert returned_cumulative_probs is None
     else:

@@ -93,16 +93,20 @@ from tokenspeed_kernel.ops.gemm import (
     grouped_bf16_projection_quantize_fp8,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
+    grouped_mxfp8_projection_quantize_fp8,
     has_grouped_fp8_projection,
+    has_grouped_mxfp8_projection,
     mm,
     plan_fp8_projection,
     plan_grouped_fp8_output_projection,
     prepare_fp8_projection,
     prepare_grouped_fp8_projection,
+    prepare_grouped_mxfp8_projection,
     prepare_mxfp8_weight_scales,
     quantize_grouped_fp8_projection_input,
     warmup_fp8_projection,
     warmup_fp8_projections,
+    warmup_grouped_mxfp8_projection,
 )
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
@@ -1832,6 +1836,11 @@ class DeepseekV41Attention(nn.Module):
             ),
         )
         self.register_buffer("wo_a_scales", None, persistent=False)
+        # CDNA4 decode: an E4M3 copy of the BF16 wo_a (exact for an FP8
+        # checkpoint) and its UE8M0 scales, for the grouped MXFP8 kernel; set
+        # by prepare_output_projections when a kernel serves it.
+        self.register_buffer("wo_a_decode_weight", None, persistent=False)
+        self.register_buffer("wo_a_decode_scales", None, persistent=False)
         # Decided by the first prepare_output_projections once wo_a runs in
         # FP8: True when wo_b reads wo_a's FP8 output through an FP8 kernel,
         # with wo_b_scales derived from its loaded scales; False keeps wo_b's
@@ -1987,6 +1996,8 @@ class DeepseekV41Attention(nn.Module):
                 torch.bfloat16, solution="triton"
             )
         if not self.wo_a_fp8:
+            if self.wo_a.weight.is_cuda and current_platform().is_cdna4:
+                self._prepare_wo_a_decode_weight()
             return
         prepared = prepare_grouped_fp8_projection(
             self.wo_a.weight, self.wo_a_scale_inv, self.n_local_groups
@@ -2048,6 +2059,22 @@ class DeepseekV41Attention(nn.Module):
                     self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
                     self.wo_b.weight,
                 )
+
+    def _prepare_wo_a_decode_weight(self) -> None:
+        prepared = prepare_grouped_mxfp8_projection(
+            self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        )
+        if prepared is None:
+            if self.wo_a_decode_weight is not None:
+                # A graph may still read the FP8 copy at its old address.
+                raise ValueError("V4.1 wo_a decode weight is no longer exact FP8")
+            return
+        weight, scales = prepared
+        if self.wo_a_decode_weight is None:
+            self.wo_a_decode_weight, self.wo_a_decode_scales = weight, scales
+        else:
+            self.wo_a_decode_weight.copy_(weight)
+            self.wo_a_decode_scales.copy_(scales)
 
     def warmup_output_projections(self, max_tokens: int) -> None:
         """Compile the FP8 wo_a/wo_b kernels for every count up to max_tokens."""
@@ -2773,19 +2800,44 @@ class DeepseekV41Attention(nn.Module):
             return self.rotary_emb.inverse_cos_sin_cache
         return None
 
+    def _output_target(self, rows, like):
+        if self.mapping.attn.head_tp_size == 1:
+            return None
+        return _all_reduce_output(
+            (rows, self.wo_b.output_size), like, self.mapping.attn.head_tp_group
+        )
+
+    def _project_output_mxfp8(self, codes, scales, reduce_output):
+        """Project MXFP8 attention rows through the FP8 copy of wo_a and wo_b.
+
+        ``codes`` is E4M3 [T, heads, 512] and ``scales`` its UE8M0 [T, heads
+        * 16]; only the first local heads project.
+        """
+        rows = codes.shape[0]
+        target = self._output_target(rows, self.wo_a.weight)
+        codes, scales = grouped_mxfp8_projection_quantize_fp8(
+            codes[:, : self.n_local_heads].reshape(rows, self.n_local_groups, -1),
+            scales[:, : self.n_local_heads * self.head_dim // 32],
+            self.wo_a_decode_weight,
+            self.wo_a_decode_scales,
+        )
+        out, _ = self.wo_b(codes, scale=scales, out=target)
+        if self.mapping.attn.head_tp_size > 1 and reduce_output:
+            out = all_reduce(
+                out,
+                group=self.mapping.attn.head_tp_group,
+                backend=None,
+                op=torch.distributed.ReduceOp.SUM,
+            )
+        return out
+
     def _project_output(self, out, positions, reduce_output):
         """Project BF16 attention rows through wo_a and wo_b.
 
         ``out`` is [T, local heads, 512].
         """
         weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
-        target = None
-        if self.mapping.attn.head_tp_size > 1:
-            target = _all_reduce_output(
-                (out.shape[0], self.wo_b.output_size),
-                out,
-                self.mapping.attn.head_tp_group,
-            )
+        target = self._output_target(out.shape[0], out)
         method = self.wo_b.quant_method
         if self.wo_a_fp8:
             # One kernel undoes RoPE and casts every 32 channels to FP8, as the
@@ -3438,6 +3490,23 @@ class DeepseekV41Attention(nn.Module):
                         ):
                             tensor.record_stream(consumer)
         out_rope_cache = self._out_rope_cache(q)
+        # CDNA4 decode: the attention may hand wo_a group-32 MXFP8 codes.
+        mxfp8_out = (
+            self.wo_a_decode_weight is not None
+            and mode.is_decode()
+            and not fused_output
+            and handoff_codes is None
+            and out_rope_cache is not None
+            and backend.supports_mxfp8_output
+            and isinstance(self.wo_b.quant_method, _ReferenceFp8LinearMethod)
+            and self.wo_b.quant_method.prepared_weight_scales is None
+            and has_grouped_mxfp8_projection(
+                q.shape[0],
+                self.n_local_groups,
+                self.o_lora_rank,
+                self.wo_a.weight.shape[1],
+            )
+        )
         fp8_out = None
         if handoff_codes is not None:
             assert fused_decode and handoff_scales is not None
@@ -3476,12 +3545,15 @@ class DeepseekV41Attention(nn.Module):
                 if defer_query_rope
                 else {}
             ),
+            **({"mxfp8_out": True} if mxfp8_out else {}),
         )
         if fp8_out is not None:
             return None
         if q.shape[0] == 0:
             return hidden_states[:0]
         if not fused_output:
+            if isinstance(out, tuple):
+                return self._project_output_mxfp8(*out, reduce_output)
             return self._project_output(
                 out[:, : self.n_local_heads], positions, reduce_output
             )
@@ -6922,6 +6994,18 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         ]
         if attentions:
             _warmup_query_projections(attentions, _max_forward_tokens())
+        # Decode reaches the MXFP8 wo_a copy at row counts startup need not run.
+        warmed = set()
+        for module in attentions:
+            weight = module.wo_a_decode_weight
+            if weight is not None and (weight.device, weight.shape) not in warmed:
+                warmup_grouped_mxfp8_projection(
+                    weight,
+                    module.wo_a_decode_scales,
+                    module.n_local_groups,
+                    _max_forward_tokens(),
+                )
+                warmed.add((weight.device, weight.shape))
         # Engram's gathered rows reach wkv through DeepGEMM's projection when
         # they carry its packed scales; compile its tile configurations too.
         engram_projections = {

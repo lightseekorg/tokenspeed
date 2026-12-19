@@ -44,6 +44,7 @@
 #include "cache/cache_group.h"
 #include "cache/coordinator/admission_candidates.h"
 #include "cache/coordinator/admission_planner.h"
+#include "cache/coordinator/device_eviction_planner.h"
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
@@ -647,26 +648,26 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> cached(1);
     ASSERT_TRUE(AdmitForTest(coordinator, cached, /*num_tokens=*/8));
-    CacheFullBlocksForTest(coordinator, cached, ContentHashesFor({{1, 2, 3, 4}, {5, 6, 7, 8}}));
+    const auto hashes = ContentHashesFor({{1, 2, 3, 4}, {5, 6, 7, 8}});
+    CacheFullBlocksForTest(coordinator, cached, hashes);
     coordinator.Free(cached);
     ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
     std::vector<BlockTable> request(1);
     const PrefixProbe prefix = coordinator.Prober().ProbePrefix({});
     const std::vector<GroupDemand> demands{{.table = &request[0], .extent = DenseGrowth{4}}};
-    const AdmissionPlanner planner{coordinator.Store(),
-                                   CheckpointAging{},
-                                   demands,
-                                   std::nullopt,
-                                   std::nullopt,
-                                   prefix,
-                                   {},
-                                   {},
-                                   /*evicts_segments=*/false,
-                                   nullptr};
+    const AdmissionPlanner planner{coordinator.Store(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
+    const DeviceEvictionPlanner evictions{coordinator.Store(), CheckpointAging{}, /*evicts_segments=*/false};
     std::pmr::monotonic_buffer_resource first_resource;
     std::pmr::monotonic_buffer_resource second_resource;
-    auto first = planner.Plan(&first_resource).decisions;
-    auto second = planner.Plan(&second_resource).decisions;
+    auto first = planner.Plan(evictions, &first_resource).decisions;
+    // Both cached blocks belong to this probe. The same eviction planner
+    // must protect them here and release that constraint on the next call.
+    const PrefixProbe hits = coordinator.Prober().ProbePrefix(hashes);
+    ASSERT_EQ(hits.device.num_common_tokens, 8);
+    const AdmissionPlanner matched{coordinator.Store(), demands, std::nullopt, std::nullopt, hits, {}, {}, nullptr};
+    std::pmr::monotonic_buffer_resource matched_resource;
+    EXPECT_FALSE(matched.Plan(evictions, &matched_resource).decisions);
+    auto second = planner.Plan(evictions, &second_resource).decisions;
     ASSERT_TRUE(first);
     ASSERT_TRUE(second);
     ASSERT_EQ(first->eviction.victims.size(), 1u);

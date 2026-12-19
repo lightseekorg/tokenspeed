@@ -80,6 +80,7 @@ from tokenspeed.cli._proc import (
 from tokenspeed.runtime.utils.launcher import _ephemeral_port_range, detect_topology
 from tokenspeed.runtime.utils.network import get_free_port, join_host_port
 from tokenspeed.runtime.utils.process import kill_process_tree
+from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = logging.getLogger(__name__)
 
@@ -1021,38 +1022,42 @@ async def run_smg(
         # Allocate the metrics port only now — see
         # _gateway_args_with_default_prometheus_port for why earlier is racy.
         gateway_args = _gateway_args_with_default_prometheus_port(gateway_args)
-        gateway = await spawn_gateway(
-            _smg_parser_args(gateway_args),
-            worker_url=worker_url,
-            engine_count=layout.count,
-        )
-        gateway_log = asyncio.create_task(_stream_to(gateway, GATEWAY_TAG))
+        with startup_phase("serve.gateway", role="orchestrator"):
+            gateway = await spawn_gateway(
+                _smg_parser_args(gateway_args),
+                worker_url=worker_url,
+                engine_count=layout.count,
+            )
+            gateway_log = asyncio.create_task(_stream_to(gateway, GATEWAY_TAG))
 
-        await _probe_or_stop(
-            wait_http_ready(
-                f"http://{join_host_port(user_host, user_port)}/liveness",
-                timeout=float(opts.gateway_startup_timeout),
-            ),
-            stop,
-            procs={GATEWAY_TAG: gateway},
-        )
+            await _probe_or_stop(
+                wait_http_ready(
+                    f"http://{join_host_port(user_host, user_port)}/liveness",
+                    timeout=float(opts.gateway_startup_timeout),
+                ),
+                stop,
+                procs={GATEWAY_TAG: gateway},
+            )
 
-        engine = await spawn_engine(
-            engine_args,
-            host="127.0.0.1",
-            port=engine_port,
-            handshake=handshake,
-        )
-        engine_log = asyncio.create_task(_stream_to(engine, ENGINE_TAG))
+        # Spans the whole engine: launcher, every rank's scheduler.init, the
+        # frontend handshake, until the gateway reports readiness.
+        with startup_phase("serve.engine", role="orchestrator"):
+            engine = await spawn_engine(
+                engine_args,
+                host="127.0.0.1",
+                port=engine_port,
+                handshake=handshake,
+            )
+            engine_log = asyncio.create_task(_stream_to(engine, ENGINE_TAG))
 
-        await _probe_or_stop(
-            wait_http_ready(
-                f"http://{join_host_port(user_host, user_port)}/readiness",
-                timeout=float(opts.engine_startup_timeout),
-            ),
-            stop,
-            procs={ENGINE_TAG: engine, GATEWAY_TAG: gateway},
-        )
+            await _probe_or_stop(
+                wait_http_ready(
+                    f"http://{join_host_port(user_host, user_port)}/readiness",
+                    timeout=float(opts.engine_startup_timeout),
+                ),
+                stop,
+                procs={ENGINE_TAG: engine, GATEWAY_TAG: gateway},
+            )
 
         sys.stdout.write(
             f"ts serve ready on http://{join_host_port(user_host, user_port)}\n"
@@ -1177,7 +1182,8 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
         gateway_args = _gateway_args_with_engine_identity(engine_args, gateway_args)
         model_id = _get_from_args(gateway_args, "--model")
         if model_id is not None:
-            _prewarm_hf_tokenizer(model_id)
+            with startup_phase("serve.tokenizer_prewarm", role="orchestrator"):
+                _prewarm_hf_tokenizer(model_id)
         tokenizer = _template_tokenizer(gateway_args)
     gateway_args = _gateway_args_with_defaults(gateway_args, layout.count, tokenizer)
     gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)

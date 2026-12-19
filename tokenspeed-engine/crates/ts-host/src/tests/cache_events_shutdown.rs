@@ -131,6 +131,7 @@ class CpuConfig:
     multimodal: bool = False
     stream_interval: int = 1
     spec_num_tokens: object = None
+    require_remote_draft_probs: bool = False
     ngram_context_len: int = 0
     request_token_history: bool = False
     request_token_history_lookback: object = None
@@ -193,7 +194,7 @@ class CpuDevice:
             time.sleep(0.02)
         return rows
     def complete(self, rows):
-        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None)
+        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None, None)
     def note_committed(self, result): pass
     def release(self, rids): pass
     def replay_retirement_enabled(self): return False

@@ -27,8 +27,6 @@
 #include <unordered_set>
 #include <utility>
 
-#include <spdlog/spdlog.h>
-
 #include "cache/coordinator/flat_hash_map.h"
 #include "core/profile_span.h"
 #include "utils.h"

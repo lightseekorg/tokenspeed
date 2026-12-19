@@ -27,7 +27,7 @@
 // write-back policy, the records Device evictions leave for the plan's
 // write-back drain (the segments, the keys on their way to the Host), with
 // the eviction counters of both tiers. Choosing the victims stays with the
-// planners (AdmissionPlanner, the Host placement). It works on the
+// planners (DeviceEvictionPlanner, the Host placement). It works on the
 // CacheStore it is given.
 
 #include <cstddef>
@@ -137,6 +137,8 @@ public:
     struct DeviceEvictionStats {
         // An admission's planned victims.
         DeviceEvictionCounts admission;
+        // Cache entries evicted proactively after the forward has been built.
+        DeviceEvictionCounts watermark;
         // The slots the admitted request itself releases at this step (its
         // State input, its expired window blocks) and what they take along;
         // also a superseded input an admission, a restore or a compaction evicts

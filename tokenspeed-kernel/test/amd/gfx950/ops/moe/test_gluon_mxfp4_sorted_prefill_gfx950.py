@@ -25,8 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
-from torch.profiler import ProfilerActivity, profile
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
     pytest.skip(
@@ -390,7 +389,6 @@ def test_stage1_rejects_rows_past_32_bit_offsets() -> None:
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             torch.empty((rows, k_packed), device="cuda", dtype=torch.uint8),
             _codes(g, 1, 128, k_packed),
-            None,
             torch.zeros(64, device="cuda", dtype=torch.int32),
             torch.zeros(1, device="cuda", dtype=torch.int32),
             torch.zeros(1, device="cuda", dtype=torch.int32),
@@ -445,7 +443,6 @@ def _stage1(
     prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
         packed,
         w13,
-        None,
         sorted_ids,
         expert_ids,
         valid,
@@ -683,7 +680,6 @@ def test_wide_stage1_tile_rejects_what_it_does_not_serve(
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             _codes(g, rows, HIDDEN // 2),
             _codes(g, 1, 2 * INTER, HIDDEN // 2),
-            None,
             torch.zeros(rows, device="cuda", dtype=torch.int32),
             torch.zeros(rows // block_m, device="cuda", dtype=torch.int32),
             torch.tensor([rows], device="cuda", dtype=torch.int32),
@@ -749,7 +745,6 @@ def _stage2(
         out = deferred.view(tokens, TOP_K * HIDDEN)[:, :HIDDEN]
     result = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
         inter,
-        None,
         w2,
         sorted_ids,
         expert_ids,
@@ -927,16 +922,14 @@ def test_wide_tiles_write_every_route_as_the_general_kernels(
     )
     key = (HIDDEN, INTER, INTER, EXPERTS, EXPERTS, TOP_K)
     monkeypatch.setitem(tuning._GROUPED_MOE_CONFIGS, key, ((1, 1 << 20, wide),))
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as launched:
         block, inter, out = layer()
-        torch.cuda.synchronize()
-    launched = {event.name for event in prof.events()}
     # Both stages ran their wide kernels, not a silent general-kernel fallback.
     for name in (
         "gluon_mxfp4_moe_stage1_e2m1_wide_gfx950",
         "gluon_mxfp4_moe_stage2_e2m1_wide_gfx950",
     ):
-        assert any(event.startswith(name) for event in launched), name
+        assert any(launch.startswith(name) for launch in launched), name
     assert block == 64
     assert today_block == (128 if rows > 1280 else 64)
     assert torch.equal(inter, today_inter)
@@ -1030,7 +1023,6 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
     with pytest.raises(ValueError, match="wide stage-2 tile"):
         prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
             inter,
-            None,
             w2,
             sorted_ids,
             expert_ids,

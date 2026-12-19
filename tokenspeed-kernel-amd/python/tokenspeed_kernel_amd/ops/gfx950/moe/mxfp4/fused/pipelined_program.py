@@ -58,7 +58,6 @@ class MoEConfig:
     SCALE_BLOCK: gl.constexpr
     WITH_X_MX_SCALE: gl.constexpr
     WITH_W_MX_SCALE: gl.constexpr
-    SCALE_LOAD_MODE: gl.constexpr
     X_SCALE_VIA_LDS: gl.constexpr
     W_SCALE_VIA_LDS: gl.constexpr
     W_SCALE_N16_GATE_UP: gl.constexpr
@@ -72,7 +71,6 @@ class MoEConfig:
     NUM_SUBTILES: gl.constexpr
     EVEN_K: gl.constexpr
     K_ITERS: gl.constexpr
-    USE_GATHER: gl.constexpr
     USE_MFMA_SCALED: gl.constexpr
     NUM_LOADS_IN_BATCH: gl.constexpr
 
@@ -92,8 +90,6 @@ class MoEConfig:
 
     acc_layout: gl.constexpr
 
-    index_type: gl.constexpr
-
     @gluon.constexpr_function
     def __init__(
         self,
@@ -108,11 +104,9 @@ class MoEConfig:
         WITH_X_MX_SCALE,
         WITH_W_MX_SCALE,
         SCALE_LOAD_MODE,
-        index_type,
         NUM_SUBTILES=(1, 1, 1),
         EVEN_K=True,
         K_ITERS=0,
-        USE_GATHER=False,
         NUM_WARPS=4,
         W_PRESHUFFLED=False,
         W_VIA_VGPR=False,
@@ -137,7 +131,6 @@ class MoEConfig:
         self.W_PREFETCH = gl.constexpr(W_PREFETCH)
         self.WITH_X_MX_SCALE = gl.constexpr(WITH_X_MX_SCALE)
         self.WITH_W_MX_SCALE = gl.constexpr(WITH_W_MX_SCALE)
-        self.SCALE_LOAD_MODE = gl.constexpr(SCALE_LOAD_MODE)
         self.SCALE_BLOCK = gl.constexpr(SCALE_BLOCK)
         self.DIV_FACTOR_X = gl.constexpr(2 if DTYPE_X == "e2m1" else 1)
         self.DIV_FACTOR_W = gl.constexpr(2 if DTYPE_W == "e2m1" else 1)
@@ -166,7 +159,6 @@ class MoEConfig:
         self.NUM_SUBTILES = gl.constexpr(NUM_SUBTILES)
         self.EVEN_K = gl.constexpr(EVEN_K)
         self.K_ITERS = gl.constexpr(K_ITERS)
-        self.USE_GATHER = gl.constexpr(USE_GATHER)
         _SCALED_FORMATS = ("e2m1", "e4m3", "e5m2")
         self.USE_MFMA_SCALED = gl.constexpr(
             DTYPE_X in _SCALED_FORMATS and DTYPE_W in _SCALED_FORMATS
@@ -184,7 +176,6 @@ class MoEConfig:
         self.NUM_LOADS_IN_BATCH = gl.constexpr(num_loads)
 
         BLOCK_K_SCALE = BLOCK_K // SCALE_BLOCK
-        self.index_type = gl.constexpr(index_type)
 
         MFMA_LAYOUT: gl.constexpr = get_mfma_layout(
             NUM_WARPS,
@@ -369,13 +360,10 @@ class AsyncCopyDescriptor:
     ptr: gl.tensor
     dtype: gl.constexpr
     stride_k: gl.tensor
-    stride_nonk: gl.tensor
     offsets: gl.tensor
     off_k: gl.tensor
-    off_nonk: gl.tensor
     masks_nonk: gl.tensor
     k_limit: gl.tensor
-    base_offset: gl.tensor
     BLOCK_K: gl.constexpr
     cache_modifier: gl.constexpr
 
@@ -388,13 +376,10 @@ class AsyncCopyDescriptor:
         ptr,
         dtype,
         stride_k,
-        stride_nonk,
         offsets,
         off_k,
-        off_nonk,
         masks_nonk,
         k_limit,
-        base_offset,
         cache_modifier="",
     ):
         self.cfg = cfg
@@ -403,13 +388,10 @@ class AsyncCopyDescriptor:
         self.ptr = ptr
         self.dtype = gl.constexpr(dtype)
         self.stride_k = stride_k
-        self.stride_nonk = stride_nonk
         self.offsets = offsets
         self.off_k = off_k
-        self.off_nonk = off_nonk
         self.masks_nonk = masks_nonk
         self.k_limit = k_limit
-        self.base_offset = base_offset
         self.cache_modifier = gl.constexpr(cache_modifier)
 
     @gluon.jit
@@ -435,7 +417,6 @@ class AsyncCopyDescriptor:
         )
         dtype: gl.constexpr = ptr.dtype.element_ty
         stride_k_t = gl.to_tensor(stride_k)
-        stride_nonk_t = gl.to_tensor(stride_nonk)
         return AsyncCopyDescriptor(
             cfg,
             op_idx,
@@ -443,13 +424,10 @@ class AsyncCopyDescriptor:
             ptr,
             dtype,
             stride_k_t,
-            stride_nonk_t,
             offsets,
             off_k,
-            off_nonk,
             masks_nonk,
             k_limit,
-            base_offset_t,
             cache_modifier,
         )
 
@@ -2269,13 +2247,10 @@ def _make_swizzled_scale_direct_desc(
         scale_ptr,
         scale_ptr.dtype.element_ty,
         stride_k_t,
-        stride_mblock_t,
         offsets,
         offs_ks,
-        rows_m_scale,
         mask_m_scale[:, None],
         k_limit,
-        gl.to_tensor(0),
     )
 
 

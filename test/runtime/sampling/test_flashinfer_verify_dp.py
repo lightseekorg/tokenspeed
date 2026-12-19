@@ -130,7 +130,6 @@ def _build_backend(
 
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=2.6 if method == "synthetic" else None,
-        enable_speculative_sampling=method != "standard",
         sampling_stream="batch",
         logprob_order="torch",
         enable_output_logprobs=enable_output_logprobs,
@@ -211,7 +210,7 @@ def _test_verify_dp_matches_today(
         * 17
     )
     draft_probs = None
-    if method != "standard":
+    if n > 1:
         generator = torch.Generator(device=device).manual_seed(79)
         draft_probs = torch.randn(
             bs + 1, n, vocab, device=device, generator=generator
