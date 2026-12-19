@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 def profile_available_cache_memory_bytes(
     attn_config: AttnConfig,
     gpu_id: int,
+    rank: int,
     tp_size: int,
     gpu_memory_utilization: float,
     gpu_memory_reserve_gib: float,
@@ -65,13 +66,13 @@ def profile_available_cache_memory_bytes(
         available_gpu_memory = tensor.item()
     headroom_gib = total_gpu_memory * (1 - gpu_memory_utilization)
     cache_gib = available_gpu_memory - headroom_gib - gpu_memory_reserve_gib
-    if gpu_memory_reserve_gib:
-        if cache_gib <= 0:
-            raise ValueError(
-                f"no cache budget left: {available_gpu_memory:.2f} GiB available, "
-                f"{headroom_gib:.2f} GiB utilization headroom and "
-                f"{gpu_memory_reserve_gib:g} GiB requested by --gpu-memory-reserve-gib"
-            )
+    if gpu_memory_reserve_gib and cache_gib <= 0:
+        raise ValueError(
+            f"no cache budget left: {available_gpu_memory:.2f} GiB available, "
+            f"{headroom_gib:.2f} GiB utilization headroom and "
+            f"{gpu_memory_reserve_gib:g} GiB requested by --gpu-memory-reserve-gib"
+        )
+    if gpu_memory_reserve_gib and rank == 0:
         logger.info(
             f"GPU memory budget: {total_gpu_memory:.2f} GiB free at initialization, "
             f"{headroom_gib:.2f} GiB utilization headroom, "
@@ -93,12 +94,11 @@ def reserve_cache_budget(profiled_cache_bytes: int, graph_reserve_bytes: int) ->
     if graph_reserve_bytes and cache_memory <= 0:
         raise ValueError(
             f"no cache budget left: the memory profile left "
-            f"{profiled_cache_bytes / (1 << 30):.2f} GiB after the utilization "
-            f"headroom and {graph_reserve_bytes / (1 << 30):.2f} GiB is reserved "
-            "for the CUDA graphs and, on CUDA, what startup kept resident; "
-            "raise --gpu-memory-utilization, or re-run with "
-            "--disable-cudagraph-memory-reserve to size the cache from free "
-            "memory instead"
+            f"{profiled_cache_bytes / (1 << 30):.2f} GiB after utilization headroom "
+            f"and any extra reserve. CUDA graphs and startup allocations require "
+            f"{graph_reserve_bytes / (1 << 30):.2f} GiB. "
+            "Lower --gpu-memory-reserve-gib if set, raise --gpu-memory-utilization, "
+            "or re-run with --disable-cudagraph-memory-reserve"
         )
     return cache_memory
 
@@ -115,7 +115,7 @@ def check_probe_cache_fits(probe_cache_bytes: int, profiled_cache_bytes: int) ->
     raise ValueError(
         f"the KV cache does not fit: its smallest arena needs "
         f"{probe_cache_bytes / (1 << 30):.2f} GiB but the memory profile left "
-        f"{profiled_cache_bytes / (1 << 30):.2f} GiB after the weights and the "
-        "utilization headroom; add GPUs (a larger --tensor-parallel-size) or "
-        "raise --gpu-memory-utilization"
+        f"{profiled_cache_bytes / (1 << 30):.2f} GiB after weights, utilization "
+        "headroom and any extra reserve. Lower --gpu-memory-reserve-gib if set, "
+        "raise --gpu-memory-utilization, or add GPUs (a larger --tensor-parallel-size)"
     )

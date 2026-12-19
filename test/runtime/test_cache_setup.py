@@ -2181,8 +2181,8 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     assert abs(budget - ((50 << 30) - pool)) < (1 << 20)
 
 
-@pytest.mark.parametrize("reserve", [35.0, 36.0])
-def test_extra_reserve_must_leave_room_for_cache(monkeypatch, reserve):
+@pytest.mark.parametrize("rank, reserve", [(0, 35.0), (1, 36.0)])
+def test_extra_reserve_must_leave_room_for_cache(monkeypatch, rank, reserve):
     from tokenspeed.runtime.layers.attention import utils
 
     monkeypatch.setattr(utils, "get_available_gpu_memory", lambda device, gpu_id: 60.0)
@@ -2190,6 +2190,7 @@ def test_extra_reserve_must_leave_room_for_cache(monkeypatch, reserve):
         utils.profile_available_cache_memory_bytes(
             attn_config=_mha_config(),
             gpu_id=0,
+            rank=rank,
             tp_size=1,
             gpu_memory_utilization=0.75,
             gpu_memory_reserve_gib=reserve,
@@ -2198,11 +2199,14 @@ def test_extra_reserve_must_leave_room_for_cache(monkeypatch, reserve):
         )
 
 
-def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> None:
+def test_each_rank_leaves_its_own_pool_out_before_the_minimum(
+    monkeypatch, caplog
+) -> None:
     import threading
 
     from tokenspeed.runtime.utils import common
 
+    caplog.set_level("INFO", logger="tokenspeed.runtime.layers.attention.utils")
     local = threading.local()
     registry = _fake_around_the_budget(monkeypatch, lambda: local.free)
     # One rank: just over 60 GiB free and a 4 GiB pool; its peer: 58 GiB free, no pool.
@@ -2231,7 +2235,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
                 args,
                 SimpleNamespace(),
                 0,
-                0,
+                index,
                 100.0,
                 graph_reserve_bytes=0,
                 post_profile_bytes=pool,
@@ -2254,6 +2258,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
     # A further 3.5 GiB per GPU leaves room for a colocated process.
     exact = (56 << 30) + 4095 - (25 << 30) - (7 << 29)
     assert budgets == [exact, exact]
+    assert sum("GPU memory budget:" in message for message in caplog.messages) == 1
 
 
 @pytest.mark.parametrize("slots, slot_mb", [(2, 1), (0, 1), (-1, 1), (2, 0), (2, -1)])

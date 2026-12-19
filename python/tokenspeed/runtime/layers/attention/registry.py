@@ -1505,6 +1505,7 @@ def create_attn_components(
         profiled_cache_bytes = profile_available_cache_memory_bytes(
             attn_config=config,
             gpu_id=gpu_id,
+            rank=rank,
             tp_size=server_args.mapping.world_size,
             gpu_memory_utilization=server_args.gpu_memory_utilization,
             gpu_memory_reserve_gib=server_args.gpu_memory_reserve_gib,
