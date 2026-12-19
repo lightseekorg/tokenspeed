@@ -31,7 +31,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
-    _hinted_total_chunks,
     prepare_scaled_cu_seqlens,
 )
 
@@ -112,6 +111,7 @@ def _make_gdp_backend(
     tp_size: int = 1,
     spec_tokens: int = 1,
     replay_ssm: bool = False,
+    is_draft: bool = False,
     max_bs: int = 8,
     num_pages: int = 32,
     device: str = "cuda",
@@ -143,6 +143,7 @@ def _make_gdp_backend(
         max_bs=max_bs,
         max_resident_requests=max_bs,
         speculative_num_draft_tokens=spec_tokens,
+        is_draft=is_draft,
         components=(spec, linear),
     )
     pool = _StatePool(
@@ -754,16 +755,6 @@ def test_gdp_mixer_mtp_verify_and_commit_matches_reference(replay_ssm: bool):
     # Refreshing decode metadata (where a draft extend rewrites its offsets
     # in place) drops them too.
     assert prepare_scaled_cu_seqlens(stale_offsets, n) is not stale_plan
-    # It re-binds the host chunk count for the verify width, so the rebuilt
-    # plan (eager, or recorded into a block-graph capture) never reads the
-    # offsets back.
-    verify_offsets = backend.linear_attn_backend.forward_metadata.query_start_loc
-    for chunk_size in (16, 64):
-        assert _hinted_total_chunks(verify_offsets, chunk_size) == 2 * -(
-            -verify_width // chunk_size
-        )
-    scaled_offsets = prepare_scaled_cu_seqlens(verify_offsets, n)
-    assert _hinted_total_chunks(scaled_offsets, 16) == 2 * -(-verify_width * n // 16)
     ctx_v1 = ForwardContext(
         attn_backend=backend,
         token_to_kv_pool=pool,
@@ -941,3 +932,139 @@ def test_gdp_mixer_tp2_sharding_matches_tp1():
     tp1_out = run_rank(tp_size=1, tp_rank=0)
     tp2_sum = run_rank(tp_size=2, tp_rank=0) + run_rank(tp_size=2, tp_rank=1)
     torch.testing.assert_close(tp2_sum.float(), tp1_out.float(), atol=2e-2, rtol=2e-2)
+
+
+def _make_gdp_mixer(*, decay_lower_bound, device, seed):
+    hidden_size, num_heads, head_k_dim, head_v_dim, n, kernel = 256, 24, 128, 64, 3, 4
+    weights = _make_gdp_weights(
+        hidden_size=hidden_size,
+        num_heads=num_heads,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        num_householder=n,
+        conv_kernel_size=kernel,
+        device=device,
+        seed=seed,
+    )
+    mixer = MistralGDPAttention(
+        hidden_size=hidden_size,
+        num_k_heads=num_heads,
+        num_v_heads=num_heads,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        conv_kernel_size=kernel,
+        num_householder=n,
+        decay_lower_bound=decay_lower_bound,
+        rms_norm_eps=1e-5,
+        layer_id=0,
+        tp_rank=0,
+        tp_size=1,
+        tp_group=None,
+        reduce_results=False,
+        quant_config=None,
+        params_dtype=torch.bfloat16,
+        prefix="layers.0.attention",
+    ).to(device)
+    _load_gdp_weights(mixer, weights)
+    return mixer
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gdp_draft_decode_scan_binds_its_own_chunk_hint(monkeypatch):
+    """Graph capture initializes the target's and then the draft's metadata,
+    each dropping every cached plan and hint; the draft's multi-token decode
+    scan still plans from a host count bound to its own offsets."""
+    from tokenspeed_kernel.ops.attention.gdn._triton import index
+
+    device, width, bs = "cuda", 4, 2
+    mixer = _make_gdp_mixer(decay_lower_bound=-20.0, device=device, seed=5000)
+    backends = [
+        _make_gdp_backend(
+            num_heads=24,
+            head_k_dim=128,
+            head_v_dim=64,
+            num_householder=3,
+            decay_lower_bound=-20.0,
+            spec_tokens=width,
+            is_draft=True,
+            device=device,
+        )
+        for _ in range(2)
+    ]
+    for backend, _ in backends:
+        backend.linear_attn_backend.init_forward_metadata_capture_cuda_graph(
+            bs,
+            torch.arange(bs, device=device, dtype=torch.int64),
+            torch.full((bs,), 16, device=device, dtype=torch.int32),
+            ForwardMode.DECODE,
+        )
+    hinted = []
+    lookup = index._hinted_total_chunks
+    monkeypatch.setattr(
+        index,
+        "_hinted_total_chunks",
+        lambda cu_seqlens, chunk_size: hinted.append(lookup(cu_seqlens, chunk_size))
+        or hinted[-1],
+    )
+    first, pool = backends[0]
+    ctx = ForwardContext(
+        attn_backend=first,
+        token_to_kv_pool=pool,
+        bs=bs,
+        num_extends=0,
+        input_num_tokens=bs * width,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 0, 1),
+    )
+    x = torch.randn(bs * width, 256, device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        mixer(x, ctx)
+    assert hinted and all(count is not None for count in hinted)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gdp_backend_refuses_a_layer_decay_floor_it_does_not_commit_with():
+    """ReplaySSM commits recompute decay with the backend's floor, so a GDP
+    layer passing another floor is refused before the scan."""
+    device = "cuda"
+    mixer = _make_gdp_mixer(decay_lower_bound=-1.0, device=device, seed=5001)
+    backend, pool = _make_gdp_backend(
+        num_heads=24,
+        head_k_dim=128,
+        head_v_dim=64,
+        num_householder=3,
+        decay_lower_bound=None,
+        device=device,
+    )
+    lens_cpu = torch.tensor([8], dtype=torch.int32)
+    backend.linear_attn_backend.init_forward_metadata(
+        bs=1,
+        num_extends=1,
+        req_pool_indices=torch.tensor([0], device=device, dtype=torch.int64),
+        seq_lens=lens_cpu.to(device),
+        forward_mode=ForwardMode.EXTEND,
+        block_tables={
+            "linear_attention": torch.tensor([[0, 1]], device=device, dtype=torch.int32)
+        },
+        extend_seq_lens=lens_cpu.to(device),
+        extend_seq_lens_cpu=lens_cpu,
+        extend_prefix_lens=torch.zeros(1, device=device, dtype=torch.int32),
+        extend_prefix_lens_cpu=torch.zeros(1, dtype=torch.int32),
+        extend_replay_lens_cpu=torch.zeros(1, dtype=torch.int32),
+        extend_prompt_lens_cpu=lens_cpu,
+        extend_with_prefix=False,
+        query_shard=None,
+    )
+    ctx = ForwardContext(
+        attn_backend=backend,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=8,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=ForwardOutputLayout(0, 0, 0, 1),
+    )
+    x = torch.randn(8, 256, device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="disagrees with backend decay_lower_bound"):
+        with torch.no_grad():
+            mixer(x, ctx)

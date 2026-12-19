@@ -1501,13 +1501,8 @@ class MambaAttnBackend(AttentionBackend):
             # Warmups cached plans built by the ordinary allocator for these
             # offsets, and the next refresh frees them. Drop them so the
             # capture records the plan build into the graph's pool, sized by
-            # the host hint and recomputed from the offsets on every replay.
+            # the host hint the scan binds and recomputed on every replay.
             clear_chunk_plan_cache()
-            set_total_chunks_hint_uniform(
-                bs,
-                self.speculative_num_draft_tokens,
-                self.query_start_loc_list[bs - 1],
-            )
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
 
@@ -1613,15 +1608,6 @@ class MambaAttnBackend(AttentionBackend):
                 raise ValueError(f"Invalid forward mode: {forward_mode=}")
             self._qsl_dirty[bs - 1] = True
             self._qsl_last_mode[bs - 1] = (forward_mode, self.spec_num_tokens > 1)
-        if is_target_verify or is_draft_extend:
-            # The plans were dropped above. Bind the host chunk count so their
-            # rebuild, eager or recorded into a graph capture, never reads the
-            # offsets back; padded rows span zero tokens.
-            set_total_chunks_hint_uniform(
-                real_bs,
-                self.speculative_num_draft_tokens,
-                self.query_start_loc_list[bs - 1],
-            )
 
         state_in_blocks_by_group = None
         state_out_blocks_by_group = None
@@ -1823,6 +1809,23 @@ class MambaAttnBackend(AttentionBackend):
             replay.payload[slot, : grid.numel()],
         )
 
+    def _layer_decay_lower_bound(self, kwargs: dict) -> float | None:
+        """The decay floor a layer's scan uses.
+
+        GDP's ReplaySSM commit recomputes decay with the backend's floor, so a
+        GDP layer must pass that same floor; other families keep the layer's.
+        """
+        if "lower_bound" not in kwargs:
+            return self._decay_lower_bound
+        lower_bound = kwargs["lower_bound"]
+        gdp = self._num_householder > 1 or self._decay_lower_bound is not None
+        if gdp and lower_bound != self._decay_lower_bound:
+            raise ValueError(
+                f"layer decay lower_bound={lower_bound} disagrees with backend "
+                f"decay_lower_bound={self._decay_lower_bound}"
+            )
+        return lower_bound
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -1867,11 +1870,7 @@ class MambaAttnBackend(AttentionBackend):
         f_b_weight = kwargs.get("f_b_weight")
         g_raw = kwargs.get("g_raw")
         beta_raw = kwargs.get("beta_raw")
-        gate_lower_bound = (
-            kwargs["lower_bound"]
-            if "lower_bound" in kwargs
-            else self._decay_lower_bound
-        )
+        gate_lower_bound = self._layer_decay_lower_bound(kwargs)
         n = self._num_householder
         if "num_householder" in kwargs and kwargs["num_householder"] != n:
             raise ValueError(
@@ -2212,11 +2211,7 @@ class MambaAttnBackend(AttentionBackend):
         f_a_out = kwargs.get("f_a_out")
         f_b_weight = kwargs.get("f_b_weight")
         beta_raw = kwargs.get("beta_raw")
-        gate_lower_bound = (
-            kwargs["lower_bound"]
-            if "lower_bound" in kwargs
-            else self._decay_lower_bound
-        )
+        gate_lower_bound = self._layer_decay_lower_bound(kwargs)
         n = self._num_householder
         if "num_householder" in kwargs and kwargs["num_householder"] != n:
             raise ValueError(
@@ -2575,6 +2570,12 @@ class MambaAttnBackend(AttentionBackend):
             scan_query_start_loc = metadata.scan_query_start_loc
             if extend_seq_lens_cpu is not None:
                 set_total_chunks_hint(extend_seq_lens_cpu, scan_query_start_loc)
+            elif forward_mode.is_decode_or_idle() and bs > 0:
+                # A multi-token draft decode: bind the host chunk count to the
+                # offsets this scan reads, right before it plans, so another
+                # backend's metadata never replaces it. Padded rows span zero
+                # tokens; prepare_chunk_indices pins their chunks to the last row.
+                set_total_chunks_hint_uniform(bs, seq_len // bs, scan_query_start_loc)
             core_attn_out, last_recurrent_state = self._prefill_scan(
                 query,
                 key,
