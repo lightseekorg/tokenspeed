@@ -151,8 +151,10 @@ def _epilogue_cases():
                 (0.25, (33,)),
             ):
                 for rows in rows_list:
-                    # Unpadded weights only differ in the epilogue's row stride.
-                    if not padded and rows not in (1, 33, 129, 257):
+                    # With the inject rows, the unpadded weight only differs
+                    # in the epilogue's row stride. Without them, this is the
+                    # only pass, so it keeps every row count.
+                    if not padded and inject and rows not in (1, 33, 129, 257):
                         continue
                     cases.append(
                         pytest.param(
