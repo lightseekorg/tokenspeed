@@ -1115,6 +1115,7 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
     scale: float,
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor | None = None,
     qk_l2norm: bool = True,
     checkpoint_every_n_tokens: int = 0,
     checkpoint_states: torch.Tensor | None = None,
@@ -1146,6 +1147,9 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
         initial_state: K-last initial state ``[N, HV, V, K]`` (any float dtype).
         cu_seqlens: Packed-sequence prefix sums ``[N + 1]`` (int32 or int64),
             non-decreasing, at most ``T``; read on device only.
+        chunk_indices: Not read. The plan kernel finds the chunks in
+            ``cu_seqlens``, which fixes them. A caller written when the host
+            gave the ``[chunks, 2]`` chunk plan here can still pass it.
         qk_l2norm: Whether to L2-normalize Q/K.
         checkpoint_every_n_tokens: Checkpoint interval, a multiple of 64,
             when ``checkpoint_states`` is given.

@@ -255,6 +255,33 @@ def test_gluon_prefill_capacity_shape_matches_unpadded(
     assert torch.equal(state[empty], inputs[5][empty].float())
 
 
+def test_gluon_prefill_accepts_the_host_chunk_plan() -> None:
+    """A caller that still passes the host chunk plan gets the same bits: the
+    launcher finds the chunks in ``cu_seqlens`` on device."""
+    from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+        prepare_chunk_indices,
+    )
+
+    inputs = _inputs([300, 837, 64, 1])
+    q, k, v, g, beta, state, cu_seqlens = inputs
+    out, final_state = _prefill.launch_gluon_gdn_chunk_prefill_gfx950(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=D**-0.5,
+        initial_state=state,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=prepare_chunk_indices(
+            cu_seqlens, _prefill.GDN_CHUNK_PREFILL_CHUNK_SIZE
+        ),
+    )
+    expected_out, expected_state = _launch(inputs)
+    assert torch.equal(out, expected_out)
+    assert torch.equal(final_state, expected_state)
+
+
 def test_gluon_prefill_graph_replays_new_bounds() -> None:
     """One CUDA graph captured at (4096 tokens, 4 sequences) replays any
     bounds of that shape like an eager launch of the same shape, bit for bit,
