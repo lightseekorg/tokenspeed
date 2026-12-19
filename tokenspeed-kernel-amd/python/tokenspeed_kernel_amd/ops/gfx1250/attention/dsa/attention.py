@@ -1501,6 +1501,8 @@ def _dsa_selected_wmma_reduce_kernel(
     BLOCK_D: gl.constexpr,
     OUTPUT_WITHIN_2GB: gl.constexpr,
     RETURN_LSE: gl.constexpr,
+    HEADS_PER_RANK: gl.constexpr,
+    record_tokens,
 ):
     """Wave32 reduction of split-K online-softmax partials."""
 
@@ -1560,6 +1562,10 @@ def _dsa_selected_wmma_reduce_kernel(
     result = acc_total / denom[:, None]
 
     dims = gl.arange(0, BLOCK_D, layout=gl.SliceLayout(0, output_layout))
+    if HEADS_PER_RANK:
+        # DCP groups the output by destination rank, then token and local head.
+        token = (head // HEADS_PER_RANK) * record_tokens + token
+        head = head % HEADS_PER_RANK
     output_offsets = (
         token.to(tl.int64) * stride_o_t
         + head.to(tl.int64) * stride_o_h
@@ -2008,19 +2014,18 @@ def _run_dense(
     With ``heads_per_rank`` the query is rank-major, ``[ranks, tokens,
     heads_per_rank, dim]`` (each rank's rows contiguous, the ranks any
     distance apart), read in place as the token-major query of the ranks'
-    heads in order, bit for bit. With ``records`` (one split, LSE,
-    rank-major, every head tile full) ``out`` is int32 DCP records
-    ``[ranks, tokens, heads_per_rank, kv_lora_rank / 2 + 1]``, written by
-    the core (``_store_dcp_records``) and returned."""
+    heads in order, bit for bit. With ``records``, the core or split reducer writes
+    the output and LSE directly into the rank-major int32 ``out`` of shape
+    ``[ranks, tokens, heads_per_rank, kv_lora_rank / 2 + 1]``."""
     if records and (
         not heads_per_rank
         or not return_lse
-        or num_kv_splits != 1
+        or not num_kv_splits
         or out is None
         or out.dtype != torch.int32
     ):
         raise ValueError(
-            "DCP records leave one split of a rank-major LSE decode into int32 out"
+            "DCP records require rank-major LSE decode with known splits and int32 out"
         )
     dense = _flatten_dense_cache(kv_cache)
     expected_dim = kv_lora_rank + qk_rope_head_dim
@@ -2136,9 +2141,13 @@ def _run_dense(
         # 32-head tiles need more registers than four waves a SIMD leave.
         waves_per_eu=4 if is_fp8 and block_h <= 16 else 0,
         **rank_major,
-        **({"record_tokens": tokens, "RECORDS": True} if records else {}),
+        **(
+            {"record_tokens": tokens, "RECORDS": True}
+            if records and not needs_reduce
+            else {}
+        ),
     )
-    if records:
+    if records and not needs_reduce:
         return out
     if value_projection is not None and needs_reduce:
         weight, gate, projected = value_projection
@@ -2171,11 +2180,19 @@ def _run_dense(
         )
         return projected
     if needs_reduce:
+        reduced = out
+        if records:
+            # Each record has a BF16 vector followed by one FP32 LSE.
+            # These views share storage, with disjoint stores in the reducer.
+            reduced = out.view(torch.bfloat16).view(
+                -1, heads_per_rank, kv_lora_rank + 2
+            )
+            lse_arg = out.view(torch.float32).flatten(0, 1)[:, :, -1]
         _dsa_selected_wmma_reduce_kernel[(tokens, heads)](
             partial_m,
             partial_l,
             partial_acc,
-            out,
+            reduced,
             lse_arg,
             partial_m.stride(0),
             partial_m.stride(1),
@@ -2183,14 +2200,16 @@ def _run_dense(
             partial_acc.stride(0),
             partial_acc.stride(1),
             partial_acc.stride(2),
-            out.stride(0),
-            out.stride(1),
+            reduced.stride(0),
+            reduced.stride(1),
             lse_arg.stride(0),
             lse_arg.stride(1),
             num_kv_splits,
             kv_lora_rank,
-            OUTPUT_WITHIN_2GB=_output_within_2gb(out),
+            OUTPUT_WITHIN_2GB=_output_within_2gb(reduced),
             RETURN_LSE=return_lse,
+            HEADS_PER_RANK=heads_per_rank if records else 0,
+            record_tokens=tokens if records else None,
             num_warps=4 if kv_lora_rank == 128 else 8,
         )
     if value_projection is not None:
@@ -2285,6 +2304,8 @@ def _run_packed(
             kv_lora_rank,
             OUTPUT_WITHIN_2GB=_output_within_2gb(out),
             RETURN_LSE=False,
+            HEADS_PER_RANK=0,
+            record_tokens=None,
             num_warps=4,
         )
     else:
@@ -2500,7 +2521,7 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
     contiguous, the ranks any distance apart), read in place, its output and
     LSE packed as ``dispatch_dcp_attention_partials`` packs them into new
     DCP records: int32 ``[ranks, tokens, local_heads, kv_lora_rank / 2 +
-    1]``, which an unsplit core stores itself. Bit for bit the token-major
+    1]``, written by the core or its split reducer. Bit for bit the token-major
     decode's records wherever its ``max_seqlen_k`` is at least the selection
     width. An optional flat int32 workspace holds the output records. The
     core keeps its own intermediate key splits."""
@@ -2594,8 +2615,9 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
             raise ValueError("DSA records require a flat aligned int32 workspace")
         records = workspace[:words].view(shape)
 
-    # An unsplit core over full head tiles stores the records itself.
-    if splits == 1 and heads % schedule["block_h"] == 0:
+    # The reducer writes one head at a time. Only the unsplit core
+    # needs full head tiles to store directly into the records.
+    if splits > 1 or heads % schedule["block_h"] == 0:
         if records is None:
             records = torch.empty(shape, dtype=torch.int32, device=q.device)
         return _run_dense(

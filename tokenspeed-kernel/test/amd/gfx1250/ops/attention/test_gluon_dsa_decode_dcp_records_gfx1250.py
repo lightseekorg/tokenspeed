@@ -129,10 +129,8 @@ def _dispatched(q, kwargs):
     return dispatch_dcp_attention_partials(out, lse, degree=q.shape[0])
 
 
-# 12 rows split their keys (the reduce writes the output); 48 to 288 rows
-# are K3.1's KVP8 verify rounds at C16 to C48, one unsplit launch each, whose
-# core stores the records itself.
-@pytest.mark.parametrize("tokens", [12, 48, 96, 288])
+# Cover split reductions at small batch sizes and unsplit full head tiles.
+@pytest.mark.parametrize("tokens", [6, 12, 18, 24, 30, 36, 42, 48, 96, 288])
 def test_decode_records_are_the_dispatched_decode_bit_for_bit(tokens):
     degree, local_heads = 8, 12
     q, cache, slots, lengths = _inputs(tokens, degree, local_heads, seed=tokens + 7)
@@ -152,8 +150,25 @@ def test_decode_records_are_the_dispatched_decode_bit_for_bit(tokens):
     assert torch.equal(records, _dispatched(q, kwargs))
 
 
+@pytest.mark.parametrize(
+    "degree,local_heads,tokens", [(8, 12, 24), (4, 12, 12), (2, 9, 6)]
+)
+def test_split_records_reuse_workspace(degree, local_heads, tokens):
+    q, cache, slots, lengths = _inputs(tokens, degree, local_heads, seed=19)
+    kwargs = _kwargs(cache, slots, lengths)
+    expected = _dispatched(q, kwargs)
+    storage = torch.full(
+        (expected.numel() + 32,), -1, dtype=torch.int32, device=q.device
+    )
+    workspace = storage[16:-16]
+    actual = dsa_decode_dcp_records(q=q, workspace=workspace, **kwargs)
+    assert actual.data_ptr() == workspace.data_ptr()
+    assert torch.equal(actual, expected)
+    assert (storage[:16] == -1).all() and (storage[-16:] == -1).all()
+
+
 # 48 rows run 16-head tiles, 288 rows 32-head tiles.
-@pytest.mark.parametrize("tokens", [48, 288])
+@pytest.mark.parametrize("tokens", [24, 48, 288])
 def test_decode_records_stay_within_fp8_error_of_an_fp64_reference(tokens):
     # Unsplit FP8 tiles add each row's probabilities within a warp, then
     # across the warps: against an FP64 softmax over the row's live slots the
