@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_mtp,
     gdn_decode_step,
     gdn_replay_commit,
+    gdn_replay_commit_supported,
     validate_replay_commit_setup,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chunk_delta_h import (
@@ -44,6 +45,11 @@ from tokenspeed_kernel.ops.attention.gdn._triton.chunk_scaled_dot_kkt import (
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.cumsum import (
     chunk_local_cumsum_scalar_kernel,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    clear_chunk_plan_cache,
+    prepare_chunk_indices,
+    prepare_scaled_cu_seqlens,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.l2norm import l2norm_fwd_kernel
 from tokenspeed_kernel.ops.attention.gdn._triton.solve_tril import (
@@ -929,6 +935,58 @@ def test_gdp_chunk_prefill_state_checkpoints(
     assert row == ckpt_states.shape[0]
 
 
+@pytest.mark.parametrize("decay_lower_bound", [0.5, float("inf"), True])
+def test_gdp_rejects_positive_or_invalid_decay_lower_bound(decay_lower_bound):
+    """A positive log-decay floor would let decode and chunked prefill disagree."""
+    with pytest.raises(ValueError, match="finite nonpositive"):
+        gdn_replay_commit_supported(
+            torch.bfloat16, num_householder=3, decay_lower_bound=decay_lower_bound
+        )
+
+
+def test_gdp_accepts_zero_decay_lower_bound():
+    gdn_replay_commit_supported(
+        torch.bfloat16, num_householder=3, decay_lower_bound=0.0
+    )
+
+
+def test_gdp_chunk_prefill_layers_share_one_chunk_plan(device: str):
+    """Every GDP layer of a forward reuses the sub-step offsets and chunk plan
+    built for its ``cu_seqlens``; clearing the cache drops them."""
+    q, k, v, g, beta, h0, cu = _make_gdp_prefill_inputs(
+        device, lengths=[17, 64, 91], H=24, seed=602
+    )
+    clear_chunk_plan_cache()
+
+    def layer():
+        return gdn_chunk_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=None,
+            initial_state=h0.clone(),
+            cu_seqlens=cu,
+            num_householder=3,
+            decay_lower_bound=-20.0,
+            qk_l2norm=True,
+        ).out
+
+    first = layer()
+    scaled = prepare_scaled_cu_seqlens(cu, 3)
+    plan = prepare_chunk_indices(scaled, 64)
+    second = layer()
+    assert prepare_scaled_cu_seqlens(cu, 3) is scaled
+    assert prepare_chunk_indices(scaled, 64) is plan
+    torch.testing.assert_close(second, first, rtol=0, atol=0)
+    torch.testing.assert_close(
+        scaled.cpu(), cu.cpu().to(torch.int64) * 3, rtol=0, atol=0
+    )
+    clear_chunk_plan_cache()
+    assert prepare_scaled_cu_seqlens(cu, 3) is not scaled
+
+
 def test_gdp_chunk_prefill_with_length_hint_never_syncs(device: str):
     """Host chunk hints propagate to scaled sub-step offsets without device syncs."""
     lengths = [17, 64, 91]
@@ -1010,6 +1068,79 @@ def test_gdp_chunk_prefill_no_recompile(device: str):
             ([3, 19, 65, 131], -10.0),
         ):
             run(lengths, lb)
+
+
+def test_gdp_chunk_prefill_more_chunks_than_grid_axis_y(device: str):
+    """A GDP prefill whose sub-step chunk count exceeds 65,535 (grid axis Y)."""
+    H, K, V, n, BT = 1, 128, 64, 3, 64
+    first_tok = 65_536 * BT // n + 64
+    tail_tok = 70
+    total_tok = first_tok + tail_tok
+    assert total_tok * n // BT > 65_535
+
+    gen = torch.Generator(device=device).manual_seed(778)
+    q = torch.zeros(1, total_tok, H, K, device=device, dtype=torch.bfloat16)
+    k = torch.zeros(1, total_tok, H, n, K, device=device, dtype=torch.bfloat16)
+    v = torch.zeros(1, total_tok, H, n, V, device=device, dtype=torch.bfloat16)
+    g = torch.zeros(1, total_tok, H, device=device, dtype=torch.float32)
+    beta = torch.zeros(1, total_tok, H, n, device=device, dtype=torch.float32)
+    q[:, first_tok:] = torch.randn(
+        1, tail_tok, H, K, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    k[:, first_tok:] = torch.randn(
+        1, tail_tok, H, n, K, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    v[:, first_tok:] = torch.randn(
+        1, tail_tok, H, n, V, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    g[:, first_tok:] = (
+        -torch.rand(1, tail_tok, H, device=device, dtype=torch.float32, generator=gen)
+        * 25.0
+    )
+    beta[:, first_tok:] = (
+        torch.randn(
+            1, tail_tok, H, n, device=device, dtype=torch.float32, generator=gen
+        )
+        * 3.0
+    ).sigmoid()
+    h0 = (
+        torch.randn(2, H, V, K, device=device, dtype=torch.float32, generator=gen) * 0.2
+    )
+    cu = torch.tensor([0, first_tok, total_tok], device=device, dtype=torch.int32)
+
+    result = gdn_chunk_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=None,
+        initial_state=h0,
+        cu_seqlens=cu,
+        num_householder=n,
+        decay_lower_bound=-20.0,
+        qk_l2norm=True,
+        output_final_state=True,
+    )
+    # The trailing sequence sits in chunks past axis Y's limit.
+    tail_cu = torch.tensor([0, tail_tok], device=device, dtype=torch.int32)
+    ref_out, ref_final, _ = _ref_gdp_varlen_prefill(
+        q[:, first_tok:],
+        k[:, first_tok:],
+        v[:, first_tok:],
+        g[:, first_tok:],
+        beta[:, first_tok:],
+        h0[1:2],
+        tail_cu,
+        decay_lower_bound=-20.0,
+        qk_l2norm=True,
+    )
+    torch.testing.assert_close(
+        result.out[:, first_tok:].float(), ref_out.float(), atol=2e-2, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        result.final_state[1:2].float(), ref_final.float(), atol=2e-2, rtol=2e-2
+    )
 
 
 def test_gdp_chunk_prefill_offset_above_int32(device: str):

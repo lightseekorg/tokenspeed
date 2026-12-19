@@ -27,7 +27,10 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.gdn._triton.index import prepare_chunk_indices
+from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    prepare_chunk_indices,
+    prepare_scaled_cu_seqlens,
+)
 from tokenspeed_kernel.ops.attention.gdn._triton.op import exp
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
@@ -184,8 +187,10 @@ def chunk_fwd_kernel_o_gdp(
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    i_v = tl.program_id(0)
-    i_t = tl.program_id(1).to(tl.int64)
+    # Chunks on grid axis X: n sub-steps per token multiply the chunk count past
+    # axis Y's 65,535-block limit on long sequences.
+    i_t = tl.program_id(0).to(tl.int64)
+    i_v = tl.program_id(1)
     i_bh = tl.program_id(2)
     i_b = (i_bh // H).to(tl.int64)
     i_h = i_bh % H
@@ -304,7 +309,7 @@ def chunk_fwd_o(
             else (
                 None
                 if cu_seqlens is None
-                else cu_seqlens.to(torch.int64) * num_householder
+                else prepare_scaled_cu_seqlens(cu_seqlens, num_householder)
             )
         )
         chunk_indices = (
@@ -314,7 +319,7 @@ def chunk_fwd_o(
         o = q.new_empty(B, T_tok, H, V)
 
         def grid(meta):
-            return (triton.cdiv(V, meta["BV"]), NT, B * H)
+            return (NT, triton.cdiv(V, meta["BV"]), B * H)
 
         chunk_fwd_kernel_o_gdp[grid](
             q,

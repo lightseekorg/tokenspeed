@@ -161,15 +161,18 @@ def _validate_gdp_params(num_householder: int, decay_lower_bound: float | None) 
         raise ValueError(
             f"num_householder must be a positive int, got {num_householder!r}"
         )
+    # A log-decay floor: chunked prefill clamps causal log-gate differences to
+    # at most 0, so a positive floor would make decode and prefill disagree.
     if decay_lower_bound is not None:
         if (
             isinstance(decay_lower_bound, bool)
             or not isinstance(decay_lower_bound, (int, float))
             or not math.isfinite(decay_lower_bound)
+            or decay_lower_bound > 0
         ):
             raise ValueError(
-                "decay_lower_bound must be a finite float or None, got "
-                f"{decay_lower_bound!r}"
+                "decay_lower_bound must be a finite nonpositive float or None, "
+                f"got {decay_lower_bound!r}"
             )
 
 

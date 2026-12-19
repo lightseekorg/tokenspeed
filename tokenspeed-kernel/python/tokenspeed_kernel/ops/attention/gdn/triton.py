@@ -67,6 +67,7 @@ from tokenspeed_kernel.ops.attention.gdn._triton.chunk import (
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chunk_delta_h import CHUNK_SIZE
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    clear_chunk_plan_cache,
     prepare_chunk_indices,
     set_total_chunks_hint,
     set_total_chunks_hint_uniform,

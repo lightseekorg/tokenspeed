@@ -31,7 +31,7 @@ from tokenspeed_kernel.ops.attention.gdn._triton.chunk_scaled_dot_kkt import (
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.cumsum import chunk_local_cumsum
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
-    propagate_total_chunks_hint,
+    prepare_scaled_cu_seqlens,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.l2norm import l2norm_fwd
 from tokenspeed_kernel.ops.attention.gdn._triton.solve_tril import solve_tril
@@ -282,8 +282,7 @@ def chunk_gated_delta_rule(
             .reshape(B, T_tok * num_householder, beta.shape[2])
         )
         if cu_seqlens is not None:
-            cu_seqlens_sub = cu_seqlens.to(torch.int64) * num_householder
-            propagate_total_chunks_hint(cu_seqlens, cu_seqlens_sub, num_householder)
+            cu_seqlens_sub = prepare_scaled_cu_seqlens(cu_seqlens, num_householder)
         else:
             cu_seqlens_sub = None
     if cu_seqlens is not None:

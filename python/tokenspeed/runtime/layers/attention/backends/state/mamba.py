@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.attention.gdn.triton import (
     CAUSAL_CONV1D_BLOCK_M,
     CausalConv1dPrefillMetadata,
     build_causal_conv1d_prefill_metadata,
+    clear_chunk_plan_cache,
     fused_qkv_split_gdn_prefill,
 )
 from tokenspeed_kernel.ops.attention.gdn.triton import (
@@ -2216,6 +2217,17 @@ class MambaAttnBackend(AttentionBackend):
         conv_qkv = None
         conv_l2norm_head_dim = None
         prefill_conv = None
+        if (
+            is_target_verify
+            and n > 1
+            and self.replay_ssm
+            and self.tree_verify is not None
+        ):
+            # Only GDN captures tree replay payloads; the recipe stages a GDP
+            # tree's states instead of enabling ReplaySSM.
+            raise NotImplementedError(
+                f"num_householder={n} has no ReplaySSM draft-tree verify"
+            )
         if is_target_verify:
             # Verify scratch rows keep the full tree's spacing; a single
             # request may verify fewer leading nodes (a narrower decode graph).
@@ -2488,7 +2500,7 @@ class MambaAttnBackend(AttentionBackend):
                 # The split kernel and its replay payload are n == 1 only.
                 raise NotImplementedError(
                     f"num_householder={n} needs packed q/k/v views without a "
-                    "replay payload; GDP has no ReplaySSM draft-tree verify"
+                    "replay payload"
                 )
             valid_tokens = (
                 query_start_loc[-1:]
@@ -2981,6 +2993,12 @@ class MambaAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
+
+    def prepare_kv_release(self) -> None:
+        """Drop the Triton prefill's cached chunk plans (ordinary allocations)
+        before sleep."""
+        super().prepare_kv_release()
+        clear_chunk_plan_cache()
 
     def _eager_prefill_metadata(self) -> MambaForwardMetadata:
         """``forward_metadata``, with an eager extend's convolution metadata

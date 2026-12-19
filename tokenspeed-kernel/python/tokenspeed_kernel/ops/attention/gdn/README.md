@@ -33,7 +33,9 @@ Per real token `t`, GDP applies one log-decay
 (`S *= exp(g_t)`), then `n = num_householder` rank-1 delta updates with
 head-major `k [..., H, n, K]`, `v [..., HV, n, V]`, and `b [..., HV, n]`
 (L2-normalized `k`, FP32 `sigmoid(b)`), followed by one L2-normalized query
-readout `o_t = scale * S q_t`.
+readout `o_t = scale * S q_t`. `decay_lower_bound` must be nonpositive (a
+log-decay floor of at most 0): the support queries and ops reject a positive
+one, which chunked prefill could not honor.
 
 - **Triton decode / MTP / replay commit**: decay once, apply all `n` updates
   with the state tile in registers, then read out once per real token.
@@ -48,8 +50,9 @@ readout `o_t = scale * S q_t`.
 
 `gdn_decode_mtp` selects the output-only TF32 MMA kernel for ReplaySSM through
 the normal registry. It accepts BF16/FP16 Q/K/V with `K=128`, `V in {64, 128}`,
-`num_householder in {1, 3}`, an optional runtime `decay_lower_bound`, grouped
-value heads, BF16/FP16/FP32 K-last initial states, and 1–16 tokens. For
+`num_householder in {1, 3}`, an optional nonpositive runtime
+`decay_lower_bound` (a log-decay floor), grouped value heads, BF16/FP16/FP32
+K-last initial states, and 1–16 tokens. For
 `num_householder > 1`, warps back-propagate each output query through the `n`
 sub-steps of every ancestor token before multiplying `H0` and `V` via TF32 MMA.
 Chains and trees share the same WY computation; the facade's tree workspace

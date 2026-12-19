@@ -29,6 +29,7 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
     prepare_chunk_indices,
+    prepare_scaled_cu_seqlens,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.utils import (
     check_shared_mem,
@@ -285,7 +286,7 @@ def chunk_local_cumsum_scalar(
         else (
             cu_seqlens
             if cu_seqlens is None or num_householder == 1
-            else cu_seqlens.to(torch.int64) * num_householder
+            else prepare_scaled_cu_seqlens(cu_seqlens, num_householder)
         )
     )
     chunk_indices = (

@@ -97,6 +97,17 @@ def propagate_total_chunks_hint(
 
 
 @tensor_cache
+def prepare_scaled_cu_seqlens(
+    cu_seqlens: torch.LongTensor, multiplier: int
+) -> torch.LongTensor:
+    """Sub-step offsets of ``multiplier`` updates per token (GDP), one tensor per
+    ``cu_seqlens`` so every layer of a forward shares its chunk plans."""
+    scaled = cu_seqlens.to(torch.int64) * multiplier
+    propagate_total_chunks_hint(cu_seqlens, scaled, multiplier)
+    return scaled
+
+
+@tensor_cache
 def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
     return cu_seqlens[1:] - cu_seqlens[:-1]
 
@@ -125,3 +136,20 @@ def prepare_chunk_offsets(
     offsets = torch.zeros(nums.shape[0] + 1, dtype=nums.dtype, device=nums.device)
     torch.cumsum(nums, dim=0, out=offsets[1:])
     return offsets
+
+
+def clear_chunk_plan_cache() -> None:
+    """Drop the cached chunk plans and the offsets they key on.
+
+    They are ordinary allocations, so they must not outlive the forwards that
+    built them across a memory release.
+    """
+    global _chunks_hint
+    for cached in (
+        prepare_scaled_cu_seqlens,
+        prepare_lens,
+        prepare_chunk_indices,
+        prepare_chunk_offsets,
+    ):
+        cached.cache_clear()
+    _chunks_hint = None
