@@ -4081,6 +4081,75 @@ selected logits come back exactly from the key bits, so no second gather is
 needed. The ids and weights collect in registers and leave with one buffer
 store each.
 
+### gfx950 squared-ReLU expert routes and per-expert norm
+
+`gluon_relu2_moe_routes_gfx950` (`moe/relu2_routes.py`) serves
+`relu2_moe_routes` for MXFP4 expert weights whose hidden and intermediate widths
+are multiples of 128 (BF16 weights keep the Triton kernel), and
+`gluon_expert_norm_combine_gfx950` (`moe/expert_norm_combine.py`) serves
+`expert_norm_combine`. Both return the bits of the portable Triton kernels in
+`tokenspeed_kernel/ops/moe/_triton/relu2.py`.
+
+#### Contract
+
+- Routes: contiguous BF16 `x [tokens, H]`, int32 or int64 global expert ids
+  `[tokens, top_k]`, packed E2M1 weights `up [E, I, H / 2]`,
+  `down [E, H, I / 2]` with E8M0 scales `[E, I, H / 32]`, `[E, H, I / 32]`.
+  Returns `[tokens * top_k, H]` in BF16 or FP32, with zero rows for routes to
+  other ranks' experts. `x` and the BF16 intermediate `[routes, I]` must hold
+  fewer than 2^31 elements (their copies use 32-bit buffer offsets); an
+  expert-major weight bank may exceed 2^31 bytes.
+- The up projection rounds to BF16 before squaring its positive part in FP32
+  and rounds back to BF16 for the down projection.
+- Combine: BF16 or FP32 routes `[tokens * top_k, H]`, ids and BF16 or FP32
+  weights `[tokens, top_k]`, FP32 gains `[E, H]`; FP32 `[tokens, H]` out, bit
+  for bit the Triton kernel's.
+- Token and route counts are runtime values: the grids follow them and no
+  kernel argument specializes on them.
+
+#### Algorithm
+
+Three launches. The plan (`gluon_relu2_moe_routes_plan_gfx950`,
+`moe/relu2_routes_plan.py`) zeroes the output rows of nonlocal routes and
+places the local routes, sorted by expert and then by route, with each
+expert's start and its exclusive end in the grid of row tiles; every placing
+program histograms all route ids, so programs need no communication.
+
+Each projection launches a static grid bound of row tiles times output column
+blocks, tile-major, so active tiles dispatch first and the trailing programs
+exit after reading the tile ends. A program owns `BLOCK_M` routes of one
+expert (16 rows up to 3072 routes, 32 up to 4096, else 64) and `BLOCK_N`
+output columns, and streams K in `BLOCK_K` blocks: the packed weights, their
+E8M0 scales and the gathered input rows go straight to LDS (`buffer_load ...
+lds`, `STAGES` blocks in flight). Each block upcasts the weights with
+`v_cvt_scalef32_pk_bf16_fp4` into the A operand of a transposed BF16 MFMA
+(16x16x32 for 16- and 32-row tiles, 32x32x16 for 64-row tiles, warps along
+the output columns) whose B operand is the input tile, so the accumulator is
+`[BLOCK_N, BLOCK_M]` and route columns never mix; the K order of the
+accumulation is the Triton kernel's, hence identical sums. Masked copies read
+out of bounds, which the buffer loads turn into zeros; absent routes feed only
+accumulator columns that are never stored.
+
+Three details keep the copies pipelined. The expert index goes through
+`readfirstlane`, since buffer descriptors built from a value the compiler
+cannot prove wave-uniform turn every load into a waterfall loop. Every
+operand, the scales included, travels as a direct-to-LDS copy, and the loop
+peels its last `STAGES - 1` blocks instead of skipping copies conditionally:
+a register load or a conditional copy among the copies makes each
+`wait_group` wait for all of them. The tile table sets whether a step starts
+its successor's copies before or after reading its own stage from LDS
+(`COPY_FIRST`): with two stages only one block is in flight, so the 16-row
+up projection starts the copies first; the deeper down projection reads
+first.
+
+The combine runs one program per token over its `top_k` slots in order:
+BF16 rounding, the RMS reduction in the Triton kernel's per-lane layout, the
+gain, BF16 rounding and the weighted FP32 sum, with `enable_fp_fusion=False`.
+It loads the token's ids and routing weights together before the first slot
+(every thread holds all of them and picks a slot's in registers; the expert
+goes through `wave_uniform_i32` for the gain's buffer base), so the slots do
+not each wait on a scalar load.
+
 ### MXFP4 sorted experts
 
 The gfx950 block-sorted path uses native scaled matrix instructions for MXFP4

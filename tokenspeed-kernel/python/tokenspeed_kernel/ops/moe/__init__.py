@@ -2259,7 +2259,14 @@ def relu2_moe_routes(
     if output_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("Expert projections must return BF16 or FP32")
     kernel = select_kernel(
-        "moe", "relu2_routes", dense_format_signature(("x",), (x.dtype,))
+        "moe",
+        "relu2_routes",
+        dense_format_signature(("x",), (x.dtype,)),
+        traits={
+            "weight_dtype": "bf16" if up_scale is None else "mxfp4",
+            "hidden": hidden,
+            "ispp": intermediate,
+        },
     )
     return kernel(
         x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
