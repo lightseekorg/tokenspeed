@@ -84,6 +84,7 @@ def _graph(
         prefill_graph_ordinary_only=ordinary_only,
     )
     graph.dp_size = dp_size
+    graph.dp_forward_coordination = dp_size > 1
     graph.commands = []
 
     def prepare(bucket, bs, _mode, *, capture):

@@ -110,6 +110,7 @@ def _graph(inner, *, is_generation=True, requires_history=False, **config_change
         model_is_mrope=False,
     )
     vars(config).update(config_changes)
+    config.dp_forward_coordination = config.data_parallel_size > 1
     model_runner = SimpleNamespace(
         model=SimpleNamespace(model=inner),
         model_config=SimpleNamespace(

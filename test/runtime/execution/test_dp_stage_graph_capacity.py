@@ -63,6 +63,7 @@ def _rank(rank, rendezvous):
         # Only graph selection runs here; the dictionaries stand in for CUDA captures.
         graph = PrefillGraph.__new__(PrefillGraph)
         graph.dp_size = 4
+        graph.dp_forward_coordination = True
         graph.disable = False
         graph._dp_stage_group = dist.group.WORLD
         graph._captured_hidden_mode = CaptureHiddenMode.NULL

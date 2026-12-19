@@ -201,7 +201,7 @@ def use_deepep_low_latency(ctx: ForwardContext, attn_dp_size: int) -> bool:
         return True
     if mode is DeepEPMode.NORMAL:
         return False
-    if attn_dp_size > 1:
+    if attn_dp_size > 1 and ctx.global_num_tokens is not None:
         return ctx.all_decode_or_idle
     return ctx.forward_mode is not None and ctx.forward_mode.is_decode_or_idle()
 
