@@ -494,14 +494,30 @@ def test_peer_sharing_refuses_what_it_does_not_run_with(overrides, refused):
         _peer_args(**overrides).validate_peer_prefix_options()
 
 
-def test_peer_preconnect_requires_remappable_peer_registration():
-    _memory_peer_args(peer_prefix_preconnect=True).validate_peer_prefix_options()
-    for args in (
-        _peer_args(peer_prefix_preconnect=True),
-        _memory_peer_args(peer_prefix_preconnect=True, peer_prefix_port=None),
-    ):
-        with pytest.raises(ValueError, match="--peer-prefix-preconnect requires"):
-            args.validate_peer_prefix_options()
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("saver", [False, True])
+@pytest.mark.parametrize("preconnect", [False, True])
+def test_preconnect_does_not_restrict_existing_peer_roles(role, saver, preconnect):
+    make = _memory_peer_args if saver else _peer_args
+    args = make(disaggregation_mode=role, peer_prefix_preconnect=preconnect)
+    args.validate_peer_prefix_options()
+
+
+def test_preconnect_without_peer_does_not_enable_sharing():
+    args = _peer_args(
+        peer_prefix_port=None,
+        peer_prefix_landing_tier=None,
+        peer_prefix_preconnect=True,
+    )
+    args.validate_peer_prefix_options()
+    assert args.peer_prefix_port is None
+
+
+def test_preconnect_keeps_the_peer_layout_checks():
+    with pytest.raises(ValueError, match="--disable-prefix-caching"):
+        _peer_args(
+            enable_prefix_caching=False, peer_prefix_preconnect=True
+        ).validate_peer_prefix_options()
 
 
 def _memory_peer_args(**overrides) -> ServerArgs:

@@ -461,7 +461,8 @@ pinned host buffer from one other rank per step, in a rotation over the
 memory domain. A domain of N ranks needs N − 1 steps and two 4 KiB buffers
 per rank. The buffers belong to the registration and never contain model or
 cache data. A failed verification keeps discovery closed. The option moves
-connection setup into resume and is off by default.
+connection setup into resume and is off by default. Workers without a
+remappable peer cache skip this optional step.
 
 Readers must obtain a grant under the current generation before submitting a
 READ. Mooncake can retain remote descriptors keyed by transport address. A

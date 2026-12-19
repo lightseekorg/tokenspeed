@@ -3239,8 +3239,9 @@ class ServerArgs:
         if self.peer_prefix_preconnect and (
             self.peer_prefix_port is None or not self.enable_memory_saver
         ):
-            raise ValueError(
-                "--peer-prefix-preconnect requires --peer-prefix-port and --enable-memory-saver"
+            logger.warning(
+                "Skipping --peer-prefix-preconnect because there are no peer links "
+                "to warm on KV resume"
             )
         if self.peer_prefix_port is None:
             if self.peer_prefix_max_host_landing_size is not None:
@@ -4943,7 +4944,7 @@ class ServerArgs:
         parser.add_argument(
             "--peer-prefix-preconnect",
             action="store_true",
-            help="Warm peer links on KV resume with a verified 4 KiB read per direction.",
+            help="Warm peer links on KV resume. Inactive without peer sharing and memory saver.",
         )
         parser.add_argument(
             "--peer-prefix-port",
