@@ -50,6 +50,10 @@ Calibrate, then build::
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
         build --run-dir RUN --accept-log acc_*.log
 
+Batches above speculative serving's default ``--max-cudagraph-capture-size``
+of 80, which measure_run's engine keeps, run eagerly at the full window: the
+build costs their verifies so.
+
 Batch sizes the logs or the cost data miss get no row (a batch reads its
 nearest lower row); rows equal to the one below them, leading uncapped rows
 and trailing equal buckets are dropped (the table reads the same).
@@ -68,6 +72,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     load_cost_data,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
+    DEFAULT_SPECULATIVE_CAPTURE_SIZE,
     verify_graph_width,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
@@ -164,19 +169,23 @@ def build_w_table(
     step: int = 1024,
     max_context: int = 0,
     min_rounds: int = MIN_ROUNDS,
+    max_graph_bs: int = DEFAULT_SPECULATIVE_CAPTURE_SIZE,
 ) -> tuple[WTable, dict[int, list[dict[int, tuple[float, float, float]]]]]:
     """Per batch size with cost data and acceptance curves and per context
     bucket of ``step`` tokens up to the one holding ``max_context`` (0: the
     cost data's last interval start, so every interval is scored): the verify
-    graph width (of those the cost data measured) with the most accepted
-    tokens per round time (module docstring).
+    graph width (of those the cost data measured, and the one forwarding its
+    widest's rows) with the most accepted tokens per round time (module
+    docstring).
 
     The curve is the widest well-measured verify's (``min_rounds``), with
     widths past it from wider verifies; a round at width ``W`` takes the
     logged time at ``W`` when well measured, else at the widest well-measured
-    width ``R`` with a cost, plus ``cost(W, L) - cost(R, 0)``. A logged width
-    past the cost data's widest, whose verify replays that width's graph,
-    takes its cost.
+    width ``R`` with a cost, plus ``cost(W, L) - cost(R, 0)``. A width past
+    the cost data's widest whose verify forwards the rows it was timed at
+    takes its cost: the narrowest verify graph holding the widest, or the
+    full window for a batch past ``max_graph_bs`` (the CUDA graph sizes
+    measure_run's engine and serving keep by default), which runs eagerly.
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -203,11 +212,12 @@ def build_w_table(
         for w in sorted(curves, key=lambda w: (w in measured, w)):
             al.update(logged[w]["al"])
         base = _verify_ms(cost, 0)
-        # measure_run times a width on the narrowest verify graph holding it:
-        # a verify past its widest width replays that width's graph when no
-        # bucket lies between them, so it costs what that width measured.
+        # measure_run times a width on the narrowest verify graph holding it,
+        # or at the full window for an eager batch: a verify past its widest
+        # width forwarding the same rows costs what that width measured.
         top = max(base)
-        top_graph = verify_graph_width(bs, top, verify_num, full_only=False)
+        eager = bs > max_graph_bs
+        top_graph = verify_graph_width(bs, top, verify_num, full_only=eager)
 
         def cost_width(w: int) -> int:
             return top if top < w <= top_graph else w
@@ -219,9 +229,10 @@ def build_w_table(
         )
         if ref is None:
             continue
-        # The verify graphs measure_run measured (width 1 verifies the root
-        # alone, in the narrowest graph: no speculation).
-        widths = [w for w in sorted(base) if 1 < w <= verify_num]
+        # The verify graphs measure_run measured, and the widest verify
+        # forwarding its widest's rows (width 1 verifies the root alone, in
+        # the narrowest graph: no speculation).
+        widths = [w for w in sorted({*base, top_graph}) if 1 < w <= verify_num]
         row, scores = [], []
         for k in range(buckets):
             # begin_round's interval of the bucket's middle.
@@ -234,7 +245,8 @@ def build_w_table(
             for w in widths:
                 a = _interp(al, w)
                 from_w = w if w in measured else ref
-                v_w, v_from = _interp(at, w), _interp(base, cost_width(from_w))
+                v_w = _interp(at, cost_width(w))
+                v_from = _interp(base, cost_width(from_w))
                 if a is None or v_w is None or v_from is None:
                     continue
                 ms = measured[from_w]["ms"] + v_w - v_from
@@ -346,6 +358,7 @@ def main(argv: list[str] | None = None) -> None:
         "accept_logs": [os.path.basename(p) for p in a.accept_log],
         "verify_num": verify_num,
         "min_rounds": a.min_rounds,
+        "max_cudagraph_capture_size": DEFAULT_SPECULATIVE_CAPTURE_SIZE,
     }
     print(json.dumps(data))
     if a.out != "-":

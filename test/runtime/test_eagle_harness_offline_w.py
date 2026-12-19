@@ -174,13 +174,32 @@ def test_build_costs_a_verify_past_the_widest_measured_width() -> None:
     al = {**_AL, 24: 4.2, 32: 4.3}
     accept = {16: {32: {"rounds": 100, "ms": 40.0, "requests": 1600, "al": al}}}
     table, report = build_w_table(data, accept, verify_num=32, step=1024)
-    # Width 16: 4.0 / (40 - 10) ms beats 4.2 / 40 ms at 24 and 3.6 / 28 at 8.
+    # Width 16: 4.0 / (40 - 10) ms beats 4.2 / 40 ms at 24, 4.3 / 40 ms at
+    # 32 and 3.6 / 28 at 8.
     assert table.rows == ((16, (16, 16)),)
-    assert report[16][0][24][1] == 40.0 and report[16][0][16][1] == 30.0
+    assert report[16][0][32][1] == report[16][0][24][1] == 40.0
+    assert report[16][0][16][1] == 30.0
     # Cost data up to a rung (16): the w32 verify's graph is not measured.
     data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0}])}
     with pytest.raises(ValueError):
         build_w_table(data, accept, verify_num=32, step=1024)
+
+
+def test_build_costs_an_eager_batchs_verifies_at_the_full_window() -> None:
+    # Window 32, bs16 past the CUDA graph sizes (8): measure_run timed every
+    # width eagerly, at 32 rows; serving logged the full window (w32).
+    data = {16: _cost([{1: 30.0, 4: 30.0, 8: 30.2, 16: 30.4}])}
+    al = {**_AL, 32: 4.2}
+    accept = {16: {32: {"rounds": 100, "ms": 40.0, "requests": 1600, "al": al}}}
+    # As graphs, width 16's 16-row graph is not the w32 verify's.
+    with pytest.raises(ValueError):
+        build_w_table(data, accept, verify_num=32, step=1024)
+    table, report = build_w_table(
+        data, accept, verify_num=32, step=1024, max_graph_bs=8
+    )
+    # Width 32 at width 16's cost: 4.2 / 40 ms beats 4.0 / 40 ms.
+    assert table.rows == ((16, (32, 32)),)
+    assert report[16][0][32][1] == report[16][0][16][1] == 40.0
 
 
 def test_build_needs_a_well_measured_curve() -> None:
@@ -241,6 +260,7 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     assert written["window"] == 16
     assert written["meta"]["accept_logs"] == ["acc_c16.log"]
     assert written["meta"]["verify_num"] == 16
+    assert written["meta"]["max_cudagraph_capture_size"] == 80
     # The served table reads the same file.
     table = parse_w_table(str(run / run_dir_w_table(16)))
     assert table == WTable(step=1024, rows=((16, (8,)),), window=16)
