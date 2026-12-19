@@ -64,8 +64,10 @@ from tokenspeed.runtime.layers.attention.backends.state.mamba import (
 )
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (
     PACKED_TREE_VERIFY_MIN_NODES,
+    packed_tree_verify,
     tree_node_state_nodes,
 )
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 BATCH = 2
 DRAFT_TOKENS = 3
@@ -610,6 +612,55 @@ def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
         assert backend._tree_node_states is None
         return
     assert backend._tree_node_states.shape[:2] == (BATCH, node_states)
+
+
+# An EAGLE-Harness tree of 16 nodes; its verify samples with tree rejection.
+_HARNESS_TREE = dict(
+    model="test/model",
+    speculative_algorithm="EAGLE4",
+    speculative_eagle_topk=4,
+    speculative_num_steps=12,
+    speculative_num_draft_tokens=16,
+    speculative_exec_mode=0,
+    speculative_data_path="/cost/data",
+    sampling_backend="triton",
+    max_num_seqs=4,
+)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "packed"),
+    [
+        ({}, True),
+        ({"enforce_eager": True}, False),
+        ({"cudagraph_capture_sizes": [1]}, False),
+        ({"max_cudagraph_capture_size": 1}, False),
+        ({"max_num_seqs": 1}, False),
+        (
+            {
+                "speculative_compute_intensity": "chain_intensity",
+                "speculative_eagle_topk": 1,
+                "speculative_num_steps": 15,
+                "max_num_seqs": 64,
+            },
+            False,
+        ),
+        (
+            {
+                "speculative_algorithm": "EAGLE3",
+                "speculative_exec_mode": -1,
+                "speculative_num_steps": 4,
+            },
+            False,
+        ),
+    ],
+)
+def test_a_tree_verifies_packed_only_with_a_batch_decode_graph(overrides, packed):
+    """Only a decode graph's replay narrows a batch's verify, so a server with
+    no decode graph of two requests or more (eager, a ladder of batch 1) never
+    packs and keeps no width-4 node states; neither do chains or other trees."""
+    server_args = ServerArgs(**{**_HARNESS_TREE, **overrides})
+    assert packed_tree_verify(server_args) is packed
 
 
 def _verify_one_request(backend, pool, inputs, rows):
