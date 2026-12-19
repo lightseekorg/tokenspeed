@@ -37,7 +37,9 @@ register_cuda_ci(
 
 @torch.inference_mode()
 def _check_prims_plan_release() -> None:
+    """Verify warmed, eager, and captured Prims plans survive release/resume."""
     from tokenspeed_kernel.ops.attention.dsa import dsa_decode, dsa_prefill
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
     from tokenspeed_kernel.platform import pdl_enabled
     from tokenspeed_kernel.thirdparty.flashinfer import dsa_prims
     from tokenspeed_kernel.workspace import capture_session, register_workspace_region
@@ -67,7 +69,7 @@ def _check_prims_plan_release() -> None:
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
 
-    def launch(mode: str, rows: int) -> torch.Tensor:
+    def launch(mode: str, rows: int, *, use_full_lengths: bool = False) -> torch.Tensor:
         function = dsa_decode if mode == "decode" else dsa_prefill
         kwargs = {"q_len_per_req": 5} if mode == "decode" else {}
         return function(
@@ -75,7 +77,7 @@ def _check_prims_plan_release() -> None:
             kv_cache=kv,
             sparse_kv_cache=None,
             topk_slots=slots[:rows],
-            topk_lens=lengths[:rows],
+            topk_lens=None if use_full_lengths else lengths[:rows],
             max_seqlen_k=4096,
             qk_nope_head_dim=128,
             kv_lora_rank=512,
@@ -91,13 +93,17 @@ def _check_prims_plan_release() -> None:
             **kwargs,
         )
 
-    def eager(mode: str, rows: int) -> torch.Tensor:
-        with torch.cuda.stream(stream):
-            return launch(mode, rows).cpu()
+    def eager(
+        mode: str, rows: int, *, warm: bool = False, use_full_lengths: bool = False
+    ) -> torch.Tensor:
+        with torch.cuda.stream(stream), kernel_warmup(enabled=warm):
+            return launch(mode, rows, use_full_lengths=use_full_lengths).cpu()
 
+    # Warm prefill buckets 1..8, run partial bucket (3) and eager decode (10).
     expected = {
-        (mode, rows): eager(mode, rows)
-        for mode, rows in [("prefill", 8), ("decode", 10)]
+        ("prefill", 8, False): eager("prefill", 8, warm=True),
+        ("prefill", 3, False): eager("prefill", 3),
+        ("decode", 10, False): eager("decode", 10),
     }
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
@@ -113,9 +119,16 @@ def _check_prims_plan_release() -> None:
         tensors = {
             tensor.data_ptr(): tensor for tensor in [q, kv, slots, lengths, output]
         }
-        plans = [*dsa_prims._plans.values(), *dsa_prims._captured_plans.values()]
+        plans = [
+            *dsa_prims._plans.values(),
+            *dsa_prims._warmed_plans.values(),
+            *dsa_prims._captured_plans.values(),
+        ]
         for plan in plans:
-            for tensor in [*plan.offsets.values(), *plan.full_lengths.values()]:
+            plan_tensors = [plan.base_offsets, plan.offsets]
+            if plan.full_lengths is not None:
+                plan_tensors.append(plan.full_lengths)
+            for tensor in plan_tensors:
                 tensors[tensor.data_ptr()] = tensor
         retained = [
             (tensor, pointer, tensor.view(torch.uint8).cpu())
@@ -142,23 +155,34 @@ def _check_prims_plan_release() -> None:
         for tensor, pointer, value in retained:
             assert tensor.data_ptr() == pointer
             assert torch.equal(tensor.view(torch.uint8).cpu(), value)
-        for (mode, rows), reference in expected.items():
-            torch.testing.assert_close(eager(mode, rows), reference, rtol=0, atol=0)
+        for (mode, rows, use_full), reference in expected.items():
+            torch.testing.assert_close(
+                eager(mode, rows, use_full_lengths=use_full),
+                reference,
+                rtol=0,
+                atol=0,
+            )
         with torch.cuda.stream(stream):
             graph.replay()
             torch.testing.assert_close(
                 output[:10].cpu(), expected_graph, rtol=0, atol=0
             )
         if cycle == 0:
-            for mode, rows in [
-                ("prefill", 17),
-                ("prefill", 18),
-                ("decode", 35),
-                ("decode", 40),
+            # Cold below-capacity first runs (prefill 17->32, decode 35->40)
+            # and lazy full_lengths (topk_lens=None) stay in workspace region.
+            for mode, rows, use_full in [
+                ("prefill", 17, False),
+                ("prefill", 32, False),
+                ("prefill", 18, True),
+                ("decode", 35, False),
+                ("decode", 40, False),
             ]:
-                expected[mode, rows] = eager(mode, rows)
+                expected[mode, rows, use_full] = eager(
+                    mode, rows, use_full_lengths=use_full
+                )
         print(
-            f"cycle {cycle + 1}: ordinary={ordinary}, pointers/data preserved, eager and graph correct",
+            f"cycle {cycle + 1}: ordinary={ordinary}, pointers/data preserved, "
+            "eager and graph correct",
             flush=True,
         )
     register_workspace_region(None)
@@ -169,6 +193,7 @@ def _check_prims_plan_release() -> None:
     reason="requires native CUDA VMM memory-saver hooks",
 )
 def test_prims_plans_survive_release_and_lazy_metadata_growth() -> None:
+    """Run CUDA VMM release/resume checks for Prims plans and lazy metadata."""
     memory_saver = pytest.importorskip("torch_memory_saver")
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("requires SM100 or SM103")
