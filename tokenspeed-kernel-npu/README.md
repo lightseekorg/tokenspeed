@@ -1,6 +1,6 @@
-# TokenSpeed-kernel-npu
+# TokenSpeed-Kernel-NPU
 
-TokenSpeed-kernel-npu contains Ascend-specific implementations used by
+TokenSpeed-Kernel-NPU contains Ascend-specific implementations used by
 TokenSpeed. Applications import operators from `tokenspeed-kernel`, which owns
 registration and dispatch to this package.
 
@@ -12,6 +12,9 @@ additional `flash_ops` or OPP operators. An implementation in this package
 doesn't imply CI coverage for every model or configuration.
 
 ## Development environment
+
+Use the prepared model CI stack and source checkout paths below to develop and
+run Ascend NPU workloads.
 
 ### Prepared model CI stack
 
@@ -53,11 +56,11 @@ same checkout. It selects CPU torchvision to match CPU torch and checks
 `PreTrainedModel` imports before serving. A CUDA-linked torchvision wheel can
 otherwise fail with `operator torchvision::nms does not exist` on this stack.
 
-The installer loads runtime and kernel modules through `PYTHONPATH` instead of
-installing them in editable mode. It expects compatible image packages and
-doesn't install CANN or the host driver. Keep the image's pytest 8 requirement
-for Triton-Ascend instead of replacing it with the runtime project's
-development-test pin.
+The runtime and kernel modules are loaded from the checkout through
+`PYTHONPATH`; the installer doesn't install them in editable mode. It expects
+compatible image packages and doesn't install CANN or the host driver. Keep the
+image's pytest 8 requirement for Triton-Ascend instead of replacing it with the
+runtime project's development-test pin.
 
 ### Package compatibility and optional dependencies
 
@@ -71,6 +74,9 @@ instructions, see the [serving guide](../docs/serving/ascend-memory-saver.md).
 
 ## Operator behavior and optional dependencies
 
+The following sections summarize Ascend-specific operator behavior, precision
+contracts, and optional runtime packages.
+
 ### Attention and normalization
 
 Per-head Q/K normalization uses native RMSNorm. RoPE supports K-only updates
@@ -82,12 +88,18 @@ block implementations. Decode and schedule calls require an explicit
 Index-K RMS normalization uses the checkpoint's `rms_norm_eps` in both the
 composed path and the fused decode prologue.
 
-### MoE and activation
+RMSNorm accepts FP32 checkpoint scales with BF16 activations. It promotes mixed
+inputs for the CANN operation and returns the activation dtype, preserving the
+caller's output buffer and residual storage.
+
+### Over-embedding
 
 LongCat OE host-table registration and packed lookup use the `custom` Torch
 namespace supplied by the unified `flash_ops` `.run` installation. Source that
 installation's environment script before starting the engine. Missing current
 operators fail during model preparation; retired namespace aliases aren't used.
+
+### MoE and activation
 
 The BF16 local-expert chain keeps FP32 router coefficients through
 `FinalizeRouting`. Expert GEMM inputs, weights, and outputs remain BF16;
@@ -96,10 +108,6 @@ routing coefficients aren't rounded to BF16 before the weighted sum.
 The runtime's unclamped `SiluAndMul` uses the fused NPU SwiGLU operator through
 `tokenspeed-kernel`, including shared-expert FFNs. Clamped activations keep the
 native FP32 calculation; FP8 output is unsupported on NPU.
-
-RMSNorm accepts FP32 checkpoint scales with BF16 activations. It promotes mixed
-inputs for the CANN operation and returns the activation dtype, preserving the
-caller's output buffer and residual storage.
 
 The Ascend plugin prepares a `W4A4GroupedPlan` for prefill. Fused decode and
 prefill share weights for NN checkpoints. For an NT checkpoint, the loader
@@ -140,7 +148,7 @@ current-row store.
 
 Each rank expands all visible KV with its own KV-B weight, calls the dense MLA
 attention once per request, and projects its local-head output with the
-original O shard. CommManager retains the output ReduceScatter, so no
+original O shard. CommManager retains the output ReduceScatter. No
 additional LSE merge or complete-weight copy is needed. Causal attention with a
 cached prefix uses bottom-right alignment. CPU scheduler lengths pass directly
 without a device length readback.
@@ -149,6 +157,9 @@ MLA decode partial packing reuses its compiled kernel across changing batch
 sizes and preserves empty-shard masks during graph replay.
 
 ## Tests and model serving
+
+Validate operator behavior with pytest and check end-to-end serving through the
+model evaluation workflow.
 
 ### Run operator tests
 
@@ -186,7 +197,13 @@ custom-operator paths.
 
 ## Implementation notes
 
+These notes document internal buffer management, hardware-specific execution
+paths, and runtime adapters.
+
 ### DSA and MLA prefill transport
+
+Context-parallel prefill transport shares a persistent workspace across layers
+to gather historical KV pages and commit current rows.
 
 #### Workspace and communication
 
@@ -229,7 +246,7 @@ contiguous ownership block reuse unpacked values for a bulk cache write.
 Partial pages and irregular slots retain per-row writes, including valid rows
 in a tile that crosses the cache extent. Both planes stay in the same kernel.
 
-#### Capacity and lifetime
+#### Capacity sizing
 
 For history capacity `H`, current capacity `C`, group degree `D > 1`, and null
 rows `N`, define `A = ceil(C / (128 D)) * 128 D` and `S = max(H, ceil(C / D))`.
@@ -241,12 +258,16 @@ The cache recipe page-rounds `chunk_prefill_kv_size`, or the model context
 length if omitted, to obtain `H`. The scheduler enforces this summed KV-page
 bound, including cached prefixes. Decode history distribution is unchanged.
 
+#### Transport testing
+
 Run `test/test_mla_cp_transport.py` with `torchrun` and an explicit
 `TEST_OUTPUT` directory. It checks shared history, empty and uneven owners,
 both planes, singleton-head shapes, partial pages, and repeated layer reuse.
 CPU buffer tests use real Torch storage and substitute unavailable kernels and
 collectives; they don't establish hardware correctness or full-model serving
 capacity.
+
+#### Fused decode communication
 
 Prepared fused decode retains the `npu_dcp_merge_topk` and
 `npu_dsa_merge_lse_direct` communication operators. Errors propagate without
@@ -262,6 +283,9 @@ has keys. Nonempty rows keep their original output and LSE. Repeated prefix
 merges therefore preserve a zero-history request's current causal result.
 
 ### DeepSeek V4.1 on Ascend 950
+
+Running DeepSeek V4.1 on Ascend 950 requires pinned native decode wheels and
+model-specific MoE, attention, and indexing paths.
 
 #### Build native wheels
 
@@ -290,7 +314,7 @@ A stock FlashMLA wheel with the same version lacks `decode_page_planar`. Paged
 full decode requires DeepSelect's per-row `end` and `return_value` API and
 supports fewer than 2,097,152 score columns per row.
 
-#### MoE execution
+#### MoE and mHC execution
 
 For MXFP4 routed experts, use `--moe-backend mega_moe` with MoE TP 1 and an EP
 process group. The expert intermediate size must be at least 512 and a multiple
@@ -299,23 +323,25 @@ weights and compatible FP8 shared experts into their checkpoint parameter
 storage and shares one symmetric communication buffer across sequential layers
 of the same geometry.
 
-Sparse attention passes the compact BF16 prefill workspace to Ascend FlashMLA.
-Fused decode reads selected SWA and global KV records directly from
-TokenSpeed's page-planar caches. It uses separate data and scale planes at the
-page stride.
-
 V4.1 routes text tokens from BF16 hidden states using DeepGEMM-Ascend MegaGate.
 The expert correction bias affects selection. Expert outputs use the six
 selected unbiased scores after normalization and routing scale. Prefill
 benchmarks can also request native random routing from MegaGate. The
 [MoE operator documentation](../tokenspeed-kernel/python/tokenspeed_kernel/ops/moe/README.md#ascend-950-megamoe-inputs)
-describes its mask, output buffers, and selection process.
+describes its mask, output buffers, and how to enable native random routing.
 
 The native shifted mHC operator combines the previous sublayer output with its
 residual and computes the next layer's mixture coefficients. The attention
 handoff can also return group-32 FP8 activations and packed scales for the Q/KV
 projection. During prefill, the FFN handoff can write BF16 for the router and
 group-32 FP8 activations and scales into MegaMoE's input buffers.
+
+#### Sparse attention
+
+Sparse attention passes the compact BF16 prefill workspace to Ascend FlashMLA.
+Fused decode reads selected SWA and global KV records directly from
+TokenSpeed's page-planar caches. It uses separate data and scale planes at the
+page stride.
 
 #### Indexer and compression
 
