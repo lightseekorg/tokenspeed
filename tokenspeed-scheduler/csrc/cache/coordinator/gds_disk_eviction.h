@@ -210,16 +210,24 @@ private:
                 std::uint32_t kept_overlay_gen = 1;
                 auto record_kept_evictions = [&](const VictimGroup& g) {
                     if (remaining_unbacked == 0) return;
+                    bool affects_other_paths = (g.dropped_unbacked_node == nullptr);
                     if (g.dropped_unbacked_node != nullptr) {
-                        kept_evicted_nodes.insert(g.dropped_unbacked_node);
+                        if (kept_evicted_nodes.insert(g.dropped_unbacked_node).second &&
+                            g.dropped_unbacked_node->first_child != nullptr) {
+                            affects_other_paths = true;
+                        }
                     }
                     for (const auto* kv_node : g.evicted_kv_nodes) {
-                        kept_evicted_nodes.insert(kv_node);
+                        if (kept_evicted_nodes.insert(kv_node).second && kv_node->first_child != nullptr) {
+                            affects_other_paths = true;
+                        }
                     }
                     for (const auto& m : g.members) {
                         kept_disk_overlay.removed_disk.insert(m.key);
                     }
-                    ++kept_overlay_gen;
+                    if (affects_other_paths) {
+                        ++kept_overlay_gen;
+                    }
                 };
                 for (auto it = planned_groups_.rbegin(); it != planned_groups_.rend(); ++it) {
                     if (it->members.empty()) continue;
@@ -260,9 +268,9 @@ private:
         struct MinimizeNodeMemo {
             std::uint8_t dev_state{0};  // 0 = unknown, 1 = false, 2 = contiguous Device prefix [0, node]
             std::uint8_t mem_state{0};  // 0 = unknown, 1 = false, 2 = Dev prefix + (Host|Promise) suffix
+            bool route_failed{false};   // monotonic: once full-attention prefix [0, node] fails, it never recovers
+            bool hit_kept{false};       // monotonic: once ancestor path intersects kept_evicted_nodes, it stays true
             std::uint32_t pass_gen{0};  // overlay generation where full-attention prefix [0, node] passed
-            std::uint32_t fail_gen{0};  // overlay generation where full-attention prefix [0, node] failed
-            std::uint32_t hit_gen{0};   // overlay generation where ancestor path intersected kept_evicted_nodes
             std::uint32_t miss_gen{0};  // overlay generation where ancestor path missed kept_evicted_nodes
         };
 
@@ -334,7 +342,7 @@ private:
             bool hit = false;
             while (cur != nullptr) {
                 if (const auto it = minimize_memo_.find(cur); it != minimize_memo_.end()) {
-                    if (it->second.hit_gen == gen) {
+                    if (it->second.hit_kept) {
                         hit = true;
                         break;
                     }
@@ -353,7 +361,7 @@ private:
             for (const BoundaryTree::Node* visited : memo_chain_) {
                 auto& m = minimize_memo_[visited];
                 if (hit) {
-                    m.hit_gen = gen;
+                    m.hit_kept = true;
                 } else {
                     m.miss_gen = gen;
                 }
@@ -387,13 +395,16 @@ private:
             while (cur != nullptr) {
                 if (const auto it = minimize_memo_.find(cur); it != minimize_memo_.end()) {
                     const MinimizeNodeMemo& cm = it->second;
-                    if (cm.dev_state == 2 || cm.mem_state == 2 || cm.pass_gen == gen) break;
-                    if (cm.fail_gen == gen) {
+                    if (cm.route_failed) {
                         for (const BoundaryTree::Node* desc : memo_chain_) {
-                            minimize_memo_[desc].fail_gen = gen;
+                            auto& dm = minimize_memo_[desc];
+                            dm.dev_state = 1;
+                            dm.mem_state = 1;
+                            dm.route_failed = true;
                         }
                         return false;
                     }
+                    if (cm.dev_state == 2 || cm.mem_state == 2 || cm.pass_gen == gen) break;
                 }
                 memo_chain_.push_back(cur);
                 cur = fullPageParent(cur);
@@ -409,12 +420,12 @@ private:
                 if (!struct_ok) {
                     nm.dev_state = 1;
                     nm.mem_state = 1;
-                    nm.fail_gen = gen;
+                    nm.route_failed = true;
                     for (auto rem = it + 1; rem != memo_chain_.rend(); ++rem) {
                         auto& rm = minimize_memo_[*rem];
                         rm.dev_state = 1;
                         rm.mem_state = 1;
-                        rm.fail_gen = gen;
+                        rm.route_failed = true;
                     }
                     return false;
                 }
@@ -434,12 +445,12 @@ private:
                 if (nm.mem_state == 2 || pageAllRoutingBlocksOnLower(*n, kept_disk_overlay)) {
                     nm.pass_gen = gen;
                 } else {
-                    nm.fail_gen = gen;
+                    nm.route_failed = true;
                     for (auto rem = it + 1; rem != memo_chain_.rend(); ++rem) {
                         auto& rm = minimize_memo_[*rem];
                         rm.dev_state = 1;
                         rm.mem_state = 1;
-                        rm.fail_gen = gen;
+                        rm.route_failed = true;
                     }
                     return false;
                 }
