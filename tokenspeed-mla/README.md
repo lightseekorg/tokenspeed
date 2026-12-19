@@ -109,6 +109,37 @@ The FP16/BF16 implementation retains its existing split-KV heuristic, reducer
 capacity and PDL waits. The selected layout is part of the compile cache key.
 The wrapper keeps tiling, workspace sizing, and kernel selection consistent.
 
+On SM100 and SM103 the FP8 M128 kernel shares five stages of storage
+between K and V for both fixed and variable lengths. Each CTA reads 64
+keys for QK. After QK it keeps half of each 256-channel group and loads
+the other 64 keys for its own channels. This halves the V transfer volume.
+PV releases the stage to the K loader.
+
+QK can run two tiles ahead of PV. The persistent kernel fits the fifth
+K stage by using one probability buffer. Variable-length schedules
+benefit from two probability buffers on shorter runs. They release the
+RoPE portion after QK, so three RoPE stages suffice and leave room for
+both buffers.
+
+The load and MMA warps borrow registers from softmax. Split-KV marks
+streaming KV reads for early L2 eviction to keep partials cached for
+reduction. On SM100 each softmax lane reads its 64 FP32 scores in one
+tensor memory load when splitting KV. The FP32 operation order is unchanged.
+
+For variable lengths, both uniform and per-request splits store each
+split's output rows and LSEs contiguously within their respective buffers.
+This improves write locality without increasing workspace size. For up
+to 32 splits, the reducer loads eight at a time to limit register use.
+
+For fixed lengths (`is_var_seq=False`) with automatic splitting, the
+Blackwell M128 path also considers distributing long KV sequences over
+several waves of CTA pairs. It uses the caller's available workspace and
+keeps the original one-wave plan for short sequences or small grids.
+For example, on B200 with B16, H96 and KV64K, three splits use 36.07 MiB
+at Q4 and 72.14 MiB at Q8. A caller with zero workspace can still run
+these shapes unsplit. Changing the split count can change FP8 rounding.
+Variable-length and per-request decode keep their original split budgets.
+
 A uniform split cuts every request of the batch into `split_kv` chunks, so in
 a batch of very different lengths the longest request sets the kernel time.
 FP8, BF16 and FP16 decode can instead take per-request split counts
@@ -143,6 +174,12 @@ The startup bound covers all batches up to the configured maximum. Counts and
 offsets and the chunk map are refreshed in place between CUDA graph replays,
 without recompilation. A sliced batch keeps the original plan's entire chunk
 map and slices only counts and offsets; the kernel rebases its request indices.
+
+The compact workspace covers the launch grid's chunk capacity, including
+every chunk a retained slice may use. Blackwell FP8 resolves the chunk
+map and KV tile range during pipeline setup. It preserves the split counts
+and FP32 accumulation order and needs no host read of the device lengths.
+
 Target verification, chain drafting, multi-depth MTP and block drafting
 refresh the same metadata when their cache lengths change. With compacted
 KVP/DCP pages, planning follows the local-length refresh and uses the gathered
@@ -177,53 +214,106 @@ an explicit `compute_capability=(10, 0)`, `(10, 3)`, or `(10, 7)`.
 
 On SM107, an `out` tensor with dtype `torch.float8_e4m3fn` selects
 [`mla_decode_fp8_sm107.py`](python/tokenspeed_mla/mla_decode_fp8_sm107.py).
-The kernel packs query/head rows into M256 tiles and uses 4-CTA clusters
-to separate QK/softmax from PV, with a 2-CTA fallback. BF16 output keeps
-using the shared kernel.
+The wrapper packs rows in query-token then head order. The mixed grid
+schedules M256 tiles on four CTAs, splitting QK/softmax and PV between
+pairs. A fallback pair handles one 128-row half. A dedicated two-CTA grid
+uses the same pair code and schedules M128 tiles directly.
 
-The M256 kernel and its 2-CTA fallback also support native BF16 output for
-direct launches through `_sm107_fp8_out_decode`. The compilation helper takes
-an explicit `output_dtype`, which determines the output tensor type and is
-part of the compile cache key. Epilogues, the split-KV reducer, and empty-row
-stores write the selected dtype directly; no conversion kernel is needed.
-Q/KV and probabilities remain FP8, and split-KV partials remain FP32. Changing
-the output dtype does not change split selection or softmax precision.
-BF16 results are checked against an FP32 reference; bitwise equality with
-the shared M128 kernel is not guaranteed because the computation order and
-normalization parameters differ.
+FP8 output uses a dedicated pair when all rows fit in M128. For three M128
+tiles, a pair grid avoids the padding of two M256 tiles. At KV capacities
+of at least 16K, it is useful when two splits fit in a wave or the unsplit
+grid uses at least 75% of the available pair slots across waves. Wider
+queries can also use pairs from 16K to 64K when at least 16 splits per
+tile fit in one wave.
+
+For 257 to 384 packed rows at KV capacities of at least 64K, a nearly
+full grid with spare pairs can use one M256 tile and an M128 tail.
+A four-CTA cluster processes the wide tile or two independent tails.
+A two-CTA cluster processes half a wide tile or one tail. The planner
+checks both cluster capacities, the split floor and the available tail
+slots. It groups tails in pairs of requests, so odd batches keep their
+uniform tile height. The layout and reducer capacity are compile-time
+choices. Batch size, KV length and split count remain runtime inputs.
+
+The public BF16 output path keeps using the shared kernel. Direct BF16
+launches through `_sm107_fp8_out_decode` keep the mixed grid. Each grid writes
+the selected dtype directly, including in the reducer and empty-row stores. Q/KV and
+probabilities remain FP8. See [partial storage](#fp8-split-kv-partial-storage)
+for the split-KV output precision.
 
 The public wrapper uses FP32 for softmax exponentials and row sums. Packed
 FP16 softmax remains an explicit option for direct kernel construction.
-In the mixed-cluster kernel, both precisions handle each softmax group's
-final tile in the masked tail loop. This removes final-sum exchange branches
-from the full-tile loop while preserving causal masks and odd/even tile counts.
-Unsplit walks retain the normalization base for maximum increases of up to
-4 log2 units; split chunks use 8. This reduces PV rescaling and bounds the
-unnormalized probabilities by 16 and 256 respectively, within FP8 E4M3's range.
-The normalization base affects FP8 rounding, so output and LSE accuracy are
-checked against an FP32 reference.
+In the two-CTA path one warp group carries the running maximum and sum in
+registers. Each CTA reads 64 keys. The PV operand can reuse half the
+128-channel slabs at the same shared memory offsets. After QK completes,
+TMA replaces only the other half. PV completion releases the slot for K.
+The shared ring includes K RoPE data. It has seven stages with separate
+K and V producers. For multi-tile pair grids with more than eight splits,
+one warp issues both loads with V trailing K by three tiles in a six-stage
+ring. K starts before the shared Q load. Adjacent rows write adjacent
+partial LSE values. For FP32 partials on these short walks, the producer
+groups 16 rows of 128 channels per stripe. The reducer uses the same
+layout and keeps four contiguous channels per lane. This changes neither
+the workspace size nor the FP32 summation order.
 
-Automatic split-KV planning uses the capacity of full 4-CTA clusters, reserves
-`clusters // 16` slots, and targets one wave of work. The wrapper preserves
-an explicit `min_split_kv` and normalizes the result to nonempty partitions.
-This limits workspace traffic and reduction work, but can reduce parallelism
-too far for some shapes. The H96/B16/Q4 cases regress when the split count
-drops from three to one.
+In the four-CTA path, two softmax groups alternate tiles. For pages of
+64 tokens or fewer, TMA multicasts the matching K slabs to the PV pair.
+The two physical rings share the same stage and barrier offsets. The PV
+pair reserves two slots when the QK pair loads the two halves of Q.
+A 128-token page uses separate V transfers because a V load spans both
+K halves. For static grids with a page per K half, the V loader reads
+the next page index before it waits for the current stage. Each softmax
+warp sends its 32 rows of FP8 probabilities to the PV peer in a 4 KiB
+transfer. One barrier tracks all four transfers. Static mixed grids
+use 12 warps per CTA. The two softmax groups use two correction slots
+for uniform-height static grids and four for mixed heights or cluster
+launch control (CLC).
 
-The M256 kernel always packs query/head rows into 256-row tiles and supports
-up to four tiles per request for either output dtype, including H96 and
-partial final tiles.
-The kernel supports causal/non-causal attention, split-KV, LSE, PDL, and CUDA
-graphs; it does not support sliding windows, DCP, or `local_visible_lens`.
-Rows with no visible keys produce zero output and `-inf` LSE.
+The kernel can keep the normalization base for small increases in row
+maximum to skip PV rescaling. Direct output grids and mixed-height grids
+that can store M256 directly use a threshold of 4 log2 units. Other split
+grids use 8. The corresponding probability bounds of 16 and 256 fit in
+FP8 E4M3. Changes in partitioning can change FP8 rounding, so output
+and LSE are compared with an FP32 reference.
+
+Automatic split-KV planning starts with one wave. A pair grid trims 17
+splits to 16 and 33 or 34 to 32 to avoid extra reduction work. Up to 16
+splits, the reducer keeps weights in registers. Larger reductions share
+weights through shared memory. Predicated loads zero-fill inactive splits,
+so the reducer can accumulate a whole prefetched group in split order.
+
+At KV capacities of 64K or more, an M256 grid can divide the last KV
+partition of overflow requests into two walks of about 2:1. Requests
+that fit in the preferred clusters keep their regular splits. With one
+regular partition they write the final output directly. The launch grid
+omits unused slots. Both cluster shapes and the reducer compute the same
+bounds from the actual KV length. Explicit split floors above one disable
+this request-specific subdivision.
+
+On mixed-height grids the M128 tail has a separate split count. For
+example, on 204 SMs with 384 rows per request, B16 uses two equal walks
+on M256 and three walks of about 3:3:1 on M128. B64 processes M256
+directly and splits M128 about 7:1. B4 at 128K uses eight wide walks
+and ten tail walks with a shorter final chunk. Static grids handle these
+assignments and small mixed splits. Dedicated split FP8 pairs enumerate
+adjacent splits of a query tile along X and mark streamed K/V for early
+L2 eviction at eight or more splits. Other grids retain CLC.
+
+Workspace bytes equal the number of staged rows times the allocated
+split count times `512 * P + 4`, where `P` is 2 for FP16 partials or
+4 for FP32. Uniform grids stage `ceil(H * q_len / M) * M` rows per
+split request. Mixed-height grids use the tail split count, FP32
+partials, and 384 rows per request or just 128 when the wide tile
+stores directly. The public sizing helper covers both layouts.
+
+The SM107 kernel supports up to 1,024 query rows per request, partial final
+tiles, causal and non-causal attention, split-KV, LSE, PDL and CUDA graphs.
+It does not support sliding windows, DCP or `local_visible_lens`. Rows with
+no visible keys produce zero output and `-inf` LSE.
 
 SM107 FP8/BF16-output compilation and GPU regression tests reject CuTe DSL warnings.
 The mixed-cluster kernel issues CLC queries directly and owns its unswizzled
 grid and response decoding, avoiding the deprecated example scheduler classes.
-
-H96/Q4 fills 75% of M256 tiles; H96/Q8 fills them completely. M128 packing
-fills three and six tiles respectively, so relative performance depends on
-tile utilization as well as batch size and split-KV scheduling.
 
 Other optimizations include:
 
@@ -238,7 +328,7 @@ Other optimizations include:
   settings are included in the compile cache.
 - Use the 2CTA UTCMMA instruction to reduce shared memory usage.
 - Use as few mbarriers as possible.
-- Split the KV loading warp to get more latency-hiding ability. After loading K, V is already in the L2 cache. Loading K of the next tile does not have to wait for the completion of V loading.
+- Separate K and V load warps can issue requests for different tiles concurrently.
 - Use multiple stages (sub-tiling) for STG in the epilogue.
 
 Collect the performance numbers with this command line:
@@ -256,6 +346,73 @@ python ./tokenspeed-mla/python/tokenspeed_mla/mla_decode_fp8.py \
   --num_heads 16 \
   --skip_ref_check
 ```
+
+#### SM107 FP8 decode latency
+
+Compared with `d59d75f90`, the geometric mean speedup over 16 H96
+cases was **3.11%** (Q4 **4.52%**, Q8 **1.71%**). Fourteen cases
+improved, led by B64 Q4 at 128K KV (**12.22%**). B1 and B4 Q4 at
+64K slowed down by 0.14% and 0.05%. The eight H12 control cases
+slowed down by 0.14% on average.
+
+Cells show baseline → updated median latency in microseconds, followed by
+`baseline / updated - 1` computed before rounding. B is batch size, H is
+heads per device and Q is query tokens per request. KV lengths use
+1K = 1,024 tokens.
+
+| B | KV | H96 Q4 | H96 Q8 | H12 Q4 |
+|--:|---:|-------:|-------:|-------:|
+| 1 | 64K | 18.19 → 18.22 (-0.14%) | 26.61 → 26.57 (+0.15%) | 14.97 → 15.01 (-0.27%) |
+| 1 | 128K | 27.35 → 27.33 (+0.08%) | 46.50 → 46.45 (+0.09%) | 19.55 → 19.60 (-0.23%) |
+| 4 | 64K | 47.64 → 47.66 (-0.05%) | 84.14 → 81.19 (+3.63%) | 27.13 → 27.04 (+0.32%) |
+| 4 | 128K | 94.38 → 92.35 (+2.20%) | 153.14 → 146.54 (+4.50%) | 45.29 → 45.46 (-0.37%) |
+| 16 | 64K | 181.72 → 171.73 (+5.82%) | 268.19 → 261.28 (+2.64%) | 74.84 → 75.13 (-0.40%) |
+| 16 | 128K | 334.27 → 309.58 (+7.98%) | 519.19 → 506.71 (+2.46%) | 133.97 → 134.18 (-0.16%) |
+| 64 | 64K | 662.92 → 609.40 (+8.78%) | 1012.14 → 1010.54 (+0.16%) | 274.75 → 274.98 (-0.08%) |
+| 64 | 128K | 1371.32 → 1221.94 (+12.22%) | 2071.23 → 2067.67 (+0.17%) | 537.29 → 537.02 (+0.05%) |
+
+The extra splits increased FP32 workspace for seven H96 cases. B4 Q4
+at 128K and B4 Q8 at both lengths went from 24.05 to 30.06 MiB. At
+both lengths, B16 Q4 went from 24.05 to 36.07 MiB and B64 Q4 from
+zero to 32.06 MiB. All fit the existing public workspace estimate.
+
+One 204-SM device ran causal decode with equal sequence lengths,
+randomized 64-token pages, FP8 E4M3 inputs and output, FP32 softmax,
+partial outputs and reduction. CUDA Graph timing included decode and
+reduction with LSE enabled and PDL disabled. Across all 24 cases, the
+updated kernel's maximum relative RMSE against FP32 was 2.918% and
+its maximum absolute log2 LSE error was 3.815e-6 in eager and graph runs.
+
+Each pass warmed up for five rounds, then timed 15 rounds of 20 calls
+per version, alternating which version ran first. The second pass
+reversed the case order and which version started each round. The H96
+speedups were 3.14% and 3.00% in the two passes. The table pools all
+30 timings per version and case before computing medians and ratios.
+
+<details>
+<summary>Previous comparison of d59d75f90 with 583b7de73</summary>
+
+Against `583b7de73`, the geometric mean speedup over 16 H96 cases was
+**3.06%** (Q4 **4.43%**, Q8 **1.71%**). The largest gain was **20.56%**
+at B1 Q4 with 128K KV. Three H96 cases at B64 slowed down by up to
+0.57%. The eight H12 cases averaged a 1.19% speedup separately.
+
+| B | KV | H96 Q4 | H96 Q8 | H12 Q4 |
+|--:|---:|-------:|-------:|-------:|
+| 1 | 64K | 19.52 → 18.31 (+6.62%) | 28.33 → 26.68 (+6.18%) | 15.48 → 15.11 (+2.42%) |
+| 1 | 128K | 33.46 → 27.75 (+20.56%) | 46.73 → 46.51 (+0.48%) | 19.80 → 19.19 (+3.19%) |
+| 4 | 64K | 49.99 → 48.32 (+3.45%) | 84.20 → 82.45 (+2.13%) | 27.43 → 26.55 (+3.33%) |
+| 4 | 128K | 98.24 → 93.96 (+4.55%) | 154.49 → 150.07 (+2.95%) | 43.92 → 44.31 (-0.90%) |
+| 16 | 64K | 184.54 → 182.19 (+1.29%) | 271.73 → 266.60 (+1.92%) | 75.46 → 74.62 (+1.12%) |
+| 16 | 128K | 338.29 → 336.29 (+0.59%) | 518.36 → 513.05 (+1.04%) | 134.69 → 134.01 (+0.51%) |
+| 64 | 64K | 658.38 → 657.47 (+0.14%) | 1012.10 → 1017.89 (-0.57%) | 274.74 → 274.77 (-0.01%) |
+| 64 | 128K | 1351.04 → 1355.48 (-0.33%) | 2068.18 → 2073.98 (-0.28%) | 537.14 → 537.63 (-0.09%) |
+
+This comparison used the same timing protocol in a separate run. Both
+versions used the same split counts and workspace sizes. The two H96
+passes improved by 3.02% and 2.89%.
+
+</details>
 
 ### MLA 2 decode benchmarks
 
@@ -455,12 +612,16 @@ python tokenspeed-mla/scripts/check_release.py --package-dir tokenspeed-mla --di
 
 ### FP8 split-KV partial storage
 
-FP8 decode keeps split-KV partial outputs in FP32 by default. Set
-`TOKENSPEED_MLA_FP16_PARTIALS=1` before importing the package to opt into FP16
-partial storage. Accumulation and log-sum-exp remain FP32; the reducer applies
-`output_scale` after combining normalized partials. Direct FP8 kernel callers
-must explicitly specify `partial_fp16` and a `reducer_max_splits` capacity that
-covers every split in their launches.
+FP8 decode keeps normalized split-KV partial outputs in FP32 by default,
+including on SM107. Setting `TOKENSPEED_MLA_FP16_PARTIALS=1` before import
+opts into FP16 storage and adds a rounding step. On SM107 with FP8 output,
+this opt-in applies only to dedicated M128 grids with multiple tiles per
+request and more than eight splits. Other SM107 FP8-output grids retain FP32.
+
+Accumulation and log-sum-exp remain FP32. With FP16 storage the reducer
+applies `output_scale` after combining partials. Direct FP8 kernel callers
+must explicitly specify `partial_fp16` and a `reducer_max_splits` capacity
+that covers every split in their launches.
 
 [^mla2-benchmark]: The same-GPU tests use FP8 queries, KV data, and outputs;
     64-token pages; a cold L2 cache through KV rotation; and disabled programmatic

@@ -20,6 +20,8 @@
 
 """Packed verification must retain the target bonus without overcommitting KV."""
 
+from test.runtime.sampling.proposal_fixtures import point_proposals
+
 import pytest
 import torch
 
@@ -180,7 +182,6 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=3,
@@ -218,7 +219,13 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
     )
     guard = NanGuard.create(True, 3, device)
     guard.reset(3)
-    info = SamplingBatchInfo(vocab_size=128, device=device)
+    slots = torch.arange(3, device=device)
+    info = SamplingBatchInfo(
+        vocab_size=128,
+        device=device,
+        req_pool_indices=slots,
+        draft_probs=point_proposals(slots, candidates, 4, 128),
+    )
     if through_executor:
         from tokenspeed.runtime.execution.model_executor import ModelExecutor
 
@@ -228,6 +235,9 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
         executor.sampling_backend = backend
         executor.tree_spec = None
         executor._simulated_accept_length = None
+        from tokenspeed.runtime.execution.input_buffer import InputBuffers
+
+        executor.input_buffers = InputBuffers(3, 12, 4, device=device)
         tokens, lengths = executor._sample_and_verify(output, info, ctx, candidates)
     else:
         tokens, lengths = backend.verify(
@@ -255,7 +265,6 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             enable_output_logprobs=True,
@@ -289,7 +298,10 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
         raw = logits if selected is None else logits.index_select(0, selected)
         mask = vocab_mask if selected is None else vocab_mask.index_select(0, selected)
         output = LogitsProcessorOutput(next_token_logits=raw.clone())
+        slots = torch.arange(3, device=device)
         info = SamplingBatchInfo(
+            req_pool_indices=slots,
+            draft_probs=point_proposals(slots, candidates, 4, vocab),
             vocab_size=vocab,
             vocab_mask=mask,
             apply_vocab_mask=_vocab_mask_applier(),
@@ -361,7 +373,6 @@ def test_packed_verification_rejects_synthetic_acceptance(device, length):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=length,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=1,

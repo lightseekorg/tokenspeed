@@ -66,7 +66,6 @@ def test_recorded_draft_chain_follows_the_committed_frontier(monkeypatch):
     device = "cuda"
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=True,
         sampling_stream="per-request",
         logprob_order="blockwise",
         enable_output_logprobs=True,

@@ -1259,7 +1259,6 @@ def _check_prefill_count_weights_on_cuda():
         vocab_size=512,
         device="cuda",
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
@@ -2651,7 +2650,6 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     drafter_cls = DFlash2 if sparse else DFlash
     drafter = drafter_cls.__new__(drafter_cls)
     drafter._shares_dp_head = False
-    drafter._head_max_bs = max_bs
     BaseDrafter.__init__(
         drafter,
         spec_num_tokens=width,
@@ -2672,19 +2670,16 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     # Constructing a real verifier needs the sampling kernels' GPU libraries;
     # the bind path reads only these three members of it.
     executor.sampling_backend = SimpleNamespace(
-        config=SimpleNamespace(
-            enable_speculative_sampling=True, sampling_stream="batch"
-        ),
+        config=SimpleNamespace(sampling_stream="batch"),
         reads_sparse_draft_q=lambda: sparse,
         speculative_sampling_pools=lambda: pools,
     )
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
         SimpleNamespace(
-            enable_speculative_sampling=True,
             spec_draft_tree=False,
+            prefill_only=False,
             spec_algo="DFLASH",
-            spec_reject_draft_prob_threshold=2.0,
         ),
         width,
     )
@@ -2794,61 +2789,127 @@ def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(sparse):
         )
 
 
+@torch.inference_mode()
 def _check_shared_draft_workspace_on_cuda(runtime_kind):
-    from tokenspeed.runtime.execution.drafter.dflash import DFlash
-    from tokenspeed.runtime.execution.drafter.dspark import DSpark
+    from test.runtime.block_draft_test_utils import make_greedy_block
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    drafter_cls = DSpark if runtime_kind == "dspark" else DFlash
-    drafter = drafter_cls.__new__(drafter_cls)
-    drafter.draft_model_runner = SimpleNamespace(memory_saver_adapter=saver)
-    drafter.spec_num_tokens = 4
-    drafter.logits_processor = SimpleNamespace(tp_size=2)
-    drafter._head_max_bs = 8
-    if runtime_kind == "dspark":
-        drafter._walk_words = None
-        drafter._walk_gathered = None
-    drafter._greedy_gathered_max = None
-    drafter._greedy_gathered_ids = None
-    drafter._greedy_gather_cap = 0
-    device = torch.device("cuda:0")
-    retained = (
-        list(drafter._ensure_walk_buffers(device)) if runtime_kind == "dspark" else []
-    )
-    for cycle in range(3):
-        if cycle == (1 if runtime_kind == "dspark" else 0):
-            retained.extend(
-                drafter._ensure_greedy_gather_buffers(
-                    torch.float32, torch.int64, device
-                )
+    rows, width = 4, 4
+    torch.manual_seed(23)
+    if runtime_kind == "inkling2":
+        from test.runtime.block_draft_test_utils import bind_greedy_block
+        from test.runtime.models.test_inkling2_mtp import _config
+
+        from tokenspeed.runtime.execution.drafter.inkling2 import Inkling2DSpark
+        from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+        from tokenspeed.runtime.models.inkling2_mtp import (
+            Inkling2ForConditionalGenerationMTP,
+            Inkling2MTPHead,
+        )
+
+        config = _config()
+        vocab = config.unpadded_vocab_size
+        # Exercise the real recurrent head and sampler without loading attention.
+        with saver.named_region("runtime_states"):
+            model = Inkling2ForConditionalGenerationMTP.__new__(
+                Inkling2ForConditionalGenerationMTP
             )
-        for tensor in retained:
-            tensor.fill_(cycle + 7)
+            torch.nn.Module.__init__(model)
+            model.lm_head = torch.nn.Linear(
+                config.hidden_size,
+                config.padded_vocab_size,
+                bias=False,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            model.embed_tokens = torch.nn.Embedding(
+                vocab, config.hidden_size, device="cuda"
+            )
+            model.markov_head = Inkling2MTPHead(config).cuda()
+            model.markov_head.refresh_fold(
+                model.lm_head.weight,
+                vocab_start=0,
+                vocab_count=config.padded_vocab_size,
+            )
+            model.logits_processor = LogitsProcessor(
+                config, dp_lm_head_tp=False, attn_tp_size=1
+            )
+            drafter = Inkling2DSpark.__new__(Inkling2DSpark)
+            drafter.model = model
+            drafter.vocab_size = vocab
+            drafter.logits_processor = model.logits_processor
+            drafter.bind_memory_saver_adapter(saver)
+            states, slots = bind_greedy_block(drafter, rows, width, vocab, "cuda")
+            hidden = torch.randn(
+                rows, width, config.hidden_size, dtype=torch.bfloat16, device="cuda"
+            )
+            drafter._proposal_features_buf = torch.randn_like(hidden[:, 0])
+        drafter.wire_target(model)
+    else:
+        vocab = 128
+        with saver.named_region("runtime_states"):
+            drafter, states, slots = make_greedy_block(
+                runtime_kind, rows, width, vocab, "cuda"
+            )
+            logits = torch.randn(
+                width - 1, rows, vocab, dtype=torch.bfloat16, device="cuda"
+            )
+            hidden = logits.new_empty(rows, width, 0)
+    with saver.named_region("runtime_states"):
+        anchors = torch.arange(rows * width, dtype=torch.int32, device="cuda").view(
+            rows, width
+        )
+        out = torch.empty_like(anchors)
+    retained = [
+        states.draft_probs,
+        states.draft_sample_ids,
+        drafter.draft_sampler._gumbel_out,
+    ]
+    if runtime_kind == "inkling2":
+        retained.append(drafter._step_logits_buf)
+
+    def propose(count):
+        states.reset_draft_probs(slots)
+        kwargs = (
+            {} if runtime_kind == "inkling2" else {"block_logits": logits[:, :count]}
+        )
+        drafter._sample_block(hidden[:count], anchors[:count], out[:count], **kwargs)
+        assert not states.invalid_draft_rows(slots[:count], out[:count, 1:]).any()
+        q = torch.nn.functional.one_hot(out[:count, 1:].long(), vocab).float()
+        assert torch.equal(states.draft_probs[slots[:count], :-1], q)
+        return out[:count].cpu()
+
+    for count in (1, rows, 2):
+        expected = propose(count)
         snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
         torch.cuda.synchronize()
+        torch._C._cuda_clearCublasWorkspaces()
         saver.pause(tag="weights")
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        ordinary_bytes = sum(
-            segment["total_size"]
-            for segment in torch.cuda.memory_snapshot()
-            if segment["device"] == torch.cuda.current_device()
-            and tuple(segment["segment_pool_id"]) == (0, 0)
-        )
-        assert ordinary_bytes == 0, ordinary_bytes
-        saver.resume(tag="weights")
+        try:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = sum(
+                segment["total_size"]
+                for segment in torch.cuda.memory_snapshot()
+                if segment["device"] == torch.cuda.current_device()
+                and tuple(segment["segment_pool_id"]) == (0, 0)
+            )
+            assert ordinary_bytes == 0, ordinary_bytes
+        finally:
+            saver.resume(tag="weights")
         for tensor, address, reference in snapshots:
             assert tensor.data_ptr() == address
-            torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
-        if runtime_kind == "dspark":
-            assert drafter._ensure_walk_buffers(device)[0] is retained[0]
+            assert torch.equal(
+                tensor.cpu().view(torch.uint8), reference.view(torch.uint8)
+            )
+        assert torch.equal(propose(count), expected)
 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-@pytest.mark.parametrize("runtime_kind", ["dflash", "dspark"])
+@pytest.mark.parametrize("runtime_kind", ["dflash", "dspark", "inkling2"])
 def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_kind):
     memory_saver = pytest.importorskip("torch_memory_saver")
     with memory_saver.configure_subprocess():
@@ -2907,7 +2968,6 @@ def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
         sampler = make_sampler(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                enable_speculative_sampling=True,
                 sampling_stream=sampling_stream,
                 logprob_order="torch",
                 enable_packed_verify=False,

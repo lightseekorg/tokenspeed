@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import Enum
 
 import torch
@@ -54,13 +56,25 @@ class StepCounter:
     COUNT_NUM_MAX: int = 2**62
 
     def __init__(self, device: str, gpu_id: int):
+        self._suspended = False
         self.d_ready_cache_step = torch.tensor(
             0, dtype=torch.int64, device=torch.device(device, gpu_id)
         )
         self.h_ready_cache_step = torch.tensor(0, dtype=torch.int64, pin_memory=True)
 
-    def record_cache(self):
-        # Once per layer per forward: tick in place rather than allocating two
-        # tensors per call.
+    @contextmanager
+    def suspend_publication(self) -> Iterator[None]:
+        """Keep layerwise routing active during unarmed dummy forwards."""
+        previous = self._suspended
+        self._suspended = True
+        try:
+            yield
+        finally:
+            self._suspended = previous
+
+    def record_cache(self) -> None:
+        if self._suspended:
+            return
+        # Keep the CPU-backed allocation across steps and memory release.
         self.d_ready_cache_step.add_(1).remainder_(self.COUNT_NUM_MAX)
         self.h_ready_cache_step.copy_(self.d_ready_cache_step, non_blocking=True)

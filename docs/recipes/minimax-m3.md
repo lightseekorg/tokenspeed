@@ -8,7 +8,7 @@ automatically.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use four NVIDIA GPUs of one supported platform.
 - Get access to the `nvidia/MiniMax-M3-NVFP4` target and your draft:
   `Inferact/MiniMax-M3-EAGLE3` or `nvidia/MiniMax-M3-DSpark`. Review the

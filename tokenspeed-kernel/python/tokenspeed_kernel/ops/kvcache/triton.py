@@ -31,6 +31,7 @@ import logging
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -52,6 +53,9 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+
+if TYPE_CHECKING:
+    import numpy as np
 
 _PER_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_GRID_CAP", "64"))
 _ALL_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_ALL_LAYER_GRID_CAP", "32"))
@@ -900,10 +904,48 @@ def ascend_triton_zero_page_groups(backing, groups):
     int64 field descriptors and the largest field payload. A fresh pinned packet
     holds exclusive group work ends and all page IDs for this stream.
     """
+    _launch_zero_page_groups(
+        backing,
+        groups,
+        tile=16384,
+        programs=_npu_vector_core_count(backing.device.index or 0),
+    )
+
+
+@register_kernel(
+    "kvcache",
+    "zero_page_groups",
+    name="triton_zero_page_groups",
+    solution="triton",
+    signatures=format_signatures(("backing",), "dense", {torch.uint8}),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    priority=Priority.PORTABLE,
+)
+def triton_zero_page_groups(
+    backing: torch.Tensor, groups: Sequence[tuple[np.ndarray, torch.Tensor, int]]
+) -> None:
+    """``ascend_triton_zero_page_groups`` on a GPU: one launch, a grid of a few
+    programs per SM."""
+    _launch_zero_page_groups(
+        backing,
+        groups,
+        tile=1024,
+        programs=8 * current_platform().sm_count,
+    )
+
+
+def _launch_zero_page_groups(
+    backing: torch.Tensor,
+    groups: Sequence[tuple[np.ndarray, torch.Tensor, int]],
+    *,
+    tile: int,
+    programs: int,
+) -> None:
+    """Pack ``groups`` into one pinned descriptor and clear them in one launch
+    of at most ``programs`` programs, each zeroing ``tile`` bytes at a time."""
     n = len(groups)
     if not n:
         return
-    tile = 16384
     page_begin = 5 * n
     host = torch.empty(
         page_begin + sum(ids.size for ids, _, _ in groups),
@@ -927,7 +969,7 @@ def ascend_triton_zero_page_groups(backing, groups):
         page_begin += ids.size
     device_plan = host.to(backing.device, non_blocking=True)
     if work:
-        grid = min(work, _npu_vector_core_count(backing.device.index or 0))
+        grid = min(work, programs)
         _zero_page_groups_kernel[(grid,)](backing, device_plan, n, work, tile)
 
 

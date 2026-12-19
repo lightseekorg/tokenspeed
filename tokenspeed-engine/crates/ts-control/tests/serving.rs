@@ -51,7 +51,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, Subsystems,
+        LoopError, PrefillDelay, Ranks, SpeculativeLanding, Subsystems,
     },
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
@@ -565,7 +565,7 @@ fn lowest_allowed_but_not(handle: u64, avoid: i32) -> i32 {
 }
 
 /// A D-role landing: the drafter candidates and the slot made ready.
-type Landing = (Option<(i32, Vec<i32>)>, Option<i32>);
+type Landing = (Option<SpeculativeLanding>, Option<i32>);
 
 /// What two PD engines' stand-in transfer peers share, by room.
 #[derive(Default)]
@@ -588,6 +588,8 @@ struct WireRoom {
     preallocated: Option<i32>,
     /// The prefill engine sent the KV and this first token.
     sent: Option<i32>,
+    candidates: Option<Vec<i32>>,
+    draft_probs_by_rank: Vec<Bytes>,
     /// The prefill ranks that sent their part of the KV.
     sent_by: Vec<usize>,
     /// The transfer breaks.
@@ -785,7 +787,8 @@ impl TransferPeer for FakePeer {
                                 ),
                                 cached_tokens: 0,
                                 bootstrap_logprob: None,
-                                spec_candidate_ids: None,
+                                spec_candidate_ids: room.candidates.clone(),
+                                draft_bootstrap: room.draft_probs_by_rank.get(rank).cloned(),
                                 request_pool_index: room
                                     .preallocated
                                     .expect("admitted before the KV moved"),
@@ -1276,7 +1279,7 @@ impl DataPlane for FakeDevice {
 
     fn land(
         &mut self,
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     ) -> Result<(), DataPlaneError> {
         self.landed
@@ -2080,6 +2083,7 @@ struct Pd {
 struct Setup {
     /// Complete the in-flight forward while Control is admitting this request.
     finish_forward_on_admit: Option<&'static str>,
+    required_draft_width: Option<usize>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
     /// Keep test producers alive through post-run gauge assertions.
@@ -2233,6 +2237,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
     }
     LoopConfig {
         in_flight_depth,
+        required_draft_width: setup.required_draft_width,
         limits: IngressLimits {
             vocab_size: 100_000,
             eos_token_ids: Vec::new(),
@@ -7508,6 +7513,82 @@ fn a_prefill_abort_waits_for_its_outstanding_forward_results() {
         assert!(rank.forwards > 0 && rank.forwards < 12);
         assert_eq!(rank.released.len(), 1);
         assert_eq!(rank.released[0].0, "prefilling");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_remote_draft_aborts_only_requests_needing_first_verify() {
+    let mut payload = vec![0; 1 + 4 * 100_000];
+    let candidate = 1 + 4 * 1001;
+    payload[candidate..candidate + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+    let q = Bytes::from(payload);
+    let mut sentinel = vec![0];
+    sentinel.extend((0..100_000).flat_map(|_| 3.0_f32.to_le_bytes()));
+    let room = |candidates, draft_probs_by_rank| WireRoom {
+        sent: Some(1000),
+        sent_by: vec![0],
+        candidates,
+        draft_probs_by_rank,
+        ..WireRoom::default()
+    };
+    let ids = Some(vec![1000, 1001]);
+    let wire = Wire {
+        prefill_ranks: 1,
+        rooms: HashMap::from([
+            (70, room(ids.clone(), vec![])),
+            (71, room(None, vec![])),
+            (72, room(ids.clone(), vec![q.clone()])),
+            (73, room(None, vec![])),
+            (74, room(ids.clone(), vec![q.clone(), q.clone()])),
+            (75, room(ids, vec![q.clone(), sentinel.into()])),
+        ]),
+        ..Wire::default()
+    };
+    let decode = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: Arc::new(Mutex::new(wire)),
+            }),
+            required_draft_width: Some(2),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let requests = vec![
+        disaggregated("ids-only", 70, 20, 2),
+        disaggregated("no-candidates", 71, 20, 2),
+        disaggregated("missing-on-one-rank", 72, 20, 2),
+        disaggregated("sentinel-on-one-rank", 75, 20, 2),
+        disaggregated("terminal-anchor", 73, 20, 1),
+        disaggregated("complete", 74, 20, 2),
+    ];
+    let results = run_all(&decode.client, requests).await;
+    for chunks in &results[..4] {
+        let last = chunks.last().unwrap();
+        assert_eq!(last.finish_reason.as_deref(), Some("abort"));
+        let details = &last.finish_details.as_ref().unwrap().0;
+        assert!(details.iter().any(|(key, value)| {
+            key == "message" && matches!(value, Value::Str(text) if text.contains("matching candidates and full FP32 q"))
+        }));
+    }
+    assert_eq!(tokens(&results[4]), [1000]);
+    assert_eq!(
+        results[4].last().unwrap().finish_reason.as_deref(),
+        Some("length")
+    );
+    assert_eq!(tokens(&results[5]), [1000, 1001]);
+    decode.settle().await;
+    for rank in &decode.ranks {
+        let landed = rank.landed.lock().unwrap();
+        assert_eq!(landed.len(), 1);
+        let (slot, ids, payload) = landed[0].0.as_ref().unwrap();
+        assert_eq!(Some(*slot), landed[0].1);
+        assert_eq!(ids, &[1000, 1001]);
+        assert_eq!(payload.as_ref(), Some(&q));
     }
 }
 

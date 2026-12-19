@@ -475,9 +475,19 @@ def run_index_topk_full_and_reindex(
             _check(reindex[0], reindex[1], scores, rtol=2e-2, atol=2e-2)
 
 
-@pytest.mark.parametrize("heads", [1, 8, 32])
-@pytest.mark.parametrize("candidate_topk", [0, 17])
-@pytest.mark.parametrize("topk", [65, 512])
+# Every pair of top-k, block selection (none or 17 blocks) and head count; the
+# head count, block selection and top-k each compile their own scan.
+@pytest.mark.parametrize(
+    ("topk", "candidate_topk", "heads"),
+    [
+        (65, 17, 1),
+        (512, 0, 1),
+        (65, 0, 8),
+        (512, 17, 8),
+        (65, 0, 32),
+        (512, 17, 32),
+    ],
+)
 def test_index_topk_full_and_reindex(device, heads, candidate_topk, topk, require):
     run_index_topk_full_and_reindex(
         device, "triton", heads, candidate_topk, topk, require
@@ -592,19 +602,44 @@ def test_native_broadcast_history_matches_paged_and_refreshes_graph(device):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def _pack_case(output_dtype, weight_dtype, tokens, heads, layout):
+    """One packing case, with the id the dtype-crossed grid gave it."""
+    index = {torch.bfloat16: 0, torch.float32: 1}
+    return pytest.param(
+        tokens,
+        heads,
+        layout,
+        weight_dtype,
+        output_dtype,
+        id=f"output_dtype{index[output_dtype]}-weight_dtype{index[weight_dtype]}"
+        f"-{tokens}-{heads}-{layout}",
+    )
+
+
+# Every geometry with tokens reads both weight dtypes into both output dtypes.
+# Contiguous weights of the output dtype are borrowed (the per-head query launch
+# below 16 tokens, the shared launch from 16), so those geometries take a
+# matching pair of each dtype and a converting pair; strided and broadcast
+# weights always convert. Zero tokens launch nothing, borrowed or converted.
 @pytest.mark.parametrize(
-    "tokens,heads,layout",
+    "tokens,heads,layout,weight_dtype,output_dtype",
     [
-        (0, 32, "contiguous"),
-        (1, 1, "contiguous"),
-        (5, 7, "broadcast"),
-        (16, 32, "strided"),
-        (65, 32, "contiguous"),
-        (129, 32, "strided"),
+        _pack_case(torch.bfloat16, torch.bfloat16, 0, 32, "contiguous"),
+        _pack_case(torch.bfloat16, torch.float32, 0, 32, "contiguous"),
+        _pack_case(torch.bfloat16, torch.bfloat16, 1, 1, "contiguous"),
+        _pack_case(torch.float32, torch.float32, 1, 1, "contiguous"),
+        _pack_case(torch.float32, torch.bfloat16, 1, 1, "contiguous"),
+        _pack_case(torch.float32, torch.bfloat16, 5, 7, "broadcast"),
+        _pack_case(torch.bfloat16, torch.float32, 5, 7, "broadcast"),
+        _pack_case(torch.bfloat16, torch.bfloat16, 16, 32, "strided"),
+        _pack_case(torch.float32, torch.float32, 16, 32, "strided"),
+        _pack_case(torch.bfloat16, torch.bfloat16, 65, 32, "contiguous"),
+        _pack_case(torch.float32, torch.float32, 65, 32, "contiguous"),
+        _pack_case(torch.bfloat16, torch.float32, 65, 32, "contiguous"),
+        _pack_case(torch.float32, torch.bfloat16, 129, 32, "strided"),
+        _pack_case(torch.bfloat16, torch.float32, 129, 32, "strided"),
     ],
 )
-@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float32])
 def test_index_pack_matches_independent_fp4_oracle(
     device, tokens, heads, layout, weight_dtype, output_dtype
 ):

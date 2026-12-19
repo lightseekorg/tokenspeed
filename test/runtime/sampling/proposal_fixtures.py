@@ -18,20 +18,19 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepSeek-V3.2 MTP draft (``DeepseekV32ForCausalLMNextN``).
+"""Construct the actual distribution of a fixed candidate window."""
 
-The V3.2 NextN/MTP draft shares the target's DSA backbone, so it reuses the
-GLM-DSA NextN implementation; only the class name differs so the registry
-resolves the ``DeepseekV32ForCausalLMNextN`` draft architecture.
-"""
-
-from __future__ import annotations
-
-from tokenspeed.runtime.models.glm_moe_dsa_nextn import GlmMoeDsaForCausalLMNextN
+import torch
 
 
-class DeepseekV32ForCausalLMNextN(GlmMoeDsaForCausalLMNextN):
-    """DeepSeek-V3.2 MTP draft: GLM-DSA NextN under the V3.2 architecture name."""
-
-
-EntryClass = [DeepseekV32ForCausalLMNextN]
+def point_proposals(
+    slots: torch.Tensor, candidates: torch.Tensor, pool: int, vocab: int
+) -> torch.Tensor:
+    """Pool-indexed FP32 point proposals with a zero bonus row."""
+    width = candidates.shape[1]
+    q = torch.zeros(
+        (pool + 1, width, vocab), device=candidates.device, dtype=torch.float32
+    )
+    steps = torch.arange(width - 1, device=candidates.device)
+    q[slots[:, None], steps, candidates[:, 1:].long()] = 1.0
+    return q

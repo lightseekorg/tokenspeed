@@ -1,19 +1,59 @@
-# Build with buildx for linux/amd64 and linux/arm64. The base image is a
-# multi-architecture manifest; prefer a native arm64 builder because QEMU
-# emulation can make native extension builds substantially slower.
-FROM lightseekorg/tokenspeed-runner:cu130-torch-2.14.0-flashinfer-0.6.18
+# syntax=docker/dockerfile:1
+# TokenSpeed on the latest NVIDIA runner image. Select the installation with
+# --target:
+#
+#   wheel   Nightly wheels. Installs the newest nightly, or the nightly of
+#           --build-arg TOKENSPEED_NIGHTLY_DATE=YYYYMMDD.
+#   source  Source build (default). Builds --build-arg TOKENSPEED_REF=<branch,
+#           tag, or full commit SHA>, which defaults to the latest main.
+#
+# Neither target reads the build context. Build with buildx for linux/amd64
+# and linux/arm64. The base image is a multi-architecture manifest; prefer a
+# native arm64 builder because QEMU emulation can make native extension builds
+# substantially slower.
+FROM lightseekorg/tokenspeed-runner:latest AS base
 
 USER root
-
-ARG MAX_JOBS=16
-ARG CUDA_ARCH_LIST="9.0a 10.0a 10.3a"
 
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
 
 WORKDIR /workspace
 
+CMD ["/bin/bash"]
+
+FROM base AS wheel
+
+ARG TOKENSPEED_NIGHTLY_DATE=
+ARG TOKENSPEED_NIGHTLY_INDEX=https://lightseek.org/whl/nightly
+
+# Nightly base versions differ between packages, so a date is resolved to one
+# exact version of each package. This keeps all three on the selected date.
+RUN set -eu; \
+    if [ -z "${TOKENSPEED_NIGHTLY_DATE}" ]; then \
+        set -- tokenspeed; \
+    else \
+        for package in tokenspeed tokenspeed-kernel tokenspeed-engine; do \
+            version=$(curl -fsSL "${TOKENSPEED_NIGHTLY_INDEX}/${package}/" | \
+                grep -oE -e "-[0-9.]+\.post${TOKENSPEED_NIGHTLY_DATE}-" | \
+                tr -d - | sort -uV | tail -n 1); \
+            if [ -z "${version}" ]; then \
+                echo "No ${package} nightly for ${TOKENSPEED_NIGHTLY_DATE}" >&2; \
+                exit 1; \
+            fi; \
+            set -- "$@" "${package}==${version}"; \
+        done; \
+    fi; \
+    python3 -m pip install --no-cache-dir "$@" \
+        --extra-index-url "${TOKENSPEED_NIGHTLY_INDEX}"
+
+FROM base AS source
+
+ARG TOKENSPEED_REF=main
+ARG MAX_JOBS=16
+ARG CUDA_ARCH_LIST="9.0a 10.0a 10.3a"
+
 # libnuma1 is required at runtime by torch_memory_saver, a TokenSpeed
-# dependency. Install system dependencies before copying sources to preserve
+# dependency. Install system dependencies before fetching sources to preserve
 # this cache layer across source-only changes.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl-dev \
@@ -22,7 +62,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config && \
     rm -rf /var/lib/apt/lists/*
 
-COPY . /workspace
+# BuildKit resolves the ref on every build, so a branch such as main always
+# builds its latest commit.
+ADD --keep-git-dir=true https://github.com/lightseekorg/tokenspeed.git#${TOKENSPEED_REF} /workspace
 
 # Install every TokenSpeed package from this checkout so the image always
 # contains the source being built, rather than published package wheels.
@@ -33,5 +75,3 @@ RUN python3 -m pip install cmake ninja && \
     python3 -m pip install tokenspeed-kernel/python/ --no-build-isolation && \
     WORKSPACE=/workspace bash test/ci_system/install_tokenspeed_engine.sh && \
     python3 -m pip install ./python --no-build-isolation
-
-CMD ["/bin/bash"]

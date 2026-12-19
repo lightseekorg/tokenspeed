@@ -167,7 +167,7 @@ def check_cost_tp_size(data_path: str, tp_size: int) -> None:
 class EagleHarnessConfig:
     """``--speculative-exec-mode``, ``--speculative-data-path``,
     ``--speculative-compute-intensity`` and ``--speculative-chain-width-table``;
-    ``sampled_trees`` with ``--enable-speculative-sampling``."""
+    ``sampled_trees`` is active outside cost measurement."""
 
     exec_mode: int
     data_path: str
@@ -198,7 +198,7 @@ class EagleHarnessConfig:
             data_path=server_args.speculative_data_path,
             compute_intensity=server_args.speculative_compute_intensity,
             is_moe_target=_routes_experts(model_config.hf_text_config),
-            sampled_trees=server_args.enable_speculative_sampling,
+            sampled_trees=server_args.speculative_exec_mode != 2,
             seed=server_args.seed,
             eos_token_id=min(eos_token_ids) if eos_token_ids else None,
             chain_width_table=chain_width_table(server_args),
@@ -320,20 +320,15 @@ def check_chain_measure_shape(num_steps: int, num_draft_tokens: int) -> None:
 
 
 def validate_server_args(server_args: ServerArgs) -> None:
-    """Refuse EAGLE-4 settings it cannot serve. Exec mode -1 (static chains
-    and trees) only checks speculative sampling; exec modes 0 to 2
-    (EAGLE-Harness) check every limit."""
+    """Validate static EAGLE4 trees and EAGLE-Harness modes 0 to 2."""
     mode = server_args.speculative_exec_mode
     if mode < 0:
         if (
             server_args.speculative_algorithm == "EAGLE4"
-            and server_args.enable_speculative_sampling
+            and not server_args.speculative_draft_tree
         ):
             raise ValueError(
-                "--enable-speculative-sampling with EAGLE4 needs EAGLE-Harness "
-                "(--speculative-exec-mode 0 or 1): "
-                "a static draft's candidate head scores no full-vocabulary draft "
-                "distribution"
+                "Static EAGLE4 does not expose full chain proposal logits. Use EAGLE-Harness exec mode 0 or 1."
             )
         return
     if mode > 2:
@@ -351,12 +346,7 @@ def validate_server_args(server_args: ServerArgs) -> None:
             "--speculative-exec-mode >= 0 (EAGLE-Harness) needs "
             f"--speculative-algorithm EAGLE4, got {server_args.speculative_algorithm}"
         )
-    if mode == 2 and server_args.enable_speculative_sampling:
-        raise ValueError(
-            "EAGLE-Harness cost measurement (exec mode 2) times greedy rounds; "
-            "drop --enable-speculative-sampling"
-        )
-    if server_args.enable_speculative_sampling and (
+    if mode != 2 and (
         server_args.sampling_backend not in TREE_REJECTION_SAMPLING_BACKENDS
     ):
         raise ValueError(

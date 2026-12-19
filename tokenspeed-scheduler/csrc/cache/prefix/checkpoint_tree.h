@@ -248,12 +248,14 @@ public:
         MetadataHold(const MetadataHold&) = delete;
         MetadataHold& operator=(const MetadataHold&) = delete;
         MetadataHold(MetadataHold&& other) noexcept
-            : tree_{std::exchange(other.tree_, nullptr)}, hash_{other.hash_}, generation_{other.generation_} {}
+            : tree_{std::exchange(other.tree_, nullptr)},
+              hash_{std::move(other.hash_)},
+              generation_{other.generation_} {}
         MetadataHold& operator=(MetadataHold&& other) noexcept {
             if (this != &other) {
                 Reset();
                 tree_ = std::exchange(other.tree_, nullptr);
-                hash_ = other.hash_;
+                hash_ = std::move(other.hash_);
                 generation_ = other.generation_;
             }
             return *this;
@@ -329,7 +331,7 @@ public:
         const auto full = tokens / prefix_granularity_;
         const auto tail = tokens % prefix_granularity_;
         const auto* prior = segmentAt(node, full);
-        const ContentHash seed = prior ? prior->hash : ContentHash{};
+        ContentHash seed = prior ? prior->hash : ContentHash{};
         if (tail == 0) return seed;
         const auto data = full < node.num_tokens / prefix_granularity_
                               ? std::span<const std::int32_t>{segmentAt(node, full + 1)->tokens}

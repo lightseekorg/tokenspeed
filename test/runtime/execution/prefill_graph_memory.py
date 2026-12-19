@@ -200,46 +200,49 @@ def eagle(saver, *, split):
 
 
 def dflash(saver):
-    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from test.runtime.block_draft_test_utils import make_greedy_block
 
-    # Only the model/head/process-group environment is absent. Exercise the
-    # real lazy allocator, including dtype/capacity replacement and retained views.
-    drafter = DFlash.__new__(DFlash)
-    drafter.logits_processor = SimpleNamespace(tp_size=2)
-    drafter.spec_num_tokens = 4
-    drafter.draft_model_runner = SimpleNamespace(memory_saver_adapter=saver)
-    drafter._greedy_gathered_max = drafter._greedy_gathered_ids = None
-    drafter._greedy_gather_cap = 0
+    # Later captures must preserve both the views and the live values of
+    # earlier captures at smaller request counts.
+    width, vocab = 4, 128
     retained, captures = [], []
     for bs, dtype in ((2, torch.int32), (4, torch.int64)):
-        drafter._head_max_bs = bs
-        maximum, ids = drafter._ensure_greedy_gather_buffers(
-            torch.float32, dtype, torch.device("cuda")
-        )
-        retained.extend((maximum[:], ids[:]))
-        with saver.named_region("executor_inputs"):
-            source = torch.zeros_like(maximum)
+        with saver.named_region("runtime_states"):
+            drafter, states, slots = make_greedy_block(
+                "dflash", bs, width, vocab, "cuda"
+            )
+            logits = torch.zeros(
+                width - 1, bs, vocab, dtype=torch.bfloat16, device="cuda"
+            )
+            ids = torch.zeros(bs, width, dtype=dtype, device="cuda")
+            output = torch.empty_like(ids)
+            hidden = logits.new_empty(bs, width, 0)
+        drafter._sample_block(hidden, ids, output, block_logits=logits)
+        retained.extend((states.draft_probs[:, :-1], states.draft_sample_ids, output))
         cap = BreakableCapture(memory_saver_adapter=saver)
         with cap:
-            output = source + maximum + ids
-        captures.append((cap, source, maximum, ids, output))
+            drafter._sample_block(hidden, ids, output, block_logits=logits)
+        captures.append((cap, drafter, slots, logits, ids, output))
 
         def run(cycle):
             results = []
-            for capture, source, maximum, ids, output in captures:
-                source.fill_(cycle + 1)
-                maximum.fill_(cycle + 2)
-                ids.fill_(cycle + 3)
+            for capture, owner, indices, scores, anchors, tokens in captures:
+                state = owner.runtime_states
+                winner = cycle + anchors.shape[0]
+                scores.zero_()
+                scores[:, :, winner].fill_(1)
+                anchors[:, 0].fill_(cycle + 1)
+                tokens.fill_(-1)
+                state.reset_draft_probs(indices)
                 capture.replay()
-                result = output.cpu()
-                assert torch.equal(result, torch.full_like(result, 3 * cycle + 6))
-                results.append(result)
+                assert torch.equal(tokens[:, 0], anchors[:, 0])
+                assert (tokens[:, 1:] == winner).all()
+                assert not state.invalid_draft_rows(indices, tokens[:, 1:]).any()
+                results.extend((tokens.cpu(), state.draft_probs[indices].cpu()))
             return results
 
         sleep_wake(saver, retained, run)
-    print(
-        "PASS DFlash: lazy TP scratch growth, retained views, graph replay, sleep/wake"
-    )
+    print("PASS DFlash proposal records, retained views, graph replay, sleep/wake")
 
 
 def make_prefill(saver, inner, backend):
@@ -348,9 +351,6 @@ def narrowing(saver):
 
 def capacity(saver):
     from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
-    from tokenspeed.runtime.layers.attention.backends.state.mamba import (
-        MambaForwardMetadata,
-    )
 
     class Backend(KdaAttnBackend):
         """A weight-free state consumer using production capacity/checkpoint allocation."""
@@ -361,6 +361,7 @@ def capacity(saver):
             self.cache_pool = EmptyPool(Arena(saver))
             self.device = "cuda"
             self.forward_metadata = None
+            self.spec_num_tokens = 1
             self._state_group_ids = ("state",)
             self.states = torch.zeros(4, 2, device="cuda")
             self._prefill_metadata = {}
@@ -385,39 +386,11 @@ def capacity(saver):
         def _refresh_captured_prefill(self, metadata):
             pass
 
-        def init_forward_metadata(
-            self,
-            *,
-            bs,
-            extend_seq_lens,
-            extend_seq_lens_cpu,
-            req_pool_indices,
-            **kwargs,
-        ):
-            bounds = torch.cat(
-                (
-                    torch.zeros(1, dtype=torch.int32, device="cuda"),
-                    extend_seq_lens[:bs].cumsum(0).int(),
-                )
-            )
-            self.forward_metadata = MambaForwardMetadata(
-                query_start_loc=bounds,
-                scan_query_start_loc=bounds.long(),
-                query_start_loc_int64=bounds.long(),
-                extend_seq_lens_cpu=extend_seq_lens_cpu[:bs].clone(),
-                cu_extend_seq_lens_cpu=torch.cat(
-                    (
-                        torch.zeros(1, dtype=torch.int64),
-                        extend_seq_lens_cpu[:bs].long().cumsum(0),
-                    )
-                ),
-                req_pool_indices=req_pool_indices[:bs],
-                state_in_blocks_by_group={
-                    "state": torch.zeros(bs, dtype=torch.int32, device="cuda")
-                },
-                state_out_blocks_by_group={
-                    "state": torch.ones(bs, dtype=torch.int32, device="cuda")
-                },
+        def init_forward_metadata(self, *, bs, **kwargs):
+            # The toy pool delivers no cache-group tables: one two-slot state table.
+            table = torch.tensor([[0, 1]] * bs, dtype=torch.int32, device="cuda")
+            super().init_forward_metadata(
+                bs=bs, block_tables={"state": table}, **kwargs
             )
 
     class Inner(torch.nn.Module):
@@ -426,7 +399,8 @@ def capacity(saver):
             self.embed_tokens = torch.nn.Embedding(4, 16, device="cuda")
 
         def forward(self, input_ids, positions, ctx, *, input_embeds):
-            metadata = ctx.attn_backend.forward_metadata
+            # As the KDA forward reads its scan plan.
+            metadata = ctx.attn_backend._eager_prefill_metadata()
             result = input_embeds + metadata.query_start_loc[-1]
             if metadata.prefill_scan_plan is not None:
                 result = result + metadata.prefill_scan_plan.cu_chunks[-1]
@@ -442,14 +416,37 @@ def capacity(saver):
     contexts = {
         bucket: graph.make_dummy_batch(bucket, 1) for bucket, _ in graph._captures
     }
+    # A capture-time dummy batch's metadata, read as its warmup forward reads it.
+    retained.append(backend._eager_prefill_metadata())
+
+    def extend(req_pool_indices, lens, lens_cpu):
+        """Init arguments of an extend of ``lens`` new tokens per request, no prefix."""
+        zeros = torch.zeros_like(lens_cpu)
+        return dict(
+            bs=lens_cpu.numel(),
+            num_extends=lens_cpu.numel(),
+            req_pool_indices=req_pool_indices,
+            seq_lens=lens,
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens=lens,
+            extend_seq_lens_cpu=lens_cpu,
+            extend_prefix_lens=torch.zeros_like(lens),
+            extend_prefix_lens_cpu=zeros,
+            extend_replay_lens_cpu=zeros,
+            extend_prompt_lens_cpu=lens_cpu,
+            extend_with_prefix=False,
+            query_shard=None,
+        )
+
     # Grow checkpoint scratch through the backend's ordinary uncaptured-shape
     # entry while earlier retained views still reference the old allocation.
     with saver.named_region("attention_state"):
         backend.init_forward_metadata(
-            bs=1,
-            extend_seq_lens=torch.tensor([64], device="cuda"),
-            extend_seq_lens_cpu=torch.tensor([64]),
-            req_pool_indices=graph.input_buffers.req_pool_indices_buf[:1],
+            **extend(
+                graph.input_buffers.req_pool_indices_buf[:1],
+                torch.tensor([64], dtype=torch.int32, device="cuda"),
+                torch.tensor([64], dtype=torch.int32),
+            )
         )
     backend.prepare_prefill_metadata(64, 1, ForwardMode.EXTEND, capture=False)
     retained.append(backend.forward_metadata)
@@ -457,6 +454,7 @@ def capacity(saver):
 
     def run(cycle):
         graph._input_embeds_buf.fill_(cycle + 1)
+        ib = graph.input_buffers
         results = []
         for (bucket, bs), (capture, output) in graph._captures.items():
             if bs is None:
@@ -465,6 +463,16 @@ def capacity(saver):
                 continue
             with saver.named_region("attention_state"):
                 graph.make_dummy_batch(bucket, bs)
+            # Serving inits in the region (saver enabled) and still defers its plans.
+            with saver.named_region("attention_state"):
+                backend.init_forward_metadata(
+                    **extend(
+                        ib.req_pool_indices_buf[:bs],
+                        ib.extend_seq_lens_buf[:bs],
+                        ib.extend_seq_lens_cpu[:bs].clone(),
+                    )
+                )
+            assert backend.forward_metadata.conv_prefill_metadata is None
             backend.prepare_prefill_metadata(
                 bucket, bs, ForwardMode.EXTEND, capture=False
             )
@@ -478,6 +486,16 @@ def capacity(saver):
                 atol=0,
             )
             results.append(result)
+        # A serving extend whose forward read its plans stays current through release.
+        with saver.named_region("attention_state"):
+            backend.init_forward_metadata(
+                **extend(
+                    ib.req_pool_indices_buf[:1],
+                    ib.extend_seq_lens_buf[:1],
+                    ib.extend_seq_lens_cpu[:1].clone(),
+                )
+            )
+        assert backend._eager_prefill_metadata().prefill_scan_plan is not None
         return results
 
     sleep_wake(saver, persistent, run)
