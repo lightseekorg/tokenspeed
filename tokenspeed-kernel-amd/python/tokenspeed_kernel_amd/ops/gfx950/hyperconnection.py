@@ -30,12 +30,11 @@ launch, so the ``[rows, 4 * H]`` gate tensor never reaches memory.
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
+from tokenspeed_kernel_amd._scratch import scratch_region
 from tokenspeed_kernel_amd._triton import gl, gluon
 
 cdna4 = gl.amd.cdna4
@@ -589,7 +588,6 @@ def _workspace(
     block_n: int,
     n_tiles: int,
     max_rows: int,
-    workspace_region: Callable[[], contextlib.AbstractContextManager[object]],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return FP32 split partials and zeroed arrival counters for a tiling.
 
@@ -598,7 +596,8 @@ def _workspace(
     split of each tile resets its counter, so the counters are zero again
     whenever a launch completes; launches sharing a workspace (one per device
     and tiling) must therefore be ordered on one stream, as the model's
-    hyper-connection layers are.
+    hyper-connection layers are. They are allocated inside the region
+    registered with ``_scratch.set_scratch_region``.
 
     The first request for a tiling must run eagerly: under graph capture the
     counter zero fill would only run when that one graph replays, while every
@@ -615,10 +614,7 @@ def _workspace(
                 "graph capture; run this row count eagerly before capture"
             )
         tiles = -(-max_rows // block_m) * n_tiles
-        # Persistent: the counters must read zero after a memory release, so
-        # both buffers live in the caller's region, which keeps their addresses
-        # and contents (a bucket first reached after warmup grows inside it).
-        with workspace_region():
+        with scratch_region():
             workspace = (
                 torch.empty(
                     (tiles * split_k * block_m * block_n,),
@@ -763,9 +759,6 @@ def launch_gluon_hyperconnection_mix_gfx950(
     lowrank: int,
     projection_rows: int,
     projection_scale: float,
-    workspace_region: Callable[
-        [], contextlib.AbstractContextManager[object]
-    ] = contextlib.nullcontext,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Mix normalized hyper-connection branches in two launches.
 
@@ -785,11 +778,6 @@ def launch_gluon_hyperconnection_mix_gfx950(
         projection_rows: Logical weight rows: ``lowrank``, or ``lowrank +
             hc_count`` with inject logits.
         projection_scale: Scale applied to the down and inject projections.
-        workspace_region: Factory of the allocation scope entered around each
-            new persistent split-K workspace; a runtime that releases memory
-            passes a scope that preserves the storage. Optional, so that a
-            caller written before this argument still works: without it the
-            workspace comes from the ordinary allocator, as it did then.
 
     Returns:
         The mixed ``[rows, hidden_size]`` tensor and the ``[rows, hc_count]``
@@ -840,7 +828,6 @@ def launch_gluon_hyperconnection_mix_gfx950(
         down.block_n,
         n_tiles,
         down.bucket_rows,
-        workspace_region,
     )
     gluon_hyperconnection_mix_gfx950[(-(-rows // down.block_m) * n_tiles * split_k,)](
         normalized,
