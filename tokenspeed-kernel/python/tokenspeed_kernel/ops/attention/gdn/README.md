@@ -370,6 +370,13 @@ transitions between single-request, uniform multi-request, and ragged indexing
 within one compiled kernel. Those selections use runtime values so startup
 warmup also covers batch layouts first seen during serving.
 
+The Triton chunked scan caches its chunk plans (and GDP's sub-step offsets)
+by the identity of the `cu_seqlens` tensor, so every layer of a forward shares
+them. A caller that rewrites a `cu_seqlens` tensor in place for a new forward
+must call `clear_chunk_plan_cache()` (`gdn/triton.py`) first;
+`MambaAttnBackend` does so whenever it plans a forward, and its
+`release_forward_caches` drops the plans before memory release.
+
 ## Accepted-prefix replay
 
 `triton_gdn_replay_commit` commits accepted prefixes for all layers in one

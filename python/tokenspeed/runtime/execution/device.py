@@ -1139,11 +1139,6 @@ class DeviceHandle:
             attn_backend.prepare_kv_release()
         self._release_attention_forward_caches()
         self._executor.device_module.synchronize()
-
-    def _release_attention_forward_caches(self) -> None:
-        attn_backend = getattr(self._executor, "attn_backend", None)
-        if attn_backend is not None and hasattr(attn_backend, "release_forward_caches"):
-            attn_backend.release_forward_caches()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
         release_host = getattr(arena, "release_host_storage", None)
@@ -1151,6 +1146,11 @@ class DeviceHandle:
             release_host(synchronized=True)
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
+
+    def _release_attention_forward_caches(self) -> None:
+        attn_backend = getattr(self._executor, "attn_backend", None)
+        if attn_backend is not None and hasattr(attn_backend, "release_forward_caches"):
+            attn_backend.release_forward_caches()
 
     def describe_resumed_peer_cache(self, weight_version: str) -> PeerGeometry:
         """Fence restored KV and describe the mappings the peer will register."""

@@ -1553,6 +1553,8 @@ class MambaAttnBackend(AttentionBackend):
         if num_extends == 0:
             self._prefill_request_layout = None
         del kwargs
+        # A draft extend rewrites its offsets in place: plan its scan afresh.
+        clear_chunk_plan_cache()
         self._mixed_forward_metadata = None
         real_bs = actual_bs
         num_padding = bs - actual_bs

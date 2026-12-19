@@ -499,7 +499,9 @@ def gdn_chunk_prefill(
             head_v_dim, head_dim]``, or a pool and its per-sequence read and
             write indices. Indexed state requires ``output_final_state=True``.
         cu_seqlens: Cumulative sequence lengths (in real tokens) for
-            variable-length prefill.
+            variable-length prefill. The Triton scan caches chunk plans by
+            this tensor's identity: call ``clear_chunk_plan_cache()`` before
+            reusing a tensor rewritten in place.
         num_householder: Number of Householder delta updates per real token.
         decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
         qk_l2norm: Whether the selected kernel should L2-normalize Q/K.

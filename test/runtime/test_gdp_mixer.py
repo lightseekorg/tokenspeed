@@ -30,6 +30,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    prepare_scaled_cu_seqlens,
+)
 
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -688,7 +691,10 @@ def test_gdp_mixer_mtp_verify_and_commit_matches_reference(replay_ssm: bool):
         generator=gen,
     )
 
-    # Prefill first L0 tokens.
+    # Prefill first L0 tokens. Planning a forward drops the previous
+    # forward's chunk plans, which key on the offsets tensor's identity.
+    stale_offsets = torch.tensor([0, 4, 8], device=device, dtype=torch.int32)
+    stale_plan = prepare_scaled_cu_seqlens(stale_offsets, n)
     prefill_x = torch.cat([seq_a[:L0], seq_b[:L0]], dim=0)
     extend_lens_cpu = torch.tensor([L0, L0], dtype=torch.int32)
     prefix_lens_cpu = torch.zeros(2, dtype=torch.int32)
@@ -721,10 +727,12 @@ def test_gdp_mixer_mtp_verify_and_commit_matches_reference(replay_ssm: bool):
         forward_mode=ForwardMode.EXTEND,
         output_layout=ForwardOutputLayout(0, 0, 0, 1),
     )
+    assert prepare_scaled_cu_seqlens(stale_offsets, n) is not stale_plan
     with torch.no_grad():
         mixer(prefill_x, ctx_prefill)
 
     # Round 1 verify (4 tokens per req), accept [3, 2], commit.
+    stale_plan = prepare_scaled_cu_seqlens(stale_offsets, n)
     r1_x = torch.cat(
         [seq_a[L0 : L0 + verify_width], seq_b[L0 : L0 + verify_width]], dim=0
     )
@@ -742,6 +750,9 @@ def test_gdp_mixer_mtp_verify_and_commit_matches_reference(replay_ssm: bool):
             )
         },
     )
+    # Refreshing decode metadata (where a draft extend rewrites its offsets
+    # in place) drops them too.
+    assert prepare_scaled_cu_seqlens(stale_offsets, n) is not stale_plan
     ctx_v1 = ForwardContext(
         attn_backend=backend,
         token_to_kv_pool=pool,
