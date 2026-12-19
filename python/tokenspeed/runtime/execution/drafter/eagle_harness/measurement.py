@@ -61,6 +61,7 @@ from tokenspeed.runtime.layers.attention.configs.linear_attn import (
 )
 
 __all__ = [
+    "DEFAULT_SPECULATIVE_CAPTURE_SIZE",
     "FORCED_TOKEN",
     "MEASURED_ROUNDS",
     "CostMeasurement",
@@ -75,6 +76,11 @@ __all__ = [
 FORCED_TOKEN = 888
 # Verify (and draft) samples a batch records before it ends.
 MEASURED_ROUNDS = 512
+# The largest batch speculative serving runs in a CUDA graph by default
+# (ServerArgs' --max-cudagraph-capture-size on GPUs of 25 GB or more), which
+# measure_run's engine keeps: batches above it run eagerly, verifying the full
+# window, and measure_run and offline_w cost them so.
+DEFAULT_SPECULATIVE_CAPTURE_SIZE = 80
 
 # The narrowest verify width a one-request decode graph captures below the
 # full window (num_draft_tokens, always captured too); the next ones double
