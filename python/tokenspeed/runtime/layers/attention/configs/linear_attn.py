@@ -66,15 +66,7 @@ def packed_tree_verify(server_args: ServerArgs) -> bool:
         get_batch_sizes_to_capture,
     )
 
-    ladder = get_batch_sizes_to_capture(
-        DecodeLadderArgs(
-            cudagraph_capture_sizes=server_args.cudagraph_capture_sizes,
-            max_num_seqs=server_args.max_num_seqs,
-            data_parallel_size=server_args.mapping.attn.dp_size,
-            disable_cuda_graph_padding=server_args.disable_cuda_graph_padding,
-            max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
-        )
-    )
+    ladder = get_batch_sizes_to_capture(DecodeLadderArgs.from_server_args(server_args))
     return ladder[-1] > 1
 
 

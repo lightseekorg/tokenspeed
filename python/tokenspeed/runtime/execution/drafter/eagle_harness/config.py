@@ -218,18 +218,9 @@ def decode_graph_floors(server_args: ServerArgs) -> tuple[tuple[int, int], ...]:
         get_batch_sizes_to_capture,
     )
 
-    dp_size = server_args.mapping.attn.dp_size
-    if dp_size > 1:
+    if server_args.mapping.attn.dp_size > 1:
         return ()
-    ladder = get_batch_sizes_to_capture(
-        DecodeLadderArgs(
-            cudagraph_capture_sizes=server_args.cudagraph_capture_sizes,
-            max_num_seqs=server_args.max_num_seqs,
-            data_parallel_size=dp_size,
-            disable_cuda_graph_padding=server_args.disable_cuda_graph_padding,
-            max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
-        )
-    )
+    ladder = get_batch_sizes_to_capture(DecodeLadderArgs.from_server_args(server_args))
     if server_args.disable_cuda_graph_padding:
         return tuple((bs, bs - 1) for bs in ladder)
     return tuple(zip(ladder, [0, *ladder[:-1]]))
