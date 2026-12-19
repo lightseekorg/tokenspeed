@@ -142,10 +142,13 @@ def test_the_verify_width_is_mirrored_to_the_host_tagged_with_the_round() -> Non
     assert int(verify_host.item()) == (5 << 8) | verify_num
 
 
+@pytest.mark.skipif(
+    not current_platform().is_amd, reason="the host mirror is the Triton build's"
+)
 def test_verify_host_needs_its_round_count() -> None:
     max_rows = eagle_harness_policy_max_rows()
     i32 = dict(dtype=torch.int32, device=_DEVICE)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="verify_host and seq go together"):
         eagle_harness_policy_select_verify(
             torch.zeros(_NUM_STATE, **i32),
             torch.zeros(1, **i32),
