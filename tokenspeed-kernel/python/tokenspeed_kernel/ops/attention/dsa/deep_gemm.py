@@ -282,9 +282,11 @@ def _select_dcp_index_candidates(
     values = None
     if use_gvr:
         # Each row's candidates are its [0, length) range. GVR's prefill plans
-        # follow the row count's tier and a power-of-two bucket of the width,
-        # all compiled under kernel warmup, so the per-forward widths of KVP
-        # prefill tiles and the decode batch sizes never compile.
+        # follow the row count's tier and a power-of-two bucket of the width;
+        # the first call under kernel warmup compiles them all, so the
+        # per-forward widths of KVP prefill tiles and the decode batch sizes
+        # never compile. The startup's extends stay within topk candidates
+        # and never get here: the host warms with a longer scratch row.
         row_ends = lengths.reshape(-1)
         offsets = torch.empty(
             (scores.shape[0], topk), dtype=torch.int32, device=scores.device
