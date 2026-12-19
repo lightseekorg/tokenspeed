@@ -216,11 +216,11 @@ toward to the server waiting on them:
 
 A long prefill queue, a long prompt, or a full Decode server therefore adds
 latency rather than a failure, while a server whose loop stopped, or that lost
-the request, fails it one timeout after its last report. The following waits
-remain bounded from their start: the Decode server's wait for its own
-admission (from registration under `early`, from the notice under
-`deferred`), and the KV transfer itself, which starts when the prefill rank
-stops reporting the request.
+the request, fails it one timeout after its last report. The Decode server's
+wait for its own admission (from registration under `early`, from the notice
+under `deferred`) restarts only when the same rank admits another request.
+The KV transfer itself, which starts when the prefill rank stops reporting
+the request, remains bounded from its start.
 
 ### Deferred allocation limits
 
