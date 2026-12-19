@@ -245,32 +245,13 @@ def plan(
     """
     changed = set(paths)
     selected_elsewhere = run_tests is not None
-    # A path that requires no task of this group must not keep the scan from
-    # narrowing. The list may be truncated at 300 paths, so leave that one alone.
-    group_paths = paths
-    if (
-        event_name == "pull_request"
-        and not selected_elsewhere
-        and not full_tests
-        and len(changed) < 300
-    ):
-        group_paths = [
-            path
-            for path in paths
-            if ci_path_filter.path_requires_group(path, runner_group, repo_root)
-        ]
     if run_tests is None:
         tests = full_tests or ci_path_filter.should_run(
             changed, runner_group, event_name, repo_root
         )
         run_tests = {stage: tests for stage in stages}
-        # The unit tests no longer see the paths left out of group_paths, so check
-        # on their own whether those need an import check.
-        run_tests["import-check"] = any(
-            ci_path_filter.should_run_import_check(
-                candidates, runner_group, event_name, repo_root
-            )
-            for candidates in (changed, changed - set(group_paths))
+        run_tests["import-check"] = ci_path_filter.should_run_import_check(
+            changed, runner_group, event_name, repo_root
         )
     slurm_prefix = SLURM_RUNNER_PREFIXES.get(runner_group)
     draft = event_name == "pull_request" and event["pull_request"].get("draft", False)
@@ -304,8 +285,7 @@ def plan(
                 stage,
                 "nvidia-arm" if slurm_prefix else runner_group,
                 trigger(event_name, event),
-                # Import-check task files require no group; filtering drops them.
-                paths if stage == "import-check" else group_paths,
+                paths,
                 full_tests,
                 repo_root,
                 model_multi_node if stage == "model-test" else "exclude",

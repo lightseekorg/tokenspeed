@@ -527,10 +527,7 @@ manifest and its model tests with the NPU model paths in `plan.py` instead of th
 rules below. The first matching rule decides (`ci_path_filter.py` holds the
 full lists):
 
-- Markdown files, tests of the CI scripts (`test/ci_system/test_*`), and the
-  scheduler's own tests (`tokenspeed-scheduler/tests/` and
-  `tokenspeed-scheduler/python/tests/`) require no runner group. No GPU task
-  runs them.
+- Markdown files require no runner group.
 - AMD sources under `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/`
   select MI350; `ops/gfx1250/` selects MI450. Tests under
   `tokenspeed-kernel/test/amd/gfx950/` or `amd/gfx1250/`, and
@@ -539,9 +536,8 @@ full lists):
   matching family: MI350 for gfx950 and MI450 for gfx1250.
   MI450 simulator scripts select only MI450.
 - Vendor-owned paths (`tokenspeed-kernel-amd/`, `tokenspeed-mla/`, the
-  `tokenspeed-kernel/test/<vendor>/` subtrees, the tuned hipBLASLt tables, and
-  vendor-specific requirements and CI scripts) require only that vendor's
-  runner groups.
+  `tokenspeed-kernel/test/<vendor>/` subtrees, and vendor-specific requirements
+  and CI scripts) require only that vendor's runner groups.
 - The scan job classifies kernel sources by solution name: names such as
   `cuda`, `cute_dsl`, `flashinfer`, `deep_gemm`, and `trtllm` are NVIDIA;
   `gluon` is AMD. A vendor-named file whose content mentions another vendor
@@ -556,11 +552,6 @@ full lists):
 - Each workflow's own YAML requires only its runner group; `workflow_dispatch`
   always runs.
 
-On a pull request, the `plan` job narrows a group's unit tests, model tests and
-kernel benchmarks by the paths that require that group, so an AMD source next to
-a GB200 task YAML does not widen the GB200 tests. Import checks and lists of 300
-or more paths are not filtered.
-
 Shared AMD adapters, helpers, dependencies, packaging, and unrecognized AMD
 paths still select both families. Mixed changes take the union. Architecture
 rules use both the current and previous filenames supplied by the workflows,
@@ -568,8 +559,7 @@ so moves between architectures retain coverage on both.
 
 AMD adapters import implementations for both architectures. A change confined
 to one architecture's Python sources therefore runs the other family's
-`import-check` tasks in place of its full unit/model suites and benchmarks. Next
-to shared changes, the `plan` job adds those tasks to the suites it narrows.
+`import-check` tasks in place of its full unit/model suites and benchmarks.
 These reuse the existing API selection tests, which import the real adapters
 and intercept kernel execution. Test-only and benchmark-only changes need no
 cross-architecture import check. Full suites already exercise these imports.
