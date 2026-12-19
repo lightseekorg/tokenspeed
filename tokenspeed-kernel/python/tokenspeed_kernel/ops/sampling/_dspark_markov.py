@@ -27,11 +27,33 @@ from dataclasses import dataclass
 import torch
 
 _DSPARK_MARKOV_BLOCK_V: int = 2048
+_DSPARK_MARKOV_CUDA_MM_BLOCK_V: int = 4096
 
 __all__ = [
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
+    "dspark_markov_uses_cuda_mm",
 ]
+
+
+def dspark_markov_uses_cuda_mm(
+    device: torch.device | str, embed_dtype: torch.dtype
+) -> bool:
+    """Return whether stage-1 DSpark Markov uses CUDA ``torch.mm``.
+
+    Args:
+        device: Target execution device for the DSpark Markov kernels.
+        embed_dtype: Storage dtype of the Markov bigram embeddings.
+
+    Returns:
+        ``True`` for NVIDIA CUDA with BF16/FP16 embeddings, ``False`` for
+        ROCm, FP32, or non-CUDA devices using the Triton-dot fallback.
+    """
+    return (
+        torch.device(device).type == "cuda"
+        and torch.version.hip is None
+        and embed_dtype in (torch.bfloat16, torch.float16)
+    )
 
 
 @dataclass(frozen=True)
@@ -44,6 +66,9 @@ class DsparkMarkovSampleWorkspace:
         partial_max: Per-block softmax max reductions ``(max_rows, block_p)``.
         partial_sum: Per-block softmax sum reductions ``(max_rows, block_p)``.
         partial_idx: Per-block argmax token indices ``(max_rows, block_p)``.
+        row_max: Per-row global softmax maximum ``(max_rows,)``.
+        row_inv_sum: Per-row reciprocal softmax denominator ``(max_rows,)``.
+        row_win_idx: Per-row global greedy argmax token index ``(max_rows,)``.
         temperatures: Gathered FP32 request temperatures ``(max_rows,)``.
         top_ks: Gathered int32 request top-k limits ``(max_rows,)``.
         top_ps: Gathered FP32 request top-p limits ``(max_rows,)``.
@@ -51,7 +76,8 @@ class DsparkMarkovSampleWorkspace:
         vocab_size: Active vocabulary width covered by the workspace.
         rank: Markov bigram embedding rank dimension.
         block_size_v: Vocabulary columns reduced per stage-1 block.
-        block_p: Power-of-two padded block count for stage-2 reduction.
+        block_p: Power-of-two padded block count for per-row reduction and
+            sampling.
     """
 
     markov_embed: torch.Tensor
@@ -59,6 +85,9 @@ class DsparkMarkovSampleWorkspace:
     partial_max: torch.Tensor
     partial_sum: torch.Tensor
     partial_idx: torch.Tensor
+    row_max: torch.Tensor
+    row_inv_sum: torch.Tensor
+    row_win_idx: torch.Tensor
     temperatures: torch.Tensor
     top_ks: torch.Tensor
     top_ps: torch.Tensor
@@ -95,7 +124,12 @@ def dspark_markov_sample_workspace(
             "dspark_markov_sample_workspace requires max_rows >= 0, vocab_size > 0, "
             f"rank > 0; got {max_rows=} {vocab_size=} {rank=}"
         )
-    num_blocks = (vocab_size + _DSPARK_MARKOV_BLOCK_V - 1) // _DSPARK_MARKOV_BLOCK_V
+    block_size_v = (
+        _DSPARK_MARKOV_CUDA_MM_BLOCK_V
+        if dspark_markov_uses_cuda_mm(device, embed_dtype)
+        else _DSPARK_MARKOV_BLOCK_V
+    )
+    num_blocks = (vocab_size + block_size_v - 1) // block_size_v
     block_p = 1 << (num_blocks - 1).bit_length()
     return DsparkMarkovSampleWorkspace(
         markov_embed=torch.empty((max_rows, rank), dtype=embed_dtype, device=device),
@@ -107,12 +141,15 @@ def dspark_markov_sample_workspace(
             (max_rows, block_p), dtype=torch.float32, device=device
         ),
         partial_idx=torch.empty((max_rows, block_p), dtype=torch.int32, device=device),
+        row_max=torch.empty((max_rows,), dtype=torch.float32, device=device),
+        row_inv_sum=torch.empty((max_rows,), dtype=torch.float32, device=device),
+        row_win_idx=torch.empty((max_rows,), dtype=torch.int32, device=device),
         temperatures=torch.empty((max_rows,), dtype=torch.float32, device=device),
         top_ks=torch.empty((max_rows,), dtype=torch.int32, device=device),
         top_ps=torch.empty((max_rows,), dtype=torch.float32, device=device),
         seeds=torch.empty((max_rows,), dtype=torch.int64, device=device),
         vocab_size=vocab_size,
         rank=rank,
-        block_size_v=_DSPARK_MARKOV_BLOCK_V,
+        block_size_v=block_size_v,
         block_p=block_p,
     )

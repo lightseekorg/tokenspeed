@@ -35,6 +35,7 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
+    dspark_markov_uses_cuda_mm,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -154,14 +155,7 @@ def _dspark_markov_init_kernel(
         "rows",
         "step",
         "vocab_size",
-        "base_row_stride",
-        "base_step_stride",
-        "probs_row_stride",
         "partial_stride",
-    ],
-    do_not_specialize_on_alignment=[
-        "base_ptr",
-        "probs_ptr",
     ],
 )
 def _dspark_markov_stage1_kernel(
@@ -376,47 +370,42 @@ def _dspark_markov_stage1_triton_dot_kernel(
     do_not_specialize=[
         "vocab_size",
         "num_blocks",
-        "probs_row_stride",
         "partial_stride",
     ],
-    do_not_specialize_on_alignment=["probs_ptr"],
 )
-def _dspark_markov_stage2_norm_kernel(
-    probs_ptr,
+def _dspark_markov_reduce_kernel(
     temps_ptr,
     top_ks_ptr,
     partial_max_ptr,
     partial_sum_ptr,
     partial_idx_ptr,
+    row_max_ptr,
+    row_inv_sum_ptr,
+    row_win_idx_ptr,
     vocab_size,
     num_blocks,
-    probs_row_stride,
     partial_stride,
-    BLOCK_V: tl.constexpr,
-    BLOCK_P: tl.constexpr,
+    block_p: tl.constexpr,
 ):
-    block_id = tl.program_id(0)
-    row = tl.program_id(1).to(tl.int64)
+    """Reduce stage-1 per-block softmax statistics once per batch row."""
+    row = tl.program_id(0).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
 
-    p = tl.arange(0, BLOCK_P)
+    p = tl.arange(0, block_p)
     p_mask = p < num_blocks
     p_base = row * (zero64 + partial_stride) + p
     p_max = tl.load(partial_max_ptr + p_base, mask=p_mask, other=float("-inf"))
     global_max = tl.max(p_max, axis=0)
+    tl.store(row_max_ptr + row, global_max)
 
     top_k = tl.load(top_ks_ptr + row)
-    offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
-    n_mask = offs < vocab_size
-    dst = probs_ptr + row * (zero64 + probs_row_stride) + offs
-
     if top_k == 1:
         p_idx = tl.load(partial_idx_ptr + p_base, mask=p_mask, other=vocab_size)
         win_idx = tl.min(
             tl.where(p_mask & (p_max == global_max), p_idx, vocab_size), axis=0
         )
-        p_out = tl.where(n_mask & (offs == win_idx), 1.0, 0.0).to(tl.float32)
-        tl.store(dst, p_out, mask=n_mask)
+        tl.store(row_win_idx_ptr + row, win_idx.to(tl.int32))
+        tl.store(row_inv_sum_ptr + row, 0.0)
     else:
         temp = tl.maximum(tl.load(temps_ptr + row).to(tl.float32), 1.0e-20)
         inv_temp_log2e = _LOG2E / temp
@@ -427,15 +416,55 @@ def _dspark_markov_stage2_norm_kernel(
             0.0,
         )
         total_sum = tl.sum(p_sum * exp_diff, axis=0)
+        inv_sum = tl.where(total_sum > 0.0, 1.0 / total_sum, 0.0)
+        tl.store(row_inv_sum_ptr + row, inv_sum)
+        tl.store(row_win_idx_ptr + row, 0)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "vocab_size",
+    ],
+)
+def _dspark_markov_stage2_norm_kernel(
+    probs_ptr,
+    temps_ptr,
+    top_ks_ptr,
+    row_max_ptr,
+    row_inv_sum_ptr,
+    row_win_idx_ptr,
+    vocab_size,
+    probs_row_stride,
+    block_v: tl.constexpr,
+):
+    """Normalize logits in place using pre-reduced per-row softmax stats."""
+    block_id = tl.program_id(0)
+    row = tl.program_id(1).to(tl.int64)
+    zero64 = tl.zeros((), dtype=tl.int64)
+
+    top_k = tl.load(top_ks_ptr + row)
+    offs = block_id * block_v + tl.arange(0, block_v)
+    n_mask = offs < vocab_size
+    dst = probs_ptr + row * (zero64 + probs_row_stride) + offs
+
+    if top_k == 1:
+        win_idx = tl.load(row_win_idx_ptr + row)
+        p_out = tl.where(n_mask & (offs == win_idx), 1.0, 0.0).to(tl.float32)
+        tl.store(dst, p_out, mask=n_mask)
+    else:
+        global_max = tl.load(row_max_ptr + row)
+        inv_sum = tl.load(row_inv_sum_ptr + row)
+        temp = tl.maximum(tl.load(temps_ptr + row).to(tl.float32), 1.0e-20)
+        inv_temp_log2e = _LOG2E / temp
         logits = tl.load(dst, mask=n_mask, other=float("-inf")).to(tl.float32)
         valid = (
             n_mask
             & (logits != float("-inf"))
             & (global_max != float("-inf"))
-            & (total_sum > 0.0)
+            & (inv_sum > 0.0)
         )
         p_out = tl.where(
-            valid, tl.exp2((logits - global_max) * inv_temp_log2e) / total_sum, 0.0
+            valid, tl.exp2((logits - global_max) * inv_temp_log2e) * inv_sum, 0.0
         )
         tl.store(dst, p_out, mask=n_mask)
 
@@ -704,11 +733,7 @@ def triton_dspark_markov_softmax(
             COPY_K=_COPY_K,
         )
 
-    if (
-        embedding.dtype in (torch.bfloat16, torch.float16)
-        and embedding.is_cuda
-        and torch.version.hip is None
-    ):
+    if dspark_markov_uses_cuda_mm(embedding.device, embedding.dtype):
         torch.mm(
             workspace.markov_embed[:rows],
             projection[:vocab_size].T,
@@ -730,7 +755,7 @@ def triton_dspark_markov_softmax(
             workspace.probs.stride(0),
             workspace.partial_max.stride(0),
             BLOCK_V=workspace.block_size_v,
-            num_warps=4,
+            num_warps=8,
         )
     else:
         use_ieee_dot = embedding.dtype == torch.float32
@@ -763,20 +788,33 @@ def triton_dspark_markov_softmax(
             num_warps=4,
         )
 
-    _dspark_markov_stage2_norm_kernel[(num_blocks, rows)](
-        workspace.probs,
+    _dspark_markov_reduce_kernel[(rows,)](
         workspace.temperatures,
         workspace.top_ks,
         workspace.partial_max,
         workspace.partial_sum,
         workspace.partial_idx,
+        workspace.row_max,
+        workspace.row_inv_sum,
+        workspace.row_win_idx,
         vocab_size,
         num_blocks,
-        workspace.probs.stride(0),
         workspace.partial_max.stride(0),
-        BLOCK_V=workspace.block_size_v,
-        BLOCK_P=workspace.block_p,
-        num_warps=4,
+        block_p=workspace.block_p,
+        num_warps=2,
+    )
+    stage2_warps = 8 if workspace.block_size_v >= 4096 else 4
+    _dspark_markov_stage2_norm_kernel[(num_blocks, rows)](
+        workspace.probs,
+        workspace.temperatures,
+        workspace.top_ks,
+        workspace.row_max,
+        workspace.row_inv_sum,
+        workspace.row_win_idx,
+        vocab_size,
+        workspace.probs.stride(0),
+        block_v=workspace.block_size_v,
+        num_warps=stage2_warps,
     )
     return workspace.probs[:rows]
 
@@ -842,6 +880,7 @@ def triton_dspark_probs_scatter_and_sample(
         raise ValueError("workspace embedding shape/dtype mismatch")
 
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
+    sample_warps = 8 if workspace.block_size_v >= 4096 else 4
     _dspark_scatter_and_mass_kernel[(num_blocks, rows)](
         probs,
         write_slots,
@@ -857,7 +896,7 @@ def triton_dspark_probs_scatter_and_sample(
         write_slots.stride(0),
         workspace.partial_max.stride(0),
         BLOCK_V=workspace.block_size_v,
-        num_warps=4,
+        num_warps=sample_warps,
     )
 
     _dspark_select_and_embed_kernel[(rows,)](
@@ -889,5 +928,5 @@ def triton_dspark_probs_scatter_and_sample(
         BLOCK_P=workspace.block_p,
         COPY_K=_COPY_K,
         GATHER_EMBED=gather_next_embed,
-        num_warps=4,
+        num_warps=sample_warps,
     )
