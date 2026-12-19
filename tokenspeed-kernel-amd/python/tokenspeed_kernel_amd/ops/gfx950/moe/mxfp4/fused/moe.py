@@ -312,8 +312,10 @@ _DIRECT_STAGE2_BLOCK_K = 128
 
 # Key: hidden width, intermediate width, global experts, top-k. Finalized
 # decode up to this many rows takes the direct path with the slot-parallel
-# stage 2, whose short K keeps the per-token top-k chain latency bound.
-_SLOT_PARALLEL_DIRECT_DECODE_MAX_M = {(5120, 576, 384, 6): 32}
+# stage 2, whose short K keeps the per-token top-k chain latency bound. The
+# direct path reloads an expert's weights for every route to it, so the
+# sorted path wins from two DeepSeek V4.1 verify blocks (12 rows) on.
+_SLOT_PARALLEL_DIRECT_DECODE_MAX_M = {(5120, 576, 384, 6): 6}
 
 
 def _select_direct_stage2_tiles(
