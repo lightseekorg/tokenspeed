@@ -624,6 +624,62 @@ def test_dsv41_page_table_geometry():
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
+def test_dsv41_selection_table_active_only_and_safe_metadata():
+    """Verify active-page selection_table and safe_metadata do not compile."""
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+
+    def check(rows, cols, col_stride, pages):
+        storage = torch.full(
+            (rows + 2, cols * col_stride), -1, device=DEVICE, dtype=torch.int32
+        )
+        table = storage[1 : rows + 1, ::col_stride]
+        base = torch.arange(cols, device=DEVICE, dtype=torch.int32)
+        for r in range(rows):
+            table[r] = ((base + r * 3) % (pages + 3)) - 1
+        positions = torch.tensor(
+            [-1, 0, 127, 64 * 260 + 5] + [r * 97 for r in range(max(0, rows - 4))],
+            device=DEVICE,
+            dtype=torch.int32,
+        )[:rows]
+        requests = torch.arange(rows, device=DEVICE, dtype=torch.int32)
+        active_sel, active_vis = dsv41.selection_table(
+            positions, requests, table, 1, active_only=True
+        )
+        full_sel, full_vis = dsv41.selection_table(
+            positions, requests, table, 1, active_only=False
+        )
+        torch.testing.assert_close(active_vis, full_vis, rtol=0, atol=0)
+        for r, vis in enumerate(active_vis.tolist()):
+            width = min(max((vis + 63) // 64, 1), cols)
+            torch.testing.assert_close(
+                active_sel[r, :width], full_sel[r, :width], rtol=0, atol=0
+            )
+
+        cap = cols * 64
+        safe_tbl, safe_lens = dsv41.safe_metadata(table, active_vis, pages, cap, 64)
+        expected_lens = active_vis.clamp(0, cap).to(torch.int32)
+        torch.testing.assert_close(safe_lens, expected_lens, rtol=0, atol=0)
+        expected_tbl = table.masked_fill((table < 0) | (table >= pages), 0)
+        for r, length in enumerate(expected_lens.tolist()):
+            width = min(max((length + 63) // 64, 1), cols)
+            torch.testing.assert_close(
+                safe_tbl[r, :width], expected_tbl[r, :width], rtol=0, atol=0
+            )
+
+    check(4, 300, 1, 16)
+    with assert_no_triton_compile(
+        dsv41._selection_table_active_kernel,
+        dsv41._safe_metadata,
+    ):
+        for rows, cols, col_stride, pages in (
+            (1, 4, 1, 9),
+            (5, 320, 1, 32),
+            (17, 520, 2, 33),
+            (32, 1024, 1, 64),
+        ):
+            check(rows, cols, col_stride, pages)
+
+
 def test_dsv41_cache_pack_row_count():
     from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
 
