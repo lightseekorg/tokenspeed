@@ -484,6 +484,17 @@ into the existing `clang-tidy` pass:
   range. Validate the value against the destination range before casting, and
   use `CheckedInt32` for signed 32-bit destinations with
   `int64_t`-representable inputs.
+- `tokenspeed-pointer-unordered-iteration`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, the check flags range-based `for` loops,
+  explicit `begin`/`cbegin` calls, and iterating `std::ranges::` or
+  `std::views::` CPO calls, pipe-form adaptors (`map | std::views::keys`), and
+  locally bound standard view adaptors on `std::unordered_map`,
+  `std::unordered_set`, `std::unordered_multimap`, and
+  `std::unordered_multiset` (including `std::pmr::` and type-aliased
+  equivalents) whose key type is a pointer. Iterating in pointer hash order can
+  diverge across mirrored ranks; iterate in a deterministic order or suppress
+  with `NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration)` and an
+  order-independence reason.
 
 ### Build and run the plugin
 
