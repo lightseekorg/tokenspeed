@@ -195,9 +195,10 @@ run directory that serving reads (`--speculative-data-path RUN`):
    ```
 
    `--num-draft-tokens` is the widest verify the cost data serves: 32, the
-   trees' default window. (On MI355X at window 32, 192 and 256 requests run
-   out of memory past 8k context: measure them in a second run with
-   `--start-bs 192 --context-stop 8192`.)
+   trees' default window. (On MI355X at window 32, 128 requests and more run
+   out of memory at 16k context: measure 128 in a second run with
+   `--start-bs 128 --max-bs 128 --gpu-memory-utilization 0.75`, and 192 and
+   256 in a third with `--start-bs 192 --context-stop 8192`.)
 
 2. Calibrate the acceptance: serve on `RUN` with the acceptance curves
    logged (`TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1`, which needs the round
