@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.sampling import (
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
 )
+from tokenspeed_kernel.ops.sampling.torch import torch_synthetic_targets
 from tokenspeed_kernel.ops.sampling.triton.synthetic import (
     _synthetic_target_partials,
     _synthetic_target_reduce,
@@ -250,3 +251,77 @@ def test_synthetic_target_draw_uses_int64_vocab_offsets():
         torch.zeros(1, device="cuda", dtype=torch.int32),
     )
     assert actual.tolist() == [6, 6]
+
+
+def test_synthetic_target_draw_matches_torch_leaf():
+    """Triton and Torch synthetic_targets leaves draw the same tokens."""
+    rows, width, vocab = 64, 4, 5003
+    probs = torch.zeros(rows, width, vocab, device="cuda")
+    support = torch.tensor([11, 2047, 2048, 4099, 5002], device="cuda")
+    probs[:, :, support] = torch.tensor([0.1, 0.2, 0.3, 0.25, 0.15], device="cuda")
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
+    slots = torch.arange(rows, device="cuda", dtype=torch.int64).flip(0)
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 42)
+    frontiers = torch.arange(rows, device="cuda", dtype=torch.int32) * 7
+    actual = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    expected = torch_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    assert torch.equal(actual, expected)
+
+    # Boundary case where flat vs tiled FP32 prefix reconstruction diverges.
+    boundary = torch.zeros(1, 1, 2050, device="cuda")
+    boundary[0, 0, [0, 2048, 2049]] = torch.tensor(
+        [4194307, 11249847, 18110278], device="cuda", dtype=torch.float32
+    ) / (1 << 25)
+    b_args = (
+        boundary,
+        torch.ones(1, device="cuda", dtype=torch.int32),
+        torch.zeros(1, device="cuda", dtype=torch.int64),
+        torch.tensor([16], device="cuda", dtype=torch.int64),
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+    )
+    assert torch.equal(
+        sample_synthetic_targets(*b_args), torch_synthetic_targets(*b_args)
+    )
+
+
+def test_synthetic_target_draw_reaches_sub_fp32_ulp_tokens():
+    """FP64 uniform and CDF math reach tokens inside a skipped FP32 ULP."""
+    # With seed=14 and length=1, these frontiers map to exact FP64 draws at
+    # 0.75 + (j + 0.5078) * 2^-26 for j in 0..3. Rounding to FP32 collapses
+    # j=0,1 to 0.75 and j=2,3 to 0.75 + 2^-24, skipping all four 2^-26 bins.
+    rows = 4
+    lengths = torch.ones(rows, device="cuda", dtype=torch.int32)
+    slots = torch.arange(rows, device="cuda", dtype=torch.int64)
+    seeds = torch.full((rows,), 14, device="cuda", dtype=torch.int64)
+    frontiers = torch.tensor(
+        [1967258761, 280828413, 1401158532, 1336768649],
+        device="cuda",
+        dtype=torch.int32,
+    )
+
+    # Cross-tile: 0.75 in tile 0, 2^-26 per token in tile 1, rest in tile 2.
+    tiny = 2.0**-26
+    cross_tile = torch.zeros(rows, 1, 6144, device="cuda", dtype=torch.float32)
+    cross_tile[:, 0, 0] = 0.75
+    cross_tile[:, 0, 2048:4096] = tiny
+    cross_tile[:, 0, 4096] = 0.25 - 2048 * tiny
+    expected_cross = torch.tensor(
+        [2048, 2049, 2050, 2051], device="cuda", dtype=torch.int64
+    )
+    actual_cross = sample_synthetic_targets(
+        cross_tile, lengths, slots, seeds, frontiers
+    )
+    ref_cross = torch_synthetic_targets(cross_tile, lengths, slots, seeds, frontiers)
+    assert torch.equal(actual_cross, expected_cross)
+    assert torch.equal(ref_cross, expected_cross)
+
+    # Same-tile case: 0.75 followed by four 2^-26 tokens inside tile 0.
+    same_tile = torch.zeros(rows, 1, 4096, device="cuda", dtype=torch.float32)
+    same_tile[:, 0, 0] = 0.75
+    same_tile[:, 0, 1:5] = tiny
+    same_tile[:, 0, 2048] = 0.25 - 4 * tiny
+    expected_same = torch.tensor([1, 2, 3, 4], device="cuda", dtype=torch.int64)
+    actual_same = sample_synthetic_targets(same_tile, lengths, slots, seeds, frontiers)
+    ref_same = torch_synthetic_targets(same_tile, lengths, slots, seeds, frontiers)
+    assert torch.equal(actual_same, expected_same)
+    assert torch.equal(ref_same, expected_same)
