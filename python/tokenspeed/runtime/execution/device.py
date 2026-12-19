@@ -2441,6 +2441,7 @@ def build_device_side(
     from tokenspeed.runtime.plugins.registry import (
         PostModelInitContext,
         get_post_model_init_hooks,
+        get_post_profile_reserve_hooks,
     )
 
     hooks = get_post_model_init_hooks()
@@ -2469,6 +2470,18 @@ def build_device_side(
             "EPD receive pool (TOKENSPEED_EPD_RECV_POOL_SLOTS x "
             "TOKENSPEED_EPD_RECV_POOL_SLOT_MB)"
         )
+    for hook_name, reserve_hook in get_post_profile_reserve_hooks():
+        extra_bytes = reserve_hook(server_args, max_batch_size)
+        if extra_bytes < 0:
+            raise ValueError(
+                f"Post-profile reserve hook {hook_name!r} returned negative bytes: {extra_bytes}"
+            )
+        if extra_bytes:
+            post_profile_bytes += extra_bytes
+            logger.info(
+                f"KV cache budget leaves out {extra_bytes / (1 << 30):.2f} GiB "
+                f"for plugin workspace ({hook_name})"
+            )
 
     @startup_phase("kv.build")
     def build_components(

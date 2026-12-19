@@ -352,6 +352,9 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         def finish_round(self, ctx, graph_bs) -> None:
             trace.append("finish_round")
 
+        def observe_round_outcomes(self, *args, **kwargs) -> None:
+            pass
+
         def complete_round(self) -> None:
             trace.append("complete_round")
             if proposes_on_prefill:
@@ -391,6 +394,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
     executor.default_stream = object()
     executor.log_step = 0
     executor.config = SimpleNamespace(
+        enable_adaptive_verify=False,
         output_length=1,
         query_shard_size=1,
         query_shard_rank=0,

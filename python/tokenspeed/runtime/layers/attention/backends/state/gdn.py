@@ -267,6 +267,17 @@ class GdnAttnBackend(CapacityPrefillBackend):
             self._narrow_verify_traits[verify_tokens] = traits
         return traits
 
+    @property
+    def supports_packed_verify(self) -> bool:
+        return (
+            self.state_paging_active
+            and not self.is_draft
+            and not self.draft_tree
+            and self.deferred_state_commit
+            and self._history_capacity is None
+            and not self._defer_recurrent_state
+        )
+
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable
 

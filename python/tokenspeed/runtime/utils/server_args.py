@@ -878,6 +878,7 @@ class ServerArgs:
     speculative_num_steps: int = 3
     speculative_eagle_topk: int = 1
     speculative_num_draft_tokens: int | None = None
+    enable_adaptive_verify: bool = False
     enable_dsv41_adaptive_dspark: bool = False
     dsv41_dspark_min_batch_size: int = 32
     synthetic_acceptance_length: float | None = None
@@ -1206,6 +1207,7 @@ class ServerArgs:
         self.resolve_communication()
         self.resolve_numerics()
         self.resolve_disaggregation()
+        self.normalize_adaptive_verify()
         self.validate_full_vocab_topk()
         self.validate_output_cumulative_probs()
         self.validate_dp_local_cuda_graph()
@@ -1264,8 +1266,49 @@ class ServerArgs:
                 "DSpark, or flashinfer with block or synthetic verification"
             )
 
+    def normalize_adaptive_verify(self):
+        self.enable_adaptive_verify |= self.enable_dsv41_adaptive_dspark
+        if self.enable_adaptive_verify and self.speculative_algorithm == "DSPARK":
+            self.enable_dsv41_adaptive_dspark = True
+
     def validate_dsv41_adaptive_dspark(self) -> None:
         """Validate adaptive DeepSeek-V4.1 DSpark flags and backend pairing."""
+        from tokenspeed.runtime.utils.env import envs
+
+        if self.enable_adaptive_verify:
+            if self.speculative_algorithm not in ("DSPARK", "DFLASH") or (
+                self.enable_dsv41_adaptive_dspark
+                and self.speculative_algorithm != "DSPARK"
+            ):
+                raise ValueError(
+                    "adaptive verification requires a supported chain drafter"
+                )
+            if (
+                self.synthetic_acceptance_length is not None
+                or envs.TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN.get()
+            ):
+                raise ValueError("adaptive verification requires real acceptance")
+        if self.enable_adaptive_verify and self.speculative_algorithm == "DFLASH":
+            if self.linear_attn_history_capacity is not None:
+                raise ValueError(
+                    "adaptive DFlash does not support --linear-attn-history-capacity"
+                )
+            if self.enable_deferred_gdn_state:
+                raise ValueError(
+                    "adaptive verification does not support deferred GDN state"
+                )
+            if self.enable_output_cumulative_probs:
+                raise ValueError(
+                    "adaptive verification does not support --enable-output-cumulative-probs"
+                )
+            if self.enforce_eager:
+                raise ValueError("adaptive DFlash requires CUDA graphs")
+            if self.dp_sampling or self.speculative_draft_tree:
+                raise ValueError(
+                    "adaptive DFlash requires chain sampling without DP sampling"
+                )
+            if self.sampling_backend not in ("flashinfer", "triton", "ascend_full"):
+                raise ValueError("adaptive DFlash requires a packed-capable sampler")
         if (
             type(self.dsv41_dspark_min_batch_size) is not int
             or self.dsv41_dspark_min_batch_size < 1
@@ -1275,9 +1318,6 @@ class ServerArgs:
             return
         if self.enforce_eager:
             raise ValueError("adaptive DSpark requires CUDA graphs")
-        if self.synthetic_acceptance_length is not None:
-            raise ValueError("adaptive DSpark requires real acceptance")
-        from tokenspeed.runtime.utils.env import envs
 
         if self.speculative_algorithm != "DSPARK" or self.sampling_backend not in (
             "greedy",
@@ -1355,10 +1395,10 @@ class ServerArgs:
             raise ValueError(
                 "--full-vocab-top-k requires full logits on each sampler and no pipeline"
             )
-        if self.enable_dsv41_adaptive_dspark:
+        if self.enable_adaptive_verify:
             # Packed adaptive queries do not preserve fixed-width score row order.
             raise ValueError(
-                "--full-vocab-top-k does not support --enable-dsv41-adaptive-dspark"
+                "--full-vocab-top-k does not support --enable-adaptive-verify (or --enable-dsv41-adaptive-dspark)"
             )
         if (
             self.synthetic_acceptance_length is not None
@@ -2635,9 +2675,14 @@ class ServerArgs:
 
     def _validate_speculative_sampling(self):
         """Check capabilities that are known before loading the draft model."""
+        from tokenspeed.runtime.sampling.registry import (
+            ascend_full_supports_dense_chain,
+        )
+
         if (
             self.sampling_backend == "ascend_full"
             and self.speculative_num_draft_tokens > 1
+            and not ascend_full_supports_dense_chain(self)
         ):
             raise ValueError(
                 "ascend_full has no chain verifier that reads draft probabilities"
@@ -5902,6 +5947,15 @@ class ServerArgs:
             "MegaMoE, and TP1 for attention/dense/MoE/LM head. The sampler must be "
             "greedy, sonic, adaptive DSpark, or flashinfer with "
             "--speculative-rejection-sample-method block or synthetic.",
+        )
+        parser.add_argument(
+            "--enable-adaptive-verify",
+            action="store_true",
+            default=ServerArgs.enable_adaptive_verify,
+            help="Reduce target query rows using adaptive verification. "
+            "For DFlash, initial packed MHA admission is restricted to SM90 "
+            "(Hopper) GPUs; SM100 (Blackwell) and other architectures will be "
+            "admitted after hardware verification.",
         )
         parser.add_argument(
             "--enable-dsv41-adaptive-dspark",
