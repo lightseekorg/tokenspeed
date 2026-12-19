@@ -1498,6 +1498,16 @@ class MambaAttnBackend(AttentionBackend):
             self.query_start_loc_list[bs - 1].copy_(
                 self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
             )
+            # Warmups cached plans built by the ordinary allocator for these
+            # offsets, and the next refresh frees them. Drop them so the
+            # capture records the plan build into the graph's pool, sized by
+            # the host hint and recomputed from the offsets on every replay.
+            clear_chunk_plan_cache()
+            set_total_chunks_hint_uniform(
+                bs,
+                self.speculative_num_draft_tokens,
+                self.query_start_loc_list[bs - 1],
+            )
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
 

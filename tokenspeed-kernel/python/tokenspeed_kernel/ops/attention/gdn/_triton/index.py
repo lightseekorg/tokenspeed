@@ -123,7 +123,13 @@ def prepare_chunk_indices(
     if total_int is None:
         total_int = offsets[-1].item()
     chunk_global = torch.arange(total_int, device=nums.device)
-    seq_ids = torch.searchsorted(offsets[1:], chunk_global, right=True)
+    # A graph-recorded plan keeps its capture-time chunk count; a padded
+    # replay has fewer real chunks, and the surplus would land one row past
+    # the end. Pin them to the last row: padded rows span zero tokens, so the
+    # kernels mask everything they would touch.
+    seq_ids = torch.searchsorted(offsets[1:], chunk_global, right=True).clamp_(
+        max=max(nums.shape[0] - 1, 0)
+    )
     local_indices = chunk_global - offsets[seq_ids]
     return torch.stack([seq_ids, local_indices], 1).to(cu_seqlens)
 

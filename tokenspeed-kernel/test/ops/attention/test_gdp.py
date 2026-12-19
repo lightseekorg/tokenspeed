@@ -63,6 +63,7 @@ from tokenspeed_kernel.ops.attention.gdn.triton import (
     _fused_gdn_decode_update_kernel,
     _gdn_replay_commit_kernel,
     set_total_chunks_hint,
+    set_total_chunks_hint_uniform,
 )
 from tokenspeed_kernel.ops.conv import causal_conv1d_update
 from utils import assert_no_triton_compile
@@ -1021,6 +1022,78 @@ def test_gdp_chunk_prefill_replans_offsets_rewritten_in_place(device: str):
     fresh = prefill(cu.clone())
     for actual, expected in zip(rewritten, fresh, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_chunk_indices_pin_surplus_hinted_chunks_to_the_last_row(device: str):
+    """A plan sized by a full-batch hint over offsets whose trailing rows are
+    padded (zero tokens) maps the surplus chunks to the last row, never one
+    row past the end."""
+    cu = torch.tensor([0, 4, 8, 8, 8], device=device, dtype=torch.int32)
+    clear_chunk_plan_cache()
+    set_total_chunks_hint_uniform(4, 4, cu)
+    try:
+        plan = prepare_chunk_indices(cu, 16).cpu()
+    finally:
+        clear_chunk_plan_cache()
+    assert plan.shape == (4, 2)
+    assert plan[:, 0].tolist() == [0, 1, 3, 3]
+    assert plan[:2, 1].tolist() == [0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gdp_chunk_prefill_graph_replays_padded_offsets(device: str):
+    """A chunked scan captured at full batch with a host hint records its plan
+    build in the graph; replaying after the offsets are rewritten for fewer
+    real rows (padded rows span zero tokens) matches the eager scan."""
+    width, bs, real_bs = 4, 3, 2
+    q, k, v, g, beta, h0, cu = _make_gdp_prefill_inputs(
+        device, lengths=[width] * bs, H=24, seed=604
+    )
+
+    def scan(offsets):
+        result = gdn_chunk_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=None,
+            initial_state=h0.clone(),
+            cu_seqlens=offsets,
+            num_householder=3,
+            decay_lower_bound=-20.0,
+            qk_l2norm=True,
+            output_final_state=True,
+        )
+        return result.out, result.final_state
+
+    clear_chunk_plan_cache()
+    set_total_chunks_hint_uniform(bs, width, cu)
+    scan(cu)  # compile outside the capture
+    torch.cuda.synchronize()
+    clear_chunk_plan_cache()
+    set_total_chunks_hint_uniform(bs, width, cu)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        out, state = scan(cu)
+    torch.cuda.current_stream().wait_stream(stream)
+    # The live round drops every cached plan, as refresh_decode_metadata does.
+    clear_chunk_plan_cache()
+    padded = torch.tensor(
+        [0] + [width * min(i, real_bs) for i in range(1, bs + 1)],
+        device=device,
+        dtype=cu.dtype,
+    )
+    cu.copy_(padded)
+    graph.replay()
+    torch.cuda.synchronize()
+    tokens = real_bs * width
+    expected_out, expected_state = scan(padded.clone())
+    clear_chunk_plan_cache()
+    torch.testing.assert_close(out[:, :tokens], expected_out[:, :tokens])
+    torch.testing.assert_close(state[:real_bs], expected_state[:real_bs])
 
 
 def test_gdp_chunk_prefill_with_length_hint_never_syncs(device: str):
