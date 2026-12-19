@@ -89,6 +89,12 @@ def _fwd_kernel(
 
     cur_seq_extend_start_idx = tl.load(cu_seqlens_q + cur_seq)
     cur_seq_len_extend = tl.load(cu_seqlens_q + cur_seq + 1) - cur_seq_extend_start_idx
+    # The grid's third axis is sized by the longest extend in the batch. A
+    # shorter sequence (a 1-token decode row in a mixed batch) has query blocks
+    # with no valid row; without this exit each of them still walks the whole KV
+    # range with every row masked and stores nothing.
+    if cur_block_m * BLOCK_M >= cur_seq_len_extend:
+        return
     if HAS_KV_CACHE:
         cur_seq_len = tl.load(cache_seqlens + cur_seq)
     else:
