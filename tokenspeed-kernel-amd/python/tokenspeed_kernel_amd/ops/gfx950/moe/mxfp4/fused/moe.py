@@ -38,7 +38,6 @@ from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     FnSpecs,
     FusedActivation,
     RaggedTensorMetadata,
-    swiglu_fn,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _extract_gluon_raw_s,
@@ -133,7 +132,7 @@ _DEFAULT_SWIGLU_BETA = 1.0
 
 
 _DEFAULT_SWIGLU_ACT = FusedActivation(
-    FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+    FnSpecs("swiglu"),
     (_DEFAULT_SWIGLU_ALPHA, _DEFAULT_SWIGLU_LIMIT, _DEFAULT_SWIGLU_BETA),
 )
 
@@ -172,7 +171,7 @@ def _swiglu_activation(alpha: float, limit: float, beta: float) -> FusedActivati
     ):
         return _DEFAULT_SWIGLU_ACT
     return FusedActivation(
-        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+        FnSpecs("swiglu"),
         (float(alpha), float(limit), float(beta)),
     )
 
@@ -2728,7 +2727,6 @@ def _package_prefill_gate_up(
     invoke_gluon_mxfp4_moe_stage1(
         q_hidden,
         package_w13.view(torch.uint8),
-        None,
         sorted_ids,
         sorted_expert_ids,
         num_valid_ids,
@@ -2810,7 +2808,6 @@ def _package_prefill_down(
     # does not require a second sort or any metadata conversion.
     return invoke_gluon_mxfp4_moe_stage2_1x2(
         intermediate[:, : stage2_logical_k // inter_div],
-        None,
         package_w2.view(torch.uint8),
         routes.sorted_ids,
         routes.sorted_expert_ids,
@@ -3489,7 +3486,7 @@ def _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
     n_tokens = hidden_states.shape[0]
 
     act = FusedActivation(
-        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+        FnSpecs("swiglu"),
         (swiglu_alpha, swiglu_limit, swiglu_beta),
     )
 

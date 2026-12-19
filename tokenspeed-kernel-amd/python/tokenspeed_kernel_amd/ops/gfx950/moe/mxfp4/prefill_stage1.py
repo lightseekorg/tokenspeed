@@ -1076,7 +1076,6 @@ def gluon_mxfp4_moe_stage1_kernel(
     sorted_expert_ids_ptr,
     num_tokens_post_padded_ptr,
     N,
-    K,
     EM,
     num_tokens,
     top_k,
@@ -3330,21 +3329,16 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
 def invoke_gluon_mxfp4_moe_stage1(
     hidden_states,
     w1,
-    w2,
     sorted_token_ids,
     sorted_expert_ids,
     num_valid_ids,
     out,
     topk,
-    kernelName="",
     w1_scale=None,
     a1_scale=None,
     block_m=128,
     sorted_weights=None,
-    quant_type=None,
-    activation=None,
     splitk=1,
-    use_non_temporal_load=False,
     dst_type=None,
     b_preshuffled: bool = False,
     swiglu_alpha: float = 1.0,
@@ -3411,15 +3405,10 @@ def invoke_gluon_mxfp4_moe_stage1(
     Layout contract: see the module docstring.
 
     Unsupported (raises ``NotImplementedError``):
-      ``quant_type != per_1x32``, ``activation != Silu``,
       ``splitk not in {0, 1, None}``, non-empty ``sorted_weights``,
       ``dst_type != bfloat16``.
-
-    Accepted-but-ignored, kept for signature compatibility with upstream
-    dispatchers: ``kernelName``, ``w2``, ``use_non_temporal_load``.
     """
     # Step 1: validate inputs and reject unsupported modes.
-    del quant_type, activation  # only per-1x32 MXFP4 + SwiGLU is implemented
     if splitk not in (0, 1, None):
         raise NotImplementedError(
             "invoke_gluon_mxfp4_moe_stage1: splitk in {0, 1} expected "
@@ -3435,7 +3424,6 @@ def invoke_gluon_mxfp4_moe_stage1(
             "invoke_gluon_mxfp4_moe_stage1: only dst_type=torch.bfloat16 is "
             f"supported, got dst_type={dst_type!r}"
         )
-    del kernelName, use_non_temporal_load, w2
 
     if a_format not in ("e2m1", "e4m3"):
         raise ValueError(f"stage1 a_format must be e2m1 or e4m3, got {a_format}")
@@ -3771,7 +3759,6 @@ def invoke_gluon_mxfp4_moe_stage1(
         sorted_expert_ids,
         num_valid_ids_ptr,
         N,
-        K,
         EM,
         num_tokens,
         topk,

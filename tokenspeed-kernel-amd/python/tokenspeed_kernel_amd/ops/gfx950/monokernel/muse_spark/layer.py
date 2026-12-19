@@ -619,7 +619,6 @@ def gluon_muse_spark_layer_gfx950(
             mb,
             task2,
             loads2,
-            e2,
             union,
             slot_lds,
             w2,

@@ -32,7 +32,6 @@ from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import select_kv_splits
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.tile128 import (
     _attend_tile,
-    _gather_kv_tile,
     _klora_gather_layout,
     _klora_shared_layout,
     _krope_gather_layout,
@@ -83,8 +82,6 @@ _PROJECTED_TILE32_SPLIT_CTAS = 256
 
 @gluon.constexpr_function
 def _value_layout(
-    BLOCK_TOPK: gl.constexpr,
-    BLOCK_V: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     return gl.BlockedLayout([1, 1], [1, 64], [NUM_WARPS, 1], [1, 0])
@@ -1926,7 +1923,6 @@ def _dsa_dense_mfma_reduce_kernel(
     lse_out,
     stride_po_t,
     stride_po_h,
-    stride_po_s,
     stride_lse_t,
     stride_lse_h,
     stride_lse_s,
@@ -2477,7 +2473,7 @@ def _dsa_dense_kv_kernel(
     token = gl.program_id(0)
     head = gl.program_id(1)
     v_block = gl.program_id(2)
-    layout: gl.constexpr = _value_layout(BLOCK_TOPK, BLOCK_V, gl.num_warps())
+    layout: gl.constexpr = _value_layout(gl.num_warps())
     topk_offsets = gl.arange(0, BLOCK_TOPK, layout=gl.SliceLayout(1, layout))
     v_offsets = v_block * BLOCK_V + gl.arange(
         0, BLOCK_V, layout=gl.SliceLayout(0, layout)
@@ -2580,7 +2576,7 @@ def _dsa_packed_kv_kernel(
     token = gl.program_id(0)
     head = gl.program_id(1)
     v_block = gl.program_id(2)
-    layout: gl.constexpr = _value_layout(BLOCK_TOPK, BLOCK_V, gl.num_warps())
+    layout: gl.constexpr = _value_layout(gl.num_warps())
     topk_offsets = gl.arange(0, BLOCK_TOPK, layout=gl.SliceLayout(1, layout))
     v_offsets = v_block * BLOCK_V + gl.arange(
         0, BLOCK_V, layout=gl.SliceLayout(0, layout)
@@ -3927,7 +3923,6 @@ def _launch_dense_kv(
             out if lse is None else lse,
             stage_out.stride(0),
             stage_out.stride(1),
-            stage_out.stride(2),
             partial_lse.stride(0),
             partial_lse.stride(1),
             partial_lse.stride(2),
