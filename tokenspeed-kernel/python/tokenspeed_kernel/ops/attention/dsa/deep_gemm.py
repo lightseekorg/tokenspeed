@@ -1192,8 +1192,7 @@ if _HAS_DEEP_GEMM:
                 int(max_logits_bytes)
                 // (max(max_row_keys, 1) * weights.element_size()),
             )
-        local_starts_i32 = torch.zeros_like(row_starts)
-        fused = _fused_scoring_topk(
+        if _fused_scoring_topk(
             q_values,
             keys,
             weights,
@@ -1205,10 +1204,13 @@ if _HAS_DEEP_GEMM:
             ranks_every_candidate=(
                 not batch_invariant and initial_tokens == 0 and local_tokens == 0
             ),
-        )
-        if not fused and batch_invariant:
+        ):
+            return out, lens_out
+        if batch_invariant:
             out.fill_(-1)
-        for start in () if fused else range(0, tokens, max_query_rows):
+        else:
+            local_starts = _zero_row_starts(min(tokens, max_query_rows), device)
+        for start in range(0, tokens, max_query_rows):
             end = min(start + max_query_rows, tokens)
             tile_max_seqlen_k = _resolve_prefill_tile_max_seqlen_k(
                 candidate_lens,
@@ -1250,21 +1252,19 @@ if _HAS_DEEP_GEMM:
             elif has_gvr_topk():
                 gvr_prefill_topk(
                     logits,
-                    local_starts_i32[start:end],
-                    tile_lens.to(torch.int32).contiguous(),
+                    local_starts[: end - start],
+                    tile_lens,
                     max_row_keys=tile_max_seqlen_k,
                     out=out[start:end],
                 )
             else:
                 indexer_topk_prefill(
                     logits,
-                    local_starts_i32[start:end],
-                    tile_lens.to(torch.int32).contiguous(),
+                    local_starts[: end - start],
+                    tile_lens,
                     out[start:end],
                     int(topk),
                 )
-        valid = out >= 0
-        out.copy_(torch.where(valid, out + row_starts.unsqueeze(1), out))
         return out, lens_out
 
 

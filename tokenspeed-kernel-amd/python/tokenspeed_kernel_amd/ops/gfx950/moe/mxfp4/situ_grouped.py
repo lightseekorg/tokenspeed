@@ -638,11 +638,12 @@ def _grouped_a16w4_stage2_kernel(
         c_offsets = (token_c[:, None] * stride_pt + offs_cn[None, :] * stride_pn).to(
             gl.int32
         )
-        gl.amd.cdna4.buffer_atomic_add(
-            partials_ptr,
+        gl.amd.cdna4.buffer.atomic_add(
+            gl.amd.cdna4.buffer.make_buffer_descriptor(partials_ptr, 0x7FFFFFFE),
             c_offsets,
             value,
             mask=c_mask,
+            sem="acq_rel",
         )
     else:
         c_offsets = (

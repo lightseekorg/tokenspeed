@@ -91,12 +91,22 @@ def token_cases(world_size: int) -> List[List[int]]:
     if world_size >= 4:
         cases.append([1, 20, 3] + [0] * (world_size - 3))
         cases.append([64, 65, 63] + [0] * (world_size - 3))
-        # More than three 2 MiB chunks, with owners crossing chunk boundaries.
-        cases.append([367, 0, 732, 5] + [0] * (world_size - 4))
+        # Fills the workspace: eight slots of an eighth each, with owners crossing slot boundaries.
+        cases.append([1500, 0, 1600, 9] + [0] * (world_size - 4))
         cases.append([0] * world_size)
     else:
         cases.append([3] + [0] * (world_size - 1))
     return cases
+
+
+def new_token_splits(world_size: int) -> List[List[int]]:
+    """Token splits outside ``token_cases``, as successive serving batches
+    split their tokens across ranks."""
+    return [
+        [5 + 3 * rank for rank in range(world_size)],
+        [0] * (world_size - 1) + [41],
+        [17 if rank % 2 else 0 for rank in range(world_size)],
+    ]
 
 
 def worker_fn(rank, world_size, port, hidden_size, error_dict):
@@ -132,6 +142,21 @@ def worker_main(rank: int, world_size: int, port: int, hidden_size: int) -> None
             check_reduce_scatter(rsag, rank, world_size, tokens, hidden_size, device)
 
         if current_platform().is_amd:
+            from utils import assert_no_triton_compile
+
+            # A new token split per batch reuses the kernels compiled for the
+            # splits above: the counts and offsets are runtime arguments.
+            with assert_no_triton_compile(
+                triton_communication.amd_rsag_all_gather_kernel,
+                triton_communication.amd_rsag_reduce_scatter_kernel,
+            ):
+                for tokens in new_token_splits(world_size):
+                    check_all_gather(
+                        rsag, rank, world_size, tokens, hidden_size, device
+                    )
+                    check_reduce_scatter(
+                        rsag, rank, world_size, tokens, hidden_size, device
+                    )
             check_all_reduce(rank, world_size, device)
             check_allreduce_residual_rmsnorm(rank, world_size, device)
         else:

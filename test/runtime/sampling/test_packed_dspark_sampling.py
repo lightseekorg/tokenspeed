@@ -102,7 +102,6 @@ def _backend(
     return FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="per-request",
             logprob_order=logprob_order,
             enable_output_logprobs=output_logprobs,
@@ -111,7 +110,6 @@ def _backend(
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
-            spec_reject_draft_prob_threshold=reject_threshold,
             enable_packed_verify=False,
         )
     )
@@ -301,7 +299,7 @@ def _make_verify_case(backend, *, starts=None, frontiers=None):
     logits = _logits(int(starts[-1]))
     draft_probs = torch.full(
         (POOL + 1, WIDTH, VOCAB),
-        backend.config.spec_reject_draft_prob_threshold + 1.0,
+        2.0 + 1.0,
         device="cuda",
         dtype=torch.float32,
     )
@@ -367,7 +365,7 @@ def _direct_verify_reference(
     indices = torch.empty_like(candidates)
     lengths = torch.empty(slots.numel(), device="cuda", dtype=torch.int32)
     verify_packed_chain(
-        reject_draft_prob_threshold=backend.config.spec_reject_draft_prob_threshold,
+        reject_draft_prob_threshold=2.0,
         predicts=predict,
         accept_index=indices,
         accept_length=lengths,

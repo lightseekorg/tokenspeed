@@ -49,6 +49,8 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 
 class TestEagleHarnessConfig:
     def _resolve_tree(self, algorithm, topk, steps, nodes, **overrides):
+        # Harness verification needs tree rejection even on platforms defaulting to greedy.
+        overrides.setdefault("sampling_backend", "triton")
         return ServerArgs(
             model="test/model",
             speculative_algorithm=algorithm,
@@ -70,7 +72,6 @@ class TestEagleHarnessConfig:
             "max_num_seqs": 64,
         }
         sampled = {
-            "enable_speculative_sampling": True,
             "sampling_backend": "flashinfer",
         }
         # Lanes draft past the verify budget: (12 - 1) * 4 = 44 lane slots for 16 nodes.
@@ -90,10 +91,10 @@ class TestEagleHarnessConfig:
         for backend in ("flashinfer", "triton"):
             backend_sampled = {**sampled, "sampling_backend": backend}
             sa = self._resolve_tree("EAGLE4", 4, 12, 16, **harness, **backend_sampled)
-            assert sa.eagle_harness and sa.enable_speculative_sampling
+            assert sa.eagle_harness and sa.sampling_backend == backend
             # A sampled chain draws each node's one child, as a tree its children.
             sa = self._resolve_tree("EAGLE4", 1, 15, 16, **chain, **backend_sampled)
-            assert sa.eagle_harness and sa.enable_speculative_sampling
+            assert sa.eagle_harness and sa.sampling_backend == backend
         # A narrower chain serves from that data; its measurement is 15 steps / 16 tokens.
         sa = self._resolve_tree("EAGLE4", 1, 7, 8, **chain)
         assert sa.eagle_harness
@@ -105,6 +106,7 @@ class TestEagleHarnessConfig:
         # Only exec mode 2 (up to 64 steps) meets the lane limit below the node limit.
         measure = {**harness, "speculative_exec_mode": 2}
         cases = [
+            (("EAGLE4", 1, 7, 8), {}, "Static EAGLE4"),
             (("EAGLE4", 4, 34, 64), measure, "128 lane slots"),
             (("EAGLE4", 8, 17, 64), harness, "1024 drafted nodes"),
             (("EAGLE4", 2, 65, 64), harness, "2..64 steps"),
@@ -128,7 +130,11 @@ class TestEagleHarnessConfig:
                 {**harness, **sampled, "sampling_backend": "greedy"},
                 "flashinfer or triton",
             ),
-            (("EAGLE3", 4, 5, 16), sampled, "only the topk=1 chain"),
+            (
+                ("EAGLE3", 4, 5, 16),
+                {"sampling_backend": "sonic"},
+                "recursive tree rejection",
+            ),
         ]
         for (algorithm, topk, steps, nodes), overrides, message in cases:
             with (

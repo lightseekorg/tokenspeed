@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.attention.kpool import (
 from tokenspeed_kernel.ops.tuning import is_warming_up
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather_single
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
@@ -302,19 +303,6 @@ def select_kpool_prefill_pools(
         gathered.transpose(0, 1)
     )
     return pool_ids[:capacity]
-
-
-@dataclass(frozen=True)
-class KPoolPrefillTopK:
-    """KPool selection output consumed by the generic DSA prefill path."""
-
-    workspace_indices: torch.Tensor
-    topk_lens: torch.Tensor
-    page_table: torch.Tensor
-    seq_lens: torch.Tensor
-    kv_seq_lens: torch.Tensor
-    max_seq_len: int
-    kv_workspace_slots: torch.Tensor
 
 
 def dsa_prefill_host_lengths(metadata: Any, num_extends: int) -> tuple[int, int]:
@@ -886,16 +874,12 @@ class KPoolRuntime:
         backend: Any,
         layer_id: int,
         num_prefill_tokens: int,
-    ) -> KPoolPrefillTopK | None:
+    ) -> DsaPrefillTopK | None:
         """Select causal prefill history and return the generic DSA inputs."""
-        metadata = backend.chunked_prefill_metadata
-        prefix_lens = metadata.extend_prefix_lens[: ctx.num_extends].to(torch.int32)
-        extend_lens = metadata.extend_seq_lens[: ctx.num_extends].to(torch.int32)
-        seq_lens = prefix_lens + extend_lens
-        if seq_lens.numel() == 0:
+        if ctx.num_extends == 0:
             return None
         host_token_count, max_seq_len = dsa_prefill_host_lengths(
-            metadata, ctx.num_extends
+            backend.chunked_prefill_metadata, ctx.num_extends
         )
         if host_token_count != num_prefill_tokens:
             raise RuntimeError(
@@ -939,7 +923,7 @@ class KPoolRuntime:
             * 1024
             * 1024,
         )
-        selected_indices, selected_lens = kpool_expand_pools(
+        topk_slots, topk_lens = kpool_expand_pools(
             pool_ids,
             shared_plan.causal_lens,
             shared_plan.req_ids,
@@ -950,19 +934,9 @@ class KPoolRuntime:
             out=None,
             lens_out=None,
         )
-        workspace_indices = torch.arange(
-            selected_indices.numel(),
-            dtype=torch.int32,
-            device=selected_indices.device,
-        ).view_as(selected_indices)
-        workspace_indices.masked_fill_(selected_indices < 0, -1)
-
-        return KPoolPrefillTopK(
-            workspace_indices=workspace_indices,
-            topk_lens=selected_lens,
-            page_table=history_table,
-            seq_lens=seq_lens,
+        return DsaPrefillTopK(
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
             kv_seq_lens=shared_plan.causal_lens,
             max_seq_len=max_seq_len,
-            kv_workspace_slots=selected_indices.reshape(-1).contiguous(),
         )

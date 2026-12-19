@@ -79,6 +79,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     B_LAYOUT_MFMA16,
     B_LAYOUT_N16,
     _wide_tile_gemm,
+    a_operand_lds_layout,
+    lds_copy_layout,
 )
 
 _NUM_XCDS = 8
@@ -337,8 +339,12 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
     # (128-bit load).  BM128 uses the gdot128 K64 split; BM32/BM64 use
     # a [2,2] warp split, which is the verifier-safe layout that preserves
     # identical numerics against BM128 for the package stage2 contract.
-    # The LDS layout below remains the original padded swizzle consumed by
-    # the MFMA dot operand.
+    # E2M1 tiles of 64 or more rows instead use the conflict-free operand
+    # layout of stage 1, with copies that follow its row order. A 16-row tile
+    # is a single 1 KB copy, too few to spread its rows over the banks; 32-row
+    # tiles read with 2-way conflicts only and measured 1% slower reordered
+    # (DeepSeek-V4.1 TP4 decode).
+    E2M1_OPERAND_LDS: gl.constexpr = A_FORMAT == "e2m1" and BLOCK_M >= 64
     if USE_ASYNC_E4M3:
         # Match the direct-copy distribution used by stage 1: every lane
         # contributes one aligned 128-bit segment to each 32-row slice.
@@ -347,6 +353,11 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
             [8, 8],
             [4, 1],
             [1, 0],
+        )
+        shared_a_m_bases: gl.constexpr = []
+    elif E2M1_OPERAND_LDS:
+        gload_a_layout: gl.constexpr = lds_copy_layout(
+            a_operand_lds_layout(dot_a_layout, BLOCK_M, BLOCK_K_A), 4
         )
         shared_a_m_bases: gl.constexpr = []
     elif BLOCK_M == 16:
@@ -428,6 +439,8 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
     # uses the verifier-safe CDNA4 direct-copy swizzle.
     if USE_ASYNC_E4M3:
         shared_a: gl.constexpr = gl.SwizzledSharedLayout(16, 1, 16, order=[1, 0])
+    elif E2M1_OPERAND_LDS:
+        shared_a: gl.constexpr = a_operand_lds_layout(dot_a_layout, BLOCK_M, BLOCK_K_A)
     else:
         shared_a: gl.constexpr = gl.PaddedSharedLayout(
             [[1024, 16]],
@@ -2352,11 +2365,16 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             A_FORMAT=a_format,
             NUM_XCDS=_NUM_XCDS if _use_reduce else 1,
             num_warps=NUM_WARPS,
-            # The default scheduler grows the Kimi K3 prefill variant past
-            # 168 VGPRs, to two waves per SIMD; iterative-ilp keeps it as
-            # fast as before without forcing an occupancy that would make the
-            # larger variants spill.
-            llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp",
+            # Each tile sits just above a register occupancy step, which only
+            # one scheduler meets. The default scheduler grows the 64-row
+            # tile (Kimi K3 prefill) past 168 VGPRs, to two waves per SIMD,
+            # where iterative-ilp keeps three. For the 128-row tile (DeepSeek
+            # V4.1 Flash prefill) iterative-ilp needs 264 registers, one wave,
+            # where the default scheduler fits 256 for two. Neither spills any
+            # variant, unlike forcing the occupancy with waves_per_eu.
+            llvm_fn_attrs=(
+                "" if BLOCK_M == 128 else "amdgpu-sched-strategy=iterative-ilp"
+            ),
         )
 
     if _use_reduce and do_finalize:

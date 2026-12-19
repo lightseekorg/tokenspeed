@@ -131,12 +131,17 @@ def _epilogue_cases():
     """Both sides of every down and up tiling's row bound (<= 16, 32, 48, 64,
     96, 128, 192, up to MAX_ROWS), then one partial, two whole and a
     multi-tile partial 128-row tile past it, with and without the inject rows,
-    padded or not; the projection scale, a runtime multiplier, once per weight
-    layout."""
+    the projection with them padded or not; the projection scale, a runtime
+    multiplier, once per weight layout."""
     cases = []
     # Serving stores the projection padded to eight rows (324 -> 328).
     for padded in (True, False):
         for inject in (True, False):
+            if padded and not inject:
+                # Every rank in SHAPES is a multiple of eight, so the
+                # projection is already aligned: padding returns the same
+                # weight.
+                continue
             for scale, rows_list in (
                 (
                     1.0,

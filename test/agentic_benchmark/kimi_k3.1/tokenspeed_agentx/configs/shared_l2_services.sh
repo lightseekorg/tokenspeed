@@ -46,16 +46,16 @@ PY
     owner)
         export TS_HOST_LOG=info
         exec python3 -m tokenspeed.runtime.cache.shared_l2 owner --address tcp://0.0.0.0:47100 \
-            --num-providers 16 --headroom-lcm-blocks 680 --client-timeout-s 600 \
+            --num-providers 16 --headroom-lcm-blocks 0 --client-timeout-s 600 \
             --checkpoint-retention-requests 1000000 --checkpoint-retention-leaf-distance 1
         ;;
     provider)
-        : "${SHARED_L2_PROVIDER_BYTES:?}" "${SHARED_L2_HEAD_PROVIDER_BYTES:?}"
+        shift
+        provider_bytes=("$@")
+        : "${SLURM_NODEID:?}"
+        bytes=${provider_bytes[SLURM_NODEID]:?missing shared L2 provider budget}
         host=$(python3 -c 'from tokenspeed.runtime.utils.network import get_local_ip_by_remote as g; print(g())')
         # Two providers per node, each on half of the cores with its own NIC pair.
-        # The head node, which also runs the gateway and client, contributes less.
-        bytes=$SHARED_L2_PROVIDER_BYTES
-        [[ "$(hostname -s)" == "$AGENTX_HEAD" ]] && bytes=$SHARED_L2_HEAD_PROVIDER_BYTES
         taskset -c 0-71 python3 -m tokenspeed.runtime.cache.shared_l2 provider --owner-address "tcp://$AGENTX_HEAD:47100" \
             --hostname "$host" --device-name mlx5_0,mlx5_1 --bytes "$bytes" &
         taskset -c 72-143 python3 -m tokenspeed.runtime.cache.shared_l2 provider --owner-address "tcp://$AGENTX_HEAD:47100" \

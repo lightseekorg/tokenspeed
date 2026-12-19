@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     _store_kv_cache_kernel,
     _store_state_rows_kernel,
     _zero_page_fields_kernel,
+    _zero_page_groups_kernel,
     copy_page_fields,
     copy_state_rows,
     fused_fp8_set_kv_buffer,
@@ -450,6 +451,44 @@ def test_zero_page_fields_large_admission_preserves_unselected_bytes(
     )
     # Includes fields, padding bytes, guard gaps and the 75 untouched pages.
     torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+
+
+def test_zero_page_groups_clears_every_group_in_one_launch_without_recompiling(
+    device: str,
+) -> None:
+    import numpy as np
+    from tokenspeed_kernel.ops.kvcache import zero_page_groups
+
+    # Mixed page strides and field counts, one field spanning several tiles.
+    layouts = [
+        [(2500, 42_000, 193), (5000, 42_000, 17_287)],
+        [(180_000, 36_000, 49)],
+        [(400_000, 9_000, 3_001), (403_500, 9_000, 7), (408_000, 9_000, 1)],
+    ]
+    tables = [
+        torch.tensor(fields, dtype=torch.int64, device=device) for fields in layouts
+    ]
+    backing = torch.full((500_000,), 19, dtype=torch.uint8, device=device)
+
+    def run(pages_by_group: list[list[int]]) -> None:
+        expected = backing.cpu()
+        groups = []
+        for pages, fields, table in zip(pages_by_group, layouts, tables, strict=True):
+            groups.append(
+                (np.array(pages, dtype=np.int32), table, max(x[2] for x in fields))
+            )
+            for page in pages:
+                for base, stride, size in fields:
+                    expected[base + stride * page : base + stride * page + size] = 0
+        zero_page_groups(backing, groups)
+        torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+        backing.fill_(19)
+
+    run([[1, 3], [0, 2], [5]])
+    with assert_no_triton_compile(_zero_page_groups_kernel):
+        # Group, page and field counts vary per admission.
+        run([[0], [1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]])
+        run([[2], [], [7]])
 
 
 def test_copy_page_fields_matches_host_expansion_without_recompiling(
