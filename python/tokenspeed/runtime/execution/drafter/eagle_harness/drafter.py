@@ -210,6 +210,8 @@ class EagleHarness(Eagle4):
         super().__init__(*args, **kwargs)
         self.harness = harness
         self.policy: DevicePolicy | MeasurePolicy | None = None
+        # The device policy's verify caps (None: no device policy).
+        self._verify_caps: VerifyCaps | None = None
         # Exec mode 2: the cost measurement this drafter's rounds sample.
         self.measurement: CostMeasurement | None = None
         self._sampling_backend: SamplingBackend | None = None
@@ -292,8 +294,7 @@ class EagleHarness(Eagle4):
         logits_processor.draft_top_k = topk
         # Children come from draft_topk; the head's argmax would go unread.
         logits_processor.do_argmax = False
-        # The device policy's verify caps (None: no device policy).
-        self._verify_caps: VerifyCaps | None = None
+        self._verify_caps = None
         self.policy = self._make_policy(config.num_nodes, topk, depth)
         if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
             if (
