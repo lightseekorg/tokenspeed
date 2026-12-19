@@ -236,6 +236,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
 
 #[derive(Default)]
 struct FrontendState {
+    hold_input: StdMutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     inbox: StdMutex<VecDeque<EngineRequest>>,
     finished: StdMutex<HashMap<String, StreamedOutput>>,
     replies: StdMutex<Vec<ControlOutput>>,
@@ -273,6 +274,10 @@ struct ChannelFrontend {
 }
 impl Frontend for ChannelFrontend {
     fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+        if let Some((entered, resume)) = self.state.hold_input.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(8)).unwrap();
+        }
         let mut items: Vec<_> = self.state.inbox.lock().unwrap().drain(..).collect();
         if items.is_empty() {
             if let Some(w) = wait {
@@ -1258,21 +1263,92 @@ fn peer_registration_case(registration_fails: bool) {
     }
 }
 
-#[test]
-fn mixed_remappable_participation_refuses_memory_and_weight_calls() {
-    let stop = Arc::new(AtomicBool::new(false));
-    let ranks = paired_memory_ranks(
-        &stop,
-        [
+fn registered_ranks(stop: &Arc<AtomicBool>, enabled: [bool; 2]) -> Vec<MemoryRank> {
+    paired_memory_ranks(
+        stop,
+        enabled.map(|registered| {
+            if !registered {
+                return None;
+            }
             Some(TestRegistration {
                 probe: Arc::new(MemoryProbe::default()),
                 layouts: [test_layout(8192, "new")].into(),
                 fail: false,
                 wait_for: None,
-            }),
-            None,
-        ],
-    );
+            })
+        }),
+    )
+}
+
+#[test]
+fn dp_control_wait_keeps_peer_votes_moving() {
+    use ts_control::peer::{
+        net::PeerNet,
+        v1::{Generation, Key, Message, Offer},
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ranks = registered_ranks(&stop, [true, true]);
+    let (incoming, replies) = mpsc::channel();
+    let probe = PeerNet::start("127.0.0.1", 0, incoming).unwrap();
+    let endpoint = &ranks[0].endpoint;
+    let reader = Generation {
+        name: format!("127.0.0.1:{}", probe.port()),
+        incarnation: 7,
+        epoch: 1,
+    };
+    probe
+        .versioned(endpoint, &Message::LayoutReq(1, reader.name.clone()))
+        .unwrap();
+    let reply = replies.recv_timeout(Duration::from_secs(3)).unwrap();
+    let Some(Message::LayoutReply(_, holder, ..)) = Message::decode(&reply[1], true) else {
+        panic!("expected layout");
+    };
+
+    // Hold one rank before its next DP control vote. The other rank can
+    // process at most one foreground report before reaching that vote.
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *ranks[1].frontend.hold_input.lock().unwrap() = Some((entered, resume));
+    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    for lease in [2, 3] {
+        let key = Key {
+            holder: holder.clone(),
+            reader: reader.clone(),
+            lease,
+        };
+        // Neither offer was issued. The holder must promptly refuse both
+        // pins without waiting for the slow rank or allocating cache pages.
+        let offer = Offer {
+            id: lease,
+            end: PAGE,
+            manifest: [0; 32],
+            submit_ms: Offer::window_ms(0),
+        };
+        probe
+            .versioned(endpoint, &Message::Pin(key.clone(), offer.clone()))
+            .unwrap();
+        let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            Message::decode(&reply[1], true),
+            Some(Message::Expired(key, offer))
+        );
+    }
+    release.send(()).unwrap();
+    ranks[0]
+        .frontend
+        .push(add_req("after-wait", vec![1, 2, 3], 1));
+    assert_eq!(ranks[0].frontend.wait_finished("after-wait"), "length");
+    stop.store(true, Ordering::Relaxed);
+    for rank in ranks {
+        rank.thread.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn mixed_remappable_participation_refuses_memory_and_weight_calls() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let ranks = registered_ranks(&stop, [true, false]);
     for rank in &ranks {
         rank.frontend.push(release_kv());
         rank.frontend.push(EngineRequest::Control(Box::new(

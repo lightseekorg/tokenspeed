@@ -2495,6 +2495,16 @@ the preceding round's releases, even when its inputs arrived earlier.
 Device pins, cache clear and drain wait until every member has completed
 the latest issued fence.
 
+### Peer progress during attention-DP control agreement
+
+A versioned peer can borrow the scheduler during the round-head control
+all-reduce at a distinct wait site. This lets a rank waiting on slower DP
+workers answer peer requests. The extra window is closed during pending
+page copies, cache clear, locally requested weight operations and memory
+transitions. The foreground reacquires the scheduler and closes the window
+before interpreting the collective result. The next foreground peer round
+still consumes the feedback, and device fences and lease checks are unchanged.
+
 ### Sharded peer lookups during a forward
 
 A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
