@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     pack_index_queries,
     prepare_candidate_scores,
 )
+from utils import recorded_triton_launches
 
 
 def _inputs(device, dtype):
@@ -180,20 +181,11 @@ def test_index_scan_capacity_launches_and_scratch(device):
         ) as finish:
             results.append(run())
         scratch.append([tuple(call.args[0].shape) for call in finish.call_args_list])
-        with torch.profiler.profile(
-            activities=[
-                torch.profiler.ProfilerActivity.CPU,
-                torch.profiler.ProfilerActivity.CUDA,
-            ]
-        ) as prof:
+        # ROCm's profiler can drop or duplicate device records under xdist.
+        with recorded_triton_launches() as launched:
             run()
             torch.cuda.synchronize()
-        launches.append(
-            sum(
-                event.device_type == torch.autograd.DeviceType.CUDA
-                for event in prof.events()
-            )
-        )
+        launches.append(len(launched))
     assert launches[0] > 0 and launches[0] == launches[1]
     assert (
         scratch[0]
