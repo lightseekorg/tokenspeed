@@ -711,6 +711,7 @@ class ServerArgs:
     enable_kvstore: bool = False
     kvstore_ratio: float = 2.0
     kvstore_size: int = 0
+    kvstore_ascend_hugetlb_numa_node: int | None = None
     kvstore_host_register_chunk_size: float = 0.0
     kvstore_host_register_serialize: bool = False
     release_host_cache_on_sleep: bool = False
@@ -3287,6 +3288,19 @@ class ServerArgs:
         import mmap
 
         chunk_gib = self.kvstore_host_register_chunk_size
+        node = self.kvstore_ascend_hugetlb_numa_node
+        if node is not None:
+            if (
+                node < 0
+                or self.device != "npu"
+                or not self.enable_kvstore
+                or chunk_gib
+                or self.shared_l2_config is not None
+            ):
+                raise ValueError(
+                    "--kvstore-ascend-hugetlb-numa-node requires a nonnegative node "
+                    "and local Ascend Host L2 without chunked CUDA registration"
+                )
         if self.release_snapshot_on_sleep and (
             not self.retracting_role
             or self.retraction_snapshot_pool_disabled
@@ -4726,6 +4740,12 @@ class ServerArgs:
             help="The ratio of Host L2 LCM block count to Device LCM block count. "
             "Host blocks use compact payload packing, so this is not a ratio of allocated bytes. "
             "Capped, with a warning, to what fits in this rank's share of the Host memory its node has available.",
+        )
+        parser.add_argument(
+            "--kvstore-ascend-hugetlb-numa-node",
+            type=int,
+            help="Allocate local Ascend Host L2 from reserved 2 MiB HugeTLB pages "
+            "on this NUMA node. Fail if unavailable. Omit to keep PyTorch pinning.",
         )
         parser.add_argument(
             "--kvstore-host-register-chunk-size",

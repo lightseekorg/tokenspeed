@@ -332,6 +332,7 @@ class HostCacheExecutor:
         host_register_serialize: bool,
         release_host_cache_on_sleep: bool,
         release_snapshot_on_sleep: bool,
+        ascend_hugetlb_numa_node: int | None = None,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -360,6 +361,7 @@ class HostCacheExecutor:
                 larger pinned bucket; one that exceeds Host memory is refused.
             host_register_chunk_bytes: L2 and snapshot registration chunk bytes.
                 Zero uses PyTorch.
+            ascend_hugetlb_numa_node: Explicit 2 MiB HugeTLB pool for L2 alone.
             host_register_serialize: Serialize both pools' registrations across workers.
             release_host_cache_on_sleep: Return local L2 pages on weight sleep.
             release_snapshot_on_sleep: Return idle snapshot pages on weight sleep.
@@ -500,6 +502,7 @@ class HostCacheExecutor:
                 )
                 if prefault is not None and prefault[0] < share_bytes:
                     share_bytes, share_source = prefault
+        huge_node = ascend_hugetlb_numa_node
         align_host_buffer = l2_tier and (
             chunked_registration
             or block_alignment > 1
@@ -507,7 +510,7 @@ class HostCacheExecutor:
         )
         alignment_padding = (
             HOST_BUFFER_ALIGNMENT_BYTES - 1
-            if align_host_buffer and not chunked_registration
+            if align_host_buffer and not chunked_registration and huge_node is None
             else 0
         )
         self.sleep_buffers = HostCacheSleep(host_node) if sleep_enabled else None
@@ -548,7 +551,14 @@ class HostCacheExecutor:
                         host_lcm_blocks = aligned_blocks
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
         # it is also a barrier: no rank pins before every rank read its share.
-        if chunked_registration:
+        if huge_node is not None:
+            # Reserved huge pages are outside the ordinary Host memory budget.
+            # Snapshot storage and the slot-state arena still use that budget.
+            allocator = host_memory.ascend_hugetlb()
+            ranks = _ranks_on_numa_node(huge_node, nprocs_per_node, world_cpu_group)
+            available = allocator.free_pages(huge_node) // ranks * allocator.PAGE_BYTES
+            fitting_l2_blocks = available // host_lcm_block_bytes
+        elif chunked_registration:
             room = max(0, share_bytes - pool_pinned_bytes)
             fitting_l2_blocks = (
                 room // mmap.PAGESIZE * mmap.PAGESIZE
@@ -566,6 +576,12 @@ class HostCacheExecutor:
             # PP stages can cross different buckets; agree on the ratio's count.
             fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
         fitting_l2_blocks = _min_over_ranks(fitting_l2_blocks, world_cpu_group)
+        if huge_node is not None and fitting_l2_blocks < host_lcm_blocks:
+            raise MemoryError(
+                f"Insufficient 2 MiB HugeTLB pages for Host L2: need {host_lcm_blocks} "
+                f"blocks per rank, tightest rank fits {fitting_l2_blocks} "
+                f"(local NUMA node {huge_node})"
+            )
         if l2_tier and host_size_gb <= 0 and 0 < fitting_l2_blocks < host_lcm_blocks:
             # Only the ratio's size shrinks, to one size on every rank: the
             # mirrored schedulers share one Host page count. An explicit
@@ -626,8 +642,11 @@ class HostCacheExecutor:
             cpu_group=world_cpu_group,
         )
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
-        # Both tiers count against the one check, at the sizes they pin.
-        l2_pinned_bytes = page_pool_reservation(l2_bytes + alignment_padding)
+        l2_pinned_bytes = (
+            page_pool_reservation(l2_bytes + alignment_padding)
+            if huge_node is None
+            else 0
+        )
         check_host_memory(
             l2_pinned_bytes + pool_pinned_bytes,
             share_bytes=share_bytes,
@@ -643,7 +662,7 @@ class HostCacheExecutor:
             )
         logger.info(
             f"Host pinned memory budget: L2 payload={l2_bytes / 1e9:.2f} GB, "
-            f"L2 reservation={l2_pinned_bytes / 1e9:.2f} GB, "
+            f"L2 ordinary reservation={l2_pinned_bytes / 1e9:.2f} GB, "
             f"snapshot reservation={pool_pinned_bytes / 1e9:.2f} GB, "
             f"rank share={share_bytes / 1e9:.2f} GB"
         )
@@ -659,6 +678,7 @@ class HostCacheExecutor:
                     num_host_lcm_blocks=host_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=align_host_buffer,
+                    ascend_hugetlb_numa_node=huge_node,
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
                     numa_node=host_node,

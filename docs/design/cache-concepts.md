@@ -334,6 +334,14 @@ Ratio sizing also caps L2 to each rank's Host memory share. An explicit
 size that exceeds the Host memory budget is rejected. Ranks agree on the
 resulting block count before allocation.
 
+On Ascend, the optional HugeTLB allocator binds and faults the mapping
+before checking its page size and NUMA placement. Only the mapping rounds
+up to 2 MiB. The tensor, ACL PINNED registration and peer regions cover
+the original payload. The tensor's storage retains the mapping, including
+through peer registrations. After the last view is gone, the owner waits
+for local device work and unregisters with ACL before unmapping. A failed
+unregister retains the mapping and reports the original error.
+
 On NVIDIA, a positive registration chunk size applies to both Host L2 and
 the retraction snapshot page pool. Each pool has a separate contiguous,
 OS-page-aligned mapping. The pinned budget rounds each payload up to whole
