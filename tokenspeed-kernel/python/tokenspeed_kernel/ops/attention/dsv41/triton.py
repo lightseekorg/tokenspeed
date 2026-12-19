@@ -24,7 +24,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
-from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel._triton import _IS_NPU, libdevice, tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
 from tokenspeed_kernel.ops.attention.dsv41._triton.ascend import (
     _ascend_e4m3_to_fp32,
@@ -51,6 +51,7 @@ from tokenspeed_kernel.ops.quantization._triton_mxfp4 import (
     _ue8m0_exponent,
     _ue8m0_word,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -60,7 +61,11 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
-from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+from tokenspeed_kernel.warmup import (
+    compile_registered_variants,
+    kernel_launcher,
+    register_triton_warmup,
+)
 
 # (decoded dimensions, quantization group, value bytes, total row bytes,
 #  quantized dimensions). QUANTIZED == D means the whole row is quantized. The
@@ -4531,6 +4536,19 @@ def _safe_metadata(
 
 
 def safe_metadata(table, lengths, pages, capacity, page_size):
+    """Sanitize active page-table entries and clamp lengths to capacity.
+
+    Args:
+        table: Int32 ``[rows, cols]`` logical-to-physical page table.
+        lengths: Int32 ``[rows]`` visible sequence lengths.
+        pages: Total physical page count for bounds masking.
+        capacity: Maximum supported sequence length.
+        page_size: Tokens per page.
+
+    Returns:
+        Tuple ``(safe_table, safe_lengths)`` with out-of-range page IDs
+        zeroed across the active prefix and lengths clamped to ``[0, capacity]``.
+    """
     safe_table = torch.empty(table.shape, dtype=torch.int32, device=table.device)
     safe_lengths = torch.empty(lengths.shape, dtype=torch.int32, device=lengths.device)
     if lengths.numel():
@@ -6563,35 +6581,25 @@ def _selection_table_active_kernel(
 def selection_table(
     positions, requests, table, ratio, *, active_only: bool | None = None
 ):
-    """Gather indexer rows and visible lengths, converting null page zero to -1."""
+    """Gather indexer rows and visible lengths, mapping null page zero to -1.
+
+    Args:
+        positions: Int32 ``[n]`` token positions.
+        requests: Int32 ``[n]`` request indices into ``table``.
+        table: Int32 ``[num_requests, max_pages]`` page table.
+        ratio: Token-to-indexer-entry stride ratio.
+        active_only: When true, copy only each row's active page prefix.
+
+    Returns:
+        Tuple ``(out, lengths)`` of gathered page table and visible lengths.
+    """
     n = positions.numel()
     out = torch.empty((n, table.shape[1]), dtype=torch.int32, device=table.device)
     lengths = torch.empty(n, dtype=torch.int32, device=table.device)
     if n:
         enable_pdl = pdl_enabled()
         block = 2048 if current_platform().is_ascend_950 else 256
-        if bool(active_only):
-            kernel_launcher(_selection_table_active_kernel, (n,))(
-                positions,
-                requests,
-                table,
-                out,
-                lengths,
-                n,
-                table.shape[1],
-                table.shape[0],
-                *table.stride(),
-                positions.stride(0),
-                requests.stride(0),
-                ratio,
-                BLOCK=block,
-                enable_pdl=enable_pdl,
-                **({"launch_pdl": True} if enable_pdl else {}),
-            )
-            return out, lengths
-        kernel_launcher(
-            _selection_table_kernel, (n, max(1, triton.cdiv(table.shape[1], block)))
-        )(
+        args = (
             positions,
             requests,
             table,
@@ -6604,10 +6612,22 @@ def selection_table(
             positions.stride(0),
             requests.stride(0),
             ratio,
-            BLOCK=block,
-            enable_pdl=enable_pdl,
-            **({"launch_pdl": True} if enable_pdl else {}),
         )
+        kwargs = {
+            "BLOCK": block,
+            "enable_pdl": enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        }
+        if bool(active_only):
+            if is_warming_up() and not _IS_NPU:
+                compile_registered_variants(_selection_table_kernel, *args, **kwargs)
+            kernel_launcher(_selection_table_active_kernel, (n,))(*args, **kwargs)
+            return out, lengths
+        if is_warming_up() and not _IS_NPU:
+            compile_registered_variants(_selection_table_active_kernel, *args, **kwargs)
+        kernel_launcher(
+            _selection_table_kernel, (n, max(1, triton.cdiv(table.shape[1], block)))
+        )(*args, **kwargs)
     return out, lengths
 
 
@@ -7969,9 +7989,19 @@ register_triton_warmup(
 )
 # Canonical windows pass a row slice, reordered subsets an index tensor.
 register_triton_warmup(_prefill_indices_kernel, variants=({"HAS_ROWS": (False, True)},))
+
+
+def _selection_table_ratio_variants(args):
+    return ({"RATIO": tuple(sorted({1, args["RATIO"]}))},)
+
+
 register_triton_warmup(
     _selection_table_kernel,
-    variants=lambda args: ({"RATIO": tuple(sorted({1, args["RATIO"]}))},),
+    variants=_selection_table_ratio_variants,
+)
+register_triton_warmup(
+    _selection_table_active_kernel,
+    variants=_selection_table_ratio_variants,
 )
 
 

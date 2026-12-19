@@ -691,6 +691,33 @@ def test_dsv41_selection_table_active_only_and_safe_metadata():
             check(rows, cols, col_stride, pages)
 
 
+def test_dsv41_selection_table_warmup_covers_both_kernels_and_ratios():
+    """Decode active_only warmup compiles both selection_table kernels and RATIO=1."""
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    torch.cuda.synchronize()
+    dsv41._selection_table_kernel.device_caches.clear()
+    dsv41._selection_table_active_kernel.device_caches.clear()
+
+    table = torch.arange(32, device=DEVICE, dtype=torch.int32).view(2, 16)
+    positions = torch.tensor([12, 140], device=DEVICE, dtype=torch.int32)
+    requests = torch.tensor([0, 1], device=DEVICE, dtype=torch.int32)
+
+    with kernel_warmup(enabled=True):
+        dsv41.selection_table(positions, requests, table, 4, active_only=True)
+
+    with assert_no_triton_compile(
+        dsv41._selection_table_kernel,
+        dsv41._selection_table_active_kernel,
+    ):
+        for ratio in (1, 4):
+            for active_only in (True, False):
+                dsv41.selection_table(
+                    positions, requests, table, ratio, active_only=active_only
+                )
+
+
 def test_dsv41_cache_pack_row_count():
     from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
 
