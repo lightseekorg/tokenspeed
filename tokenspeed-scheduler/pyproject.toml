@@ -2,7 +2,7 @@
 requires = [
     "scikit-build-core>=0.9.5",
     "nanobind>=2.13.0",
-    "tokenspeed-spdlog==1.15.1",
+    "tokenspeed-spdlog==1.17.0",
     "cmake>=3.22",
     "ninja>=1.11",
 ]
