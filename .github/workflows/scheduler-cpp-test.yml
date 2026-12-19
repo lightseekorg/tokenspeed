@@ -55,7 +55,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build
-          python -m pip install "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
+          python -m pip install "nanobind>=2.13.0" tokenspeed-spdlog==1.17.0
 
       # GCC 13's ThreadSanitizer cannot map its shadow memory with the 32 bits
       # of mmap randomization the runner's kernel uses ("FATAL:
