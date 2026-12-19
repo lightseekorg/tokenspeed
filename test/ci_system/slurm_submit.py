@@ -484,6 +484,9 @@ def render_script(
         'export FLASHINFER_WORKSPACE_BASE="$node_cache"; '
         # Triton otherwise caches in the discarded container home.
         'export TRITON_CACHE_DIR="$node_cache/triton"; '
+        # So do DeepGEMM and CuTe DSL, whose kernels can take minutes to compile.
+        'export DG_JIT_CACHE_DIR="$node_cache/deep_gemm"; '
+        'export CUTE_DSL_CACHE_DIR="$node_cache/cute_dsl"; '
         'export LD_LIBRARY_PATH="/opt/tokenspeed-cuda-runtime'
         '${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; '
         'if ! python3 -c "import yaml" >/dev/null 2>&1; then '

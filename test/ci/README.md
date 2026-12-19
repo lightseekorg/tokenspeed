@@ -1022,8 +1022,10 @@ Slurm containers keep compiled kernels in the shared cache, one directory per
 node (`nodes/<node name>`), so a task reuses what earlier tasks compiled on the
 same node. `FLASHINFER_WORKSPACE_BASE` points there for FlashInfer's C++ and
 CuTe-DSL JIT artifacts (FlashInfer appends `.cache/flashinfer`; `XDG_CACHE_HOME`
-alone does not redirect it), and `TRITON_CACHE_DIR` points to `triton` inside
-it; otherwise Triton caches under the container's discarded home directory.
+alone does not redirect it). `TRITON_CACHE_DIR`, `DG_JIT_CACHE_DIR` (DeepGEMM)
+and `CUTE_DSL_CACHE_DIR` point to `triton`, `deep_gemm` and `cute_dsl` inside
+it; by default these three cache in folders that are discarded with the
+container.
 Nodes must not share these directories: the cache is on NFS, and when two nodes
 compile the same kernel at once, one rewrites the files the other is reading,
 which fails with `Stale file handle` or a bus error.

@@ -1505,7 +1505,8 @@ def test_each_node_compiles_into_its_own_cache(tmp_path, nodes):
     # Stand in for the pipeline at the container boundary: report the caches.
     (tmp_path / "python3").write_text(
         '#!/bin/bash\n[ "$1" = -c ] && exit 0\n'
-        'printf "%s\\n" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"\n'
+        'printf "%s\\n" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE" '
+        '"$DG_JIT_CACHE_DIR" "$CUTE_DSL_CACHE_DIR"\n'
     )
     (tmp_path / "python3").chmod(0o755)
     env = {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
@@ -1519,11 +1520,12 @@ def test_each_node_compiles_into_its_own_cache(tmp_path, nodes):
             env={**env, "SLURMD_NODENAME": node},
             check=True,
         )
-        triton, flashinfer = result.stdout.splitlines()
-        # Both stay on the shared mount, so a node reuses its kernels later.
-        assert Path(triton).is_relative_to("/home/runner/.cache")
-        assert Path(flashinfer).is_relative_to("/home/runner/.cache")
-        caches.append((triton, flashinfer))
+        directories = result.stdout.splitlines()
+        assert len(set(directories)) == 4
+        # All stay on the shared mount, so a node reuses its kernels later.
+        for directory in directories:
+            assert Path(directory).is_relative_to("/home/runner/.cache")
+        caches.append(tuple(directories))
     assert caches[0] == tuple(value.replace("c002", "c001") for value in caches[1])
     assert set(caches[0]).isdisjoint(caches[1])
 
