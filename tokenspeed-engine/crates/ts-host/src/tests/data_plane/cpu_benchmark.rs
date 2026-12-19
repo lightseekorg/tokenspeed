@@ -247,7 +247,8 @@ fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
             )
         };
         assert_eq!(floats(result.2.unwrap()), [-0.5; 3]);
-        let (input, input_top, output_top, _) = result.7.unwrap();
+        let (input, input_top, output_top, _, input_token_ids) = result.7.unwrap();
+        assert!(input_token_ids.is_none());
         assert_eq!(floats(input.unwrap()), vec![-1.25; 48]);
         assert_eq!(
             top(input_top.unwrap()),

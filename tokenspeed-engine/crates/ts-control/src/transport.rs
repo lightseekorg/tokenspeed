@@ -411,6 +411,7 @@ pub fn output_batch(
         output_top_logprobs_val: Vec::with_capacity(n),
         output_top_logprobs_idx: Vec::with_capacity(n),
         output_full_vocab_topk: Vec::new(),
+        input_token_ids_logprobs_val: Vec::with_capacity(n),
     };
     for output in outputs {
         batch.request_timing.push(output.request_timing);
@@ -439,12 +440,20 @@ pub fn output_batch(
             batch.spec_verify_ct.push(verify_ct);
             batch.accept_draft_tokens.push(accepted);
         }
-        let (input_values, input_ids, input_top) = match output.input_logprobs {
-            Some(logprobs) => (logprobs.values, logprobs.ids, logprobs.top),
-            None => (Vec::new(), Vec::new(), None),
+        let (input_values, input_ids, input_top, input_token_ids) = match output.input_logprobs {
+            Some(logprobs) => (
+                logprobs.values,
+                logprobs.ids,
+                logprobs.top,
+                logprobs.token_ids,
+            ),
+            None => (Vec::new(), Vec::new(), None, None),
         };
         batch.input_token_logprobs_val.push(input_values);
         batch.input_token_logprobs_idx.push(input_ids);
+        batch
+            .input_token_ids_logprobs_val
+            .push(input_token_ids.unwrap_or_default());
         let (top_values, top_ids) = input_top.unwrap_or_default();
         batch.input_top_logprobs_val.push(top_values);
         batch.input_top_logprobs_idx.push(top_ids);
@@ -483,6 +492,7 @@ pub fn output_batch(
     frame_column(&mut batch.output_top_logprobs_val);
     frame_column(&mut batch.output_top_logprobs_idx);
     frame_column(&mut batch.output_token_cumulative_probs_val);
+    frame_column(&mut batch.input_token_ids_logprobs_val);
     batch
 }
 
@@ -869,11 +879,26 @@ mod tests {
         assert_eq!(batch.output_full_vocab_topk.capacity(), 0);
         let mut scored = output.clone();
         scored.output_full_vocab_topk = vec![1, 2, 3];
-        let mixed = output_batch(vec![output.clone(), scored, output], 2, load);
+        let mixed = output_batch(vec![output.clone(), scored, output.clone()], 2, load);
         assert_eq!(mixed.output_full_vocab_topk.len(), 3);
         assert!(mixed.output_full_vocab_topk[0].is_empty());
         assert_eq!(mixed.output_full_vocab_topk[1].as_ref(), &[1, 2, 3]);
         assert!(mixed.output_full_vocab_topk[2].is_empty());
+        // The token id logprobs: no column for ordinary frames, one entry
+        // per request once some request carries them.
+        assert!(batch.input_token_ids_logprobs_val.is_empty());
+        let mut with_ids = output.clone();
+        with_ids.input_logprobs = Some(crate::request::InputLogprobs {
+            values: vec![None, Some(-0.5)],
+            ids: vec![3, 4],
+            top: None,
+            token_ids: Some(vec![None, Some(vec![-0.5, -2.0])]),
+        });
+        let framed = output_batch(vec![output, with_ids], 2, load);
+        assert_eq!(
+            framed.input_token_ids_logprobs_val,
+            [vec![], vec![None, Some(vec![-0.5, -2.0])]]
+        );
         assert_eq!(batch.reasoning_tokens, [1]);
         assert_eq!(batch.num_resident_tokens, Some(5_000_000_000));
         assert_eq!(batch.num_waiting_uncached_tokens, Some(3_000_000_000));

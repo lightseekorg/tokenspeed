@@ -3719,6 +3719,7 @@ class ModelExecutor:
             input_logprob_plan=input_logprob_plan,
             input_top_logprobs_val=forward_logprobs.input_top_logprobs_val,
             input_top_logprobs_idx=forward_logprobs.input_top_logprobs_idx,
+            input_token_ids_logprobs=forward_logprobs.input_token_ids_logprobs,
             output_top_logprobs_val=forward_logprobs.output_top_logprobs_val,
             output_top_logprobs_idx=forward_logprobs.output_top_logprobs_idx,
             full_vocab_topk=forward_logprobs.full_vocab_topk,
@@ -3753,6 +3754,12 @@ class ModelExecutor:
         per-rank counts of their gather and the index that puts the gathered
         rows back in plan order: host arithmetic over the shard's row tables
         (``QueryShardPlan.split_rows``).
+
+        With the plan's token ids (the requests' ``token_ids_logprob_rows``)
+        the same copy also lands, for every id, the result row it is scored
+        at and the id itself, in plan order on every rank; the per-row
+        offsets stay on the host. An id outside the vocabulary is handled
+        like such a target.
         """
         if plan is None:
             return None
@@ -3769,6 +3776,19 @@ class ModelExecutor:
         if query_shard is not None and query_shard.size > 1:
             split = query_shard.split_rows(rows_cpu)
             host += [split.local_ids, split.to_rows_order]
+        token_id_offsets: tuple[int, ...] = ()
+        # Staged only when some planned row names an id: a forward whose
+        # lists are all empty carries counts and no ids, and runs as one
+        # without lists.
+        if plan.token_ids:
+            id_counts = torch.tensor(plan.token_id_counts, dtype=torch.int64)
+            token_id_offsets = (0, *torch.cumsum(id_counts, dim=0).tolist())
+            host += [
+                torch.repeat_interleave(torch.arange(plan.num_rows), id_counts),
+                torch.from_numpy(
+                    np.frombuffer(plan.token_ids, dtype="<i4").astype(np.int64)
+                ),
+            ]
         staged = torch.cat(host)
         if is_pin_memory_available():
             staged = staged.pin_memory()
@@ -3779,6 +3799,17 @@ class ModelExecutor:
             targets, slots, num_extends, self.runtime_states.vocab_size
         )
         targets.clamp_(0, self.runtime_states.vocab_size - 1)
+        token_id_rows = token_ids = None
+        if plan.token_ids:
+            # Peeled off the end, so ``shard_rows`` keeps what the shard staged.
+            *shard_rows, token_id_rows, token_ids = shard_rows
+            self.nan_guard.audit_input_logprob_targets(
+                token_ids,
+                slots[token_id_rows],
+                num_extends,
+                self.runtime_states.vocab_size,
+            )
+            token_ids = token_ids.clamp(0, self.runtime_states.vocab_size - 1)
         rows_per_rank = gathered_to_rows = None
         num_input_rows = total_tokens
         if split is not None:
@@ -3794,6 +3825,9 @@ class ModelExecutor:
             rows_per_rank=rows_per_rank,
             gathered_to_rows=gathered_to_rows,
             top_k=plan.top_k,
+            token_id_rows=token_id_rows,
+            token_ids=token_ids,
+            token_id_offsets=token_id_offsets,
         )
 
     def write_remote_spec_candidate_ids(

@@ -161,6 +161,7 @@ fn generate_text() {
         "generate_text",
         TokenizedGenerateReqInput {
             return_full_vocab_topk: false,
+            token_ids_logprob_rows: Some(vec![vec![7, 300000], vec![], vec![5]]),
             rid: Some(StrOrList::One(s("r-text"))),
             http_worker_ipc: Some(s("ipc:///tmp/worker")),
             input_text: Some(s("héllo wörld")),
@@ -527,6 +528,7 @@ fn output_from_an_older_producer_defaults_the_load_tail() {
 fn no_tail() -> BatchTokenIDOutSlim {
     BatchTokenIDOutSlim {
         output_full_vocab_topk: Vec::new(),
+        input_token_ids_logprobs_val: vec![],
         rids: None,
         output_ids: vec![],
         finished_reasons: vec![],
@@ -604,6 +606,7 @@ fn output_slim_tail() {
         output_top_logprobs_idx: vec![vec![vec![7, 1]], vec![]],
         output_token_cumulative_probs_val: vec![vec![0.75], vec![]],
         reasoning_tokens: vec![1, 0],
+        input_token_ids_logprobs_val: vec![vec![None, Some(vec![-1.0, -7.5]), None], vec![]],
         ..no_tail()
     };
     let frames = fixture("output_slim_tail");
@@ -632,9 +635,18 @@ fn output_slim_tail() {
     );
     assert!(rows[1].input_token_logprobs.is_none() && rows[1].output_top_logprobs.is_none());
     assert_eq!(
+        rows[0].input_token_ids_logprobs,
+        Some(&[None, Some(vec![-1.0, -7.5]), None][..])
+    );
+    assert!(rows[1].input_token_ids_logprobs.is_none());
+    assert_eq!(
         rows[1].finish_details.map(|details| details.0.len()),
         Some(4)
     );
+    // Like every optional column: one entry per request, or none at all.
+    let mut ragged = expected.clone();
+    ragged.input_token_ids_logprobs_val.pop();
+    assert!(ragged.requests().is_err());
 }
 
 #[test]
@@ -812,6 +824,8 @@ fn generate_from_an_older_client_preserves_session_and_tokens() {
     let Value::Array(mut fields) = decode_frames::<Value>(&frames[1..]).unwrap() else {
         panic!("generate messages must be arrays");
     };
+    assert!(matches!(fields.pop(), Some(Value::Array(rows)) if rows.len() == 3));
+    expected.token_ids_logprob_rows = None;
     assert_eq!(fields.pop(), Some(Value::from(false)));
     assert_eq!(fields.pop(), Some(Value::from(128)));
     expected.peer_expected_tokens = None;
@@ -868,6 +882,7 @@ fn output_without_request_timing_preserves_the_existing_load_tail() {
     let Value::Array(mut fields) = decode_frames::<Value>(&frames).unwrap() else {
         panic!("output messages must be arrays");
     };
+    assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.pop(), Some(Value::Float(8_192.25)));
     assert_eq!(fields.pop(), Some(Value::Float(32_768.5)));
     expected.estimated_running_prefill_tokens = None;
@@ -882,6 +897,7 @@ fn output_without_request_timing_preserves_the_existing_load_tail() {
     assert_eq!(decoded.num_waiting_uncached_tokens, Some(3_000_000_000));
     assert!(decoded.request_timing.is_empty());
     assert!(decoded.output_full_vocab_topk.is_empty());
+    assert!(decoded.input_token_ids_logprobs_val.is_empty());
 }
 
 #[test]

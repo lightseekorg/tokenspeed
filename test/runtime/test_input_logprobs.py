@@ -39,6 +39,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
+import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 import torch  # noqa: E402
 
@@ -104,6 +105,33 @@ def test_executor_expands_the_plan_into_rows_targets_and_slots(monkeypatch):
     staged = executor._input_logprob_rows(plan, 3, 6, None)
     assert staged.rows.tolist() == [0, 1, 3]
     assert staged.slots.tolist() == [0, 0, 2]
+    assert staged.token_ids is None and staged.token_id_offsets == ()
+
+    # The requests' own token ids ride the same copy: the result row each is
+    # scored at and the id, with the per-row offsets kept on the host.
+    plan = InputLogprobPlan(
+        row_starts=(0, 4),
+        counts=(3, 2),
+        position_starts=(5, 0),
+        token_id_counts=(2, 0, 1, 0, 3),
+        token_ids=np.array([7, 31, 4, 0, 9, 9], dtype="<i4").tobytes(),
+    )
+    staged = executor._input_logprob_rows(plan, 2, 6, None)
+    assert staged.rows.tolist() == [0, 1, 2, 4, 5]
+    assert staged.token_id_offsets == (0, 2, 2, 3, 3, 6)
+    assert staged.token_id_rows.tolist() == [0, 0, 2, 4, 4, 4]
+    assert staged.token_ids.tolist() == [7, 31, 4, 0, 9, 9]
+    assert staged.token_id_rows.dtype == staged.token_ids.dtype == torch.int64
+    # A forward whose lists are all empty stages none and runs as without lists.
+    plan = InputLogprobPlan(
+        row_starts=(0, 4),
+        counts=(3, 2),
+        position_starts=(5, 0),
+        token_id_counts=(0, 0, 0, 0, 0),
+    )
+    staged = executor._input_logprob_rows(plan, 2, 6, None)
+    assert staged.token_ids is None and staged.token_id_rows is None
+    assert staged.token_id_offsets == ()
 
     with pytest.raises(RuntimeError, match="past the forward"):
         executor._input_logprob_rows(
@@ -123,6 +151,17 @@ def test_executor_flags_an_out_of_vocab_target_instead_of_scoring_it(monkeypatch
     staged = executor._input_logprob_rows(plan, 2, 4, None)
     assert staged.targets.tolist() == [1, 7, 2, 3]
     assert executor.nan_guard.flags.tolist() == [1, 0, 0, 0]
+    # So does a requested token id: the second slot names one at its first row.
+    plan = InputLogprobPlan(
+        row_starts=(0, 2),
+        counts=(2, 2),
+        position_starts=(0, 0),
+        token_id_counts=(0, 0, 1, 0),
+        token_ids=np.array([8], dtype="<i4").tobytes(),
+    )
+    staged = executor._input_logprob_rows(plan, 2, 4, None)
+    assert staged.token_ids.tolist() == [7]
+    assert executor.nan_guard.flags.tolist() == [1, 1, 0, 0]
 
 
 def test_executor_stages_a_shards_rows_of_the_plan(monkeypatch):
@@ -256,6 +295,94 @@ def test_prompt_top_k_rides_the_chunk_loop_of_the_prompt_logprobs(chunk_tokens):
     whole = logprobs.topk(vocab, dim=-1)
     assert torch.equal(every.input_top_logprobs_val, whole.values)
     assert torch.equal(every.input_top_logprobs_idx, whole.indices)
+
+
+@pytest.mark.parametrize("chunk_tokens", [1, 2, 64])
+def test_requested_token_ids_are_read_from_each_chunks_one_log_softmax(
+    monkeypatch, chunk_tokens
+):
+    """With the plan's token ids every chunk computes one fp32 log-softmax
+    and reads the prompt logprobs, the top-k and the requested ids from it.
+    Each value is that log-softmax at its id, in its list's order with its
+    repeats; a row's own next token equals its prompt logprob and its top-k
+    entry bit for bit; a row that lists every id is the whole distribution;
+    without ids the forward runs as before."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.logits_processor import (
+        LogitsMetadata,
+        LogitsProcessor,
+    )
+
+    torch.manual_seed(0)
+    vocab = 12
+    hidden = torch.randint(-8, 9, (7, 4)).float() / 8
+    weight = torch.randint(-8, 9, (vocab, 4)).float() / 8
+    # Rows 1..5 of a seven-row forward score prompt positions 3..7. The first
+    # two name no id (so a chunk without ids comes first), the third names
+    # every id, the fourth none, the last its own next token twice among
+    # others, out of order.
+    shifted = [0, 5, 2, 3, 6, 7, 0]
+    targets = shifted[1:6]
+    lists = [[], [], list(range(vocab)), [], [9, 7, 0, 7, 11]]
+    processor = LogitsProcessor(
+        config=SimpleNamespace(model_type="test", vocab_size=vocab),
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+
+    def run(token_lists):
+        executor = _staging_executor(monkeypatch, shifted_ids=shifted, vocab_size=vocab)
+        executor.config.input_logprob_chunk_tokens = chunk_tokens
+        plan = InputLogprobPlan(
+            row_starts=(1,),
+            counts=(5,),
+            position_starts=(3,),
+            top_k=vocab,
+            token_id_counts=tuple(len(ids) for ids in token_lists),
+            token_ids=np.array(sum(token_lists, []), dtype="<i4").tobytes(),
+        )
+        return processor(
+            input_ids=None,
+            hidden_states=hidden,
+            lm_head=SimpleNamespace(weight=weight),
+            logits_metadata=LogitsMetadata(
+                forward_mode=ForwardMode.EXTEND,
+                query_shard=None,
+                gather_ids=torch.tensor([6]),
+                input_logprob_rows=executor._input_logprob_rows(plan, 1, 7, None),
+            ),
+        )
+
+    log_softmax, calls = torch.log_softmax, []
+
+    def counted(*args, **kwargs):
+        calls.append(None)
+        return log_softmax(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(torch, "log_softmax", counted)
+        scored = run(lists)
+    assert len(calls) == -(-len(lists) // chunk_tokens)
+    plain = run([])
+    assert plain.input_token_ids_logprobs_val is None
+    assert torch.equal(scored.input_token_logprobs, plain.input_token_logprobs)
+
+    logits = hidden[1:6] @ weight.T
+    logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+    values = scored.input_token_ids_logprobs_val
+    assert values.dtype == torch.float32
+    assert torch.equal(
+        values, torch.cat([logprobs[row, ids] for row, ids in enumerate(lists)])
+    )
+    dense, sparse = values[:vocab], values[vocab:]
+    scalar = scored.input_token_logprobs
+    assert dense[targets[2]] == scalar[2]
+    assert torch.equal(sparse[[1, 3]], scalar[4].expand(2))
+    in_top_k = scored.input_top_logprobs_idx[4] == targets[4]
+    assert torch.equal(scored.input_top_logprobs_val[4][in_top_k], scalar[4:5])
+    reference = torch.log_softmax(logits[2].double(), dim=-1)
+    assert dense.exp().sum().item() == pytest.approx(1.0, abs=1e-5)
+    assert (reference.exp() * (reference - dense)).sum().abs().item() < 1e-6
 
 
 def test_prompt_rows_and_sampled_rows_take_the_same_top_k_of_the_same_logits():

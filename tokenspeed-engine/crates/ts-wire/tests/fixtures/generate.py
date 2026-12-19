@@ -117,6 +117,7 @@ def _generate_minimal() -> list[bytes]:
             cache_group_id=None,
             shared_prefix_tokens=[],
             return_full_vocab_topk=False,
+            token_ids_logprob_rows=None,
             rid="r-min",
             input_ids=[1, 2, 3],
             sampling_params=SamplingParams(),
@@ -161,6 +162,7 @@ def _generate_text() -> list[bytes]:
     return _add(
         TokenizedGenerateReqInput(
             return_full_vocab_topk=False,
+            token_ids_logprob_rows=[[7, 300000], [], [5]],
             rid="r-text",
             http_worker_ipc="ipc:///tmp/worker",
             input_text="héllo wörld",
@@ -245,6 +247,7 @@ def _generate_multimodal() -> list[bytes]:
             cache_group_id=None,
             shared_prefix_tokens=[],
             return_full_vocab_topk=False,
+            token_ids_logprob_rows=None,
             rid="r-mm",
             input_ids=list(range(60)),
             sampling_params=sampling_params,
@@ -402,6 +405,7 @@ def _control_output_internal_state() -> list[bytes]:
 def _output_slim() -> list[bytes]:
     batch = BatchTokenIDOutSlim(
         output_full_vocab_topk=[],
+        input_token_ids_logprobs_val=[],
         rids=["a", "b", "c"],
         output_ids=[[1, 2], [], [300000]],
         finished_reasons=["", "stop", "abort"],
@@ -426,9 +430,11 @@ def _output_slim() -> list[bytes]:
 
 def _output_slim_tail() -> list[bytes]:
     # The columns a frontend renders beyond the tokens: finish details,
-    # speculation, prompt logprobs and top-k alternatives.
+    # speculation, prompt logprobs, top-k alternatives and the logprobs of
+    # a request's own token ids.
     batch = BatchTokenIDOutSlim(
         output_full_vocab_topk=[],
+        input_token_ids_logprobs_val=[[None, [-1.0, -7.5], None], []],
         rids=["a", "b"],
         output_ids=[[7], [8]],
         finished_reasons=["stop", "abort"],

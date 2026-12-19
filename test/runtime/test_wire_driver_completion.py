@@ -53,6 +53,7 @@ def _chunk(ids, logprobs, cumulative_probs, reason, reasoning_tokens=0):
         "reasoning_tokens": reasoning_tokens,
         "cached_tokens": 0,
         "input_token_logprobs": None,
+        "input_token_ids_logprobs": None,
         "spec_verify_ct": None,
         "accept_draft_tokens": None,
     }
@@ -77,6 +78,16 @@ def test_empty_finish_chunk_does_not_repeat_diagnostics():
     assert completion.output_token_logprobs == [-0.2]
     assert completion.output_token_cumulative_probs == [0.8]
     assert completion.finish_reason == "length"
+
+
+def test_completion_keeps_the_token_id_logprobs_of_the_chunk_that_carries_them():
+    completion = Completion()
+    scored = _chunk([], [], [], None)
+    scored["input_token_ids_logprobs"] = [None, [-1.25, -7.5], None]
+    completion.add(scored)
+    completion.add(_chunk([], [], [], "length"))
+    assert completion.input_token_ids_logprobs == [None, [-1.25, -7.5], None]
+    assert Completion().input_token_ids_logprobs is None
 
 
 def test_completion_without_diagnostics_keeps_the_column_empty():
