@@ -20,6 +20,8 @@
 
 """GFX950 Gluon Qwen4 hyper-connection kernels."""
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.residual import torch_hyperconnection_mix
@@ -33,6 +35,7 @@ from tokenspeed_kernel.ops.residual import (  # noqa: E402
     pad_gated_residual_projection_weight,
 )
 from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
+from tokenspeed_kernel_amd import _scratch  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950 import hyperconnection  # noqa: E402
 
 HC_COUNT = 4
@@ -239,6 +242,23 @@ def test_mix_workspace_is_not_first_created_under_capture(monkeypatch):
         with torch.cuda.graph(graph, stream=stream):
             _mix(inputs, "gluon_hyperconnection_mix_gfx950")
     assert hyperconnection._workspaces == {}
+
+
+def test_mix_workspace_is_allocated_once_in_the_scratch_region(monkeypatch):
+    entries = 0
+
+    @contextmanager
+    def region():
+        nonlocal entries
+        entries += 1
+        yield
+
+    monkeypatch.setattr(hyperconnection, "_workspaces", {})
+    monkeypatch.setattr(_scratch, "_REGION", region)
+    inputs = _inputs(64, LOWRANK + HC_COUNT, torch.bfloat16, seed=12)
+    for _ in range(2):
+        _mix(inputs, "gluon_hyperconnection_mix_gfx950")
+    assert entries == 1
 
 
 # No tail (Qwen4-35B-A3B's rank 256), the largest rejected tail, the smallest
