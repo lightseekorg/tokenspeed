@@ -6523,7 +6523,10 @@ def _selection_table_active_kernel(
     max_vis = vis
     if live:
         next_row = row + 1
-        while next_row < n64 and tl.load(Req + next_row * rs_64).to(tl.int64) == req:
+        while (
+            tl.load(Req + next_row * rs_64, next_row < n64, other=-1).to(tl.int64)
+            == req
+        ):
             next_pos = tl.load(P + next_row * ps_64).to(tl.int64)
             next_vis = tl.maximum((next_pos + 1) // RATIO, 0)
             max_vis = tl.maximum(max_vis, next_vis)
