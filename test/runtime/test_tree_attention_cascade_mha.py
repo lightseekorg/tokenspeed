@@ -476,8 +476,12 @@ def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
     narrow_q = q.view(bs, nodes, HQ, dim)[:, :rows].reshape(bs * rows, HQ, dim)
     narrow = backend.forward_decode(narrow_q, None, None, _layer(dim), None, pool, bs)
     inputs.unpack()
+    # The Triton cascade tiles its prefix decode by the row count and rounds that
+    # partial to bf16 before the window merge, so a narrower verify accumulates
+    # in another order and an output may land two bf16 rounding steps (at most
+    # 2**-6 of its value) from the padded one.
     torch.testing.assert_close(
-        narrow.view(bs, rows, HQ, dim).float().cpu(), padded, atol=2e-3, rtol=2e-3
+        narrow.view(bs, rows, HQ, dim).float().cpu(), padded, atol=2e-3, rtol=2**-6
     )
 
 
