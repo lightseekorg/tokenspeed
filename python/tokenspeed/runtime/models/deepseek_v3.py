@@ -1514,7 +1514,7 @@ class DeepseekV3AttentionMLA(nn.Module):
             )
         )
         if Q.shape[0] == 0 and ctx.query_shard is None:
-            attn_output = Q.new_empty(0, Q.shape[1] * self.kv_lora_rank)
+            attn_output = output.new_empty(0, Q.shape[1] * self.kv_lora_rank)
         else:
             attn_output = self.attn_mqa(
                 Q,

@@ -576,13 +576,22 @@ class PagedAttention(nn.Module):
             None if self.rotary_emb is None else self.rotary_emb.as_rotary(positions)
         )
         if key_rows is None:
+            cache = self._local_target(slots, ctx)
+            if (
+                expanded is None
+                and ctx.forward_mode.is_decode()
+                and cache.format is KVCacheFormat.MXFP4
+                and ctx.attn_backend.reads_mxfp8_decode_query(self)
+            ):
+                # The decode reads the query as the store packs it.
+                cache = replace(cache, mxfp8_query=True)
             return mla_prologue(
                 query,
                 q_pe,
                 latent_cache,
                 expanded=expanded,
                 rotary=rotary,
-                cache=self._local_target(slots, ctx),
+                cache=cache,
                 solution=None,
                 override=None,
             )

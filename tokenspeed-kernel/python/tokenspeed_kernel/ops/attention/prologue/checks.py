@@ -121,7 +121,7 @@ def _cache_key(cache: HeadKVCache | LatentKVCache) -> tuple:
     else:
         kv_key = (_layout(kv.latent), _layout(kv.scale), _layout(kv.rope))
     mask = None if cache.write_mask is None else _layout(cache.write_mask)
-    return (kv_key, cache.sanitize, _layout(cache.slots), mask)
+    return (kv_key, cache.sanitize, _layout(cache.slots), mask, cache.mxfp8_query)
 
 
 _checked: set[tuple] = set()
@@ -680,6 +680,10 @@ def _check_latent_cache(
 ) -> None:
     _check_slots(cache, num_tokens)
     _check_write_mask(cache)
+    if cache.mxfp8_query and cache.format is not KVCacheFormat.MXFP4:
+        raise ValueError(
+            f"a packed MXFP8 decode query reads an MXFP4 cache, not {cache.format}"
+        )
     if cache.format is KVCacheFormat.MXFP8_PACKED:
         width = kv_lora_rank + rope_dim
         rows = cache.kv_cache.rows
@@ -705,6 +709,17 @@ def _check_latent_cache(
         malformed = (
             f"per-token-head planes are not dense [slots, 1, ·] of {kv_lora_rank} "
             f"latent, 1 scale and {rope_dim} RoPE channels"
+        )
+    elif cache.format is KVCacheFormat.MXFP4:
+        if kv_lora_rank % 64 or rope_dim % 2:
+            raise ValueError(
+                f"MXFP4 latent rows take kv_lora_rank % 64 == 0, not {kv_lora_rank}"
+            )
+        row_bytes = kv_lora_rank // 2 + kv_lora_rank // 32 + 2 * rope_dim
+        rows = ((cache.kv_cache, row_bytes),)
+        malformed = (
+            f"MXFP4 latent cache rows require uint8 [slots, 1, {row_bytes}] "
+            "or [pages, page_size, 1, width]"
         )
     else:
         rows = ((cache.kv_cache, kv_lora_rank + rope_dim),)

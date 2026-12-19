@@ -339,6 +339,10 @@ class CachePoolBinding:
         was written at (``PagedAttention.fp8_kv_scales``)."""
         return False
 
+    def reads_mxfp8_decode_query(self, layer: PagedAttention) -> bool:
+        """Whether ``layer``'s decode reads the prologue's packed MXFP8 query."""
+        return False
+
     def gates_decode_output(self, layer: PagedAttention) -> bool:
         """Whether ``forward_decode`` for ``layer`` takes
         ``rmsnorm_output_gate`` and returns the gated output: from the store
