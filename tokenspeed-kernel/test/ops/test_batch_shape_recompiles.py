@@ -637,11 +637,15 @@ def test_dsv41_selection_table_active_only_and_safe_metadata():
         for r in range(rows):
             table[r] = ((base + r * 3) % (pages + 3)) - 1
         positions = torch.tensor(
-            [-1, 0, 127, 64 * 260 + 5] + [r * 97 for r in range(max(0, rows - 4))],
+            [-1, 62, 63, 64 * 260 + 5] + [r * 97 for r in range(max(0, rows - 4))],
             device=DEVICE,
             dtype=torch.int32,
         )[:rows]
+        # Group rows 1..3 under request 1 to exercise multi-token runs crossing
+        # 64-token page boundaries.
         requests = torch.arange(rows, device=DEVICE, dtype=torch.int32)
+        if rows >= 4:
+            requests[1:4] = 1
         active_sel, active_vis = dsv41.selection_table(
             positions, requests, table, 1, active_only=True
         )
@@ -649,8 +653,15 @@ def test_dsv41_selection_table_active_only_and_safe_metadata():
             positions, requests, table, 1, active_only=False
         )
         torch.testing.assert_close(active_vis, full_vis, rtol=0, atol=0)
-        for r, vis in enumerate(active_vis.tolist()):
-            width = min(max((vis + 63) // 64, 1), cols)
+        vis_list = active_vis.tolist()
+        req_list = requests.tolist()
+        for r, vis in enumerate(vis_list):
+            run_max = vis
+            k = r + 1
+            while k < len(req_list) and req_list[k] == req_list[r]:
+                run_max = max(run_max, vis_list[k])
+                k += 1
+            width = min(max((run_max + 63) // 64, 1), cols)
             torch.testing.assert_close(
                 active_sel[r, :width], full_sel[r, :width], rtol=0, atol=0
             )
@@ -660,15 +671,15 @@ def test_dsv41_selection_table_active_only_and_safe_metadata():
         expected_lens = active_vis.clamp(0, cap).to(torch.int32)
         torch.testing.assert_close(safe_lens, expected_lens, rtol=0, atol=0)
         expected_tbl = table.masked_fill((table < 0) | (table >= pages), 0)
-        for r, length in enumerate(expected_lens.tolist()):
-            width = min(max((length + 63) // 64, 1), cols)
-            torch.testing.assert_close(
-                safe_tbl[r, :width], expected_tbl[r, :width], rtol=0, atol=0
-            )
+        max_width = min(max((max(expected_lens.tolist()) + 63) // 64, 1), cols)
+        torch.testing.assert_close(
+            safe_tbl[:, :max_width], expected_tbl[:, :max_width], rtol=0, atol=0
+        )
 
     check(4, 300, 1, 16)
     with assert_no_triton_compile(
         dsv41._selection_table_active_kernel,
+        dsv41._safe_metadata_max_pages,
         dsv41._safe_metadata,
     ):
         for rows, cols, col_stride, pages in (

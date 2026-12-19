@@ -4441,11 +4441,50 @@ def index_k_layernorm_scatter_and_pack_query(
 
 
 @triton.jit(
+    do_not_specialize=["length_stride", "num_rows", "table_cols", "capacity"],
+)
+def _safe_metadata_max_pages(
+    lengths_ptr,
+    max_pages_ptr,
+    length_stride,
+    num_rows,
+    table_cols,
+    capacity,
+    page_size: tl.constexpr,
+    block_size: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    """Compute the batch-wide maximum sanitized page count in one program."""
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    l0_64 = length_stride.to(tl.int64)
+    tc64 = table_cols.to(tl.int64)
+    limit = tl.minimum(capacity.to(tl.int64), tc64 * page_size)
+    max_len = tl.zeros((), dtype=tl.int64)
+    offs = tl.arange(0, block_size)
+    for start in range(0, num_rows, block_size):
+        idx = start + offs
+        mask = idx < num_rows
+        val = tl.load(lengths_ptr + idx.to(tl.int64) * l0_64, mask, other=0).to(
+            tl.int64
+        )
+        clamped = tl.minimum(tl.maximum(val, 0), limit)
+        max_len = tl.maximum(max_len, tl.max(clamped, axis=0))
+    # Clamp to at least page 0 so zero-length rows clamped to 1 still have a
+    # valid page entry.
+    max_pages = tl.minimum(tl.maximum((max_len + page_size - 1) // page_size, 1), tc64)
+    tl.store(max_pages_ptr, max_pages.to(tl.int32))
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit(
     do_not_specialize=["T0", "T1", "L0", "TC", "NP", "CAP"],
 )
 def _safe_metadata(
     T,
     L,
+    MAX_PAGES,
     OT,
     OL,
     T0,
@@ -4465,12 +4504,14 @@ def _safe_metadata(
     t0_64 = T0.to(tl.int64)
     t1_64 = T1.to(tl.int64)
     length = tl.minimum(
-        tl.maximum(tl.load(L + row * L0.to(tl.int64)), 0), tl.minimum(CAP, TC * P)
+        tl.maximum(tl.load(L + row * L0.to(tl.int64)).to(tl.int64), 0),
+        tl.minimum(CAP.to(tl.int64), tc64 * P),
     ).to(tl.int32)
     tl.store(OL + row, length)
-    # Sanitize at least page 0 so zero-length rows clamped to 1 still address a
-    # valid page; columns past active_pages are never read by paged scoring.
-    active_pages = tl.minimum(tl.maximum((length.to(tl.int64) + P - 1) // P, 1), tc64)
+    # Sanitize up to the batch's largest active page count so grouped runs
+    # whose scheduler reads the first row's table up to the last row's length
+    # never see uninitialized columns.
+    active_pages = tl.load(MAX_PAGES).to(tl.int64)
     num_chunks = (active_pages + B - 1) // B
     offs = tl.arange(0, B)
     for chunk in range(0, num_chunks):
@@ -4494,9 +4535,24 @@ def safe_metadata(table, lengths, pages, capacity, page_size):
     safe_lengths = torch.empty(lengths.shape, dtype=torch.int32, device=lengths.device)
     if lengths.numel():
         enable_pdl = pdl_enabled()
+        max_pages = torch.empty((), dtype=torch.int32, device=table.device)
+        _safe_metadata_max_pages[(1,)](
+            lengths,
+            max_pages,
+            lengths.stride(0),
+            lengths.numel(),
+            table.shape[1],
+            capacity,
+            page_size,
+            1024,
+            enable_pdl=enable_pdl,
+            num_warps=4,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
         _safe_metadata[(table.shape[0],)](
             table,
             lengths,
+            max_pages,
             safe_table,
             safe_lengths,
             table.stride(0),
@@ -6454,13 +6510,26 @@ def _selection_table_active_kernel(
     tc64 = TC.to(tl.int64)
     ts0_64 = TS0.to(tl.int64)
     ts1_64 = TS1.to(tl.int64)
-    pos = tl.load(P + row * PS.to(tl.int64)).to(tl.int64)
+    ps_64 = PS.to(tl.int64)
+    rs_64 = RS.to(tl.int64)
+    n64 = N.to(tl.int64)
+    pos = tl.load(P + row * ps_64).to(tl.int64)
     vis = tl.maximum((pos + 1) // RATIO, 0)
     tl.store(Lens + row, vis)
-    active_pages = tl.minimum(tl.maximum((vis + 63) // 64, 1), tc64)
-    num_chunks = (active_pages + BLOCK - 1) // BLOCK
-    req = tl.load(Req + row * RS.to(tl.int64)).to(tl.int64)
+    req = tl.load(Req + row * rs_64).to(tl.int64)
     live = (req >= 0) & (req < TR)
+    # Paged MQA scoring groups consecutive rows sharing a request and reads the
+    # first row's table up to the run's largest visible length.
+    max_vis = vis
+    if live:
+        next_row = row + 1
+        while next_row < n64 and tl.load(Req + next_row * rs_64).to(tl.int64) == req:
+            next_pos = tl.load(P + next_row * ps_64).to(tl.int64)
+            next_vis = tl.maximum((next_pos + 1) // RATIO, 0)
+            max_vis = tl.maximum(max_vis, next_vis)
+            next_row += 1
+    active_pages = tl.minimum(tl.maximum((max_vis + 63) // 64, 1), tc64)
+    num_chunks = (active_pages + BLOCK - 1) // BLOCK
     offs = tl.arange(0, BLOCK)
     for chunk in range(0, num_chunks):
         col = chunk * BLOCK + offs
