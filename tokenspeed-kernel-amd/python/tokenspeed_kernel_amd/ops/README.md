@@ -3521,6 +3521,8 @@ output).
   bounds of that shape; this is what puts the kernel on the
   `gdn_chunk_prefill_capturable` list. Rows past the last bound are neither
   read nor written (their output rows are left unset).
+- The launcher accepts `chunk_indices`, the `[chunks, 2]` chunk plan that a
+  caller computed on the host before the plan kernel, and does not read it.
 - Token, sequence, chunk, time-group counts and the checkpoint interval are
   runtime values; row blocks, warp counts and the CU count are compile-time.
 
