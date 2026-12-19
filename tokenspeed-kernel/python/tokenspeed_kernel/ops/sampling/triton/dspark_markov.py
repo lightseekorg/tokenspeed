@@ -155,14 +155,7 @@ def _dspark_markov_init_kernel(
         "rows",
         "step",
         "vocab_size",
-        "base_row_stride",
-        "base_step_stride",
-        "probs_row_stride",
         "partial_stride",
-    ],
-    do_not_specialize_on_alignment=[
-        "base_ptr",
-        "probs_ptr",
     ],
 )
 def _dspark_markov_stage1_kernel(
@@ -431,9 +424,7 @@ def _dspark_markov_reduce_kernel(
 @triton.jit(
     do_not_specialize=[
         "vocab_size",
-        "probs_row_stride",
     ],
-    do_not_specialize_on_alignment=["probs_ptr"],
 )
 def _dspark_markov_stage2_norm_kernel(
     probs_ptr,
