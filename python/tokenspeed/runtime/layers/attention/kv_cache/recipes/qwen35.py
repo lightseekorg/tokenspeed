@@ -79,8 +79,11 @@ class QwenGDNRecipe(CacheRecipe):
         )
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
-        linear_attn.packed_tree_verify = self.draft_tree and packed_tree_verify(
-            self.server_args
+        # It sizes the node-state workspace alone, which Mamba2 has none of.
+        linear_attn.packed_tree_verify = (
+            self.draft_tree
+            and linear_attn.tree_node_state_workspace
+            and packed_tree_verify(self.server_args)
         )
         if linear_attn.history_capacity is not None:
             self._retained_replay_bytes = self._retained_workspace_bytes(

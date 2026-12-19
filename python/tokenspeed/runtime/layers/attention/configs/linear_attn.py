@@ -117,7 +117,8 @@ class LinearAttnConfig(AttnComponentSpec):
     replay_ssm: bool = False
     # Draft-tree verify windows (topk > 1); a ReplaySSM tree keeps node states in one shared workspace.
     draft_tree: bool = False
-    # Whether a batch's tree verify may run packed at narrower widths (``packed_tree_verify``).
+    # Whether a batch's tree verify may run packed at narrower widths
+    # (``packed_tree_verify``); resolved only where a node-state workspace exists.
     packed_tree_verify: bool = False
     # Explicit records per history slot and layer, including the verify window.
     # None lets the backend use its default replay behavior.
