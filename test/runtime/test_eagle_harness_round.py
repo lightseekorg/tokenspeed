@@ -920,7 +920,7 @@ def test_a_landed_remote_prefill_verifies_the_full_window(tmp_path, candidates) 
         ),
     )
     if candidates:
-        ModelExecutor.write_remote_spec_candidate_ids(executor, 1, [0] * NODES)
+        ModelExecutor.write_remote_spec_candidate_ids(executor, 1, [0] * NODES, None)
     torch.cuda.current_stream().wait_stream(executor.execution_stream)
     assert _verify_width(rounds, 1) == NODES
 
@@ -1320,7 +1320,6 @@ def _runner(rounds: _Rounds, target: _Target) -> ForwardStepRunner:
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
-        enable_speculative_sampling=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
