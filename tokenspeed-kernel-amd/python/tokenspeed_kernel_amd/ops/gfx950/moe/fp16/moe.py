@@ -206,6 +206,7 @@ def gluon_bf16_moe(
             BLOCK_M=block_m,
             BLOCK_N=128 if I_r % 128 == 0 else 64,
             split_k=split_k,
+            packed_n16k32=False,
         )
 
     output_factory = torch.zeros if expert_parallel else torch.empty
@@ -223,5 +224,8 @@ def gluon_bf16_moe(
         topk,
         BLOCK_M=block_m,
         expert_parallel=expert_parallel,
+        packed_n16k32=False,
+        route_ids=None,
+        expert_start=expert_start,
     )
     return out

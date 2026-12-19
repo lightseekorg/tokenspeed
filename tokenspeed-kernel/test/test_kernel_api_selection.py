@@ -6015,18 +6015,28 @@ def _moe_apply_mxfp4_triton() -> object:
     )
 
 
-def _moe_apply_fp8_block(ispp: int, apply: str, preprocessor: str | None) -> object:
+def _moe_apply_fp8_block(
+    ispp: int,
+    apply: str,
+    preprocessor: str | None,
+    activation_clamped: bool = False,
+    swiglu_form: str | None = None,
+    top_k: int | None = None,
+) -> object:
+    if activation_clamped and swiglu_form is None:
+        swiglu_form = "standard"
     plan = kernel_moe_plan(
         "fp8",
         input_dtype=torch.bfloat16,
-        activation="silu",
+        activation="silu" if swiglu_form is None else "swiglu",
         ep_size=1,
         ispp=ispp,
+        top_k=top_k,
         fp8_scale_block_shape=(128, 128),
         internal_activation_dtype="input",
         hidden=6144,
-        swiglu_form=None,
-        activation_clamped=False,
+        swiglu_form=swiglu_form,
+        activation_clamped=activation_clamped,
         expert_id_repeats=False,
         fast_math=True,
         combine_order="rank",
@@ -7894,10 +7904,75 @@ _CASES = [
         "cdna4",
         "moe",
         "apply",
+        "gluon_fp8_block_exact_mfma_moe_apply",
+        partial(
+            _moe_apply_fp8_block,
+            256,
+            "gluon_fp8_block_exact_mfma_moe_apply",
+            "preprocess_gluon_fp8_packed_gfx950_moe_weights",
+            top_k=10,
+        ),
+    ),
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "moe",
+        "apply",
         "triton_fp8_block_precomputed_moe_apply",
         partial(
-            _moe_apply_fp8_block, 256, "triton_fp8_block_precomputed_moe_apply", None
+            _moe_apply_fp8_block,
+            256,
+            "triton_fp8_block_precomputed_moe_apply",
+            None,
+            activation_clamped=True,
+            top_k=10,
         ),
+    ),
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "moe",
+        "apply",
+        "triton_fp8_block_precomputed_moe_apply",
+        partial(
+            _moe_apply_fp8_block,
+            256,
+            "triton_fp8_block_precomputed_moe_apply",
+            None,
+            swiglu_form="generalized",
+            top_k=10,
+        ),
+        id_suffix="generalized-swiglu",
+    ),
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "moe",
+        "apply",
+        "gluon_fp8_block_exact_mfma_moe_apply",
+        partial(
+            _moe_apply_fp8_block,
+            256,
+            "gluon_fp8_block_exact_mfma_moe_apply",
+            "preprocess_gluon_fp8_packed_gfx950_moe_weights",
+            top_k=128,
+        ),
+        id_suffix="top-128",
+    ),
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "moe",
+        "apply",
+        "triton_fp8_block_precomputed_moe_apply",
+        partial(
+            _moe_apply_fp8_block,
+            256,
+            "triton_fp8_block_precomputed_moe_apply",
+            None,
+            top_k=129,
+        ),
+        id_suffix="top-129",
     ),
     _case(
         _is_cdna4,

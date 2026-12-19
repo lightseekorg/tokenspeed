@@ -46,6 +46,7 @@ def copy_expert_shard(
     scale_dst: torch.Tensor | None = None,
     block_shape: tuple[int, int] | None = None,
     weight_copy: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    padded_shard: tuple[torch.Tensor, int, float] | None = None,
 ) -> None:
     """Write one loaded expert shard into its destination buffer.
 
@@ -57,24 +58,31 @@ def copy_expert_shard(
         block_shape: ``(block_n, block_k)`` of one scale.
         weight_copy: Optional destination copy for a backend weight layout,
             applied after sharding and quantization.
+        padded_shard: ``(shard, dim, value)`` when ``dst`` starts ``shard``
+            along ``dim`` and ``weight_copy`` takes whole shards only (a
+            packed layout): it then writes all of ``shard``, holding ``value``
+            past the loaded values.
     """
     src = platform.stage_host_tensor_for_copy(src, dst.device)
+    scales = None
     if scale_dst is None or dst.dtype == src.dtype:
-        src = preserve_e8m0_bytes_for_uint8_param(dst, src)
-        if weight_copy is None:
-            dst.copy_(src)
-        else:
-            weight_copy(dst, src)
-        return
-
-    quantized, scales = quantize_fp8(
-        src.to(dst.device), granularity="block", block_size=block_shape
-    )
-    if weight_copy is None:
-        dst.copy_(quantized)
+        values = preserve_e8m0_bytes_for_uint8_param(dst, src)
     else:
-        weight_copy(dst, quantized)
-    scale_dst.copy_(scales)
+        values, scales = quantize_fp8(
+            src.to(dst.device), granularity="block", block_size=block_shape
+        )
+    if weight_copy is None:
+        dst.copy_(values)
+    elif padded_shard is None:
+        weight_copy(dst, values)
+    else:
+        shard, dim, value = padded_shard
+        whole = torch.empty_like(shard)
+        whole.fill_(value)
+        whole.narrow(dim, 0, values.shape[dim]).copy_(values)
+        weight_copy(shard, whole)
+    if scales is not None:
+        scale_dst.copy_(scales)
 
 
 def _narrow_block_scale(
@@ -91,6 +99,22 @@ def _narrow_block_scale(
     block = block_shape[shard_dim]
     num_blocks = (length + block - 1) // block
     return scale.narrow(shard_dim, block_start, num_blocks)
+
+
+def _pads_on_copy(
+    weight_copy: Callable[[torch.Tensor, torch.Tensor], None] | None,
+    padding_value: float | None,
+    loaded_size: int,
+    shard_size: int,
+) -> bool:
+    """Whether a partly loaded shard is padded inside the copy: a
+    ``weight_copy`` layout (N16/K32 packing) takes whole shards, so padding
+    filled in row-major order before it would land on the wrong tiles."""
+    return (
+        weight_copy is not None
+        and padding_value is not None
+        and 0 < loaded_size < shard_size
+    )
 
 
 def _restore_block_scale_padding(
@@ -158,10 +182,12 @@ def load_w13(
     if start and block_shape is not None and shard_dim in (0, 1):
         block = block_shape[shard_dim]
         block_start = round_up(shard_size, block) // block
+    pad_on_copy = _pads_on_copy(weight_copy, padding_value, loaded_size, shard_size)
     if padding_value is not None and loaded_size < shard_size:
-        expert_data.narrow(shard_dim, loaded_size, shard_size - loaded_size).fill_(
-            padding_value
-        )
+        if not pad_on_copy:
+            expert_data.narrow(shard_dim, loaded_size, shard_size - loaded_size).fill_(
+                padding_value
+            )
         if not is_bias:
             _restore_block_scale_padding(
                 expert_scale,
@@ -184,7 +210,14 @@ def load_w13(
             block_start,
             loaded_weight.shape[shard_dim],
         )
-    copy_expert_shard(dst, loaded_weight, scale_dst, block_shape, weight_copy)
+    copy_expert_shard(
+        dst,
+        loaded_weight,
+        scale_dst,
+        block_shape,
+        weight_copy,
+        (expert_data, shard_dim, padding_value) if pad_on_copy else None,
+    )
 
 
 def load_w2(
@@ -227,10 +260,12 @@ def load_w2(
             loaded_weight = loaded_weight.narrow(shard_dim, load_start, load_size)
 
     loaded_size = loaded_weight.shape[shard_dim]
+    pad_on_copy = _pads_on_copy(weight_copy, padding_value, loaded_size, shard_size)
     if padding_value is not None and loaded_size < shard_size:
-        expert_data.narrow(shard_dim, loaded_size, shard_size - loaded_size).fill_(
-            padding_value
-        )
+        if not pad_on_copy:
+            expert_data.narrow(shard_dim, loaded_size, shard_size - loaded_size).fill_(
+                padding_value
+            )
         if not is_bias:
             _restore_block_scale_padding(
                 expert_scale, block_shape, shard_dim, 0, loaded_size, shard_size
@@ -248,7 +283,14 @@ def load_w2(
             0,
             loaded_weight.shape[shard_dim],
         )
-    copy_expert_shard(dst, loaded_weight, scale_dst, block_shape, weight_copy)
+    copy_expert_shard(
+        dst,
+        loaded_weight,
+        scale_dst,
+        block_shape,
+        weight_copy,
+        (expert_data, shard_dim, padding_value) if pad_on_copy else None,
+    )
 
 
 def get_shard_dim(param: torch.Tensor, shard_id: str, do_transpose: bool) -> int:

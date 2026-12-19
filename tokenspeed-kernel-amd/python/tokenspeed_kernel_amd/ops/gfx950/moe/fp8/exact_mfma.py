@@ -32,6 +32,19 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.stage1_kernel import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.stage2_kernel import invoke_stage2
 
+# The route aligner packs a route's top-k slot into the high byte of a signed
+# int32 and its token into the low three.
+MAX_TOP_K = 128
+_MAX_TOKENS = 2**24 - 1
+# Stages 1 and 2 gather token states and activations by 32-bit byte offsets,
+_MAX_GATHER_BYTES = 2**31 - 1
+# and address a weight within its expert by 32-bit offsets, in either layout.
+_MAX_EXPERT_BYTES = 2**31 - 1
+# The route aligner compiles a sorter per power-of-two bucket of routed slots.
+# Batches under this many routes share its sorter, so a server that decodes
+# small batches eagerly compiles none of its own for them.
+_MIN_ROUTE_BUCKET = 128
+
 
 def _select_route_block_size(num_tokens: int, topk: int, num_experts: int) -> int:
     """Choose the routed-row tile from the average rows per expert."""
@@ -53,11 +66,16 @@ def gluon_fp8_block_exact_mfma_moe(
     topk_weights: torch.Tensor,
     expert_start: int = 0,
     expert_parallel: bool = False,
+    *,
+    packed_n16k32: bool,
 ) -> torch.Tensor:
     """Apply block-FP8 experts with BF16-rounded weights and BF16 MFMA.
 
     Compact weights are dequantized into LDS, preserving the arithmetic of
-    materialized BF16 experts while avoiding their extra HBM traffic.
+    materialized BF16 experts while avoiding their extra HBM traffic. A route
+    whose expert ID is outside this rank's experts adds zero. Batches past
+    the kernels' 32-bit gather offsets run as several launches; an expert
+    whose gate/up weight is past their 32-bit weight offsets is refused.
 
     Args:
         hidden_states: BF16 token states ``[tokens, hidden]``.
@@ -65,10 +83,13 @@ def gluon_fp8_block_exact_mfma_moe(
         w2: Block-scaled FP8 down expert weights.
         w13_scale: FP32 inverse scales for 128x128 blocks of ``w13``.
         w2_scale: FP32 inverse scales for 128x128 blocks of ``w2``.
-        topk_ids: Routed expert IDs ``[tokens, top_k]``.
+        topk_ids: Routed expert IDs ``[tokens, top_k]``, ``top_k`` at most
+            :data:`MAX_TOP_K`.
         topk_weights: Route weights ``[tokens, top_k]``.
         expert_start: First global expert ID owned by this rank.
         expert_parallel: Whether routes span experts on multiple ranks.
+        packed_n16k32: Whether ``w13`` and ``w2`` are packed into N16/K32
+            tiles (``weight_preprocess.pack_fp8_weight_n16k32``).
 
     Returns:
         Finalized BF16 states ``[tokens, hidden]``.
@@ -92,7 +113,39 @@ def gluon_fp8_block_exact_mfma_moe(
         hidden_size // 128,
         intermediate_size // 128,
     )
-    topk_ids = topk_ids.to(torch.int32)
+    if twice_intermediate * hidden_size > _MAX_EXPERT_BYTES:
+        raise ValueError(
+            "exact MFMA addresses an expert's weights by 32-bit offsets; a "
+            f"{twice_intermediate} x {hidden_size} gate/up weight is past them"
+        )
+    top_k = topk_ids.shape[1]
+    if top_k > MAX_TOP_K:
+        raise ValueError(
+            f"exact MFMA takes at most top-{MAX_TOP_K} routes, got {top_k}"
+        )
+    max_tokens = min(
+        _MAX_TOKENS,
+        _MAX_GATHER_BYTES // (2 * max(hidden_size, top_k * intermediate_size)),
+    )
+    if num_tokens > max_tokens:
+        return torch.cat(
+            [
+                gluon_fp8_block_exact_mfma_moe(
+                    hidden_states[start : start + max_tokens],
+                    w13,
+                    w2,
+                    w13_scale,
+                    w2_scale,
+                    topk_ids[start : start + max_tokens],
+                    topk_weights[start : start + max_tokens],
+                    expert_start,
+                    expert_parallel,
+                    packed_n16k32=packed_n16k32,
+                )
+                for start in range(0, num_tokens, max_tokens)
+            ]
+        )
+    topk_ids = topk_ids.to(torch.int32).contiguous()
     topk_weights = topk_weights.to(torch.float32)
     block_m = (
         64
@@ -105,6 +158,7 @@ def gluon_fp8_block_exact_mfma_moe(
         num_experts,
         block_m,
         expert_start=expert_start,
+        min_route_bucket=_MIN_ROUTE_BUCKET,
     )
     intermediate = torch.empty(
         (num_tokens * topk_ids.shape[1], intermediate_size),
@@ -125,6 +179,7 @@ def gluon_fp8_block_exact_mfma_moe(
         group_size_m=4 if block_m == 16 else 8,
         split_k=1,
         w1_scale=w13_scale,
+        packed_n16k32=packed_n16k32,
     )
     output_factory = torch.zeros if expert_parallel else torch.empty
     output = output_factory(
@@ -144,6 +199,9 @@ def gluon_fp8_block_exact_mfma_moe(
         BLOCK_K=128 if block_m == 16 else 64,
         expert_parallel=expert_parallel,
         w2_scale=w2_scale,
+        packed_n16k32=packed_n16k32,
+        route_ids=topk_ids,
+        expert_start=expert_start,
     )
     return output
 

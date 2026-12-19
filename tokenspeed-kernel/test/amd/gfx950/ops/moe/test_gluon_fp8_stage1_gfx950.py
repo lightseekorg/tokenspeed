@@ -102,6 +102,7 @@ def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16() -> None:
         BLOCK_N=64,
         BLOCK_K=64,
         split_k=1,
+        packed_n16k32=False,
     )
     invoke_stage1(
         activations,
@@ -115,6 +116,7 @@ def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16() -> None:
         BLOCK_N=64,
         split_k=1,
         w1_scale=scale,
+        packed_n16k32=False,
     )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -130,6 +132,7 @@ def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16() -> None:
             BLOCK_N=64,
             split_k=1,
             w1_scale=scale,
+            packed_n16k32=False,
         )
     graph.replay()
     torch.cuda.synchronize()
