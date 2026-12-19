@@ -433,13 +433,10 @@ def _dspark_markov_stage1_triton_dot_kernel(
         "probs_row_stride",
         "partial_stride",
         "write_slots_stride",
-        "draft_probs_slot_stride",
-        "draft_probs_step_stride",
     ],
     do_not_specialize_on_alignment=[
         "probs_ptr",
         "write_slots_ptr",
-        "draft_probs_ptr",
     ],
 )
 def _dspark_markov_stage2_norm_kernel(
