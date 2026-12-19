@@ -20,18 +20,26 @@
 
 """DSpark samples directly into final proposal views with anchor columns."""
 
+import os
+import sys
+
 import pytest
 import torch
 
-from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (  # noqa: E402
     DSparkVanillaMarkov,
     dspark_greedy_workspace,
     sample_dspark_block_greedy,
 )
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 
@@ -272,7 +280,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
             vocab,
             output,
         )
-    base_logits.normal_()
+    base_logits.normal_(generator=gen)
     start_pos += 29
     anchors.copy_((anchors + 5) % vocab)
     fused_draft_probs.fill_(-5.0)
@@ -296,6 +304,75 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     assert torch.equal(captured_tokens, eager)
     torch.testing.assert_close(
         captured_probs, fused_draft_probs[write_slots], atol=0, rtol=0
+    )
+
+    # Replay the same captured graph with an uncut batch (greedy and
+    # temperature-only) so the conditional IF skips renorm and scatter.
+    uncut_params = [
+        SamplingParams(temperature=0.0, top_k=-1, top_p=1.0, seed=10),
+        SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, seed=21),
+        SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=32),
+        SamplingParams(temperature=1.15, top_k=-1, top_p=1.0, seed=43),
+    ]
+    for i, param in enumerate(uncut_params):
+        param.resolve_seed(f"fused-sampled-uncut-{i}")
+        param.normalize(None)
+    backend.prepare_step(
+        [f"fused-sampled-uncut-{i}" for i in range(rows)],
+        slots_list,
+        uncut_params,
+        block + 1,
+    )
+    base_logits.normal_(generator=gen)
+    start_pos += 31
+    anchors.copy_((anchors + 3) % vocab)
+    fused_draft_probs.fill_(-5.0)
+    graph.replay()
+    uncut_captured_tokens = captured.clone()
+    uncut_captured_probs = fused_draft_probs[write_slots].clone()
+    fused_draft_probs.fill_(-5.0)
+    uncut_eager = torch.empty_like(
+        uncut_captured_tokens, memory_format=torch.contiguous_format
+    )
+    sample_dspark_block_sampled(
+        base_logits,
+        anchors,
+        markov,
+        slots,
+        write_slots,
+        start_pos,
+        fused_draft_probs,
+        ws,
+        vocab,
+        uncut_eager,
+    )
+    assert torch.equal(uncut_captured_tokens, uncut_eager)
+    torch.testing.assert_close(
+        uncut_captured_probs, fused_draft_probs[write_slots], atol=0, rtol=0
+    )
+    ref_uncut_probs = torch.full_like(fused_draft_probs, -5.0)
+    ref_uncut_tokens = torch.empty_like(uncut_captured_tokens)
+    prev_uncut = anchors.clamp(0, vocab - 1)
+    for step in range(block):
+        emb = markov.embedding(prev_uncut)
+        bias = torch.mm(emb, markov.projection.weight.T, out_dtype=torch.float32)
+        logits = (base_logits[:, step] + bias)[:, :vocab].contiguous()
+        sampled = torch.empty((rows,), dtype=torch.int32, device="cuda")
+        probabilities = backend.sample_dspark_proposals(
+            logits,
+            slots,
+            start_pos + 1 + (step + 1) * DRAFT_POS_HASH_MUL,
+            sampled,
+        )
+        ref_uncut_probs[:, step].index_copy_(0, write_slots, probabilities)
+        ref_uncut_tokens[:, step].copy_(sampled)
+        prev_uncut = sampled
+    assert torch.equal(uncut_captured_tokens, ref_uncut_tokens)
+    torch.testing.assert_close(
+        uncut_captured_probs,
+        ref_uncut_probs[write_slots],
+        atol=2e-6,
+        rtol=2e-6,
     )
 
 

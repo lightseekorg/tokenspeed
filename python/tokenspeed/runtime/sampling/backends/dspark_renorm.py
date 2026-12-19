@@ -29,7 +29,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_available as _FUSED_TOPK_TOPP_AVAILABLE,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
-    fused_topk_topp_renorm,
+    fused_topk_topp_renorm_in_conditional,
     fused_topk_topp_workspace_size,
 )
 
@@ -104,13 +104,18 @@ def renorm_dspark_probabilities(
         Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None
     ) = None,
 ) -> torch.Tensor:
-    """In-place DSpark proposal probability top-k/top-p renormalization."""
+    """In-place DSpark proposal probability top-k/top-p renormalization.
+
+    The fused form leaves greedy rows and rows that cut nothing unread and
+    unwritten. ``sample_dspark_block_sampled`` captures it into a CUDA-graph
+    conditional body, so it runs on the side stream reserved for those.
+    """
     if (
         probs.is_cuda
         and probs.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB
         and _FUSED_TOPK_TOPP_AVAILABLE
     ):
-        return fused_topk_topp_renorm(
+        return fused_topk_topp_renorm_in_conditional(
             probs,
             top_ks,
             top_ps,

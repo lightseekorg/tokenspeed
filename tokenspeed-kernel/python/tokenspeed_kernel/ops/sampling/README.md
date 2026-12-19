@@ -14,6 +14,14 @@ per-thread addition order, including when no tokens are cut. Its aligned
 read loop is unrolled to issue independent loads earlier; it does not skip
 renormalization or change the reduction tree.
 
+In-place skip mode (`in_place_skip=True`) neither reads nor writes greedy rows
+(top-k 1) or rows that cut nothing (top-k off, top-p 1); rows that cut come
+out bitwise as from the out-of-place call. Outside bitwise numerics envelopes
+the FlashInfer verifier uses it for block, synthetic and target-only chain
+verification and then writes its greedy rows with `greedy_one_hot`. That
+saves the out-of-place call's output memset and its two reads and one write
+of every row that cuts nothing.
+
 The Top-P radix passes accumulate each bucket's mantissas with 32-bit shared
 memory atomics. Each wrap of the low word increments the high word once.
 The two words are read together only after the CTA barrier, so the global
@@ -219,13 +227,53 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
   `workspace.probs` using static scratch, leaving greedy and uncut rows
   untouched.
-* `dspark_probs_scatter_and_sample` scatters normalized probabilities directly
-  into `draft_probs[write_slots, step, :vocab]` (using `int64` offsets for
-  tables above `2**31` elements), scans per-block masses, draws tokens using
-  the same `Philox4x32-10` counter contract (`RNG_TAG_DRAFT`) and strict
+* `dspark_probs_scatter` scatters normalized probabilities directly into
+  `draft_probs[write_slots, step, :vocab]` (using `int64` offsets for tables
+  above `2**31` elements) and reduces each block's draw statistics (mass,
+  largest value and its lowest index) into the workspace `mass_*` arrays.
+* `dspark_probs_sample` scans those block masses, draws tokens using the same
+  `Philox4x32-10` counter contract (`RNG_TAG_DRAFT`) and strict
   `CDF > u * mass` rule as `packed_verify.py` (with lowest-index argmax
-  fallback), writes `next_tokens_out[:, step]`, and prefetches the next step's
-  bigram embedding into `workspace.markov_embed`.
+  fallback) from the recorded law, writes `next_tokens_out[:, step]`, and
+  prefetches the next step's bigram embedding into `workspace.markov_embed`.
+
+* `dspark_probs_scatter_and_sample` wraps `dspark_probs_scatter` and
+  `dspark_probs_sample` in one call for callers that do not split them across
+  a conditional graph node.
+
+Allocating the workspace with `dspark_markov_sample_workspace_recording_uncut`
+(which the runtime uses whenever the fused renorm runs) skips the copy of each
+row the renorm leaves alone: a greedy row, or a row whose top-k is above
+`FUSED_TOPK_TOPP_MAX_K` with a top-p of at least 1.
+`dspark_markov_softmax_recording_uncut` writes such a row straight into
+`draft_probs[write_slots, step]` and reduces its draw statistics with the same
+reduction the scatter uses, and the scatter skips the row. A step without
+cutting rows then needs neither the renorm nor the scatter, so the runtime
+captures both into one CUDA-graph conditional body behind the drafter's
+filter flag. The values, statistics and tokens are the same in both modes; a
+temperature-only step saves one `[rows, vocab]` FP32 write, one read and two
+launches. Rows sharing a write slot (graph padding) then share one recorded
+law, so only the outputs' validity holds for them.
+
+With PDL, every kernel of the step waits for its predecessor before its first
+global memory access and then releases its successor, so a successor launches
+early without reading or overwriting live data.
+
+## Filter flag (`topk_topp_filters_any`)
+
+`topk_topp_filters_any(top_ks, top_ps, flag, include_greedy=...)` writes one
+bool: whether any row cuts, that is, has a top-k other than 1 that is at most
+`FUSED_TOPK_TOPP_MAX_K` or a top-p below 1. These are exactly the rows the
+fused renorm's in-place skip mode rewrites; `include_greedy` also counts
+greedy rows. One Triton program reduces every row, and the row count is a
+runtime argument. The runtime gates CUDA-graph conditional bodies on this
+flag, so a temperature-only batch launches no renorm.
+
+A fused renorm captured into such a body calls
+`fused_topk_topp_renorm_in_conditional`, whose top-p radix runs on a second
+per-device side stream. A side stream that joined the enclosing capture stays
+in that capture sequence, and each conditional body is a capture sequence of
+its own, so they cannot share one.
 
 ## Synthetic verify outputs
 
@@ -242,6 +290,21 @@ target probabilities at `L - 1` directly. vLLM-derived position-keyed Gumbel
 sampling reduces candidates per vocabulary block, then selects the winner.
 Its two launches use temporary block-sized scratch rather than a full CDF;
 the ordinary verifier still runs before the synthetic output override.
+
+## Greedy one-hot rows (`greedy_one_hot`)
+
+`greedy_one_hot(logits, top_ks, out)` writes each greedy row (top-k 1) of an
+FP32 probability table as `1.0` at the lowest index of the row's largest logit
+and `0.0` elsewhere. NaN never wins, `-inf` still competes, and a row without
+a non-NaN logit becomes all zeros. Other rows keep their values.
+
+The Triton leaf runs one program per row. A row whose top-k is not 1 loads it
+and exits without touching the table, so a batch without greedy rows costs one
+launch. A greedy row scans its logits in blocks of up to 4096 columns for the
+maximum, keeping the earlier block on ties, and then writes the row. Row
+offsets are 64-bit; row strides and view offsets are runtime arguments, so row
+counts and views reuse one binary per vocabulary. The CPU path is the torch
+reference.
 
 ## Vocabulary-parallel top-k
 

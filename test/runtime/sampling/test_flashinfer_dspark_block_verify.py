@@ -58,8 +58,10 @@ from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
     block_verify,
     common,
     dspark_markov,
+    greedy_one_hot,
     positions,
     synthetic,
+    topk_topp_filters,
     verify_coins,
 )
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
@@ -513,6 +515,8 @@ def test_dp_local_capacities_replay_drafting_and_block_verify(monkeypatch):
         block_verify._select_prefix,
         block_verify._sample_residual,
         common._gather_and_expand_scalars_kernel,
+        greedy_one_hot._greedy_one_hot,
+        topk_topp_filters._topk_topp_filters_any,
         positions._prepare_sampling_offsets,
         verify_coins._chain_verify_coins,
         dspark_markov._dspark_markov_init_kernel,
@@ -550,6 +554,8 @@ def test_dp_local_capacities_replay_drafting_and_synthetic_verify(monkeypatch):
         synthetic._synthetic_target_reduce,
         synthetic._write_synthetic_outputs,
         common._gather_and_expand_scalars_kernel,
+        greedy_one_hot._greedy_one_hot,
+        topk_topp_filters._topk_topp_filters_any,
         positions._prepare_sampling_offsets,
         verify_coins._chain_verify_coins,
         dspark_markov._dspark_markov_init_kernel,

@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.sampling._constants import FUSED_TOPK_TOPP_MAX_K
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -47,6 +48,54 @@ def torch_synthetic_targets(probs, lengths, slots, seeds, frontiers):
         torch.arange(vocab, device=probs.device)[None, :],
     )
     return (selected.log() + noise).argmax(-1)
+
+
+@register_kernel(
+    "sampling",
+    "greedy_one_hot",
+    name="torch_greedy_one_hot",
+    solution="torch",
+    signatures=format_signatures(
+        "logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+)
+def torch_greedy_one_hot(
+    logits: torch.Tensor, top_ks: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Reference for ``sampling.greedy_one_hot``; writes ``out`` in place."""
+    values = logits.float()
+    valid = ~values.isnan()
+    row_max = values.masked_fill(~valid, float("-inf")).amax(dim=-1, keepdim=True)
+    # NaN never equals the maximum; argmax keeps the first of equal keys.
+    winners = valid & (values == row_max)
+    best = winners.to(torch.int8).argmax(dim=-1, keepdim=True)
+    columns = torch.arange(values.shape[-1], device=values.device)
+    one_hot = (columns == best) & winners.any(dim=-1, keepdim=True)
+    greedy = (top_ks == 1)[:, None]
+    out.copy_(torch.where(greedy, one_hot.to(out.dtype), out))
+
+
+@register_kernel(
+    "sampling",
+    "topk_topp_filters_any",
+    name="torch_topk_topp_filters_any",
+    solution="torch",
+    signatures=format_signatures("top_ps", "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def torch_topk_topp_filters_any(
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    flag: torch.Tensor,
+    *,
+    include_greedy: bool,
+) -> None:
+    """Reference for ``sampling.topk_topp_filters_any``; writes ``flag``."""
+    cuts = (top_ks != 1) & ((top_ks <= FUSED_TOPK_TOPP_MAX_K) | (top_ps < 1.0))
+    if include_greedy:
+        cuts |= top_ks == 1
+    flag.copy_(cuts.any())
 
 
 @register_kernel(

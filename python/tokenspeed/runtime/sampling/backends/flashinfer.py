@@ -25,7 +25,11 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
-from tokenspeed_kernel.ops.sampling import chain_verify_coins
+from tokenspeed_kernel.ops.sampling import (
+    chain_verify_coins,
+    greedy_one_hot,
+    topk_topp_filters_any,
+)
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
     chain_speculative_sampling_target_only,
@@ -36,6 +40,8 @@ from tokenspeed_kernel.ops.sampling.cuda import (
 from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_prepare,
     fused_topk_topp_renorm,
+    fused_topk_topp_renorm_in_conditional,
+    fused_topk_topp_workspace_size,
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
@@ -90,6 +96,7 @@ from tokenspeed.runtime.sampling.utils import (
     gather_token_logprobs,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.graph_conditional import replay_if
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -164,6 +171,153 @@ def canonical_greedy_verify(
         num_draft_tokens=n,
         active_mask=greedy_positions.view(bs, n)[:, 0],
     )
+
+
+def _uses_fused_target_filter(vocab_size: int) -> bool:
+    """Return whether verify cuts target rows with the fused renorm.
+
+    Args:
+        vocab_size: Width of the verify logits.
+
+    Returns:
+        Whether the fused Top-K/Top-P extension is built and the vocabulary
+        spans its radix tile. Replicated TP ranks agree on the fused result,
+        so only this filter lets verification skip the output broadcast.
+    """
+    return _FUSED_TOPK_TOPP_AVAILABLE and vocab_size >= _FUSED_TOPK_TOPP_MIN_VOCAB
+
+
+def _torch_sub_tile_verify_topk_topp_renorm(
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+) -> torch.Tensor:
+    """Filter sub-tile verify rows with FlashInfer threshold tie semantics.
+
+    Uses only transient PyTorch scratch so weight release retains no device
+    storage. Retains every token at or above the kth probability before
+    top-p, then every token at or above the cumulative-mass cutoff
+    probability, and renormalizes every row.
+
+    Args:
+        probs: FP32 ``[rows, vocab]`` softmax probabilities.
+        top_ks: Int32 ``[rows]`` top-k limits (``>= vocab`` disables top-k).
+        top_ps: FP32 ``[rows]`` top-p limits (``>= 1.0`` disables top-p).
+
+    Returns:
+        FP32 ``[rows, vocab]`` filtered and renormalized probabilities.
+    """
+    if probs.shape[0] == 0:
+        return probs
+    vocab = probs.shape[1]
+    out = probs.to(torch.float32)
+
+    top_k_col = top_ks.to(torch.int64).unsqueeze(1)
+    top_k_active = top_k_col < vocab
+    k_idx = (top_k_col - 1).clamp(min=0, max=vocab - 1)
+    sorted_k, _ = out.sort(dim=-1, descending=True)
+    kth_val = sorted_k.gather(1, k_idx)
+    keep_k = (~top_k_active) | (out >= kth_val)
+    filtered_k = torch.where(keep_k, out, 0.0)
+    denom_k = filtered_k.sum(dim=-1, keepdim=True)
+    normed_k = torch.where(
+        denom_k > 0.0, filtered_k / denom_k.clamp_min(1e-38), filtered_k
+    )
+    top_p_col = top_ps.to(torch.float32).unsqueeze(1)
+    top_p_active = top_p_col < 1.0
+    out = torch.where(top_k_active | top_p_active, normed_k, out)
+
+    sorted_p, _ = out.sort(dim=-1, descending=True)
+    cumsum = sorted_p.cumsum(dim=-1)
+    keep_idx = (cumsum < top_p_col).sum(dim=-1, keepdim=True).clamp(max=vocab - 1)
+    cutoff_val = sorted_p.gather(1, keep_idx)
+    keep_p = (~top_p_active) | (out >= cutoff_val)
+    out = torch.where(keep_p, out, 0.0)
+
+    denom = out.sum(dim=-1, keepdim=True)
+    return torch.where(denom > 0.0, out / denom.clamp_min(1e-38), out)
+
+
+def verify_target_probabilities(
+    logits: torch.Tensor,
+    *,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    bitwise_envelope: bool,
+    draft_residual: bool,
+) -> torch.Tensor:
+    """Return the filtered target probabilities that verification reads.
+
+    Each row is ``softmax(logits / temperature)`` cut to the row's top-k and
+    top-p and renormalized; a greedy row (top-k 1) is one-hot at the lowest
+    index of its largest logit.
+
+    Args:
+        logits: Contiguous ``[rows, vocab]`` verify logits.
+        temperatures: FP32 ``[rows]`` temperature of each row.
+        top_ks: Contiguous int32 ``[rows]`` top-k of each row.
+        top_ps: FP32 ``[rows]`` top-p of each row.
+        bitwise_envelope: Whether a bitwise numerics envelope is served. It
+            normalizes with the batch-invariant softmax and keeps the
+            out-of-place fused renorm, which also rewrites rows that cut
+            nothing with its FP32 normalization.
+        draft_residual: Whether the CUDA chain verifier draws rejected tokens
+            from ``max(p - q, 0)`` against recorded draft probabilities. Its
+            draw has no target fallback when rounding leaves that residual
+            without mass, so these rows are renormalized out of place too.
+            Without either flag only the rows that cut are renormalized, in
+            place; rows that cut nothing keep their softmax values, and greedy
+            rows are written one-hot from their logits. Vocabularies below
+            the fused radix tile renormalize every row with either setting.
+
+    Returns:
+        FP32 ``[rows, vocab]`` probabilities.
+    """
+    normalize = softmax_batch_invariant if bitwise_envelope else softmax
+    if not _FUSED_TOPK_TOPP_AVAILABLE:
+        probs = normalize(logits, temperature=temperatures)
+        probs = top_k_renorm_prob(probs, top_ks)
+        probs = top_p_renorm_prob(probs, top_ps, is_deterministic=True)
+        greedy_one_hot(logits, top_ks, probs)
+        return probs
+    if not _uses_fused_target_filter(logits.shape[1]):
+        # The fused radix implementation can leave sub-tile rows empty. The
+        # PyTorch filter preserves FlashInfer threshold ties using transient
+        # scratch only, renormalizes every row, and pins greedy rows one-hot.
+        probs = _torch_sub_tile_verify_topk_topp_renorm(
+            normalize(logits, temperature=temperatures), top_ks, top_ps
+        )
+        greedy_one_hot(logits, top_ks, probs)
+        return probs
+    if bitwise_envelope or draft_residual:
+        probs = normalize(logits, temperature=temperatures)
+        return fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=False)
+    # Greedy rows skip the softmax and the cut until their one-hot is written;
+    # a row that cuts nothing is neither read nor written by the renorm.
+    probs = softmax(logits, temperature=temperatures, skip_greedy_top_ks=top_ks)
+    workspace = torch.empty(
+        fused_topk_topp_workspace_size(*probs.shape),
+        dtype=torch.uint8,
+        device=probs.device,
+    )
+    filters_active = torch.empty((), dtype=torch.bool, device=probs.device)
+    topk_topp_filters_any(top_ks, top_ps, filters_active, include_greedy=True)
+
+    def filter_rows() -> None:
+        fused_topk_topp_renorm_in_conditional(
+            probs,
+            top_ks,
+            top_ps,
+            workspace,
+            in_place_skip=True,
+        )
+        greedy_one_hot(logits, top_ks, probs)
+
+    # Both are no-ops without cutting or greedy rows, so a CUDA graph skips
+    # their launches for such batches.
+    replay_if(filters_active, filter_rows)
+    return probs
 
 
 class FlashInferSamplingBackend(SamplingBackend):
@@ -870,22 +1024,30 @@ class FlashInferSamplingBackend(SamplingBackend):
                 top_p=self._top_p_pool,
                 n=n,
             )
+            # Both chain and block verification read the RuntimeStates proposal
+            # pool directly via pool_indices.
+            use_draft_prob = n > 1
 
-            target_probs = self._verify_softmax(
+            target_probs = verify_target_probabilities(
                 logits,
-                temperature=temperatures,
-            )
-            target_probs = self._filter_target_probs(
-                logits, target_probs, top_ks, top_ps
-            )
-            target_probs = target_probs.reshape(bs, n, -1)
+                temperatures=temperatures,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                bitwise_envelope=(
+                    global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+                ),
+                # Synthetic acceptance replaces the chain outcome and block
+                # verification falls back to the target law on an empty
+                # residual, so only the standard draft-probability rule
+                # emits the CUDA chain kernel's residual draw.
+                draft_residual=(
+                    use_draft_prob and not (synthetic or self._block_verify)
+                ),
+            ).reshape(bs, n, -1)
 
             if self.config.enable_output_logprobs and n > 1:
                 # The verifier writes the prefix and bonus; seed the unscored tail.
                 predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
-            # Both chain and block verification read the RuntimeStates proposal
-            # pool directly via pool_indices.
-            use_draft_prob = n > 1
             if (self._block_verify or synthetic) and not use_draft_prob:
                 raise RuntimeError(
                     "block verification and synthetic acceptance on this backend "
@@ -1096,9 +1258,7 @@ class FlashInferSamplingBackend(SamplingBackend):
 
     @staticmethod
     def _uses_fused_filter(logits: torch.Tensor) -> bool:
-        return (
-            _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB
-        )
+        return _uses_fused_target_filter(logits.shape[1])
 
     def _filter_target_probs(
         self,
@@ -1111,7 +1271,10 @@ class FlashInferSamplingBackend(SamplingBackend):
         # implementation can leave those probability rows empty.
         if self._uses_fused_filter(logits):
             return fused_topk_topp_renorm(
-                probabilities, top_ks, top_ps, in_place_skip=False
+                probabilities,
+                top_ks,
+                top_ps,
+                in_place_skip=False,
             )
         return self._apply_small_vocab_topk_topp(
             probabilities,

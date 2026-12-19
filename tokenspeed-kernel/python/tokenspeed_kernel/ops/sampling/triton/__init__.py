@@ -60,7 +60,11 @@ from tokenspeed_kernel.ops.sampling.triton.dspark_block import (
 from tokenspeed_kernel.ops.sampling.triton.dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
+    dspark_markov_sample_workspace_recording_uncut,
     triton_dspark_markov_softmax,
+    triton_dspark_markov_softmax_recording_uncut,
+    triton_dspark_probs_sample,
+    triton_dspark_probs_scatter,
     triton_dspark_probs_scatter_and_sample,
 )
 from tokenspeed_kernel.ops.sampling.triton.generic import (
@@ -145,7 +149,11 @@ __all__ = [
     "verify_chain_greedy_triton",
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
+    "dspark_markov_sample_workspace_recording_uncut",
     "triton_dspark_markov_softmax",
+    "triton_dspark_markov_softmax_recording_uncut",
+    "triton_dspark_probs_sample",
+    "triton_dspark_probs_scatter",
     "triton_dspark_probs_scatter_and_sample",
     "min_p_renorm_prob",
     "apply_penalties_logit_bias_inplace",
