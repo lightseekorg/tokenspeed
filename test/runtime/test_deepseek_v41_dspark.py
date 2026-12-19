@@ -1268,6 +1268,8 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
     args = ConfigArgs(
         tp_batch_invariant="none",
         mapping=_mapping(0, 4, 4),
+        gpu_memory_utilization=0.9,
+        gpu_memory_reserve_gib=0.0,
         speculative_algorithm="DSPARK",
         speculative_num_steps=None,
         speculative_num_draft_tokens=None,
@@ -1335,7 +1337,6 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
         "profile_available_cache_memory_bytes",
         Mock(side_effect=RuntimeError("CPU test allocation boundary")),
     )
-    args.gpu_memory_utilization = 0.9
     with pytest.raises(RuntimeError, match="CPU test allocation boundary"):
         attention_registry.create_attn_components(
             server_args=args,
