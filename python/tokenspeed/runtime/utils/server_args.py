@@ -550,6 +550,7 @@ class ServerArgs:
 
     # Memory and scheduling
     gpu_memory_utilization: float | None = None
+    gpu_memory_reserve_gib: float = 0.0
     max_num_seqs: int | None = None
     # Additional resident requests per attention-DP rank; forwards still use
     # max_num_seqs. Omission adds one rank-local batch on decode; zero disables
@@ -1673,6 +1674,11 @@ class ServerArgs:
         # Set GPU memory utilization.
         if self.gpu_memory_utilization is None:
             self.gpu_memory_utilization = 0.95
+        if (
+            not math.isfinite(self.gpu_memory_reserve_gib)
+            or self.gpu_memory_reserve_gib < 0
+        ):
+            raise ValueError("--gpu-memory-reserve-gib must be finite and non-negative")
 
         # Set CUDA graph max capture size.
         if self.max_cudagraph_capture_size is None:
@@ -4514,7 +4520,16 @@ class ServerArgs:
             metavar="GPU_MEMORY_UTILIZATION",
             type=float,
             default=ServerArgs.gpu_memory_utilization,
-            help="The fraction of GPU memory to use for model weights and KV cache. Use a smaller value if you see out-of-memory errors.",
+            help="Fraction of free GPU memory at distributed initialization to use "
+            "for weights and cache. Lower it to leave more runtime headroom.",
+        )
+        parser.add_argument(
+            "--gpu-memory-reserve-gib",
+            type=float,
+            default=ServerArgs.gpu_memory_reserve_gib,
+            help="Additional GiB per GPU to leave out of the cache budget for "
+            "growth of other processes, on top of --gpu-memory-utilization "
+            "headroom. Memory already in use is excluded automatically.",
         )
         parser.add_argument(
             "--max-num-seqs",
