@@ -2951,6 +2951,11 @@ class DeepseekV41Attention(nn.Module):
         # Prefill buckets pad token-local compute; cache writes and selection
         # must use only the live rows, including the decode suffix of a mixed batch.
         if current_forward_ctx() is not None:
+            # 1-D F8_128x4 swizzled scales cannot be row-sliced; drop them so
+            # wq_a_wkv requantizes the sliced BF16 hidden_states.
+            if hidden_scales is not None and hidden_scales.ndim == 1:
+                hidden_codes = None
+                hidden_scales = None
             positions, hidden_states, hidden_codes, hidden_scales = (
                 slice_to_real_tokens(
                     source_count,
@@ -4086,10 +4091,13 @@ def _v41_hc_post_pre(
             return residual, x, (pre, post, comb), tuple(quantized) or None
     if (
         allow_post_pre_fusion
+        and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
         and pending.addend is None
         and residual.is_cuda
         and residual.dtype == torch.bfloat16
         and residual.ndim == 3
+        # Measured SM-saturation crossover: 1 CTA/token wins from 256 rows up;
+        # below 256 the wider per-token post grid is faster.
         and residual.shape[0] >= 256
         and residual.shape[1] == 4
         and residual.shape[2] % 128 == 0
@@ -4841,7 +4849,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                 # The prepared join writes the codes _v41_hc_input_fp8 does.
                 or self.hc_attn_shifted_weight is not None
             ),
-            quantize_fp8_swizzled=isinstance(attn_method, _ReferenceFp8LinearMethod)
+            quantize_fp8_swizzled=decode_hc
+            and current_forward_ctx() is None
+            and isinstance(attn_method, _ReferenceFp8LinearMethod)
             and attn_method.prepared_weight_scales is not None,
             fp8_staging=None,
             allow_post_pre_fusion=True,

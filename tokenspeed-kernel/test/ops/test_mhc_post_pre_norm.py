@@ -43,7 +43,7 @@ from tokenspeed_kernel.ops.residual.triton import (
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("tokens", [1, 7, 133, 256, 640])
-@pytest.mark.parametrize("hidden", [512, 5120])
+@pytest.mark.parametrize("hidden", [384, 512, 4608, 5120])
 def test_mhc_post_pre_norm_matches_unfused(tokens: int, hidden: int) -> None:
     """Verify fused mhc_post_pre_norm matches unfused mhc_post + pre-norm."""
     torch.manual_seed(tokens * 10007 + hidden)
@@ -69,11 +69,11 @@ def test_mhc_post_pre_norm_matches_unfused(tokens: int, hidden: int) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("tokens", [1, 7, 133, 256, 640])
-@pytest.mark.parametrize("hidden", [512, 5120])
+@pytest.mark.parametrize("hidden", [384, 512, 5120])
 def test_mhc_post_pre_norm_fp8_swizzled_matches_unfused(
     tokens: int, hidden: int
 ) -> None:
-    """Verify fused swizzled FP8 post+pre-norm matches unfused F8_128x4 output."""
+    """Verify fused swizzled FP8 post+pre-norm matches unfused F8_128x4."""
     torch.manual_seed(tokens * 10009 + hidden)
     device = torch.device("cuda")
     hidden_states = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)

@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.activation.triton import (
     moe_finalize_num_warps,
 )
 from tokenspeed_kernel.ops.layernorm.triton import gated_residual_combine_norm_store
+from tokenspeed_kernel.ops.quantization.triton import _fp8_swizzled_scale_offset
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -1754,17 +1755,6 @@ def _mhc_pre_layer_norm_hc4_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-@triton.jit
-def _mhc_fp8_swizzled_scale_offset(row, column, k_tiles: tl.constexpr):
-    # Matches F8_128x4 layout: [Mtiles, 4, 32, Ktiles, 4].transpose(1, 3).
-    return (
-        (row // 128 * k_tiles + column // 4) * 512
-        + row % 32 * 16
-        + row // 32 % 4 * 4
-        + column % 4
-    )
-
-
 @triton.jit(do_not_specialize=["num_tokens"])
 def _mhc_post_pre_norm_hc4_kernel(
     comb,
@@ -1949,7 +1939,7 @@ def _mhc_post_pre_norm_hc4_kernel(
             )
             tl.store(q_out + token_hidden_offset + offs, quantized, mask=mask)
             scale_cols = t * (tile_h // 32) + tl.arange(0, tile_h // 32)
-            scale_offset = _mhc_fp8_swizzled_scale_offset(token_id, scale_cols, k_tiles)
+            scale_offset = _fp8_swizzled_scale_offset(token_id, scale_cols, k_tiles)
             tl.store(
                 s_out + scale_offset,
                 exponent.to(tl.uint8),
@@ -1962,9 +1952,7 @@ def _mhc_post_pre_norm_hc4_kernel(
         while pad_row < padded_m:
             for t in tl.static_range(0, num_tiles):
                 scale_cols = t * (tile_h // 32) + tl.arange(0, tile_h // 32)
-                pad_offset = _mhc_fp8_swizzled_scale_offset(
-                    pad_row, scale_cols, k_tiles
-                )
+                pad_offset = _fp8_swizzled_scale_offset(pad_row, scale_cols, k_tiles)
                 tl.store(
                     s_out + pad_offset,
                     tl.zeros((tile_h // 32,), dtype=tl.uint8),
