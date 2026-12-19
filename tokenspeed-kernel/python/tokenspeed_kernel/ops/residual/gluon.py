@@ -761,11 +761,13 @@ if current_platform().is_amd:
         Batches the split-K pair serves (``supports_gluon_hyperconnection_mix_gfx950``:
         up to 192 rows, and up to 256 rows while the down launch stays within
         its workgroup bound) run the split-K down projection and the gated
-        up projection, which reads ``packed_up_weight``, the load-time layout
-        from ``prepare_gated_residual_up_weight``. Larger batches, where the weights are no longer the
-        dominant traffic, keep the down projection a GEMM with its scale/SiLU
-        epilogue and fuse the up projection with the gated branch sum, so the
-        ``[rows, hc_count * hidden_size]`` gate never reaches memory.
+        up projection. The up projection reads ``packed_up_weight``, the
+        load-time layout from ``prepare_gated_residual_up_weight``, and
+        ``up_weight`` without it. Larger batches, where the weights are no
+        longer the dominant traffic, keep the down projection a GEMM with its
+        scale/SiLU epilogue and fuse the up projection with the gated branch
+        sum, so the ``[rows, hc_count * hidden_size]`` gate never reaches
+        memory.
 
         ``weights_independent`` only matters to PDL producers, which GFX950
         does not have; the result is deterministic either way.
@@ -775,22 +777,17 @@ if current_platform().is_amd:
         if supports_gluon_hyperconnection_mix_gfx950(
             rows, hc_count, hidden_size, lowrank
         ):
-            if packed_up_weight is None:
-                raise ValueError(
-                    "the GFX950 hyper-connection decode mix reads the up weight "
-                    "layout from prepare_gated_residual_up_weight; pass it as "
-                    "packed_up_weight"
-                )
             return launch_gluon_hyperconnection_mix_gfx950(
                 normalized,
                 projection_weight,
-                packed_up_weight,
+                up_weight,
                 hc_count,
                 hidden_size,
                 lowrank,
                 projection_rows,
                 projection_scale,
                 gated_residual_workspace_region,
+                packed_up_weight=packed_up_weight,
             )
         # Model loading aligns the GEMM output width; drop only the padding.
         projected = F.linear(normalized, projection_weight)[:, :projection_rows]

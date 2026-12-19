@@ -359,22 +359,31 @@ def test_mix_supports_ranks_that_fill_mfma_steps(lowrank, supported):
                 1.0,
             )
         return
-    mixed, _ = hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
-        normalized,
-        projection * 0.02,
-        hyperconnection.pack_gluon_hyperconnection_up_weight_gfx950(
-            up * 0.02, HC_COUNT, hidden_size, lowrank
-        ),
-        HC_COUNT,
-        hidden_size,
-        lowrank,
-        lowrank,
-        1.0,
+    up = up * 0.02
+
+    def launch(packed_up_weight):
+        return hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
+            normalized,
+            projection * 0.02,
+            up,
+            HC_COUNT,
+            hidden_size,
+            lowrank,
+            lowrank,
+            1.0,
+            packed_up_weight=packed_up_weight,
+        )[0]
+
+    mixed = launch(None)
+    # The packed layout gives each MFMA step the same operands.
+    packed = hyperconnection.pack_gluon_hyperconnection_up_weight_gfx950(
+        up, HC_COUNT, hidden_size, lowrank
     )
+    assert torch.equal(launch(packed), mixed)
     expected, _ = gated_residual_mix(
         normalized,
         projection * 0.02,
-        up * 0.02,
+        up,
         HC_COUNT,
         hidden_size,
         lowrank,
@@ -429,11 +438,17 @@ def test_packed_up_weight_only_for_shapes_the_decode_pair_serves():
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-def test_decode_mix_requires_the_prepared_up_weight(shape):
+def test_mix_without_the_prepared_up_weight_reads_the_canonical_one(shape):
+    # A caller that prepares no packed weight gets the same bits: both layouts
+    # give each MFMA step the same operands, whatever tiling serves the rows.
     hidden_size, lowrank = shape
-    normalized, projection, up = _inputs(shape, 300, lowrank, torch.bfloat16, seed=21)
+    largest = _largest_split_k_rows(shape)
+    normalized, projection, up = _inputs(
+        shape, largest, lowrank, torch.bfloat16, seed=21
+    )
+    packed = prepare_gated_residual_up_weight(up, HC_COUNT, hidden_size, lowrank)
 
-    def mix(rows):
+    def mix(rows, packed_up_weight):
         return gated_residual_mix(
             normalized[:rows],
             projection,
@@ -444,15 +459,17 @@ def test_decode_mix_requires_the_prepared_up_weight(shape):
             projection_rows=lowrank,
             weights_independent=True,
             override="gluon_hyperconnection_mix_gfx950",
-        )
+            packed_up_weight=packed_up_weight,
+        )[0]
 
-    # The split-K pair has no canonical-layout variant to fall back on.
-    with pytest.raises(ValueError, match="prepare_gated_residual_up_weight"):
-        mix(64)
-    # Prefill batches read the canonical weight.
-    mixed, _ = mix(300)
-    exact_mixed, _ = _fp64_reference(normalized, projection, up, 1.0)
-    torch.testing.assert_close(mixed.double(), exact_mixed, rtol=3e-2, atol=3e-2)
+    # One row count per up tiling of either layout.
+    for rows in (1, 32, 48, 64, 96, 128, 192, largest):
+        canonical = mix(rows, None)
+        assert torch.equal(canonical, mix(rows, packed))
+        exact_mixed, _ = _fp64_reference(normalized[:rows], projection, up, 1.0)
+        torch.testing.assert_close(
+            canonical.double(), exact_mixed, rtol=3e-2, atol=3e-2
+        )
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -539,9 +556,6 @@ def test_mix_leaves_tile_counters_zero(shape):
     hidden_size, lowrank = shape
     inputs = _inputs(shape, 256, lowrank + HC_COUNT, torch.bfloat16, seed=12)
     normalized, projection, up = inputs
-    up = hyperconnection.pack_gluon_hyperconnection_up_weight_gfx950(
-        up, HC_COUNT, hidden_size, lowrank
-    )
     for rows in (8, 33, 100, 150, _largest_split_k_rows(shape)):
         hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
             normalized[:rows],
@@ -594,26 +608,31 @@ def test_mix_allocates_a_new_workspace_in_the_caller_region(monkeypatch):
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-def test_mix_row_count_does_not_recompile(shape):
+@pytest.mark.parametrize("packed", [False, True], ids=["canonical", "packed"])
+def test_mix_row_count_does_not_recompile(shape, packed):
     hidden_size, lowrank = shape
     largest = _largest_split_k_rows(shape)
     inputs = _inputs(shape, largest, lowrank + HC_COUNT, torch.bfloat16, seed=11)
-
-    packed_up = hyperconnection.pack_gluon_hyperconnection_up_weight_gfx950(
-        inputs[2], HC_COUNT, hidden_size, lowrank
+    normalized, projection, up = inputs
+    packed_up = (
+        hyperconnection.pack_gluon_hyperconnection_up_weight_gfx950(
+            up, HC_COUNT, hidden_size, lowrank
+        )
+        if packed
+        else None
     )
 
     def run(rows):
-        normalized, projection, _ = inputs
         return hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
             normalized[:rows],
             projection,
-            packed_up,
+            up,
             HC_COUNT,
             hidden_size,
             lowrank,
             lowrank + HC_COUNT,
             1.0,
+            packed_up_weight=packed_up,
         )
 
     # Row buckets select the tile shape: one warm-up row per bucket of either

@@ -352,10 +352,10 @@ def prepare_gated_residual_up_weight(
 
     Returns:
         The weight in the layout this platform's kernels read (the SM107
-        prefill up-mix kernel; the GFX950 decode up projection, which requires
-        it), or None. Its owner must refresh it whenever ``weight`` changes,
-        preserving storage during graph replay. Other kernels continue to
-        consume the canonical weight.
+        prefill up-mix kernel, the GFX950 decode up projection), or None. Its
+        owner must refresh it whenever ``weight`` changes, preserving storage
+        during graph replay. Other kernels continue to consume the canonical
+        weight, and so does the GFX950 decode up projection without it.
     """
     from tokenspeed_kernel.ops.residual.cute_dsl import prepare_up_mix_weight
 

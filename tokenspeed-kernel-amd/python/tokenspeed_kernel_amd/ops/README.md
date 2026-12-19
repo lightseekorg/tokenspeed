@@ -5057,11 +5057,12 @@ never reaches memory.
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
   `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`. Decode batches read the up
-  weight in MFMA operand order, the load-time copy
-  `prepare_gated_residual_up_weight` returns (one more `[4 * H, R]` tensor
-  per mixer, 4.2 MB at H2048 / R256; the model refreshes it in place when
-  the weight is reloaded), and are rejected without it; prefill batches read
-  the canonical weight. Decode batches need
+  weight in MFMA operand order when the caller also gives the load-time copy
+  that `prepare_gated_residual_up_weight` returns (one more `[4 * H, R]`
+  tensor per mixer, 4.2 MB at H2048 / R256; the model refreshes it in place
+  when the weight is reloaded). Without it they read the canonical weight, to
+  the same bits. Prefill batches read the canonical weight. Decode batches
+  need
   `4 * H` divisible by 1024 (one split per K slice: 512 deep for the
   small-row tiles at `4 * H <= 8192`, 1024 deep for the remaining tiles) and
   `R` a
@@ -5077,9 +5078,11 @@ never reaches memory.
   Split partials are summed in split order, so results are deterministic.
 - Row counts are runtime arguments within the decode tile buckets (down
   projection at `4 * H <= 8192`: up to 128, 192, and 256 rows, otherwise up to
-  32 and 256; up projection at a single 256 head: up to 192 and 256 rows,
-  with a tail: up to 64, 128, and 256) and one prefill tile. The workgroup
-  bound is where the split-K pair
+  32 and 256; up projection with the packed weight at a single 256 head: up
+  to 192 and 256 rows, with a tail: up to 64, 128, and 256; with the
+  canonical weight at a single 256 head: up to 32, 64, 128, 192, and 256
+  rows, with a tail: up to 16, 32, 48, 96, 128, 192, and 256) and one
+  prefill tile. The workgroup bound is where the split-K pair
   stops beating the GEMM path (cold cache, rows 193 to 256 at
   H2048 / R256: about 25 us against 30 us; 256 rows at H2560 / R320: 1 to 2 us
   slower; both break even near 400 rows at H2048 / R256): the down projection
@@ -5108,7 +5111,7 @@ so it keeps 1024-deep slices (`4 * H / 1024` splits of `ceil((R + 4) / 16)`
 tiles: 210 workgroups at H2560 / R320 at 33 to 64 rows). The kernel is
 bound by its chain of memory round trips, not by CU count: after the loads
 (about 2.6 us cold) each split's wait for the tile's other partials is a
-store, its acknowledgement, an atomic and a reload (about 2 us). Operands are
+store, its acknowledgement, an atomic, and a reload (about 2 us). Operands are
 loaded with 16-byte coalesced loads, all issued before the first MFMA; the
 conversion to the MFMA operand layout broadcasts a shared operand through LDS
 rather than re-reading it per wave (loading in the MFMA layout directly costs
@@ -5135,7 +5138,12 @@ bit-identical, and the launch is 0.3 us shorter at 8 to 32 rows, 0.9 us at
 from memory, H2048 / R256). With it a single 256 head keeps 16 x 16 tiles to
 192 rows and 32 x 32 above (256 rows: 6.2 us against 7.1 us for 64 x 32); a
 rank with a tail widens its tiles earlier (16 x 32 from 65 rows, 32 x 32
-from 129). The same packing does not help the down projection (its weight
+from 129). One kernel reads both layouts: the canonical weight is the packed
+layout with blocks of one row. A caller that gives no packed weight keeps
+the canonical tilings: a single 256 head uses about 256 workgroups (16-row
+tiles up to 32 rows, 32-row tiles to 64, then 32 x 32 or 32 x 16 tiles,
+64 x 32 from 193 rows); a rank with a tail uses fewer, wider tiles. The
+same packing does not help the down projection (its weight
 tile is shared by the workgroup's waves through LDS; reading it per wave
 costs more than the LDS pass saves: 256 rows 15.5 us against 11.3 us). The
 epilogue
