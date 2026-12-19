@@ -1006,8 +1006,22 @@ def test_gdp_draft_decode_scan_binds_its_own_chunk_hint(monkeypatch):
             },
         )
 
+    from tokenspeed_kernel.ops.attention.gdn.triton import (
+        CAUSAL_CONV1D_BLOCK_M,
+        build_causal_conv1d_prefill_metadata,
+    )
+
     (draft, pool), (target, _) = backend(True), backend(False)
     refresh(draft)
+    # The convolution needs prefill metadata that a decode refresh does not
+    # build (as on main); supply it, as a capacity replay would, and keep
+    # extend_seq_lens_cpu unset so the scan takes the uniform decode hint.
+    metadata = draft.linear_attn_backend.forward_metadata
+    metadata.conv_prefill_metadata = build_causal_conv1d_prefill_metadata(
+        metadata.query_start_loc,
+        torch.full((bs,), width, dtype=torch.int32),
+        CAUSAL_CONV1D_BLOCK_M,
+    )
     refresh(target)
     hinted = []
     lookup = index._hinted_total_chunks
