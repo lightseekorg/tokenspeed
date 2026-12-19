@@ -94,7 +94,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     CostMeasurement,
     MeasurePolicy,
-    verify_graph_widths,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
     RoundStats,
@@ -104,6 +103,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     gpu_arch,
     resolve_verify_caps,
     run_dir_w_table,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    graph_batch_sizes,
+    verify_graph_widths,
 )
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
@@ -502,6 +505,7 @@ class EagleHarness(Eagle4):
                 rank=mapping.rank,
                 eos_token=harness.eos_token_id,
                 device=self.device,
+                verify_full_window=self._verify_full_window,
             )
             return MeasurePolicy(
                 verify_num=verify_num,
@@ -960,14 +964,16 @@ class EagleHarness(Eagle4):
         """The live batch sizes a decode graph serves (``decode_graph_floors``;
         none under ``eager_decode``; None: any, under attention DP). The
         others verify eagerly, at the full window."""
-        if self.harness.eager_decode:
-            return frozenset()
-        floors = self.harness.decode_graph_floors
-        if not floors:
-            return None
-        return frozenset(
-            bs for padded, floor in floors for bs in range(floor + 1, padded + 1)
+        return graph_batch_sizes(
+            self.harness.decode_graph_floors, self.harness.eager_decode
         )
+
+    def _verify_full_window(self, bs: int) -> bool:
+        """Whether every verify of ``bs`` live requests forwards the full
+        window: ``_verify_full_only``, or no decode graph serves ``bs`` (it
+        verifies eagerly)."""
+        graphed = self._graph_batch_sizes()
+        return self._verify_full_only() or (graphed is not None and bs not in graphed)
 
     def _verify_full_only(self) -> bool:
         """Whether every verify graph forwards the full window: chains, and

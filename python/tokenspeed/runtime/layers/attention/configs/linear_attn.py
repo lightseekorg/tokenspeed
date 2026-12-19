@@ -35,6 +35,9 @@ from typing import ClassVar
 import torch
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    BATCH_MIN_VERIFY_WIDTH,
+)
 from tokenspeed.runtime.layers.attention.configs.base import AttnComponentSpec
 from tokenspeed.runtime.utils.server_args import (
     FLASHINFER_GDN_VERIFY_BACKENDS,
@@ -43,7 +46,7 @@ from tokenspeed.runtime.utils.server_args import (
 
 # The narrowest width a batched draft-tree verify packs (EAGLE-Harness
 # ``BATCH_MIN_VERIFY_WIDTH``); narrower widths run padded to it.
-PACKED_TREE_VERIFY_MIN_NODES = 4
+PACKED_TREE_VERIFY_MIN_NODES = BATCH_MIN_VERIFY_WIDTH
 
 
 def packed_tree_verify(server_args: ServerArgs) -> bool:

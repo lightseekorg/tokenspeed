@@ -211,35 +211,60 @@ _VERIFY_TAG_SHIFT = 8
 
 
 @triton.jit
+def _round_w_bucket_kernel(
+    live_rows_ptr,
+    frontier_ptr,
+    frontier_stride,
+    bucket_ptr,
+    step,
+    buckets,
+    BLOCK: tl.constexpr,
+):
+    """Stores the round's verify width table bucket (``bucket``): the mean
+    cached length of its ``live_rows[0]`` requests (``frontier``'s first
+    entries, int64, strided; begin_round's mean) // the table's ``step``,
+    at most its last of ``buckets``."""
+    bs = tl.load(live_rows_ptr)
+    lengths = tl.zeros([BLOCK], dtype=tl.int64)
+    for start in range(0, bs, BLOCK):
+        i = start + tl.arange(0, BLOCK)
+        lengths += tl.load(
+            frontier_ptr + i.to(tl.int64) * frontier_stride, mask=i < bs, other=0
+        )
+    # Non-negative lengths: // is Python's floor division.
+    average_cache_len = tl.sum(lengths) // tl.maximum(bs, 1)
+    bucket = tl.minimum(average_cache_len // step, buckets - 1)
+    tl.store(bucket_ptr, bucket.to(tl.int32))
+
+
+@triton.jit
 def _round_verify_cap_kernel(
     state_ptr,
     cap_ptr,
     cap_batch_size_ptr,
     w_table_ptr,
-    w_table_intervals,
+    w_table_buckets,
+    bucket_ptr,
     BATCH_SIZE: tl.constexpr,
-    INTERVAL: tl.constexpr,
     VERIFY_CAP: tl.constexpr,
 ):
     """Sets the round's verify cap (state ``VERIFY_CAP``), which
     ``select_verify`` bounds ``verify_num`` (and the width the batch's
     history books, which sizes its next draft budgets) by: its cap batch
     size's ``cap`` (``cap_batch_size``, 0: the round's own batch size) and,
-    with a verify width table that varies with context
-    (``w_table_intervals`` > 0 columns per batch size), at most its (cap
-    batch size, context interval) entry. A round of no live request stores
-    nothing."""
+    with a verify width table that varies with context (``w_table_buckets``
+    > 0 columns per batch size), at most its (cap batch size, context
+    bucket ``bucket``) entry. A round of no live request stores nothing."""
     bs = tl.load(state_ptr + BATCH_SIZE)
     if bs > 0:
         cap_bs = tl.load(cap_batch_size_ptr)
         cap_bs = tl.where(cap_bs > 0, cap_bs, bs)
         cap = tl.load(cap_ptr + cap_bs)
-        if w_table_intervals > 0:
-            interval = tl.maximum(tl.load(state_ptr + INTERVAL), 0)
-            column = tl.minimum(interval, w_table_intervals - 1)
+        if w_table_buckets > 0:
+            column = tl.minimum(tl.maximum(tl.load(bucket_ptr), 0), w_table_buckets - 1)
             cap = tl.minimum(
                 cap,
-                tl.load(w_table_ptr + cap_bs.to(tl.int64) * w_table_intervals + column),
+                tl.load(w_table_ptr + cap_bs.to(tl.int64) * w_table_buckets + column),
             )
         tl.store(state_ptr + VERIFY_CAP, cap)
 
@@ -776,10 +801,11 @@ class DevicePolicy:
             for bs in range(1, max_bs + 1)
         ]
         # The verify width table's (``w_table``, None: no cap) caps per (live
-        # batch size, cost interval): each batch size's widest is its verify
+        # batch size, context bucket): each batch size's widest is its verify
         # cap (the tables hold a tree's), which bounds its verify floor and
-        # history; select_verify's round reads its (batch size, interval)
-        # entry when some batch size's caps vary with the context.
+        # history; select_verify's round reads its (batch size, mean cached
+        # length // table step) entry when some batch size's caps vary with
+        # the context.
         # Only a published verify_num is capped: elsewhere a table would only
         # bound the history (and the verify floor) of full-window verifies.
         if w_table is not None and not self.publishes_verify_num:
@@ -792,14 +818,7 @@ class DevicePolicy:
         verify_cap = [verify_num] * (max_bs + 1)
         w_caps = None
         if w_table is not None:
-            batches = [cost_data[m] for m in self.cost_batch_size[1:]]
-            w_caps = w_table_caps(
-                w_table,
-                max_bs,
-                verify_num,
-                [c.cache_length_step for c in batches],
-                [len(c.intervals) for c in batches],
-            )
+            w_caps = w_table_caps(w_table, max_bs, verify_num)
             # A batch no decode graph serves verifies eagerly, at the full
             # window (``graph_batch_sizes``, None: every batch size replays
             # a graph): a cap would only shrink its tree.
@@ -810,11 +829,12 @@ class DevicePolicy:
             verify_cap = [max(row) for row in w_caps]
             if all(min(row) == max(row) for row in w_caps):
                 w_caps = None
-        self.w_table_intervals = len(w_caps[0]) if w_caps else 0
+        self.w_table_buckets = len(w_caps[0]) if w_caps else 0
+        self.w_table_step = w_table.step if w_caps else 1
         # Whether some batch size is capped at some context: each round then
         # sets its own verify cap (``_set_round_verify_cap``) before
         # ``select_verify``.
-        self._caps_vary = self.w_table_intervals > 0 or any(
+        self._caps_vary = self.w_table_buckets > 0 or any(
             cap < verify_num for cap in verify_cap[1:]
         )
         # Each live batch size's verify width cap (index 0..max_bs).
@@ -845,6 +865,15 @@ class DevicePolicy:
         self._w_table = torch.tensor(
             w_caps or [[verify_num]], dtype=torch.int32, device=device
         )
+        # The round's context bucket of the verify width table (begin_round).
+        self._w_bucket = torch.zeros((1,), dtype=torch.int32, device=device)
+        if self.w_table_buckets > 0:
+            # Compiled and loaded here: begin_round's first launch may be
+            # inside a graph capture. No live request: bucket 0.
+            self._set_round_w_bucket(
+                torch.zeros((1,), dtype=torch.int32, device=device),
+                torch.zeros((1,), dtype=torch.int64, device=device),
+            )
         # Drafting sizes its work to the history's widest verify: a capped
         # batch size starts with its cap's.
         if self._hist.numel():
@@ -947,6 +976,23 @@ class DevicePolicy:
             _CHAIN_VERIFY_NUM,
             self.verify_num_limit,
             _MIN_VERIFY_COUNT,
+        )
+        if self.w_table_buckets > 0:
+            self._set_round_w_bucket(live_rows, frontier)
+
+    def _set_round_w_bucket(
+        self, live_rows: torch.Tensor, frontier: torch.Tensor
+    ) -> None:
+        """Stores the round's context bucket of the verify width table: its
+        mean cached length // the table's step."""
+        _round_w_bucket_kernel[(1,)](
+            live_rows,
+            frontier,
+            frontier.stride(0),
+            self._w_bucket,
+            self.w_table_step,
+            self.w_table_buckets,
+            BLOCK=1024,
         )
 
     def deltas_depth(self, depth: int) -> bool:
@@ -1059,9 +1105,9 @@ class DevicePolicy:
             self._verify_cap,
             self._cap_batch_size,
             self._w_table,
-            self.w_table_intervals,
+            self.w_table_buckets,
+            self._w_bucket,
             BATCH_SIZE=_BATCH_SIZE,
-            INTERVAL=_INTERVAL,
             VERIFY_CAP=_VERIFY_CAP,
         )
 

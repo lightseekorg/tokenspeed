@@ -109,16 +109,18 @@ def test_w_table_reads_the_nearest_lower_batch_and_last_bucket() -> None:
     assert table.cap(20, 5000, 12) == 12
 
 
-def test_w_table_caps_per_cost_interval() -> None:
-    table = parse_w_table('{"step": 1024, "caps": {"2": [4, 8, 16]}}')
-    # Cost intervals of 512 tokens: interval 0 holds [0, 1024), i [(i+1)512,
-    # (i+2)512): middles 512, 1280, 1792, 2304, 2816 -> buckets 0, 1, 1, 2, 2.
-    caps = w_table_caps(table, 3, 16, [512, 512, 512], [5, 5, 5])
-    assert caps == [[16] * 5, [16] * 5, [4, 8, 8, 16, 16], [4, 8, 8, 16, 16]]
-    # Batch size bs reads cost_*[bs - 1]; with fewer intervals it repeats its
-    # last (begin_round clamps): step 256 middles 256, 640 -> buckets 0, 0.
-    caps = w_table_caps(table, 2, 16, [512, 256], [5, 2])
-    assert caps[1] == [16] * 5 and caps[2] == [4] * 5
+def test_w_table_caps_per_context_bucket() -> None:
+    """The device entries are WTable.cap's at each bucket's start: per live
+    batch size (row 0: none) and bucket, a shorter row repeating its last."""
+    table = parse_w_table('{"step": 64, "caps": {"2": [4, 8, 16], "3": [8]}}')
+    caps = w_table_caps(table, 4, 16)
+    assert caps == [[16] * 3, [16] * 3, [4, 8, 16], [8] * 3, [8] * 3]
+    for bs in range(1, 5):
+        for cached_len in (0, 32, 63, 64, 127, 128, 10_000):
+            bucket = min(cached_len // table.step, 2)
+            assert caps[bs][bucket] == table.cap(bs, cached_len, 16)
+    # Never past the verify window.
+    assert w_table_caps(table, 2, 8)[2] == [4, 8, 8]
 
 
 def test_measured_target_runs_its_table() -> None:

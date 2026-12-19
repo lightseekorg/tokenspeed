@@ -199,38 +199,18 @@ def parse_w_table(spec: str) -> WTable | None:
     return WTable.from_json(data)
 
 
-def _interval_middle(interval: int, step: int) -> int:
-    """A cost interval's middle cached length: begin_round's interval of a
-    mean cached length ``L`` is ``clamp(L // step - 1, 0, n - 1)``, so
-    interval 0 holds ``[0, 2 step)`` and interval ``i`` ``[(i + 1) step,
-    (i + 2) step)``."""
-    return step if interval == 0 else (2 * interval + 3) * step // 2
-
-
-def w_table_caps(
-    table: WTable,
-    max_bs: int,
-    verify_num: int,
-    cost_steps: list[int],
-    cost_intervals: list[int],
-) -> list[list[int]]:
-    """``table``'s caps per live batch size 0..max_bs and cost context
-    interval, which the policy resolves a round's context to (its columns:
-    the most intervals any batch size's cost data has). Batch size ``bs``
-    reads its cost data's (``cache_length_step`` ``cost_steps[bs - 1]``,
-    ``cost_intervals[bs - 1]`` intervals) interval at its middle; the
-    intervals past its cost data repeat its last (begin_round clamps), so a
-    table resolves contexts as far as the cost data measured."""
-    num_intervals = max(cost_intervals)
-    caps = [[verify_num] * num_intervals]
+def w_table_caps(table: WTable, max_bs: int, verify_num: int) -> list[list[int]]:
+    """``table``'s caps (:meth:`WTable.cap`) per live batch size 0..max_bs
+    (0: none) and context bucket ``b`` (mean cached lengths ``[b step, (b +
+    1) step)``; the columns: the most buckets a row has, the last also
+    every longer context). The policy reads a round's (batch size, mean
+    cached length // step) entry."""
+    num_buckets = max(len(widths) for _, widths in table.rows)
+    caps = [[verify_num] * num_buckets]
     for bs in range(1, max_bs + 1):
-        row = []
-        for interval in range(num_intervals):
-            i = min(interval, cost_intervals[bs - 1] - 1)
-            row.append(
-                table.cap(bs, _interval_middle(i, cost_steps[bs - 1]), verify_num)
-            )
-        caps.append(row)
+        caps.append(
+            [table.cap(bs, b * table.step, verify_num) for b in range(num_buckets)]
+        )
     return caps
 
 

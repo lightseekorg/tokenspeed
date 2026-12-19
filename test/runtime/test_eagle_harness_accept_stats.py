@@ -22,6 +22,7 @@
 
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch  # noqa: E402
@@ -29,8 +30,20 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.execution.drafter.eagle_harness import (  # noqa: E402
+    accept_stats,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (  # noqa: E402
     AcceptStats,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (  # noqa: E402
+    BatchCost,
+    IntervalCost,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.offline_w import (  # noqa: E402
+    MIN_ROUNDS,
+    build_w_table,
+    parse_accept_logs,
 )
 
 
@@ -81,6 +94,40 @@ def test_skips_unclean_rounds():
     # A flat round counts, but not in the curve.
     stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
     assert stats.summary() == "bs4 w4 0r flat 1"
+
+
+def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
+    # One request's tree rounds rank flat (the policy's tiny batch): its
+    # flattened scores are its own, so the curve counts them, and the
+    # offline build makes the batch size's row from the logged curve.
+    clock = iter(0.02 * i for i in range(MIN_ROUNDS + 1))
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
+    stats = _stats()
+    ranked = torch.arange(1, 9, dtype=torch.float32)
+    for _ in range(MIN_ROUNDS):
+        stats.open_round(1, extends=False)
+        stats.verify_width(8)
+        stats.path[0] = torch.tensor([0, 2, 5, -1, -1, -1, -1, -1], dtype=torch.int32)
+        stats.accepted(1, 0, ranked, torch.ones(1, dtype=torch.int32))
+    stats.open_round(1, extends=False)
+    text = stats.summary()
+    assert text == (
+        f"bs1 w8 {MIN_ROUNDS}r 20.00ms {MIN_ROUNDS}q "
+        "[1:1.000/1.000 2:1.000/2.000 4:2.000/4.000 8:3.000/8.000]"
+    )
+    log = tmp_path / "acc_c1.log"
+    log.write_text(f"x EAGLE-Harness accept curves: {text}\n")
+    accept = parse_accept_logs([str(log)])
+    assert accept[1][8]["al"] == {1: 1.0, 2: 1.0, 4: 2.0, 8: 3.0}
+    target = IntervalCost(value=[9000.0, 9000.0], ratio=[1.0, 1.0], index=[0, 7])
+    draft = IntervalCost(value=[100.0], ratio=[1.0], index=[0])
+    cost = BatchCost(
+        intervals=[(target, draft)], cache_length_step=1024, model_ratio=[90.0]
+    )
+    table, _ = build_w_table({1: cost}, accept, verify_num=8, full_window=())
+    assert table.rows == ((1, (8, 8)),)
 
 
 def test_curve_reaches_a_window_of_32():

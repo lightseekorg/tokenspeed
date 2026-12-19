@@ -1453,8 +1453,13 @@ def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
     drafter = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE).drafter
     drafter.draft_model_runner.mapping = Mapping(rank=0, world_size=2, attn_dp_size=2)
     explicit = source.startswith("env")
-    if source == "env_device_chained":
-        drafter._device_chain_available = True
+    # Device chaining (CUDA's default) only where the case asks for it, in
+    # the drafter's table resolution and the policy alike.
+    chained = source == "env_device_chained"
+    drafter._device_chain_available = chained
+    monkeypatch.setattr(
+        device_policy_module, "eagle_harness_device_chain_available", lambda: chained
+    )
     assert drafter._verify_full_only()
     spec = '{"step": 1024, "caps": {"2": [4]}}'
     table = parse_w_table(spec)

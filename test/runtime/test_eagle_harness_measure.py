@@ -44,6 +44,13 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     robust_mean,
     save_records,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    DEFAULT_SPECULATIVE_CAPTURE_SIZE,
+    graph_batch_sizes,
+    keep_full_window,
+    read_full_window,
+    write_full_window,
+)
 
 register_cuda_ci(est_time=2, suite="runtime-1gpu")
 
@@ -173,6 +180,7 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
         CostMeasurement(
             run_dir=str(tmp_path), tree_depth=13, tp_group=None, file_group=None,
             rank=rank, eos_token=7, device=torch.device("cuda"),
+            verify_full_window=lambda batch_size: batch_size > 2,
         )  # fmt: skip
         for rank in (0, 1)
     ]
@@ -209,6 +217,25 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
         for category in ("model_slm", "model_llm")
     }
     assert counts == {"model_slm": MEASURED_ROUNDS, "model_llm": MEASURED_ROUNDS}
+    # With the engine's full-window record of the batch (3 requests).
+    assert read_full_window(test_dir) is True
+
+
+def test_measure_run_keeps_the_engines_full_window_record_with_the_cost(
+    tmp_path,
+) -> None:
+    """measure_run copies the engine's record of a batch (test/bs_<n>) to its
+    cost (cost/bs_<n>), where offline_w reads it; a batch the engine kept no
+    record for fails rather than guessing."""
+    test_dir = str(tmp_path / "test" / "bs_16")
+    cost_dir = str(tmp_path / "cost" / "bs_16")
+    with pytest.raises(RuntimeError, match="no full-window record"):
+        keep_full_window(test_dir, cost_dir)
+    assert read_full_window(cost_dir) is None
+    for full_window in (True, False):
+        write_full_window(test_dir, full_window)
+        assert keep_full_window(test_dir, cost_dir) is full_window
+        assert read_full_window(cost_dir) is full_window
 
 
 @pytest.mark.parametrize(
@@ -273,21 +300,55 @@ def test_attention_samples_cover_the_context_grid(
         assert all(r.time_intervals > 0 and r.measure_count == 2 for r in records)
 
 
-def test_an_eager_batch_measures_full_window_verifies(monkeypatch) -> None:
+def test_an_eager_batch_measures_full_window_verifies() -> None:
     from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
 
-    monkeypatch.setattr(
-        measure_run, "eagle_harness_device_chain_available", lambda: False
-    )
-    args = SimpleNamespace(compute_intensity="high_intensity", num_draft_tokens=32)
+    args = SimpleNamespace(num_draft_tokens=32)
     widths = [1, 4, 8, 16, 32]
     graphed = {4: [1, 4], 8: [8], 16: [16], 32: [32]}
-    # The engine keeps speculative serving's default capture size of 80.
-    assert measure_run.DEFAULT_SPECULATIVE_CAPTURE_SIZE == 80
-    assert measure_run.measured_verify_rows(args, 16, widths) == graphed
-    assert measure_run.measured_verify_rows(args, 80, widths) == graphed
-    # Past the CUDA graph sizes every width verifies the full window.
-    assert measure_run.measured_verify_rows(args, 96, widths) == {32: widths}
+    rows = measure_run.measured_verify_rows(args, 16, widths, full_window=False)
+    assert rows == graphed
+    # The engine verified the batch at the full window (eagerly, past its
+    # CUDA graph sizes): so does every width's timing.
+    rows = measure_run.measured_verify_rows(args, 16, widths, full_window=True)
+    assert rows == {32: widths}
+
+
+@pytest.mark.parametrize(
+    ("gpu_memory_mib", "capture_size"),
+    [(192_000, DEFAULT_SPECULATIVE_CAPTURE_SIZE), (16_000, 8)],
+)
+def test_speculative_serving_graphs_batches_up_to_its_capture_size(
+    monkeypatch, gpu_memory_mib: int, capture_size: int
+) -> None:
+    """The capture size the engine's full-window record follows: speculative
+    serving's default (offline_w's for cost data without the record) on GPUs
+    of 25 GB or more, 8 on a smaller one with fewer than four ranks, whose
+    batches above 8 verify the full window eagerly."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+        decode_graph_floors,
+    )
+    from tokenspeed.runtime.utils import server_args as server_args_module
+
+    for name in ("get_amdgpu_memory_capacity", "get_nvgpu_memory_capacity"):
+        monkeypatch.setattr(server_args_module, name, lambda: gpu_memory_mib)
+    server_args = server_args_module.ServerArgs(
+        model="test/model",
+        speculative_algorithm="EAGLE4",
+        speculative_eagle_topk=4,
+        speculative_num_steps=12,
+        speculative_num_draft_tokens=16,
+        speculative_exec_mode=0,
+        speculative_data_path="/cost/data",
+        sampling_backend="triton",
+        max_num_seqs=32,
+    )
+    assert server_args.max_cudagraph_capture_size == capture_size
+    graphed = graph_batch_sizes(
+        decode_graph_floors(server_args), server_args.enforce_eager
+    )
+    assert max(graphed) == min(capture_size, 32)
+    assert (16 in graphed) is (capture_size >= 16)
 
 
 if __name__ == "__main__":

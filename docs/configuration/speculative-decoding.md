@@ -145,9 +145,11 @@ run on the draft-tree path and share its requirements, with these limits:
   others), and within the serving modes' row limit below. The cost data
   should cover the served batch sizes
   (`measure_run --max-bs`): a larger batch uses the largest measured one's
-  costs. Speculative serving runs batches above 80 eagerly unless
-  `--max-cudagraph-capture-size` is raised; `measure_run` keeps the default,
-  so its costs above 80 are eager ones.
+  costs. Speculative serving runs batches past
+  `--max-cudagraph-capture-size` (80 by default; 8 on GPUs under 25 GB
+  with fewer than 4 ranks) eagerly; `measure_run`'s engine keeps the default and records, with each
+  batch size's costs, whether it verified that batch eagerly at the full
+  window.
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
@@ -222,9 +224,11 @@ run directory that serving reads (`--speculative-data-path RUN`):
    `--speculative-num-draft-tokens`). It scores each width by the
    accepted tokens per round millisecond (the logged acceptance curves and
    round times, with measure_run's costs for widths and contexts the logs
-   miss) and prints the table. Batches above 80, which serving and
-   `measure_run` run eagerly at their default capture size, verify the full
-   window, so their rows cap nothing:
+   miss) and prints the table. Batch sizes the cost data records as
+   verifying the full window (those `measure_run`'s engine ran eagerly, past
+   its capture size) cap nothing; `--max-graph-bs N` treats the batches
+   above `N` so too, for a server with another
+   `--max-cudagraph-capture-size`:
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \

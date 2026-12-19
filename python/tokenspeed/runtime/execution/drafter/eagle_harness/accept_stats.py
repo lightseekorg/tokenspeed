@@ -27,9 +27,10 @@ its ancestors), so the accepted path of a round verified at width ``W``
 also gives the accepted length the round would have had at every narrower
 width ``w``: the path's nodes in the first ``w`` slots. Per cost data batch
 size and verify width this books, over the requests of clean rounds (same
-batch as the round that drafted the tree, no prefill), the actual accepted
-length at each width ``w <= W`` next to the policy's prediction (its ranked
-scores' prefix sums, which size the verify), and the rounds' host time.
+batch as the round that drafted the tree, no prefill; not ranked flat across
+requests, unless there is only one), the actual accepted length at each
+width ``w <= W`` next to the policy's prediction (its ranked scores' prefix
+sums, which size the verify), and the rounds' host time.
 """
 
 from __future__ import annotations
@@ -114,7 +115,10 @@ class AcceptStats:
         """Book the verified round of ``bs`` requests whose accepted paths
         :attr:`path` holds (flat indices, -1 past the path), before the next
         round opens: ``ranked`` the policy's published prefix sums of the
-        tree's ranked scores, ``flat`` its flat flag."""
+        tree's ranked scores, ``flat`` its flat flag. A flat round's scores
+        rank the flattened batch, not each request's nodes: it is only
+        counted, unless it has one request, whose flattened scores are its
+        own."""
         width = self._verify_width
         if num_extends > 0 or width is None or self._tree_bs != bs or bs <= 0:
             return
@@ -129,7 +133,7 @@ class AcceptStats:
         slots = torch.where(valid, path % n, n)
         # Accepted length at width w: the path's slots below w (root included).
         actual = (slots[:, :, None] < self._widths[None, None, :]).sum(dim=(0, 1))
-        keep = (flat.reshape(()) == 0).to(torch.float64)
+        keep = ((flat.reshape(()) == 0) | (bs == 1)).to(torch.float64)
         sums[0].add_(actual.to(torch.float64) * keep)
         sums[1].add_(ranked[:n].to(torch.float64) * (bs * keep))
         sums[2, 0].add_(bs * keep)

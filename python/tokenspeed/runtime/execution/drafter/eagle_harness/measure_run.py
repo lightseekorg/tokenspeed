@@ -31,9 +31,12 @@ serves that many identical greedy requests on an exec-mode-2 engine (whose
 rounds record the draft and verify stage samples, see :mod:`measurement`),
 then times one attention layer of the target's verify and of the draft's
 lanes over the context range with the kernels serving runs
-(:func:`attention_samples`), and processes everything into
-``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`). A batch whose averages do not
-converge is measured again (three retries).
+(:func:`attention_samples`), at the rows the engine's verifies forwarded
+(its full-window record: chains, rounds chained on the device and batches
+no decode graph serves verify the full window), and processes everything
+into ``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`), keeping the record
+there for ``offline_w``. A batch whose averages do not converge is measured
+again (three retries).
 
 Serving reads the run directory as its ``--speculative-data-path``, with the
 same draft shape, TP size, attention backends, KV-cache dtype and state dtype.
@@ -57,9 +60,6 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_query_dtype,
     tree_window_attention,
 )
-from tokenspeed_kernel.ops.sampling.eagle_harness import (
-    eagle_harness_device_chain_available,
-)
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     check_chain_measure_shape,
@@ -75,10 +75,12 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     save_records,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
-    DEFAULT_SPECULATIVE_CAPTURE_SIZE,
     draft_widths,
-    verify_graph_width,
     verify_widths,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    keep_full_window,
+    verify_graph_width,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
     canonicalize_stride,
@@ -337,21 +339,18 @@ def _full_attention_layers(config) -> int:
     return sum(t == "full_attention" for t in types)
 
 
-def measured_verify_rows(args, batch_size: int, verifies) -> dict[int, list[int]]:
+def measured_verify_rows(
+    args, batch_size: int, verifies, *, full_window: bool
+) -> dict[int, list[int]]:
     """The rows per request each verify width forwards (the narrowest verify
-    graph holding it) -> those widths. A batch past the engine's CUDA graph
-    sizes (:data:`DEFAULT_SPECULATIVE_CAPTURE_SIZE`, the server default the
-    engine keeps) runs eagerly, at the full window, as chains and
-    device-chained rounds do."""
-    full_only = (
-        args.compute_intensity == "chain_intensity"
-        or eagle_harness_device_chain_available()
-        or batch_size > DEFAULT_SPECULATIVE_CAPTURE_SIZE
-    )
+    graph holding it) -> those widths; the full window for every width when
+    the engine verified the batch so (``full_window``, its record: chains,
+    rounds chained on the device, and batches no decode graph serves, such
+    as those past ``--max-cudagraph-capture-size``, which run eagerly)."""
     verify_rows: dict[int, list[int]] = {}
     for w in verifies:
         rows = verify_graph_width(
-            batch_size, w, args.num_draft_tokens, full_only=full_only
+            batch_size, w, args.num_draft_tokens, full_only=full_window
         )
         verify_rows.setdefault(rows, []).append(w)
     return verify_rows
@@ -389,7 +388,11 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
-    verify_rows = measured_verify_rows(args, batch_size, verifies)
+    # Kept with the cost: offline_w costs the batch's verifies the same way.
+    full_window = keep_full_window(test, cost)
+    verify_rows = measured_verify_rows(
+        args, batch_size, verifies, full_window=full_window
+    )
     timings = [
         ("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)
         for rows, widths in sorted(verify_rows.items())
