@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import errno
 import logging
 import mmap
 import os
@@ -38,6 +39,13 @@ HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
 
 _MPOL_BIND = 2
+_MADV_COLLAPSE = 25
+# MADV_COLLAPSE fails with EAGAIN or ENOMEM while no free huge page can be
+# made; the reclaim it starts can free one for a later attempt.
+_COLLAPSE_ATTEMPTS = 10
+_COLLAPSE_RETRY_SECONDS = 1.0
+# x86-64's PMD page, the transparent huge page the launcher's glibc tunable maps.
+_HUGE_PAGE_BYTES = 2 << 20
 # Node mask width passed to the memory-policy calls; covers any host's node ids.
 _NODE_MASK_BITS = 1024
 
@@ -297,6 +305,105 @@ def host_register_enabled() -> bool:
     ]
 
 
+def pinned_pages_movable() -> bool:
+    """Whether the PyTorch pinned allocator's buffers are movable host pages.
+
+    True when the allocator page-locks by registration (the ROCm launcher's
+    default, ``ROCM_HOST_REGISTRATION_DEFAULT`` in
+    ``tokenspeed.runtime.utils.launcher``) on a platform whose registered
+    pages the kernel can still migrate.
+    """
+    import torch
+    from tokenspeed_kernel.platform import current_platform
+
+    if (
+        not current_platform().registered_host_pages_movable
+        or torch.cuda.get_allocator_backend() != "native"
+    ):
+        return False
+    settings = torch.cuda.memory._snapshot()["allocator_settings"]
+    return bool(
+        settings.get(
+            "pinned_use_cuda_host_register",
+            settings.get("pinned_use_hip_host_register", False),
+        )
+    )
+
+
+def _mapping_huge_page_bytes(address: int) -> tuple[int, int]:
+    """``(size, AnonHugePages)`` in bytes of the mapping that holds ``address``."""
+    inside, size, huge = False, 0, 0
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            field = line.split()
+            if "-" in field[0] and not field[0].endswith(":"):
+                low, high = (int(bound, 16) for bound in field[0].split("-"))
+                if inside:
+                    break
+                inside, size = low <= address < high, high - low
+            elif inside and field[0] == "AnonHugePages:":
+                huge = int(field[1]) << 10
+    return size, huge
+
+
+def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
+    """Back the 2 MiB-aligned interior of a movable pinned ``buffer`` with
+    transparent huge pages before it serves.
+
+    Compaction migrates movable 4 KiB pages but not huge pages, and each
+    migration of a registered page suspends the rank's GPU queues while the
+    driver revalidates the whole registration: seconds for a large Host
+    cache. The launcher already has glibc map such buffers with huge pages;
+    the pages faulted while the host had no free huge page stay 4 KiB, and
+    ``MADV_COLLAPSE`` (Linux 6.1+) replaces them now. It fails while no free
+    huge page can be made, which the reclaim it starts can change, so it is
+    retried a few times a second apart; a few hundred MiB left in 4 KiB pages
+    still cost their rank a multi-second stall each time compaction moves one.
+
+    Args:
+        buffer: A pinned CPU tensor from the PyTorch allocator, whose pages
+            ``pinned_pages_movable`` says are movable.
+        purpose: Names the buffer in the log.
+
+    Raises:
+        OSError: ``MADV_COLLAPSE`` failed for a reason other than finding no
+            free huge page (``EAGAIN``, ``ENOMEM``), which is logged instead
+            with the coverage reached.
+    """
+    import time
+
+    start = buffer.data_ptr()
+    stop = start + buffer.numel() * buffer.element_size()
+    begin = -(-start // _HUGE_PAGE_BYTES) * _HUGE_PAGE_BYTES
+    end = stop // _HUGE_PAGE_BYTES * _HUGE_PAGE_BYTES
+    if end <= begin:
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    began = time.monotonic()
+    for attempt in range(1, _COLLAPSE_ATTEMPTS + 1):
+        failed = libc.madvise(
+            ctypes.c_void_p(begin), ctypes.c_size_t(end - begin), _MADV_COLLAPSE
+        )
+        error = ctypes.get_errno() if failed else 0
+        if error not in (errno.EAGAIN, errno.ENOMEM) or attempt == _COLLAPSE_ATTEMPTS:
+            break
+        time.sleep(_COLLAPSE_RETRY_SECONDS)
+    size, huge = _mapping_huge_page_bytes(start)
+    coverage = (
+        f"{huge / (1 << 30):.1f} of {size / (1 << 30):.1f} GiB in huge pages "
+        f"after {attempt} MADV_COLLAPSE calls in {time.monotonic() - began:.1f} s"
+    )
+    if error in (errno.EAGAIN, errno.ENOMEM):
+        logger.warning(
+            f"{purpose}: {coverage}; MADV_COLLAPSE found no free huge page for the "
+            f"rest ({os.strerror(error)}), whose migrations will stall this rank"
+        )
+    elif error:
+        raise OSError(error, f"MADV_COLLAPSE of {purpose} failed: {os.strerror(error)}")
+    else:
+        logger.info(f"{purpose}: {coverage}")
+
+
 class HostCacheSleep:
     """Registered pools owned by one rank, released after its scheduler clears."""
 
@@ -377,6 +484,10 @@ def allocate_host_buffer(
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
+        if pinned_pages_movable():
+            collapse_to_huge_pages(
+                backing, purpose=f"{nbytes / 1e9:.2f} GB pinned Host buffer"
+            )
     if not align:
         return backing
     offset = (-backing.data_ptr()) % HOST_BUFFER_ALIGNMENT_BYTES

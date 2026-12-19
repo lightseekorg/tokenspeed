@@ -35,7 +35,9 @@ import pytest
 import torch
 
 from tokenspeed.runtime.cache.host_allocation import (
+    _mapping_huge_page_bytes,
     allocate_host_buffer,
+    collapse_to_huge_pages,
     host_register_enabled,
 )
 from tokenspeed.runtime.cache.transfer.lanes import (
@@ -191,6 +193,91 @@ def test_host_buffer_keeps_allocator_policy():
     torch.cuda.synchronize()
     if native:
         assert torch.cuda.memory._snapshot()["allocator_settings"] == before
+
+
+def _thp_never() -> bool:
+    try:
+        return (
+            "[never]" in Path("/sys/kernel/mm/transparent_hugepage/enabled").read_text()
+        )
+    except OSError:
+        return True
+
+
+def _kernel_has_madv_collapse() -> bool:
+    major, minor = (int(part) for part in os.uname().release.split(".")[:2])
+    return (major, minor) >= (6, 1)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or _thp_never() or not _kernel_has_madv_collapse(),
+    reason="requires Linux 6.1+ transparent huge pages",
+)
+def test_collapse_backs_the_aligned_interior_with_huge_pages():
+    # A 4 KiB-page buffer, as glibc leaves the pages it faulted while the host
+    # had no free huge page; collapsing it leaves no movable 4 KiB page inside.
+    mapping = mmap.mmap(-1, 16 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    buffer = torch.frombuffer(mapping, dtype=torch.uint8)[12345:]
+    buffer.fill_(3)
+    collapse_to_huge_pages(buffer, purpose="test buffer")
+    start = buffer.data_ptr()
+    interior = (start + buffer.numel()) // (2 << 20) * (2 << 20) - (
+        -(-start // (2 << 20)) * (2 << 20)
+    )
+    size, huge = _mapping_huge_page_bytes(start)
+    assert size == 16 << 20 and huge >= interior > 0
+    assert torch.all(buffer == 3).item()
+    del buffer
+    mapping.close()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is None
+    or _thp_never()
+    or not _kernel_has_madv_collapse(),
+    reason="requires ROCm and Linux 6.1+ transparent huge pages",
+)
+def test_registered_rocm_host_buffer_is_backed_by_huge_pages():
+    # Under the ROCm launcher default (registration, glibc huge pages) a Host
+    # buffer's pages are movable, and allocation leaves them all huge pages,
+    # which compaction does not migrate.
+    code = """
+import json, torch
+from tokenspeed.runtime.cache.host_allocation import (
+    _mapping_huge_page_bytes, allocate_host_buffer, pinned_pages_movable,
+)
+torch.cuda.init()
+buffer = allocate_host_buffer(
+    (256 << 20) + 4096, register_chunk_bytes=0, serialize=False, align=False, numa_node=None
+)
+start = buffer.data_ptr()
+interior = (start + buffer.numel()) // (2 << 20) * (2 << 20) - -(-start // (2 << 20)) * (2 << 20)
+size, huge = _mapping_huge_page_bytes(start)
+buffer.fill_(5)
+ok = torch.all(buffer.to("cuda", non_blocking=True) == 5).item()
+print(json.dumps({"movable": pinned_pages_movable(), "huge": huge, "interior": interior, "ok": ok}))
+"""
+    env = dict(
+        os.environ,
+        GLIBC_TUNABLES="glibc.malloc.hugetlb=1",
+        PYTORCH_HIP_ALLOC_CONF=(
+            "pinned_use_hip_host_register:True,pinned_num_register_threads:64"
+        ),
+    )
+    for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        env.pop(key, None)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report["movable"] and report["ok"]
+    assert report["huge"] >= report["interior"] > 0
 
 
 def test_l2_alignment_padding_fits_the_pinned_reservation():

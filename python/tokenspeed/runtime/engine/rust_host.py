@@ -51,7 +51,6 @@ from __future__ import annotations
 import faulthandler
 import functools
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -64,7 +63,6 @@ from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
-from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -201,6 +199,7 @@ from tokenspeed.runtime.utils.jit_compile_check import (
     install_jit_compile_check,
     mark_jit_compile_serving,
 )
+from tokenspeed.runtime.utils.launcher import THP_SYSFS_ROOT, pmd_thp_policy
 from tokenspeed.runtime.utils.network import (
     get_ip,
     get_local_ip_by_remote,
@@ -402,33 +401,17 @@ class HostProcess:
             self._popen.kill()
 
 
-_THP_ROOT = Path("/sys/kernel/mm/transparent_hugepage")
-
-
-def _thp_policy(path: Path) -> str:
-    """Return the active, bracketed THP policy from a Linux sysfs policy file."""
-    # Example sysfs content: "always [madvise] never".
-    (mode,) = re.findall(r"\[(\w+)\]", path.read_text())
-    return mode
+_THP_ROOT = THP_SYSFS_ROOT
 
 
 def _large_thp_enabled() -> bool:
     """Whether Linux allows anonymous PMD-sized THP of at least 512 MiB."""
     try:
-        pmd_bytes = int((_THP_ROOT / "hpage_pmd_size").read_text())
-        if pmd_bytes < (512 << 20):
-            return False
-        per_size = _THP_ROOT / f"hugepages-{pmd_bytes // 1024}kB" / "enabled"
-        try:
-            policy = _thp_policy(per_size)
-        except FileNotFoundError:  # Older kernels have only the global policy.
-            policy = "inherit"
-        if policy == "inherit":
-            policy = _thp_policy(_THP_ROOT / "enabled")
-        return policy in ("always", "madvise")
+        pmd_bytes, policy = pmd_thp_policy(_THP_ROOT)
     except (OSError, ValueError):
         # Leave the allocator alone when sysfs is unavailable or unrecognized.
         return False
+    return pmd_bytes >= (512 << 20) and policy in ("always", "madvise")
 
 
 def start_rust_host(
