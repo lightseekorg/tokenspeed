@@ -273,7 +273,7 @@ class TestEagleHarnessConfig:
 
     def test_tree_verify_window_default(self, tmp_path):
         """An EAGLE-Harness tree without --speculative-num-draft-tokens
-        verifies up to 32, limited by its tree and its cost data; an explicit
+        verifies up to 16, limited by its tree and its cost data; an explicit
         window always wins."""
         harness = {
             "speculative_exec_mode": 0,
@@ -286,13 +286,13 @@ class TestEagleHarnessConfig:
                 "EAGLE4", topk, steps, nodes, **{**harness, **overrides}
             )
 
-        assert DEFAULT_TREE_VERIFY_WINDOW == 32
+        assert DEFAULT_TREE_VERIFY_WINDOW == 16
         # No cost data yet (or unreadable): the default.
         assert cost_data_verify_width(str(tmp_path)) is None
-        assert tree().speculative_num_draft_tokens == 32
+        assert tree().speculative_num_draft_tokens == 16
         # The user's window wins, narrower or wider.
-        assert tree(nodes=16).speculative_num_draft_tokens == 16
-        assert tree(nodes=48).speculative_num_draft_tokens == 48
+        assert tree(nodes=8).speculative_num_draft_tokens == 8
+        assert tree(nodes=32).speculative_num_draft_tokens == 32
         # A tree of fewer nodes: 1 + 2 + (2 - 1) * 2 * 2 = 7.
         assert tree(topk=2, steps=2).speculative_num_draft_tokens == 7
 
@@ -304,15 +304,17 @@ class TestEagleHarnessConfig:
                     json.dumps({"index": [w - 1 for w in widths]})
                 )
 
-        # Cost data measured to 16 serves window 16; to 32, window 32.
-        cost([1, 4, 8, 16])
-        assert cost_data_verify_width(str(tmp_path)) == 16
+        # Cost data measured to 8 serves window 8; wider cost data, the default.
+        cost([1, 4, 8])
+        assert cost_data_verify_width(str(tmp_path)) == 8
+        assert tree().speculative_num_draft_tokens == 8
+        assert tree(nodes=16).speculative_num_draft_tokens == 16
+        # Exec mode 2 measures into the run directory: not limited by it.
+        assert tree(speculative_exec_mode=2).speculative_num_draft_tokens == 16
+        cost([1, 4, 8, 16, 32])
+        assert cost_data_verify_width(str(tmp_path)) == 32
         assert tree().speculative_num_draft_tokens == 16
         assert tree(nodes=32).speculative_num_draft_tokens == 32
-        # Exec mode 2 measures into the run directory: not limited by it.
-        assert tree(speculative_exec_mode=2).speculative_num_draft_tokens == 32
-        cost([1, 4, 8, 16, 32])
-        assert tree().speculative_num_draft_tokens == 32
         # Other trees still need their node budget.
         with pytest.raises(ValueError, match="node budget"):
             self._resolve_tree("EAGLE3", 4, 5, None)

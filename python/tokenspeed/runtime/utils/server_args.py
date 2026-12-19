@@ -6280,7 +6280,7 @@ class ServerArgs:
             type=int,
             help="The number of tokens sampled from the draft model in Speculative "
             "Decoding (a tree's verify window). Defaults to --speculative-num-steps + 1; "
-            "required for draft trees, except EAGLE-Harness trees (32, limited by the "
+            "required for draft trees, except EAGLE-Harness trees (16, limited by the "
             "tree and its cost data).",
             default=ServerArgs.speculative_num_draft_tokens,
         )

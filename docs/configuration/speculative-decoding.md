@@ -13,7 +13,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | `--speculative-draft-lm-head-quantization {none,fp8_weight_only}` | Qwen3.8, Qwen4 MoE and GLM-5.3-Flash MTP: `fp8_weight_only` makes a copy of the target's 16-bit LM head with E4M3 rows and one FP32 scale per vocabulary row at startup (allocated with the draft's weights, counted before the KV-cache budget; releasing `weights` releases it), and the draft steps project through it (`gemm.mv_fp8_weight`, half the bytes of the BF16 head); the target's verify keeps the BF16 head, so target outputs are unchanged. A draft numerics change: it can change acceptance, refused under `--numerics rl-bitwise` and `--model-update-config`. `none` (default) shares the target's head. |
 | `--speculative-draft-moe-quantization {none,mxfp4}` | Qwen3.8 and Qwen4 MoE MTP: `mxfp4` quantizes the draft layer's BF16 routed experts to MXFP4 while they load, with the target's AMD Quark scheme (E8M0 scales from the group amax rounded to E2M1's mantissa, round-half-even codes; a serialized Quark expert re-quantizes to the same bits), so the draft runs the target's MXFP4 MoE kernels; the draft's other modules stay BF16. A draft numerics change, refused under `--numerics rl-bitwise`, `--model-update-config`, and `--decode-monokernel`. `none` (default) keeps them BF16. |
 | `--speculative-num-steps` | Number of draft model steps. Defaults to `3`. |
-| `--speculative-num-draft-tokens` | Number of draft tokens. Defaults to `--speculative-num-steps + 1`; required for draft trees, except EAGLE-Harness trees, which default to a verify window of 32 (fewer when the tree drafts fewer nodes or its cost data measured narrower widths). |
+| `--speculative-num-draft-tokens` | Number of draft tokens. Defaults to `--speculative-num-steps + 1`; required for draft trees, except EAGLE-Harness trees, which default to a verify window of 16 (fewer when the tree drafts fewer nodes or its cost data measured narrower widths). |
 | `--synthetic-acceptance-length` | Benchmark-only mean emitted tokens per speculative verification, including the guaranteed target token. Unset disables it. |
 | `--speculative-eagle-topk` | Children each draft node expands to per step. Defaults to `1` (a chain); above 1 the draft is a tree. |
 | `--numerics` | With `DFLASH`, `rl-bitwise` automatically selects [batch-invariant draft attention and KV projection](../design/numerics.md#draft-forward-batch-invariance). The default `auto` keeps adaptive attention. Both modes use recorded proposals. |
@@ -190,15 +190,18 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --model TARGET --draft-model DRAFT --run-dir RUN --tp-size 1 \
        --attention-backend mha --kv-cache-dtype auto \
        --compute-intensity high_intensity --topk 4 --num-steps 12 \
-       --num-draft-tokens 32 --max-bs 256 --context-stop 16384 \
+       --num-draft-tokens 16 --max-bs 128 --context-stop 16384 \
        --mamba-ssm-dtype float32
    ```
 
-   `--num-draft-tokens` is the widest verify the cost data serves: 32, the
-   trees' default window. (On MI355X at window 32, 128 requests and more run
-   out of memory at 16k context: measure 128 in a second run with
-   `--start-bs 128 --max-bs 128 --gpu-memory-utilization 0.75`, and 192 and
-   256 in a third with `--start-bs 192 --context-stop 8192`.)
+   `--num-draft-tokens` is the widest verify the cost data serves: 16, the
+   trees' default window; measure 32 to serve
+   `--speculative-num-draft-tokens 32`. On MI355X, 192 and 256 requests run
+   out of memory at 16k context: measure them into the same `RUN` in a second
+   run with
+   `--start-bs 192 --max-bs 256 --context-stop 8192 --gpu-memory-utilization 0.75`.
+   At window 32, 128 requests do too: stop the first run at `--max-bs 96` and
+   measure 128 with `--start-bs 128 --max-bs 128 --gpu-memory-utilization 0.75`.
 
 2. Calibrate the acceptance: serve on `RUN` with the acceptance curves
    logged (`TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1`, which needs the round
@@ -215,7 +218,7 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --speculative-data-path RUN --sampling-backend triton ... > acc_c64.log 2>&1
    ```
 
-3. Build the table into `RUN/w_table_h32.json` (`h<W>` is the verify window,
+3. Build the table into `RUN/w_table_h16.json` (`h<W>` is the verify window,
    `--speculative-num-draft-tokens`). It scores each width by the
    accepted tokens per round millisecond (the logged acceptance curves and
    round times, with measure_run's costs for widths and contexts the logs
@@ -251,11 +254,14 @@ its width-32 caps clamped to 16; a window-16 table on a window-32 server
 verifies at most 16.
 
 The verify window: an EAGLE-Harness tree without
-`--speculative-num-draft-tokens` verifies up to 32 tokens (its table, built
+`--speculative-num-draft-tokens` verifies up to 16 tokens (its table, built
 or shipped, caps it per batch), fewer when the tree drafts fewer nodes
 (`1 + topk + (steps - 1) * topk^2`) or its cost data measured only narrower
-widths (cost data measured with `--num-draft-tokens 16` serves window 16;
+widths (cost data measured with `--num-draft-tokens 8` serves window 8;
 exec mode 2, which measures into the run directory, does not read it).
+Batches past `--max-cudagraph-capture-size` verify the whole window eagerly,
+so a wider window costs most at high concurrency: on MI355X, window 32 runs
+256 requests a third slower than window 16 at the default capture size.
 The server logs the window it picks; an explicit
 `--speculative-num-draft-tokens` always wins. Each node picks its default
 from its own run directory: across nodes, set the window explicitly.
