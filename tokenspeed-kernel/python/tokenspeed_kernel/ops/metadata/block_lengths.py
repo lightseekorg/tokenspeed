@@ -23,8 +23,8 @@
 A block drafter's draft decode gives every query row of a request the same
 cache length: the block end, clamped to the verify width and the context
 limit. The attention backend keeps one row per request and that row repeated
-over the request's ``expansion`` entries; both come from one launch on CUDA
-(and ROCm) devices and from the same tensor ops elsewhere.
+over the request's ``expansion`` entries. Both come from one launch on CUDA,
+ROCm and Ascend and from the same tensor ops elsewhere.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ def _broadcast_block_lengths_kernel(
     CAUSAL: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = rows < batch_size
     lengths = tl.load(lengths_ptr + rows, mask=mask, other=0)
     clamped = tl.minimum(tl.maximum(lengths, low), high).to(rows_ptr.dtype.element_ty)
@@ -104,7 +104,13 @@ def broadcast_block_lengths(
         raise ValueError(f"low {low} exceeds high {high}")
     if batch_size == 0:
         return
-    if not lengths.is_cuda:
+    if not (
+        lengths.is_cuda
+        or (
+            lengths.device.type == "npu"
+            and rows_out.dtype in (torch.int32, torch.int64)
+        )
+    ):
         torch.clamp(lengths, low, high, out=rows_out)
         if causal:
             expansion = entries_out.shape[1]

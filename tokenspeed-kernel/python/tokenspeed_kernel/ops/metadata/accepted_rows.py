@@ -22,9 +22,9 @@
 
 A verify batch packs ``rows_per_request`` rows per request, and a request
 that accepts ``n`` of them continues from its row ``n - 1``. A drafter
-that seeds its next proposals from that row reads it here; on CUDA (and
-ROCm) devices one Triton launch gathers every request's row, other
-devices run the same arithmetic as tensor ops.
+that seeds its next proposals from that row reads it here. CUDA, ROCm and
+Ascend gather every request's row in one Triton launch. Other devices run
+the same arithmetic as tensor ops.
 """
 
 from __future__ import annotations
@@ -49,8 +49,8 @@ def _gather_last_accepted_rows_kernel(
     ROWS_PER_REQUEST: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    request = tl.program_id(0)
-    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    request = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     accepted = tl.load(accept_lengths_ptr + request).to(tl.int64)
     accepted = tl.minimum(tl.maximum(accepted, 0), ROWS_PER_REQUEST)
     row = request * ROWS_PER_REQUEST - 1 + accepted
@@ -123,9 +123,17 @@ def gather_last_accepted_rows(
         raise ValueError(
             f"out must be [{requests}, {rows.shape[1]}] {rows.dtype} with dense columns"
         )
-    if requests == 0 or rows.shape[0] == 0:
+    if requests == 0 or rows.numel() == 0:
         return out
-    if not rows.is_cuda:
+    if not (
+        rows.is_cuda
+        or (
+            rows.device.type == "npu"
+            and rows.device == accept_lengths.device == out.device
+            and rows.dtype
+            in (torch.float16, torch.bfloat16, torch.float32, torch.int32, torch.int64)
+        )
+    ):
         _gather_last_accepted_rows_torch(rows, accept_lengths, rows_per_request, out)
         return out
     width = rows.shape[1]

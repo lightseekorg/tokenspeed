@@ -23,8 +23,8 @@
 A sparse-attention verify scores ``k`` query rows per request. The indexer
 reads each row's request context length, and the sparse decode core reads each
 row's causal KV length: verify row ``t`` sees ``length - (k - 1 - t)`` tokens,
-clamped at zero. On CUDA (and ROCm) devices one Triton launch writes both;
-other devices run the same arithmetic as tensor ops. A KVP indexer reads every
+clamped at zero. CUDA, ROCm and Ascend write both in one Triton launch.
+Other devices run the same arithmetic as tensor ops. A KVP indexer reads every
 row's request and unclamped causal end instead, written in one launch too.
 """
 
@@ -48,7 +48,7 @@ def _expand_k_row_lengths_kernel(
     K: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     live = row < rows
     request = row // K
     context = tl.load(context_lengths_ptr + request, mask=live, other=0)
@@ -59,7 +59,8 @@ def _expand_k_row_lengths_kernel(
     )
     if causal_out_ptr is not None:
         verify = tl.load(verify_lengths_ptr + request, mask=live, other=0).to(tl.int32)
-        causal = tl.maximum(verify + (row - request * K) - (K - 1), 0)
+        step = (row - request * K).to(tl.int32)
+        causal = tl.maximum(verify + step - (K - 1), 0)
         tl.store(causal_out_ptr + row, causal, mask=live)
 
 
@@ -118,7 +119,7 @@ def expand_k_row_lengths(
         raise ValueError("request lengths must be dense")
     if rows == 0:
         return
-    if not context_lengths.is_cuda:
+    if not (context_lengths.is_cuda or context_lengths.device.type == "npu"):
         context_out.view(requests, k).copy_(context_lengths.unsqueeze(1))
         if causal_out is not None:
             steps = torch.arange(k, device=verify_lengths.device, dtype=torch.int32)
@@ -204,7 +205,7 @@ def expand_k_row_requests(
             raise ValueError("expand_k_row_requests needs colocated tensors")
     if rows == 0:
         return
-    if not lengths.is_cuda:
+    if not (lengths.is_cuda or lengths.device.type == "npu"):
         row = torch.arange(rows, device=lengths.device, dtype=torch.int32)
         request = row // k
         requests_out.copy_(request)
