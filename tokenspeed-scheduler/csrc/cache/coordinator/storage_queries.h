@@ -49,6 +49,8 @@ struct StorageReservation {
     std::vector<std::int32_t> logical_blocks;
     std::vector<CacheBlockRef> blocks;
     std::vector<CacheBlockRef> sources;
+    // Host entries omitted from this peer READ. They are not DMA targets.
+    std::vector<CacheBlockRef> warm_host;
     ContentHash tail_prior;
     std::optional<TailPublication> tail;
 };
@@ -60,17 +62,16 @@ struct StorageQuery {
     std::int32_t max_tokens{0};
 };
 
-// The same reservation must fit on every reader rank. Warm pins last through
-// destination allocation, while only the newly allocated bytes follow the lease.
+// The same reservation must fit on every reader rank. The lease covers both the
+// destinations and the unchanged Host entries that complete the boundary.
 struct HostLandingBudget {
     std::int64_t limit;
     std::span<const std::int64_t> block_bytes;
     std::vector<std::int64_t> held;
     std::vector<std::int64_t> requested;
-    std::vector<std::int64_t> destinations;
     bool retry{false};
 
-    bool Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, bool destination);
+    bool Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards);
 };
 
 class StorageQueries {

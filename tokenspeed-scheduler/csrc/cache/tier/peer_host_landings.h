@@ -85,8 +85,8 @@ public:
     std::size_t NumLandings() const { return landings_.size(); }
     // Whether a landing is still in flight.
     bool HasProgressPending() const;
-    // The Host blocks landings hold (in-flight unpublished destinations and
-    // published Ready holds). A cache clear drains or detaches them
+    // Include the warm Host dependencies alongside the in-flight or ready
+    // destinations. A cache clear drains or detaches them
     // (CacheCoordinator::CacheIsClearableAfterStorageDrain).
     std::vector<const CacheBlockRef*> HeldHostBlockRefs() const;
 
@@ -97,6 +97,7 @@ private:
         std::int32_t end_tokens{0};
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> host_blocks;
+        std::vector<CacheBlockRef> warm_host;
         std::vector<std::int64_t> bytes_by_rank;
         std::vector<std::string> prefix_hashes;
         ContentHash tail_prior;
