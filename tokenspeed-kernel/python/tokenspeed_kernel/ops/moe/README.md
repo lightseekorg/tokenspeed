@@ -1515,6 +1515,17 @@ row count stays runtime, with M1 and capacity-8 kernels built together before
 capture. The native tile is a temporary CUDA implementation preserving the
 validated arithmetic; no AOT files or task-specific loader are needed.
 
+## Small-batch SwiGLU routing on NVIDIA
+
+For small SwiGLU MXFP4 calls with precomputed routes and deferred finalization,
+the MXFP8 quantizer generates the routing metadata for eligible inputs.
+It accepts up to 32 contiguous unpadded BF16 rows with group-32 channels.
+FlashInfer still selects the tile with its own autotuner. BF16-only activations,
+calls that need padding and autotuning retain the existing producer.
+After tactic selection, startup looks up the serving tile for each small
+row count and warms the routing kernel even when the startup batch exceeds
+32 rows. This step runs no expert GEMMs and retains no GPU buffers.
+
 ## AMD NVFP4 checkpoint experts
 
 The in-tree `gluon` provider on gfx950 reads canonical concatenated NVFP4

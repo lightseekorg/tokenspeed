@@ -7,6 +7,7 @@ import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.allreduce_fusion import (
     AllReduceFusionPattern,
     AllReduceFusionWorkspace,
+    DeferredExpertRows,
     allreduce_fusion,
     allreduce_fusion_supported,
     create_allreduce_fusion_workspace,
@@ -643,6 +644,7 @@ def allgather_dual_rmsnorm(
 __all__ = [
     "AllReduceFusionPattern",
     "AllReduceFusionWorkspace",
+    "DeferredExpertRows",
     "allreduce_fusion",
     "allreduce_fusion_supported",
     "create_allreduce_fusion_workspace",

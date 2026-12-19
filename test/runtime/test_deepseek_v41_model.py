@@ -278,6 +278,8 @@ class _DenseFFNGate(nn.Module):
 class _DenseFFN(nn.Module):
     """An explicit test double for isolating backbone order from expert kernels."""
 
+    deferred_top_k = None
+
     def __init__(self, config, mapping, quant_config, layer_index, prefix, aux_stream):
         super().__init__()
         self.weight = nn.Parameter(
@@ -406,7 +408,9 @@ class _Backend:
         fp8_out=None,
         prefill_query_rope_cache=None,
         query_rope_cache=None,
+        grouped_decode=None,
     ):
+        assert grouped_decode is None
         assert prefill_query_rope_cache is None
         assert key_rows is None
         assert fp8_out is None
@@ -700,6 +704,18 @@ def test_generation_token_blacklist_scatter_matches_index_fill_across_batches(
         torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
+def test_mxfp8_prefix_preserves_scale_layout():
+    codes = torch.arange(5 * 128).view(5, 128).to(torch.uint8).view(torch.float8_e4m3fn)
+    scales = torch.arange(20, dtype=torch.uint8).view(5, 4)
+    prefix = v41.MXFP8Rows(codes, scales, "rowwise").leading(3)
+    assert torch.equal(prefix.codes.view(torch.uint8), codes[:3].view(torch.uint8))
+    assert torch.equal(prefix.scales, scales[:3])
+    swizzled = v41.MXFP8Rows.empty_swizzled(5, 128, codes.device)
+    assert swizzled.leading(5).scales.numel() == 128 * 4
+    with pytest.raises(ValueError, match="exact row count"):
+        swizzled.leading(3)
+
+
 def test_hc_post_rejects_unfinished_reduction(monkeypatch):
     # CUDA fuses a deferred reduction into the consumer's norm instead.
     monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: False)
@@ -832,9 +848,7 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
     pending = SimpleNamespace(finish=Mock(return_value=completed)) if tokens else None
     events = []
 
-    def attention(
-        positions, x, ctx, reduce_output, hidden_codes=None, hidden_scales=None
-    ):
+    def attention(positions, x, ctx, reduce_output, hidden_fp8=None):
         events.append("global_kv")
         assert reduce_output
         torch.testing.assert_close(
@@ -1603,7 +1617,8 @@ def test_attention_reduction_precedes_hc_join_unless_fusible(
         anticipated_outputs.append((x.shape, x.dtype, x.device, x.stride()))
         return can_fuse
 
-    def fuse(x, residual, post, comb, pre, weight, eps, group):
+    def fuse(x, residual, post, comb, pre, weight, eps, group, *, fp8_out):
+        assert fp8_out is None
         assert (x.shape, x.dtype, x.device, x.stride()) == anticipated_outputs[-1]
         events.append("fusion")
         if fusion_error:
@@ -1798,12 +1813,11 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
             x,
             ctx,
             reduce_output,
-            hidden_codes=None,
-            hidden_scales=None,
+            hidden_fp8=None,
             decoder_view=None,
         ):
             assert decoder_view is None
-            assert reduce_output and hidden_codes is None and hidden_scales is None
+            assert reduce_output and hidden_fp8 is None
             return x.sin() if keep is None else x[keep].sin()
 
     class FFN:
@@ -2177,12 +2191,11 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
             x,
             ctx,
             reduce_output,
-            hidden_codes=None,
-            hidden_scales=None,
+            hidden_fp8=None,
             decoder_view=None,
         ):
             assert decoder_view is None
-            assert reduce_output and hidden_codes is None and hidden_scales is None
+            assert reduce_output and hidden_fp8 is None
             return x.sin()
 
     class FFN:
@@ -2474,7 +2487,8 @@ def test_cross_layer_reduction_uses_consumer_norm(
         assert norm_weight is producer.ffn_norm.weight and tp_group == group
         return fusion != "unavailable"
 
-    def fuse(x, residual, post, comb, pre, weight, eps, tp_group):
+    def fuse(x, residual, post, comb, pre, weight, eps, tp_group, *, fp8_out):
+        assert fp8_out is None
         assert weight is consumer.attn_norm.weight
         assert eps == consumer.attn_norm.variance_epsilon and tp_group == group
         events.append("fusion")
