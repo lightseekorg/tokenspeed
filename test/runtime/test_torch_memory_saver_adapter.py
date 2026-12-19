@@ -2682,6 +2682,7 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
         SimpleNamespace(
+            enable_adaptive_verify=False,
             spec_draft_tree=False,
             prefill_only=False,
             spec_algo="DFLASH",
