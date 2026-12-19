@@ -40,6 +40,16 @@ while it revalidates the registered range, which stalls decoding requests;
 parallel registration on such a host, disable NUMA balancing
 (`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
 on a host that keeps NUMA balancing brings the stalls back.
+
+Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
+takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
+and the kernel never moves. Registered pages are also moved by the kernel's
+memory compaction, routinely on a host whose memory the page cache fills, and
+each move suspends the process's GPU queues the same way; registration would
+ignore the variable. The pool is about half the node's memory
+(`mem_info_gtt_total` under the GPU's sysfs device), shared by every process on
+the node, so keep the sum of the ranks' Host L2 and snapshot pools below it; for
+larger ones, unset the variable and keep the registration default.
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 

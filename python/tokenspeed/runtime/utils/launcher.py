@@ -102,6 +102,15 @@ ROCM_HOST_REGISTRATION_DEFAULT = (
     "pinned_use_hip_host_register:True",
     "pinned_num_register_threads:64",
 )
+# ROCr's HSA_USERPTR_FOR_PAGED_MEM=0 makes hipHostMalloc take pinned memory
+# from the amdgpu GTT pool: pages the driver allocates itself, which the kernel
+# never moves. Registered buffers (malloc plus hipHostRegister) are private
+# anonymous pages that the GPU driver tracks without pinning them; whenever the
+# kernel moves one, by NUMA balancing or compaction, it suspends all of the
+# process's queues while it revalidates the registered range. Registration
+# ignores the variable, so setting it is a choice of hipHostMalloc. The pool
+# is about half the host's memory.
+ROCM_GTT_HOST_MEMORY = ("HSA_USERPTR_FOR_PAGED_MEM", "0")
 # Kernel NUMA balancing migrates private anonymous pages between NUMA nodes.
 # Registered pinned buffers (malloc plus hipHostRegister) are such pages, and
 # each migration makes the GPU driver suspend all of the process's queues while
@@ -138,7 +147,8 @@ def set_pinned_allocator_default() -> None:
     grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
     On ROCm, buffers are also page-locked by parallel registration
     (``ROCM_HOST_REGISTRATION_DEFAULT``) unless any registration option is
-    set or kernel NUMA balancing is on (see ``NUMA_BALANCING_SYSCTL``). Each
+    set, hipHostMalloc is asked for GTT memory (``ROCM_GTT_HOST_MEMORY``), or
+    kernel NUMA balancing is on (see ``NUMA_BALANCING_SYSCTL``). Each
     setting applies only where the native allocator parses it.
     """
     import torch
@@ -170,6 +180,7 @@ def set_pinned_allocator_default() -> None:
     if (
         torch.version.hip
         and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
+        and os.environ.get(ROCM_GTT_HOST_MEMORY[0]) != ROCM_GTT_HOST_MEMORY[1]
         and not numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
         and _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
     ):
