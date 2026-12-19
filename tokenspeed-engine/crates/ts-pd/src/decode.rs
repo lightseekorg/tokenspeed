@@ -1776,7 +1776,8 @@ impl TransferPeer for DecodePeer {
                         TransferPoll::WaitingForInput => {
                             // The Prefill node's queue, computation and
                             // transfer: restarted by its progress reports,
-                            // which stop once the transfer starts.
+                            // which stop when its loop does or its transfer
+                            // write does not return.
                             let waited = state
                                 .waiting_since
                                 .get(&receiver.room)
@@ -1790,7 +1791,7 @@ impl TransferPeer for DecodePeer {
                                              bootstrapping, and their Prefill ranks stopped \
                                              reporting progress on them. \
                                              TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT bounds \
-                                             that silence and the transfer itself."
+                                             that silence."
                                         );
                                     }
                                     state.rooms.record_failure(
