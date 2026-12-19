@@ -210,6 +210,7 @@ class SamplingBackend(ABC):
     # Packed target rows use query_start_loc CSR offsets; candidates and
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
+    supports_packed_verify_filters: bool = False
     # Backends that can consume a deferred decode NanGuard logits audit inside
     # their fused verify-sampling kernel.
     supports_deferred_nan_audit: bool = False
@@ -604,6 +605,25 @@ class SamplingBackend(ABC):
             f"{type(self).__name__} reads whole rows only; it has no "
             "vocab-shard sampling to warm"
         )
+
+    def packed_profile_variants(self, verify_width: int) -> tuple[str, ...]:
+        """Replay variants reachable by packed verification."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    CUDA_GRAPH_VARIANT_DEFAULT,
+                    *self.cuda_graph_capture_variants(verify_width),
+                )
+            )
+        )
+
+    def packed_profile_sampling_parameters(self, variant: str) -> tuple[int, float]:
+        """Representative target filters for startup decode measurements."""
+        return 1 << 30, 1.0
+
+    def packed_verify_kinds(self) -> frozenset[str]:
+        """Supported CSR proposal laws, independent of the legacy packed flag."""
+        return frozenset()
 
     # Context-only drafters may use a local verifier that owns its own q pool.
     # A provider returns the FP32 mass for each ID in [batch, steps].

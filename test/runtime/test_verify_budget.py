@@ -200,3 +200,54 @@ def test_distributed_budget_matches_exhaustive_prefix_rewards(sizes):
         )
         == expected
     )
+
+
+def test_dp8_vectorized_policy_matches_scalar_rewards():
+    import random
+
+    rng = random.Random(97)
+    p = VerifyBudgetPolicy(True, 1, 8, 0.02)
+    for _ in range(100):
+        bs = rng.choice((4, 8, 12))
+        rank_scores = [
+            [
+                [rng.uniform(-10, 10) for _ in range(7)]
+                for _ in range(rng.randrange(bs + 1))
+            ]
+            for _ in range(8)
+        ]
+        if not any(rank_scores):
+            continue
+        gains_by_rank = []
+        for scores in rank_scores:
+            gains = []
+            for row in scores:
+                survival = 1.0
+                for score in row:
+                    survival *= 1 / (1 + math.exp(-score))
+                    gains.append(survival)
+            gains_by_rank.append(sorted(gains, reverse=True))
+
+        def reward(capacity):
+            return sum(len(scores) for scores in rank_scores) + sum(
+                sum(gains[: capacity - bs]) for gains in gains_by_rank
+            )
+
+        full = 8 * bs
+        best = full
+        rate = reward(full) / 10.0 * 1.02
+        costs = {4 * bs: rng.uniform(2, 12), 6 * bs: rng.uniform(2, 12)}
+        for capacity in sorted(costs, reverse=True):
+            candidate = reward(capacity) / (costs[capacity] + 0.2)
+            if candidate > rate:
+                best, rate = capacity, candidate
+        assert (
+            p.select_distributed(
+                rank_scores,
+                graph_batch_size=bs,
+                native_step_ms=10.0,
+                adaptive_step_ms=costs,
+                policy_ms=0.2,
+            )
+            == best
+        )

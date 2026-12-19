@@ -1114,6 +1114,7 @@ def _dflash2_domino_drafter(monkeypatch):
     draft.set_block_size = lambda block_size: None
 
     def base_init(self, *, spec_num_tokens, runtime_states, input_buffers, **_):
+        self._adaptive_enabled = False
         self.spec_num_tokens = self.verify_width = spec_num_tokens
         self.draft_query_width = spec_num_tokens
         self.model, self.device = draft, torch.device("cpu")

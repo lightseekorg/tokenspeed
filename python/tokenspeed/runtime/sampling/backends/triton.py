@@ -60,6 +60,12 @@ from tokenspeed_kernel.ops.sampling.triton import (
     verify_rows_top_k_top_p_from_candidates,
     verify_rows_top_k_top_p_from_pools,
 )
+from tokenspeed_kernel.ops.sampling.triton.packed_rejection import (
+    verify_rows_no_filter_from_pools as packed_verify_rows_no_filter_from_pools,
+)
+from tokenspeed_kernel.ops.sampling.triton.packed_topk_topp import (
+    verify_rows_top_k_top_p_from_pools as packed_verify_rows_top_k_top_p_from_pools,
+)
 from tokenspeed_kernel.ops.tuning import is_warming_up
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.tree_verify import (
@@ -1045,6 +1051,72 @@ class TritonSamplingBackend(SamplingBackend):
             )
         return row_accept, row_token
 
+    def _verify_packed_rows_with_draft_q(
+        self,
+        logits: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        offsets_pool: torch.Tensor,
+        candidates: torch.Tensor,
+        draft_q: DraftTreeQ,
+        *,
+        row_owners,
+        query_start_loc,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Verify compact target rows against the recorded sparse walk."""
+        rows = logits.shape[0]
+        num_tokens_per_req = candidates.shape[1]
+        if self._row_accept is None or self._row_token is None:
+            raise RuntimeError("packed rejection requires multi-token verify buffers")
+        row_accept = self._row_accept[:rows]
+        row_token = self._row_token[:rows]
+        if self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER:
+            assert self._no_filter_verify_scores is not None
+            assert self._no_filter_verify_ids is not None
+            packed_verify_rows_no_filter_from_pools(
+                logits,
+                req_pool_indices,
+                self._temperature_pool,
+                self._seed_pool,
+                offsets_pool,
+                candidates,
+                draft_q.q,
+                draft_q.q_ids,
+                draft_q.slot,
+                draft_q.pos,
+                self._no_filter_verify_scores[:rows],
+                self._no_filter_verify_ids[:rows],
+                row_accept,
+                row_token,
+                num_tokens_per_req=num_tokens_per_req,
+                row_owners=row_owners,
+                query_start_loc=query_start_loc,
+            )
+        else:
+            packed_verify_rows_top_k_top_p_from_pools(
+                logits,
+                req_pool_indices,
+                self._temperature_pool,
+                self._top_k_pool,
+                self._top_p_pool,
+                self._seed_pool,
+                offsets_pool,
+                self._topk_verify_candidate_ids[:rows],
+                self._topk_verify_candidate_logits[:rows],
+                candidates,
+                draft_q.q,
+                draft_q.q_ids,
+                draft_q.slot,
+                draft_q.pos,
+                row_accept,
+                row_token,
+                block_size=_TOP_K_TOP_P_SMALL_BLOCK_SIZE,
+                top_k_pad=self._top_k_top_p_pad,
+                num_tokens_per_req=num_tokens_per_req,
+                row_owners=row_owners,
+                query_start_loc=query_start_loc,
+            )
+        return row_accept, row_token
+
     def _verify_block(
         self,
         logits: torch.Tensor,
@@ -1135,6 +1207,49 @@ class TritonSamplingBackend(SamplingBackend):
         finally:
             self._sample_route, self._top_k_top_p_pad = saved
             self._warming_sampling_variants = False
+
+    supports_packed_verify = True
+    supports_packed_verify_filters = True
+
+    def packed_profile_variants(self, verify_width: int) -> tuple[str, ...]:
+        variants = super().packed_profile_variants(verify_width)
+        if verify_width > 1:
+            variants = tuple(
+                v for v in variants if v != CUDA_GRAPH_VARIANT_TRITON_NO_FILTER
+            )
+        # Only these routes have an exact sparse row rejection kernel.
+        variants = tuple(
+            v
+            for v in variants
+            if _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES.get(v) in _POOL_TARGET_ROUTES
+        )
+        return variants
+
+    def packed_profile_sampling_parameters(self, variant):
+        route = _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES.get(
+            variant, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P
+        )
+        top_k = (
+            20
+            if route in (_SAMPLE_ROUTE_GUMBEL_TOP_K, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P)
+            else 1 << 30
+        )
+        top_p = (
+            0.95
+            if route in (_SAMPLE_ROUTE_GUMBEL_TOP_P, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P)
+            else 1.0
+        )
+        return top_k, top_p
+
+    def packed_verify_kinds(self):
+        return frozenset(("sparse",))
+
+    def _verify_packed(self, logits_output, info, candidates, indptr, *, tree):
+        from tokenspeed.runtime.sampling.packed_verify import verify_packed_rows
+
+        return verify_packed_rows(
+            self, logits_output, info, candidates, indptr, tree=tree
+        )
 
     def _verify_target_probs(
         self,
@@ -1277,7 +1392,12 @@ class TritonSamplingBackend(SamplingBackend):
         candidates: torch.Tensor,
         *,
         tree: TreeVerifyBatch | None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if query_start_loc is not None:
+            return self._verify_packed(
+                logits_output, sampling_info, candidates, query_start_loc, tree=tree
+            )
         if (
             is_warming_up()
             and not self._warming_sampling_variants

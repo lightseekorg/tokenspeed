@@ -1877,6 +1877,7 @@ def test_adaptive_v41_launch_contract(field, value):
     args.disable_prefill_graph = True
     args.grammar_backend = "none"
     args.mapping = _mapping(0, 1, 1)
+    args.normalize_adaptive_verify()
     if field is not None:
         setattr(args, field, value)
         with pytest.raises(ValueError):
@@ -1885,6 +1886,7 @@ def test_adaptive_v41_launch_contract(field, value):
         args.validate_dsv41_adaptive_dspark()
     # With no opt-in, existing launch configurations incur no new restrictions.
     args.enable_dsv41_adaptive_dspark = False
+    args.enable_adaptive_verify = False
     args.validate_dsv41_adaptive_dspark()
     sonic_args = ServerArgs.__new__(ServerArgs)
     sonic_args.enable_dsv41_adaptive_dspark = True
@@ -2471,7 +2473,7 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
                 "per-request",
                 "--disable-prefill-graph",
             ],
-            "adaptive DSpark requires real acceptance",
+            "adaptive verification requires real acceptance",
         ),
     ],
 )

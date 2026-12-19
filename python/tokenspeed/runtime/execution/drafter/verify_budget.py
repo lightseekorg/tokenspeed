@@ -28,6 +28,8 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+import numpy as np
+
 
 @dataclass(frozen=True)
 class VerifyBudgetPolicy:
@@ -139,28 +141,33 @@ class VerifyBudgetPolicy:
         # Costs describe the shared physical graph; rewards count only live
         # requests. Padding retains a physical anchor, but earns no reward.
         # An idle rank contributes neither anchors nor draft gains.
-        rewards = [float(sum(sizes))] * (full + 1)
-        for scores in rank_scores:
-            gains = []
-            for row in scores:
-                survival = 1.0
-                for score in row:
-                    exp = math.exp(-abs(score))
-                    survival *= 1 / (1 + exp) if score >= 0 else exp / (1 + exp)
-                    gains.append(survival)
-            gains.sort(reverse=True)
-            prefix = [0.0]
-            for gain in gains:
-                prefix.append(prefix[-1] + gain)
-            for q in range(padded, full + 1):
-                rewards[q] += prefix[min(q - padded, len(gains))]
+        capacities = sorted((q for q in adaptive_step_ms if q != full), reverse=True)
+        if not capacities:
+            return full
+        # Build all rank-local marginal prefix rewards in array operations.
+        # Reserve padded anchors exactly as in the scalar policy.
+        budgets = np.asarray([*capacities, full]) - padded
+        rewards = np.full(len(budgets), sum(sizes), dtype=np.float64)
+        values = np.full((len(rank_scores), bs, self.verify_width - 1), -np.inf)
+        for i, scores in enumerate(rank_scores):
+            if len(scores):
+                values[i, : len(scores)] = scores
+        exp = np.exp(-np.abs(values))
+        probabilities = np.where(values >= 0, 1 / (1 + exp), exp / (1 + exp))
+        gains = np.sort(
+            np.cumprod(probabilities, axis=2).reshape(len(rank_scores), -1), axis=1
+        )[:, ::-1]
+        prefix = np.concatenate(
+            (np.zeros((len(rank_scores), 1)), np.cumsum(gains, axis=1)), axis=1
+        )
+        # Sum in rank order, preserving the scalar policy's association.
+        for row in prefix:
+            rewards += row[np.minimum(budgets, gains.shape[1])]
         native_rate = rewards[-1] / native_step_ms
         best_q = full
         best_rate = native_rate * (1 + self.min_gain)
-        for q, step_ms in sorted(adaptive_step_ms.items(), reverse=True):
-            if q == full:
-                continue
-            rate = rewards[q] / (step_ms + policy_ms)
+        for q, reward in zip(capacities, rewards[:-1], strict=True):
+            rate = reward / (adaptive_step_ms[q] + policy_ms)
             if rate > best_rate:
                 best_q, best_rate = q, rate
         return best_q
