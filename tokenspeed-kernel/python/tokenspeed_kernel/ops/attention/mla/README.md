@@ -1,6 +1,6 @@
 # MLA kernels
 
-## Absorbing prologue (`mla_absorb_prologue`)
+## Absorbing prologue
 
 `mla_absorb_prologue` writes the query absorption (`q_nope @ w_kc`) straight
 into the attention query alongside the MLA prologue's write, whose RoPE part
@@ -16,7 +16,7 @@ caller whether a kernel takes the rows. On gfx950:
   a rotary layer's write stays the `triton` solution's own launch, whose FMA
   rounding the GEMM does not reproduce.
 
-## Value projection (`mla_project_value`)
+## Value projection
 
 After absorbed MLA attention, each head's `[512]` latent output is projected
 through `w_vc` (`[heads, 512, 128]`) and, for gated layers such as the Kimi-K3.1
@@ -65,7 +65,7 @@ chunk uses. On gfx950 `gluon_mla_project_value_fp8_gfx950` quantizes in the
 per-head GEMM's epilogue (GLM-5.3's K-major 512 -> 256 `w_vc`); other shapes
 project, then quantize (AMD only).
 
-## KVP decode value tail (`DcpValueTail`)
+## KVP decode value tail
 
 Under decode context parallelism a rank attends every gathered head over its
 own keys, and each head's owner merges the ranks' partials before projecting
@@ -76,7 +76,7 @@ them: records dispatch, an all-to-all, `combine_dcp_attention_partials` and
 builds a group's Lamport mailboxes in symmetric memory. On SM100 and SM103 a
 `DcpValueTail` call does all four in one launch (the vendored `DcpValue` of
 `thirdparty/cute_dsl/k3_decode/mla/dcp.py`); on SM107 it does only the first
-three, the merge, as described below:
+three, the merge, as described in the following list:
 
 - Every CTA first stores its share of the LSEs, then of the BF16 partial rows,
   into slot `[parity][rank]` of the owners' mailboxes with peer stores. An
@@ -131,8 +131,8 @@ back-to-back calls.
 
 **Table 1.** Streamed merge, 212-SM GPU
 
-| rows | merge | dispatch, all-to-all, combine |
-|-----:|-----:|-----:|
+| Rows | Merge | Dispatch, all-to-all, combine |
+| ---: | ---: | ---: |
 | 2,048 | 189 | 408 |
 | 4,096 | 363 | 780 |
 | 8,192 | 716 | 1,463 |
@@ -143,8 +143,8 @@ per rank, CUDA graphs of back-to-back calls, in microseconds per call.
 
 **Table 2.** Decode-sized tail, GB300
 
-| rows | tail | dispatch, LL all-to-all, combine, projection | with NCCL |
-|-----:|-----:|-----:|-----:|
+| Rows | Tail | Dispatch, LL all-to-all, combine, projection | With NCCL |
+| ---: | ---: | ---: | ---: |
 | 8 | 10.5 | 12.2 | 23.8 |
 | 32 | 14.5 | 20.9 | 28.9 |
 | 64 | 18.6 | 33.2 | 39.7 |
@@ -154,7 +154,7 @@ per rank, CUDA graphs of back-to-back calls, in microseconds per call.
 The LL all-to-all takes up to 64 rows (its 1 MiB per-rank cap); larger
 batches take NCCL.
 
-### Projection first (`DcpValueTail.project_partials`)
+### Projection first
 
 Given every rank's `w_vc` heads (`ValueProjection.group_weight`, gathered
 before capture), `project_partials` projects each gathered head's partial
@@ -171,9 +171,9 @@ FP64 merge and projection of the same BF16 partials (eight ranks, from 8 to
 2,048 rows), the cosine is 0.999996 for both orders. The maximum error is
 0.57% to 0.76% of the output's maximum when projecting first and 0.47% to
 0.66% when merging first, within the 2<sup>&minus;7</sup> bound of the gfx950
-tail below.
+tail described in the following section.
 
-### gfx950: projection first (`create_gluon_dcp_value_tail`)
+### gfx950 projection-first tail
 
 On gfx950 the KVP8 tail (`GluonDcpValueTail`) projects every rank's partials
 through their heads' `W_UV` before it merges, so the exchange carries 128-wide
