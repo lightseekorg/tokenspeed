@@ -26,7 +26,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iterator>
-#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -45,7 +44,6 @@
 #include "scheduler/capacity_model.h"
 #include "scheduler/operations/admission.h"
 #include "scheduler/operations/forward.h"
-#include "scheduler/operations/group_demands.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "utils.h"
 

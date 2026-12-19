@@ -178,7 +178,7 @@ def draft_mlp_kernel(
     I: gl.constexpr = draft_mlp.INTER
     if has_act:
         tiles = draft_mlp.proj_issue(
-            d_task, down_w, H, I, draft_mlp.DOWN_ROWS, draft_mlp.DOWN_KS
+            d_task, down_w, I, draft_mlp.DOWN_ROWS, draft_mlp.DOWN_KS
         )
         draft_mlp.act_stage(mb, a_task, "act")
         x = draft_mlp.proj_poll(mb, d_task, "act", I, draft_mlp.DOWN_KS, "down")

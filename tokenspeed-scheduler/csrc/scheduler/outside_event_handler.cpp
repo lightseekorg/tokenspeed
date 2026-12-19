@@ -20,7 +20,6 @@
 
 #include "scheduler/scheduler.h"
 
-#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
@@ -29,13 +28,10 @@
 #include <utility>
 #include <vector>
 
-#include <spdlog/spdlog.h>
-
 #include "core/profile_span.h"
 #include "fsm/forward_events.h"
 #include "fsm/forward_states.h"
 #include "fsm/pd_events.h"
-#include "scheduler/outside_events/inc.h"
 #include "scheduler/operations/prefill_chunk.h"
 #include "scheduler/operations/progress.h"
 #include "utils.h"

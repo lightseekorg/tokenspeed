@@ -35,7 +35,7 @@ groups existed, minus the scheduler-table gather the router now performs.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -637,6 +637,74 @@ class PagedMLABackend(PagedAttentionBackend):
         page_table_cpu: torch.Tensor | None,
         **kwargs,
     ) -> None:
+        self._init_forward_metadata(
+            self._init_prefill_metadata,
+            bs,
+            num_extends,
+            seq_lens,
+            page_table,
+            forward_mode,
+            extend_seq_lens=extend_seq_lens,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            extend_prefix_lens=extend_prefix_lens,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_with_prefix=extend_with_prefix,
+            query_shard=query_shard,
+            page_table_cpu=page_table_cpu,
+        )
+
+    def init_forward_metadata_without_prefix_loops(
+        self,
+        bs: int,
+        num_extends: int,
+        seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        extend_seq_lens: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        extend_prefix_lens: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+        extend_with_prefix: bool,
+        query_shard: QueryShardPlan | None,
+        page_table_cpu: torch.Tensor | None,
+    ) -> None:
+        """:meth:`init_forward_metadata` for an owner that never runs the dense
+        chunked-prefix path (a sparse leaf's delegate): the prefill metadata
+        carries no prefix loops (:meth:`_init_prefill_lengths`)."""
+        self._init_forward_metadata(
+            self._init_prefill_lengths,
+            bs,
+            num_extends,
+            seq_lens,
+            page_table,
+            forward_mode,
+            extend_seq_lens=extend_seq_lens,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            extend_prefix_lens=extend_prefix_lens,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_with_prefix=extend_with_prefix,
+            query_shard=query_shard,
+            page_table_cpu=page_table_cpu,
+        )
+
+    def _init_forward_metadata(
+        self,
+        init_prefill: Callable[..., None],
+        bs: int,
+        num_extends: int,
+        seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        extend_seq_lens: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        extend_prefix_lens: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+        extend_with_prefix: bool,
+        query_shard: QueryShardPlan | None,
+        page_table_cpu: torch.Tensor | None,
+    ) -> None:
         reject_query_shard(query_shard, type(self).__name__)
         if not (forward_mode.is_extend_or_mixed() or forward_mode.is_idle()):
             raise RuntimeError(
@@ -645,7 +713,7 @@ class PagedMLABackend(PagedAttentionBackend):
                 f"extend/mixed ({forward_mode})"
             )
         if forward_mode.is_extend_or_mixed():
-            self._init_prefill_metadata(
+            init_prefill(
                 seq_lens=seq_lens[:num_extends],
                 extend_prefix_lens=extend_prefix_lens[:num_extends],
                 extend_prefix_lens_cpu=extend_prefix_lens_cpu[:num_extends],
@@ -675,6 +743,25 @@ class PagedMLABackend(PagedAttentionBackend):
         page_table_cpu: torch.Tensor | None,
     ) -> None:
         """Build the prefill metadata of the leading extend requests."""
+
+    def _init_prefill_lengths(
+        self,
+        *,
+        seq_lens: torch.Tensor,
+        extend_prefix_lens: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+        extend_seq_lens: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        extend_with_prefix: bool,
+        page_table: torch.Tensor,
+        page_table_cpu: torch.Tensor | None,
+    ) -> None:
+        """:meth:`_init_prefill_metadata` without the prefix-chunk loops, which
+        only the dense chunked-prefix path reads; a leaf that serves as a
+        sparse leaf's delegate implements it."""
+        raise NotImplementedError(
+            f"{type(self).__name__} builds no prefill metadata without prefix loops"
+        )
 
     @contextmanager
     def override_num_extends(self, num_extends: int):

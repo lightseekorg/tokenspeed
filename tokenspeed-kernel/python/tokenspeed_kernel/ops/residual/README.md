@@ -41,7 +41,7 @@ Shared GPU tests compare the kernels with the CPU equations.
 On SM107, the (4, 2560, 320) geometry selects the fused CuTe mixer
 through 448 token rows. Paired measurements regressed from 449 through
 512 rows with injection, so larger calls retain GEMM/Triton. Other
-geometries retain their existing limits. Selection uses actual token
+geometries retain their limits. Selection uses actual token
 rows, independently of eager/graph execution or injection rows.
 Diagnostic overrides support up to 1,024 rows.
 
@@ -58,7 +58,7 @@ the gate and reduces across branches without writing a full normalized
 activation to global memory. A following fused site can consume the FP32 gate
 directly. Other consumers receive ordinary BF16 injection logits.
 
-Select it explicitly with the existing kernel override
+Select it explicitly with the kernel override
 `TOKENSPEED_KERNEL_OVERRIDE_RESIDUAL_GATED_RESIDUAL_PREFILL=cute_dsl_gated_residual_prefill`
 at server startup. On SM100/SM103/SM107 the kernel supports four branches, ranks 256 and 320, and
 hidden widths of at least 128 in multiples of 64. Eager prefill and mixed

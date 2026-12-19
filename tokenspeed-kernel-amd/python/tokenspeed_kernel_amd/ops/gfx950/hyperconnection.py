@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
+from tokenspeed_kernel_amd._scratch import scratch_region
 from tokenspeed_kernel_amd._triton import gl, gluon
 
 cdna4 = gl.amd.cdna4
@@ -362,14 +363,14 @@ def gluon_hyperconnection_mix_up_gfx950(
 
 
 @gluon.constexpr_function
-def _prefill_a_layout(block_m, block_k, num_warps):
+def _prefill_a_layout(block_k, num_warps):
     """16-byte lanes along K; each warp copies whole contiguous K rows."""
     lanes_k = min(64, block_k // 8)
     return gl.BlockedLayout([1, 8], [64 // lanes_k, lanes_k], [num_warps, 1], [1, 0])
 
 
 @gluon.constexpr_function
-def _prefill_b_layout(block_k, block_n, num_warps):
+def _prefill_b_layout(block_k, num_warps):
     """16-byte lanes along K of each weight row."""
     lanes_k = min(64, block_k // 8)
     return gl.BlockedLayout([8, 1], [lanes_k, 64 // lanes_k], [1, num_warps], [0, 1])
@@ -459,8 +460,8 @@ def gluon_hyperconnection_mix_up_prefill_gfx950(
     )
     dot_a: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
     dot_b: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
-    a_layout: gl.constexpr = _prefill_a_layout(BLOCK_M, BLOCK_K, NUM_WARPS)
-    b_layout: gl.constexpr = _prefill_b_layout(BLOCK_K, BLOCK_N, NUM_WARPS)
+    a_layout: gl.constexpr = _prefill_a_layout(BLOCK_K, NUM_WARPS)
+    b_layout: gl.constexpr = _prefill_b_layout(BLOCK_K, NUM_WARPS)
     smem_a = gl.allocate_shared_memory(
         act_ptr.dtype.element_ty,
         [STAGES, BLOCK_M, BLOCK_K],
@@ -562,7 +563,8 @@ def _workspace(
     tiling. The last split of each tile resets its counter, so the counters
     are zero again whenever a launch completes; launches sharing a workspace
     (one per device and tiling) must therefore be ordered on one stream, as
-    the model's hyper-connection layers are.
+    the model's hyper-connection layers are. They are allocated inside the
+    region registered with ``_scratch.set_scratch_region``.
 
     The first request for a tiling must run eagerly: under graph capture the
     counter zero fill would only run when that one graph replays, while every
@@ -579,14 +581,15 @@ def _workspace(
                 "graph capture; run this row count eagerly before capture"
             )
         tiles = -(-MAX_ROWS // block_m) * n_tiles
-        workspace = (
-            torch.empty(
-                (tiles * split_k * block_m * block_n,),
-                dtype=torch.float32,
-                device=device,
-            ),
-            torch.zeros((tiles,), dtype=torch.int32, device=device),
-        )
+        with scratch_region():
+            workspace = (
+                torch.empty(
+                    (tiles * split_k * block_m * block_n,),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                torch.zeros((tiles,), dtype=torch.int32, device=device),
+            )
         _workspaces[key] = workspace
     return workspace
 
