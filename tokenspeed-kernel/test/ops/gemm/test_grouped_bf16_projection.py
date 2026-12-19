@@ -48,3 +48,22 @@ def test_torch_projection_matches_einsum_bitwise_in_token_major_rows(groups, tok
     out = torch.full(expected.shape, float("nan"), device="cuda", dtype=torch.bfloat16)
     assert grouped_bf16_projection(x, weight, out, "torch") is out
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+# DeepSeek-V4.1 wo_a with eight (TP1) and four (TP2) local groups, at row counts
+# where hipBLASLt on gfx950 wrote wrong values into interleaved batches.
+@pytest.mark.parametrize(
+    ("groups", "tokens"),
+    [(8, 2), (8, 22), (8, 300), (4, 97), (4, 481), (4, 579), (4, 608), (4, 801)],
+)
+def test_torch_projection_is_right_at_every_row_count(groups, tokens):
+    torch.manual_seed(groups * 1000 + tokens)
+    x = torch.randn(tokens, groups, 4096, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(groups, 1024, 4096, device="cuda", dtype=torch.bfloat16)
+    weight /= 64
+    reference = torch.stack(
+        [x[:, g].float() @ weight[g].float().t() for g in range(groups)], dim=1
+    )
+
+    result = grouped_bf16_projection(x, weight, None, "torch")
+    torch.testing.assert_close(result.float(), reference, rtol=2e-2, atol=2e-2)
