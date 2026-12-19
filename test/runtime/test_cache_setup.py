@@ -377,6 +377,7 @@ def _mxfp8_mha_config() -> AttnConfig:
 
 def _msa_config() -> AttnConfig:
     spec = MSAConfig(
+        index_cache_dtype="bfloat16",
         backend_name="msa",
         num_attention_heads=1,
         num_kv_heads=1,

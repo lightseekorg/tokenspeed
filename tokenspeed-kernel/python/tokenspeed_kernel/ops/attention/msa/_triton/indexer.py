@@ -16,6 +16,8 @@ from collections.abc import Sequence
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsa.triton import _topk_with_padding
+from tokenspeed_kernel.ops.kvcache.triton import _quantize_fp4_kv_rows
+from tokenspeed_kernel.ops.quantization._triton_mxfp4 import _e2m1_decode
 from tokenspeed_kernel.platform import current_platform
 
 SPARSE_BLOCK_SIZE = 128
@@ -50,6 +52,21 @@ else:
 
 
 @triton.jit
+def _load_index_key(
+    base, channels, stride_d, HEAD_DIM: tl.constexpr, FP4: tl.constexpr
+):
+    if FP4:
+        packed = tl.load(base + channels // 2)
+        code = (packed >> ((channels % 2) * 4)) & 15
+        sf = tl.load(base + HEAD_DIM // 2 + channels // 16).to(
+            tl.float8e4nv, bitcast=True
+        )
+        return _e2m1_decode(code) * sf.to(tl.float32)
+    else:
+        return tl.load(base + channels * stride_d)
+
+
+@triton.jit
 def _store_index_k_kernel(
     index_k,
     index_k_cache,
@@ -61,8 +78,9 @@ def _store_index_k_kernel(
     head_dim: tl.constexpr,
     BLOCK_D: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    FP4: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     dims = tl.arange(0, BLOCK_D)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -72,16 +90,28 @@ def _store_index_k_kernel(
         mask=dims < head_dim,
         other=0.0,
     )
-    tl.store(
-        index_k_cache + slot * stride_cache_n + dims * stride_cache_d,
-        values,
-        mask=dims < head_dim,
-    )
+    if FP4:
+        packed, scales = _quantize_fp4_kv_rows(values, 1, BLOCK_D)
+        row = index_k_cache + slot * stride_cache_n
+        tl.store(row + tl.arange(0, BLOCK_D // 2), packed.reshape(BLOCK_D // 2))
+        tl.store(
+            row + head_dim // 2 + tl.arange(0, BLOCK_D // 16),
+            scales.reshape(BLOCK_D // 16),
+        )
+    else:
+        tl.store(
+            index_k_cache + slot * stride_cache_n + dims * stride_cache_d,
+            values,
+            mask=dims < head_dim,
+        )
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-@triton.jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
+@triton.jit(
+    do_not_specialize=["max_blocks"],
+    do_not_specialize_on_alignment=["seq_lens", "prefix_lens"],
+)
 def _prefill_block_score_kernel(
     index_q,
     index_k_cache,
@@ -92,6 +122,7 @@ def _prefill_block_score_kernel(
     prefix_lens,
     num_index_heads,
     scale,
+    max_blocks,
     init_blocks: tl.constexpr,
     local_blocks: tl.constexpr,
     stride_q_n,
@@ -105,27 +136,40 @@ def _prefill_block_score_kernel(
     stride_s_b,
     stride_bt_b,
     head_dim: tl.constexpr,
+    FP4: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    query_tile = tl.program_id(0)
-    batch_head = tl.program_id(1)
+    query_tile = tl.program_id(0).to(tl.int64)
+    batch_head = tl.program_id(1).to(tl.int64)
     request = batch_head // num_index_heads
     head = batch_head % num_index_heads
 
-    query_start = tl.load(cu_seqlens_q + request)
-    query_len = tl.load(cu_seqlens_q + request + 1) - query_start
+    query_start = tl.load(cu_seqlens_q + request).to(tl.int64)
+    query_len = tl.load(cu_seqlens_q + request + 1).to(tl.int64) - query_start
     if query_tile * BLOCK_Q >= query_len:
         return
 
-    seq_len = tl.load(seq_lens + request)
-    prefix_len = tl.load(prefix_lens + request)
+    seq_len = tl.load(seq_lens + request).to(tl.int64)
+    prefix_len = tl.load(prefix_lens + request).to(tl.int64)
     query_offsets = query_tile * BLOCK_Q + tl.arange(0, BLOCK_Q)
     query_positions = prefix_len + query_offsets
     query_mask = query_offsets < query_len
     dims = tl.arange(0, head_dim)
     key_offsets = tl.arange(0, BLOCK_K)
 
+    block_table_row = block_table + request * stride_bt_b
+    visible_end = tl.minimum(
+        tl.minimum(seq_len, max_blocks.to(tl.int64) * BLOCK_K),
+        prefix_len + (query_tile + 1) * BLOCK_Q,
+    )
+
+    # Blocks produce independent scores, so split long cached prefixes across
+    # CTAs without a reduction or additional scratch storage.
+    first_key = tl.program_id(2).to(tl.int64) * BLOCK_K
+    if first_key >= visible_end:
+        return
+    key_step = tl.num_programs(2) * BLOCK_K
     query = tl.load(
         index_q
         + (query_start + query_offsets[:, None]) * stride_q_n
@@ -134,22 +178,17 @@ def _prefill_block_score_kernel(
         mask=query_mask[:, None],
         other=0.0,
     )
-    block_table_row = block_table + request * stride_bt_b
-    visible_end = tl.minimum(
-        seq_len,
-        prefix_len + (query_tile + 1) * BLOCK_Q,
-    )
-
-    for key_start in tl.range(0, visible_end, BLOCK_K):
+    for key_start in tl.range(first_key, visible_end, key_step):
         block = key_start // BLOCK_K
         page = tl.load(block_table_row + block).to(tl.int64)
         key_positions = key_start + key_offsets
-        key = tl.load(
-            index_k_cache
-            + page * stride_k_page
-            + key_offsets[None, :] * stride_k_pos
-            + dims[:, None] * stride_k_d,
-        )
+        key = _load_index_key(
+            index_k_cache + page * stride_k_page + key_offsets[None, :] * stride_k_pos,
+            dims[:, None],
+            stride_k_d,
+            head_dim,
+            FP4,
+        ).to(query.dtype)
         logits = tl.dot(query, key, out_dtype=tl.float32) * scale
         logits = tl.where(
             query_positions[:, None] >= key_positions[None, :],
@@ -158,7 +197,7 @@ def _prefill_block_score_kernel(
         )
         block_scores = tl.max(logits, axis=1)
         query_blocks = query_positions // BLOCK_K
-        forced_init = block < init_blocks
+        forced_init = (block < init_blocks) & (block <= query_blocks)
         forced_local = (block <= query_blocks) & (block > query_blocks - local_blocks)
         block_scores = tl.where(
             forced_init | forced_local,
@@ -200,19 +239,20 @@ def _decode_block_score_kernel(
     stride_s_b,
     stride_bt_b,
     head_dim: tl.constexpr,
+    FP4: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    request = tl.program_id(0)
-    chunk = tl.program_id(1)
-    head_query_width: tl.constexpr = num_index_heads * BLOCK_Q
+    request = tl.program_id(0).to(tl.int64)
+    chunk = tl.program_id(1).to(tl.int64)
+    head_query_width: tl.constexpr = triton.next_power_of_2(num_index_heads * BLOCK_Q)
     packed_offsets = tl.arange(0, head_query_width)
     head_offsets = packed_offsets // BLOCK_Q
     query_offsets = packed_offsets % BLOCK_Q
-    query_mask = query_offsets < decode_query_len
+    query_mask = (query_offsets < decode_query_len) & (head_offsets < num_index_heads)
     query_ids = request * decode_query_len + query_offsets
 
-    seq_len = tl.load(seq_lens + request)
+    seq_len = tl.load(seq_lens + request).to(tl.int64)
     query_positions = seq_len - decode_query_len + query_offsets
     visible_lens = tl.maximum(query_positions + 1, 0)
     visible_blocks_per_query = (visible_lens + BLOCK_K - 1) // BLOCK_K
@@ -220,7 +260,9 @@ def _decode_block_score_kernel(
 
     blocks_per_chunk = (max_blocks + num_chunks - 1) // num_chunks
     chunk_start = chunk * blocks_per_chunk
-    chunk_end = tl.minimum(chunk_start + blocks_per_chunk, visible_blocks)
+    chunk_end = tl.minimum(
+        chunk_start + blocks_per_chunk, tl.minimum(visible_blocks, max_blocks)
+    )
     if chunk_start >= chunk_end:
         return
 
@@ -239,12 +281,13 @@ def _decode_block_score_kernel(
     for block in tl.range(chunk_start, chunk_end):
         page = tl.load(block_table_row + block).to(tl.int64)
         key_positions = block * BLOCK_K + key_offsets
-        key = tl.load(
-            index_k_cache
-            + page * stride_k_page
-            + key_offsets[:, None] * stride_k_pos
-            + dims[None, :] * stride_k_d,
-        )
+        key = _load_index_key(
+            index_k_cache + page * stride_k_page + key_offsets[:, None] * stride_k_pos,
+            dims[None, :],
+            stride_k_d,
+            head_dim,
+            FP4,
+        ).to(query.dtype)
         logits = tl.dot(key, query, out_dtype=tl.float32) * scale
         logits = tl.where(
             (key_positions[:, None] < visible_lens[None, :]) & query_mask[None, :],
@@ -252,7 +295,7 @@ def _decode_block_score_kernel(
             -float("inf"),
         )
         block_scores = tl.max(logits, axis=0)
-        forced_init = block < init_blocks
+        forced_init = (block < init_blocks) & (block < visible_blocks_per_query)
         local_start = tl.maximum(0, visible_blocks_per_query - local_blocks)
         forced_local = (block >= local_start) & (block < visible_blocks_per_query)
         block_scores = tl.where(
@@ -286,9 +329,14 @@ def _validate_inputs(
             "index_k must be [tokens, dim] matching index_q, got "
             f"index_q={tuple(index_q.shape)}, index_k={tuple(index_k.shape)}"
         )
-    if index_k_cache.dim() != 2 or index_k_cache.shape[1] != index_q.shape[2]:
+    row_width = (
+        index_q.shape[2] // 2 + index_q.shape[2] // 16
+        if index_k_cache.dtype == torch.uint8
+        else index_q.shape[2]
+    )
+    if index_k_cache.dim() != 2 or index_k_cache.shape[1] != row_width:
         raise ValueError(
-            "index_k_cache must be [slots, dim] matching index_q, got "
+            "index_k_cache must contain dense keys or packed NVFP4 keys and scales, got "
             f"{tuple(index_k_cache.shape)}"
         )
     if slot_mapping.numel() != index_q.shape[0]:
@@ -335,7 +383,8 @@ def minimax_indexer(
             ``[tokens, local_index_heads, 128]``.
         index_k: Normalized and rotary-embedded shared index keys shaped
             ``[tokens, 128]``.
-        index_k_cache: Per-layer side cache shaped ``[slots, 128]``.
+        index_k_cache: Dense side cache ``[slots, 128]`` or uint8 NVFP4 rows
+            ``[slots, 72]`` (64 E2M1 payload bytes followed by 8 E4M3 scales).
         slot_mapping: Cache slot for every input token.
         block_table: Logical-to-physical page table shaped ``[requests, pages]``.
         seq_lens: Total sequence length for each request after this step.
@@ -381,11 +430,11 @@ def minimax_indexer(
         )
     if index_q.dtype != torch.bfloat16:
         raise TypeError("MiniMax Triton indexer requires BF16 index queries")
-    if index_k.dtype != torch.bfloat16:
-        raise TypeError("MiniMax Triton indexer requires BF16 index keys")
-    if index_k_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+    if index_k.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        raise TypeError("MiniMax Triton indexer requires BF16 or FP8 E4M3 index keys")
+    if index_k_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.uint8):
         raise TypeError(
-            "MiniMax Triton indexer requires a BF16 or FP8 E4M3 index cache"
+            "MiniMax Triton indexer requires a BF16, FP8 E4M3 or packed NVFP4 index cache"
         )
     if index_k_cache.shape[0] % SPARSE_BLOCK_SIZE:
         raise ValueError("index_k_cache slot count must be divisible by 128")
@@ -398,6 +447,11 @@ def minimax_indexer(
     assert seq_lens.dtype == torch.int32
     assert seq_lens.is_contiguous()
 
+    fp4 = index_k_cache.dtype == torch.uint8
+    if fp4 and index_k_cache.stride(1) != 1:
+        raise ValueError(
+            "Packed NVFP4 index rows require contiguous payload and scales"
+        )
     block_d = triton.next_power_of_2(head_dim)
     use_pdl = bool(enable_pdl and _is_nvidia)
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
@@ -412,6 +466,7 @@ def minimax_indexer(
         head_dim=head_dim,
         BLOCK_D=block_d,
         ENABLE_PDL=use_pdl,
+        FP4=fp4,
         num_warps=4,
         **pdl_kwargs,
     )
@@ -421,7 +476,7 @@ def minimax_indexer(
         raise ValueError(
             f"max_blocks must be in [1, {block_table.shape[1]}], got {max_blocks}"
         )
-    cache_pages = index_k_cache.view(-1, SPARSE_BLOCK_SIZE, head_dim)
+    cache_pages = index_k_cache.view(-1, SPARSE_BLOCK_SIZE, index_k_cache.shape[1])
     if decode_query_len:
         decode_query_len = int(decode_query_len)
         if tokens != seq_lens.numel() * decode_query_len:
@@ -446,7 +501,21 @@ def minimax_indexer(
             assert score_out.size() == (tokens, num_heads, max_blocks)
             scores = score_out
 
-        if _cutedsl_decode_score is not None and _cutedsl_decode_score_supported(
+        if fp4:
+            from tokenspeed_kernel.ops.attention.msa import msa_decode_scores
+
+            msa_decode_scores(
+                index_q,
+                cache_pages,
+                scores,
+                block_table[: seq_lens.numel(), :max_blocks],
+                seq_lens,
+                decode_query_len=decode_query_len,
+                scale=float(scale),
+                init_blocks=int(init_blocks),
+                local_blocks=int(local_blocks),
+            )
+        elif _cutedsl_decode_score is not None and _cutedsl_decode_score_supported(
             index_q, cache_pages, decode_query_len, max_blocks
         ):
             _cutedsl_decode_score(
@@ -488,6 +557,7 @@ def minimax_indexer(
                 stride_s_b=scores.stride(2),
                 stride_bt_b=block_table.stride(0),
                 head_dim=head_dim,
+                FP4=fp4,
                 BLOCK_Q=block_q,
                 BLOCK_K=SPARSE_BLOCK_SIZE,
                 num_warps=4,
@@ -532,7 +602,11 @@ def minimax_indexer(
         )
         block_q = 64
         _prefill_block_score_kernel[
-            (triton.cdiv(int(max_query_len), block_q), batch * num_heads)
+            (
+                triton.cdiv(int(max_query_len), block_q),
+                batch * num_heads,
+                min(64, max_blocks) if fp4 else 1,
+            )
         ](
             index_q,
             cache_pages,
@@ -543,6 +617,7 @@ def minimax_indexer(
             prefix_lens,
             num_heads,
             float(scale),
+            max_blocks,
             init_blocks=int(init_blocks),
             local_blocks=int(local_blocks),
             stride_q_n=index_q.stride(0),
@@ -556,6 +631,7 @@ def minimax_indexer(
             stride_s_b=scores.stride(2),
             stride_bt_b=block_table.stride(0),
             head_dim=head_dim,
+            FP4=fp4,
             BLOCK_Q=block_q,
             BLOCK_K=SPARSE_BLOCK_SIZE,
             num_warps=8,

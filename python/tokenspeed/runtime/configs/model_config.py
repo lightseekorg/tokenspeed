@@ -593,8 +593,14 @@ def _resolve_attention_family(
 def refuse_untaken_index_k_format(
     family: _AttentionFamilySpec | None, architecture: str, server_args: ServerArgs
 ) -> None:
-    """Refuse ``--dsa-index-k-format`` for a target whose attention family
-    does not read it, rather than serving the model's own format silently."""
+    """Reject index-cache options the target attention family does not read."""
+    if server_args.msa_index_cache_dtype is not None and (
+        family is None or family.name != "MiniMax MSA"
+    ):
+        raise ValueError(
+            f"--msa-index-cache-dtype applies only to MiniMax sparse attention, "
+            f"not {architecture}"
+        )
     if server_args.dsa_index_k_format is None or (
         family is not None and family.takes_index_k_format
     ):

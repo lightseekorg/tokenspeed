@@ -29,6 +29,7 @@ from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import (
     MXFP8_BLOCK_SCALE,
+    NVFP4_BLOCK_SCALE,
     dense_tensor_format,
     format_signature,
     tensor_format,
@@ -43,7 +44,14 @@ MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
 
 def _attention_format_signature(**roles: torch.Tensor):
     return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
+        **{
+            role: (
+                tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE)
+                if role == "index_k_cache" and tensor.dtype == torch.uint8
+                else dense_tensor_format(tensor.dtype)
+            )
+            for role, tensor in roles.items()
+        }
     )
 
 
@@ -91,6 +99,115 @@ LSE_LN = math.log2(math.e)
 # ===-----------------------------------------------------------------------===#
 
 
+def msa_decode_scores(
+    index_q: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    scores: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    decode_query_len: int,
+    scale: float,
+    init_blocks: int,
+    local_blocks: int,
+    solution: str | None = None,
+    override: str | None = None,
+) -> None:
+    """Score packed MSA index pages into caller-owned FP32 storage.
+
+    ``index_q`` contains BF16 [requests * query_width, heads, 128] rows.
+    ``index_k_cache`` contains uint8 [pages, 128, 72] NVFP4 rows, with
+    payload bytes followed by inline E4M3 scales. ``block_table`` maps
+    each request's logical blocks to physical pages; ``seq_lens`` holds
+    the visible token counts including this step's queries.
+
+    ``scores`` is [query_rows, heads, block_columns], initialized to -inf
+    by the caller before each step. Visible causal blocks receive their
+    maximum scaled query/key dot product; among those visible blocks, the
+    first ``init_blocks`` and most recent ``local_blocks`` receive +inf.
+    Other entries retain -inf, including future blocks for speculative rows.
+    ``decode_query_len`` is the uniform query width, including speculative
+    tokens. ``scale`` multiplies each dot product. No storage is allocated.
+    ``solution`` and ``override`` optionally select a registered provider.
+
+    Packed cache bytes and page-table columns must have unit stride, and
+    ``seq_lens`` must be a contiguous vector. Page and table-row padding is
+    supported. Visible blocks are clipped to the supplied table width.
+    """
+    if index_q.ndim != 3 or index_q.shape[1] <= 0 or decode_query_len <= 0:
+        raise ValueError(
+            "Queries must be [rows, heads, dim] with positive heads and width"
+        )
+    if (
+        seq_lens.ndim != 1
+        or not seq_lens.is_contiguous()
+        or seq_lens.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Sequence lengths must be a contiguous integer vector")
+    if index_q.shape[0] != seq_lens.numel() * decode_query_len:
+        raise ValueError("Query rows must match request count times decode_query_len")
+    if (
+        block_table.ndim != 2
+        or block_table.shape[0] != seq_lens.numel()
+        or block_table.shape[1] <= 0
+        or block_table.stride(-1) != 1
+        or block_table.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Block table must have one contiguous integer row per request")
+    if (
+        scores.shape != (*index_q.shape[:2], block_table.shape[1])
+        or scores.dtype != torch.float32
+    ):
+        raise ValueError(
+            "Scores must be FP32 and match query rows, heads and table width"
+        )
+    if init_blocks < 0 or local_blocks < 0:
+        raise ValueError("Forced block counts must be nonnegative")
+    if any(
+        t.device != index_q.device
+        for t in (index_k_cache, scores, block_table, seq_lens)
+    ):
+        raise ValueError("All scoring tensors must be on the same device")
+    signature = _attention_format_signature(
+        index_q=index_q, index_k_cache=index_k_cache
+    )
+    kernel = select_kernel(
+        "attention",
+        "msa_decode_scores",
+        signature,
+        traits={"index_head_dim": index_q.shape[-1]},
+        solution=solution,
+        override=override,
+    )
+    shape = dict(
+        batch_size=seq_lens.numel(),
+        num_q_heads=index_q.shape[1],
+        max_seqlen_q=decode_query_len,
+        max_pages_per_seq=block_table.shape[1],
+    )
+    ShapeCapture.get().record(
+        "attention", "msa_decode_scores", kernel.name, index_q.dtype, shape
+    )
+    with kernel_scope(
+        "attention",
+        "msa_decode_scores",
+        index_q.dtype,
+        kernel_name=kernel.name,
+        **shape,
+    ):
+        kernel(
+            index_q,
+            index_k_cache,
+            scores,
+            block_table,
+            seq_lens,
+            decode_query_len=decode_query_len,
+            scale=scale,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+        )
+
+
 def msa_decode_with_kvcache(
     q: torch.Tensor,
     index_q: torch.Tensor,
@@ -126,8 +243,9 @@ def msa_decode_with_kvcache(
         k_cache: Paged key cache shaped
             ``[pages, local_kv_heads, page_size, head_dim]``.
         v_cache: Paged value cache with the same shape as ``k_cache``.
-        index_k_cache: Per-layer index-key cache shaped
-            ``[slots, index_dim]``.
+        index_k_cache: Per-layer index-key cache shaped ``[slots, index_dim]``
+            for dense keys or uint8 ``[slots, index_dim * 9 // 16]`` for
+            packed NVFP4 keys and their inline E4M3 scales.
         slot_mapping: Cache slot for each current token.
         page_table: Logical-to-physical page table.
         cache_seqlens: Visible sequence lengths after the current tokens.
@@ -271,8 +389,9 @@ def msa_extend_with_kvcache(
         k_cache: Paged key cache shaped
             ``[pages, local_kv_heads, page_size, head_dim]``.
         v_cache: Paged value cache with the same shape as ``k_cache``.
-        index_k_cache: Per-layer index-key cache shaped
-            ``[slots, index_dim]``.
+        index_k_cache: Per-layer index-key cache shaped ``[slots, index_dim]``
+            for dense keys or uint8 ``[slots, index_dim * 9 // 16]`` for
+            packed NVFP4 keys and their inline E4M3 scales.
         slot_mapping: Cache slot for each current token.
         page_table: Logical-to-physical page table.
         cache_seqlens: Visible sequence lengths after the current tokens.
@@ -386,10 +505,12 @@ def msa_extend_with_kvcache(
 import tokenspeed_kernel.ops.attention.msa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.msa.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.msa.triton  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.msa.gluon  # noqa: E402,F401
 
 # isort: on
 
 __all__ = [
+    "msa_decode_scores",
     "msa_decode_with_kvcache",
     "msa_extend_with_kvcache",
 ]

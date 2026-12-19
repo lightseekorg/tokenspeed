@@ -986,6 +986,7 @@ class ServerArgs:
     # Storage of Kimi-K3.1's DSA indexer key plane; None keeps its default.
     # Other models refuse a set value.
     dsa_index_k_format: str | None = None
+    msa_index_cache_dtype: str | None = None
     indexer_logits_dtype: str = "float32"
     enable_prefill_throwaway: bool = False
     low_latency_max_num_tokens_per_gpu: int = 256
@@ -6763,6 +6764,13 @@ class ServerArgs:
             "'mxfp4': E2M1 keys with one UE8M0 scale per 32 elements, 68 "
             "bytes, scored against MXFP4 queries on gfx950 and sm100-sm103; "
             "refused under bitwise numerics.",
+        )
+        parser.add_argument(
+            "--msa-index-cache-dtype",
+            choices=["bfloat16", "nvfp4"],
+            default=ServerArgs.msa_index_cache_dtype,
+            help="MiniMax index-key cache storage. NVFP4 uses packed E2M1 values "
+            "and one E4M3 scale per 16 channels; index queries stay BF16.",
         )
         parser.add_argument(
             "--enable-prefill-throwaway",
