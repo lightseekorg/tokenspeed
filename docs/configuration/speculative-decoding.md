@@ -158,7 +158,8 @@ run on the draft-tree path and share its requirements, with these limits:
 - `--speculative-num-steps` 2 to 32 (64 when measuring), with
   `(steps - 1) * topk` at most 128 and `1 + topk + (steps - 1) * topk^2` at
   most 1024.
-- Serving modes 0 and 1 use `flashinfer` or `triton`, with at most 1024
+- Serving modes 0 and 1 need `--sampling-backend flashinfer` or `triton`
+  (on ROCm `triton`: they refuse its default `greedy`), with at most 1024
   `--max-num-seqs * --speculative-eagle-topk` rows (128 requests at top-k 8).
   The harness samples siblings without replacement from the parent's
   conditional distribution and records the probabilities for recursive tree
@@ -210,14 +211,16 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --speculative-draft-model-path DRAFT --speculative-exec-mode 0 \
        --speculative-compute-intensity high_intensity \
        --speculative-eagle-topk 4 --speculative-num-steps 12 \
-       --speculative-data-path RUN ... > acc_c64.log 2>&1
+       --speculative-data-path RUN --sampling-backend triton ... > acc_c64.log 2>&1
    ```
 
 3. Build the table into `RUN/w_table_h32.json` (`h<W>` is the verify window,
    `--speculative-num-draft-tokens`). It scores each width by the
    accepted tokens per round millisecond (the logged acceptance curves and
    round times, with measure_run's costs for widths and contexts the logs
-   miss) and prints the table:
+   miss) and prints the table. Batches above 80, which serving and
+   `measure_run` run eagerly at their default capture size, verify the full
+   window, so their rows cap nothing:
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
