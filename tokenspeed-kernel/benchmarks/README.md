@@ -187,7 +187,7 @@ result is inconclusive. A wide spread alone does not void the verdict: noise
 grows with the size of the change, so a large regression that every round
 reproduces still fails.
 
-## Running a suite
+## Run a suite
 
 From the repository root and a prepared TokenSpeed kernel environment, run the
 revision-local worker:
@@ -234,5 +234,6 @@ the structured comparison, and a Markdown summary. When the merge base does not
 contain the suite, the comparison degrades to a candidate-only bootstrap
 because no compatible baseline exists.
 
-See the [CI documentation](../../test/ci/README.md#registration-level-kernel-benchmarks)
-for GitHub Actions triggers, artifacts, pull request comments, and runner setup.
+For more information about GitHub Actions triggers, artifacts, pull request
+comments, and runner setup, see the
+[CI documentation](../../test/ci/README.md#registration-level-kernel-benchmarks).

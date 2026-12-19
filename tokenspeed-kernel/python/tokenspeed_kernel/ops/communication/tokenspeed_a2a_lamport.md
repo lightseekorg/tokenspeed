@@ -8,8 +8,8 @@ selection remains outside this kernel API.
 
 ## Protocol
 
-The design follows the direct-push and rotating-scratch ideas of the existing
-TRT-LLM one-shot AllGather/ReduceScatter, but does not copy their sentinel
+The design follows the direct-push and rotating-scratch ideas of the
+TRT-LLM one-shot AllGather/ReduceScatter, but doesn't copy their sentinel
 protocol. Each aligned 64-bit packet holds 32 payload bits and a 32-bit
 generation. The receiver polls local packets until their generation matches,
 then writes the unmodified payload to its output. Signed zero, infinities,
@@ -27,10 +27,10 @@ must not exceed the SM count. The kernel pipelines multiple independent
 packet reads for larger messages; one read per thread avoids that overhead
 for small ones.
 
-This initial protocol experiment uses CUDA C++ to express the exact
-aligned volatile 64-bit transactions explicitly. FlashInfer provides the
-optional JIT build/FFI utilities, not the A2A algorithm. The implementation is
-independent of TRT-LLM's bindings; a CuTe DSL port remains a possible follow-up.
+This protocol uses CUDA C++ to express the exact aligned volatile 64-bit
+transactions explicitly. FlashInfer provides the optional JIT build and FFI
+utilities, not the A2A algorithm. The implementation is independent of
+TRT-LLM's bindings.
 
 ## Contract and limits
 
@@ -139,7 +139,7 @@ two padding rows. The same kernel writes zero values and unit scales for
 those rows; the consumer GEMM receives the valid count `P*M`.
 
 Packet polling or chunk acquire fences establish readiness before quantization.
-Both variants share their existing rings and generations with ordinary BF16
+Both variants share their rings and generations with ordinary BF16
 A2A; there is no separate consumer-readiness protocol. Quantization matches the
 prepared quantizer: its native TRT-LLM path for unpadded rows, and its Triton
 path for padded rows, including their different rounding and zero-group rules.
@@ -149,19 +149,19 @@ the borrowed buffers before the next quantized call.
 Communication still carries BF16 data. The fusion removes local BF16 output
 materialization and a quantization launch, not link bytes. Persistent FP8 and
 scale outputs add `R*(K/P) + 4*R*K/(128*P)` bytes at the configured maximum `M`.
-The existing BF16 output remains available, and inverse exchange is unchanged.
+The BF16 output remains available, and inverse exchange is unchanged.
 
 ## Prequantized FP8 exchange
 
 `tokenspeed_a2a_lamport_fp8(state, inputs, input_scales, rows)` exchanges E4M3
-values and FP32 per-128 scales together through the existing tagged-packet
+values and FP32 per-128 scales together through the tagged-packet
 protocol. Both payloads are preserved bit for bit; the kernel performs no
 quantization. Each channel shard must contain complete 128-element groups.
 The common physical `rows` is explicit. Local inputs may have fewer rows or be
 empty; the kernel publishes zero padding for both values and scales.
 
 The result is borrowed E4M3 `[TP*rows,K/TP]` and row-major FP32 scales
-`[TP*rows,K/(128*TP)]`. Both fit in the existing BF16 output allocation.
+`[TP*rows,K/(128*TP)]`. Both fit in the BF16 output allocation.
 The packet ring and generation counter are shared with BF16 exchange, so
 interleaved formats follow the same serialized-stream lifetime. This entry
 point uses packet exchange; it does not select the BF16 chunk path.
@@ -194,8 +194,9 @@ Benchmark timings exclude startup/JIT. After 20 warmups, each sample times
 10 replays of a graph containing 100 exchanges using CUDA events, takes the
 maximum rank time, and reports the median of five samples. The timing includes
 output restoration. The benchmark is communication-only: it does not establish a
-projection or model speedup. AG/RS are latency references, not interchangeable
-A2A algorithms; compare their message-size definitions explicitly.
+projection or model speedup. AllGather and ReduceScatter are latency
+references, not interchangeable A2A algorithms; compare their message-size
+definitions explicitly.
 
 Lamport collective launches require full-grid co-residency (`blocks <= sm_count`).
 Concurrent blocking kernels must not pin SMs on the same device during the exchange.

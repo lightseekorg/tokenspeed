@@ -66,7 +66,8 @@ def register() -> None:
         priority=19,
     )
     def my_custom_attn_decode(q, kv_cache, page_table, seq_lens, **kwargs):
-        ...
+        # Kernel implementation omitted.
+        raise NotImplementedError
 ```
 
 `pyproject.toml`:
@@ -76,11 +77,13 @@ def register() -> None:
 name = "my-kernels-plugin"
 version = "0.1.0"
 # Pin tightly while the plugin contract is experimental.
-dependencies = ["tokenspeed-kernel==<exact-version>"]
+dependencies = ["tokenspeed-kernel==EXACT_VERSION"]
 
 [project.entry-points."tokenspeed_kernel.plugins"]
 my_plugin = "my_kernels_plugin:register"
 ```
+
+Replace `EXACT_VERSION` with the TokenSpeed-kernel version that the plugin uses.
 
 Install and load:
 
@@ -163,10 +166,11 @@ from tokenspeed_kernel.registry import register_kernel
     priority=15,
 )
 def my_experimental_gemm(a, b, **kwargs):
-    ...
+    # Kernel implementation omitted.
+    raise NotImplementedError
 ```
 
-## Disabling plugins
+## Disable plugins
 
 You can skip plugins without uninstalling them:
 
@@ -185,7 +189,7 @@ The names refer to entry-point names (the left-hand side of the
 `[project.entry-points."tokenspeed_kernel.plugins"]` table), not
 distribution names.
 
-## Inspection
+## Inspect plugins
 
 ```bash
 python -m tokenspeed_kernel.plugins list
@@ -218,7 +222,7 @@ for info in list_plugins():
 - A plugin whose `register()` raises does not crash discovery; discovery
   emits a `UserWarning` and other plugins continue loading.
 
-## Failure modes worth knowing
+## Failure modes
 
 - **No discovery call → no plugin kernels.** Forgetting to call
   `discover_plugins()` is silent.

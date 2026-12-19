@@ -58,8 +58,8 @@ rather than sending one rank down the other protocol. Measured on 2
 GB300 nodes (TP8 across one NVLink domain), BF16 [rows, 7168], CUDA graph of
 20 back-to-back calls / with a 256 MB L2 flush before each call, us:
 
-| rows | Lamport one/two-shot | BT | NVLS `ld_reduce` prototype |
-|-----:|---------------------:|---:|---------------------------:|
+| Rows | Lamport one/two-shot | BT | NVLS `ld_reduce` prototype |
+| ---: | ---: | ---: | ---: |
 | 8    | 5.7 / 5.7            | 6.5 / 8.4   | 11.5 / 13.6 |
 | 64   | 8.4 / 9.2            | 7.9 / 9.2   | 12.7 / 14.2 |
 | 128  | 10.8 / 11.8          | 10.2 / 11.3 | 14.1 / 15.9 |
@@ -92,8 +92,8 @@ BT serves every M above 32 and its finalize loads four elements per thread over
 one row elsewhere). Measured on 2 nodes of 4 SM107 GPUs (TP8 across two NVLink
 trays), CUDA graph of 10 back-to-back calls, us, deferred / finalized input:
 
-| rows | HT (GB300 presets) | BT |
-|-----:|-------------------:|---:|
+| Rows | HT (GB300 presets) | BT |
+| ---: | ---: | ---: |
 | 1025 | 45.6 / 38.1        | 24.1 / 18.5 |
 | 2048 | 64.5 / 56.7        | 44.2 / 33.4 |
 | 4096 | 103.8 / 97.7       | 78.7 / 60.0 |
@@ -103,8 +103,8 @@ The following table shows decode-width latency in microseconds for deferred
 input, measured over a CUDA graph of 40 calls that each read a scaled copy of
 the previous result, with the scaling kernel's time subtracted:
 
-| rows | LL   | BT, two elements, one row | BT, SM107 tuning |
-|-----:|-----:|--------------------------:|-----------------:|
+| Rows | LL | BT, two elements, one row | BT, SM107 tuning |
+| ---: | ---: | ---: | ---: |
 | 32   | 5.6  | 6.4                       | 6.2              |
 | 64   | 7.4  | 6.8                       | 6.5              |
 | 128  | 10.9 | 7.8                       | 7.1              |
@@ -191,7 +191,7 @@ that bound instead of after `timeout_ns`.
   from a 16-byte aligned base; it and `fetch_slots` stay allocated and
   unwritten until the window's event completes.
 
-### Failure
+### Failure behavior
 
 Every wait is bounded by `timeout_ns`. A peer that does not reach the window
 in time, a credit or arrival ahead of the epoch (the ranks launched different
@@ -349,7 +349,7 @@ acks the call (its count, released at system scope) into the root's workspace
 once all its CTAs have read, and the root's call `n` waits for every peer's
 ack of call `n - 1` after its stores, so call `n + 1` never overwrites a slot
 a peer still reads, while the wait stays off the peers' critical path. The
-state (`create_ll_broadcast_state`, collective, voted as above) holds its call
+state (`create_ll_broadcast_state`, using the same collective vote) holds its call
 count, peer addresses and acks in the head of its own symmetric workspace of
 `4 * cap_bytes` plus 128 bytes or more, and no other device memory.
 `AutoBackend` prepares one for the attention TP group (`prepare_broadcast`),
@@ -359,7 +359,6 @@ words keep the generic broadcast, as does the NCCL-only switch. On 8 GPUs over
 two nodes (212-SM GPUs), a captured 4352-byte broadcast behind a 1 us
 kernel takes about 4.2 us through multicast and 5.3 us with per-peer stores,
 where NCCL's takes 14 to 17 us.
-
 
 ## BF16 TP projections
 
@@ -390,7 +389,7 @@ token owner's receive buffer; a local-grid join and cross-rank exit barrier
 complete its stores. Owner offsets align to 32 rows.
 
 Row projection retains its input all-to-all, row buckets, producer-major
-partial buffers and consumption acknowledgements. Each CTA enters the existing
+partial buffers and consumption acknowledgements. Each CTA enters the
 reduction queue after its own GEMM tiles retire, so completed partials can be
 reduced while other CTAs continue computing. BF16 partials are summed in FP32
 in rank order and rounded to BF16. Negative zero is reserved for in-band
@@ -403,5 +402,5 @@ larger row GEMMs and column projections retain candidates up to width 256.
 All reachable variants compile and warm during preparation. Runtime row counts
 do not specialize the kernel.
 Prepare before graph capture and close collectively after destroying graphs;
-release/resume rebuilds the symmetric workspace through the existing
-communication lifecycle.
+release/resume rebuilds the symmetric workspace through the communication
+lifecycle.
