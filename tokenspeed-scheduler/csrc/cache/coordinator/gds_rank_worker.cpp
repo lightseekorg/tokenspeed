@@ -2722,7 +2722,9 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
 
     // Coalesces consecutive Disk KV registrations that may repair broken checkpoints holding
     // complete Disk State into a single deduplicated O(|touched subtree|) pass before any
-    // Disk erase or structural mutation so loss accounting stays strictly ordered.
+    // Disk erase or BoundaryTree/checkpoint membership mutation (kCheckpointReparent only
+    // updates CheckpointTree parent links and needs no barrier) so loss accounting stays
+    // strictly ordered.
     auto flush_pending_disk_repairs = [&]() {
         if (pending_disk_repair_bnodes.empty()) return;
         std::unordered_set<std::uint32_t> repair_visited;

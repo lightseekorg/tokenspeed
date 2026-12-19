@@ -3326,6 +3326,60 @@ TEST(GdsAsyncRankerTest, DiskGdsMinimizeNeverRestoresSiblingLeafSharingEvictedPr
     EXPECT_FALSE(cache.Disk().ContainsDiskCachedBlock(CacheKey{.group_id = 1, .content_hash = c2.Hash()}));
 }
 
+TEST(GdsAsyncRankerTest, DiskGdsMinimizeRestoresSiblingLeafWhenDeviceHoldsSharedPrefix) {
+    // Regression: same forkless sibling topology as above (C1, C2 sharing P0..P2 with no
+    // checkpoint at P2), EXCEPT Device still retains the 3 shared prefix pages P0..P2 while
+    // each leaf's private page 3 and State live on Disk only. When C2's group alone covers
+    // the 3-block KV demand (page 3 + P0..P2 on Disk = 4 KV blocks), Minimize() should
+    // restore C1 because Device(P0..P2) + Disk(C1) remains fully recoverable!
+    const auto specs = HybridSpecs();
+    BlockPool device{64, {1, 1}};
+    BlockPool host{64, {1, 1}};
+    BlockPool disk{32, {1, 1}};
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    const auto c1 = TestChain::Make(100, 4);
+    TestChain c2 = c1.Prefix(3);
+    {
+        std::vector<std::int32_t> page4{900, 901, 902, 903};
+        c2.tokens.insert(c2.tokens.end(), page4.begin(), page4.end());
+        c2.hashes.push_back(HashPrefixPage(page4, ContentHash{c2.hashes.back()}).ToString());
+    }
+    PublishChain(cache, c1);
+    PublishChain(cache, c2);
+    CopyChainToDisk(cache, disk, c1);
+    CopyChainToDisk(cache, disk, c2);
+
+    // Evict ONLY each leaf's State and private page 3 from Device; keep shared P0..P2 on Device!
+    for (const auto& chain : {c1, c2}) {
+        const auto s_loc = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = chain.Hash()});
+        ASSERT_TRUE(s_loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *s_loc));
+        const auto kv3_loc =
+            store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[3]}});
+        ASSERT_TRUE(kv3_loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv3_loc));
+    }
+    ASSERT_TRUE(ResolveBoundaryRecovery(store, c1.Hash()).Available());
+    ASSERT_TRUE(ResolveBoundaryRecovery(store, c2.Hash()).Available());
+
+    auto disk_pins = DrainEmptyBlocks(disk);
+    const std::array<std::uint32_t, 3> g{0, 0, 0};
+    const std::array<std::int32_t, 3> b{0, 0, 0};
+    EXPECT_EQ(cache.Disk().AcquireDiskBlocksPrefix(g, b).allocated, 3u);
+
+    // Exactly one sibling (C1, restored by Minimize) must survive and remain fully recoverable!
+    const bool c1_state = cache.Disk().ContainsDiskCachedBlock(CacheKey{.group_id = 1, .content_hash = c1.Hash()});
+    const bool c2_state = cache.Disk().ContainsDiskCachedBlock(CacheKey{.group_id = 1, .content_hash = c2.Hash()});
+    EXPECT_TRUE(c1_state);
+    EXPECT_FALSE(c2_state);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, c1.Hash()).Available());
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, c2.Hash()).Available());
+}
+
 TEST(GdsAsyncRankerTest, DiskKvWriteBeforeStateTransitionsDiskOnlyOkAndCoalescesRepair) {
     // Regression: writing Disk KV pages before tip State must stay fast and transition
     // disk_only_ok once State arrives; repairing multiple Disk KV pages under a broken
