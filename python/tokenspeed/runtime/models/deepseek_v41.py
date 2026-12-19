@@ -124,6 +124,9 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    mhc_post_pre_norm,
+    mhc_post_pre_norm_fp8_swizzled,
+    mhc_stream_mean,
     prepare_mhc_decode_weight,
     prepare_mhc_shifted_weight,
     try_mhc_decode_boundary,
@@ -3979,7 +3982,9 @@ def _v41_hc_post_pre(
     sinkhorn_iters: int,
     prefer_overlap: bool,
     quantize_fp8: bool,
+    quantize_fp8_swizzled: bool,
     fp8_staging: MegaMoEStagingBuffers | None,
+    allow_post_pre_fusion: bool,
     routed_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Prepare a consumer with its own weights at either sublayer boundary.
@@ -4079,6 +4084,42 @@ def _v41_hc_post_pre(
         if shifted is not None:
             residual, x, pre, post, comb, *quantized = shifted
             return residual, x, (pre, post, comb), tuple(quantized) or None
+    if (
+        allow_post_pre_fusion
+        and pending.addend is None
+        and residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.ndim == 3
+        and residual.shape[0] >= 256
+        and residual.shape[1] == 4
+        and residual.shape[2] % 128 == 0
+        and residual.is_contiguous()
+        and pending.x.is_contiguous()
+        and pending.post.is_contiguous()
+        and pending.comb.is_contiguous()
+        and pre_mix.is_contiguous()
+    ):
+        if quantize_fp8_swizzled:
+            residual, x, codes, scales = mhc_post_pre_norm_fp8_swizzled(
+                pending.x,
+                residual,
+                pending.post,
+                pending.comb,
+                pre_mix,
+                norm.weight,
+                norm.variance_epsilon,
+            )
+            return residual, x, None, (codes, scales)
+        residual, x = mhc_post_pre_norm(
+            pending.x,
+            residual,
+            pending.post,
+            pending.comb,
+            pre_mix,
+            norm.weight,
+            norm.variance_epsilon,
+        )
+        return residual, x, None, None
     return pending.finish(residual), None, None, None
 
 
@@ -4291,7 +4332,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 if pending_post is None
                 else pending_post.finish(hidden_states)
             )
-            captured = residual.mean(dim=1) if capture_input else None
+            captured = mhc_stream_mean(residual) if capture_input else None
             x = _v41_hc_input(residual, pre_mix, self.attn_norm)
             self.attn(positions, x, ctx, reduce_output=True)
             # A rank with no CED tail still joins the other DP ranks' MoE.
@@ -4413,8 +4454,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             sinkhorn_iters=self.hc_sinkhorn_iters,
             prefer_overlap=prefer_ffn_overlap,
             quantize_fp8=routed_out is not None,
+            quantize_fp8_swizzled=False,
             fp8_staging=ffn_staging,
             routed_out=routed_out,
+            allow_post_pre_fusion=not _v41_shared_takes_fp8(self.ffn),
         )
         shared_quantized = None
         if x is None and _v41_shared_takes_fp8(self.ffn):
@@ -4636,9 +4679,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             sinkhorn_iters=self.hc_sinkhorn_iters,
             prefer_overlap=False,
             quantize_fp8=False,
+            quantize_fp8_swizzled=False,
             fp8_staging=None,
+            allow_post_pre_fusion=False,
         )
-        captured = residual.mean(dim=1) if capture_input else None
+        captured = mhc_stream_mean(residual) if capture_input else None
         if mixes is None:
             mixes = v41_hc_mixes(
                 residual,
@@ -4796,11 +4841,14 @@ class DeepseekV41DecoderLayer(nn.Module):
                 # The prepared join writes the codes _v41_hc_input_fp8 does.
                 or self.hc_attn_shifted_weight is not None
             ),
+            quantize_fp8_swizzled=isinstance(attn_method, _ReferenceFp8LinearMethod)
+            and attn_method.prepared_weight_scales is not None,
             fp8_staging=None,
+            allow_post_pre_fusion=True,
         )
         # The model applies Engram before entry. Taps read the completed stream
         # even when MegaMHC also prepared this attention's input and coefficients.
-        captured = residual.mean(dim=1) if capture_input else None
+        captured = mhc_stream_mean(residual) if capture_input else None
         overlap = attn_overlap and attn_mixes is None
         consumer = torch.cuda.current_stream() if can_overlap else None
         _share_hc_residual(residual, self.hc_stream_fork, overlap)

@@ -1427,6 +1427,114 @@ def mhc_apply_pre_quantize_fp8(
     return kernel(residual, pre, norm_weight, norm_eps)
 
 
+def mhc_post_pre_norm(
+    hidden_states: _torch.Tensor,
+    residual: _torch.Tensor,
+    post: _torch.Tensor,
+    comb: _torch.Tensor,
+    pre: _torch.Tensor,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+) -> tuple[_torch.Tensor, _torch.Tensor]:
+    """Fuse mHC post-mapping with consumer pre-mix and RMSNorm.
+
+    Args:
+        hidden_states: Contiguous BF16 sublayer output ``[..., H]``.
+        residual: Contiguous BF16 residual streams ``[..., hc_mult, H]``.
+        post: Contiguous FP32 post coefficients ``[..., hc_mult]``.
+        comb: Contiguous FP32 combine matrix ``[..., hc_mult, hc_mult]``.
+        pre: Contiguous FP32 consumer pre coefficients ``[..., hc_mult]``.
+        norm_weight: Contiguous RMSNorm weight ``[H]``.
+        norm_eps: Positive RMSNorm epsilon.
+
+    Returns:
+        Updated BF16 residual ``[..., hc_mult, H]`` and normalized consumer
+        input ``[..., H]``.
+    """
+    kernel = select_kernel(
+        "residual",
+        "mhc_post_pre_norm",
+        format_signature(
+            hidden_states=dense_tensor_format(hidden_states.dtype),
+            residual=dense_tensor_format(residual.dtype),
+            post=dense_tensor_format(post.dtype),
+            comb=dense_tensor_format(comb.dtype),
+            pre=dense_tensor_format(pre.dtype),
+        ),
+        traits={"hc_mult": int(residual.shape[-2])},
+        override=None,
+        solution=None,
+    )
+    return kernel(hidden_states, residual, post, comb, pre, norm_weight, norm_eps)
+
+
+def mhc_post_pre_norm_fp8_swizzled(
+    hidden_states: _torch.Tensor,
+    residual: _torch.Tensor,
+    post: _torch.Tensor,
+    comb: _torch.Tensor,
+    pre: _torch.Tensor,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+) -> tuple[_torch.Tensor, _torch.Tensor, _torch.Tensor, _torch.Tensor]:
+    """Fuse mHC post, pre-mix, RMSNorm, and F8_128x4 swizzled FP8 output.
+
+    Args:
+        hidden_states: Contiguous BF16 sublayer output ``[..., H]``.
+        residual: Contiguous BF16 residual streams ``[..., hc_mult, H]``.
+        post: Contiguous FP32 post coefficients ``[..., hc_mult]``.
+        comb: Contiguous FP32 combine matrix ``[..., hc_mult, hc_mult]``.
+        pre: Contiguous FP32 consumer pre coefficients ``[..., hc_mult]``.
+        norm_weight: Contiguous RMSNorm weight ``[H]``.
+        norm_eps: Positive RMSNorm epsilon.
+
+    Returns:
+        Updated BF16 residual ``[..., hc_mult, H]``, BF16 normalized input
+        ``[..., H]``, E4M3 codes ``[tokens, H]``, and 1D F8_128x4 ``uint8``
+        UE8M0 scales.
+    """
+    kernel = select_kernel(
+        "residual",
+        "mhc_post_pre_norm_fp8_swizzled",
+        format_signature(
+            hidden_states=dense_tensor_format(hidden_states.dtype),
+            residual=dense_tensor_format(residual.dtype),
+            post=dense_tensor_format(post.dtype),
+            comb=dense_tensor_format(comb.dtype),
+            pre=dense_tensor_format(pre.dtype),
+        ),
+        traits={"hc_mult": int(residual.shape[-2])},
+        override=None,
+        solution=None,
+    )
+    return kernel(hidden_states, residual, post, comb, pre, norm_weight, norm_eps)
+
+
+def mhc_stream_mean(residual: _torch.Tensor) -> _torch.Tensor:
+    """Mean over stream axis ``-2`` of contiguous ``[..., HC, H]`` residuals.
+
+    Args:
+        residual: Residual streams shaped ``[..., hc_mult, H]``.
+
+    Returns:
+        Tensor shaped ``[..., H]`` in ``residual.dtype``.
+    """
+    if residual.ndim < 2 or not residual.is_cuda or not residual.is_contiguous():
+        return residual.mean(dim=-2)
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_stream_mean",
+            format_signature(residual=dense_tensor_format(residual.dtype)),
+            traits=None,
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return residual.mean(dim=-2)
+    return kernel(residual)
+
+
 def mhc_pre(
     residual: _torch.Tensor,
     fn: _torch.Tensor,
@@ -1739,7 +1847,10 @@ __all__ = [
     "mhc_init",
     "mhc_mixes",
     "mhc_post",
+    "mhc_post_pre_norm",
+    "mhc_post_pre_norm_fp8_swizzled",
     "mhc_pre",
+    "mhc_stream_mean",
     "pad_gated_residual_projection_weight",
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",

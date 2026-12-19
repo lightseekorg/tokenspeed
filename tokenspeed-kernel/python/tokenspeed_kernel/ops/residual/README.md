@@ -114,3 +114,18 @@ launch is 1.5 us to 1.9 us faster than the two at 8 rows to 64 rows. It is
 0.9 us faster at 128 rows and breaks even at 256 rows. It is 8% to 25% faster
 at 1,024 rows to 4,096 rows. Each call does the work of one finalize launch and
 one combine-norm launch.
+## Fused mHC post+pre-norm and stream mean
+
+`mhc_post_pre_norm` fuses the four-stream mHC post-mapping with the consumer's
+pre-mix weighted sum, BF16 rounding, and RMSNorm in one tiled Triton launch
+while leaving coefficient computation (`v41_hc_mixes`) free to overlap on an
+auxiliary stream.
+
+`mhc_post_pre_norm_fp8_swizzled` extends the same tiled pass with group-32 E4M3
+quantization and 1D `F8_128x4` `uint8` UE8M0 scales (including tail-row zero
+padding when `tokens % 128 != 0`) for prepacked block-scaled GEMMs. Token
+counts remain dynamic so one compiled binary serves every batch size.
+
+`mhc_stream_mean` computes the mean across the stream axis `-2` of contiguous
+`[..., HC, H]` residuals in FP32 with one vectorized Triton launch over column
+tiles, preserving BF16 rounding for power-of-two stream counts.

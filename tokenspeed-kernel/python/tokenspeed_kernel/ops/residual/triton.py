@@ -756,12 +756,12 @@ def _mhc_post_hc4_triton_kernel(
     # No early trigger: releasing the next kernel at exit measured faster.
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     hidden_block_id = tl.program_id(1)
     hidden_offsets = hidden_block_id * block_h + tl.arange(0, block_h)
     hidden_mask = hidden_offsets < hidden_size
     token_hidden_offset = token_id * hidden_size
-    token_residual_offset = token_id * 4 * hidden_size
+    token_residual_offset = token_id * (4 * hidden_size)
 
     hidden_values = tl.load(
         hidden_states + token_hidden_offset + hidden_offsets,
@@ -1202,7 +1202,7 @@ def triton_mhc_post(
     comb_flat = comb.view(-1, hc_mult, hc_mult)
     num_tokens = residual_flat.shape[0]
     if hc_mult == 4:
-        block_h = 256
+        block_h = 512
         enable_pdl = pdl_enabled()
         _mhc_post_hc4_triton_kernel[(num_tokens, triton.cdiv(hidden_size, block_h))](
             comb_flat,
@@ -1752,6 +1752,483 @@ def _mhc_pre_layer_norm_hc4_kernel(
     # the start, where its early CTAs slow this kernel down.
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _mhc_fp8_swizzled_scale_offset(row, column, k_tiles: tl.constexpr):
+    # Matches F8_128x4 layout: [Mtiles, 4, 32, Ktiles, 4].transpose(1, 3).
+    return (
+        (row // 128 * k_tiles + column // 4) * 512
+        + row % 32 * 16
+        + row // 32 % 4 * 4
+        + column % 4
+    )
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _mhc_post_pre_norm_hc4_kernel(
+    comb,
+    residual,
+    post,
+    hidden_states,
+    pre_mix,
+    weight,
+    residual_out,
+    x_out,
+    q_out,
+    s_out,
+    num_tokens,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    tile_h: tl.constexpr,
+    quantize_fp8: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    token_id = tl.program_id(0).to(tl.int64)
+    token_hidden_offset = token_id * hidden_size
+    token_residual_offset = token_id * (4 * hidden_size)
+    post_base = token_id * 4
+    comb_base = token_id * 16
+
+    post0 = tl.load(post + post_base).to(tl.float32)
+    post1 = tl.load(post + post_base + 1).to(tl.float32)
+    post2 = tl.load(post + post_base + 2).to(tl.float32)
+    post3 = tl.load(post + post_base + 3).to(tl.float32)
+    p0 = tl.load(pre_mix + post_base).to(tl.float32)
+    p1 = tl.load(pre_mix + post_base + 1).to(tl.float32)
+    p2 = tl.load(pre_mix + post_base + 2).to(tl.float32)
+    p3 = tl.load(pre_mix + post_base + 3).to(tl.float32)
+
+    c00 = tl.load(comb + comb_base + 0).to(tl.float32)
+    c01 = tl.load(comb + comb_base + 1).to(tl.float32)
+    c02 = tl.load(comb + comb_base + 2).to(tl.float32)
+    c03 = tl.load(comb + comb_base + 3).to(tl.float32)
+    c10 = tl.load(comb + comb_base + 4).to(tl.float32)
+    c11 = tl.load(comb + comb_base + 5).to(tl.float32)
+    c12 = tl.load(comb + comb_base + 6).to(tl.float32)
+    c13 = tl.load(comb + comb_base + 7).to(tl.float32)
+    c20 = tl.load(comb + comb_base + 8).to(tl.float32)
+    c21 = tl.load(comb + comb_base + 9).to(tl.float32)
+    c22 = tl.load(comb + comb_base + 10).to(tl.float32)
+    c23 = tl.load(comb + comb_base + 11).to(tl.float32)
+    c30 = tl.load(comb + comb_base + 12).to(tl.float32)
+    c31 = tl.load(comb + comb_base + 13).to(tl.float32)
+    c32 = tl.load(comb + comb_base + 14).to(tl.float32)
+    c33 = tl.load(comb + comb_base + 15).to(tl.float32)
+
+    var_sum = tl.zeros((), dtype=tl.float32)
+    num_tiles: tl.constexpr = (hidden_size + tile_h - 1) // tile_h
+    k_tiles: tl.constexpr = (hidden_size + 127) // 128
+
+    for t in tl.static_range(0, num_tiles):
+        offs = t * tile_h + tl.arange(0, tile_h)
+        mask = offs < hidden_size
+        hv = tl.load(
+            hidden_states + token_hidden_offset + offs,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        acc0 = post0 * hv
+        acc1 = post1 * hv
+        acc2 = post2 * hv
+        acc3 = post3 * hv
+
+        rv0 = tl.load(
+            residual + token_residual_offset + offs,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        acc0 = tl.fma(c00, rv0, acc0)
+        acc1 = tl.fma(c01, rv0, acc1)
+        acc2 = tl.fma(c02, rv0, acc2)
+        acc3 = tl.fma(c03, rv0, acc3)
+
+        rv1 = tl.load(
+            residual + token_residual_offset + hidden_size + offs,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        acc0 = tl.fma(c10, rv1, acc0)
+        acc1 = tl.fma(c11, rv1, acc1)
+        acc2 = tl.fma(c12, rv1, acc2)
+        acc3 = tl.fma(c13, rv1, acc3)
+
+        rv2 = tl.load(
+            residual + token_residual_offset + hidden_size * 2 + offs,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        acc0 = tl.fma(c20, rv2, acc0)
+        acc1 = tl.fma(c21, rv2, acc1)
+        acc2 = tl.fma(c22, rv2, acc2)
+        acc3 = tl.fma(c23, rv2, acc3)
+
+        rv3 = tl.load(
+            residual + token_residual_offset + hidden_size * 3 + offs,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        acc0 = tl.fma(c30, rv3, acc0)
+        acc1 = tl.fma(c31, rv3, acc1)
+        acc2 = tl.fma(c32, rv3, acc2)
+        acc3 = tl.fma(c33, rv3, acc3)
+
+        r0 = acc0.to(tl.bfloat16)
+        r1 = acc1.to(tl.bfloat16)
+        r2 = acc2.to(tl.bfloat16)
+        r3 = acc3.to(tl.bfloat16)
+        tl.store(
+            residual_out + token_residual_offset + offs,
+            r0,
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            residual_out + token_residual_offset + hidden_size + offs,
+            r1,
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            residual_out + token_residual_offset + hidden_size * 2 + offs,
+            r2,
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            residual_out + token_residual_offset + hidden_size * 3 + offs,
+            r3,
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+
+        # Preserve the BF16 rounding boundary before RMSNorm.
+        li = (
+            p0 * r0.to(tl.float32)
+            + p1 * r1.to(tl.float32)
+            + p2 * r2.to(tl.float32)
+            + p3 * r3.to(tl.float32)
+        ).to(tl.bfloat16)
+        tl.store(
+            x_out + token_hidden_offset + offs,
+            li,
+            mask=mask,
+            eviction_policy="evict_last",
+        )
+        li_f32 = li.to(tl.float32)
+        var_sum += tl.sum(tl.where(mask, li_f32 * li_f32, 0.0), axis=0)
+
+    norm_scale = tl.rsqrt(var_sum / hidden_size + eps)
+    for t in tl.static_range(0, num_tiles):
+        offs = t * tile_h + tl.arange(0, tile_h)
+        mask = offs < hidden_size
+        li_f32 = tl.load(x_out + token_hidden_offset + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        w = tl.load(
+            weight + offs, mask=mask, other=0.0, eviction_policy="evict_last"
+        ).to(tl.float32)
+        normalized = (li_f32 * norm_scale * w).to(tl.bfloat16)
+        tl.store(x_out + token_hidden_offset + offs, normalized, mask=mask)
+        if quantize_fp8:
+            values = tl.reshape(normalized.to(tl.float32), (tile_h // 32, 32))
+            amax = tl.maximum(tl.max(tl.abs(values), 1), 1.0e-4)
+            raw = amax * (1.0 / 448.0)
+            bits = raw.to(tl.int32, bitcast=True)
+            exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            scale = (exponent << 23).to(tl.float32, bitcast=True)
+            quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (tile_h,)).to(
+                tl.float8e4nv
+            )
+            tl.store(q_out + token_hidden_offset + offs, quantized, mask=mask)
+            scale_cols = t * (tile_h // 32) + tl.arange(0, tile_h // 32)
+            scale_offset = _mhc_fp8_swizzled_scale_offset(token_id, scale_cols, k_tiles)
+            tl.store(
+                s_out + scale_offset,
+                exponent.to(tl.uint8),
+                mask=scale_cols < hidden_size // 32,
+            )
+
+    if quantize_fp8:
+        padded_m = ((num_tokens + 127) // 128) * 128
+        pad_row = num_tokens + token_id
+        while pad_row < padded_m:
+            for t in tl.static_range(0, num_tiles):
+                scale_cols = t * (tile_h // 32) + tl.arange(0, tile_h // 32)
+                pad_offset = _mhc_fp8_swizzled_scale_offset(
+                    pad_row, scale_cols, k_tiles
+                )
+                tl.store(
+                    s_out + pad_offset,
+                    tl.zeros((tile_h // 32,), dtype=tl.uint8),
+                    mask=scale_cols < k_tiles * 4,
+                )
+            pad_row += num_tokens
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def _validate_mhc_post_pre_norm(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    pre: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    *,
+    require_fp8_alignment: bool,
+) -> tuple[int, int]:
+    """Validate shapes, dtypes, and contiguity for fused mHC post+pre-norm.
+
+    Args:
+        hidden_states: Contiguous BF16 sublayer output ``[..., H]``.
+        residual: Contiguous BF16 residual streams ``[..., 4, H]``.
+        post: Contiguous FP32 post mix ``[..., 4]`` or ``[..., 4, 1]``.
+        comb: Contiguous FP32 combine mix ``[..., 4, 4]``.
+        pre: Contiguous FP32 consumer pre mix ``[..., 4]``.
+        norm_weight: Contiguous BF16 RMSNorm weight ``[H]``.
+        norm_eps: Positive RMSNorm epsilon.
+        require_fp8_alignment: Whether ``H`` must be divisible by 128 for FP8
+            group-32 F8_128x4 scale output.
+
+    Returns:
+        Tuple ``(num_tokens, hidden_size)``.
+    """
+    if not hidden_states.is_cuda:
+        raise ValueError("mhc_post_pre_norm requires CUDA tensors")
+    if residual.ndim < 3 or residual.shape[-2] != 4:
+        raise ValueError("mhc_post_pre_norm requires residual shaped [..., 4, H]")
+    hidden_size = residual.shape[-1]
+    if hidden_size <= 0 or (require_fp8_alignment and hidden_size % 128 != 0):
+        raise ValueError(f"Unsupported hidden_size {hidden_size} for mhc_post_pre_norm")
+    prefix = residual.shape[:-2]
+    if hidden_states.shape != (*prefix, hidden_size):
+        raise ValueError("hidden_states shape must match residual without stream axis")
+    if pre.shape != (*prefix, 4):
+        raise ValueError("pre shape must match residual[..., :]")
+    if post.numel() != residual.numel() // hidden_size or comb.shape != (*prefix, 4, 4):
+        raise ValueError("post/comb shapes do not match residual")
+    if norm_weight.shape != (hidden_size,) or not norm_weight.is_contiguous():
+        raise ValueError(
+            f"norm_weight must be contiguous [{hidden_size}], got {tuple(norm_weight.shape)}"
+        )
+    if norm_eps <= 0:
+        raise ValueError(f"norm_eps must be positive, got {norm_eps}")
+    if not (
+        hidden_states.is_contiguous()
+        and residual.is_contiguous()
+        and post.is_contiguous()
+        and comb.is_contiguous()
+        and pre.is_contiguous()
+    ):
+        raise ValueError("mhc_post_pre_norm requires contiguous input tensors")
+    return residual.numel() // (4 * hidden_size), hidden_size
+
+
+@register_kernel(
+    "residual",
+    "mhc_post_pre_norm",
+    name="triton_mhc_post_pre_norm",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                hidden_states=dense_tensor_format(torch.bfloat16),
+                residual=dense_tensor_format(torch.bfloat16),
+                post=dense_tensor_format(torch.float32),
+                comb=dense_tensor_format(torch.float32),
+                pre=dense_tensor_format(torch.float32),
+            )
+        }
+    ),
+    traits={"hc_mult": frozenset({4})},
+    priority=Priority.PORTABLE,
+)
+def triton_mhc_post_pre_norm(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    pre: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse hc=4 mHC post-mapping with consumer pre-mix and RMSNorm."""
+    num_tokens, hidden_size = _validate_mhc_post_pre_norm(
+        hidden_states,
+        residual,
+        post,
+        comb,
+        pre,
+        norm_weight,
+        norm_eps,
+        require_fp8_alignment=False,
+    )
+    residual_out = torch.empty_like(residual)
+    x_out = torch.empty_like(hidden_states)
+    if num_tokens:
+        tile_h = min(1024, triton.next_power_of_2(hidden_size))
+        enable_pdl = pdl_enabled()
+        _mhc_post_pre_norm_hc4_kernel[(num_tokens,)](
+            comb.view(-1, 4, 4),
+            residual.view(-1, 4, hidden_size),
+            post.view(-1, 4),
+            hidden_states.view(-1, hidden_size),
+            pre.view(-1, 4),
+            norm_weight,
+            residual_out,
+            x_out,
+            x_out,
+            x_out,
+            num_tokens,
+            hidden_size=hidden_size,
+            eps=norm_eps,
+            tile_h=tile_h,
+            quantize_fp8=False,
+            enable_pdl=enable_pdl,
+            num_warps=4,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    return residual_out, x_out
+
+
+@register_kernel(
+    "residual",
+    "mhc_post_pre_norm_fp8_swizzled",
+    name="triton_mhc_post_pre_norm_fp8_swizzled",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                hidden_states=dense_tensor_format(torch.bfloat16),
+                residual=dense_tensor_format(torch.bfloat16),
+                post=dense_tensor_format(torch.float32),
+                comb=dense_tensor_format(torch.float32),
+                pre=dense_tensor_format(torch.float32),
+            )
+        }
+    ),
+    traits={"hc_mult": frozenset({4})},
+    priority=Priority.PORTABLE,
+)
+def triton_mhc_post_pre_norm_fp8_swizzled(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    pre: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse hc=4 mHC post, pre-mix, RMSNorm, and F8_128x4 FP8 quantization."""
+    num_tokens, hidden_size = _validate_mhc_post_pre_norm(
+        hidden_states,
+        residual,
+        post,
+        comb,
+        pre,
+        norm_weight,
+        norm_eps,
+        require_fp8_alignment=True,
+    )
+    residual_out = torch.empty_like(residual)
+    x_out = torch.empty_like(hidden_states)
+    codes = torch.empty(
+        (num_tokens, hidden_size),
+        dtype=torch.float8_e4m3fn,
+        device=residual.device,
+    )
+    scale_count = triton.cdiv(num_tokens, 128) * 128 * triton.cdiv(hidden_size, 128) * 4
+    scales = torch.empty((scale_count,), dtype=torch.uint8, device=residual.device)
+    if num_tokens:
+        tile_h = min(1024, triton.next_power_of_2(hidden_size))
+        enable_pdl = pdl_enabled()
+        _mhc_post_pre_norm_hc4_kernel[(num_tokens,)](
+            comb.view(-1, 4, 4),
+            residual.view(-1, 4, hidden_size),
+            post.view(-1, 4),
+            hidden_states.view(-1, hidden_size),
+            pre.view(-1, 4),
+            norm_weight,
+            residual_out,
+            x_out,
+            codes,
+            scales,
+            num_tokens,
+            hidden_size=hidden_size,
+            eps=norm_eps,
+            tile_h=tile_h,
+            quantize_fp8=True,
+            enable_pdl=enable_pdl,
+            num_warps=4,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    return residual_out, x_out, codes, scales
+
+
+@triton.jit
+def _mhc_stream_mean_kernel(
+    x_ptr,
+    y_ptr,
+    hidden_size: tl.constexpr,
+    hc_mult: tl.constexpr,
+    block_h: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * block_h + tl.arange(0, block_h)
+    mask = col < hidden_size
+    base = row * (hc_mult * hidden_size) + col
+    acc = tl.zeros((block_h,), dtype=tl.float32)
+    for stream in tl.static_range(hc_mult):
+        acc += tl.load(x_ptr + base + stream * hidden_size, mask=mask, other=0.0).to(
+            tl.float32
+        )
+    tl.store(
+        y_ptr + row * hidden_size + col,
+        (acc * (1.0 / hc_mult)).to(y_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@register_kernel(
+    "residual",
+    "mhc_stream_mean",
+    name="triton_mhc_stream_mean",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(("residual",), "dense", _DTYPES),
+    priority=Priority.PORTABLE,
+)
+def triton_mhc_stream_mean(residual: torch.Tensor) -> torch.Tensor:
+    """Mean across the stream axis of contiguous ``[..., HC, H]`` residuals."""
+    if not residual.is_contiguous():
+        raise ValueError("mhc_stream_mean requires a contiguous residual tensor")
+    hc = residual.shape[-2]
+    hidden = residual.shape[-1]
+    tokens = residual.numel() // (hc * hidden)
+    out = residual.new_empty((*residual.shape[:-2], hidden))
+    if tokens:
+        block_h = min(2048, triton.next_power_of_2(hidden))
+        num_warps = 8 if block_h >= 2048 else 4
+        _mhc_stream_mean_kernel[(tokens, triton.cdiv(hidden, block_h))](
+            residual,
+            out,
+            hidden_size=hidden,
+            hc_mult=hc,
+            block_h=block_h,
+            num_warps=num_warps,
+        )
+    return out
 
 
 def mhc_pre_layer_norm_hc4(
