@@ -221,9 +221,12 @@ def _draft_executor(events):
             # Echo the index lengths into the next round's candidate rows.
             return accept_lengths[:, None].expand(-1, self.spec_num_tokens)
 
-    class _FutureInputMap:
-        def __setitem__(self, _key, _value):
+    class _States(RuntimeStates):
+        def mark_spec_candidates_drafted(self, req_pool_indices):
+            assert self.future_input_map[req_pool_indices].tolist() == [[1, 1, 1, 1]]
             events.append("future-input")
+            super().mark_spec_candidates_drafted(req_pool_indices)
+            events.append("candidates-real")
 
     executor = ModelExecutor.__new__(ModelExecutor)
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
@@ -232,8 +235,8 @@ def _draft_executor(events):
     executor.device_module = SimpleNamespace(current_stream=lambda: None)
     executor.forward_step = SimpleNamespace(draft_overlap=None)
     executor.input_buffers = SimpleNamespace(
-        req_pool_indices_buf=torch.tensor([0]),
-        state_write_req_pool_indices_buf=torch.tensor([0]),
+        req_pool_indices_buf=torch.tensor([1]),
+        state_write_req_pool_indices_buf=torch.tensor([1]),
     )
     executor.grammar_runtime = None
     executor.drafter = _Drafter(spec_num_tokens=4)
@@ -242,12 +245,7 @@ def _draft_executor(events):
     executor.config = SimpleNamespace(
         spec_algo="EAGLE3", pp_size=1, output_length=4, spec_num_tokens=4
     )
-    executor.runtime_states = SimpleNamespace(
-        future_input_map=_FutureInputMap(),
-        valid_cache_lengths=torch.zeros(1, dtype=torch.int32),
-        mark_spec_candidates_drafted=lambda _rows: events.append("candidates-real"),
-        vocab_size=32,
-    )
+    executor.runtime_states = _States(1, 32, 32, 4, "cpu")
     executor.nan_guard = SimpleNamespace(
         audit_logits=lambda *_args: None,
         merge_oov=lambda *_args: None,
@@ -280,6 +278,7 @@ def test_draft_final_step_follows_the_complete_drafter_run():
 
     executor._forward_step(bs=1, ctx=ctx, sampling_info=object())
 
+    assert executor.runtime_states.spec_candidates_ready.tolist() == [False, True]
     assert events == [
         "prepare-target",
         "draft-write-0",
@@ -461,6 +460,7 @@ def test_input_allocation_covers_decode(
         device="cpu",
         max_num_seqs=160,
         enable_memory_saver=False,
+        full_vocab_top_k=0,
         data_parallel_size=dp_size,
         chunked_prefill_size=prefill_tokens,
         output_length=width,
@@ -468,7 +468,6 @@ def test_input_allocation_covers_decode(
         spec_algo="EAGLE" if width > 1 else None,
         spec_num_tokens=width,
         state_checkpoint_in_forward=False,
-        full_vocab_top_k=0,
     )
     with pytest.raises(AllocationChecked):
         ModelExecutor(

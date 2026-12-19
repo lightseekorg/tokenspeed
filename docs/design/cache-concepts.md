@@ -394,7 +394,7 @@ entry: when placement has mixed access epochs inside parents, that is most of
 the cache, and `Minimize` hands nearly all of it back. Each non-State cached
 group's Device and Host indexes therefore keep, per LCM parent, its entry count
 and newest access epoch (`PrefixCacheIndex::ParentEntries`), and both Device
-(`AdmissionPlanner::candidatesThroughParentFit`) and single-shot Host placement
+(`DeviceEvictionPlanner::candidatesThroughParentFit`) and single-shot Host placement
 (`TierEvictionPlanner::FitWhole`) build the walk's selection through the
 demand's first fit via `PlanParentFitEviction`: merging non-State
 `EmptiableParents`, a State-only checkpoint-aging traversal (preserving
@@ -406,6 +406,36 @@ same order, and falls back to the walk where its prerequisites do not hold
 (segment eviction, a reclaim in a cached non-State group, or seeded/Disk-copy
 Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
 the same plans on both Device and Host.
+
+For write-back with only prefix-closed cached groups and up to 32 cached
+blocks per page, evicting any Device block at a boundary removes the same
+subtree. `selectClosedSegments` ranks each boundary by its earliest block
+in LRU order. Request reclaims and lone-request recovery use the block walk.
+Only ranked trees pool segment storage and retain it until teardown.
+Protected hits block ancestors for one admission. After each attempt,
+`BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
+on reuse, and clears the path on removal. Peer exports disable pin reuse
+because a peer can release a reference during a scan.
+
+Set both parameters to enable proactive eviction or omit both to keep it
+disabled. For example,
+`--kv-cache-proactive-eviction-watermark 0.95` targets 5% free Device KV
+capacity for the expected mix of cache groups. With
+`--kv-cache-proactive-eviction-fraction 0.5`, the scheduler
+tries to recover half the shortfall after admission. If 1% is free, that
+round targets 3%. The existing eviction policy selects victims and any
+write-backs join the same plan. Admission can still use the reserve and
+evict on demand.
+
+Watermark maintenance plans separately for the shared Device parents and
+the independent L1-mapped Host slots. If placement fails, only that pool
+backs off for 1, 3, 7, up to 63 maintenance rounds. Clearing Device cache
+resets both delays. Once a pool meets its target, the scheduler resets
+that pool's failure count and skips victim selection.
+Write-through and shared L2 writes pin the sources they can send before
+maintenance runs. Under write-back, maintenance runs before the plan drains
+eviction stores. A round that performed lone-request recovery skips
+maintenance because a relocated page may still be waiting for its copy.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
@@ -452,12 +482,14 @@ no additional recency index over all entries is maintained.
 Duplicate scans expand only prefix-closed groups and reuse key storage across
 boundaries. Victim inspection reads non-owning snapshots, so merely ranking
 entries does not create temporary block owners.
-While visiting pinned Device copies first, the ordered scan retains borrowed
-snapshots of the unpinned entries it skips. If placement still needs them,
-it consumes those snapshots in the same order without traversing the index
-again. Both ownership classes are observed within the same unchanged plan.
-Admission and Host placement keep temporary lookup nodes in a memory
-resource scoped to the plan; Host placement also uses it for snapshots.
+The ordered scan skips pinned Host copies and visits held Device copies
+first. For each deferred copy it keeps only a borrowed key, the Device access
+epoch, and the Host location. If placement needs those copies, it consumes
+them in order without traversing the index again. Both passes observe the
+same ownership state within one plan.
+Host placement reserves snapshot space from each boundary's Host entry
+count. Flat tables track selected pages and locations within the plan.
+The victim list determines eviction order and the reverse restoration order.
 The returned plan owns its victim list and the arena holding the victims'
 members until the admission commits; no snapshot, lookup table or planner
 arena survives the call. Every later plan observes fresh ownership, access
@@ -1330,7 +1362,7 @@ Perception rules per directory:
   hint, and queues the node the removal stops at for the dead-entry
   collection. Each change of a State checkpoint's residency reaches
   `CheckpointTree` the same way. No match reads it, evicting by segments selects along it
-  (`AdmissionPlanner`, and the Host's segment plan, `AcquireHostSegments`),
+  (`DeviceEvictionPlanner`, and the Host's segment plan, `AcquireHostSegments`),
   the collection of dead prefix entries finds them through it, and its walks
   follow parent pointers and insertion-ordered lists, never the map, so
   mirrored ranks agree.
@@ -1463,10 +1495,10 @@ the components through the coordinator's accessors (`Store()`,
 `Evictor()`, `Prober()`, `Storage()`, `History()`, `Host()`). The coordinator orchestrates
 the request-level operations that change the cache -- admit, publish,
 restore, free -- over them, and choosing Device victims stays with the
-planner (`AdmissionPlanner`). The admission vocabulary (`PrefixProbe`,
+planner (`DeviceEvictionPlanner`). The admission vocabulary (`PrefixProbe`,
 `AdmissionResult`, …) is in `admission_types.h`. A rare path works through the same interfaces:
 `LoneRequestAdmission` (`lone_request_admission.h`, `scheduler.md` §1.4)
-plans with its own planner through `CacheCoordinator::AdmitWith` and moves
+supplies its eviction planner through `CacheCoordinator::AdmitWith` and moves
 blocks through the store and the evictor, without reaching the
 coordinator's internals.
 
@@ -1674,7 +1706,7 @@ Its responsibilities:
   something can reuse them (`SchedulerConfig::PublishesCompletedPages`,
   [scheduler §1](scheduler.md#1-admission-is-per-chunk)). Prefix-closed
   groups match first; non-closed groups (SWA, State) match only within the
-  boundary the closed groups settled (`match_order_` enforces this).
+  boundary the closed groups settled (`match_order` enforces this).
   A publication point is the request's computed frontier `T`
   (`Request::NumComputedTokens()`); when `T` is not a multiple of
   `prefix_granularity` the partial page holding rows `[kP, T)` is published
@@ -1734,7 +1766,7 @@ Its responsibilities:
   admission or a restore that evicts them counts them as request reclaim
   ([Scheduler §1.2](scheduler.md#12-state-groups-two-slots-natural-checkpoints)
   gives why and when a later request unmarks it).
-  Replayable groups are outside `match_order_` and skip publication on both
+  Replayable groups are outside `match_order` and skip publication on both
   tiers — never registered, never streamed to Host, never counted by
   `DeviceBoundaryResidency` — because their rows are approximations the
   model regenerates from re-fed tokens, not a function of the prefix alone.
@@ -1861,6 +1893,15 @@ Its responsibilities:
   waits for, with its Device metadata, or not at all (`SettleEvictedSegment`,
   which also drops what a cap or the loss of every checkpoint boundary under
   it made dead meanwhile).
+  For one drain the pending records keep each boundary and interned key
+  alive. Merging and row deduplication can use these identities, including
+  the group and page offset. Transfer batches check for duplicate rows
+  before moving content hashes into columns. Only snapshot operations may
+  have no page rows because they also transfer a slot-state blob.
+  Settlement consumes the segment and releases its Host and preservation
+  references before the next segment, including when placement fails or
+  every block is already on the Host. At each ACK the transfer manager
+  settles ready segments in drain order and compacts pending waits once.
   A superseded input (above) an admission or a restore evicts is dropped, as
   the reclaim of the request that superseded it.
   Write-through's publication and finish stores and L3 prefetches take Host
@@ -1907,6 +1948,15 @@ Its responsibilities:
   order. A tail can resume only a prompt that shares its partial page.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
+  Host segment planning uses the same lower bound on removals as Device
+  admission. It rechecks capacity after enough removals to close the parent
+  shortfall, then checks each restoration. The eviction commit prefetches
+  location slots, entries, and removal data in stages. For pools that track
+  common entries, it reads paired copies directly from the index.
+  Acquiring a paired Host copy for write-back pins its boundary until the
+  last external reference is released, just like a Host lookup by key.
+  When a mutation callback can change the other tier, eviction counters
+  recheck peer residency after removal.
   The boundary tree counts each node's closed-group duplicates as entries
   arrive and leave; whether a page completes the Device prefix is read off
   the counts along its ancestors when a scan needs it, including gaps opened
@@ -2137,10 +2187,10 @@ Its responsibilities:
   `server_args`. The metadata-only `/update_weight_version` endpoint rejects
   updates because it cannot coordinate worker namespaces or cache clearing.
   See [asynchronous L3](async-l3-cache.md) for ownership and retirement, and
-  [server configuration](../configuration/server.md#host-l2-and-mooncake-store-l3)
+  [server configuration](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3)
   for deployment settings.
 * **Reclamation and lifecycle.** `ReclaimExpired`, `Free`,
-  `ClearDeviceCache`/`ClearCache`, and `NumNewlyReleasableLcmBlocks` for
+  `ClearDeviceCache`/`ClearCache`, and `EstimateReleasableCapacity` for
   ranking retraction (preemption) victims. Device and Host evictions are
   counted by reason (`DeviceEvictionStats`, `HostEvictionStats` in
   `cache_evictor.h`); the counts are accounting only and never change
@@ -2241,23 +2291,25 @@ claim remote objects as resident data.
 
 ### `AdmissionPlanner` (`admission_planner.h`, internal to the coordinator)
 
-The internal capacity planner behind `Admit`. It runs entirely on shadow
-occupancy — never mutating the real pool — and answers: *which cached blocks
-must be evicted for this admission to fit, while protecting the current
-prefix hits?* Its request inputs are immutable. Capacity calculation returns
-the block demands and copy-in reservations; candidate-constraint construction
-returns the protected locations and request releases. Checks and victim-set
-expansion receive these values explicitly. A local `AdmissionSelectionState`
-owns the mutable shadow, selected sets and traversal bookkeeping for one
-attempt. `Plan` returns its decisions, with no output references captured in
-the planner; the same request view can be planned again independently.
+`AdmissionPlanner` computes block demands and copy-in reservations from
+an immutable request view. If the demand already fits, admission skips
+victim selection. Otherwise it checks a capacity bound, then passes the
+demand, protected hits and request releases to `DeviceEvictionPlanner`
+(`device_eviction_planner.h`). Watermark maintenance calls the same
+eviction planner directly with a reserve demand and no request releases.
+Each attempt has its own `DeviceEvictionSelection` for shadow occupancy,
+selected sets and traversal state. Planning leaves the pool unchanged.
+Both callers record the pins discovered during the scan after planning
+and before committing any victims, including when the search failed.
 
 The algorithm: first check whether existing local holes plus
 empty parents fit with zero eviction. Before selecting victims, a relaxed
 capacity bound may reject an impossible admission. It overestimates removable
 cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
-be shared or null; bucket, cache pin and segment restrictions are relaxed.
+be shared or null. The bound ignores bucket and segment constraints.
+It counts unpinned entries when pin reuse is enabled and uses the available
+order otherwise, since the pin counter can lag a peer's release.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the
@@ -2304,6 +2356,8 @@ under the write-back policy cached members are recorded as one segment for the
 plan's write-back drain, including reusable released inputs. Superseded inputs
 remain excluded. `request_reclaim_for_write_back` counts the reclaimed entries
 considered by that drain, so its outcomes reconcile with eviction counts.
+Proactive evictions count separately under `device_evictions.watermark`
+and contribute to the same write-back outcomes.
 The shadow occupancy is a class of its own
 (`ShadowOccupancy`, `shadow_occupancy.h`) over one pool — holes per bucket,
 empty parents, the occupants left in each parent a victim leaves — with the
@@ -2388,10 +2442,10 @@ each one whole.
 When the shared pages leave the demand unmet as well, an admission whose
 request no other one holds pages beside (`LoneRequestAdmission::Admit`, which the
 scheduler calls once such a request's `Admit` failed) takes the candidates
-the segment rules passed over again, block by block. That pass is the lone
-request's own planner, `LoneRequestPlanner` (`coordinator/lone_request_admission.cpp`),
-a subclass that goes on where `AdmissionPlanner` stops: the ordinary planner
-has no notion of it. Block by block, a checkpoint leaves
+the segment rules passed over again, block by block. The ordinary admission
+planner uses `LoneRequestEvictionPlanner` for this retry. Compaction uses
+the same block expansion and checks its dense layout with `LoneRequestPlanner`
+(`coordinator/lone_request_admission.cpp`). Block by block, a checkpoint leaves
 alone with every State group's at its hash, as a nested one does — at a tail
 its eviction also takes the tail's other unpinned blocks, the KV block
 included, which the plan does not count; a page leaves with the blocks of its
@@ -3102,7 +3156,7 @@ stage whose fields miss the group -- so that rank sends nothing for it. The
 prefill checks those decisions against its cache groups once, when the decode
 registers (`validate_rank_owner_filters`); the sender applies them as given.
 A sharded source leaves the equal-TP empty-fragment route (one predicate,
-`_uses_whole_copy_route`, decides it for routing and served-rank sets alike),
+`uses_whole_copy_route`, decides it for routing and served-rank sets alike),
 but the sender folds every fragment with one contiguous span per page -- a
 whole field, or a head slice whose rows collapsed into one -- into its group's
 pages x fields grid, so KVP, pipeline stages, and replicated fields across
@@ -3328,7 +3382,7 @@ not require a GDN component. Recurrent shapes and replay settings are read
 only when that component exists; a recurrent layer label without matching
 linear-attention geometry still fails during recipe construction.
 
-### Splitting a KPool selection over attention-TP ranks
+### KPool selection split over attention-TP ranks
 
 Attention TP shards the attention heads, not the indexer: every rank of the
 attention-TP group projects the same index queries over the whole index

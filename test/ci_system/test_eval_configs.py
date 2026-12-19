@@ -55,7 +55,7 @@ DATASETS = {
         "dataset_args": json.loads(GPQA_HUGGINGFACE_DATASET_ARGS)["gpqa_diamond"],
     },
     "gsm8k": {
-        "count": 14,
+        "count": 15,
         "dataset_args": {"dataset_id": "openai/gsm8k"},
     },
     "mmlu": {

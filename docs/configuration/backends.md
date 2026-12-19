@@ -33,7 +33,7 @@ draft K/V and model state into a shared plane. Dense MXFP8 uses a separate
 interleaved scale plane with the same atom page IDs.
 
 Set `TOKENSPEED_QWEN_FLAT_KV=0` before startup to select the plane-based layout
-for Qwen3, Qwen3.5, Qwen3.8, and Qwen4-Exp decoders, including ASR and Omni.
+for Qwen3, Qwen3.5, Qwen3.8, and Qwen4-Exp decoders.
 Use the same setting on prefill and decode workers in a P/D deployment.
 L3 identity follows the selected layout.
 

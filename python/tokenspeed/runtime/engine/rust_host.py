@@ -123,7 +123,10 @@ from tokenspeed.runtime.engine.rank_setup import (
     resolve_chunked_prefill_size,
     scheduler_config_from_args,
 )
-from tokenspeed.runtime.engine.result_buffers import completed_result
+from tokenspeed.runtime.engine.result_buffers import (
+    completed_result,
+    unpack_draft_probs,
+)
 from tokenspeed.runtime.engine.scheduler_utils import (
     cache_event_to_payload,
     cache_ops_from_plan,
@@ -691,6 +694,8 @@ class HostConfig:
         stream_interval: The server's streaming interval.
         spec_num_tokens: The verify width with speculative decoding, else
             None.
+        require_remote_draft_probs: Whether this PD rank transfers dense
+            proposal probabilities for first verify.
         ngram_context_len: Predecessors Engram reads per token, 0 for a
             model without Engram.
         request_token_history: The model reads each request's committed
@@ -800,6 +805,7 @@ class HostConfig:
     logprob_servability: LogprobServability
     stream_interval: int
     spec_num_tokens: int | None
+    require_remote_draft_probs: bool
     ngram_context_len: int
     request_token_history: bool
     request_token_history_lookback: int | None
@@ -1339,12 +1345,13 @@ class HostDataPlane:
 
     def land(
         self,
-        spec_candidates: tuple[int, list[int]] | None,
+        spec_candidates: tuple[int, list[int], bytes | None] | None,
         cache_slot: int | None,
     ) -> None:
-        """D role: a remote prefill landed; write its drafter candidates
-        ``(slot, ids)`` and make ``cache_slot`` ready for the first decode
-        (``run_remote_prefill_landing``)."""
+        """Land the candidates and optional FP32 proposal rows before first decode."""
+        if spec_candidates is not None:
+            slot, ids, payload = spec_candidates
+            spec_candidates = slot, ids, unpack_draft_probs(payload)
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
     def idle_forward(
@@ -2050,6 +2057,7 @@ class HostBootstrap:
                 spec_num_tokens=(
                     decode_input_tokens if spec_algorithm is not None else None
                 ),
+                require_remote_draft_probs=specs.require_remote_draft_probs,
                 ngram_context_len=ngram_context_len,
                 request_token_history=model_config.requires_request_token_history,
                 request_token_history_lookback=(

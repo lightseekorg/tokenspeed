@@ -568,9 +568,11 @@ def test_idle_graph_grammar_adds_an_identity_batch():
     ]
 
 
-def test_drafter_future_inputs_keep_original_request_rows():
+@pytest.mark.parametrize("proposes_on_prefill", [False, True])
+def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
     import contextlib
 
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.execution.types import ForwardLogprobs
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
@@ -584,13 +586,13 @@ def test_drafter_future_inputs_keep_original_request_rows():
             RUNTIME + "execution/model_executor.py", "drafter_accept_lengths"
         ),
     )
-    future_inputs = torch.full((6, 3), 77, dtype=torch.int32)
+    states = RuntimeStates(5, 64, 64, 3, "cpu")
+    states.future_input_map.fill_(77)
     draft_tokens = torch.tensor(
         [[11, 12, 13], [-99, -99, -99], [21, 22, 23], [31, 32, 33]]
     )
     tokens = torch.tensor([11, 21, 22, 23, 31, 32, 33])
     lengths = torch.tensor([1, 0, 2, 1])
-    drafted: list[int] = []
     executor = SimpleNamespace(
         tree_spec=None,
         capturable_grammar=None,
@@ -599,6 +601,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         attn_backend=CachePoolBinding(),
         device_module=SimpleNamespace(current_stream=lambda: None),
         drafter=SimpleNamespace(
+            proposes_on_prefill=proposes_on_prefill,
             prepare_target_forward=lambda ctx: None,
             target_forward_context=lambda ctx: contextlib.nullcontext(),
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
@@ -606,13 +609,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         ),
         config=SimpleNamespace(pp_size=1),
         nan_guard=NanGuard(4, "cpu"),
-        runtime_states=SimpleNamespace(
-            future_input_map=future_inputs,
-            valid_cache_lengths=torch.zeros(6, dtype=torch.int32),
-            mark_spec_candidates_drafted=lambda rows: drafted.extend(rows.tolist()),
-            input_vocab_size=64,
-            vocab_size=64,
-        ),
+        runtime_states=states,
         input_buffers=SimpleNamespace(
             state_write_req_pool_indices_buf=torch.tensor([4, 2, 5, 1]),
             req_pool_indices_buf=torch.tensor([4, 2, 5, 1]),
@@ -632,7 +629,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         graph_state_commit=None,
     )
     forward(executor, 4, ctx, None)
-    assert future_inputs.tolist() == [
+    assert states.future_input_map.tolist() == [
         [77, 77, 77],
         [31, 32, 33],
         [77, 77, 77],
@@ -640,9 +637,10 @@ def test_drafter_future_inputs_keep_original_request_rows():
         [11, 12, 13],
         [21, 22, 23],
     ]
-    # The rows the drafter wrote now hold real candidates; the skipped row
-    # (its request produced no output) is not marked.
-    assert sorted(drafted) == [1, 4, 5]
+    # Only a proposing prefill publishes candidates alongside its anchor.
+    # The unfinished chunk in slot 2 never publishes a window.
+    drafted = states.spec_candidates_ready.nonzero().flatten().tolist()
+    assert drafted == ([1, 4, 5] if proposes_on_prefill else [1, 5])
 
 
 @pytest.mark.parametrize(

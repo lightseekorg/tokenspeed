@@ -386,6 +386,9 @@ class DefaultModelLoader(BaseModelLoader):
             return model_path
         return None
 
+    # Inside weights.read_copy: separates locating or downloading the
+    # checkpoint from reading it.
+    @startup_phase("weights.prepare")
     def _prepare_weights(
         self,
         model_name_or_path: str,

@@ -106,7 +106,7 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
 
 CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-                       std::int32_t checkpoint_retention_leaf_distance)
+                       std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
     : write_back_evictions_{write_back_evictions},
       pool_{pool},
       host_pool_{host_pool},
@@ -126,6 +126,20 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
     // Host writes back to Disk, and Disk feeds only Host.
     _assert(disk_pool_ == nullptr || (host_pool_ != nullptr && write_back_evictions),
             "a Disk tier needs a Host tier under the write-back policy");
+    // Bound the cost of maintaining a boundary's small, ordered member list.
+    constexpr std::int32_t kMaxRankedBlocksPerPage = 32;
+    if (write_back_evictions && metadata_.num_state_groups == 0 &&
+        std::ranges::all_of(groups_, [](const CacheGroup& group) {
+            return group.Spec().replayable || (group.Matcher().IsPrefixClosed() && !group.Spec().sink_tokens);
+        })) {
+        std::int64_t blocks = 0;
+        for (const CacheGroup& group : groups_) {
+            if (!group.Spec().replayable) blocks += BlocksPerBoundary(group.Id());
+        }
+        if (blocks > 0 && blocks <= kMaxRankedBlocksPerPage) {
+            boundary_tree_.EnableDeviceSegmentRanking(reuse_device_pins);
+        }
+    }
     for (CacheGroup& group : groups_) {
         const CacheGroupSpec& spec = group.Spec();
         if (spec.l1_mapped_host_blocks) {

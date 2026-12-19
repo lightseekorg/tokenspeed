@@ -72,7 +72,7 @@ struct Prompt {
     }
     ContentHash End() const { return tail ? tail->hash : ContentHash{hashes.back()}; }
     // The Full group's keys, then the checkpoint's in each of state_groups.
-    std::vector<CacheKey> Keys(std::vector<std::uint32_t> state_groups) const {
+    std::vector<CacheKey> Keys(const std::vector<std::uint32_t>& state_groups) const {
         std::vector<CacheKey> keys;
         for (const std::string& hash : hashes) {
             keys.push_back(CacheKey{.group_id = kFull, .content_hash = ContentHash{hash}});

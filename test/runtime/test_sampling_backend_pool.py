@@ -27,7 +27,6 @@ the test doesn't invoke any flashinfer kernels.
 import dataclasses
 import os
 import sys
-from unittest.mock import patch
 
 import pytest
 
@@ -39,7 +38,6 @@ register_cuda_ci(est_time=30, suite="runtime-1gpu")
 import torch  # noqa: E402
 from torch.profiler import ProfilerActivity, profile  # noqa: E402
 
-import tokenspeed.runtime.sampling.backends.triton as triton_backend_module  # noqa: E402
 from tokenspeed.runtime.execution.forward_step import (  # noqa: E402
     ForwardStepRunner,
 )
@@ -92,7 +90,6 @@ POOL = 8  # max_req_pool_size → pool_rows == POOL + 1
 def _make_config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=4,
@@ -431,307 +428,62 @@ class TestTritonRouteSelection:
             CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P
         )
 
-    def test_verify_finite_top_k_top_p_uses_direct_sampler(self):
+    @pytest.mark.parametrize(
+        "bs,vocab,top_k,top_p",
+        [
+            (1, VOCAB, 50, 0.9),
+            (1, VOCAB, -1, 0.9),
+            (32, 32768, 127, 0.9),
+            (32, 200064, 64, 1.0),
+        ],
+    )
+    def test_filtered_verify_uses_proposal_mass_at_every_batch_size(
+        self, bs, vocab, top_k, top_p
+    ):
+        from dataclasses import replace
+
         n = 4
-        self.backend.prepare_step(
-            admission_ids=[1],
-            request_pool_indices=[1],
-            sampling_params_list=[_sp("a", top_k=50, top_p=0.9)],
-            num_tokens_per_req=n,
-        )
-        logits = torch.randn((n, VOCAB), dtype=torch.float32, device="cuda")
-        candidates = torch.zeros((1, n), dtype=torch.int32, device="cuda")
-        sampling_info = SamplingBatchInfo(
-            req_pool_indices=torch.tensor([1], dtype=torch.int32, device="cuda"),
-            valid_cache_lengths=torch.zeros(
-                (POOL + 1,), dtype=torch.int32, device="cuda"
-            ),
-            vocab_size=VOCAB,
-            device="cuda",
-        )
-        target_sampled = torch.arange(n, dtype=torch.int32, device="cuda")
-
-        def _fake_verify_chain(
-            predicts,
-            accept_index,
-            accept_token_num,
-            candidates,
-            target_sampled,
-            *,
-            write_rejected_targets,
-            enable_pdl=False,
-        ):
-            assert write_rejected_targets is False
-            del accept_index, candidates, target_sampled, enable_pdl
-            predicts.fill_(0)
-            accept_token_num.fill_(0)
-
-        with (
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_top_k_top_p_from_pools",
-                return_value=target_sampled,
-            ) as direct_sampler,
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_from_pools_generic",
-                side_effect=AssertionError("generic sampler should not be used"),
-            ),
-            patch.object(
-                triton_backend_module,
-                "verify_chain_target_sampled",
-                side_effect=_fake_verify_chain,
-            ),
-        ):
-            self.backend.verify(
-                LogitsProcessorOutput(next_token_logits=logits),
-                sampling_info,
-                candidates,
-                tree=None,
-            )
-
-        direct_sampler.assert_called_once()
-        args, kwargs = direct_sampler.call_args
-        assert (args[7].shape[0]) == (n)
-        assert (args[8].shape[0]) == (n)
-
-    def test_verify_top_p_only_uses_top_p_sampler(self):
-        n = 4
-        self.backend.prepare_step(
-            admission_ids=[1],
-            request_pool_indices=[1],
-            sampling_params_list=[_sp("a", top_k=-1, top_p=0.9)],
-            num_tokens_per_req=n,
-        )
-        logits = torch.randn((n, VOCAB), dtype=torch.float32, device="cuda")
-        candidates = torch.zeros((1, n), dtype=torch.int32, device="cuda")
-        sampling_info = SamplingBatchInfo(
-            req_pool_indices=torch.tensor([1], dtype=torch.int32, device="cuda"),
-            valid_cache_lengths=torch.zeros(
-                (POOL + 1,), dtype=torch.int32, device="cuda"
-            ),
-            vocab_size=VOCAB,
-            device="cuda",
-        )
-        target_sampled = torch.arange(n, dtype=torch.int32, device="cuda")
-
-        def _fake_verify_chain(
-            predicts,
-            accept_index,
-            accept_token_num,
-            candidates,
-            target_sampled,
-            *,
-            write_rejected_targets,
-            enable_pdl=False,
-        ):
-            assert write_rejected_targets is False
-            del accept_index, candidates, target_sampled, enable_pdl
-            predicts.fill_(0)
-            accept_token_num.fill_(0)
-
-        with (
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_top_p_parallel_from_pools",
-                return_value=target_sampled,
-            ) as top_p_sampler,
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_from_pools_generic",
-                side_effect=AssertionError("generic sampler should not be used"),
-            ),
-            patch.object(
-                triton_backend_module,
-                "verify_chain_target_sampled",
-                side_effect=_fake_verify_chain,
-            ),
-        ):
-            self.backend.verify(
-                LogitsProcessorOutput(next_token_logits=logits),
-                sampling_info,
-                candidates,
-                tree=None,
-            )
-
-        top_p_sampler.assert_called_once()
-        args, kwargs = top_p_sampler.call_args
-        assert (args[6].shape[0]) == (n)
-        assert (args[17].shape[0]) == (n)
-        assert (kwargs["num_tokens_per_req"]) == (n)
-
-    def test_verify_large_finite_top_k_top_p_uses_qrita_sampler(self):
-        bs, n, vocab = 32, 4, 32768
         backend = TritonSamplingBackend(
-            SamplingBackendConfig(
-                synthetic_acceptance_length=None,
-                enable_speculative_sampling=False,
-                sampling_stream="batch",
-                logprob_order="torch",
-                max_bs=bs,
-                max_draft_tokens_per_req=n,
-                max_req_pool_size=POOL + bs,
-                vocab_size=vocab,
-                device="cuda",
-                enable_packed_verify=False,
+            replace(
+                _make_config(), max_bs=bs, max_req_pool_size=bs + 1, vocab_size=vocab
             )
         )
+        slots = list(range(bs, 0, -1))
         backend.prepare_step(
-            admission_ids=[i + 1 for i in range(bs)],
-            request_pool_indices=list(range(1, bs + 1)),
-            sampling_params_list=[
-                _sp(f"qrita_{i}", top_k=127, top_p=0.9) for i in range(bs)
-            ],
+            slots,
+            slots,
+            [_sp(str(i), seed=42 + i, top_k=top_k, top_p=top_p) for i in range(bs)],
             num_tokens_per_req=n,
         )
-        logits = torch.randn((bs * n, vocab), dtype=torch.float32, device="cuda")
+        indices = torch.tensor(slots, dtype=torch.int64, device="cuda")
         candidates = torch.zeros((bs, n), dtype=torch.int32, device="cuda")
-        sampling_info = SamplingBatchInfo(
-            req_pool_indices=torch.arange(1, bs + 1, dtype=torch.int32, device="cuda"),
-            valid_cache_lengths=torch.zeros(
-                (POOL + bs + 1,), dtype=torch.int32, device="cuda"
-            ),
+        candidates[:, 1] = 1
+        # First accept with certainty (p(1) > q(1)). Then p(0) = 0
+        # and the only positive residual is at the request's own token.
+        logits = torch.full((bs, n, vocab), -torch.inf, device="cuda")
+        logits[:, 0, :2] = 0
+        logits[:, 1:].scatter_(
+            2, (indices + 2)[:, None, None].expand(-1, n - 1, 1), 0.0
+        )
+        q = torch.zeros(bs + 2, n, vocab, device="cuda")
+        q[:, 0, 0], q[:, 0, 1] = 0.8, 0.2
+        q[:, 1:-1, 0] = 1
+        info = SamplingBatchInfo(
+            req_pool_indices=indices,
+            draft_probs=q,
+            valid_cache_lengths=torch.zeros(bs + 2, dtype=torch.int32, device="cuda"),
             vocab_size=vocab,
             device="cuda",
         )
-        target_sampled = torch.arange(bs * n, dtype=torch.int32, device="cuda")
-
-        def _fake_verify_chain(
-            predicts,
-            accept_index,
-            accept_token_num,
+        tokens, lengths = backend.verify(
+            LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1)),
+            info,
             candidates,
-            target_sampled,
-            *,
-            write_rejected_targets,
-            enable_pdl=False,
-        ):
-            assert write_rejected_targets is False
-            del accept_index, candidates, target_sampled, enable_pdl
-            predicts.fill_(0)
-            accept_token_num.fill_(0)
-
-        with (
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_top_k_top_p_qrita_from_pools",
-                return_value=target_sampled,
-            ) as qrita_sampler,
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_top_k_top_p_from_pools",
-                side_effect=AssertionError("candidate sampler should not be used"),
-            ),
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_from_pools_generic",
-                side_effect=AssertionError("generic sampler should not be used"),
-            ),
-            patch.object(
-                triton_backend_module,
-                "verify_chain_target_sampled",
-                side_effect=_fake_verify_chain,
-            ),
-        ):
-            backend.verify(
-                LogitsProcessorOutput(next_token_logits=logits),
-                sampling_info,
-                candidates,
-                tree=None,
-            )
-
-        qrita_sampler.assert_called_once()
-        args, kwargs = qrita_sampler.call_args
-        assert (args[7].shape[1]) == (vocab)
-        assert (args[8].shape[0]) == (
-            len(triton_backend_module._QRITA_PERCENTILE_TO_STD_TABLE)
+            tree=None,
         )
-        assert (kwargs["num_tokens_per_req"]) == (n)
-
-    def test_verify_large_finite_top_k_only_uses_qrita_sampler(self):
-        bs, n, vocab = 32, 4, 200064
-        backend = TritonSamplingBackend(
-            SamplingBackendConfig(
-                synthetic_acceptance_length=None,
-                enable_speculative_sampling=False,
-                sampling_stream="batch",
-                logprob_order="torch",
-                max_bs=bs,
-                max_draft_tokens_per_req=n,
-                max_req_pool_size=POOL + bs,
-                vocab_size=vocab,
-                device="cuda",
-                enable_packed_verify=False,
-            )
-        )
-        backend.prepare_step(
-            admission_ids=[i + 1 for i in range(bs)],
-            request_pool_indices=list(range(1, bs + 1)),
-            sampling_params_list=[
-                _sp(f"qrita_topk_{i}", top_k=64, top_p=1.0) for i in range(bs)
-            ],
-            num_tokens_per_req=n,
-        )
-        logits = torch.randn((bs * n, vocab), dtype=torch.float32, device="cuda")
-        candidates = torch.zeros((bs, n), dtype=torch.int32, device="cuda")
-        sampling_info = SamplingBatchInfo(
-            req_pool_indices=torch.arange(1, bs + 1, dtype=torch.int32, device="cuda"),
-            valid_cache_lengths=torch.zeros(
-                (POOL + bs + 1,), dtype=torch.int32, device="cuda"
-            ),
-            vocab_size=vocab,
-            device="cuda",
-        )
-        target_sampled = torch.arange(bs * n, dtype=torch.int32, device="cuda")
-
-        def _fake_verify_chain(
-            predicts,
-            accept_index,
-            accept_token_num,
-            candidates,
-            target_sampled,
-            *,
-            write_rejected_targets,
-            enable_pdl=False,
-        ):
-            assert write_rejected_targets is False
-            del accept_index, candidates, target_sampled, enable_pdl
-            predicts.fill_(0)
-            accept_token_num.fill_(0)
-
-        with (
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_top_k_top_p_qrita_from_pools",
-                return_value=target_sampled,
-            ) as qrita_sampler,
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_top_k_top_p_from_pools",
-                side_effect=AssertionError("candidate sampler should not be used"),
-            ),
-            patch.object(
-                triton_backend_module,
-                "gumbel_sample_from_pools_generic",
-                side_effect=AssertionError("generic sampler should not be used"),
-            ),
-            patch.object(
-                triton_backend_module,
-                "verify_chain_target_sampled",
-                side_effect=_fake_verify_chain,
-            ),
-        ):
-            backend.verify(
-                LogitsProcessorOutput(next_token_logits=logits),
-                sampling_info,
-                candidates,
-                tree=None,
-            )
-
-        qrita_sampler.assert_called_once()
-        args, kwargs = qrita_sampler.call_args
-        assert (args[7].shape[1]) == (vocab)
-        assert (kwargs["num_tokens_per_req"]) == (n)
+        assert lengths.tolist() == [2] * bs
+        assert tokens[::n].tolist() == [1] * bs
+        assert torch.equal(tokens[1::n], indices + 2)
 
     def test_prepare_capture_variant_sets_verify_fast_path(self):
         self.backend.prepare_capture_variant(
