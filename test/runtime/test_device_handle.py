@@ -2153,6 +2153,26 @@ def test_replica_kv_resume_completes_clear_before_registration_and_reply():
     ]
 
 
+def test_every_release_drops_attention_forward_caches():
+    """Both a KV release and a weights-only release drop the attention
+    backend's caches of past forwards' ordinary allocations."""
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+    executor.attn_backend = SimpleNamespace(
+        prepare_kv_release=lambda: trace.append("attn.prepare_kv_release"),
+        release_forward_caches=lambda: trace.append("attn.release_forward_caches"),
+    )
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    adapter = SimpleNamespace(pause=lambda tag: trace.append(tag))
+    handle.release_weights(adapter)
+    assert trace.count("attn.release_forward_caches") == 1
+    assert trace.index("attn.release_forward_caches") < trace.index("weights")
+    trace.clear()
+    handle.prepare_kv_release()
+    assert trace.count("attn.release_forward_caches") == 1
+
+
 def test_host_sleep_follows_weights_and_failed_registration_blocks_wake():
     from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
 

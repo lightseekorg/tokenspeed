@@ -1542,8 +1542,15 @@ def test_gdn_prefill_state_pages_survive_sleep_with_zero_ordinary_bytes():
 
 def _check_gdp_prefill_chunk_plans_on_cuda():
     from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
-    from tokenspeed_kernel.ops.attention.gdn.triton import clear_chunk_plan_cache
 
+    from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+        MambaAttnBackend,
+    )
+
+    # What DeviceHandle.release_weights calls (test_device_handle covers that
+    # call); this backend holds no cache pool.
+    backend = MambaAttnBackend.__new__(MambaAttnBackend)
+    backend._init_pool_binding()
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     heads, key_dim, value_dim, n = 2, 128, 64, 3
     with saver.named_region("executor_inputs"):
@@ -1587,8 +1594,7 @@ def _check_gdp_prefill_chunk_plans_on_cuda():
     address = offsets.data_ptr()
     for _ in range(2):
         torch.cuda.synchronize()
-        # What MambaAttnBackend.prepare_kv_release does before sleep.
-        clear_chunk_plan_cache()
+        backend.release_forward_caches()
         saver.pause(tag="weights")
         torch.cuda.empty_cache()
         ordinary_bytes = _ordinary_cuda_bytes()

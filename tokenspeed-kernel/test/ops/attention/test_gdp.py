@@ -987,6 +987,42 @@ def test_gdp_chunk_prefill_layers_share_one_chunk_plan(device: str):
     assert prepare_scaled_cu_seqlens(cu, 3) is not scaled
 
 
+def test_gdp_chunk_prefill_replans_offsets_rewritten_in_place(device: str):
+    """A forward that rewrites the previous forward's offsets tensor in place
+    gets the same result as one with a fresh tensor once the per-forward
+    clear (MambaAttnBackend.init_forward_metadata) drops the old plans."""
+    q, k, v, g, beta, h0, cu = _make_gdp_prefill_inputs(
+        device, lengths=[20, 44], H=24, seed=603
+    )
+
+    def prefill(offsets):
+        result = gdn_chunk_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=None,
+            initial_state=h0.clone(),
+            cu_seqlens=offsets,
+            num_householder=3,
+            decay_lower_bound=-20.0,
+            qk_l2norm=True,
+            output_final_state=True,
+        )
+        return result.out.clone(), result.final_state.clone()
+
+    clear_chunk_plan_cache()
+    prefill(cu)
+    cu.copy_(torch.tensor([0, 44, 64], device=device, dtype=cu.dtype))
+    clear_chunk_plan_cache()
+    rewritten = prefill(cu)
+    clear_chunk_plan_cache()
+    fresh = prefill(cu.clone())
+    for actual, expected in zip(rewritten, fresh, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_gdp_chunk_prefill_with_length_hint_never_syncs(device: str):
     """Host chunk hints propagate to scaled sub-step offsets without device syncs."""
     lengths = [17, 64, 91]
@@ -1008,6 +1044,8 @@ def test_gdp_chunk_prefill_with_length_hint_never_syncs(device: str):
         qk_l2norm=True,
     )
     torch.cuda.synchronize()
+    # A new forward plans afresh (MambaAttnBackend clears the plans per forward).
+    clear_chunk_plan_cache()
     set_total_chunks_hint(lengths, cu)
     try:
         torch.cuda.set_sync_debug_mode("error")

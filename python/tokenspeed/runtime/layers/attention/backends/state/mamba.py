@@ -1124,6 +1124,9 @@ class MambaAttnBackend(AttentionBackend):
     ) -> None:
         reject_query_shard(query_shard, "MambaStateBackend")
         del extend_with_prefix
+        # Chunk plans are keyed by offsets-tensor identity: scope them to one
+        # forward, so its layers share them and a reused tensor rebuilds them.
+        clear_chunk_plan_cache()
         self._mixed_forward_metadata = None
         del extend_seq_lens, extend_prompt_lens_cpu, kwargs
         reject_bounded_replay(extend_replay_lens_cpu, "MambaStateBackend")
@@ -2994,10 +2997,9 @@ class MambaAttnBackend(AttentionBackend):
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
 
-    def prepare_kv_release(self) -> None:
-        """Drop the Triton prefill's cached chunk plans (ordinary allocations)
-        before sleep."""
-        super().prepare_kv_release()
+    def release_forward_caches(self) -> None:
+        """Drop the Triton prefill's cached chunk plans (ordinary allocations)."""
+        super().release_forward_caches()
         clear_chunk_plan_cache()
 
     def _eager_prefill_metadata(self) -> MambaForwardMetadata:

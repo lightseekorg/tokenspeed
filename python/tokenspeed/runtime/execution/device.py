@@ -1137,7 +1137,13 @@ class DeviceHandle:
         attn_backend = getattr(self._executor, "attn_backend", None)
         if attn_backend is not None and hasattr(attn_backend, "prepare_kv_release"):
             attn_backend.prepare_kv_release()
+        self._release_attention_forward_caches()
         self._executor.device_module.synchronize()
+
+    def _release_attention_forward_caches(self) -> None:
+        attn_backend = getattr(self._executor, "attn_backend", None)
+        if attn_backend is not None and hasattr(attn_backend, "release_forward_caches"):
+            attn_backend.release_forward_caches()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
         release_host = getattr(arena, "release_host_storage", None)
@@ -1204,6 +1210,8 @@ class DeviceHandle:
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
+        # A weights-only sleep skips prepare_kv_release.
+        self._release_attention_forward_caches()
         controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
