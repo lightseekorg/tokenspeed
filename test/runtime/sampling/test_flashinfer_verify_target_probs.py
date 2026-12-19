@@ -28,6 +28,7 @@ row is one-hot at the lowest index of its largest logit. Bitwise envelopes
 and draft-probability chain verification keep the out-of-place renorm.
 """
 
+import math
 import os
 import sys
 
@@ -36,6 +37,9 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from tokenspeed_kernel.numerics.torch.sampling import (  # noqa: E402
+    torch_topk_topp_renorm,
+)
 from tokenspeed_kernel.ops.sampling.cuda import (  # noqa: E402
     fused_topk_topp_available,
     fused_topk_topp_prepare,
@@ -44,7 +48,6 @@ from tokenspeed_kernel.ops.sampling.cuda import (  # noqa: E402
 from tokenspeed_kernel.ops.sampling.flashinfer import (  # noqa: E402
     softmax,
     softmax_batch_invariant,
-    top_k_renorm_prob,
 )
 
 from tokenspeed.runtime.sampling.backends import (  # noqa: E402
@@ -226,7 +229,7 @@ def test_sub_tile_vocabulary_keeps_every_row_normalized(
     base_probs = softmax(logits, temperature=temperatures)
     torch.testing.assert_close(
         probs[3],
-        top_k_renorm_prob(base_probs, top_ks)[3],
+        torch_topk_topp_renorm(base_probs, top_ks, top_ps)[3],
         rtol=1e-5,
         atol=1e-7,
     )
@@ -296,32 +299,67 @@ def test_sub_tile_top_k_tie_retains_all_boundary_tokens(bitwise_envelope: bool):
     torch.testing.assert_close(probs, expected, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("bitwise_envelope", [False, True])
+@torch.inference_mode()
+def test_sub_tile_top_p_normalizes_before_cutoff_when_top_k_disabled(
+    bitwise_envelope: bool,
+):
+    """Top-p normalizes an FP32 softmax row whose sum falls just below one.
+
+    With logits ``[0, -16.5, -16.5, -ln(4)]`` and all other entries masked,
+    the unnormalized FP32 softmax row sums below ``1.0`` so token 0 alone
+    exceeds ``top_p=0.7999999`` only after dividing by the row sum.
+    """
+    vocab = 512
+    logits = torch.full((1, vocab), float("-inf"), dtype=torch.float32, device="cuda")
+    logits[0, :4] = torch.tensor(
+        [0.0, -16.5, -16.5, -math.log(4.0)], dtype=torch.float32, device="cuda"
+    )
+    temperatures = torch.ones((1,), dtype=torch.float32, device="cuda")
+    top_ks = torch.tensor([_TOP_K_DISABLED], dtype=torch.int32, device="cuda")
+    top_ps = torch.tensor([0.7999999], dtype=torch.float32, device="cuda")
+    probs = verify_target_probabilities(
+        logits,
+        temperatures=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        bitwise_envelope=bitwise_envelope,
+        draft_residual=False,
+    )
+    expected = torch.zeros((1, vocab), dtype=torch.float32, device="cuda")
+    expected[0, 0] = 1.0
+    torch.testing.assert_close(probs, expected, rtol=0, atol=1e-6)
+
+
 @torch.inference_mode()
 def test_sub_tile_vocabulary_retains_no_device_storage():
     """An eager sub-tile verify leaves nothing reserved once it returns.
 
     Weight release must free all runtime storage, so the filter may use
     transient scratch only; the softmax's persistent workspace is created
-    before the baseline is taken.
+    before the baseline is taken, and a fresh stream prevents an earlier
+    test's FlashInfer per-stream cache from masking a regression.
     """
     temperatures, top_ks, top_ps = _filters()
     logits = _sub_tile_logits(seed=8)
-    softmax(logits, temperature=temperatures)
-    torch.cuda.synchronize()
-    torch.cuda.empty_cache()
-    baseline = torch.cuda.memory_reserved()
-    probs = verify_target_probabilities(
-        logits,
-        temperatures=temperatures,
-        top_ks=top_ks,
-        top_ps=top_ps,
-        bitwise_envelope=False,
-        draft_residual=False,
-    )
-    del probs
-    torch.cuda.synchronize()
-    torch.cuda.empty_cache()
-    assert torch.cuda.memory_reserved() == baseline
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        softmax(logits, temperature=temperatures)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        baseline = torch.cuda.memory_reserved()
+        probs = verify_target_probabilities(
+            logits,
+            temperatures=temperatures,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            bitwise_envelope=False,
+            draft_residual=False,
+        )
+        del probs
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        assert torch.cuda.memory_reserved() == baseline
 
 
 @torch.inference_mode()

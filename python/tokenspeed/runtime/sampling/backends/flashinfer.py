@@ -223,10 +223,10 @@ def _torch_sub_tile_verify_topk_topp_renorm(
     normed_k = torch.where(
         denom_k > 0.0, filtered_k / denom_k.clamp_min(1e-38), filtered_k
     )
-    out = torch.where(top_k_active, normed_k, out)
-
     top_p_col = top_ps.to(torch.float32).unsqueeze(1)
     top_p_active = top_p_col < 1.0
+    out = torch.where(top_k_active | top_p_active, normed_k, out)
+
     sorted_p, _ = out.sort(dim=-1, descending=True)
     cumsum = sorted_p.cumsum(dim=-1)
     keep_idx = (cumsum < top_p_col).sum(dim=-1, keepdim=True).clamp(max=vocab - 1)
