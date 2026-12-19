@@ -411,6 +411,7 @@ def _gqa_prologue_kernel(
     BLOCK: tl.constexpr,
     HALF_BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    MIN_VALID_SLOT: tl.constexpr,
 ):
     tokens = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(
         tl.int64
@@ -545,6 +546,7 @@ def _gqa_prologue_kernel(
             )
         write_mask = tokens < num_rows
         slot = tl.load(slots_ptr + tokens, mask=write_mask, other=0).to(tl.int64)
+        write_mask &= slot >= MIN_VALID_SLOT
         offs = tl.arange(0, BLOCK)
         mask = write_mask[:, None] & (offs < head_dim)[None, :]
         value = tl.load(
@@ -1062,6 +1064,7 @@ def triton_gqa_prologue(
         kernel = _gqa_prologue_fp4_parallel_kernel if parallel else _gqa_prologue_kernel
         launch_options = {"launch_pdl": True} if enable_pdl else {}
         if not parallel:
+            launch_options["MIN_VALID_SLOT"] = int(cache.skip_zero_slot)
             # Standalone direct FP16 rounding is verified on gfx950. Keep
             # gfx12 unchanged until its standalone midpoint behavior is checked.
             launch_options["DIRECT_FP16_ROUNDING"] = (

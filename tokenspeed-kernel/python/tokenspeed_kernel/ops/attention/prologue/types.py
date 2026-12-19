@@ -281,12 +281,15 @@ class HeadKVCache:
             scales of an FP8 one, or ``None`` for unit-scale or inline FP4 rows.
         slots: Dense 1-D destination slot of each written row; rows past its
             length (graph padding) are not written.
+        skip_zero_slot: Skip native stores to the arena's reserved padding
+            slot. False preserves standalone zero-based cache writes.
     """
 
     k_cache: torch.Tensor
     v_cache: torch.Tensor
     scales: MXFP8Scales | FP4BlockScales | FP8TensorScales | None
     slots: torch.Tensor
+    skip_zero_slot: bool = False
 
     @property
     def format(self) -> KVCacheFormat:

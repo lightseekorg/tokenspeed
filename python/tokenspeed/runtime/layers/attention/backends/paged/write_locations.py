@@ -26,7 +26,8 @@ with ``P`` the group's kernel page size. Decode writes a trailing window of
 verify or a block draft), extend writes the ``[prefix, prefix + new)`` span
 per request in q/k/v token order. Null and hole pages (id <= 0) and positions
 past the table route to slot 0, the zero-initialized dummy page that never
-aliases a live request.
+aliases a live request. Native MHA and DFlash scatter writers skip this
+padding destination: distinct padded K/V rows must not race on slot 0.
 
 Every function takes the stacked ``[G, max_bs, max_num_pages]`` table the
 router fills (``group_tables.GroupTableStacks``) so all groups' locations

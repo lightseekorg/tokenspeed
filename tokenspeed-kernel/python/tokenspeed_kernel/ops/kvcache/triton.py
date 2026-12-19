@@ -2659,6 +2659,7 @@ def _store_kv_cache_kernel(
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
     ROWS_ALIGNED: tl.constexpr,
+    MIN_VALID_SLOT: tl.constexpr,
 ):
     """Scatter rows of k_src/v_src into k_dst/v_dst at indices loc_ptr.
 
@@ -2677,6 +2678,7 @@ def _store_kv_cache_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
     dst_row = tl.load(loc_ptr + row).to(tl.int64)
+    mask &= dst_row >= MIN_VALID_SLOT
     k_row = (
         k_dst_ptr
         + (dst_row // dst_page_size) * k_dst_page_stride
@@ -2711,7 +2713,11 @@ def _store_kv_cache_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["k_dst_ptr", "v_dst_ptr", "n_tokens"])
+# Chunked batches can start loc at an odd int64 offset; its alignment is not static.
+@triton.jit(
+    do_not_specialize=["k_dst_ptr", "v_dst_ptr", "n_tokens"],
+    do_not_specialize_on_alignment=["loc_ptr"],
+)
 def _store_kv_cache_npu_kernel(
     k_src_ptr,
     v_src_ptr,
@@ -2729,6 +2735,7 @@ def _store_kv_cache_npu_kernel(
     n_kv_per_token: tl.constexpr,
     BLOCK: tl.constexpr,
     ROWS_ALIGNED: tl.constexpr,
+    MIN_VALID_SLOT: tl.constexpr,
     PAGE_SHIFT: tl.constexpr,
 ):
     """NPU KV scatter: one program per AIV core loops over a token range and writes K and V."""
@@ -2763,8 +2770,9 @@ def _store_kv_cache_npu_kernel(
         if ROWS_ALIGNED:
             k_row = tl.multiple_of(k_row, _CACHE_ROW_ALIGN_BYTES)
             v_row = tl.multiple_of(v_row, _CACHE_ROW_ALIGN_BYTES)
-        tl.store(k_row + offsets, k_src_val, mask=mask)
-        tl.store(v_row + offsets, v_src_val, mask=mask)
+        write_mask = mask & (dst_row >= MIN_VALID_SLOT)
+        tl.store(k_row + offsets, k_src_val, mask=write_mask)
+        tl.store(v_row + offsets, v_src_val, mask=write_mask)
 
 
 def store_kv_cache(
@@ -2774,6 +2782,8 @@ def store_kv_cache(
     v_dst: torch.Tensor,
     loc: torch.Tensor,
     enable_pdl: bool | None = None,
+    *,
+    skip_zero_slot: bool = False,
 ) -> None:
     """Fused per-token KV cache scatter for one layer.
 
@@ -2783,6 +2793,10 @@ def store_kv_cache(
     lets src tensors come from a qkv-split view directly (no contiguous copy
     required). Destinations may also be ``[pages, rows, heads, dim]`` fields
     with an explicit page stride; ``loc`` still indexes token slots.
+
+    Negative destinations are always skipped. ``skip_zero_slot=True`` also
+    skips slot 0 for callers whose arena reserves it for padding. The default
+    preserves zero-based standalone caches, including paged tensors.
 
     ``enable_pdl`` defaults to the platform policy; pass ``False`` to disable
     Programmatic Dependent Launch explicitly. When enabled, the kernel waits
@@ -2798,7 +2812,13 @@ def store_kv_cache(
         for start in range(0, n_tokens, max_npu_tokens):
             rows = slice(start, start + max_npu_tokens)
             store_kv_cache(
-                k_src[rows], v_src[rows], k_dst, v_dst, loc[rows], enable_pdl
+                k_src[rows],
+                v_src[rows],
+                k_dst,
+                v_dst,
+                loc[rows],
+                enable_pdl,
+                skip_zero_slot=skip_zero_slot,
             )
         return
     n_kv_k = k_src.numel() // n_tokens
@@ -2865,6 +2885,7 @@ def store_kv_cache(
             n_kv_k,
             BLOCK=block,
             ROWS_ALIGNED=rows_aligned,
+            MIN_VALID_SLOT=int(skip_zero_slot),
             PAGE_SHIFT=page_shift,
         )
         return
@@ -2885,6 +2906,7 @@ def store_kv_cache(
         BLOCK=block,
         ENABLE_PDL=use_pdl,
         ROWS_ALIGNED=rows_aligned,
+        MIN_VALID_SLOT=int(skip_zero_slot),
         **kwargs,
     )
 
