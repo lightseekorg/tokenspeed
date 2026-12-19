@@ -2254,6 +2254,8 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         draft_pool=None,
         l2_tier=True,
         host_ratio=1.0,
@@ -2288,7 +2290,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    handle.bind_forward_thread()
+    handle.bind_device_thread()
 
     groups = [group.group_id for group in executor.layout.groups]
     r1_group = groups.index(R1)
@@ -2321,7 +2323,6 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=bucket,
         enable_adaptive_verify=False,
-        enable_speculative_sampling=False,
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,
@@ -5534,10 +5535,10 @@ def test_prefill_query_shard_planning_does_not_sync_the_host():
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     # Every rank retains 32 rows of the completed request's tail window.
-    # Rank 2 also keeps the open request's final row; rank 0 samples.
-    assert local.decoder_plan.row_counts == (32, 32, 33, 32)
+    # Request 1 rotates by 1, so rank 3 also keeps its final row; rank 0 samples.
+    assert local.decoder_plan.row_counts == (32, 32, 32, 33)
     assert local.decoder_plan.sampled_rows_per_rank == (1, 0, 0, 0)
-    assert local.keep_rows.tolist() == list(range(32, 64))
+    assert local.keep_rows.tolist() == list(range(32, 65))
     assert local.sampled_rows.tolist() == [127]
 
 
@@ -5954,10 +5955,11 @@ def test_model_qcp_workspace_shards_per_query_buffers():
     # Sharding per-local-query buffers over QCP8 reclaims > 5 GiB/rank.
     assert qcp1_bytes - qcp8_bytes > 5 << 30
 
-    # Multi-request zigzag remainder skew: 127 x 257 = 32,639 <= 32,768 gives
-    # rank 0 4,191 rows (> ceil(32768 / 8) = 4,096). Both 64- and 128-head
-    # configs are unpadded, so only real_output + native_attention scale with
-    # num_attention_heads; dividing the delta recovers recipe's local_queries.
+    # Rotated multi-request zigzag spreads the 127 +1 remainders across all 8
+    # ranks (127 = 15 * 8 + 7), giving max 4,080 rows/rank. Both 64- and
+    # 128-head configs are unpadded, so only real_output + native_attention
+    # scale with num_attention_heads; dividing the delta recovers recipe's
+    # local_queries.
     lengths = [257] * 127
     plan = QueryShardPlan.from_forward(
         total_tokens=sum(lengths),
@@ -5967,7 +5969,7 @@ def test_model_qcp_workspace_shards_per_query_buffers():
         device="cpu",
     )
     max_local_rows = max(plan.row_counts)
-    assert max_local_rows == 4191
+    assert max_local_rows == 4080
     recipe.attn_config = replace(
         base_config,
         qcp_size=8,
@@ -7374,3 +7376,126 @@ def test_native_reindex_releases_forward_scratch_and_replays_after_resume():
             torch.testing.assert_close(host(result), expected, rtol=0, atol=0)
     finally:
         saver.resume()
+
+
+def test_refresh_decode_metadata_dirty_block_table_tracking():
+    """Incremental block-table copies keep everything outside the live region zero."""
+    backend = _backend("cpu", 4)
+
+    def make_tables(rows, r1_cols, r2_cols, swa_cols, fill):
+        return {
+            R1: torch.full((rows, r1_cols), fill, dtype=torch.int32),
+            R2: torch.full((rows, r2_cols), fill + 1, dtype=torch.int32),
+            SWA: torch.full((rows, swa_cols), fill + 2, dtype=torch.int32),
+            TAIL: torch.full((rows, swa_cols), fill + 3, dtype=torch.int32),
+        }
+
+    def check_tables(bs, actual_bs, tables):
+        meta = backend.query_metadata(ForwardMode.DECODE)
+        for group_id, src in tables.items():
+            dst = meta.block_tables[group_id]
+            assert dst.shape[0] == bs
+            src_cols = src.shape[1]
+            if actual_bs > 0 and src_cols > 0:
+                torch.testing.assert_close(
+                    dst[:actual_bs, :src_cols], src[:actual_bs], rtol=0, atol=0
+                )
+            if src_cols < dst.shape[1]:
+                assert (dst[:, src_cols:] == 0).all()
+            if actual_bs < dst.shape[0]:
+                assert (dst[actual_bs:, :] == 0).all()
+
+    steps = [
+        # Grow rows and columns.
+        (2, 2, (4, 3, 2), 11),
+        (4, 4, (6, 5, 3), 21),
+        # Shrink both rows and columns (stale tail rows and columns must clear).
+        (2, 1, (2, 1, 1), 31),
+        # Idle refresh (actual_bs == 0 must zero previously dirty rows/cols).
+        (2, 0, (1, 1, 1), 41),
+        # Grow again with narrower columns than step 2 (stale cols in rows 2..3 must clear).
+        (4, 3, (5, 4, 2), 51),
+    ]
+    for bs, actual, (c1, c2, c3), fill in steps:
+        tables = make_tables(max(actual, 1), c1, c2, c3, fill)
+        backend.refresh_decode_metadata(
+            bs,
+            actual,
+            torch.arange(bs, dtype=torch.int64),
+            torch.full((bs,), 64, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=tables,
+            num_extends=0,
+            for_graph_replay=True,
+        )
+        check_tables(bs, actual, tables)
+
+    # Republishing the cache pool resets dirty tracking and reallocates clean buffers.
+    backend.set_cache_pool(_pool(_recipe("cpu"), "cpu"))
+    assert backend._block_table_dirty_cols == {}
+    assert backend._block_table_dirty_rows == {}
+    backend.init_cuda_graph_state(4, max_tokens_per_req=1, overlap_schedule_depth=1)
+    tables = make_tables(2, 3, 2, 1, 71)
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.arange(2, dtype=torch.int64),
+        torch.full((2,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_tables(2, 2, tables)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 7])
+def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    shard = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=8, rank=rank, device="cpu"
+    )
+    meta = _extend(backend, tables, [4], [128], [0], [132])
+    first = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert (
+        backend._swa_query_plan(
+            meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+        )
+        is first
+    )
+    torch.testing.assert_close(first.positions, meta.positions[shard.local_row_ids])
+    # Empty owners retain request histories so all ranks join KVP collectives.
+    assert len(first.requests) == 1
+    assert first.requests[0].current_rows == slice(0, 4)
+    other_shard = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=8, rank=(rank + 1) % 8, device="cpu"
+    )
+    other = backend._swa_query_plan(
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=other_shard,
+    )
+    assert other is not first
+    torch.testing.assert_close(
+        other.positions, meta.positions[other_shard.local_row_ids]
+    )
+    old_slots = first.requests[0].prefix_slots.clone()
+    tables[SWA][0, :2] = torch.tensor([3, 4])
+    meta = _extend(backend, tables, [4], [128], [0], [132])
+    refreshed = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert refreshed is not first
+    assert not torch.equal(old_slots, refreshed.requests[0].prefix_slots)
+    backend.end_indexer_forward()
+    assert not backend._sharded_swa_plans
+    after_end = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert after_end is not refreshed

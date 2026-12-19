@@ -53,37 +53,46 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.sentinel import (
 def poll_pairs(ptr, indices, tag, mask, SCOPE: gl.constexpr, guard):
     """Wait until every masked pair at ``indices`` carries ``tag``; return
     their payloads as FP32 bits."""
+    masks = ()
+    for i in gl.static_range(len(indices)):
+        masks += (mask,)
+    return poll_pairs_masks(ptr, indices, tag, masks, SCOPE, guard)
+
+
+@gluon.jit
+def poll_pairs_masks(ptr, indices, tag, masks, SCOPE: gl.constexpr, guard):
+    """:func:`poll_pairs` with a mask for each index."""
     epoch, own, peers, rank, FLAGS_OFFSET, SITE = guard
     desc = descriptor(ptr.to(gl.pointer_type(gl.uint64)))
     words = ()
-    pending = gl.full(mask.shape, False, gl.int1, mask.type.layout)
+    pending = gl.full(masks[0].shape, False, gl.int1, masks[0].type.layout)
     for i in gl.static_range(len(indices)):
         word = gl.amd.cdna3.buffer.atomic_load(
             desc,
             indices[i],
-            mask=mask,
+            mask=masks[i],
             sem="relaxed",
             scope=SCOPE,
         )
         words += (word,)
-        pending = pending | (mask & ((word >> 32).to(gl.int32) != tag))
+        pending = pending | (masks[i] & ((word >> 32).to(gl.int32) != tag))
     polls = 0
     first_check = gl.full((), 0, gl.uint64, gl.BlockedLayout([1], [64], [8], [0]))
     # Each wave polls until its own words arrive; s_sleep has no Gluon op.
     while wave_pending(pending):
         sleep_one()
         next_words = ()
-        pending = gl.full(mask.shape, False, gl.int1, mask.type.layout)
+        pending = gl.full(masks[0].shape, False, gl.int1, masks[0].type.layout)
         for i in gl.static_range(len(indices)):
             word = gl.amd.cdna3.buffer.atomic_load(
                 desc,
                 indices[i],
-                mask=mask,
+                mask=masks[i],
                 sem="relaxed",
                 scope=SCOPE,
             )
             next_words += (word,)
-            pending = pending | (mask & ((word >> 32).to(gl.int32) != tag))
+            pending = pending | (masks[i] & ((word >> 32).to(gl.int32) != tag))
         words = next_words
         polls += 1
         if polls % 64 == 0:

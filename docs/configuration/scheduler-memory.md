@@ -4,6 +4,21 @@ Use this reference to size scheduler work, prefix and graph execution, and snaps
 
 ## Host memory allocation
 
+The following sections describe how the engine allocates and registers Host
+memory.
+
+### Host transparent huge pages
+
+On Linux, the launcher defaults `MIMALLOC_ALLOW_THP=0` for all engine ranks
+when the page middle directory (PMD) page size is at least 512 MiB and its
+effective transparent huge page (THP) policy is `always` or `madvise`. This can
+disable THP for the entire rank process and its children. The launcher and
+system policy are unchanged.
+
+The per-size policy takes precedence over the global policy. If only smaller
+THPs are enabled or the policy is unknown, the launcher keeps the allocator
+defaults. Set `MIMALLOC_ALLOW_THP=1` before launch to opt out.
+
 ### Pinned-memory registration
 
 By default, Host L2 allocation honors PyTorch's original allocator environment variables;
@@ -42,8 +57,9 @@ The parallel task count is not the thread-pool size: PyTorch 2.14 creates a
 persistent 128-thread pool on the first sufficiently large parallel registration.
 Choosing 2 or 4 tasks still creates that pool. Leave registration disabled or
 use one task in environments with tight thread or virtual-memory limits.
-These options affect all PyTorch pinned allocations, including the snapshot
-pool. They do not bind CPUs or memory to NUMA nodes.
+These options affect PyTorch pinned allocations, including the snapshot
+pool when chunked registration is disabled. They do not bind CPUs or memory
+to NUMA nodes.
 
 ### NUMA binding and buffer alignment
 
@@ -147,31 +163,114 @@ the model context.
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
 
+### KDA prefill graphs
+
+KDA prefill graphs capture the KDA scan together with the surrounding
+model operations. For how they work and when a batch falls back, see
+[KDA prefill CUDA graphs](../design/kda-prefill-subgraphs.md). For a supported
+KDA model, add these settings to your serving command. Replace
+`/path/to/model` with your model's local path. Keep the model's other options,
+such as tensor parallelism and quantization, as usual:
+
+```bash
+tokenspeed serve /path/to/model \
+  --kda-backend cudnn \
+  --chunked-prefill-size 4096 \
+  --prefill-graph-max-tokens 4096 \
+  --prefill-graph-capture-token-sizes 128 256 512 1024 2048 4096 \
+  --prefill-graph-capture-batch-sizes 1 2
+```
+
+Prefill graphs must remain enabled: omit `--disable-prefill-graph` and
+`--enforce-eager`. Add `--disable-kda-prefill-graph` to turn off KDA graph capture
+while retaining the ordinary prefill and decode graph settings.
+
+The shared server configuration supplies this setting to every TP worker.
+
+#### Choose token buckets and batch sizes
+
+The following settings control token and request capacities:
+
+| Setting | Meaning |
+|---|---|
+| `--prefill-graph-max-tokens` | Largest captured token capacity. Defaults to `min(8192, chunked-prefill size)`; `0` disables prefill graphs. |
+| `--prefill-graph-capture-token-sizes` | Shared token buckets for outer and KDA captures. There is no separate KDA bucket list. |
+| `--prefill-graph-capture-batch-sizes` | Request capacities captured with inline KDA; replay rounds up to a fitting capacity. Unset: `4`, capped by `--max-num-seqs` per data-parallel rank. Independent of the decode graph's batch-size list. |
+
+The chunked-prefill size caps the token limit. The runtime sorts and
+deduplicates an explicit bucket list, excludes entries outside the positive
+range up to that limit, and always includes the effective limit. Without an
+explicit list, the runtime builds a relative-spacing ladder with a 16-token
+minimum step and a 512-token maximum step.
+
+If you omit capture batch sizes, each token bucket captures 4 requests, capped
+by the scheduler's per-rank request limit and the bucket, and at least the count
+needed to fit within the model context. Explicit counts must
+fit the scheduler's per-rank request limit. For each bucket, the runtime skips
+a count that cannot fill the bucket with positive-length requests within the
+model context. This option does not change `--max-num-seqs` or force the
+scheduler to form batches of those sizes.
+
+The old spelling `--prefill-graph-capture-sizes` remains an alias for
+`--prefill-graph-capture-token-sizes`. Use only one spelling in a command.
+Specifying both is an error.
+
+The preceding example creates **12 merged capture configurations**: six token
+buckets times two request counts, assuming each combination fits the model
+context and request limit. It also retains six ordinary outer configurations
+for fallback. A configuration may contain multiple graph segments, so these
+counts are not counts of individual CUDA graph objects or replay launches.
+
+Choose buckets around the work your forwards actually perform. Sparse buckets
+reduce capture work but pad more tokens, including in projections and MoE
+operations captured by the outer graph. Denser buckets reduce padding at the
+cost of more capture time and retained memory. Additional request counts also
+increase capture work and storage. Shared graph pools reuse scratch, and the
+captures that produce outputs share one set of output and break-handoff buffers
+(narrowing encoders keep a separate handoff map). Graph objects and stable
+metadata remain resident per configuration.
+
 ## Host L2 registration chunks
 
-For NVIDIA L2 buffers, `--kvstore-host-register-chunk-size 1` opts into a
-continuous, OS-page-aligned mapping registered in sequential chunks of at most
-1 GiB. Fractional GiB values are accepted if they specify whole OS pages.
+On NVIDIA with Host L2 enabled, `--kvstore-host-register-chunk-size 1`
+registers both Host L2 and the retraction snapshot page pool in sequential
+chunks of at most 1 GiB. Each pool has its own contiguous, OS-page-aligned
+mapping. Fractional GiB values are accepted if they specify whole OS pages.
 The default `0` retains the PyTorch allocator. This controls registration
-chunk size, not KV cache pages or OS page size. Different ranks register
-concurrently; add `--kvstore-host-register-serialize` to serialize their
-registrations with a node-local, per-user lock. Serialization requires a
+chunk size and preserves KV cache and OS page sizes. Different ranks register
+concurrently. Add `--kvstore-host-register-serialize` to serialize both
+pools' registrations with the same node-local, per-user lock. This requires a
 positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
-same `/tmp` when it is unset. The lock directory must belong to the current
-user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
-`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
-hard-linked files, and unsafe ownership or permissions are rejected. The
-lock file remains in place after release so workers keep using one inode.
-Use an umask that preserves owner access, such as `0077`. Permission validation
-errors also identify the process umask as a possible cause.
+same `/tmp` when it is unset or its parent directory does not exist (such as a
+host `XDG_RUNTIME_DIR` inherited into a container). The lock directory must
+belong to the current user with mode `0700`; when falling back to `/tmp`,
+TokenSpeed creates `/tmp/tokenspeed-host-register-<uid>`. Lock files use mode
+`0600`. Symlinks, hard-linked files, and unsafe ownership or permissions are
+rejected. The lock file remains in place after release so workers keep using
+one inode. Use an umask that preserves owner access, such as `0077`.
+Permission validation errors also identify the process umask as a possible
+cause.
 
 This path bypasses the PyTorch pinned allocator, including its registration
-thread setting and power-of-two reservation buckets. It pins the L2 payload
-rounded up to OS pages. Snapshot and slot-state pools keep the original
-PyTorch allocation policy. Failed registration releases completed chunks;
+thread setting and power-of-two reservation buckets. Each pool's reservation
+is rounded up to OS pages independently. The separate slot-state arena keeps
+the PyTorch allocation policy. Failed registration releases completed chunks.
 Tensor views retain the mapping. Final release waits for the allocating
 worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
-individual registration size, not total pinned memory or host budget checks.
+the size of each registration. The full mappings still count against the
+pinned memory budget.
+
+For NUMA-bound mappings or when either Host sleep option is enabled, ratio
+sizing limits the combined pools to the tighter of the configured per-rank
+budget and the available prefault budget. Each NUMA node and hard memory
+cgroup reserves 5% of its capacity (up to 4 GiB) before the remaining free
+memory is divided among its ranks. Without a NUMA binding, the Host reserve
+applies to the whole machine and is shared across all local ranks. For
+nested cgroups, the smallest budget after this deduction applies, even
+when a parent has more free memory than its child. The snapshot keeps
+its requested size and Host L2 shrinks to fit. An explicit L2 size that
+exceeds the budget is rejected. Each allocation checks free memory again
+before touching the pages.
 
 Registration chunks are rounded down to multiples of both the Host LCM block
 and the OS page size; the requested limit must fit at least one such unit.

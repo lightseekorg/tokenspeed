@@ -125,6 +125,12 @@ def test_sparse_native_row_validation_ignores_unverified_and_idle_nodes():
     q.pos[0, 1] = 1
     with pytest.raises(RuntimeError, match="invalid sparse"):
         validate()
+    q.pos[0, 1] = 0
+    q.slot[0, 1] = 1
+    q.q[0, 1] = q.q[0, 0]
+    q.q_ids[0, 1] = q.q_ids[0, 0]
+    with pytest.raises(RuntimeError, match="invalid sparse"):
+        validate()
     q.slot[0, 1] = -1
     validate()
 
@@ -153,3 +159,31 @@ def test_dense_proposal_validation_reuses_row_coordinates():
         packed_dense_proposal_status(
             info, candidates, l.query_start_loc, 6, coordinates=coordinates, **kwargs
         )
+
+
+def test_pd_export_and_packed_feedback_follow_the_same_proposal_slots():
+    from tokenspeed.runtime.execution.drafter.dflash_verify import proposal_statistics
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
+
+    states = RuntimeStates(3, 2, 2, 3, "cpu")
+    states.init_draft_probs(spec_num_tokens=3, reject_threshold=DRAFT_REJECT_THRESHOLD)
+    slots = torch.tensor([3, 1])
+    window = torch.tensor([[0, 1, 0], [1, 0, 1]], dtype=torch.int32)
+    laws = torch.tensor([[[0.2, 0.8], [0.7, 0.3]], [[0.4, 0.6], [0.9, 0.1]]])
+    states.draft_probs[slots, :-1] = laws
+    states.record_draft_samples(slots, window[:, 1:], step=0)
+    states.publish_draft_window(slots, window, proposed=True)
+    exported = states.bootstrap_draft_probs(slots.flip(0))
+    torch.testing.assert_close(exported, laws.flip(0))
+    peak, selected, _, valid = proposal_statistics(
+        states, slots, window[:, 1:], width=3
+    )
+    torch.testing.assert_close(peak, laws.amax(-1))
+    torch.testing.assert_close(selected, torch.tensor([[0.8, 0.7], [0.4, 0.1]]))
+    assert valid.all()
+    states.reset_draft_probs(slots[:1])
+    _, _, _, valid = proposal_statistics(states, slots, window[:, 1:], width=3)
+    assert valid.tolist() == [[False, False], [True, True]]
+    with pytest.raises(ValueError, match="require recorded draft probabilities"):
+        states.write_remote_spec_candidate_ids(3, window[0].tolist(), None)

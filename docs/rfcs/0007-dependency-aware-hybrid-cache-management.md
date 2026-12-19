@@ -1,6 +1,6 @@
-# RFC: Dependency-aware publication and GDS eviction for hybrid cache management
+# RFC 0007: Dependency-aware publication and GDS eviction for hybrid cache management
 
-Status: Draft
+Status: Draft; `--prefix-cache-evict-policy gds` is implemented.
 
 ## Summary
 
@@ -91,9 +91,8 @@ TokenSpeed already provides important parts of this design:
   BoundaryTree judges gaps across Device, Host, and Disk. Disk prefetch fills
   missing Host components through the ordinary Host-suffix matcher.
   Cleaning queues follow write-back acknowledgment (ACK) order in the
-  implementation; Host victim selection does not yet implement RFC 0006's
-  clean-before-dirty invariant. GDS must close that gap rather than assume the
-  invariant is already enforced.
+  implementation, and Host victim selection takes Disk-clean copies before
+  dirty candidates, as RFC 0006's clean-before-dirty invariant requires.
 
 That last mechanism is already more than independent block LRU. However,
 its candidate value is still recency/retention, and Device segment selection

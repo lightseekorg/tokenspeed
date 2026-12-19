@@ -62,7 +62,6 @@ BLOCK_N = gl.constexpr(512)  # keys of a score step: 64 a warp
 CHUNK = gl.constexpr(512)  # keys of a score task's chunk
 PAGE_TILES = gl.constexpr(128)  # tiles of an isc task whose pages load at once
 PAGE = gl.constexpr(64)  # rows of an index cache page
-ROW_BYTES = gl.constexpr(68)
 BLOCK_ROWS = gl.constexpr(8)  # rows of a candidate block
 # The query's tasks: iqb's 128, then iqw's 32 (``front.py``).
 QUERY_TASKS = gl.constexpr(160)
@@ -670,6 +669,8 @@ def isl_stage(mb, task, ops, STAGE: gl.constexpr):
         True,
         ".cv",
         -float("inf"),
+        ops.logits,
+        False,
     )
     # The select's stores land before another wave reads them back.
     _extern.release_wait_vmem()
@@ -764,6 +765,8 @@ def _merge_select(mb, row, ops, STAGE: gl.constexpr):
         True,
         ".cv",
         floor,
+        ops.logits,
+        False,
     )
 
 
@@ -807,6 +810,8 @@ def _cand_select(mb, row, ops, STAGE: gl.constexpr):
         True,
         ".cv",
         -float("inf"),
+        ops.logits,
+        False,
     )
 
 
@@ -943,5 +948,7 @@ def ibs_stage(mb, row, ops, STAGE: gl.constexpr):
         True,
         ".cv",
         -float("inf"),
+        ops.logits,
+        False,
     )
     mb.stamp(STAGE, trace.END)

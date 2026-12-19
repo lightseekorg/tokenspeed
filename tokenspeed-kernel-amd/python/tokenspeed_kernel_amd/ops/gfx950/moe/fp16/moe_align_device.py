@@ -52,9 +52,7 @@ separate fill launch.
 Order within an expert is arbitrary (atomics), unlike the stable reference, but
 MoE is order-independent. Outputs stay padded to their compile-time upper bound
 so this path is safe under CUDA/HIP graph capture; downstream stages read the
-device-side valid-count tensor and early-out on padding. CDNA3/4
-``buffer_atomic_add`` is float-only, so the small-route rank counters are fp32
-(values are small ints, exact in fp32).
+device-side valid-count tensor and early-out on padding.
 """
 
 from __future__ import annotations
@@ -327,11 +325,7 @@ def _prepare_small_kernel(
     num_blocks = gl.sum(blocks_pe, 0)
 
     gl.store(row_off_ptr + e_ids, row_off, mask=valid_e)
-    gl.store(
-        fill_ctr_ptr + e_ids,
-        gl.full([BLOCK_E], 0.0, gl.float32, layout=LE),
-        mask=valid_e,
-    )
+    gl.store(fill_ctr_ptr + e_ids, gl.zeros([BLOCK_E], gl.int32, LE), mask=valid_e)
     gl.store(num_valid_ptr, num_valid)
     gl.store(num_blocks_ptr, num_blocks)
 
@@ -359,7 +353,7 @@ def _scatter_kernel(
     topk,
     num_experts,
     row_off_ptr,  # [BLOCK_E]
-    fill_ctr_ptr,  # [BLOCK_E] float32
+    fill_ctr_ptr,  # [BLOCK_E] int32
     sti_ptr,  # [EM_max]
     sw_ptr,  # [EM_max]
     BLOCK: gl.constexpr,
@@ -378,17 +372,15 @@ def _scatter_kernel(
     e = global_e - EXPERT_START
     valid = mask & (e >= 0) & (e < num_experts)
     safe_e = gl.where(valid, e, 0)
-    # Each slot atomically claims the next free rank within its expert; the
-    # buffer_atomic_add returns the pre-add value (the rank). CDNA3/4 only
-    # supports float atomic add, so the counter is fp32 (ranks exact in fp32).
-    ones = gl.full([BLOCK], 1.0, gl.float32, layout=L)
-    rank_f = gl.amd.cdna4.buffer_atomic_add(
-        fill_ctr_ptr,
+    # Each slot atomically claims the next free rank within its expert: the
+    # atomic add returns the pre-add value (the rank).
+    rank = gl.amd.cdna4.buffer.atomic_add(
+        gl.amd.cdna4.buffer.make_buffer_descriptor(fill_ctr_ptr, 0x7FFFFFFE),
         safe_e,
-        ones,
+        1,
         mask=valid,
+        sem="acq_rel",
     )
-    rank = rank_f.to(gl.int32)
     ro = gl.load(row_off_ptr + safe_e, mask=valid, other=0)
     dest = ro + rank
     tok = offs // topk
@@ -445,7 +437,7 @@ def moe_align_block_size_device(
 
     if N <= 1024:
         row_off = torch.empty(BLOCK_E, dtype=torch.int32, device=device)
-        fill_ctr = torch.empty(BLOCK_E, dtype=torch.float32, device=device)
+        fill_ctr = torch.empty(BLOCK_E, dtype=torch.int32, device=device)
         _prepare_small_kernel[(1 + zero_blocks,)](
             exp_flat,
             N,

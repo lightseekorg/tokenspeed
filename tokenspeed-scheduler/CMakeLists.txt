@@ -14,6 +14,8 @@ set(TOKENSPEED_SCHEDULER_SANITIZE "" CACHE STRING
 if(TOKENSPEED_SCHEDULER_SANITIZE MATCHES "^(ON|TRUE|YES|Y|1)$")
     message(FATAL_ERROR "TOKENSPEED_SCHEDULER_SANITIZE lists sanitizers, such as address;undefined")
 endif()
+option(TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS
+    "Fail the build on compiler warnings in the scheduler's own targets (CI turns this on)" OFF)
 
 include(FetchContent)
 
@@ -64,6 +66,7 @@ add_library(tokenspeed_scheduler_core STATIC
 
     csrc/cache/core/cache_config.cpp
     csrc/cache/coordinator/cache_admission.cpp
+    csrc/cache/coordinator/eviction_watermark.cpp
     csrc/cache/coordinator/session_registry.cpp
     csrc/cache/coordinator/cache_store.cpp
     csrc/cache/coordinator/gds_planner.cpp
@@ -168,6 +171,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_tail_table.cpp
         tests/cpp/test_boundary_tree.cpp
         tests/cpp/test_block_pool.cpp
+        tests/cpp/test_independent_pool.cpp
         tests/cpp/test_cache_block_ref.cpp
         tests/cpp/test_full_attn_group.cpp
         tests/cpp/test_swa_group.cpp
@@ -232,7 +236,9 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     )
 
     include(GoogleTest)
-    gtest_discover_tests(tokenspeed_scheduler_tests)
+    # PRE_TEST lists the tests when CTest runs, not at build time, so a build
+    # never runs the (possibly sanitized) binary under the build tools.
+    gtest_discover_tests(tokenspeed_scheduler_tests DISCOVERY_MODE PRE_TEST)
 
     # Not registered with CTest: it reports timings on stdout rather than
     # asserting, so it is built on demand and read by a human.
@@ -332,4 +338,58 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
             tokenspeed_scheduler_core
             GTest::gtest
     )
+
+    add_executable(tokenspeed_scheduler_host_stats_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_host_stats.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_host_stats_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+
+    add_executable(tokenspeed_scheduler_waiting_queue_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_waiting_queue.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_waiting_queue_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+endif()
+
+# Warnings for the scheduler's own targets only: GoogleTest and nanobind build
+# in their own targets and keep their own flags. Designated initializers that
+# leave members at their defaults are idiomatic here, hence
+# -Wno-missing-field-initializers.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(tokenspeed_scheduler_warning_flags -Wall -Wextra -Wno-missing-field-initializers)
+    if(TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS)
+        list(APPEND tokenspeed_scheduler_warning_flags -Werror)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            # GCC's flow-sensitive warnings misfire inside libstdc++'s
+            # optional, variant and allocator at -O2; report them, but do not
+            # fail the build on them.
+            list(APPEND tokenspeed_scheduler_warning_flags
+                -Wno-error=maybe-uninitialized
+                -Wno-error=free-nonheap-object
+                -Wno-error=array-bounds
+                -Wno-error=stringop-overflow
+            )
+            if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+                # GCC 13 flags references returned from functions that take a
+                # temporary argument, such as a std::string built from a literal.
+                list(APPEND tokenspeed_scheduler_warning_flags -Wno-error=dangling-reference)
+            endif()
+        endif()
+    endif()
+    get_directory_property(tokenspeed_scheduler_targets BUILDSYSTEM_TARGETS)
+    foreach(target IN LISTS tokenspeed_scheduler_targets)
+        get_target_property(target_type ${target} TYPE)
+        if(target MATCHES "^tokenspeed_scheduler_" AND NOT target_type STREQUAL "INTERFACE_LIBRARY")
+            target_compile_options(${target} PRIVATE ${tokenspeed_scheduler_warning_flags})
+        endif()
+    endforeach()
 endif()

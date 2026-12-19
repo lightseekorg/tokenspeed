@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -62,10 +62,23 @@ class KVOffloadPolicy:
     cyclic_tokens: int
     # Producer field -> fields consuming that producer's selection.
     selection_consumers: tuple[tuple[str, str], ...]
+    independent_group_ids: tuple[str, ...] = field(default=(), kw_only=True)
+    require_registered_host: bool = field(default=False, kw_only=True)
 
-    def bind(self, *, request_slots: int, device_rows: int):
+    def bind(
+        self,
+        *,
+        request_slots: int,
+        device_rows: int,
+        require_registered_host: bool | None = None,
+    ):
+        values = {f.name: getattr(self, f.name) for f in fields(KVOffloadPolicy)}
+        if require_registered_host is not None:
+            values["require_registered_host"] = (
+                values["require_registered_host"] or require_registered_host
+            )
         return KVOffloadConfig(
-            **{f.name: getattr(self, f.name) for f in fields(KVOffloadPolicy)},
+            **values,
             request_slots=request_slots,
             device_rows=device_rows,
         )

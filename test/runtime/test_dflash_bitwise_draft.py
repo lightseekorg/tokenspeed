@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""A DFLASH draft under ``--enable-draft-forward-batch-invariant``.
+"""A DFLASH draft under ``--numerics rl-bitwise``.
 
 Checks the two parts of the draft whose result depends on how many rows ride
 together: the context K|V write must run the batch-invariant GEMM leaf its plan
@@ -98,11 +98,8 @@ def row_ordered_mm(a, b, a_scales, b_scales, out_dtype, *, alpha, block_size, ou
 
 
 @pytest.fixture
-def flag(monkeypatch):
-    """Run under the bitwise envelope with ``--enable-draft-forward-batch-invariant`` on;
-    ``flag(False)`` is the same launch without it. The reference GEMM provider
-    is registered at the lowest priority, so only a plan that requires
-    ``batch_invariant`` reaches it."""
+def draft_numerics(monkeypatch):
+    """Use the reference provider only when the plan requires batch invariance."""
     registry = KernelRegistry.get()
     snapshot = registry.snapshot()
     registry.register(
@@ -117,14 +114,12 @@ def flag(monkeypatch):
         ),
         row_ordered_mm,
     )
-    monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", "DFLASH")
 
-    def select(enabled: bool) -> None:
-        monkeypatch.setitem(
-            global_server_args_dict, "enable_draft_forward_batch_invariant", enabled
-        )
+    def select(mode: str) -> None:
+        monkeypatch.setitem(global_server_args_dict, "numerics", mode)
 
-    select(True)
+    select("rl-bitwise")
     yield select
     registry.restore(snapshot)
 
@@ -215,14 +210,16 @@ def _rows() -> torch.Tensor:
     )
 
 
-def test_the_flag_plans_the_kv_gemm_and_off_does_not(flag) -> None:
+def test_only_bitwise_dflash_plans_the_kv_gemm(draft_numerics) -> None:
     assert _attention().kv_proj_plan.kernel.name == PROVIDER
-    flag(False)
+    draft_numerics("auto")
     assert _attention().kv_proj_plan is None
 
 
 @pytest.mark.parametrize("count", ROWS)
-def test_the_per_layer_write_projects_with_the_planned_leaf(flag, count) -> None:
+def test_the_per_layer_write_projects_with_the_planned_leaf(
+    draft_numerics, count
+) -> None:
     layer = _attention()
     rows = _rows()[:count]
     k, v = layer.kv_proj_only(rows)
@@ -297,17 +294,17 @@ def _written_rows(drafter: DFlash, count: int, *, decode_only: bool):
     return flat(pool.k), flat(pool.v)
 
 
-def test_the_flag_writes_every_round_through_the_per_layer_path(flag) -> None:
+def test_bitwise_dflash_disables_the_decode_only_fused_write(draft_numerics) -> None:
     """The stacked write rounds K once and the per-layer write rounds it after the
     norm and again after the rotation, and a round takes the stacked one only when no
-    prefill shares it. With the flag on the fused write stays off."""
+    prefill shares it. Bitwise DFLASH keeps the same write in both rounds."""
     drafter = _drafter()
     drafter._init_fused_kv_helper()
     assert not drafter._fused_kv_enabled
 
 
-def test_the_fused_write_stays_on_without_the_flag(flag) -> None:
-    flag(False)
+def test_auto_keeps_the_fused_write(draft_numerics) -> None:
+    draft_numerics("auto")
     drafter = _drafter()
     drafter._init_fused_kv_helper()
     assert drafter._fused_kv_enabled
@@ -315,7 +312,7 @@ def test_the_fused_write_stays_on_without_the_flag(flag) -> None:
 
 @pytest.mark.parametrize("count", (1, 3, 8, 64, 512))
 def test_a_context_row_is_written_the_same_in_a_decode_round_and_a_mixed_round(
-    flag, count
+    draft_numerics, count
 ) -> None:
     """``decode_only`` is ``num_extends == 0``: whether a prefill shares the round
     must not change the bits a decode request's context rows leave in the cache."""
@@ -326,7 +323,9 @@ def test_a_context_row_is_written_the_same_in_a_decode_round_and_a_mixed_round(
     assert torch.equal(decode_k, mixed_k)
 
 
-def test_a_context_row_is_written_the_same_whatever_rows_ride_with_it(flag) -> None:
+def test_a_context_row_is_written_the_same_whatever_rows_ride_with_it(
+    draft_numerics,
+) -> None:
     drafter = _drafter()
     alone_k, alone_v = _written_rows(drafter, 1, decode_only=True)
     for count in (2, 8, 64, 512):
@@ -336,10 +335,9 @@ def test_a_context_row_is_written_the_same_whatever_rows_ride_with_it(flag) -> N
 
 
 def test_no_batch_invariant_leaf_stops_the_launch_instead_of_slowing_it(
-    flag, monkeypatch
+    draft_numerics, monkeypatch
 ) -> None:
-    """A flag whose GEMM has no batch-invariant leaf must stop the launch when the
-    draft is built, not serve on with a library GEMM."""
+    """A missing batch-invariant GEMM must stop construction under rl-bitwise."""
 
     def no_leaf(**kwargs):
         raise NoKernelFoundError("no batch-invariant leaf")
@@ -349,7 +347,7 @@ def test_no_batch_invariant_leaf_stops_the_launch_instead_of_slowing_it(
         _model()
 
 
-def test_the_draft_stays_reloadable_in_place(flag) -> None:
+def test_the_draft_stays_reloadable_in_place(draft_numerics) -> None:
     """Planning at construction leaves no post-load hook, so the draft is not
     counted among the modules a checkpoint reload cannot rewrite."""
     assert post_load_transformed_modules(_model()) == []
@@ -468,25 +466,31 @@ def _block_decode(bs: int, backend_name: str = "triton") -> torch.Tensor:
     return backend.forward_decode(q[: bs * 8], None, None, layer, None, cache, bs)
 
 
-def test_the_backend_decodes_a_draft_block_the_same_alone_and_batched(flag) -> None:
-    """The draft's attention backend selects the batch-invariant leaf under the
-    flag, so request 0's block rows are the same whatever rides with them. A
-    backend that left the flag out of its selection would take the adaptive
-    leaf, whose key split follows the batch."""
+def test_the_backend_decodes_a_draft_block_the_same_alone_and_batched(
+    draft_numerics,
+) -> None:
+    """Bitwise draft attention must preserve request 0 across key split counts."""
     alone = _block_decode(1)
     for bs in ATTN_BATCHES[1:]:
         assert torch.equal(_block_decode(bs)[: alone.shape[0]], alone), bs
 
 
-def test_without_the_flag_the_draft_keeps_the_adaptive_leaf(flag) -> None:
-    flag(False)
+def test_auto_keeps_adaptive_draft_attention(draft_numerics) -> None:
+    draft_numerics("auto")
     assert not _backend(is_draft=True).batch_invariant
 
 
-def test_the_flag_reaches_the_draft_backend_only(flag) -> None:
-    """The target's backend keeps the adaptive leaf: the flag is the draft's."""
+def test_bitwise_dflash_changes_only_draft_attention(draft_numerics) -> None:
     assert _backend(is_draft=True).batch_invariant
     assert not _backend(is_draft=False).batch_invariant
+
+
+@pytest.mark.parametrize("algorithm", ["MTP", "DSPARK", "EAGLE3"])
+def test_other_drafters_keep_their_attention_policy(
+    draft_numerics, monkeypatch, algorithm
+):
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", algorithm)
+    assert not _backend(is_draft=True).batch_invariant
 
 
 def _drafter_with(backend, *, name: str) -> DFlash:
@@ -499,21 +503,12 @@ def _drafter_with(backend, *, name: str) -> DFlash:
     return drafter
 
 
-def test_the_mha_backend_declares_it_reads_the_flag(flag) -> None:
-    """The drafter check trusts this declaration, so the backend that sets
-    ``batch_invariant`` from the flag is the one that makes it."""
-    assert MHAAttnBackend.supports_draft_forward_batch_invariance
-    assert _backend(is_draft=True).batch_invariant
-
-
-def test_a_backend_that_never_reads_the_flag_stops_the_launch(flag) -> None:
-    """``trtllm`` keeps its batch-dependent decode under the flag, with a K|V
-    plan and a write that already follow it, so the launch must not look right."""
+def test_backend_without_invariant_decode_stops_bitwise_launch(draft_numerics) -> None:
     drafter = _drafter_with(
         SimpleNamespace(supports_draft_forward_batch_invariance=False), name="trtllm"
     )
 
-    with pytest.raises(ValueError, match="'trtllm'.*does not read the flag"):
+    with pytest.raises(ValueError, match="'trtllm'.*cannot provide batch-invariant"):
         drafter._validate_draft_forward_batch_invariance()
 
 
@@ -525,9 +520,9 @@ def test_a_backend_that_never_reads_the_flag_stops_the_launch(flag) -> None:
         ("paged.qsa", "QSAAttnBackend"),
     ],
 )
-def test_only_the_leaf_that_reads_the_flag_declares_it(module, name) -> None:
-    """The drafter check trusts the declaration, so a leaf that does not read the
-    flag must say so: ``trtllm``, and QSA whose sparse decode skips the call sites."""
+def test_backends_without_invariant_decode_are_refused(
+    draft_numerics, module, name
+) -> None:
     import importlib
 
     cls = getattr(
@@ -537,12 +532,13 @@ def test_only_the_leaf_that_reads_the_flag_declares_it(module, name) -> None:
         name,
     )
 
-    assert not cls.supports_draft_forward_batch_invariance
+    with pytest.raises(ValueError, match="cannot provide batch-invariant"):
+        _drafter_with(cls, name=name)._validate_draft_forward_batch_invariance()
 
 
 @pytest.mark.parametrize("backend_name", ["mha", "triton", "fa3", "fa4", "flashinfer"])
 def test_a_pinned_backend_is_accepted_exactly_when_its_decode_selects_a_kernel(
-    flag, backend_name
+    draft_numerics, backend_name
 ) -> None:
     """The one decode kernel declaring ``batch_invariant`` is Triton's, so a
     backend pinned to another solution fails kernel selection at its first draft
@@ -564,14 +560,14 @@ def test_a_pinned_backend_is_accepted_exactly_when_its_decode_selects_a_kernel(
     assert decodes == (backend_name in ("mha", "triton"))
 
 
-def test_a_backend_that_reads_the_flag_is_accepted(flag) -> None:
+def test_bitwise_accepts_invariant_mha(draft_numerics) -> None:
     drafter = _drafter_with(_backend(is_draft=True), name="mha")
 
     drafter._validate_draft_forward_batch_invariance()
 
 
-def test_without_the_flag_any_drafter_backend_is_accepted(flag) -> None:
-    flag(False)
+def test_auto_accepts_an_adaptive_backend(draft_numerics) -> None:
+    draft_numerics("auto")
     drafter = _drafter_with(
         SimpleNamespace(supports_draft_forward_batch_invariance=False), name="trtllm"
     )
@@ -579,8 +575,8 @@ def test_without_the_flag_any_drafter_backend_is_accepted(flag) -> None:
     drafter._validate_draft_forward_batch_invariance()
 
 
-def test_a_batch_invariant_draft_builds(flag) -> None:
-    """The structure the flag supports: a GQA draft whose layers all slide."""
+def test_a_batch_invariant_draft_builds(draft_numerics) -> None:
+    """Bitwise DFLASH supports a GQA draft with sliding windows in every layer."""
     assert _model().layers
 
 
@@ -593,23 +589,24 @@ def test_a_batch_invariant_draft_builds(flag) -> None:
     ],
     ids=["a full-attention layer", "no layer types", "mla"],
 )
-def test_another_draft_structure_stops_the_launch(flag, change, reason) -> None:
+def test_another_draft_structure_stops_the_launch(
+    draft_numerics, change, reason
+) -> None:
     config = _config()
     for name, value in change.items():
         setattr(config, name, value)
     with pytest.raises(ValueError, match=reason):
         _build(config)
-    # Without the flag the same draft builds: the limit belongs to the flag.
-    flag(False)
+    draft_numerics("auto")
     _build(config)
 
 
-def test_a_quantized_draft_stops_the_launch(flag) -> None:
+def test_a_quantized_draft_stops_the_launch(draft_numerics) -> None:
     with pytest.raises(ValueError, match="quantized=True"):
         _build(quant_config=object())
 
 
-def test_a_subclass_keeping_the_layer_class_builds(flag) -> None:
+def test_a_subclass_keeping_the_layer_class_builds(draft_numerics) -> None:
     """A deployment's own subclass of the draft model, which builds the same
     GQA layers, is covered: the limit is on the layers, not on the class."""
 
@@ -620,8 +617,8 @@ def test_a_subclass_keeping_the_layer_class_builds(flag) -> None:
         assert Subclass(_config(), Mapping(rank=0, world_size=1)).layers
 
 
-def test_another_layer_class_stops_the_launch(flag) -> None:
-    """DFlash2 builds its own layer class, which the flag does not cover."""
+def test_another_layer_class_stops_the_launch(draft_numerics) -> None:
+    """DFlash2 uses a different layer class outside the bitwise DFLASH contract."""
 
     class OtherLayer(DFlashDecoderLayer):
         pass
@@ -746,7 +743,7 @@ def _hidden(rows: int) -> torch.Tensor:
 
 
 @pytest.fixture
-def rounds(flag):
+def rounds(draft_numerics):
     """Row 0's proposal at each batch size, from one set of hidden states."""
     drafter, states, sampler, buffers = _sampling_drafter()
     hidden = _hidden(max(BATCHES))
@@ -786,7 +783,7 @@ def test_every_step_drafted_a_token_from_its_own_distribution(rounds) -> None:
     assert rows.max() < 1.0
 
 
-def test_a_different_seed_drafts_different_tokens(flag) -> None:
+def test_a_different_seed_drafts_different_tokens(draft_numerics) -> None:
     """What the invariance above is worth: the seed is what fixes the draw, so
     a request with another seed draws another trajectory. Without this, rows
     could match for want of any randomness at all."""
@@ -798,7 +795,7 @@ def test_a_different_seed_drafts_different_tokens(flag) -> None:
     assert not torch.equal(first, second)
 
 
-def test_the_same_round_drafts_the_same_tokens_twice(flag) -> None:
+def test_the_same_round_drafts_the_same_tokens_twice(draft_numerics) -> None:
     """Run invariance: the same request at the same frontier redraws its own
     trajectory, which is what lets a replay compare against a recorded run."""
     drafter, states, sampler, buffers = _sampling_drafter()
@@ -809,7 +806,7 @@ def test_the_same_round_drafts_the_same_tokens_twice(flag) -> None:
     assert torch.equal(first_q, second_q)
 
 
-def test_a_later_frontier_drafts_a_different_round(flag) -> None:
+def test_a_later_frontier_drafts_a_different_round(draft_numerics) -> None:
     """The draw is keyed by the committed frontier, so the next round of the
     same request is a fresh draw rather than a repeat of this one."""
     drafter, states, sampler, buffers = _sampling_drafter()

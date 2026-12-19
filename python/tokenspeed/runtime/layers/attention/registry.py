@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
 from tokenspeed.runtime.configs.model_config import (
     AttentionArch,
     is_qwen4_exp,
@@ -43,9 +42,6 @@ from tokenspeed.runtime.layers.attention.configs.base import (
 from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import (
     DeepseekV41Config,
     is_deepseek_v41_config,
-)
-from tokenspeed.runtime.layers.attention.configs.dots3_note import (
-    Dots3NoteAttentionConfig,
 )
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
@@ -102,6 +98,7 @@ from tokenspeed.runtime.layers.attention.utils import (
     profile_available_cache_memory_bytes,
     reserve_cache_budget,
 )
+from tokenspeed.runtime.pd.host_peer import cache_arena_pool
 
 logger = logging.getLogger(__name__)
 
@@ -304,9 +301,6 @@ _HYBRID_GDN_ARCHITECTURES = QWEN3_5_ARCHITECTURES | QWEN4_ARCHITECTURES
 _HYBRID_MAMBA2_ARCHITECTURES = {
     "NemotronHForCausalLM",
     "NemotronHForCausalLMNextN",
-    "NemotronH_Nano_Omni_Reasoning_V3",
-    "NemotronH_Omni_Reasoning_V3",
-    "NemotronH_Omni_Reasoning_V3NextN",
 }
 # Hybrid linear-attention models whose full-attention layers are MLA (not MHA)
 # and whose linear layers are KDA (per-channel gated delta rule), not GDN.
@@ -537,8 +531,9 @@ def _cache_backend_name(
 ) -> str:
     """Identify the cache producer, including MSA's dense sub-backend.
 
-    This is startup compatibility metadata only. MSA still constructs its
-    dense/sparse routers from the original config, on the common path.
+    This is startup compatibility metadata only. MSA builds its dense router
+    from an MHA compute view of the config (see ``MSAHybridAttnBackend``) and
+    its sparse router from the original config. Both share the same cache pool.
     """
     name = full_attn_backend_name or _get_default_backend_name(arch)
     if isinstance(softmax_attn, MSAConfig):
@@ -564,8 +559,6 @@ def _resolve_cache_family(
     """The one dispatch from family facts (plus built config) to the recipe."""
     if profile.model_profile is not None and profile.model_profile.cache_family:
         return profile.model_profile.cache_family
-    if config.component(Dots3NoteAttentionConfig) is not None:
-        return "dots3_note"
     if config.component(DeepseekV41Config) is not None:
         return "deepseek_v41"
     # PLE and QSA are cache consumers even in a view without GDN layers.
@@ -650,14 +643,6 @@ def create_paged_router(
     )
 
     spec = config.component(SoftmaxAttnConfig)
-    if isinstance(spec, Dots3NoteAttentionConfig):
-        from tokenspeed.runtime.layers.attention.backends.dots3_note import (
-            create_dots3_note_router,
-        )
-
-        if backend_name not in (None, "dsa"):
-            raise ValueError("dots3-note requires the DSA/SWA paged router")
-        return create_dots3_note_router(config)
     name = backend_name if backend_name is not None else spec.backend_name
     if name == "hybrid_linear_attn":
         # The composite sentinel _apply_backend_overrides writes into
@@ -792,9 +777,7 @@ def _create_attn_config(
                 "composition to the runtime"
             )
     else:
-        if isinstance(model_config.hf_config, Dots3NoteConfig):
-            config_cls = Dots3NoteAttentionConfig
-        elif is_deepseek_v41_config(model_config.hf_config):
+        if is_deepseek_v41_config(model_config.hf_config):
             config_cls = DeepseekV41Config
         else:
             config_cls = _CONFIG_CLS[arch]
@@ -1638,7 +1621,7 @@ def create_attn_components(
         logging.DEBUG if probe_batch_rows is not None else logging.INFO,
         f"Cache resident: pp_rank={server_args.mapping.pp_rank}, "
         f"window={layer_ownership.resident_cache_window}, "
-        f"parent_bytes={spec.memory_plan.arena_bytes // (spec.memory_plan.num_lcm_blocks + 1)}, "
+        f"parent_bytes={sum(plane.bytes_per_lcm_block for plane in spec.memory_plan.planes)}, "
         f"parents={spec.memory_plan.num_lcm_blocks}, "
         f"local_limit={cache_setup.local_parent_limit}, "
         f"agreed_limit={cache_setup.agreed_parent_limit}, "
@@ -1660,6 +1643,12 @@ def create_attn_components(
         device=config.device,
         enable_memory_saver=enable_memory_saver,
         backup_device_kv=server_args.backup_device_kv,
+        device_pool=cache_arena_pool(
+            disaggregation_mode=server_args.disaggregation_mode,
+            ib_device=server_args.disaggregation_ib_device,
+            enable_memory_saver=enable_memory_saver,
+            device=config.device,
+        ),
     )
     backend, pool = _create_target_components(
         backend=reuse_target_backend,

@@ -95,7 +95,6 @@ def _backend(
     output_logprobs: bool = False,
     logprob_order: str = "torch",
     dspark: bool = True,
-    sampled: bool = True,
 ) -> FlashInferSamplingBackend:
     monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", dspark)
     monkeypatch.setitem(
@@ -104,7 +103,6 @@ def _backend(
     return FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=sampled,
             sampling_stream="per-request",
             logprob_order=logprob_order,
             enable_output_logprobs=output_logprobs,
@@ -113,7 +111,6 @@ def _backend(
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
-            spec_reject_draft_prob_threshold=reject_threshold,
             enable_packed_verify=False,
         )
     )
@@ -303,7 +300,7 @@ def _make_verify_case(backend, *, starts=None, frontiers=None):
     logits = _logits(int(starts[-1]))
     draft_probs = torch.full(
         (POOL + 1, WIDTH, VOCAB),
-        backend.config.spec_reject_draft_prob_threshold + 1.0,
+        2.0 + 1.0,
         device="cuda",
         dtype=torch.float32,
     )
@@ -369,7 +366,7 @@ def _direct_verify_reference(
     indices = torch.empty_like(candidates)
     lengths = torch.empty(slots.numel(), device="cuda", dtype=torch.int32)
     verify_packed_chain(
-        reject_draft_prob_threshold=backend.config.spec_reject_draft_prob_threshold,
+        reject_draft_prob_threshold=2.0,
         predicts=predict,
         accept_index=indices,
         accept_length=lengths,
@@ -769,16 +766,11 @@ def test_dspark_verify_graph_replay_reads_new_csr_and_positions(monkeypatch):
             torch.testing.assert_close(got, ref, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("sampled", [True, False], ids=["dense_rs", "target_only"])
-def test_flashinfer_packed_filtered_mixed_requests_and_graph_replay(
-    monkeypatch, sampled
-):
-    from tokenspeed_kernel.ops.sampling.packed_verify import RNG_TAG_TARGET
-
-    from tokenspeed.runtime.sampling.backends.greedy import verify_packed_chain_greedy
+def test_flashinfer_packed_filtered_mixed_requests_and_graph_replay(monkeypatch):
+    from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
 
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
-    backend = _backend(monkeypatch, dspark=False, sampled=sampled)
+    backend = _backend(monkeypatch, dspark=False)
     slots = _prepare(
         backend,
         [111, 222, 333, 444],
@@ -813,18 +805,16 @@ def test_flashinfer_packed_filtered_mixed_requests_and_graph_replay(
     candidates[:, 1:] = (
         native_probs.view(bs, WIDTH, VOCAB)[:, :-1].argmax(-1).to(torch.int32)
     )
-    draft_probs = None
-    if sampled:
-        draft_probs = torch.zeros(POOL + 1, WIDTH, VOCAB, device="cuda")
-        draft_probs[slots] = native_probs.view(bs, WIDTH, VOCAB)
-        # Force a rejection on a token excluded by finite top-k and preserve
-        # the fresh-admission sentinel on the unfiltered request.
-        excluded = native_probs[WIDTH].argmin()
-        assert native_probs[WIDTH, excluded] == 0
-        candidates[1, 1] = excluded.to(torch.int32)
-        draft_probs[slots[1], 0].zero_()
-        draft_probs[slots[1], 0, excluded] = 1
-        draft_probs[slots[2], 0].fill_(3)
+    draft_probs = torch.zeros(POOL + 1, WIDTH, VOCAB, device="cuda")
+    draft_probs[slots] = native_probs.view(bs, WIDTH, VOCAB)
+    # Force a rejection on a token excluded by finite top-k and preserve
+    # the fresh-admission sentinel on the unfiltered request.
+    excluded = native_probs[WIDTH].argmin()
+    assert native_probs[WIDTH, excluded] == 0
+    candidates[1, 1] = excluded.to(torch.int32)
+    draft_probs[slots[1], 0].zero_()
+    draft_probs[slots[1], 0, excluded] = 1
+    draft_probs[slots[2], 0].fill_(3)
     frontiers = torch.arange(POOL + 1, device="cuda", dtype=torch.int32) * 11
     capacity = 11
     packed_logits = torch.empty(capacity, VOCAB, device="cuda")
@@ -861,43 +851,19 @@ def test_flashinfer_packed_filtered_mixed_requests_and_graph_replay(
         ref_probs = actual_probs.clone()
         ref_probs[: len(source)].copy_(native_probs[source])
         offsets = backend._prepare_sampling_offsets(info)
-        if sampled:
-            verify_packed_chain(
-                predicts=ref_predict,
-                accept_index=ref_index,
-                accept_length=ref_length,
-                candidates=candidates,
-                target_probs=ref_probs,
-                draft_probs=draft_probs,
-                draft_pool_indices=slots,
-                query_start_loc=indptr,
-                seeds=backend._seed_pool[slots],
-                positions=offsets[slots],
-                reject_draft_prob_threshold=backend.config.spec_reject_draft_prob_threshold,
-            )
-        else:
-            row_owners = torch.searchsorted(
-                indptr[1:], torch.arange(capacity, device="cuda"), right=True
-            ).clamp_max(bs - 1)
-            local_columns = (
-                torch.arange(capacity, device="cuda") - indptr[:-1][row_owners]
-            )
-            tokens = torch.empty(capacity, device="cuda", dtype=torch.int32)
-            sample_probs(
-                probs=ref_probs,
-                seeds=backend._seed_pool[row_slots],
-                positions=offsets[row_slots] + local_columns,
-                output=tokens,
-                rng_tag=RNG_TAG_TARGET,
-            )
-            verify_packed_chain_greedy(
-                ref_predict,
-                ref_index,
-                ref_length,
-                candidates,
-                tokens.to(torch.int64),
-                indptr,
-            )
+        verify_packed_chain(
+            predicts=ref_predict,
+            accept_index=ref_index,
+            accept_length=ref_length,
+            candidates=candidates,
+            target_probs=ref_probs,
+            draft_probs=draft_probs,
+            draft_pool_indices=slots,
+            query_start_loc=indptr,
+            seeds=backend._seed_pool[slots],
+            positions=offsets[slots],
+            reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+        )
 
     def run():
         return _verify(
@@ -913,29 +879,27 @@ def test_flashinfer_packed_filtered_mixed_requests_and_graph_replay(
     def check(result, counts):
         for got, ref in zip(result, (ref_predict, ref_length, ref_index), strict=True):
             torch.testing.assert_close(got, ref, atol=0, rtol=0)
-        if sampled:
-            # Equal target and draft laws accept all proposals; the excluded
-            # and sentinel candidates must reject immediately.
-            assert result[1].tolist() == [
-                counts[0],
-                min(1, counts[1]),
-                min(1, counts[2]),
-                counts[3],
-            ]
+        # Equal target and draft laws accept all proposals; the excluded
+        # and sentinel candidates must reject immediately.
+        assert result[1].tolist() == [
+            counts[0],
+            min(1, counts[1]),
+            min(1, counts[2]),
+            counts[3],
+        ]
         for b, count in enumerate(counts):
             length = int(result[1][b])
             assert length <= count
             for j in range(length):
                 assert native_probs[b * WIDTH + j, result[0][b * WIDTH + j].long()] > 0
 
-    if sampled:
-        _, native_lengths = backend.verify(
-            LogitsProcessorOutput(next_token_logits=native_logits),
-            info,
-            candidates,
-            tree=None,
-        )
-        assert native_lengths.tolist() == [WIDTH, 1, 1, WIDTH]
+    _, native_lengths = backend.verify(
+        LogitsProcessorOutput(next_token_logits=native_logits),
+        info,
+        candidates,
+        tree=None,
+    )
+    assert native_lengths.tolist() == [WIDTH, 1, 1, WIDTH]
 
     counts = [3, 1, 2, 4]
     prepare(counts)
@@ -999,7 +963,7 @@ def test_flashinfer_packed_bitwise_greedy_matches_native_with_ties_and_sentinel(
 
 
 def test_packed_flashinfer_renorm_keeps_crossing_nucleus_token(monkeypatch):
-    backend = _backend(monkeypatch, dspark=False, sampled=True)
+    backend = _backend(monkeypatch, dspark=False)
     params = _params(17, 1.0, 20, 0.91)
     slots = _prepare(backend, [17], [5], [params])
     # Distinct, nearly tied logits force a nucleus cutoff inside finite top-k.

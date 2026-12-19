@@ -203,6 +203,16 @@ class IrisBackend(CommBackend):
             raise RuntimeError("cannot replace a prepared Iris pull exchange")
         self._pull_exchanges[group] = state
 
+    def pull_exchange(self, group: Group) -> "IrisPullExchange | None":
+        """The group's installed pull exchange, or None."""
+        return self._pull_exchanges.get(group)
+
+    def lends_exchange_input(self, nbytes: int, group: Group) -> bool:
+        """Whether :meth:`acquire_exchange_input` of ``nbytes`` borrows the
+        group's pull exchange input."""
+        state = self._pull_exchanges.get(group)
+        return state is not None and 0 < nbytes <= state.max_bytes
+
     def acquire_exchange_input(
         self, nbytes: int, like: torch.Tensor, group: Group
     ) -> torch.Tensor:
@@ -689,8 +699,6 @@ class IrisBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
     ) -> torch.Tensor:
         raise NotImplementedError("Use AutoBackend for token-aware ops")
 

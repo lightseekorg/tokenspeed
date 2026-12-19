@@ -70,11 +70,16 @@ class IrisArchPolicy:
         wait_vmem: Subgroup completion of vector loads and stores; does not
             cover async or tensor copies to LDS.
         wait_stores: Subgroup completion of vector stores.
+        twoshot_fused_llvm_cl_opts: LLVM options for the fused Lamport
+            two-shot all-reduce, which keeps the most operands live across
+            its mailbox polls.
 
     States select this policy once at construction and pass its wait functions
     as Gluon constexpr arguments, alongside the cache modifiers. Keep full waits
     at read-completion and acquire boundaries, including entry epoch updates.
-    Use store-only waits for payload publication and mailbox reset completion.
+    Use store-only waits for payload publication through plain flag stores and
+    for mailbox reset completion. A release atomic needs no wait: the compiler
+    has every subgroup wait for its own stores before the barrier ahead of it.
     Workgroup barriers and system-scope ordering remain the caller's responsibility.
     """
 
@@ -82,6 +87,7 @@ class IrisArchPolicy:
     peer_signal_store: str
     wait_vmem: Callable
     wait_stores: Callable
+    twoshot_fused_llvm_cl_opts: str
 
 
 _IRIS_ARCH_POLICIES = {
@@ -90,6 +96,9 @@ _IRIS_ARCH_POLICIES = {
         peer_signal_store=".wt",
         wait_vmem=wait_vmem,
         wait_stores=wait_vmem,
+        # With SLP vectorization, the eight-rank mHC variants reload spilled
+        # SGPRs inside the first exchange's poll loop, delaying every retry.
+        twoshot_fused_llvm_cl_opts="vectorize-slp=false",
     ),
     # On gfx1250 a ".cg" load lowers to a non-temporal load that refetches every
     # partially read sector over the fabric, and ".wt" peer stores are an order
@@ -99,6 +108,7 @@ _IRIS_ARCH_POLICIES = {
         peer_signal_store="",
         wait_vmem=wait_loads_stores,
         wait_stores=wait_stores,
+        twoshot_fused_llvm_cl_opts="",
     ),
 }
 
@@ -273,7 +283,6 @@ def _launch_pull_twoshot(
         EXIT_BARRIER=exit_barrier,
         PEER_PAYLOAD_LOAD_CACHE=arch.peer_payload_load,
         PEER_SIGNAL_STORE_CACHE=arch.peer_signal_store,
-        WAIT_STORES=arch.wait_stores,
         **_hc_post_args(hc_post, elements_per_word),
         num_warps=_TWO_SHOT_NUM_SUBGROUPS,
     )
@@ -728,8 +737,8 @@ def iris_pull_oneshot_staged(
 
     local = tl.load(input_ptr + offsets, mask=mask, other=0.0)
     tl.store(input_sym_ptr + slot + offsets, local, mask=mask, cache_modifier=".wt")
-    tl.debug_barrier()
-
+    # The release covers every subgroup's stores: before the barrier ahead of
+    # a release atomic, the compiler has every subgroup wait for its own.
     tl.atomic_xchg(local_ready, epoch, sem="release", scope="sys")
     for peer in tl.static_range(0, WORLD_SIZE):
         if peer != RANK:
@@ -1579,7 +1588,6 @@ def iris_pull_twoshot(
     EXIT_BARRIER: gl.constexpr,
     PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
-    WAIT_STORES: gl.constexpr,
     residual=None,
     post=None,
     comb=None,
@@ -1711,12 +1719,9 @@ def iris_pull_twoshot(
         )
         tile_id += NUM_PROGRAMS
 
-    # Every subgroup stored part of the partition. The barrier the compiler
-    # inserts before the one-thread release does not wait for memory, and the
-    # releasing thread's buffer_wbl2 and s_waitcnt vmcnt(0) cover only its own
-    # subgroup's stores. So each subgroup first waits until its stores reach
-    # L2 (s_waitcnt vmcnt(0) on gfx950).
-    WAIT_STORES()
+    # Every subgroup stored part of the partition. The release covers all of
+    # them: before the barrier ahead of a release atomic, the compiler has
+    # every subgroup wait for its own stores.
     partitions_ready = gl.atomic_add(epoch_ptr, 1, sem="release", scope="sys") + 1
     _iris_sync_rank_epoch(
         ready_flags,
@@ -3299,6 +3304,7 @@ class ProducerLamportTwoShot:
             HAS_ADDEND=addend is not None,
             MHC_POST=mhc is not None,
             HIDDEN=residual.shape[-1] if mhc is not None else self.TILE,
+            llvm_cl_opts=self._arch.twoshot_fused_llvm_cl_opts,
             **common,
         )
 
@@ -3430,12 +3436,20 @@ def iris_pull_twoshot_allreduce(
     for tile in range(block, gl.cdiv(part, BLOCK), gl.num_programs(0)):
         index = tile * BLOCK + offsets
         mask = index < part
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the remote reads.
+        loaded = ()
+        for step in gl.static_range(WORLD_SIZE):
+            loaded += (
+                gl.amd.cdna4.buffer_load(
+                    scratch[(RANK + step) % WORLD_SIZE], index, mask, 0, cache=".cg"
+                ),
+            )
         for step in gl.static_range(WORLD_SIZE):
             peer = (RANK + step) % WORLD_SIZE
-            values = gl.amd.cdna4.buffer_load(
-                scratch[(RANK + step) % WORLD_SIZE], index, mask, 0, cache=".cg"
+            gl.amd.cdna4.buffer_store(
+                loaded[step], output_ptr, peer * part + index, mask
             )
-            gl.amd.cdna4.buffer_store(values, output_ptr, peer * part + index, mask)
     # Phase two proves every peer consumed the old input. The next scratch
     # writer must enter an all-peer rendezvous after these gathers complete.
     gl.store(epochs + block, epoch)

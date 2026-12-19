@@ -274,8 +274,17 @@ class _StubContractPool:
         *,
         recurrent_dtype: torch.dtype = torch.float32,
     ):
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
         # The arena publishes the contract; a view only names its arena.
-        self.arena = SimpleNamespace(runtime_contract=contract)
+        self.arena = SimpleNamespace(
+            runtime_contract=contract,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(
+                enable=False, device=device
+            ),
+        )
         num_pages = contract.group_page_counts[_STATE_GROUPS[0]]
         self._groups = {i: _STATE_GROUPS[i] for i in range(3)}
         self._components = {

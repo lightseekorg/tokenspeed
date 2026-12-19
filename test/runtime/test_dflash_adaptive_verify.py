@@ -85,12 +85,11 @@ def test_committed_input_rows(counts, capacity):
 
 @pytest.mark.parametrize(
     "dense,sparse,expected",
-    [(False, False, "target_only"), (True, False, "dense"), (False, True, "sparse")],
+    [(True, False, "dense"), (False, True, "sparse")],
 )
 def test_dispatch_law(dense, sparse, expected):
     assert (
         packed_verify_kind(
-            speculative=dense or sparse,
             dense_q=dense,
             sparse_q=sparse,
             dp_sampling=False,
@@ -114,7 +113,6 @@ def test_dispatch_rejects_missing_q_or_unsupported_combinations(
 ):
     with pytest.raises(ValueError):
         packed_verify_kind(
-            speculative=True,
             dense_q=dense,
             sparse_q=sparse,
             dp_sampling=dp,
@@ -234,14 +232,12 @@ def test_admission_fails_closed():
     adaptive = state
     with pytest.raises(ValueError, match="packed verification support"):
         adaptive.validate(
-            speculative=True,
             sampler_kinds={"dense"},
             proposal_kind="dense",
             participants=(True, False),
         )
     with pytest.raises(ValueError, match="sampler"):
         adaptive.validate(
-            speculative=True,
             sampler_kinds={"dense"},
             proposal_kind="sparse",
             participants=(True, True),
@@ -499,6 +495,9 @@ class _StepBuffers:
     input_ids_buf: torch.Tensor
     seq_lens_buf: torch.Tensor
 
+    def verify_slots(self, slots):
+        return slots
+
 
 @dataclass
 class _StepPools:
@@ -552,7 +551,7 @@ def _sparse_proposal_states(width):
 
 
 def test_missing_proposal_stats_retains_native_verification():
-    """With --enable-speculative-sampling off, valid is all False -> retain native."""
+    """With no usable calibration signal, valid is all False -> retain native."""
     width = 8
     state = DFlashVerifyState(width=width, max_bs=2, device="cpu", single_rank=True)
     _attach_cpu_feedback_ring(state)

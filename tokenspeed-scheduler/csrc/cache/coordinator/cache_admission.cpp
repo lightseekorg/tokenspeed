@@ -120,8 +120,8 @@ std::optional<AdmissionResult> CacheCoordinator::Admit(PrefixProbe&& prefix, std
                                                        const std::string& session_id,
                                                        const std::string& cache_group_id) {
     ProfileSpan profile_span{"CacheCoordinator::Admit"};
-    return AdmitWith<AdmissionPlanner>(std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
-                                       request_access_epoch, session_id, cache_group_id);
+    return AdmitWith<DeviceEvictionPlanner>(std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
+                                            request_access_epoch, session_id, cache_group_id);
 }
 
 std::vector<GroupDemand> CacheCoordinator::prepareAdmission(const PrefixProbe& prefix,
@@ -559,11 +559,12 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
                 ++shapes[i].blocks_by_bucket[static_cast<std::size_t>(allocator.BucketOf(slot.block->Location()))];
             }
         }
+        last_admission_shortfall_ = {};
         candidate =
             planAdmission(store_, history_.CheckpointAgingFor(CacheTier::kDevice), prober_.ProbePrefix({}), demands,
                           /*num_computed_tokens=*/std::nullopt,
                           copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt, shapes,
-                          planned_claim_locations, write_back_evictions_);
+                          planned_claim_locations, write_back_evictions_, &last_admission_shortfall_);
         if (candidate || planned_claim_locations.empty() || !plan_without_claims_if_unfit) {
             break;
         }

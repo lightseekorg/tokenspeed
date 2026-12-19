@@ -39,7 +39,10 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel_amd import _scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+    dense_prefill,
+    dense_prefill_sparse,
+)
 
 __all__ = ["launch_gluon_dsv41_selected_attention_gfx950"]
 
@@ -312,6 +315,39 @@ def _query_chunks(q_tile, q_smem, READ_LAYOUT: gl.constexpr, DOT_LAYOUT: gl.cons
 
 
 @gluon.jit
+def _query_rope_tables(q_tile, cos_sin_row, ROPE_DIM: gl.constexpr):
+    """Cosine and sine [1, pairs] for the (even, odd) dim pairs of q_tile [BLOCK_H, 512].
+
+    The loads are unmasked: pairs outside the RoPE tail read some table pair
+    and _rope_query leaves them unrotated.
+    """
+    rows: gl.constexpr = q_tile.shape[0]
+    pairs: gl.constexpr = q_tile.shape[1] // 2
+    even, odd = gl.split(gl.reshape(q_tile, [rows, pairs, 2]))
+    pair = gl.arange(0, pairs, layout=gl.SliceLayout(0, even.type.layout))
+    table = pair % (ROPE_DIM // 2)
+    cosine = gl.load(cos_sin_row + table)[None, :]
+    sine = gl.load(cos_sin_row + ROPE_DIM // 2 + table)[None, :]
+    return cosine, sine
+
+
+@gluon.jit
+def _rope_query(q_tile, cosine, sine, ROPE_DIM: gl.constexpr, LAYOUT: gl.constexpr):
+    """Rotate the RoPE tail of a BF16 q_tile [BLOCK_H, 512] as rope_pad_query does.
+
+    A lane holds 8 adjacent dims, so each (even, odd) pair stays in its
+    registers. The result is BF16 in LAYOUT.
+    """
+    rows: gl.constexpr = q_tile.shape[0]
+    pairs: gl.constexpr = q_tile.shape[1] // 2
+    even, odd = gl.split(gl.reshape(q_tile.to(gl.float32), [rows, pairs, 2]))
+    pair = gl.arange(0, pairs, layout=gl.SliceLayout(0, even.type.layout))
+    tail = (pair >= pairs - ROPE_DIM // 2)[None, :]
+    rotated = dense_prefill._rotate(even, odd, cosine, sine, tail)
+    return gl.convert_layout(gl.reshape(rotated, [rows, 2 * pairs]), LAYOUT)
+
+
+@gluon.jit
 def _key_operand(kv, LAYOUT: gl.constexpr):
     """K^T [128, TILE_K] of a chunk [TILE_K, 4, 32] in the order of _query_chunks."""
     rows: gl.constexpr = kv.shape[0]
@@ -428,6 +464,10 @@ def _store_chunk(
     sine,
     ROPE_DIM: gl.constexpr,
     LAYOUT: gl.constexpr,
+    scale_base=None,
+    quant_heads=None,
+    stride_h=None,
+    QUANT_OUT: gl.constexpr = False,
 ):
     """Store a scaled chunk tile as BF16.
 
@@ -445,8 +485,86 @@ def _store_chunk(
             values = _rope_chunk(values.to(gl.float32), cosine, sine)
             values = gl.convert_layout(values.to(gl.bfloat16), LAYOUT)
     offsets = row_offsets + dims[None, :]
+    if QUANT_OUT:
+        # Columns 32 s + r hold dims 128 s + 32 CHUNK + r: group 4 s + CHUNK.
+        _store_fp8_groups(
+            values,
+            base,
+            quant_heads,
+            stride_h,
+            mask,
+            32 * CHUNK,
+            128,
+            scale_base,
+            stride_h // 32,
+            4,
+        )
+    else:
+        gl.amd.cdna4.buffer_store(
+            values, base, offsets, mask=gl.broadcast(mask[:, None], offsets)[0]
+        )
+
+
+@gluon.jit
+def _store_fp8_groups(
+    values,
+    base,
+    heads,
+    stride_h,
+    mask,
+    dim0,
+    SEG_STRIDE: gl.constexpr,
+    scale_base,
+    scale_stride_h,
+    GROUPS: gl.constexpr,
+):
+    """Store a BF16 [heads, 32 GROUPS] tile as group-32 E4M3 codes and UE8M0
+    exponents, rounded as ``quantize_fp8(granularity="token_group",
+    group_size=32, scale_encoding="ue8m0")`` would.
+
+    Column 32 s + r holds head dim SEG_STRIDE s + dim0 + r, so every 32
+    columns are one group. Codes go to ``base + heads * stride_h + dim``,
+    exponents to ``scale_base + heads * scale_stride_h + dim / 32``; ``mask``
+    [heads] selects the stored heads. Offsets are formed in the quantizing
+    layout, so only the values change layout.
+    """
+    rows: gl.constexpr = values.shape[0]
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 8], [64 // (4 * GROUPS), 4 * GROUPS], [4, 1], [1, 0]
+    )
+    groups = gl.reshape(
+        gl.convert_layout(values, layout).to(gl.float32), [rows, GROUPS, 32]
+    )
+    amax = gl.maximum(gl.max(gl.abs(groups), 2), 1.0e-4)
+    bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+    inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+    codes = gl.convert_layout(
+        gl.reshape(
+            (groups * gl.expand_dims(inverse, 2)).to(gl.float8e4nv),
+            [rows, 32 * GROUPS],
+        ),
+        layout,
+    )
+    cols = gl.arange(0, 32 * GROUPS, layout=gl.SliceLayout(0, layout))
+    offsets = (gl.convert_layout(heads, gl.SliceLayout(1, layout)) * stride_h).to(
+        gl.int32
+    )[:, None] + (SEG_STRIDE * (cols // 32) + dim0 + cols % 32)[None, :]
+    code_mask = gl.convert_layout(mask, gl.SliceLayout(1, layout))[:, None]
     gl.amd.cdna4.buffer_store(
-        values, base, offsets, mask=gl.broadcast(mask[:, None], offsets)[0]
+        codes, base, offsets, mask=gl.broadcast(code_mask, offsets)[0]
+    )
+    scale_layout: gl.constexpr = exponent.type.layout
+    segments = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, scale_layout))
+    scale_offsets = (
+        gl.convert_layout(heads, gl.SliceLayout(1, scale_layout)) * scale_stride_h
+    ).to(gl.int32)[:, None] + ((SEG_STRIDE // 32) * segments + dim0 // 32)[None, :]
+    scale_mask = gl.convert_layout(mask, gl.SliceLayout(1, scale_layout))[:, None]
+    gl.amd.cdna4.buffer_store(
+        exponent.to(gl.uint8),
+        scale_base,
+        scale_offsets,
+        mask=gl.broadcast(scale_mask, scale_offsets)[0],
     )
 
 
@@ -539,12 +657,17 @@ def gluon_dsv41_selected_attention_gfx950(
     rope_positions,
     rope_cos_sin,
     stride_rope: tl.int64,
+    query_cos_sin,
+    stride_query_rope: tl.int64,
     HAS_GLOBAL: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
     BLOCK_H: gl.constexpr,
     TILE_K: gl.constexpr,
     HEAD_DIM: gl.constexpr,
     ROPE_DIM: gl.constexpr,
+    QUERY_ROPE_DIM: gl.constexpr,
+    out_scales,
+    QUANT_OUT: gl.constexpr,
 ):
     # Program (t, s, b) covers query row t, the s-th contiguous share of its
     # selected tiles (SWA tiles first, then global tiles) and head block b.
@@ -639,12 +762,16 @@ def gluon_dsv41_selected_attention_gfx950(
     q_heads = gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, q_layout))
     q_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_layout))
     # With ROPE_DIM > 0 the single-split epilogue applies the inverse RoPE.
+    # With QUERY_ROPE_DIM > 0 the query's RoPE tail is rotated before the QK
+    # products. Both read the token's row of their table.
     rope_row = rope_cos_sin
-    if ROPE_DIM > 0:
-        rope_row += (
-            gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
-            * stride_rope
-        )
+    query_row = query_cos_sin
+    if ROPE_DIM > 0 or QUERY_ROPE_DIM > 0:
+        position = gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
+        if ROPE_DIM > 0:
+            rope_row += position * stride_rope
+        if QUERY_ROPE_DIM > 0:
+            query_row += position * stride_query_rope
     # Partial rows are [token, split, head].
     part_row = (token_idx * num_splits + split_idx).to(tl.int64)
     log2e: gl.constexpr = 1.4426950408889634
@@ -676,6 +803,10 @@ def gluon_dsv41_selected_attention_gfx950(
             mask=(heads < num_heads)[:, None],
             other=0.0,
         )
+        if QUERY_ROPE_DIM > 0:
+            # Issued with q, before the slot and row loads, so the rotation
+            # before the Q staging waits for none of those.
+            q_cos, q_sin = _query_rope_tables(q_tile, query_row, QUERY_ROPE_DIM)
         # Software pipeline: raw slots are fetched two tiles ahead and rows
         # one tile ahead of the tile being dequantized and attended. Both
         # segments' first tiles are issued before the SWA loop, SWA first, in
@@ -731,6 +862,8 @@ def gluon_dsv41_selected_attention_gfx950(
                 (global_first + 1) * TILE_K + score_ids,
                 global_width,
             )
+        if QUERY_ROPE_DIM > 0:
+            q_tile = _rope_query(q_tile, q_cos, q_sin, QUERY_ROPE_DIM, q_layout)
         q0, q1, q2, q3 = _query_chunks(
             q_tile,
             kv0.reinterpret(gl.bfloat16, [BLOCK_H, HEAD_DIM], q_smem_layout),
@@ -877,6 +1010,9 @@ def gluon_dsv41_selected_attention_gfx950(
             scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
             base = out + token_idx.to(tl.int64) * stride_o_t
             row_offsets = (score_heads * stride_o_h).to(gl.int32)[:, None]
+            # With QUANT_OUT, out holds E4M3 codes and out_scales each row's
+            # HEAD_DIM / 32 exponents a head.
+            scale_base = out_scales + token_idx.to(tl.int64) * (stride_o_t // 32)
             _store_chunk(
                 acc0,
                 scale,
@@ -888,6 +1024,10 @@ def gluon_dsv41_selected_attention_gfx950(
                 None,
                 ROPE_DIM,
                 mfma,
+                scale_base,
+                score_heads,
+                stride_o_h,
+                QUANT_OUT,
             )
             _store_chunk(
                 acc1,
@@ -900,6 +1040,10 @@ def gluon_dsv41_selected_attention_gfx950(
                 None,
                 ROPE_DIM,
                 mfma,
+                scale_base,
+                score_heads,
+                stride_o_h,
+                QUANT_OUT,
             )
             _store_chunk(
                 acc2,
@@ -912,6 +1056,10 @@ def gluon_dsv41_selected_attention_gfx950(
                 rope_sin2,
                 ROPE_DIM,
                 mfma,
+                scale_base,
+                score_heads,
+                stride_o_h,
+                QUANT_OUT,
             )
             _store_chunk(
                 acc3,
@@ -924,6 +1072,10 @@ def gluon_dsv41_selected_attention_gfx950(
                 rope_sin3,
                 ROPE_DIM,
                 mfma,
+                scale_base,
+                score_heads,
+                stride_o_h,
+                QUANT_OUT,
             )
         else:
             denominator = gl.sum(partial_sum, axis=1)
@@ -937,19 +1089,19 @@ def gluon_dsv41_selected_attention_gfx950(
                 denominator, stats, score_heads * 2 + 1, mask=valid_heads
             )
             one = gl.full([BLOCK_H], 1.0, dtype=gl.float32, layout=head_layout)
-            base = part_acc + part_base * HEAD_DIM
-            row_offsets = score_heads[:, None] * HEAD_DIM
+            part_out = part_acc + part_base * HEAD_DIM
+            part_offsets = score_heads[:, None] * HEAD_DIM
             _store_chunk(
-                acc0, one, 0, base, row_offsets, valid_heads, None, None, 0, mfma
+                acc0, one, 0, part_out, part_offsets, valid_heads, None, None, 0, mfma
             )
             _store_chunk(
-                acc1, one, 1, base, row_offsets, valid_heads, None, None, 0, mfma
+                acc1, one, 1, part_out, part_offsets, valid_heads, None, None, 0, mfma
             )
             _store_chunk(
-                acc2, one, 2, base, row_offsets, valid_heads, None, None, 0, mfma
+                acc2, one, 2, part_out, part_offsets, valid_heads, None, None, 0, mfma
             )
             _store_chunk(
-                acc3, one, 3, base, row_offsets, valid_heads, None, None, 0, mfma
+                acc3, one, 3, part_out, part_offsets, valid_heads, None, None, 0, mfma
             )
 
 
@@ -1016,6 +1168,8 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     HEAD_DIM: gl.constexpr,
     DIM_BLOCK: gl.constexpr,
     ROPE_DIM: gl.constexpr,
+    out_scales,
+    QUANT_OUT: gl.constexpr,
 ):
     """Merge one token's split partials for 16 heads and ``DIM_BLOCK`` dims,
     adding the sink once.
@@ -1123,14 +1277,30 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             result = _inverse_rope(
                 result, dims, out_heads, cosine, sine, dim_base, ROPE_DIM
             )
-    gl.store(
-        out
-        + token_idx.to(tl.int64) * stride_o_t
-        + out_heads[:, None].to(tl.int64) * stride_o_h
-        + dims[None, :],
-        result,
-        mask=(out_heads < num_heads)[:, None],
-    )
+    if QUANT_OUT:
+        # out holds E4M3 codes and out_scales each row's HEAD_DIM / 32
+        # exponents a head.
+        _store_fp8_groups(
+            result,
+            out + token_idx.to(tl.int64) * stride_o_t,
+            out_heads,
+            stride_o_h,
+            out_heads < num_heads,
+            dim_base,
+            32,
+            out_scales + token_idx.to(tl.int64) * (stride_o_t // 32),
+            stride_o_h // 32,
+            DIM_BLOCK // 32,
+        )
+    else:
+        gl.store(
+            out
+            + token_idx.to(tl.int64) * stride_o_t
+            + out_heads[:, None].to(tl.int64) * stride_o_h
+            + dims[None, :],
+            result,
+            mask=(out_heads < num_heads)[:, None],
+        )
 
 
 def _output(out, shape, dtype, device):
@@ -1191,19 +1361,46 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     prefill_indices,
     rope_positions=None,
     rope_cos_sin=None,
+    query_cos_sin=None,
+    out_scales=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
     With ``rope_positions`` [tokens] and an FP32 ``rope_cos_sin`` table
     [positions, rope_dim] (inverse signs), the output tail is also rotated, as
-    ``rope_inplace`` would do afterwards. Paged decode inputs only.
+    ``rope_inplace`` would do afterwards. With ``rope_positions`` and an FP32
+    ``query_cos_sin`` table [positions, rope_dim], q's tail is not yet rotated:
+    the kernel rotates it, as ``rope_pad_query`` would do before, and leaves q
+    unchanged. Paged decode inputs only.
+
+    With ``out_scales`` (uint8 [tokens, heads * 16]), ``out`` (E4M3, q's
+    shape, contiguous) receives the group-32 E4M3 codes of the BF16 output and
+    ``out_scales`` their UE8M0 exponents, as ``quantize_fp8`` would round
+    them. Paged decode inputs only.
     """
     attn_sink = attn_sink[: q.shape[1]]
+    quant_out = out_scales is not None
+    if quant_out and (
+        prefill_kv is not None
+        or out is None
+        or out.shape != q.shape
+        or out.dtype != torch.float8_e4m3fn
+        or not out.is_contiguous()
+        or out.device != q.device
+        or out_scales.shape != (q.shape[0], q.shape[1] * (_HEAD_DIM // 32))
+        or out_scales.dtype != torch.uint8
+        or not out_scales.is_contiguous()
+        or out_scales.device != q.device
+    ):
+        raise ValueError(
+            "FP8 output needs paged inputs, contiguous E4M3 out of q's shape "
+            "and uint8 [tokens, heads * 16] out_scales"
+        )
     if prefill_kv is not None:
         if prefill_indices is None:
             raise ValueError("prefill_kv requires prefill_indices")
-        if rope_cos_sin is not None:
-            raise ValueError("output RoPE needs paged decode inputs")
+        if rope_cos_sin is not None or query_cos_sin is not None:
+            raise ValueError("in-kernel RoPE needs paged decode inputs")
         from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
         out = _output(out, q.shape, q.dtype, q.device)
@@ -1228,7 +1425,6 @@ def launch_gluon_dsv41_selected_attention_gfx950(
                 attn_sink=attn_sink.contiguous(),
                 softmax_scale=softmax_scale,
                 out=out,
-                assume_compact_indices=False,
             )
         dense_prefill(
             q=q.contiguous(),
@@ -1246,17 +1442,22 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     if prefill_indices is not None:
         raise ValueError("prefill_indices requires prefill_kv")
     rope = rope_cos_sin is not None
-    if rope:
-        if (
-            rope_cos_sin.ndim != 2
-            or rope_cos_sin.dtype != torch.float32
-            or rope_cos_sin.stride(1) != 1
-            or rope_cos_sin.shape[1] not in (2, 4, 8, 16, 32, 64)
+    query_rope = query_cos_sin is not None
+    for name, table in (
+        ("rope_cos_sin", rope_cos_sin),
+        ("query_cos_sin", query_cos_sin),
+    ):
+        if table is not None and (
+            table.ndim != 2
+            or table.dtype != torch.float32
+            or table.stride(1) != 1
+            or table.shape[1] not in (2, 4, 8, 16, 32, 64)
         ):
-            raise ValueError("rope_cos_sin must be FP32 [positions, rope_dim]")
+            raise ValueError(f"{name} must be FP32 [positions, rope_dim]")
+    if rope or query_rope:
         _integers(rope_positions, (q.shape[0],), "rope_positions")
     elif rope_positions is not None:
-        raise ValueError("rope_positions requires rope_cos_sin")
+        raise ValueError("rope_positions requires a RoPE table")
     if q.ndim != 3 or q.shape[-1] != 512 or q.dtype != torch.bfloat16 or q.shape[1] < 1:
         raise ValueError("q must be BF16 [tokens, heads, 512]")
     if query_chunk_size < 1:
@@ -1294,9 +1495,12 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             raise ValueError("slots must have one row per query")
         _integers(global_slots, global_slots.shape, "slots")
         _integers(global_lens, (q.shape[0],), "lens")
-    out = _output(out, q.shape, q.dtype, q.device)
+    if not quant_out:
+        out = _output(out, q.shape, q.dtype, q.device)
     width = swa_slots.shape[1] + (global_slots.shape[1] if has_global else 0)
     if q.shape[0] == 0 or width == 0:
+        if quant_out:
+            out_scales.zero_()
         return out.zero_()
 
     scale = float(softmax_scale)
@@ -1350,7 +1554,8 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         )
     else:
         part_stats = sink
-        part_acc = out
+        # Unused with one split; a BF16 placeholder even when out holds codes.
+        part_acc = q if quant_out else out
     # Invalid selected rows read these zeros instead of their slot.
     zero_row = _scratch.device_constant(
         ("dsv41_zero_row",),
@@ -1384,15 +1589,20 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         swa_cache.shape[0] * _PAGE_ROWS,
         global_capacity,
         q.shape[1],
-        rope_positions if rope else swa_lens_i,
+        rope_positions if rope or query_rope else swa_lens_i,
         rope_cos_sin if rope else sink,
         rope_cos_sin.stride(0) if rope else 0,
+        query_cos_sin if query_rope else sink,
+        query_cos_sin.stride(0) if query_rope else 0,
         HAS_GLOBAL=has_global,
         HEAD_GROUPS=head_groups,
         BLOCK_H=_BLOCK_H,
         TILE_K=_TILE_K,
         HEAD_DIM=_HEAD_DIM,
         ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
+        QUERY_ROPE_DIM=query_cos_sin.shape[1] if query_rope else 0,
+        out_scales=out_scales if quant_out else sink,
+        QUANT_OUT=quant_out,
         num_warps=4,
         num_stages=1,
     )
@@ -1416,6 +1626,8 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             HEAD_DIM=_HEAD_DIM,
             DIM_BLOCK=_REDUCE_DIM_BLOCK,
             ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
+            out_scales=out_scales if quant_out else sink,
+            QUANT_OUT=quant_out,
             num_warps=4,
         )
     return out

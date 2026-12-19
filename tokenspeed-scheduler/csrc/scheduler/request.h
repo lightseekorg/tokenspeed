@@ -37,7 +37,7 @@
 #include "fsm/forward_events.h"
 #include "fsm/forward_states.h"
 #include "fsm/states.h"
-#include "scheduler/request_spec.h"
+#include "core/request_spec.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -174,7 +174,9 @@ public:
             generated_tokens_at_admission_ = GeneratedTokens();
         }
         state_ = std::visit(
-            [&event](auto&& state) -> fsm::State { return fsm::ToState(std::forward<Event>(event)(std::move(state))); },
+            [&event](auto&& state) -> fsm::State {
+                return fsm::ToState(std::forward<Event>(event)(std::forward<decltype(state)>(state)));
+            },
             std::move(state_));
         if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent>) {
             forwardResources("first admission").req_pool_index.BindOwner(id_, admission_id_);

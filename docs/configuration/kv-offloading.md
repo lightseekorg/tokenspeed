@@ -4,8 +4,8 @@ Use this reference to configure sparse KV offload and understand its execution c
 
 ## Offload configuration
 
-`--kv-offload-config` accepts a JSON object with exactly four required fields.
-The following table describes the fields:
+`--kv-offload-config` accepts a JSON object with four required fields and one
+optional field. The following table describes the fields:
 
 | Field | Type | Purpose |
 | --- | --- | --- |
@@ -13,6 +13,7 @@ The following table describes the fields:
 | `hot_tokens` | Integer | Hot-token capacity for each request, as a positive power of two. |
 | `host_gb` | Number | Finite positive Host budget in GiB. |
 | `overlap` | Boolean | Explicitly enable or disable cross-layer prefetch. |
+| `independent_host_groups` | Boolean (optional, default `false`) | Give fully offloaded `full_attention` groups their own Host page pool decoupled from GPU LCM parents, when supported by the recipe. |
 
 Omitting `--kv-offload-config` disables offload.
 
@@ -35,7 +36,7 @@ see [Plugin server arguments](plugins.md).
 
 If a plugin supports a window ring, set `kv_offload_window_ring` in
 `--extra-server-args` explicitly. Do not put `window_ring` in the offload
-object; TokenSpeed rejects fields other than the four listed in the preceding
+object; TokenSpeed rejects fields other than those listed in the preceding
 table. The legacy `hf_overrides.kv_offload` entry neither enables offloading nor
 overrides `--kv-offload-config`.
 

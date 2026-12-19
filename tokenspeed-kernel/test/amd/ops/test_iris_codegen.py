@@ -195,11 +195,10 @@ def test_iris_arch_policy_codegen(arch, world_size, input_published, tmp_path):
 def test_iris_pull_twoshot_stores_reach_l2_before_release(exit_barrier):
     """Every subgroup's partition stores reach L2 before the readiness release.
 
-    All eight subgroups store the reduced partition, and the release run by
-    one thread waits only for its own subgroup's stores. Compile without
-    launching and check that, on every path, each subgroup runs
-    s_waitcnt vmcnt(0) before the barrier preceding the entry and partition
-    releases.
+    All eight subgroups store the reduced partition, and one thread runs the
+    release. Compile without launching and check that, on every path, each
+    subgroup runs s_waitcnt vmcnt(0) before the barrier preceding the entry
+    and partition releases, as the compiler emits ahead of a release atomic.
     """
     from tokenspeed_kernel._triton import gl, gluon, triton
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
@@ -227,7 +226,6 @@ def test_iris_pull_twoshot_stores_reach_l2_before_release(exit_barrier):
         "EXIT_BARRIER": exit_barrier,
         "PEER_PAYLOAD_LOAD_CACHE": policy.peer_payload_load,
         "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
-        "WAIT_STORES": policy.wait_stores,
         "residual": None,
         "post": None,
         "comb": None,
@@ -259,22 +257,68 @@ def test_iris_pull_twoshot_stores_reach_l2_before_release(exit_barrier):
 
 
 @pytest.mark.skipif(not current_platform().is_cdna4, reason="gfx950 codegen")
+def test_iris_staged_oneshot_stores_reach_l2_before_release():
+    """Every subgroup's staged input reaches L2 before the readiness release.
+
+    All four subgroups stage part of the block's input, and one thread runs
+    the release. Compile without launching and check that, on every path,
+    each subgroup runs s_waitcnt vmcnt(0) before the barrier preceding the
+    release, as the compiler emits ahead of a release atomic.
+    """
+    from tokenspeed_kernel._triton import triton
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        StagedPullOneShot,
+        iris_arch_policy,
+        iris_pull_oneshot_staged,
+    )
+    from utils import vmcnt_zero_before_barrier
+
+    fn = iris_pull_oneshot_staged
+    pointers = ("input_ptr", "input_sym_ptr", "output_ptr", "ready_flags")
+    signature = {name: "*bf16" for name in pointers[:3]}
+    signature.update(ready_flags="*i32", heap_bases="*i64", NUMEL="i32")
+    constexprs = {
+        "RANK": 1,
+        "WORLD_SIZE": 4,
+        "BLOCK_SIZE": StagedPullOneShot.BLOCK_SIZE,
+        "SLOT_STRIDE": 1 << 20,
+        "NUM_SLOTS": StagedPullOneShot.INPUT_SLOTS,
+        "PEER_PAYLOAD_LOAD_CACHE": iris_arch_policy(
+            ArchVersion(9, 5)
+        ).peer_payload_load,
+    }
+    signature.update({name: "constexpr" for name in constexprs})
+    attrs = {
+        (index,): [["tt.divisibility", 16]]
+        for index, name in enumerate(fn.arg_names)
+        if name in pointers
+    }
+    kernel = triton.compile(
+        triton.compiler.ASTSource(fn, signature, constexprs=constexprs, attrs=attrs),
+        target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
+        options={"num_warps": StagedPullOneShot.NUM_SUBGROUPS},
+    )
+    releases = vmcnt_zero_before_barrier(
+        kernel.asm["amdgcn"], fn.fn.__name__, r"\bglobal_atomic_swap\b.*\bsc1\b"
+    )
+    assert len(releases) == 1, releases
+    assert releases[0][1], releases
+
+
+@pytest.mark.skipif(not current_platform().is_cdna4, reason="gfx950 codegen")
 def test_iris_allgather_rmsnorm_mxfp4_stores_reach_l2_before_release():
     """Every subgroup's staged shard reaches L2 before the readiness release.
 
-    At TP4 the 1024-feature shard spans two of the eight subgroups, and the
-    release run by one thread waits only for its own subgroup's stores.
-    Compile without launching and check that, on every path, each subgroup
-    runs s_waitcnt vmcnt(0) before the barrier preceding the release. The
-    later completion release only reports returned peer reads, so it needs
-    just a barrier after them.
+    At TP4 the 1024-feature shard spans two of the eight subgroups, and one
+    thread runs the release. Compile without launching and check that, on
+    every path, each subgroup runs s_waitcnt vmcnt(0) before the barrier
+    preceding the release, as the compiler emits ahead of a release atomic.
+    The later completion release only reports returned peer reads, so it
+    needs just a barrier after them.
     """
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel.ops.communication._iris.all_gather import (
         iris_fused_pull_allgather_rmsnorm_mxfp4 as fn,
-    )
-    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
-        iris_arch_policy,
     )
     from utils import vmcnt_zero_before_barrier
 
@@ -292,7 +336,6 @@ def test_iris_allgather_rmsnorm_mxfp4_stores_reach_l2_before_release():
         "block_k": 4096,
         "input_published": False,
         "num_warps": 8,
-        "WAIT_STORES": iris_arch_policy(ArchVersion(9, 5)).wait_stores,
     }
     signature.update({name: "constexpr" for name in constexprs})
     signature = {name: signature[name] for name in fn.arg_names}
@@ -374,3 +417,29 @@ def test_iris_lamport_codegen_gfx1250(world_size, tmp_path):
     # Peer publications plus this rank's output.
     assert len(stores) - len(resets) == peer_reads + 2
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
+
+
+@pytest.mark.parametrize("arch_name", _ARCHS)
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_allgather_columns_issues_every_peer_load_before_a_store(arch_name, world_size):
+    """The column all-gather has every peer read in flight before it stores.
+
+    Storing each peer's words right after reading them would serialize the
+    remote reads: the compiler must assume a store may alias a later peer's
+    buffer, so a load-store pair per peer waits for every read in turn.
+    """
+    kernel = _compile_allgather_columns(arch_name, world_size, input_published=True)
+    # With the input published, every payload load is a peer read of the copy
+    # loop. LLVM may rotate the loop so its stores come first in the text, so
+    # require one run of all of them that no payload store interrupts.
+    longest = run = total = 0
+    for line in kernel.asm["amdgcn"].splitlines():
+        line = line.strip()
+        if re.match(r"(?:global|buffer)_store_", line):
+            if not line.split()[0].endswith(_FLAG_WIDTHS):
+                run = 0
+        elif (match := _LOAD.search(line)) and match[1] not in _FLAG_WIDTHS:
+            run += 1
+            total += 1
+            longest = max(longest, run)
+    assert total >= world_size and longest == total, (longest, total)

@@ -30,12 +30,12 @@ import functools
 import logging
 import os
 from ctypes import c_void_p, cast
-from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 from tokenspeed_kernel.thirdparty.cuda.cuda_ipc import (
     create_shared_buffer,
     cudart,
@@ -63,25 +63,12 @@ MAX_COMM_SIZE = 2147483647 & ~((1 << 21) - 1)  # MAX_INT32 rounded down to 2MB
 
 @functools.cache
 def _load_trtllm_comm_module():
-    import tvm_ffi
-
-    so_path = (
-        Path(__file__).resolve().parent / "objs" / "trtllm_comm" / "trtllm_comm.so"
-    )
-    if not so_path.exists():
-        raise RuntimeError(
-            f"trtllm_comm.so not found at {so_path}. "
-            "Run `python tokenspeed_kernel/setup.py build_ext` to compile."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("trtllm_comm")
 
 
 @functools.cache
 def _load_trtllm_mhc_module():
-    import tvm_ffi
-
-    path = Path(__file__).resolve().parent / "objs/trtllm_mhc/trtllm_mhc.so"
-    return tvm_ffi.load_module(str(path))
+    return load_prebuilt_library("trtllm_mhc")
 
 
 # ---------------------------------------------------------------------------

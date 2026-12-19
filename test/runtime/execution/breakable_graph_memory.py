@@ -204,7 +204,6 @@ def prefill_config():
         input_logprob_chunk_tokens=32,
         full_vocab_top_k=0,
         enable_adaptive_verify=False,
-        enable_speculative_sampling=False,
         query_shard_size=2,
         query_shard_rank=0,
         enable_memory_saver=True,

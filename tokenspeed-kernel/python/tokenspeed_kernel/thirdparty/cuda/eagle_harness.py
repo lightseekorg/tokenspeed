@@ -22,9 +22,9 @@
 ``csrc/eagle_harness_tree.cu`` for the node pool layout."""
 
 import functools
-from pathlib import Path
 
 import torch
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 __all__ = [
     "eagle_harness_draft_depth_update",
@@ -41,17 +41,7 @@ __all__ = [
 
 @functools.cache
 def _module():
-    import tvm_ffi
-
-    so_path = (
-        Path(__file__).parent / "objs" / "eagle_harness_tree" / "eagle_harness_tree.so"
-    )
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel eagle_harness_tree library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("eagle_harness_tree")
 
 
 def eagle_harness_update_node_data(
@@ -267,6 +257,16 @@ def eagle_harness_sample_children(
         round_counter,
         launch,
     )
+
+
+def _sample_children_max_rows() -> int:
+    """The most expanded rows ``eagle_harness_sample_children`` draws for in
+    one launch, as the extension declares it (``SAMPLE_CHILDREN_MAX_ROWS``):
+    the noise key packs the row into 10 bits."""
+    return int(_module().eagle_harness_sample_children_max_rows())
+
+
+eagle_harness_sample_children.max_rows = _sample_children_max_rows
 
 
 def eagle_harness_tree_reject_sample(

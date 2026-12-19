@@ -187,6 +187,9 @@ def test_graph_replay_uses_current_distribution(monkeypatch):
         active_request_mask_buf: torch.Tensor
         seq_lens_buf: torch.Tensor
 
+        def verify_slots(self, slots):
+            return slots
+
     q = torch.full((4, 4, 2), 0.5, device="cuda")
     active = torch.tensor([True, True, False, False], device="cuda")
     states = States(q)

@@ -70,10 +70,10 @@ the CPU-backed runtime_states memory-saver region.
 Asynchronous N-2 feedback copies the GPU model's pre-update calibrated logits
 for rows with a request-wide valid proposal law (`has_q == True`, i.e.,
 `~greedy & valid.all(1)`) and writes `NaN` for rows without one (such as greedy
-rows or runs with `--enable-speculative-sampling` disabled). Host feedback
+rows or unavailable proposal rows). Host feedback
 publication skips non-finite rows, so any batch containing an active row whose
 completed N-2 round lacked a valid proposal law (including persistent greedy
-rows, runs with `--enable-speculative-sampling` disabled, and steady mixed
+rows and steady mixed
 batches) retains native full-width verification rather than shrinking on an
 uncalibrated fixed prior. If a later conditional proposal loses validity on the
 current round while a packed graph replays, earlier valid positions keep their
@@ -110,18 +110,23 @@ regions. Packed MHA length scratch is allocated
 in the attention-state memory region during packed graph capture; fixed-width
 serving owns no packed scratch.
 
-FlashInfer supports dense packed rejection sampling and target-only sampling.
+The final PD prefill chunk transfers the anchor, candidate IDs and FP32 proposal
+rows. Decode installs them in the request slot before the first verify. Later
+rounds use the local proposal table. The sampler and the allocator read the
+same verification slots, including the reserved slot for isolated failures.
+A multi-token packed chain requires exactly one recorded proposal law.
+FlashInfer consumes dense rows, including one-hot proposals.
 Its compact rows use the same native temperature, top-k and deterministic top-p
 renormalization as uniform verify, gathering filters from the original request
 slots. Both paths use generic filters for vocabularies smaller than 1024. The packed
 FlashInfer sampler kernel handles both greedy and stochastic parameters, while
 DFlash's adaptive controller retains native full-width verification whenever an
 active row has no completed N-2 feedback from a valid proposal law (including
-greedy requests, runs without `--enable-speculative-sampling`, and steady mixed
+greedy requests and steady mixed
 batches). Startup profiles the representative nucleus path; the fast FlashInfer
 backend does not support min-p, and the penalty-bearing full backend has no
 packed path. The Triton
-chain also supports sparse q and target-only sampling. Sparse rejection
+packed chain consumes the DFlash2 sparse selector records. Sparse rejection
 sampling uses the native finite-top-k or no-filter per-row kernels with CSR
 coordinates. The boundary row is a bonus draw; it never tests the unverified
 next proposal. The fixed-width chain writer commits only the accepted prefix.

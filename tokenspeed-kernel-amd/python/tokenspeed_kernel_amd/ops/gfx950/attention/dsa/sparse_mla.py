@@ -183,6 +183,15 @@ _BF16_DECODE_BLOCK_N = 64
 # Short chunks keep enough programs in flight for one or a few requests.
 _BF16_DECODE_CHUNK_N = 256
 _BF16_DECODE_NUM_STAGES = 3
+# LLVM's AMDGPU control-flow lowering folds the exec restore of a divergent
+# loop that ends a divergent branch into the branch's own restore
+# (amdgpu-remove-redundant-endcf). Register allocation may then place spill
+# reloads between the two, where exec is zero, so they write no lane. The
+# multi-row index-K scorers end each run's branch with the key-tile loop and
+# spill there with tokenspeed-triton 3.9.10.post20261216: their loop-invariant
+# registers keep stale scores, and the next run's page loads fault. Keep the
+# loop's own restore for every scorer on that body.
+_MULTI_ROW_SCORES_LLVM_CL_OPTS = "amdgpu-remove-redundant-endcf=false"
 _BF16_DECODE_NUM_WARPS = 4
 # Standard-cache decode scorer: LDS stages of one 64-key page each, and the
 # pages a program's ids buffer holds (longer runs reload it).
@@ -473,7 +482,9 @@ def _dsa_persistent_radix_topk_kernel(
         if group == 0:
             output_offsets = gl.arange(0, TOPK, layout=output_layout)
             valid = output_offsets < row_len
-            output_values = row_start + output_offsets
+            output_values = output_offsets
+            if not EMIT_POSITIONS:
+                output_values = row_start + output_offsets
             if IS_DECODE and not EMIT_POSITIONS:
                 block_idx = output_values // page_size
                 physical_page = gl.load(
@@ -778,6 +789,9 @@ def _dsa_persistent_radix_topk_kernel(
     equal_positions = equal_start + copy_offsets
     greater_write = (copy_offsets < local_greater) & (greater_positions < TOPK)
     equal_write = (copy_offsets < local_equal) & (equal_positions < remaining)
+    if EMIT_POSITIONS:
+        greater_values -= row_start
+        equal_values -= row_start
     if IS_DECODE and not EMIT_POSITIONS:
         greater_block_idx = greater_values // page_size
         greater_page = gl.load(
@@ -896,7 +910,9 @@ def _dsa_trivial_topk_kernel(
         row_end = gl.load(row_ends + row).to(gl.int32)
         candidate_len = gl.maximum(row_end - row_start, 0)
         valid = offsets < candidate_len
-        indices = row_start + offsets.to(gl.int32)
+        indices = offsets.to(gl.int32)
+        if not EMIT_POSITIONS:
+            indices += row_start
 
     gl.store(out + row * out_stride + offsets, gl.where(valid, indices, -1))
     gl.store(lens_out + row, gl.minimum(candidate_len, topk).to(gl.int32))
@@ -3245,7 +3261,7 @@ def _dsa_sort_topk_kernel(
     SEGMENT_WORDS: gl.constexpr,
 ):
     # Rewrites a row's selected token positions, in place, in ascending
-    # order: as global slots for decode, as they are (workspace rows) for
+    # order: as global slots for decode, as request-relative positions for
     # prefill. A position's output index is the count of selected positions
     # below it, read off a bitmap of the row's candidates, SEGMENT_WORDS * 32
     # at a time; entries past the row's count stay -1.
@@ -3256,7 +3272,6 @@ def _dsa_sort_topk_kernel(
     row = gl.program_id(0)
     if IS_DECODE:
         req, candidate_len = _multi_cta_decode_row(row, row_ends, q_len_per_req)
-        candidate_start = gl.full([], 0, gl.int32)
     else:
         req = row
         candidate_start = gl.load(row_starts + row).to(gl.int32)
@@ -3285,7 +3300,7 @@ def _dsa_sort_topk_kernel(
     zeros = gl.zeros([SEGMENT_WORDS], gl.int32, layout=word_layout)
     emitted = gl.full([], 0, gl.int32)
     for segment_start in range(0, candidate_len, SEGMENT):
-        local = positions - candidate_start - segment_start
+        local = positions - segment_start
         member = valid & (local >= 0) & (local < SEGMENT)
         word = gl.where(member, local >> 5, 0)
         bit = local & 31
@@ -3885,6 +3900,13 @@ def _dsa_oneblock_manual_radix_topk_kernel(
     output_offsets = gl.arange(0, topk, layout=output_layout)
     gl.store(lens_out + row, selected_count)
 
+    row_offset = row.to(gl.int64) * logits_stride
+    if ALIGNED_ROWS:
+        # Unspecialized logits_stride hides the 16-byte alignment dwordx4 loads need.
+        row_offset = gl.multiple_of(row_offset, 4)
+    candidate_logits = logits + row_offset + candidate_start
+    if EMIT_POSITIONS:
+        candidate_start = gl.full([], 0, gl.int32)
     if candidate_len <= topk:
         valid = output_offsets < candidate_len
         logical_offsets = candidate_start + output_offsets.to(gl.int32)
@@ -3908,11 +3930,6 @@ def _dsa_oneblock_manual_radix_topk_kernel(
     shared_histogram.store(slot_zeros)
     shared_output_counters.store(output_counter_zeros)
 
-    row_offset = row.to(gl.int64) * logits_stride
-    if ALIGNED_ROWS:
-        # Unspecialized logits_stride hides the 16-byte alignment dwordx4 loads need.
-        row_offset = gl.multiple_of(row_offset, 4)
-    candidate_logits = logits + row_offset + candidate_start
     if ALIGNED_ROWS:
         # Aligned rows hold whole pages, so rounding up to a 4-vector stays in the row.
         vector_end = gl.cdiv(candidate_len, 4) * 4
@@ -4516,6 +4533,7 @@ def _dsa_sampled_topk_kernel(
     logits_stride,
     out_stride: gl.constexpr,
     topk: gl.constexpr,
+    EMIT_POSITIONS: gl.constexpr,
     HEAD: gl.constexpr,
     TAIL: gl.constexpr,
     MID_BLOCKS: gl.constexpr,
@@ -4561,6 +4579,9 @@ def _dsa_sampled_topk_kernel(
     candidate_start = gl.load(row_starts + row).to(gl.int32)
     candidate_end = gl.load(row_ends + row).to(gl.int32)
     candidate_len = gl.maximum(candidate_end - candidate_start, 0)
+    candidate_logits = logits + row.to(gl.int64) * logits_stride + candidate_start
+    if EMIT_POSITIONS:
+        candidate_start = gl.full([], 0, gl.int32)
     gl.store(lens_out + row, gl.minimum(candidate_len, topk).to(gl.int32))
     output_offsets = gl.arange(0, topk, layout=output_layout)
     if candidate_len <= topk:
@@ -4572,7 +4593,6 @@ def _dsa_sampled_topk_kernel(
         )
         return
 
-    candidate_logits = logits + row.to(gl.int64) * logits_stride + candidate_start
     vector_end = (candidate_len // 4) * 4
     full_end = candidate_len & -BLOCK_N
     buckets = gl.arange(0, BUCKETS, layout=histogram_layout)
@@ -5432,6 +5452,7 @@ def _dsa_sampled_topk_indices(
     topk: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
+    emit_positions: bool,
     compile_only: bool,
     waves_per_eu: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -5459,6 +5480,7 @@ def _dsa_sampled_topk_indices(
         logits.stride(0),
         out.stride(0),
         topk=topk,
+        EMIT_POSITIONS=emit_positions,
         HEAD=_SAMPLED_TOPK_HEAD,
         TAIL=_SAMPLED_TOPK_TAIL,
         MID_BLOCKS=_SAMPLED_TOPK_MID_BLOCKS,
@@ -5483,6 +5505,7 @@ def _warm_prefill_topk(
     lens_out: torch.Tensor,
     page_size: int,
     q_len_per_req: int,
+    emit_positions: bool,
 ) -> None:
     """Compile, without launching, the selection kernels other prefill
     batches pick around these arguments: every one-block plan and the
@@ -5498,6 +5521,7 @@ def _warm_prefill_topk(
             topk=topk,
             out=out,
             lens_out=lens_out,
+            emit_positions=emit_positions,
             compile_only=True,
             waves_per_eu=waves_per_eu,
         )
@@ -5513,7 +5537,7 @@ def _warm_prefill_topk(
                 topk=topk,
                 q_len_per_req=q_len_per_req,
                 is_decode=False,
-                emit_positions=False,
+                emit_positions=emit_positions,
                 plan=plan,
                 out=out,
                 lens_out=lens_out,
@@ -5532,7 +5556,7 @@ def _warm_prefill_topk(
         lens_out=lens_out,
         page_size=page_size,
         q_len_per_req=q_len_per_req,
-        emit_positions=False,
+        emit_positions=emit_positions,
         compile_only=True,
     )
 
@@ -5545,42 +5569,13 @@ def _dsa_topk_indices(
     topk: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
+    emit_positions: bool,
     block_table: torch.Tensor | None = None,
     page_size: int = 1,
     q_len_per_req: int = 1,
     warm_variants: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _dsa_select_topk(
-        logits,
-        row_starts,
-        row_ends,
-        topk=topk,
-        out=out,
-        lens_out=lens_out,
-        block_table=block_table,
-        page_size=page_size,
-        q_len_per_req=q_len_per_req,
-        emit_positions=False,
-        warm_variants=warm_variants,
-    )
-
-
-def _dsa_select_topk(
-    logits: torch.Tensor,
-    row_starts: torch.Tensor,
-    row_ends: torch.Tensor,
-    *,
-    topk: int,
-    out: torch.Tensor,
-    lens_out: torch.Tensor,
-    block_table: torch.Tensor | None,
-    page_size: int,
-    q_len_per_req: int,
-    emit_positions: bool,
-    warm_variants: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # ``emit_positions`` makes a decode selection (``block_table`` given) emit
-    # each row's token positions instead of their global slots.
+    """Select request-relative positions, logit columns, or physical decode slots."""
     if block_table is None:
         is_decode = False
         block_table = row_starts
@@ -5598,6 +5593,7 @@ def _dsa_select_topk(
             lens_out=lens_out,
             page_size=page_size,
             q_len_per_req=q_len_per_req,
+            emit_positions=emit_positions,
         )
 
     rows, cols = logits.shape
@@ -5625,6 +5621,7 @@ def _dsa_select_topk(
             topk=topk,
             out=out,
             lens_out=lens_out,
+            emit_positions=emit_positions,
             compile_only=False,
         )
     if plan.kind == "trivial":
@@ -5740,8 +5737,9 @@ def _dsa_decode_sorted_topk_slots(
             q_len_per_req=q_len_per_req,
             out=out,
             lens_out=lens_out,
+            emit_positions=False,
         )
-    _dsa_select_topk(
+    _dsa_topk_indices(
         logits,
         seq_lens,
         seq_lens,
@@ -5819,6 +5817,7 @@ def gluon_dsa_logical_topk_gfx950(
     topk: int,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
+    warm_variants: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select the largest values from independent logical FP32 rows.
 
@@ -5834,6 +5833,9 @@ def gluon_dsa_logical_topk_gfx950(
         topk: Number of candidates to select per row.
         out: Optional contiguous CUDA int32 destination shaped ``[rows, topk]``.
         lens_out: Optional contiguous CUDA int32 destination shaped ``[rows]``.
+        warm_variants: Also compile, without launching, the selection kernels
+            other row and column counts pick (``_warm_prefill_topk``), for
+            startup warmup.
 
     Returns:
         Logical column indices padded with ``-1`` and valid counts per row.
@@ -5851,6 +5853,8 @@ def gluon_dsa_logical_topk_gfx950(
         topk=topk,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
+        warm_variants=warm_variants,
     )
 
 
@@ -5896,6 +5900,7 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
             topk=topk,
             out=out,
             lens_out=lens_out,
+            emit_positions=False,
         )
     return _dsa_oneblock_topk_indices(
         logits,
@@ -6455,6 +6460,9 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
         < 2**31,
         num_warps=_KPOOL_PLAN_NUM_WARPS,
         waves_per_eu=_KPOOL_PLAN_WAVES_PER_EU,
+        # Within two waves' 256 VGPRs, the default scheduler spills;
+        # iterative-ilp does not.
+        llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp",
     )
     return out, row_ends_out
 
@@ -6567,6 +6575,7 @@ def launch_gluon_dsa_decode_topk_fp8_gfx950(
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
 
@@ -6682,6 +6691,7 @@ def launch_gluon_dsa_prefill_topk_fp8_gfx950(
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
+            emit_positions=True,
         )
     return out, lens_out
 
@@ -6979,6 +6989,7 @@ def launch_gluon_dsa_decode_topk_standard_gfx950(
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
 
@@ -7001,7 +7012,7 @@ def launch_gluon_dsa_prefill_topk_standard_gfx950(
     lens_out: torch.Tensor | None = None,
     slot_order: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score workspace slots in-kernel and return workspace-row top-k ids.
+    """Score workspace slots and return request-relative top-k positions.
 
     ``slot_order`` is ``"selection"`` (the selection's own order) or
     ``"sorted"`` (each row's ids ascending).
@@ -7085,6 +7096,7 @@ def launch_gluon_dsa_prefill_topk_standard_gfx950(
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
+            emit_positions=True,
         )
         if slot_order == "sorted" and workspace_rows > topk:
             # A row of at most topk candidates already selects them in order.
@@ -7211,6 +7223,7 @@ def launch_gluon_dsa_decode_topk_bf16_gfx950(
         num_warps=_BF16_DECODE_NUM_WARPS,
         # Eight rows of 64 heads need the registers of a single wave per SIMD.
         waves_per_eu=1 if rows * q.shape[1] > 256 else 2,
+        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
     )
     return _dsa_topk_indices(
         logits,
@@ -7222,6 +7235,7 @@ def launch_gluon_dsa_decode_topk_bf16_gfx950(
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
 
@@ -7241,7 +7255,7 @@ def launch_gluon_dsa_prefill_topk_bf16_gfx950(
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score workspace rows of a bf16 index-K plane and return top-k row ids.
+    """Score a bf16 index-K plane and return request-relative top-k positions.
 
     Args:
         q: BF16 ``[tokens, 32|64, 128]`` index queries.
@@ -7263,7 +7277,7 @@ def launch_gluon_dsa_prefill_topk_bf16_gfx950(
         lens_out: Optional int32 ``[tokens]`` output.
 
     Returns:
-        ``(rows, lens)``: selected absolute workspace row ids padded with
+        ``(rows, lens)``: selected positions relative to each row's start, padded with
         ``-1`` and the count of valid rows per query.
     """
     topk = int(topk)
@@ -7326,6 +7340,7 @@ def launch_gluon_dsa_prefill_topk_bf16_gfx950(
             USE_BUFFER_STORE=logits.nbytes < 2**31,
             num_warps=_BF16_PREFILL_NUM_WARPS,
             waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
+            llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
         )
         _dsa_topk_indices(
             logits,
@@ -7334,6 +7349,7 @@ def launch_gluon_dsa_prefill_topk_bf16_gfx950(
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
+            emit_positions=True,
         )
     return out, lens_out
 
@@ -7579,6 +7595,7 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
         RUN_NUM_STAGES=_FP8_ROWS_DECODE_RUN_NUM_STAGES,
         num_warps=_BF16_DECODE_NUM_WARPS,
         waves_per_eu=waves_per_eu,
+        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
     )
     return _dsa_topk_indices(
         logits,
@@ -7590,6 +7607,7 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
 
@@ -7613,8 +7631,9 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     index_k_format: str = "fp8_scaled",
     warm_variants: bool = False,
     slot_order: str,
+    candidate_lens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score workspace rows of fp8_scaled pages and return top-k row ids.
+    """Score scaled index-K pages and return request-relative top-k positions.
 
     ``launch_gluon_dsa_prefill_topk_bf16_gfx950``'s contract over the
     standard fp8_scaled pages with BF16 queries, or E4M3 queries with FP32
@@ -7625,7 +7644,11 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     ``warm_variants`` also compiles, without launching, the scorer tiles
     and selection kernels other prefill batches pick (startup warmup).
     ``slot_order`` is ``"selection"`` (the selection's own order) or
-    ``"sorted"`` (each row's ids ascending).
+    ``"sorted"`` (each row's ids ascending). ``candidate_lens_cpu``, the
+    host copy of ``row_ends - row_starts``, narrows the logits to the
+    longest row where that is at most half the workspace, as when the rows'
+    sequences each see their own history: ``max_logits_bytes`` then takes
+    as many rows per launch as for one sequence.
     """
     del index_k_fp8, index_k_scale
     _check_slot_order(slot_order)
@@ -7649,9 +7672,19 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
         lens_out.zero_()
         return out, lens_out
 
+    # Row-relative logits store each row's scores from its first workspace row.
+    logits_width = workspace_rows
+    if candidate_lens_cpu is not None:
+        longest = int(candidate_lens_cpu.max())
+        if 0 < longest and 2 * longest <= workspace_rows:
+            logits_width = longest
+    row_relative = logits_width < workspace_rows
+    topk_starts, topk_ends = row_starts, row_ends
+    if row_relative:
+        topk_starts, topk_ends = torch.zeros_like(row_starts), row_ends - row_starts
     max_query_rows = q.shape[0]
     if max_logits_bytes is not None:
-        max_query_rows = max(1, int(max_logits_bytes) // (workspace_rows * 4))
+        max_query_rows = max(1, int(max_logits_bytes) // (logits_width * 4))
         # Even launches, not full ones and a remainder too short to fill the GPU.
         max_query_rows = triton.cdiv(
             q.shape[0], triton.cdiv(q.shape[0], max_query_rows)
@@ -7668,10 +7701,13 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     for start in range(0, q.shape[0], max_query_rows):
         end = min(start + max_query_rows, q.shape[0])
         logits = torch.empty(
-            (end - start, workspace_rows), dtype=torch.float32, device=q.device
+            (end - start, logits_width), dtype=torch.float32, device=q.device
         )
         tile = _fp8_rows_prefill_tile(tiles, end - start, workspace_rows, q.device)
-        for variant in tiles if warm_variants else (tile,):
+        variants = ((tile, row_relative),)
+        if warm_variants:
+            variants = tuple((t, r) for t in tiles for r in (False, True))
+        for variant, relative in variants:
             rows_per_program, block_n, chunk_n, num_stages = variant
             grid = (
                 triton.cdiv(end - start, rows_per_program),
@@ -7679,7 +7715,7 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
             )
             launch = (
                 gluon_dsa_prefill_topk_fp8_rows_gfx950[grid]
-                if variant == tile
+                if (variant, relative) == (tile, row_relative)
                 else partial(gluon_dsa_prefill_topk_fp8_rows_gfx950.warmup, grid=grid)
             )
             launch(
@@ -7715,16 +7751,19 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
                 Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
                 USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
                 USE_BUFFER_STORE=logits.nbytes < 2**31,
+                ROW_RELATIVE=relative,
                 num_warps=_BF16_PREFILL_NUM_WARPS,
                 waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
+                llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
             )
         _dsa_topk_indices(
             logits,
-            row_starts[start:end],
-            row_ends[start:end],
+            topk_starts[start:end],
+            topk_ends[start:end],
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
+            emit_positions=True,
             warm_variants=warm_variants,
         )
         if slot_order == "sorted" and workspace_rows > topk:

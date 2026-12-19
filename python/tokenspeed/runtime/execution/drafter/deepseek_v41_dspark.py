@@ -45,6 +45,9 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.sampling.triton import (
+    dspark_block_greedy_ascend_prefers_step_major,
+)
 
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
@@ -237,6 +240,8 @@ class DeepseekV41DSpark(BaseDrafter):
 
     supports_dp_local_graph: bool = True
     shares_target_embed_head = True
+    # Extend writes context KV. Only decode rows run the proposal head.
+    proposes_on_prefill = False
     supports_speculative_sampling = True
 
     def __init__(
@@ -403,6 +408,11 @@ class DeepseekV41DSpark(BaseDrafter):
     def bind_sampling_backend(self, sampling_backend) -> None:
         if self.runtime_states is None or self.runtime_states.draft_probs is None:
             return
+        from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+        if isinstance(sampling_backend, GreedySamplingBackend):
+            # The distributed Markov argmax supplies the exact point proposal.
+            return
         from tokenspeed.runtime.sampling.backends.flashinfer import (
             FlashInferSamplingBackend,
         )
@@ -411,25 +421,23 @@ class DeepseekV41DSpark(BaseDrafter):
         )
 
         if self.draft_model.mapping.attn.tp_size != 1:
-            raise ValueError("sampled V4.1 DSpark requires attention TP1")
-        if isinstance(sampling_backend, FlashInferSamplingBackend):
-            if self.adaptive_verify is None:
-                raise ValueError(
-                    "flashinfer sampled V4.1 DSpark requires adaptive verification"
-                )
-        elif isinstance(sampling_backend, SonicSamplingBackend):
-            if self.adaptive_verify is not None:
-                raise ValueError(
-                    "sonic sampled V4.1 DSpark requires fixed-width verification"
-                )
-            if not sampling_backend.config.enable_speculative_sampling:
-                raise ValueError(
-                    "sonic sampled V4.1 DSpark requires enable_speculative_sampling"
-                )
-        else:
+            # A sharded Markov head proposes the distributed argmax. Fixed-width
+            # FlashInfer verifies its recorded one-hot rows with the usual rule.
+            if self.adaptive_verify is None and isinstance(
+                sampling_backend, FlashInferSamplingBackend
+            ):
+                return
             raise ValueError(
-                "sampled V4.1 DSpark requires adaptive flashinfer or "
-                "fixed-width sonic verification"
+                "For sampled V4.1 DSpark with attention TP > 1, use fixed-width "
+                "FlashInfer verification. Sonic and adaptive FlashInfer require attention TP1."
+            )
+        # Packing changes the target layout only. The Markov walk always
+        # writes every conditional proposal in the fixed-width slot.
+        if not isinstance(
+            sampling_backend, (FlashInferSamplingBackend, SonicSamplingBackend)
+        ):
+            raise ValueError(
+                "sampled V4.1 DSpark requires flashinfer or sonic verification"
             )
         vocab_size = int(self.vocab_size)
         self._sampled_workspace = dspark_sampled_workspace(
@@ -1630,10 +1638,29 @@ class DeepseekV41DSpark(BaseDrafter):
             draft_ctx,
             confidence_hidden_out=capture,
         )
-        local_logits = self.model.local_base_logits(draft_hidden, self.lm_head.weight)
+        markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
+        step_major = (
+            self._sampled_workspace is None
+            and self.candidates is not None
+            and dspark_block_greedy_ascend_prefers_step_major(
+                draft_hidden.device,
+                self.model.markov_head.embedding.weight,
+                self.model.markov_head.projection.weight,
+                markov_vocab,
+                self.model.markov_projection.shard_indices.num_org_elements,
+                int(self.candidates.shape[1]),
+            )
+        )
+        logits_input = (
+            draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
+        )
+        local_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
+        if step_major:
+            # Keep [batch, block, vocab] shape while each [:, step, :] slice is
+            # contiguous [batch, vocab] for zero-copy DeepGEMM + argmax.
+            local_logits = local_logits.transpose(0, 1)
         # The greedy step's shard offsets come from the Markov projection, so
         # the target head's logits must span its local vocabulary.
-        markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
         if local_logits.shape[-1] != markov_vocab:
             raise ValueError(
                 "DSpark base logits do not span the Markov projection's local "
@@ -1651,7 +1678,18 @@ class DeepseekV41DSpark(BaseDrafter):
                 self.candidates,
                 self.partials,
                 next_tokens[num_extends:, 1:],
+                mutate_logits=True,
             )
+            if (
+                self.runtime_states is not None
+                and self.runtime_states.draft_probs is not None
+            ):
+                self.runtime_states.record_point_proposals(
+                    self.input_buffers.state_write_req_pool_indices_buf[
+                        num_extends : base_ctx.bs
+                    ],
+                    next_tokens[num_extends:, 1:],
+                )
         else:
             slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]
             write_slots = self.input_buffers.state_write_req_pool_indices_buf[
@@ -1672,6 +1710,9 @@ class DeepseekV41DSpark(BaseDrafter):
                 self._sampled_workspace,
                 int(self.vocab_size),
                 next_tokens[num_extends:, 1:],
+            )
+            self.runtime_states.record_draft_samples(
+                write_slots, next_tokens[num_extends:, 1:], step=0
             )
         if capture is not None:
             scores = self.model.confidence_logits(

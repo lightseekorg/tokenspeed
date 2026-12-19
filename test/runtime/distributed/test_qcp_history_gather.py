@@ -203,8 +203,7 @@ class _RecordingBackend:
         self.sent_shapes.append(tuple(input.shape))
         return self.delegate.all_gather_single(output, input, group)
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
-        _ = safe
+    def token_all_gather(self, tensor, group, scattered_num_tokens):
         raise AssertionError("the history gather took the token all-gather")
 
     def __getattr__(self, name):
@@ -512,10 +511,12 @@ def _run_history_pages(
     leaf._history_prefill = True
     table = _page_table()
     plan = leaf._plan_history_prefill(
-        num_extends=3,
-        page_table_cpu=table,
-        extend_seq_lens_cpu=EXTEND,
-        extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+        leaf._history_page_owners(
+            num_extends=3,
+            page_table_cpu=table,
+            extend_seq_lens_cpu=EXTEND,
+            extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+        )
     )
     latent = _local_plane(rank)
     index_pool = index_k_pool(planes[rank], head_dim=INDEX_HEAD_DIM, page_size=PAGE)

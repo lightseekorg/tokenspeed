@@ -1467,6 +1467,29 @@ class TestCacheGroupRouterTest:
         )
         assert (router.draft_history_view().table.data_ptr()) == (ptr)
 
+    def test_mtp_missing_prefix_preserves_each_groups_landed_pages(self):
+        router, _ = self._router(is_draft=True, spec=4)
+        router.refresh_decode_metadata(
+            2,
+            2,
+            torch.arange(2, dtype=torch.int32),
+            torch.tensor([4, 4], dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=self._tables(),
+        )
+        starts = torch.tensor([-2, 0], dtype=torch.int32)
+        router.publish_draft_step_locations(starts, 4)
+        views = router.decode_write_locations.by_group
+        saved = {gid: locs.clone() for gid, locs in views.items()}
+        missing = torch.tensor([True, True, True, False, False, False, False, False])
+        router.mask_draft_write_locations(missing)
+        for gid in (FULL, SWA):
+            assert torch.equal(views[gid], saved[gid].masked_fill(missing, 0))
+            assert views[gid][3] == saved[gid][2] + 1
+        router.publish_draft_step_locations(starts, 4)
+        for gid in (FULL, SWA):
+            assert torch.equal(views[gid], saved[gid])
+
     def test_draft_hooks_fan_out_to_every_leaf(self):
         router, leaves = self._router()
         router.advance_draft_forward_metadata(torch.tensor([3, 5], dtype=torch.int32))

@@ -339,6 +339,10 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if tree is not None:
             raise NotImplementedError("Ascend sampling supports chain verify only")
+        if candidates.shape[1] > 1:
+            raise NotImplementedError(
+                "ascend_full has no chain verifier that reads draft probabilities"
+            )
         effective_bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
         vocab_mask = sampling_info.vocab_mask

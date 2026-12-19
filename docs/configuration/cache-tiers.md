@@ -104,7 +104,7 @@ built.
 Under `write_back`:
 
 - Clearing only the GPU cache, as `POST /release_memory_occupation` does
-  when it releases `kv_cache`, loses what only the GPU holds. The Host pages
+  when it releases only `kv_cache`, loses what only the GPU holds. The Host pages
   that continue a prefix only the GPU held stay in Host L2: they serve hits
   again once a request recomputes that prefix on the GPU, and otherwise leave
   through Host pressure eviction. `/flush_cache` clears both tiers under
@@ -130,6 +130,33 @@ and, for `write_back`,
 [scheduler §3.1](../design/scheduler.md#31-p--prefill-worker) and, on the
 fused role,
 [§3.3](../design/scheduler.md#33-fused--one-engine-everything-local).
+
+### Proactive Device eviction
+
+By default, the scheduler evicts cached blocks on demand. To spread the
+work across rounds under sustained cache pressure, enable prefix caching
+and set both options together.
+
+```bash
+--kv-cache-proactive-eviction-watermark 0.95 \
+--kv-cache-proactive-eviction-fraction 0.5
+```
+
+The watermark is the target fraction of Device KV capacity in use and
+must be between 0 and 1, exclusive. The fraction sets how much of the
+remaining gap to recover per round and must be greater than 0 and at most
+1. At 99% occupancy, the settings above target 97% in the next round.
+Live references and cache layout can limit reclamation. Admission can
+still use all available space.
+
+Smaller, more frequent evictions can reduce tail latency when a full cache
+would otherwise trigger a large eviction during admission. They can also
+increase total scheduling CPU time, especially when each round places
+write-backs on Host. Compare both planning CPU time per token and high
+percentiles of the interval between batches on your workload.
+
+Omit both options to disable proactive eviction. They are incompatible
+with `--disable-prefix-caching` and the encode role.
 
 ### Host L2 sizing
 
@@ -238,7 +265,14 @@ separate DRAM provider over RDMA:
 
 Set `local_hostname` to this node's reachable address. For RDMA, validate
 connectivity between all clients and providers and set `device_name` when a
-specific HCA is required. The default protocol is `tcp`; choose `rdma`
+specific HCA is required. `device_name` applies to every rank on the node. To
+give each rank the NICs nearest its GPU, set `device_names` instead: a list
+indexed by local GPU, as in the [shared L2 pool](#shared-l2-pool-configuration),
+with one entry for each local GPU index. On a two-GPU node,
+`["rdma0", "rdma1"]` gives GPU 0 `rdma0` and GPU 1 `rdma1`. Each rank then
+registers its share of Host memory
+on its own NICs only, rather than every rank registering on every NIC. Set one
+or the other, not both. The default protocol is `tcp`; choose `rdma`
 explicitly. Without JSON connection settings, the client reads
 `MOONCAKE_MASTER` / `MOONCAKE_CLIENT` and the other Mooncake environment
 settings. `global_segment_size` defaults to 4 GiB, so explicitly set `0` for
@@ -409,7 +443,7 @@ owner, then the providers, then the engines.
   | `--num-providers K` | Provider processes to wait for (a node may run several). The pool is built when all `K` have joined and the first rank reports its cache geometry: the owner takes that rank's LCM block size and cuts each provider's bytes into whole blocks (a provider smaller than one block stops the pool from being built: every rank's start fails with that provider's name and both byte counts). The pool's size is fixed from then on. |
   | `--headroom-lcm-blocks H` | When fewer than `H/2` LCM blocks are empty, a write evicts back up to `H` in one pass. |
   | `--client-timeout-s S` | A rank silent for `S` seconds loses its pins and reservations, and the owner answers its next request with an error, which stops the rank's engine. A rank pings the owner whenever it has had no release or touch to send for 5 seconds; a ping fails after at most the rank's `request_timeout_ms`, and the engine's loop reads the failure at the head of its next round (an idle rank runs a round about every 10 ms). A running rank that cannot reach the owner therefore stops about 5 seconds plus its `request_timeout_ms` after the owner last heard it: keep `S` well above that, so that it stops before the owner drops its pins, and well above any pause a rank process can take (the frozen rank under [Known limits](#known-limits)). |
-  | `--checkpoint-retention-requests R` | `--checkpoint-retention-requests` of the scheduler, counted over the lookups of every rank together, hit or miss. A rank sends one lookup for each new prompt its own GPU cache does not cover already; a prompt it covers sends none and is not counted. A rank's own default is 16 x its batch size; for the pool use about 16 x the sum of the ranks' batch sizes. `0` ranks every entry by its own last use. |
+  | `--checkpoint-retention-requests R` | `--checkpoint-retention-requests` of the scheduler, counted over the lookups of every rank together, hit or miss. One prompt can count twice if the owner handles both a provisional lookup during a forward and its admission refresh. Each counts even on a miss or if the rank later discards the reply. A Device-only hit that requires no owner lookup does not count. A rank's own default is 16 x its batch size; for the pool use about 16 x the sum of the ranks' batch sizes. `0` ranks every entry by its own last use. |
   | `--checkpoint-retention-leaf-distance D` | As the scheduler's option of that name. |
 
 * `provider --owner-address ADDRESS --hostname HOST --device-name NICS --bytes B`: one

@@ -107,13 +107,41 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
 
-@pytest.mark.parametrize("tokens", [1, 7, 64])
+_NATIVE, _FP8 = KVCacheFormat.NATIVE, KVCacheFormat.FP8
+
+
+# Each rotary geometry with each norm offset and cache format. The KV-head and
+# token counts, which only size the step kernels' launches, rotate so that each
+# meets every geometry, offset, format and the other count at least once.
 @pytest.mark.parametrize(
-    "head_dim,rotary_dim", [(128, 128), (128, 64), (96, 64), (64, 64)]
+    "hkv,fmt,weight_offset,head_dim,rotary_dim,tokens",
+    [
+        (2, _NATIVE, None, 128, 128, 1),
+        (2, _FP8, None, 128, 128, 7),
+        (3, _NATIVE, 0.0, 128, 128, 7),
+        (3, _FP8, 0.0, 128, 128, 64),
+        (2, _NATIVE, 1.0, 128, 128, 64),
+        (2, _FP8, 1.0, 128, 128, 1),
+        (3, _NATIVE, None, 128, 64, 7),
+        (3, _FP8, None, 128, 64, 64),
+        (2, _NATIVE, 0.0, 128, 64, 64),
+        (2, _FP8, 0.0, 128, 64, 1),
+        (3, _NATIVE, 1.0, 128, 64, 1),
+        (3, _FP8, 1.0, 128, 64, 7),
+        (2, _NATIVE, None, 96, 64, 64),
+        (2, _FP8, None, 96, 64, 1),
+        (3, _NATIVE, 0.0, 96, 64, 1),
+        (3, _FP8, 0.0, 96, 64, 7),
+        (2, _NATIVE, 1.0, 96, 64, 7),
+        (2, _FP8, 1.0, 96, 64, 64),
+        (3, _NATIVE, None, 64, 64, 1),
+        (3, _FP8, None, 64, 64, 7),
+        (2, _NATIVE, 0.0, 64, 64, 7),
+        (2, _FP8, 0.0, 64, 64, 64),
+        (3, _NATIVE, 1.0, 64, 64, 64),
+        (3, _FP8, 1.0, 64, 64, 1),
+    ],
 )
-@pytest.mark.parametrize("weight_offset", [None, 0.0, 1.0])
-@pytest.mark.parametrize("fmt", [KVCacheFormat.NATIVE, KVCacheFormat.FP8])
-@pytest.mark.parametrize("hkv", [2, 3])
 def test_gqa_composite_runs_the_step_kernels(
     tokens, head_dim, rotary_dim, weight_offset, fmt, hkv
 ):
@@ -188,21 +216,32 @@ def test_the_gemma_offset_is_formed_in_fp32(solution):
 
 def _triton_round_once_cases():
     styles = [RopeStyle.NEOX, RopeStyle.GPTJ]
-    formats = [KVCacheFormat.NATIVE, KVCacheFormat.FP8]
-    for (dim, rotary_dim), style, offset, fmt in itertools.product(
-        [(128, 128), (128, 64), (256, 64), (64, 64)], styles, [None, 0.0, 1.0], formats
+    formats = [_NATIVE, _FP8]
+    # Each rotary geometry with each RoPE style and cache format. The norm
+    # weight offsets rotate through them: every geometry, style and format
+    # meets each offset, and every geometry and style meets a norm, whose
+    # weights the kernel reads at the rotated pair indices.
+    offsets = itertools.cycle([None, 0.0, 1.0])
+    for (dim, rotary_dim), style, fmt in itertools.product(
+        [(128, 128), (128, 64), (256, 64), (64, 64)], styles, formats
     ):
-        yield dim, rotary_dim, style, offset, None, fmt
+        yield dim, rotary_dim, style, next(offsets), None, fmt
     for offset, fmt in itertools.product([None, 0.0], formats):
         yield 128, 128, None, offset, None, fmt
     for fmt in formats:
         yield 96, 96, RopeStyle.NEOX, 1.0, None, fmt
-    for (dim, rotary_dim, section), interleaved, offset, fmt in itertools.product(
-        [(128, 128, (24, 20, 20)), (256, 64, (11, 11, 10))],
-        [True, False],
-        [None, 0.0],
-        formats,
-    ):
+    # Both M-RoPE layouts of each sectioned geometry with each format; the
+    # norm alternates so that each geometry, layout and format meets both.
+    for dim, rotary_dim, section, interleaved, offset, fmt in [
+        (128, 128, (24, 20, 20), True, None, _NATIVE),
+        (128, 128, (24, 20, 20), True, 0.0, _FP8),
+        (128, 128, (24, 20, 20), False, 0.0, _NATIVE),
+        (128, 128, (24, 20, 20), False, None, _FP8),
+        (256, 64, (11, 11, 10), True, 0.0, _NATIVE),
+        (256, 64, (11, 11, 10), True, None, _FP8),
+        (256, 64, (11, 11, 10), False, None, _NATIVE),
+        (256, 64, (11, 11, 10), False, 0.0, _FP8),
+    ]:
         yield dim, rotary_dim, RopeStyle.NEOX, offset, MRope(section, interleaved), fmt
 
 
@@ -3188,9 +3227,16 @@ def _kv_conv(tokens, requests, hkv, dim, *, dynamic, publish, extend, seed):
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 33, 200])  # 200: the heads, then one GEMM
-@pytest.mark.parametrize("value_norm", [True, False])
-@pytest.mark.parametrize("tau", [True, False])
-@pytest.mark.parametrize("return_kv", [True, False])
+# Every pair of values of the three switches, at each token count.
+@pytest.mark.parametrize(
+    "return_kv,tau,value_norm",
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
+)
 def test_relative_head_steps_fuse_with_the_kv_write(tokens, value_norm, tau, return_kv):
     """The fused prologue under relative head steps writes the composite's
     bytes (``rel_mha_head_norms``, then the cache store): query, K/V rows,

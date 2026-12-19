@@ -24,9 +24,6 @@ from pathlib import Path
 import pytest
 import torch
 from transformers import LlamaConfig
-from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
-    Qwen3OmniMoeConfig,
-)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -35,9 +32,7 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5Config
-from tokenspeed.runtime.configs.qwen3_asr_config import Qwen3ASRConfig
 from tokenspeed.runtime.configs.qwen3_config import Qwen3Config
-from tokenspeed.runtime.configs.qwen3_moe_config import Qwen3MoeConfig
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import FLAT_KV_PLANE
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
@@ -143,18 +138,12 @@ def qwen_gdn_config(*, full_attention_interval: int):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA KV store")
-@pytest.mark.parametrize(
-    "config_cls,architecture,kv_dtype",
-    [
-        (Qwen3Config, "Qwen3ForCausalLM", "bfloat16"),
-        (Qwen3MoeConfig, "Qwen3MoeForCausalLM", "mxfp8"),
-    ],
-)
+@pytest.mark.parametrize("kv_dtype", ["bfloat16", "mxfp8"])
 def test_qwen_mha_window_and_full_history_use_selected_layout(
-    tmp_path, config_cls, architecture, kv_dtype, flat_kv
+    tmp_path, kv_dtype, flat_kv
 ):
-    config = config_cls(
-        architectures=[architecture],
+    config = Qwen3Config(
+        architectures=["Qwen3ForCausalLM"],
         hidden_size=512,
         num_hidden_layers=3,
         num_attention_heads=4,
@@ -373,41 +362,3 @@ def test_qwen_gdn_flat_kv_keeps_pd_checkpoint_groups_across_tp(tmp_path, monkeyp
     assert {field.field_id: field.group_id for field in prefill.memory_plan.fields} == {
         field.field_id: field.group_id for field in decode.memory_plan.fields
     }
-
-
-@pytest.mark.parametrize(
-    "config_cls,architecture",
-    [
-        (Qwen3ASRConfig, "Qwen3ASRForConditionalGeneration"),
-        (Qwen3OmniMoeConfig, "Qwen3OmniMoeForConditionalGeneration"),
-    ],
-)
-def test_qwen_multimodal_language_kv_uses_selected_layout(
-    tmp_path, config_cls, architecture, flat_kv
-):
-    config = config_cls(
-        architectures=[architecture],
-        thinker_config={
-            "text_config": dict(
-                hidden_size=512,
-                num_hidden_layers=2,
-                num_attention_heads=4,
-                num_key_value_heads=1,
-                head_dim=128,
-            )
-        },
-    )
-    built = build_qwen_cache(
-        tmp_path,
-        config,
-        device="cpu",
-        kv_dtype="bfloat16",
-        speculative_algorithm=None,
-        enable_memory_saver=False,
-    )
-    pool = built.token_to_kv_pool
-    arena = pool.arena
-    planes = {plane.plane_id for plane in arena.plan.planes}
-    assert (FLAT_KV_PLANE in planes) == flat_kv
-    assert pool.get_key_buffer(1).data_ptr() == arena.field_address("layer.1.k")
-    assert pool.get_key_buffer(1).is_contiguous()

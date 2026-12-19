@@ -44,6 +44,7 @@ from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS, Se
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 
@@ -187,8 +188,8 @@ def configure_draft_target(
     server_args: ServerArgs,
     model_runner: ModelRunner,
     draft_model_runner: ModelRunner,
-) -> None:
-    """Model-to-model wiring that must happen right after both models load.
+) -> type[BaseDrafter]:
+    """Wire the loaded models and return the drafter selected for this checkpoint.
 
     Runs before create_attn_components profiles free memory for the KV-cache
     budget, so weights the draft shares with the target (embed/LM head) are
@@ -234,6 +235,7 @@ def configure_draft_target(
             draft_model_runner.model_config.hf_config
         )
         model_runner.model.set_eagle3_layers_to_capture(aux_layer_ids)
+    return DrafterImpl
 
 
 def pipeline_stage_builds_draft(spec_algo: str | None, mapping) -> bool:
@@ -299,7 +301,9 @@ def create_model_runner(
                 is_draft_worker=True,
             )
         if server_args.speculative_algorithm is not None:
-            configure_draft_target(server_args, model_runner, draft_model_runner)
+            draft_model_runner.drafter_impl = configure_draft_target(
+                server_args, model_runner, draft_model_runner
+            )
 
     return model_runner, draft_model_runner
 
@@ -320,16 +324,12 @@ def create_model_executor(
 
     max_bs = config.max_num_seqs // max(config.data_parallel_size, 1)
 
-    max_draft_tokens_per_req = (
-        config.spec_num_tokens if config.spec_algo is not None else 1
-    )
-
     with token_to_kv_pool.arena.memory_saver_adapter.named_region("runtime_states"):
         sampling_backend = create_sampling_backend(
             server_args,
             hf_config=model_runner.model_config.hf_text_config,
             max_bs=max_bs,
-            max_draft_tokens_per_req=max_draft_tokens_per_req,
+            max_draft_tokens_per_req=config.output_length,
             device=config.device,
             max_req_pool_size=config.max_req_pool_size,
             vocab_size=config.vocab_size,

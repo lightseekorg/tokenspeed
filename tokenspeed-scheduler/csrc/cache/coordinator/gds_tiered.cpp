@@ -21,10 +21,8 @@
 #include "cache/coordinator/gds_tiered.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -185,7 +183,6 @@ public:
     bool AddHostRows(std::span<const std::uint32_t> groups, std::span<const std::int32_t> buckets, bool allow_loss) {
         if (!host_plan_) return false;
 
-        auto saved_demand = host_demand_;
         for (std::size_t i = 0; i < groups.size(); ++i) {
             ++host_demand_[groups[i]].blocks_by_bucket[static_cast<std::size_t>(buckets[i])];
         }
@@ -199,9 +196,14 @@ public:
             return true;
         }
         rollbackHostState(mark);
-        host_demand_ = std::move(saved_demand);
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            --host_demand_[groups[i]].blocks_by_bucket[static_cast<std::size_t>(buckets[i])];
+        }
         return false;
     }
+
+    // Host rows the caller could not place, reported in the finished plan's stats.
+    void CountHostCopyRejections(std::uint64_t rejections) { stats_.host_copy_rejections = rejections; }
 
     std::shared_ptr<const TieredGdsPlan> Finish(bool has_host_tier) {
         ProfileSpan profile_span{"GdsConsumer::Finish"};
@@ -1563,8 +1565,8 @@ std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
     return TieredVictims(std::move(plan), resource);
 }
 
-// O(1) single-key compaction check: allows removing a Device key iff it is unpinned, unprotected,
-// and either an orphan (no live checkpoint depends on it) or already backed by Host/Disk without
+// Single-key compaction check without a full-cache scan: allows removing a Device key iff it is unpinned,
+// unprotected, and either an orphan (no live checkpoint depends on it) or already backed by Host/Disk without
 // breaking the Host-suffix rule.
 std::optional<PlannedEviction> PlanTieredCompaction(const CacheStore& store,
                                                     const AdmissionCandidateConstraints& constraints,
@@ -1657,13 +1659,10 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
             }
             first = end;
         }
-        auto plan = consumer.Finish(true);
         if (!allow_logical_loss) {
-            auto counted = std::make_shared<TieredGdsPlan>(*plan);
-            counted->stats.host_copy_rejections = static_cast<std::uint64_t>(std::ranges::count(accepted, false));
-            plan = std::move(counted);
+            consumer.CountHostCopyRejections(static_cast<std::uint64_t>(std::ranges::count(accepted, false)));
         }
-        return {std::move(plan), std::move(accepted), count};
+        return {consumer.Finish(true), std::move(accepted), count};
     };
 
     auto result = run_attempt(false);

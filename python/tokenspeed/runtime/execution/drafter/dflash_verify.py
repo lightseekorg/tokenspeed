@@ -288,14 +288,15 @@ class DFlashVerifyState:
         )
         return controller, state
 
-    def validate(self, *, speculative, sampler_kinds, proposal_kind, participants):
+    def validate(self, *, sampler_kinds, proposal_kind, participants):
         if not all(participants):
             raise ValueError(
                 "adaptive DFlash requires packed verification support from its participants"
             )
-        kind = proposal_kind if speculative else "target_only"
-        if kind not in sampler_kinds:
-            raise ValueError(f"sampler does not support packed {kind} verification")
+        if proposal_kind not in sampler_kinds:
+            raise ValueError(
+                f"sampler does not support packed {proposal_kind} verification"
+            )
 
     def prepare_requests(self, actual_bs):
         torch.lt(
@@ -339,7 +340,7 @@ class DFlashVerifyState:
             torch.distributed.broadcast(tensor, src=self.tp_leader, group=self.tp_group)
 
     def prepare_step(self, states, buffers, pools, *, bs, layout):
-        slots = buffers.req_pool_indices_buf[:bs]
+        slots = buffers.verify_slots(buffers.req_pool_indices_buf[:bs])
         tokens = buffers.input_ids_buf[: bs * self.width].view(bs, self.width)[:, 1:]
         greedy = (pools.top_k[slots] == 1) | (pools.temperature[slots] <= 0)
         maxima, selected, excluded, valid = proposal_statistics(
@@ -600,6 +601,8 @@ class DFlashVerifyState:
                     ib.input_lengths_buf[:bs],
                     ib.req_pool_indices_buf[:bs],
                     ib.state_write_req_pool_indices_buf[:bs],
+                    ib.invalid_drafts_buf[:bs],
+                    ib.force_single_token_verify_buf[:bs],
                     ib.seq_lens_buf[:bs],
                     ib.input_start_offsets_buf[: bs + 1],
                     ib.active_request_mask_buf,
@@ -618,6 +621,8 @@ class DFlashVerifyState:
                             bs, device=self.device, dtype=ib.req_pool_indices_buf.dtype
                         )
                         ib.req_pool_indices_buf[:bs].copy_(slots)
+                        ib.invalid_drafts_buf[:bs].zero_()
+                        ib.force_single_token_verify_buf[:bs].zero_()
                         ib.state_write_req_pool_indices_buf[:bs].copy_(slots)
                         for capacity, graph in graphs.items():
 
@@ -671,7 +676,7 @@ class DFlashVerifyState:
                                 states.reset_draft_probs(slots)
                                 self.prepare_requests(bs)
                                 if states.draft_probs is not None:
-                                    states.draft_probs[slots] = (
+                                    states.draft_probs[slots, :-1] = (
                                         1.0 / states.draft_probs.shape[-1]
                                     )
                                 if states.future_draft_q is not None:
@@ -683,6 +688,13 @@ class DFlashVerifyState:
                                         bs, self.width
                                     )[:, 1:] = 0
 
+                                states.record_draft_samples(
+                                    slots,
+                                    ib.input_ids_buf[: bs * self.width].view(
+                                        bs, self.width
+                                    )[:, 1:],
+                                    step=0,
+                                )
                                 states.valid_cache_lengths[:bs].fill_(
                                     measured_context - self.width
                                 )
