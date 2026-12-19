@@ -20,7 +20,9 @@ import torch
 from tokenspeed_kernel.ops.sampling import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
+    dspark_markov_sample_workspace_recording_uncut,
     dspark_markov_softmax,
+    dspark_markov_softmax_recording_uncut,
     dspark_probs_sample,
     dspark_probs_scatter,
     topk_topp_filters_any,
@@ -241,13 +243,17 @@ def dspark_sampled_workspace(
     and rows that cut nothing. The Markov softmax then records those rows
     straight into the proposal table (``record_uncut_rows``).
     """
-    kernel_ws = dspark_markov_sample_workspace(
+    allocate_workspace = (
+        dspark_markov_sample_workspace_recording_uncut
+        if topk_topp_workspace_bytes > 0
+        else dspark_markov_sample_workspace
+    )
+    kernel_ws = allocate_workspace(
         max_rows=max_rows,
         vocab_size=vocab_size,
         rank=rank,
         embed_dtype=embed_dtype,
         device=device,
-        record_uncut_rows=topk_topp_workspace_bytes > 0,
     )
     topk_topp_ws = (
         torch.empty((topk_topp_workspace_bytes,), dtype=torch.uint8, device=device)
@@ -313,23 +319,40 @@ def sample_dspark_block_sampled(
     base_positions = start_pos.to(torch.int64)
     renorm_active: torch.Tensor | None = None
     for step in range(block):
-        probs = dspark_markov_softmax(
-            local_base_logits,
-            step,
-            bonus_token_ids,
-            embedding_weight,
-            projection_weight,
-            slots,
-            pools.temperature,
-            pools.top_k,
-            pools.top_p,
-            pools.seed,
-            kernel_ws,
-            vocab_size,
-            prepare_step_inputs=(step == 0),
-            write_slots=write_slots,
-            draft_probs=draft_probs,
-        )
+        if kernel_ws.record_uncut_rows:
+            probs = dspark_markov_softmax_recording_uncut(
+                local_base_logits,
+                step,
+                bonus_token_ids,
+                embedding_weight,
+                projection_weight,
+                slots,
+                pools.temperature,
+                pools.top_k,
+                pools.top_p,
+                pools.seed,
+                kernel_ws,
+                vocab_size,
+                prepare_step_inputs=(step == 0),
+                write_slots=write_slots,
+                draft_probs=draft_probs,
+            )
+        else:
+            probs = dspark_markov_softmax(
+                local_base_logits,
+                step,
+                bonus_token_ids,
+                embedding_weight,
+                projection_weight,
+                slots,
+                pools.temperature,
+                pools.top_k,
+                pools.top_p,
+                pools.seed,
+                kernel_ws,
+                vocab_size,
+                prepare_step_inputs=(step == 0),
+            )
         renorm = partial(
             workspace.renorm_probs,
             probs,

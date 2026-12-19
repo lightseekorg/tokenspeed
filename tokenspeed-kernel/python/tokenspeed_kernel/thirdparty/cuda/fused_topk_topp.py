@@ -97,44 +97,34 @@ def fused_topk_topp_workspace_size(batch_size: int, vocab_size: int) -> int:
     )
 
 
-def fused_topk_topp_renorm(
+def _launch_fused_topk_topp_renorm(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
-    workspace: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
-    enable_pdl: bool | None = None,
+    workspace: torch.Tensor | None,
+    out: torch.Tensor | None,
+    enable_pdl: bool | None,
     *,
     in_place_skip: bool,
     conditional_body: bool,
 ) -> torch.Tensor:
-    """Fused TopK + TopP renormalization.
+    """Launch fused TopK + TopP renormalization on the selected side stream.
 
     Args:
-        probs:  ``[bs, V]`` float32, softmax'd probabilities.
-        top_ks: ``[bs]`` int32. K in ``[1, V)`` plus the sentinel ``K = 1 << 30``
-                which routes the row through the radix top-p path.
-        top_ps: ``[bs]`` float32. P in ``(0, 1]``.
-        workspace: optional pre-allocated uint8 scratch buffer; if omitted, a
-                   fresh one is allocated via the CUDA caching allocator.
-        out: optional pre-allocated ``[bs, V]`` float32 output; if omitted, a
-             fresh one is allocated.
-        enable_pdl: whether to use Programmatic Dependent Launch attributes.
-                    ``None`` uses the global platform default.
-        in_place_skip: renormalize ``probs`` in place (``out`` None or
-            ``probs``), neither reading nor writing greedy rows (top-k 1) and
-            rows that cut nothing (top-k off, top-p >= 1); False writes every
-            row to ``out``: greedy rows one-hot, uncut rows renormalized.
-            Uncut rows skip radix selection in both modes; False retains
-            the apply stage's FP32 reduction and normalization rounding.
-        conditional_body: whether the call is captured into a CUDA-graph
-            conditional body (or runs where such a body would). Its top-p
-            radix then uses the side stream reserved for those bodies, so
-            it never joins a capture sequence other than the body's.
+        probs: ``[bs, V]`` float32 softmax probabilities.
+        top_ks: ``[bs]`` int32 top-k limits or ``1 << 30`` for top-p only.
+        top_ps: ``[bs]`` float32 top-p limits in ``(0, 1]``.
+        workspace: Optional pre-allocated uint8 scratch buffer.
+        out: Optional pre-allocated ``[bs, V]`` float32 output tensor.
+        enable_pdl: Whether to enable PDL; ``None`` uses the platform default.
+        in_place_skip: Whether to renormalize ``probs`` in place while skipping
+            greedy rows and rows that cut nothing.
+        conditional_body: Whether to use the side stream reserved for
+            CUDA-graph conditional bodies.
 
     Returns:
-        ``[bs, V]`` float32. Non-kept positions are 0; kept positions are
-        renormalized so each row sums to 1.
+        ``[bs, V]`` float32 renormalized probabilities (``out`` when given, or
+        ``probs`` under ``in_place_skip``).
     """
     enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
     if out is None:
@@ -156,3 +146,95 @@ def fused_topk_topp_renorm(
         in_place_skip,
     )
     return out
+
+
+def fused_topk_topp_renorm(
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    workspace: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    enable_pdl: bool | None = None,
+    *,
+    in_place_skip: bool,
+) -> torch.Tensor:
+    """Fused TopK + TopP renormalization on the ordinary side stream.
+
+    Args:
+        probs:  ``[bs, V]`` float32, softmax'd probabilities.
+        top_ks: ``[bs]`` int32. K in ``[1, V)`` plus the sentinel ``K = 1 << 30``
+                which routes the row through the radix top-p path.
+        top_ps: ``[bs]`` float32. P in ``(0, 1]``.
+        workspace: optional pre-allocated uint8 scratch buffer; if omitted, a
+                   fresh one is allocated via the CUDA caching allocator.
+        out: optional pre-allocated ``[bs, V]`` float32 output; if omitted, a
+             fresh one is allocated.
+        enable_pdl: whether to use Programmatic Dependent Launch attributes.
+                    ``None`` uses the global platform default.
+        in_place_skip: renormalize ``probs`` in place (``out`` None or
+            ``probs``), neither reading nor writing greedy rows (top-k 1) and
+            rows that cut nothing (top-k off, top-p >= 1); False writes every
+            row to ``out``: greedy rows one-hot, uncut rows renormalized.
+            Uncut rows skip radix selection in both modes; False retains
+            the apply stage's FP32 reduction and normalization rounding.
+
+    Returns:
+        ``[bs, V]`` float32. Non-kept positions are 0; kept positions are
+        renormalized so each row sums to 1.
+    """
+    return _launch_fused_topk_topp_renorm(
+        probs,
+        top_ks,
+        top_ps,
+        workspace,
+        out,
+        enable_pdl,
+        in_place_skip=in_place_skip,
+        conditional_body=False,
+    )
+
+
+def fused_topk_topp_renorm_in_conditional(
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    workspace: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    enable_pdl: bool | None = None,
+    *,
+    in_place_skip: bool,
+) -> torch.Tensor:
+    """Fused TopK + TopP renormalization for CUDA-graph conditional bodies.
+
+    Uses the per-device side stream reserved for conditional bodies so the
+    top-p radix never joins a capture sequence other than the body's.
+
+    Args:
+        probs: ``[bs, V]`` float32 softmax probabilities.
+        top_ks: ``[bs]`` int32. K in ``[1, V)`` or the sentinel ``1 << 30``
+            for the radix top-p path.
+        top_ps: ``[bs]`` float32. P in ``(0, 1]``.
+        workspace: Optional pre-allocated uint8 scratch buffer; if omitted, a
+            fresh one is allocated via the CUDA caching allocator.
+        out: Optional pre-allocated ``[bs, V]`` float32 output; if omitted,
+            ``probs`` is used under ``in_place_skip`` or a fresh tensor is
+            allocated.
+        enable_pdl: Whether to use Programmatic Dependent Launch attributes;
+            ``None`` uses the global platform default.
+        in_place_skip: Renormalize ``probs`` in place while leaving greedy
+            rows (top-k 1) and rows that cut nothing unread and unwritten;
+            False writes every row to ``out``.
+
+    Returns:
+        ``[bs, V]`` float32 renormalized probabilities.
+    """
+    return _launch_fused_topk_topp_renorm(
+        probs,
+        top_ks,
+        top_ps,
+        workspace,
+        out,
+        enable_pdl,
+        in_place_skip=in_place_skip,
+        conditional_body=True,
+    )

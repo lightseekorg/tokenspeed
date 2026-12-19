@@ -44,8 +44,12 @@ from tokenspeed_kernel.ops.sampling.cuda import (  # noqa: E402
 from tokenspeed_kernel.ops.sampling.flashinfer import (  # noqa: E402
     softmax,
     softmax_batch_invariant,
+    top_k_renorm_prob,
 )
 
+from tokenspeed.runtime.sampling.backends import (  # noqa: E402
+    flashinfer as flashinfer_backend,
+)
 from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
     verify_target_probabilities,
 )
@@ -126,7 +130,6 @@ def test_only_rows_that_cut_are_renormalized():
         top_ks,
         top_ps,
         in_place_skip=False,
-        conditional_body=False,
     )
     greedy = top_ks == 1
     uncut = (top_ks == _TOP_K_DISABLED) & (top_ps >= 1.0)
@@ -155,7 +158,6 @@ def test_bitwise_envelope_renormalizes_every_row_out_of_place():
         top_ks,
         top_ps,
         in_place_skip=False,
-        conditional_body=False,
     )
     assert torch.equal(probs, expected)
 
@@ -182,7 +184,6 @@ def test_draft_residual_renormalizes_every_row_out_of_place():
         top_ks,
         top_ps,
         in_place_skip=False,
-        conditional_body=False,
     )
     assert torch.equal(probs, expected)
 
@@ -204,9 +205,10 @@ def test_sub_tile_vocabulary_keeps_every_row_normalized(
 ):
     """A vocabulary under the fused radix tile keeps every row normalized.
 
-    Each row sums to one, the top-k 32 row keeps exactly 32 tokens, rows that
-    cut nothing stay proportional to the softmax, and greedy rows are one-hot
-    at the lowest index of their largest logit, including the tied row 5.
+    Each row sums to one, the top-k 32 row matches FlashInfer threshold
+    renormalization (including boundary ties), rows that cut nothing stay
+    proportional to the softmax, and greedy rows are one-hot at the lowest
+    index of their largest logit, including the tied row 5.
     """
     temperatures, top_ks, top_ps = _filters()
     logits = _sub_tile_logits(seed=6)
@@ -221,11 +223,17 @@ def test_sub_tile_vocabulary_keeps_every_row_normalized(
     torch.testing.assert_close(
         probs.sum(dim=-1), torch.ones(7, device="cuda"), rtol=0, atol=1e-6
     )
-    assert int((probs[3] > 0).sum()) == 32
+    base_probs = softmax(logits, temperature=temperatures)
+    torch.testing.assert_close(
+        probs[3],
+        top_k_renorm_prob(base_probs, top_ks)[3],
+        rtol=1e-5,
+        atol=1e-7,
+    )
     uncut = (top_ks == _TOP_K_DISABLED) & (top_ps >= 1.0)
     torch.testing.assert_close(
         probs[uncut],
-        softmax(logits, temperature=temperatures)[uncut],
+        base_probs[uncut],
         rtol=1e-5,
         atol=0,
     )
@@ -234,6 +242,58 @@ def test_sub_tile_vocabulary_keeps_every_row_normalized(
         torch.tensor([7, 10], device="cuda"), 512
     ).float()
     assert torch.equal(probs[greedy], one_hot)
+
+
+@pytest.mark.parametrize("bitwise_envelope", [False, True])
+@torch.inference_mode()
+def test_sub_tile_uniform_top_p_keeps_all_tied_tokens(bitwise_envelope: bool):
+    """A uniform sub-tile row under top-p retains every token tied at cutoff.
+
+    With 512 equal logits, top-k disabled, and top_p=0.5, the cumulative-mass
+    cutoff equals the shared probability so all 512 tokens stay uniform.
+    """
+    vocab = 512
+    logits = torch.zeros((1, vocab), dtype=torch.bfloat16, device="cuda")
+    temperatures = torch.ones((1,), dtype=torch.float32, device="cuda")
+    top_ks = torch.tensor([_TOP_K_DISABLED], dtype=torch.int32, device="cuda")
+    top_ps = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+    probs = verify_target_probabilities(
+        logits,
+        temperatures=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        bitwise_envelope=bitwise_envelope,
+        draft_residual=False,
+    )
+    expected = torch.full((1, vocab), 1.0 / vocab, dtype=torch.float32, device="cuda")
+    torch.testing.assert_close(probs, expected, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("bitwise_envelope", [False, True])
+@torch.inference_mode()
+def test_sub_tile_top_k_tie_retains_all_boundary_tokens(bitwise_envelope: bool):
+    """A sub-tile non-greedy row retains all tokens tied at the kth value.
+
+    With 512 tokens, equal maxima at IDs 7, 10, and 20, top_k=2, and top_p=1,
+    all three tied maxima survive with equal mass 1/3.
+    """
+    vocab = 512
+    logits = torch.full((1, vocab), -10.0, dtype=torch.bfloat16, device="cuda")
+    logits[0, [7, 10, 20]] = 5.0
+    temperatures = torch.ones((1,), dtype=torch.float32, device="cuda")
+    top_ks = torch.tensor([2], dtype=torch.int32, device="cuda")
+    top_ps = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    probs = verify_target_probabilities(
+        logits,
+        temperatures=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        bitwise_envelope=bitwise_envelope,
+        draft_residual=False,
+    )
+    expected = torch.zeros((1, vocab), dtype=torch.float32, device="cuda")
+    expected[0, [7, 10, 20]] = 1.0 / 3.0
+    torch.testing.assert_close(probs, expected, rtol=1e-6, atol=1e-6)
 
 
 @torch.inference_mode()
@@ -342,3 +402,39 @@ def test_graph_replay_skips_filters_only_for_batches_that_need_none():
     torch.cuda.current_stream().wait_stream(stream)
     assert torch.equal(unfiltered, softmax(logits, temperature=temperatures))
     assert torch.equal(replayed, run())
+
+
+@pytest.mark.parametrize("bitwise_envelope", [False, True])
+@torch.inference_mode()
+def test_disabled_fused_filter_pins_tied_greedy_maxima(
+    monkeypatch: pytest.MonkeyPatch, bitwise_envelope: bool
+):
+    """Disabling the fused filter still pins tied greedy rows to lowest ID.
+
+    With ``_FUSED_TOPK_TOPP_AVAILABLE`` false (as under
+    ``TS_DISABLE_FUSED_TOPK_TOPP=1``), a greedy row with equal maxima at IDs
+    7 and 10 becomes one-hot at ID 7 instead of splitting mass across ties.
+    """
+    monkeypatch.setattr(flashinfer_backend, "_FUSED_TOPK_TOPP_AVAILABLE", False)
+    vocab = 512
+    logits = torch.full((2, vocab), -10.0, dtype=torch.bfloat16, device="cuda")
+    logits[0, [7, 10]] = 5.0
+    logits[1, [7, 10, 20]] = 5.0
+    temperatures = torch.ones((2,), dtype=torch.float32, device="cuda")
+    top_ks = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    top_ps = torch.tensor([1.0, 1.0], dtype=torch.float32, device="cuda")
+    probs = verify_target_probabilities(
+        logits,
+        temperatures=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        bitwise_envelope=bitwise_envelope,
+        draft_residual=False,
+    )
+    greedy_expected = torch.nn.functional.one_hot(
+        torch.tensor(7, device="cuda"), vocab
+    ).float()
+    assert torch.equal(probs[0], greedy_expected)
+    tied_topk_expected = torch.zeros((vocab,), dtype=torch.float32, device="cuda")
+    tied_topk_expected[[7, 10, 20]] = 1.0 / 3.0
+    torch.testing.assert_close(probs[1], tied_topk_expected, rtol=1e-6, atol=1e-6)

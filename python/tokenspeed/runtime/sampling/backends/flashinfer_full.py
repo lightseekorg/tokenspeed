@@ -332,7 +332,6 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
                     top_ks,
                     top_ps,
                     in_place_skip=False,
-                    conditional_body=False,
                 )
             else:
                 probs = top_k_renorm_prob(probs, top_ks)
