@@ -144,6 +144,7 @@ def _qsa(rows, solution):
             solution=None,
             override=None,
             enable_pdl=pdl_enabled(),
+            fp8_keys=None,
         )
         slots = qwen4_exp_qsa_selected_slots(
             selected,

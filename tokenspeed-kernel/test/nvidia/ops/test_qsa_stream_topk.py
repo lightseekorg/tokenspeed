@@ -643,6 +643,7 @@ def test_cute_dsl_qsa_stream_topk_matches_reference(
             solution="cute_dsl",
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
     _assert_matches_reference(
         query,
@@ -715,6 +716,7 @@ def test_cute_dsl_qsa_stream_topk_keeps_groups_within_requests(
         solution="cute_dsl",
         override=None,
         enable_pdl=False,
+        fp8_keys=None,
     )
     _assert_matches_reference(
         query,
@@ -1107,6 +1109,7 @@ def test_cute_dsl_qsa_stream_topk_prefill_graph_without_global_partial(
             solution="cute_dsl",
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
 
     invoke()
@@ -1222,6 +1225,7 @@ def test_stream_topk_graph_refreshes_pruning_and_full_refinement(
             solution="cute_dsl",
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
 
     invoke()
@@ -1427,6 +1431,7 @@ def test_stream_topk_startup_warms_algorithm_and_capacity_buckets(
             solution=solution,
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
 
     # A tiny auto-path startup can use logits even though later grouped
@@ -1581,6 +1586,7 @@ def test_stream_topk_startup_respects_kernel_override(
                 complete,
                 path="stream" if entry == "stream" else "auto",
                 max_logits_bytes=0 if entry == "auto-stream" else 256 << 20,
+                fp8_keys=None,
                 **kwargs,
             )
     _assert_matches_reference(
@@ -1648,6 +1654,7 @@ def test_stream_topk_startup_warms_override_with_conflicting_solution(
                 complete,
                 path="auto",
                 max_logits_bytes=256 << 20,
+                fp8_keys=None,
                 **kwargs,
             )
         return qsa_block_topk_stream(
@@ -1742,6 +1749,7 @@ def test_stream_topk_graph_preserves_ids_above_65535(
             solution="triton" if pages > 2048 else "cute_dsl",
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
 
     invoke()
@@ -1976,6 +1984,7 @@ def test_stream_topk_request_tails(
             enable_pdl=enable_pdl,
             solution="cute_dsl",
             override=None,
+            fp8_keys=None,
         )
 
     invoke()
@@ -2631,6 +2640,7 @@ def test_auto_topk_uniform_requests_refresh_frontiers(
             enable_pdl=enable_pdl,
             solution=None,
             override=None,
+            fp8_keys=None,
         )
 
     invoke()

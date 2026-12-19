@@ -25,6 +25,7 @@ import math
 import pytest
 import torch
 from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.attention.qsa import qsa_block_scores
 from tokenspeed_kernel.ops.attention.qsa import triton as qsa
 from tokenspeed_kernel.platform import current_platform, max_active_ctas
 from utils import assert_no_triton_compile
@@ -77,6 +78,7 @@ def test_score_wave_budget_tracks_compiled_resources(batch: int, num_stages: int
         batch,
         page_size,
         *query.stride(),
+        page_size * keys.stride(0),
         keys.stride(0),
         keys.stride(2),
         table.stride(0),
@@ -169,3 +171,88 @@ def test_score_launch_bounds_waves_and_refreshes_groups(
         expected = torch.relu(query.float() @ keys[64:128, 0].float().T).sum(dim=1)
         expected = expected.repeat(1, triton.cdiv(length, page_size))[:, :length]
         torch.testing.assert_close(actual[:, :length], expected, rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] < 9 if torch.cuda.is_available() else True,
+    reason="requires NVIDIA FP8 tensor cores",
+)
+def test_fp8_score_reads_published_keys_after_graph_page_change():
+    torch.manual_seed(439)
+    rows, page_size, dim = 4, 64, 128
+    query = torch.randn(rows, 4, dim, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(rows, 1, dim, dtype=query.dtype, device="cuda")
+    logical = torch.arange(rows, device="cuda")
+    owner = torch.zeros_like(logical)
+    raw = torch.zeros(2, 4, 1, dim, dtype=k.dtype, device="cuda")
+    pos = logical[:, None].expand(-1, 3)
+    raw_pos = torch.zeros(2, 3, dtype=torch.int64, device="cuda")
+    weights = torch.ones(dim, device="cuda")
+    rotary = torch.randn(4, 64, device="cuda")
+    table = torch.tensor([[2, 1]], dtype=torch.int32, device="cuda")
+    frontiers = torch.tensor([1, 63, 65, 74], dtype=torch.int32, device="cuda")
+    bf16 = torch.randn(3, page_size, 1, dim, dtype=k.dtype, device="cuda")
+    # Match FlatKV atom bytes. The second half of each FP8 atom is a guard.
+    storage = torch.full((3, 2 * page_size, dim), 7.0, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    mirror = storage[:, :page_size]
+    mirror.copy_(bf16[:, :, 0])
+
+    def run():
+        qsa.qwen4_exp_qsa_compress_and_store(
+            k,
+            logical,
+            owner,
+            logical + 64,
+            raw,
+            pos,
+            raw_pos,
+            weights,
+            1e-6,
+            rotary,
+            table[0, 0].long() * 256 + logical,
+            bf16,
+            64,
+            4,
+            256,
+            fp8_keys=mirror,
+            stage_verify_buffers=None,
+            stage_draft=False,
+        )
+        return qsa_block_scores(
+            query,
+            mirror,
+            table,
+            owner,
+            frontiers,
+            page_size=page_size,
+            queries_per_request=4,
+            enable_pdl=True,
+            solution=None,
+            override=None,
+        )
+
+    def check(scores, before):
+        # Only the fourth token completes a group and publishes a key.
+        expected = before.clone()
+        page = int(table[0, 0])
+        expected[page, 0].copy_(
+            bf16[page, 0, 0].to(torch.float8_e4m3fn).view(torch.uint8)
+        )
+        torch.testing.assert_close(storage.view(torch.uint8), expected, rtol=0, atol=0)
+        keys = bf16[table[0].long(), :, 0].flatten(0, 1).to(torch.float8_e4m3fn).float()
+        ref = (query.to(torch.float8_e4m3fn).float() @ keys.T).relu().sum(1)
+        valid = torch.arange(2 * page_size, device="cuda")[None, :] < frontiers[:, None]
+        torch.testing.assert_close(scores[valid], ref[valid], atol=2e-4, rtol=1e-5)
+
+    before = storage.view(torch.uint8).clone()
+    check(run(), before)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scores = run()
+    table.copy_(table.flip([1]))
+    k.neg_()
+    before = storage.view(torch.uint8).clone()
+    graph.replay()
+    check(scores, before)

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 import torch
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
@@ -40,6 +41,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_ROWS_PER_PAGE,
     qsa_compressed_field,
+    qsa_fp8_score_field,
     qsa_raw_key_field,
     qsa_rope_position_field,
     qwen4_exp_ple_context_field,
@@ -60,6 +62,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
     apply_pd_transfer_policies,
 )
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
@@ -290,6 +293,15 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             and self._qsa_layer_ids.difference(range(self.num_target_layers))
         ):
             raise ValueError("QSA sparse attention does not support MXFP8 KV cache")
+        fp8_score = envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX_SCORE.get()
+        if fp8_score and (
+            not self.uses_flat_kv
+            or self.server_args.decode_monokernel
+            or self.server_args.numerics in BITWISE_ENVELOPES
+        ):
+            raise ValueError(
+                "FP8 QSA index scoring requires FlatKV, ordinary decode and non-bitwise numerics"
+            )
         ratio = self._qsa_compress_ratio
         compressed_fields = []
         recent_fields = []
@@ -323,6 +335,17 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                     cache_dtype_name(torch.bfloat16),
                 )
             )
+            if fp8_score and layer_id < self.num_target_layers:
+                # FlatKV translates a block to atom IDs using its payload bytes.
+                # Keep the BF16 atom size and pack the FP8 keys into its first half.
+                compressed_fields.append(
+                    CacheFieldSpec(
+                        qsa_fp8_score_field(layer_id),
+                        f"unit.{2 * unit + 1}",
+                        (QWEN4_EXP_QSA_COMPRESSED_ROWS_PER_PAGE, 2, index_dim),
+                        cache_dtype_name(torch.float8_e4m3fn),
+                    )
+                )
         return tuple(compressed_fields), tuple(recent_fields)
 
     @cached_property

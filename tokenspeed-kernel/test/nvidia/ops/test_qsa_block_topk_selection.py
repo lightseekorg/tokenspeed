@@ -113,6 +113,7 @@ def test_block_topk_policy_matches_fp32_reference(
         enable_pdl=False,
         solution=None,
         override=None,
+        fp8_keys=None,
     )
     sample = torch.arange(8, device=device) * (rows // 8) + torch.arange(
         8, device=device
@@ -169,6 +170,7 @@ def test_auto_block_topk_supports_fp16(device) -> None:
         enable_pdl=False,
         solution=None,
         override=None,
+        fp8_keys=None,
     )
 
     # Boundary tie ids are unspecified; compare selected scores and uniqueness.
@@ -238,6 +240,7 @@ def test_block_topk_respects_backend_selection(monkeypatch, device, control) -> 
             enable_pdl=False,
             solution="triton" if control == "solution" else None,
             override="triton" if control == "override" else None,
+            fp8_keys=None,
         )
 
     if control == "context":
@@ -279,6 +282,7 @@ def test_block_topk_override_cannot_change_path(device, path, override) -> None:
             enable_pdl=False,
             solution=None,
             override=override,
+            fp8_keys=None,
         )
 
 
@@ -346,6 +350,7 @@ def test_auto_block_topk_graph_refreshes_frontiers(device, rows) -> None:
             enable_pdl=False,
             solution=None,
             override=None,
+            fp8_keys=None,
         )
 
     invoke()

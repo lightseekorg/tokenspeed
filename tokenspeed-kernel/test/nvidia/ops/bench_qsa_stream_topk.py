@@ -283,6 +283,7 @@ def main() -> None:
             solution=backend,
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
 
     # Compile before warmup so JIT work is outside timing.
