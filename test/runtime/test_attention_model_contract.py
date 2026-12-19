@@ -211,6 +211,7 @@ class CPUModelRouter(CacheGroupRouter):
 
 def _msa_backend():
     spec = MSAConfig(
+        index_cache_dtype="bfloat16",
         num_attention_heads=1,
         num_kv_heads=1,
         head_dim=8,
