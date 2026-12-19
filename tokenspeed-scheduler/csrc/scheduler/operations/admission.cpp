@@ -88,10 +88,8 @@ StepCopyIns StepCopyInsOf(Request& request, const RequestProgress& progress, std
     return StepCopyIns{.held = held, .spent = copies_in ? held : std::span<std::vector<CacheBlockRef>>{}};
 }
 
-bool OthersHoldPages(std::span<const std::unique_ptr<Request>> requests, const Request& request) {
-    return std::ranges::any_of(requests, [&request](const std::unique_ptr<Request>& other) {
-        return other.get() != &request && other->HoldsPages();
-    });
+bool OthersHoldPages(const LiveCounter& page_holders, const Request& request) {
+    return page_holders.Size() > (request.HoldsPages() ? std::size_t{1} : std::size_t{0});
 }
 
 bool PdTransferInFlight(Role role, const Request& request) {

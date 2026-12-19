@@ -460,5 +460,285 @@ TEST_P(ShortPrefillYieldOrderTest, CarriedFirstAdmissionsProtectTheOldestWaiting
     EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{192, 0}));
 }
 
+TEST_P(ShortPrefillYieldOrderTest, BypassAgingHandlesPreAgedBehindNewlyBootstrappedOldestAndMidBatchAging) {
+    auto config = MakeConfig();
+    config.prefill_chunk_yield_tokens = 0;
+    config.max_scheduled_tokens = 64;
+    config.max_batch_size = 32;
+    config.max_resident_requests = 32;
+    config_ = WithHostPackingFromDevice(config);
+    scheduler_ = std::make_unique<Scheduler>(config_);
+
+    const auto bootstrap = [&](const std::string& id) {
+        ExecutionEvent ev;
+        ev.With(pd::BootstrappedEvent{id});
+        scheduler_->Advance(std::move(ev));
+    };
+
+    // Submit p0 (index 0) and p1 (index 1) plus short prompts s0..s16.
+    // Bootstrap only p1 and s0..s7 first so s0..s7 consume the 64-token budget
+    // and push p1's bypass age to 8 while p0 is still Bootstrapping.
+    Submit(RequestSpec{.request_id = "p0", .tokens = MakeTokens(24, 100), .max_new_tokens = 1});
+    Submit(RequestSpec{.request_id = "p1", .tokens = MakeTokens(24, 200), .max_new_tokens = 1});
+    for (int i = 0; i < 8; ++i) {
+        Submit(RequestSpec{
+            .request_id = "s" + std::to_string(i), .tokens = MakeTokens(8, 1000 + i * 32), .max_new_tokens = 1});
+    }
+    for (int i = 8; i <= 16; ++i) {
+        Submit(RequestSpec{
+            .request_id = "s" + std::to_string(i), .tokens = MakeTokens(1, 2000 + i * 32), .max_new_tokens = 1});
+    }
+    bootstrap("p1");
+    for (int i = 0; i < 8; ++i) {
+        bootstrap("s" + std::to_string(i));
+    }
+    const auto round1 = PlanOnce();
+    const auto* b1 = FindForwardBatch(round1);
+    ASSERT_NE(b1, nullptr);
+    EXPECT_EQ(b1->request_ids, (std::vector<std::string>{"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"}));
+    Land(round1);
+
+    // Now bootstrap p0 (age 0, ahead of p1 in FIFO) and s8..s16.
+    // Expected order in round 2:
+    //   1. p1 (already aged at Load -> primary 0) -> increments p0's age to 1.
+    //   2. s8..s14 (7 short prompts) -> increments p0's age to 8.
+    //   3. p0 (crosses bypass threshold mid-batch via fifo_head_).
+    //   4. s15, s16.
+    bootstrap("p0");
+    for (int i = 8; i <= 16; ++i) {
+        bootstrap("s" + std::to_string(i));
+    }
+    const auto round2 = PlanOnce();
+    const auto* b2 = FindForwardBatch(round2);
+    ASSERT_NE(b2, nullptr);
+    EXPECT_EQ(b2->request_ids,
+              (std::vector<std::string>{"p1", "s8", "s9", "s10", "s11", "s12", "s13", "s14", "p0", "s15", "s16"}));
+    Land(round2);
+}
+
+TEST_P(ShortPrefillYieldOrderTest, FillSkipsTooLongAgedPromptsAndRanksFittingPromptsAcrossAgingModes) {
+    for (const ShortPrefillAging aging :
+         {ShortPrefillAging::kDisabled, ShortPrefillAging::kWaitRounds, ShortPrefillAging::kBypass}) {
+        SCOPED_TRACE(static_cast<int>(aging));
+        auto config = MakeConfig();
+        config.prefix_granularity = 16;
+        config.cache_groups.front().block_granularity = 16;
+        config.max_scheduled_tokens = 64;
+        config.prefill_chunk_yield_tokens = 32;
+        config.short_prefill_aging = aging;
+        config_ = WithHostPackingFromDevice(config);
+        scheduler_ = std::make_unique<Scheduler>(config_);
+
+        // Resident runs 3 full chunks plus 1 carried-yield round (224 of 320
+        // tokens): `aged-long` waits 3 rounds and suffers 7 carried bypasses
+        // before the target fill round, where round 4 crosses `kPrefillAgeRounds`
+        // under `kWaitRounds` and `carry` supplies the 8th bypass crossing
+        // `kMaxPrefillBypasses` under `kBypass` before `Fill()` builds its heap.
+        Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(320, 100), .max_new_tokens = 1}});
+        Land(PlanOnce());
+        Start({RequestSpec{.request_id = "aged-long", .tokens = MakeTokens(80, 1000), .max_new_tokens = 1}});
+        Land(PlanOnce());
+        Land(PlanOnce());
+
+        std::vector<RequestSpec> bypass_prompts;
+        std::vector<std::string> expected_bypass_ids;
+        std::vector<std::int32_t> expected_bypass_lengths;
+        for (int i = 0; i < 7; ++i) {
+            const std::string id = "bypass-" + std::to_string(i);
+            bypass_prompts.push_back(
+                RequestSpec{.request_id = id, .tokens = MakeTokens(4, 1500 + i * 32), .max_new_tokens = 1});
+            expected_bypass_ids.push_back(id);
+            expected_bypass_lengths.push_back(4);
+        }
+        Start(bypass_prompts);
+        const auto bypass_plan = PlanOnce();
+        const auto* bypass_batch = FindForwardBatch(bypass_plan);
+        ASSERT_NE(bypass_batch, nullptr);
+        expected_bypass_ids.push_back("resident");
+        expected_bypass_lengths.push_back(32);
+        EXPECT_EQ(bypass_batch->request_ids, expected_bypass_ids);
+        EXPECT_EQ(bypass_batch->input_lengths, expected_bypass_lengths);
+        Land(bypass_plan);
+
+        // `carry` (17 tokens) triggers a yield on `resident` (64 - 17 = 47,
+        // rounded down to page granularity 16 -> 32 tokens), leaving 15 tokens
+        // for Fill(). `too-big` (20 tokens) stops carriedPrompts because
+        // 17 + 20 > 32, leaving `fill-a` (6), `fill-b` (4), `fill-c` (5) for
+        // Fill() to rank while skipping `aged-long` (80) and `too-big` (20).
+        Start({RequestSpec{.request_id = "carry", .tokens = MakeTokens(17, 2000), .max_new_tokens = 1},
+               RequestSpec{.request_id = "too-big", .tokens = MakeTokens(20, 3000), .max_new_tokens = 1},
+               RequestSpec{.request_id = "fill-a", .tokens = MakeTokens(6, 4000), .max_new_tokens = 1},
+               RequestSpec{.request_id = "fill-b", .tokens = MakeTokens(4, 5000), .max_new_tokens = 1},
+               RequestSpec{.request_id = "fill-c", .tokens = MakeTokens(5, 6000), .max_new_tokens = 1}});
+        const auto plan = PlanOnce();
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"carry", "fill-b", "fill-c", "fill-a", "resident"}));
+        EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{17, 4, 5, 6, 32}));
+        Land(plan);
+    }
+}
+
+TEST_P(ShortPrefillOrderTest, DeepQueueOrderingAndTieBreakingMatchReferenceAcrossAgingModes) {
+    if (GetParam() != Role::kFused) {
+        return;
+    }
+    constexpr int kNumPrompts = 128;
+    constexpr std::int32_t kChunk = 64;
+    constexpr std::int32_t kMaxBatch = 32;
+    constexpr std::int64_t kMaxBypasses = 8;
+    constexpr std::int32_t kAgeRounds = 4;
+
+    // Deterministic mixed lengths with intentional duplicate buckets to stress
+    // submission-order tie breaking and multi-chunk head-of-line pauses.
+    std::vector<std::int32_t> lengths;
+    lengths.reserve(kNumPrompts);
+    for (int i = 0; i < kNumPrompts; ++i) {
+        const int bucket = (i * 17 + 5) % 10;
+        const std::int32_t len = bucket < 7 ? (4 + bucket * 4) : (72 + (bucket - 7) * 24);
+        lengths.push_back(len);
+    }
+
+    for (const ShortPrefillAging aging :
+         {ShortPrefillAging::kDisabled, ShortPrefillAging::kWaitRounds, ShortPrefillAging::kBypass}) {
+        SCOPED_TRACE(static_cast<int>(aging));
+        auto config = MakeConfig();
+        config.disable_prefix_cache = true;
+        config.max_scheduled_tokens = kChunk;
+        config.max_batch_size = kMaxBatch;
+        config.max_resident_requests = kMaxBatch;
+        config.short_prefill_aging = aging;
+        config_ = WithHostPackingFromDevice(config);
+        scheduler_ = std::make_unique<Scheduler>(config_);
+
+        std::vector<RequestSpec> specs;
+        specs.reserve(kNumPrompts);
+        for (int i = 0; i < kNumPrompts; ++i) {
+            specs.push_back(RequestSpec{.request_id = "r" + std::to_string(i),
+                                        .tokens = MakeTokens(lengths[static_cast<std::size_t>(i)], 1000 + i * 256),
+                                        .max_new_tokens = 1});
+        }
+        Start(specs);
+
+        std::vector<std::string> actual_order;
+        std::vector<bool> seen(kNumPrompts, false);
+        for (int round = 0; round < 256 && actual_order.size() < kNumPrompts; ++round) {
+            const auto plan = PlanOnce();
+            if (const auto* batch = FindForwardBatch(plan)) {
+                for (const std::string& id : batch->request_ids) {
+                    const int idx = std::stoi(id.substr(1));
+                    if (!seen[static_cast<std::size_t>(idx)]) {
+                        seen[static_cast<std::size_t>(idx)] = true;
+                        actual_order.push_back(id);
+                    }
+                }
+            }
+            Land(plan);
+        }
+
+        // Textbook O(N^2) reference simulation of ShortPrefillSelection.
+        struct RefPrompt {
+            int idx;
+            std::int32_t remaining;
+            std::int64_t age{0};
+            bool resident{false};
+            bool done{false};
+        };
+        std::vector<RefPrompt> ref;
+        ref.reserve(kNumPrompts);
+        for (int i = 0; i < kNumPrompts; ++i) {
+            ref.push_back(RefPrompt{.idx = i, .remaining = lengths[static_cast<std::size_t>(i)]});
+        }
+        std::vector<std::string> expected_order;
+        while (expected_order.size() < kNumPrompts) {
+            if (aging == ShortPrefillAging::kWaitRounds) {
+                for (RefPrompt& p : ref) {
+                    if (!p.done && !p.resident) ++p.age;
+                }
+            }
+            std::int32_t budget = kChunk;
+            std::int32_t slots = kMaxBatch;
+            bool sealed = false;
+            // Resident tier first.
+            for (RefPrompt& p : ref) {
+                if (p.done || !p.resident) continue;
+                const std::int32_t take = std::min(budget, p.remaining);
+                p.remaining -= take;
+                budget -= take;
+                --slots;
+                if (p.remaining == 0) {
+                    p.done = true;
+                    p.resident = false;
+                } else {
+                    sealed = true;
+                    break;
+                }
+                if (budget == 0 || slots == 0) break;
+            }
+            // New-prompt tier.
+            while (!sealed && budget > 0 && slots > 0) {
+                int best = -1;
+                for (int i = 0; i < kNumPrompts; ++i) {
+                    const RefPrompt& p = ref[static_cast<std::size_t>(i)];
+                    if (p.done || p.resident) continue;
+                    if (best < 0) {
+                        best = i;
+                        continue;
+                    }
+                    const RefPrompt& b = ref[static_cast<std::size_t>(best)];
+                    bool better = false;
+                    if (aging == ShortPrefillAging::kDisabled) {
+                        better = p.remaining < b.remaining;
+                    } else if (aging == ShortPrefillAging::kWaitRounds) {
+                        const bool pa = p.age >= kAgeRounds;
+                        const bool ba = b.age >= kAgeRounds;
+                        const std::int32_t pw = pa ? std::min(p.remaining, kChunk) : p.remaining;
+                        const std::int32_t bw = ba ? std::min(b.remaining, kChunk) : b.remaining;
+                        if (pw != bw) {
+                            better = pw < bw;
+                        } else if (pa != ba) {
+                            better = pa;
+                        } else if (pa && p.age != b.age) {
+                            better = p.age > b.age;
+                        }
+                    } else {
+                        const bool pa = p.age >= kMaxBypasses;
+                        const bool ba = b.age >= kMaxBypasses;
+                        if (pa != ba) {
+                            better = pa;
+                        } else if (!pa) {
+                            better = p.remaining < b.remaining;
+                        }
+                    }
+                    if (better) best = i;
+                }
+                if (best < 0) break;
+                RefPrompt& chosen = ref[static_cast<std::size_t>(best)];
+                expected_order.push_back("r" + std::to_string(chosen.idx));
+                if (aging == ShortPrefillAging::kBypass) {
+                    for (int i = 0; i < best; ++i) {
+                        RefPrompt& older = ref[static_cast<std::size_t>(i)];
+                        if (!older.done && !older.resident) {
+                            older.age = std::min(kMaxBypasses, older.age + 1);
+                            break;
+                        }
+                    }
+                }
+                const std::int32_t take = std::min(budget, chosen.remaining);
+                chosen.remaining -= take;
+                budget -= take;
+                --slots;
+                if (chosen.remaining == 0) {
+                    chosen.done = true;
+                } else {
+                    chosen.resident = true;
+                    sealed = true;
+                }
+            }
+        }
+        EXPECT_EQ(actual_order, expected_order);
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

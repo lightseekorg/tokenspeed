@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <variant>
@@ -33,6 +34,7 @@
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/tier/storage_lease.h"
+#include "core/live_registry.h"
 #include "core/token_container.h"
 #include "resource/allocator/req_pool_allocator.h"
 #include "cache/tier/peer.h"
@@ -53,6 +55,41 @@ struct MaterializedCheckpoint {
     std::int32_t computed_tokens;
     std::vector<CacheBlockRef> blocks;
     std::shared_ptr<CheckpointLifecycle> lifecycle;
+};
+
+// Owns a request's optional retained input-checkpoint blocks together with its
+// scheduler registration when any retained block resides on Device. Move-only:
+// clearing, replacing, or destroying the hold releases the blocks and drops the
+// registration together.
+class RetainedInputHold {
+public:
+    RetainedInputHold() noexcept = default;
+    RetainedInputHold(std::vector<CacheBlockRef> blocks, LiveHandle device_registration) noexcept
+        : blocks_{std::move(blocks)}, device_registration_{std::move(device_registration)} {
+        _assert(!blocks_.empty() || !device_registration_, "an empty retained input hold must not stay registered");
+    }
+    RetainedInputHold(const RetainedInputHold&) = delete;
+    RetainedInputHold& operator=(const RetainedInputHold&) = delete;
+    RetainedInputHold(RetainedInputHold&&) noexcept = default;
+    RetainedInputHold& operator=(RetainedInputHold&&) noexcept = default;
+    ~RetainedInputHold() = default;
+
+    bool empty() const noexcept { return blocks_.empty(); }
+    bool HasDeviceRegistration() const noexcept { return static_cast<bool>(device_registration_); }
+    std::span<CacheBlockRef> Blocks() noexcept { return blocks_; }
+    std::span<const CacheBlockRef> Blocks() const noexcept { return blocks_; }
+    std::vector<CacheBlockRef> TakeBlocks() noexcept {
+        device_registration_.reset();
+        return std::exchange(blocks_, {});
+    }
+    void Clear() noexcept {
+        blocks_.clear();
+        device_registration_.reset();
+    }
+
+private:
+    std::vector<CacheBlockRef> blocks_;
+    LiveHandle device_registration_;
 };
 
 struct CacheProgress {
@@ -101,7 +138,7 @@ struct CacheProgress {
     // Kept while the request runs: restricted State cannot publish a decode
     // frontier to replace it. Admission may release this optional hold for
     // capacity, and retraction drops it before imaging the request.
-    std::vector<CacheBlockRef> retained_input_checkpoint;
+    RetainedInputHold retained_input_checkpoint;
     // The boundary the first admission resumed from (its prefix hit; zero for
     // none). Never changes after the first admission. The pre-tail State
     // checkpoint makes the prompt end dead
@@ -123,6 +160,27 @@ struct CacheProgress {
     // streaming publication. Maintained only with a shared L2 pool; finish
     // skips them so they are not re-queued and pinned as duplicate stores.
     std::int32_t shared_l2_covered_prefix_pages{0};
+
+    // Copies the progress fields needed to project a publication without
+    // retaining or registering the optional input-checkpoint hold.
+    CacheProgress CloneForProjection() const {
+        return CacheProgress{
+            .prefix_hashes = prefix_hashes,
+            .access_epoch = access_epoch,
+            .junction_tokens = junction_tokens,
+            .resumed_tail_hash = resumed_tail_hash,
+            .state_checkpoint_tokens = state_checkpoint_tokens,
+            .state_checkpoint_blocks = state_checkpoint_blocks,
+            .checkpoint_lifecycle = checkpoint_lifecycle,
+            .published_state_checkpoint_blocks = published_state_checkpoint_blocks,
+            .published_checkpoint_lifecycle = published_checkpoint_lifecycle,
+            .published_state_checkpoint_tokens = published_state_checkpoint_tokens,
+            .retained_input_checkpoint = {},
+            .resume_tokens = resume_tokens,
+            .prompt_end_rotated = prompt_end_rotated,
+            .shared_l2_covered_prefix_pages = shared_l2_covered_prefix_pages,
+        };
+    }
 };
 
 inline std::span<const std::int32_t> ComputeShiftedInputIds(const TokenContainer* token_container,
@@ -237,6 +295,7 @@ struct ForwardResources {
     std::int32_t prefix_granularity{};
     ReqPoolIndex req_pool_index;
     DecodeSlotIndex decode_slot;
+    LiveCountGuard page_holder;
     std::vector<BlockTable> block_tables;
     // Per cache group, the copy-in blocks the request holds for its prompt
     // end, which its first decode publishes and keeps writing past: aligned

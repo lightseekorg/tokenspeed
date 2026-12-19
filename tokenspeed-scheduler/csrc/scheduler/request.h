@@ -371,7 +371,7 @@ public:
         return forwardResources("CopyInBlocksRef").copy_in_blocks;
     }
 
-    fsm::CacheProgress CacheProgress() const { return forwardResources("CacheProgress").cache_progress; }
+    const fsm::CacheProgress& CacheProgress() const { return forwardResources("CacheProgress").cache_progress; }
     // Written by the scheduler when an admission succeeds, like the block
     // tables the same admission fills: resources and progress land at
     // admission time, and a state transition only moves them on.

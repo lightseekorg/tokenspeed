@@ -59,7 +59,8 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
                                    CacheCoordinator* coordinator, std::vector<BlockTable> block_tables,
                                    std::int32_t hit_tokens, CacheProgress cache_progress,
                                    std::vector<std::vector<CacheBlockRef>> copy_in_blocks,
-                                   std::vector<BlockTransfer> load_pairs, bool awaits_result)
+                                   std::vector<BlockTransfer> load_pairs, bool awaits_result,
+                                   LiveCountGuard page_holder)
         : tokens_this_round_{tokens_this_round},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event},
           req_pool_allocator_{req_pool_allocator},
@@ -70,7 +71,8 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
           cache_progress_{std::move(cache_progress)},
           copy_in_blocks_{std::move(copy_in_blocks)},
           load_pairs_{std::move(load_pairs)},
-          awaits_result_{awaits_result} {}
+          awaits_result_{awaits_result},
+          page_holder_{std::move(page_holder)} {}
 
     std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling> operator()(Submitted&& state);
     std::vector<BlockTransfer> TakeLoadPairs() { return std::exchange(load_pairs_, {}); }
@@ -87,6 +89,7 @@ private:
     std::vector<std::vector<CacheBlockRef>> copy_in_blocks_;
     std::vector<BlockTransfer> load_pairs_;
     bool awaits_result_{false};
+    LiveCountGuard page_holder_;
 };
 
 struct SchedulePrefillEvent : InvalidTransitionHandler<SchedulePrefillEvent> {
@@ -266,11 +269,13 @@ struct ScheduleRestoreEvent : InvalidTransitionHandler<ScheduleRestoreEvent> {
     using InvalidTransitionHandler<ScheduleRestoreEvent>::operator();
 
     ScheduleRestoreEvent(CacheCoordinator* coordinator, std::vector<BlockTable> block_tables,
-                         std::vector<std::vector<CacheBlockRef>> copy_in_blocks, std::uint32_t restore_op)
+                         std::vector<std::vector<CacheBlockRef>> copy_in_blocks, std::uint32_t restore_op,
+                         LiveCountGuard page_holder)
         : coordinator_{coordinator},
           block_tables_{std::move(block_tables)},
           copy_in_blocks_{std::move(copy_in_blocks)},
-          restore_op_{restore_op} {}
+          restore_op_{restore_op},
+          page_holder_{std::move(page_holder)} {}
 
     Restoring operator()(Retracted&& state);
 
@@ -279,6 +284,7 @@ private:
     std::vector<BlockTable> block_tables_;
     std::vector<std::vector<CacheBlockRef>> copy_in_blocks_;
     std::uint32_t restore_op_{0};
+    LiveCountGuard page_holder_;
 };
 
 // The restore's copies landed: the request continues in the state it left,

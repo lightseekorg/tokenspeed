@@ -1035,6 +1035,34 @@ std::int32_t CacheCoordinator::GroupAvailablePages(std::int32_t group_index) con
     return store_.DevicePool().NumAvailableSlots(static_cast<std::uint32_t>(group_index));
 }
 
+bool CacheCoordinator::HasDeviceCapacityForAnyFirstChunk() const {
+    const BlockPool& pool = store_.DevicePool();
+    const auto& groups = store_.Groups();
+    const std::int64_t empty_parents = pool.NumEmptyLcmBlocks();
+    bool any_shared_evictable = false;
+    std::int64_t shared_parents_needed = 0;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto group_id = static_cast<std::uint32_t>(i);
+        const std::int32_t free_slots = pool.NumFreeSlots(group_id);
+        const PrefixCacheIndex& index = groups[i].Index();
+        const std::int64_t evictable =
+            std::max<std::int64_t>(0, std::int64_t{index.NumEntries(pool)} - index.NumPinnedEntries(pool));
+        if (pool.IsL1MappedHostGroup(group_id)) {
+            if (free_slots == 0 && evictable == 0) {
+                return false;
+            }
+            continue;
+        }
+        if (evictable > 0) {
+            any_shared_evictable = true;
+        }
+        if (free_slots == 0 && evictable == 0) {
+            ++shared_parents_needed;
+        }
+    }
+    return shared_parents_needed <= empty_parents || any_shared_evictable;
+}
+
 CacheCoordinator::ReleasableCapacity CacheCoordinator::EstimateReleasableCapacity(
     std::span<const BlockTable> tables) const {
     _assert(tables.size() == store_.Groups().size(), "release estimate requires one table per cache group");

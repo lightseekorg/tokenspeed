@@ -38,7 +38,7 @@
 namespace tokenspeed {
 
 bool LoneRequestRecovery::alone(const Request& request) const {
-    return !OthersHoldPages(requests_, request);
+    return !OthersHoldPages(page_holders_, request);
 }
 
 // The shared L2 pool's case in the compaction gates (AdmitFirstChunk,

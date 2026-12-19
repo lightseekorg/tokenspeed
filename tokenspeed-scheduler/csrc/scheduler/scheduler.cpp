@@ -858,12 +858,25 @@ std::int32_t Scheduler::ActiveLcmBlocks() const {
     // is still outside one (between Admit and the FSM event that takes it).
     std::vector<std::span<const BlockTable>> request_tables;
     request_tables.reserve(requests_.size());
+    std::size_t expected_device_retained_holders = 0;
     for (const auto& request : requests_) {
         if (!request->HoldsPages()) {
             continue;
         }
         request_tables.emplace_back(request->BlockTablesRef());
+        const auto& retained = request->CacheProgress().retained_input_checkpoint;
+        const bool has_device_retained = std::ranges::any_of(
+            retained.Blocks(), [this](const CacheBlockRef& block) { return coordinator_.IsDeviceBlock(block); });
+        _assert(has_device_retained == retained.HasDeviceRegistration(),
+                "retained input hold device registration drifted from its blocks");
+        if (has_device_retained) {
+            ++expected_device_retained_holders;
+        }
     }
+    _assert(page_holders_.Size() == request_tables.size(),
+            "tracked page-holding request count drifted from live requests");
+    _assert(device_retained_input_holders_.Size() == expected_device_retained_holders,
+            "tracked device retained-input holder count drifted from live requests");
     _assert(active == coordinator_.CountActiveLcmBlocks(request_tables),
             "the tables' active-parent count drifted from their contents");
 #endif

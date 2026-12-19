@@ -18,13 +18,14 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
-#include <span>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -468,6 +469,439 @@ TEST_P(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreventsASecondPartial
     EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 0, 4096}}));
     EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 4096, 8192}}));
 }
+
+struct PrefillObservation {
+    std::int32_t admit_calls{0};
+    std::int32_t has_capacity_calls{0};
+    bool last_has_first_chunk_capacity{true};
+};
+
+class ObservingPrefillContext final : public PrefillSchedulingContext {
+public:
+    ObservingPrefillContext(PrefillSchedulingContext& inner, PrefillObservation& obs) : inner_{inner}, obs_{obs} {}
+
+    std::span<Request* const> Candidates() const override { return inner_.Candidates(); }
+    const SchedulerConfig& Config() const override { return inner_.Config(); }
+    PrefillBudget Budget() const override { return inner_.Budget(); }
+    bool Eligible(const Request& request) const override { return inner_.Eligible(request); }
+    bool PrefillAllowed(const Request& request) const override { return inner_.PrefillAllowed(request); }
+    std::int32_t EstimateRemaining(Request& request) override { return inner_.EstimateRemaining(request); }
+    std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override {
+        return inner_.WholePromptTokens(request, resident_holder);
+    }
+    bool HasFirstChunkCapacity() const override {
+        ++obs_.has_capacity_calls;
+        obs_.last_has_first_chunk_capacity = inner_.HasFirstChunkCapacity();
+        return obs_.last_has_first_chunk_capacity;
+    }
+    PrefillAdmission Admit(const PrefillAllocation& allocation) override {
+        ++obs_.admit_calls;
+        return inner_.Admit(allocation);
+    }
+
+private:
+    PrefillSchedulingContext& inner_;
+    PrefillObservation& obs_;
+};
+
+class ObservingPrefillPolicy final : public PrefillPolicy {
+public:
+    ObservingPrefillPolicy(std::unique_ptr<PrefillPolicy> inner, PrefillObservation& obs)
+        : inner_{std::move(inner)}, obs_{obs} {}
+
+    void Schedule(PrefillSchedulingContext& context) override {
+        ObservingPrefillContext wrapped{context, obs_};
+        inner_->Schedule(wrapped);
+    }
+
+    void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) override {
+        inner_->FirstAdmissionSucceeded(fifo, admitted);
+    }
+
+private:
+    std::unique_ptr<PrefillPolicy> inner_;
+    PrefillObservation& obs_;
+};
+
+class WaitingQueueCapacityTest
+    : public SchedulerTestSuite,
+      public ::testing::WithParamInterface<std::tuple<PrefillSchedulingPolicyKind, ShortPrefillAging>> {
+protected:
+    SchedulerConfig MakeTightConfig(Role role, std::int32_t total_pages) {
+        SchedulerConfig cfg{};
+        cfg.role = role;
+        cfg.prefix_granularity = 16;
+        cfg.device_allocator.total_pages = total_pages;
+        cfg.disable_l2_cache = true;
+        cfg.enable_mixed_prefill_decode = (role == Role::kFused);
+        cfg.max_scheduled_tokens = 256;
+        cfg.max_batch_size = 8;
+        cfg.max_resident_requests = 8;
+        cfg.prefill_scheduling_policy = std::get<0>(GetParam());
+        cfg.short_prefill_aging = std::get<1>(GetParam());
+        cfg.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "full_attention",
+            .block_granularity = cfg.prefix_granularity,
+            .total_pages = total_pages,
+            .attn_kind = AttnKind::kFull,
+            .transfer_policy = CacheTransferPolicy::FullSuffix,
+        });
+        SetTestSnapshotPool(cfg);
+        return WithHostPackingFromDevice(cfg);
+    }
+
+    void ResetWithObserver(const SchedulerConfig& cfg) {
+        config_ = cfg;
+        obs_ = {};
+        auto policy = MakePrefillPolicy(*cfg.prefill_scheduling_policy, cfg.short_prefill_aging);
+        scheduler_ =
+            std::make_unique<Scheduler>(config_, std::make_unique<ObservingPrefillPolicy>(std::move(policy), obs_));
+    }
+
+    PrefillObservation obs_;
+};
+
+TEST_P(WaitingQueueCapacityTest, KvFullStopsNewPromptScanAfterFirstCapacityBlockerOnFused) {
+    // 12 usable pages (+1 null = 13 total). Two aligned 80-token holders use 6
+    // pages each (5 prompt + 1 decode reserve, no copy-in block -> 12 pages),
+    // leaving 0 empty pages and 0 evictable cache entries while 6 request slots
+    // stay open.
+    ResetWithObserver(MakeTightConfig(Role::kFused, /*total_pages=*/13));
+    Submit(RequestSpec{.request_id = "holder-0", .tokens = MakeTokens(80, 100)});
+    Submit(RequestSpec{.request_id = "holder-1", .tokens = MakeTokens(80, 500)});
+    const ExecutionPlan first = PlanOnce();
+    ASSERT_NE(FindForwardBatch(first), nullptr);
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+    SendForwardDone("holder-0", {900});
+    SendForwardDone("holder-1", {901});
+
+    for (int i = 0; i < 32; ++i) {
+        Submit(RequestSpec{
+            .request_id = "wait-" + std::to_string(i),
+            .tokens = MakeTokens(16 + (i % 4) * 16, 10000 + i * 256),
+        });
+    }
+
+    obs_ = {};
+    const ExecutionPlan round = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(round);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->NumExtends(), 0u);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"holder-0", "holder-1"}));
+    EXPECT_EQ(obs_.admit_calls, 1) << "kv_full must stop after the first capacity-blocked Submitted candidate";
+    EXPECT_GE(obs_.has_capacity_calls, 1);
+    EXPECT_FALSE(obs_.last_has_first_chunk_capacity);
+}
+
+TEST_P(WaitingQueueCapacityTest, KvFullStillRecordsFirstBlockerForRetractionOnFused) {
+    // Without mixed mode, once residents exhaust their reserved decode token
+    // they cannot decode on the next round and become retractable. Even though
+    // scanning stops after the first blocked candidate, that candidate must
+    // still be recorded as capacity_blocker so retraction runs and admits the
+    // policy's top-ranked waiting prompt.
+    auto cfg = MakeTightConfig(Role::kFused, /*total_pages=*/13);
+    cfg.enable_mixed_prefill_decode = false;
+    cfg.disable_prefix_cache = true;
+    ResetWithObserver(cfg);
+
+    // Without prefix caching there is no prompt-end copy-in block: 95 tokens +
+    // 1 decode reserve = 6 pages each (12 usable pages, 0 free).
+    Submit(RequestSpec{.request_id = "holder-0", .tokens = MakeTokens(95, 100)});
+    Submit(RequestSpec{.request_id = "holder-1", .tokens = MakeTokens(95, 500)});
+    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+    SendForwardDone("holder-0", {900});
+    SendForwardDone("holder-1", {901});
+    // Consume the 1 reserved decode token on both holders so their next decode
+    // needs a fresh page and fails, leaving both idle and retractable.
+    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    SendForwardDone("holder-0", {902});
+    SendForwardDone("holder-1", {903});
+
+    Submit(RequestSpec{.request_id = "long-first", .tokens = MakeTokens(80, 10000)});
+    Submit(RequestSpec{.request_id = "short-second", .tokens = MakeTokens(15, 20000)});
+
+    obs_ = {};
+    const ExecutionPlan retracted = PlanOnce();
+    EXPECT_NE(FindSnapshotStore(retracted), nullptr) << "a holder must be retracted to admit the capacity blocker";
+    const ForwardBatch* batch = FindForwardBatch(retracted);
+    ASSERT_NE(batch, nullptr);
+    const std::string expected_admitted =
+        std::get<0>(GetParam()) == PrefillSchedulingPolicyKind::kShortPrefillFirst ? "short-second" : "long-first";
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{expected_admitted}));
+    EXPECT_EQ(obs_.admit_calls, 1);
+}
+
+TEST_P(WaitingQueueCapacityTest, KvFullStopsNewPromptScanOnPrefillRole) {
+    // 5 usable pages (+1 null = 6 total). Resident P prompt uses 5 pages and
+    // awaits transfer ACK, leaving 0 free and 0 evictable with open slots.
+    ResetWithObserver(MakeTightConfig(Role::kP, /*total_pages=*/6));
+    Submit(RequestSpec{.request_id = "holder", .tokens = MakeTokens(64, 100), .max_new_tokens = 1});
+    {
+        ExecutionEvent ev;
+        ev.With(pd::BootstrappedEvent{"holder"});
+        scheduler_->Advance(std::move(ev));
+    }
+    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+    SendForwardDone("holder", {900});
+    const ExecutionPlan xfer = PlanOnce();
+    ASSERT_TRUE(xfer.remote_decode.has_value());
+
+    for (int i = 0; i < 24; ++i) {
+        const std::string id = "wait-" + std::to_string(i);
+        Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(16 + (i % 3) * 16, 10000 + i * 256)});
+        ExecutionEvent ev;
+        ev.With(pd::BootstrappedEvent{id});
+        scheduler_->Advance(std::move(ev));
+    }
+
+    obs_ = {};
+    const ExecutionPlan blocked = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(blocked);
+    EXPECT_TRUE(batch == nullptr || batch->NumExtends() == 0u);
+    EXPECT_EQ(obs_.admit_calls, 1);
+    EXPECT_FALSE(obs_.last_has_first_chunk_capacity);
+}
+
+TEST_F(SchedulerTestSuite, HeadOfLineBypassStillWorksWithFreeOrEvictablePages) {
+    // 14 usable pages (+1 null = 15 total). Two aligned 80-token holders use 6
+    // pages each (5 prompt + 1 decode reserve, no copy-in block -> 12 pages),
+    // leaving 2 free pages. A large waiting prompt (96 tokens = 7 pages) fails
+    // admission, while a small waiting prompt behind it (16 tokens = 2 pages)
+    // fits and must still be admitted in the same round.
+    SchedulerConfig cfg{};
+    cfg.role = Role::kFused;
+    cfg.prefix_granularity = 16;
+    cfg.device_allocator.total_pages = 15;
+    cfg.disable_l2_cache = true;
+    cfg.enable_mixed_prefill_decode = true;
+    cfg.max_scheduled_tokens = 256;
+    cfg.max_batch_size = 8;
+    cfg.max_resident_requests = 8;
+    cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kFifo;
+    cfg.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = cfg.prefix_granularity,
+        .total_pages = cfg.device_allocator.total_pages,
+        .attn_kind = AttnKind::kFull,
+        .transfer_policy = CacheTransferPolicy::FullSuffix,
+    });
+    SetTestSnapshotPool(cfg);
+    config_ = WithHostPackingFromDevice(cfg);
+    PrefillObservation obs;
+    scheduler_ = std::make_unique<Scheduler>(
+        config_, std::make_unique<ObservingPrefillPolicy>(
+                     MakePrefillPolicy(PrefillSchedulingPolicyKind::kFifo, ShortPrefillAging::kBypass), obs));
+
+    // Aligned 80 tokens + 1 decode reserve = 6 pages each -> 12 used, 2 free.
+    Submit(RequestSpec{.request_id = "holder-0", .tokens = MakeTokens(80, 100)});
+    Submit(RequestSpec{.request_id = "holder-1", .tokens = MakeTokens(80, 500)});
+    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 2);
+    SendForwardDone("holder-0", {900});
+    SendForwardDone("holder-1", {901});
+
+    Submit(RequestSpec{.request_id = "big", .tokens = MakeTokens(96, 5000)});
+    Submit(RequestSpec{.request_id = "small", .tokens = MakeTokens(16, 9000)});
+
+    obs = {};
+    const ExecutionPlan plan = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(obs.admit_calls, 2);
+    EXPECT_TRUE(obs.last_has_first_chunk_capacity);
+    EXPECT_EQ(std::ranges::find(batch->request_ids, "big"), batch->request_ids.end());
+    EXPECT_NE(std::ranges::find(batch->request_ids, "small"), batch->request_ids.end());
+    for (const std::string& rid : batch->request_ids) {
+        SendForwardDone(rid, {902});
+    }
+    SendFinish("small");
+    SendAbortEvent("big");
+    SendFinish("holder-0");
+    SendFinish("holder-1");
+    // Drain finishes and reset with fresh scheduler to test the 0-free,
+    // 2-evictable case cleanly: seed 2 cached full pages first, then fill the
+    // remaining 12 pages with two aligned 80-token holders so EmptyLcmBlocks()
+    // == 0 while 2 unpinned evictable pages remain.
+    scheduler_ = std::make_unique<Scheduler>(
+        config_, std::make_unique<ObservingPrefillPolicy>(
+                     MakePrefillPolicy(PrefillSchedulingPolicyKind::kFifo, ShortPrefillAging::kBypass), obs));
+    Submit(RequestSpec{.request_id = "seed", .tokens = MakeTokens(32, 15000), .max_new_tokens = 1});
+    const ExecutionPlan seed_plan = PlanOnce();
+    ASSERT_NE(FindForwardBatch(seed_plan), nullptr);
+    SendForwardDone("seed", {903});
+    SendFinish("seed");
+    Submit(RequestSpec{.request_id = "holder-0", .tokens = MakeTokens(80, 100)});
+    Submit(RequestSpec{.request_id = "holder-1", .tokens = MakeTokens(80, 500)});
+    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    SendForwardDone("holder-0", {904});
+    SendForwardDone("holder-1", {905});
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+
+    Submit(RequestSpec{.request_id = "big2", .tokens = MakeTokens(96, 25000)});
+    Submit(RequestSpec{.request_id = "small2", .tokens = MakeTokens(16, 30000)});
+    obs = {};
+    const ExecutionPlan evict_plan = PlanOnce();
+    const ForwardBatch* evict_batch = FindForwardBatch(evict_plan);
+    ASSERT_NE(evict_batch, nullptr);
+    EXPECT_EQ(obs.admit_calls, 2);
+    EXPECT_TRUE(obs.last_has_first_chunk_capacity);
+    EXPECT_EQ(std::ranges::find(evict_batch->request_ids, "big2"), evict_batch->request_ids.end());
+    EXPECT_NE(std::ranges::find(evict_batch->request_ids, "small2"), evict_batch->request_ids.end());
+}
+
+TEST_F(SchedulerTestSuite, MultiGroupOneEmptyParentStillStopsWhenTwoSharedGroupsNeedParents) {
+    // Two shared groups (Full + SWA) with packing 1. Both groups have 0 free
+    // slots in bound parents and 0 evictable entries. A single empty LCM
+    // parent cannot fund >= 1 block in BOTH groups, so HasFirstChunkCapacity()
+    // must return false and stop scanning after the first blocked prompt.
+    SchedulerConfig cfg{};
+    cfg.role = Role::kP;
+    cfg.prefix_granularity = 16;
+    cfg.device_allocator.total_pages = 6;  // 5 usable parents
+    cfg.disable_l2_cache = true;
+    cfg.max_scheduled_tokens = 256;
+    cfg.max_batch_size = 8;
+    cfg.max_resident_requests = 8;
+    cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kFifo;
+    cfg.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = 16,
+        .total_pages = 6,
+        .attn_kind = AttnKind::kFull,
+        .transfer_policy = CacheTransferPolicy::FullSuffix,
+    });
+    cfg.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "swa_attention",
+        .block_granularity = 16,
+        .total_pages = 6,
+        .attn_kind = AttnKind::kSlidingWindow,
+        .sliding_window_tokens = 32,
+        .transfer_policy = CacheTransferPolicy::FullSuffix,
+    });
+    SetTestSnapshotPool(cfg);
+    config_ = WithHostPackingFromDevice(cfg);
+    PrefillObservation obs;
+    scheduler_ = std::make_unique<Scheduler>(
+        config_, std::make_unique<ObservingPrefillPolicy>(
+                     MakePrefillPolicy(PrefillSchedulingPolicyKind::kFifo, ShortPrefillAging::kBypass), obs));
+
+    // 16-token prompt + 1 decode reserve = 2 blocks in Full + 2 blocks in SWA
+    // = 4 of 5 usable parents, leaving exactly 1 empty parent.
+    Submit(RequestSpec{.request_id = "holder", .tokens = MakeTokens(16, 100), .max_new_tokens = 1});
+    {
+        ExecutionEvent ev;
+        ev.With(pd::BootstrappedEvent{"holder"});
+        scheduler_->Advance(std::move(ev));
+    }
+    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 1);
+    SendForwardDone("holder", {900});
+    ASSERT_TRUE(PlanOnce().remote_decode.has_value());
+
+    for (int i = 0; i < 16; ++i) {
+        const std::string id = "wait-" + std::to_string(i);
+        Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(8, 10000 + i * 64)});
+        ExecutionEvent ev;
+        ev.With(pd::BootstrappedEvent{id});
+        scheduler_->Advance(std::move(ev));
+    }
+
+    obs = {};
+    const ExecutionPlan blocked = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(blocked);
+    EXPECT_TRUE(batch == nullptr || batch->NumExtends() == 0u);
+    EXPECT_EQ(obs.admit_calls, 1);
+    EXPECT_FALSE(obs.last_has_first_chunk_capacity);
+}
+
+TEST_F(SchedulerTestSuite, DecodeRoleStopsWhenKvFullAndPreservesBypassWhenPagesRemain) {
+    // 12 usable pages (+1 null = 13 total) on Role::kD.
+    SchedulerConfig cfg{};
+    cfg.role = Role::kD;
+    cfg.prefix_granularity = 16;
+    cfg.device_allocator.total_pages = 13;
+    cfg.disable_l2_cache = true;
+    cfg.max_scheduled_tokens = 256;
+    cfg.max_batch_size = 8;
+    cfg.max_resident_requests = 8;
+    cfg.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = 16,
+        .total_pages = 13,
+        .attn_kind = AttnKind::kFull,
+        .transfer_policy = CacheTransferPolicy::FullSuffix,
+    });
+    SetTestSnapshotPool(cfg);
+    config_ = WithHostPackingFromDevice(cfg);
+    scheduler_ = std::make_unique<Scheduler>(config_);
+
+    const auto submit_bootstrapped = [&](const std::string& id, std::int32_t tokens, std::int32_t first) {
+        Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(tokens, first)});
+        ExecutionEvent ev;
+        ev.With(pd::BootstrappedEvent{id});
+        scheduler_->Advance(std::move(ev));
+    };
+
+    // Land two holders using 5 pages each (64 tokens + 1 decode reserve = 5
+    // pages each with 16 tokens of spare room -> 10 pages used, 2 free; D-role
+    // landings carry no copy-in and default max_remote_admissions_per_round = 1
+    // lands one per round).
+    submit_bootstrapped("holder-0", 64, 100);
+    submit_bootstrapped("holder-1", 64, 500);
+    const ExecutionPlan land0 = PlanOnce();
+    ASSERT_TRUE(land0.remote_prefill.has_value());
+    ASSERT_EQ(land0.remote_prefill->request_ids, (std::vector<std::string>{"holder-0"}));
+    const ExecutionPlan land1 = PlanOnce();
+    ASSERT_TRUE(land1.remote_prefill.has_value());
+    ASSERT_EQ(land1.remote_prefill->request_ids, (std::vector<std::string>{"holder-1"}));
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 2);
+    {
+        ExecutionEvent ev;
+        ev.With(pd::RemotePrefillDoneEvent{"holder-0", 900});
+        ev.With(pd::RemotePrefillDoneEvent{"holder-1", 901});
+        scheduler_->Advance(std::move(ev));
+    }
+
+    // With 2 free pages, `big` (96 tokens = 7 pages) is blocked, but `small`
+    // (31 tokens + 1 decode reserve = 2 pages) behind `big` must still bypass
+    // and land, consuming the last 2 free pages.
+    submit_bootstrapped("big", 96, 5000);
+    submit_bootstrapped("small", 31, 9000);
+    const ExecutionPlan bypass_plan = PlanOnce();
+    ASSERT_TRUE(bypass_plan.remote_prefill.has_value());
+    EXPECT_EQ(bypass_plan.remote_prefill->request_ids, (std::vector<std::string>{"small"}));
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+    if (const ForwardBatch* db = FindForwardBatch(bypass_plan)) {
+        for (const std::string& rid : db->request_ids) {
+            SendForwardDone(rid, {902});
+        }
+    }
+    {
+        ExecutionEvent ev;
+        ev.With(pd::RemotePrefillDoneEvent{"small", 903});
+        scheduler_->Advance(std::move(ev));
+    }
+
+    // Now 0 free and 0 evictable pages remain with open request slots. Queue
+    // additional prompts and confirm decode continues without admitting any.
+    for (int i = 0; i < 16; ++i) {
+        submit_bootstrapped("extra-" + std::to_string(i), 15, 20000 + i * 64);
+    }
+    const ExecutionPlan full_plan = PlanOnce();
+    EXPECT_FALSE(full_plan.remote_prefill.has_value());
+    const ForwardBatch* db = FindForwardBatch(full_plan);
+    ASSERT_NE(db, nullptr);
+    EXPECT_EQ(db->request_ids, (std::vector<std::string>{"holder-0", "holder-1", "small"}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    WaitingQueuePolicies, WaitingQueueCapacityTest,
+    ::testing::Values(std::make_tuple(PrefillSchedulingPolicyKind::kFifo, ShortPrefillAging::kBypass),
+                      std::make_tuple(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kBypass),
+                      std::make_tuple(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kWaitRounds),
+                      std::make_tuple(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kDisabled)));
 
 INSTANTIATE_TEST_SUITE_P(SerialPolicies, PrefillDeepQueueCapacityTest,
                          ::testing::Values(PrefillSchedulingPolicyKind::kFifo,
