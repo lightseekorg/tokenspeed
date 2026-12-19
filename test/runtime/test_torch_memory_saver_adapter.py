@@ -1461,6 +1461,8 @@ def _check_gdn_prefill_state_pages_on_cuda():
                 output_final_state=True,
                 output_h=False,
                 state_checkpoints=None,
+                num_householder=1,
+                decay_lower_bound=None,
             ).out
 
         expected_out, expected_states = scan().cpu(), states.cpu()
@@ -1503,6 +1505,8 @@ def test_gdn_prefill_state_pages_survive_sleep_with_zero_ordinary_bytes():
         num_v_heads=2,
         qk_l2norm=True,
         state_checkpoints=False,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
         pytest.skip("requires a GDN prefill scan with indexed state")
     _run_with_cuda_memory_saver(_check_gdn_prefill_state_pages_on_cuda)

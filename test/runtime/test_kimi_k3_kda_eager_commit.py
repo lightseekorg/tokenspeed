@@ -105,6 +105,8 @@ class _Harness:
                     layer_ids=tuple(sorted(self.pool.state_group_by_layer)),
                     tp_size=1,
                     history_capacity=history_capacity,
+                    num_householder=1,
+                    decay_lower_bound=None,
                 ),
             )
         config = AttnConfig(

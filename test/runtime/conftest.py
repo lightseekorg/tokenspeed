@@ -81,6 +81,8 @@ def kimi_recipe(
         layer_ids=tuple(text_config.linear_layer_ids),
         tp_size=tp_size,
         history_capacity=kda_history_capacity,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     mla = MLAConfig(
         backend_name="mla",

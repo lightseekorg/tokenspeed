@@ -100,13 +100,15 @@ class GdnAttnBackend(CapacityPrefillBackend):
     ) -> None:
         super().__init__(config, spec)
         linear_attn = config.component(LinearAttnConfig)
-        self._scan_geometry: dict[str, int | bool] = {
+        self._scan_geometry: dict[str, int | bool | float | None] = {
             "head_dim": linear_attn.head_k_dim,
             "value_head_dim": linear_attn.head_v_dim,
             "num_q_heads": linear_attn.num_k_heads // linear_attn.tp_size,
             "num_v_heads": linear_attn.num_v_heads // linear_attn.tp_size,
             # Both chunk-prefill kernels admit either norm setting, which the fold decides per call.
             "qk_l2norm": True,
+            "num_householder": linear_attn.num_householder,
+            "decay_lower_bound": linear_attn.decay_lower_bound,
         }
         # A captured scan of a server writing in-forward checkpoints stores
         # them, so the kernel that does must read its bounds on device too.
@@ -188,6 +190,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         decode_traits = {
             "head_dim": self._head_k_dim,
             "value_head_dim": self._head_v_dim,
+            "num_householder": self._num_householder,
+            "decay_lower_bound": self._decay_lower_bound is not None,
             "strided_state": not ssm_state.is_contiguous(),
         }
         verify_traits = {
@@ -236,6 +240,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._verify_fuses_output_norm = gdn_verify_fuses_output_norm(
             self.dtype, state_dtype=ssm_dtype, traits=verify_traits, solution=None
         )
+
+    def _prefill_supports_strided_qkv(self) -> bool:
+        # GDP prefill reads strided views from the packed causal_conv1d_fn
+        # output directly inside triton_gdn_chunk_prefill without a separate
+        # qkv_split launch.
+        return self._num_householder > 1
 
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable
@@ -292,7 +302,11 @@ class GdnAttnBackend(CapacityPrefillBackend):
         history_capacity = self._history_capacity
         assert history_capacity is not None
         if history_capacity < draft_token_num or not gdn_retained_replay_supported(
-            self.dtype, state_dtype=states[0][1].dtype, verify_width=draft_token_num
+            self.dtype,
+            state_dtype=states[0][1].dtype,
+            verify_width=draft_token_num,
+            num_householder=self._num_householder,
+            decay_lower_bound=self._decay_lower_bound,
         ):
             raise ValueError(
                 "unsupported GDN retained history capacity, verify width or dtype"
@@ -314,7 +328,11 @@ class GdnAttnBackend(CapacityPrefillBackend):
     def _allocate_pending_state(self, draft_token_num: int) -> None:
         replay = self._gdn_replay
         if draft_token_num != 4 or not gdn_pending_replay_supported(
-            self.dtype, geometry=replay.geometry, state_dtype=replay.state_dtype
+            self.dtype,
+            geometry=replay.geometry,
+            state_dtype=replay.state_dtype,
+            num_householder=self._num_householder,
+            decay_lower_bound=self._decay_lower_bound,
         ):
             return
         from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (

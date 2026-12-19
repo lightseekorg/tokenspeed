@@ -385,7 +385,9 @@ def test_replay_verifies_and_commits_the_accepted_path(
     before = case.state.clone()
     output, selected = recorded_forward(case, tmp_path / "verify.json")
     expected = (
-        "cute_dsl_gdn_decode_mtp" if value_head_dim == 128 else "triton_gdn_decode_mtp"
+        "cute_dsl_gdn_decode_mtp"
+        if value_head_dim in (64, 128)
+        else "triton_gdn_decode_mtp"
     )
     assert selected == expected
     assert case.backend._verify_packed_qkv_views
@@ -444,9 +446,24 @@ def test_verify_falls_back_for_unsupported_or_state_writing_calls(
         and state_dtype == torch.bfloat16
     ):
         expected = "triton_gdn_decode_mtp_chain"
+    if (
+        replay
+        and not tree
+        and head_dim == 128
+        and value_head_dim == 64
+        and tokens <= 16
+        and KernelRegistry.get().get_by_name("cute_dsl_gdn_decode_mtp") is not None
+    ):
+        # The CuTe DSL WY kernel also takes V=64 output-only chains.
+        expected = "cute_dsl_gdn_decode_mtp"
     assert selected == expected
     assert case.backend._verify_packed_qkv_views == (
-        selected in {"triton_gdn_decode_mtp", "triton_gdn_decode_mtp_chain"}
+        selected
+        in {
+            "triton_gdn_decode_mtp",
+            "triton_gdn_decode_mtp_chain",
+            "cute_dsl_gdn_decode_mtp",
+        }
     )
     assert case.backend._verify_reads_committed_recurrent_state == (
         not replay and selected == "triton_gdn_decode_mtp"

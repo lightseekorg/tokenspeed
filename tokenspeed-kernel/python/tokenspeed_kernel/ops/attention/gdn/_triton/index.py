@@ -36,12 +36,12 @@ from tokenspeed_kernel.ops.attention.gdn._triton.utils import tensor_cache
 # set_*() call replaces it; the weak reference binds it to that exact tensor,
 # since a bare id() can be reused by a later allocation.
 _chunks_hint: (
-    tuple[weakref.ReferenceType[torch.Tensor], Callable[[int], int]] | None
+    tuple[weakref.ReferenceType[torch.Tensor], Callable[[int, int], int]] | None
 ) = None
 
 
 def _bind_chunks_hint(
-    cu_seqlens: torch.Tensor, total_chunks: Callable[[int], int]
+    cu_seqlens: torch.Tensor, total_chunks: Callable[[int, int], int]
 ) -> None:
     global _chunks_hint
     _chunks_hint = (weakref.ref(cu_seqlens), total_chunks)
@@ -53,7 +53,7 @@ def _hinted_total_chunks(cu_seqlens: torch.Tensor, chunk_size: int) -> int | Non
     hinted_cu_seqlens, total_chunks = _chunks_hint
     if hinted_cu_seqlens() is not cu_seqlens:
         return None
-    return total_chunks(chunk_size)
+    return total_chunks(chunk_size, 1)
 
 
 def set_total_chunks_hint(seq_lens_cpu, cu_seqlens: torch.Tensor) -> None:
@@ -61,7 +61,8 @@ def set_total_chunks_hint(seq_lens_cpu, cu_seqlens: torch.Tensor) -> None:
     so chunk indices for any chunk size are planned without a device read."""
     lens = np.array(seq_lens_cpu, dtype=np.int64)
     _bind_chunks_hint(
-        cu_seqlens, lambda chunk_size: int(np.sum(-(-lens // chunk_size)))
+        cu_seqlens,
+        lambda chunk_size, mult=1: int(np.sum(-(-(lens * mult) // chunk_size))),
     )
 
 
@@ -73,7 +74,25 @@ def set_total_chunks_hint_uniform(
     """Fast path for spec verify / draft-extend where every sequence has the
     same length (tokens_per_seq). Avoids allocating a per-seq numpy array."""
     _bind_chunks_hint(
-        cu_seqlens, lambda chunk_size: bs * (-(-tokens_per_seq // chunk_size))
+        cu_seqlens,
+        lambda chunk_size, mult=1: bs * (-(-(tokens_per_seq * mult) // chunk_size)),
+    )
+
+
+def propagate_total_chunks_hint(
+    src_cu_seqlens: torch.Tensor,
+    dst_cu_seqlens: torch.Tensor,
+    multiplier: int,
+) -> None:
+    """Propagate a host chunk-count hint from token offsets to scaled sub-step offsets."""
+    if _chunks_hint is None:
+        return
+    hinted_cu_seqlens, total_chunks = _chunks_hint
+    if hinted_cu_seqlens() is not src_cu_seqlens:
+        return
+    _bind_chunks_hint(
+        dst_cu_seqlens,
+        lambda chunk_size, mult=1: total_chunks(chunk_size, mult * multiplier),
     )
 
 

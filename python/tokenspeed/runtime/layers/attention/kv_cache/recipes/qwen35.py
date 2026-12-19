@@ -143,11 +143,16 @@ class QwenGDNRecipe(CacheRecipe):
                 gdn_retained_replay_supported,
             )
 
+            linear_attn = self.attn_config.component(LinearAttnConfig)
             state_dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[
                 self._state_shapes[3]
             ]
             if gdn_retained_replay_supported(
-                self.attn_config.dtype, state_dtype=state_dtype, verify_width=width
+                self.attn_config.dtype,
+                state_dtype=state_dtype,
+                verify_width=width,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
             ):
                 capacity = (
                     DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
@@ -455,7 +460,14 @@ class QwenGDNRecipe(CacheRecipe):
         """Whether this family's replay kernel runs here for ``dtype`` payloads."""
         from tokenspeed_kernel.ops.attention.gdn import gdn_replay_commit_supported
 
-        return bool(gdn_replay_commit_supported(dtype))
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        return bool(
+            gdn_replay_commit_supported(
+                dtype,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
+            )
+        )
 
     @override
     def workspace_bytes(self) -> int:
@@ -569,8 +581,13 @@ class QwenGDNRecipe(CacheRecipe):
                 capacity=self.attn_config.max_bs,
                 request_slot_count=request_slot_count,
             )
+            linear_attn = self.attn_config.component(LinearAttnConfig)
             if gdn_pending_replay_supported(
-                self.attn_config.dtype, geometry=geometry, state_dtype=dtype
+                self.attn_config.dtype,
+                geometry=geometry,
+                state_dtype=dtype,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
             ):
                 return 2 * payload + parameters + metadata
         return payload + parameters

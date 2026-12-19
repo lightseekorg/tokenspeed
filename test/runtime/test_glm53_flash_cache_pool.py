@@ -86,6 +86,8 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
         conv_kernel_size=text_config.linear_conv_kernel_dim,
         layer_ids=tuple(text_config.linear_layer_ids),
         tp_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     attn_config = AttnConfig(
         device="cuda",

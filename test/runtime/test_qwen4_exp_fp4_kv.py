@@ -108,6 +108,8 @@ def _fp4_recipe(
                 conv_kernel_size=4,
                 layer_ids=linear_layers,
                 tp_size=1,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
         )
     config = AttnConfig(
