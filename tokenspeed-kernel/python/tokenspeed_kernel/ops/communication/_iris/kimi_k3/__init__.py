@@ -33,10 +33,13 @@ if TYPE_CHECKING:
 
 
 # Decode rows served by the fused replicated paths: the Lamport two-shot
-# reduce and the gathered MoE tail. Above it, rows shard. 192 covers 48
-# requests' 4-token verify; the model's gather-tail and SiTU warp-decode
-# bounds and the comm's sharded-prefix floor follow it.
-K3_FUSED_DECODE_MAX_ROWS = 192
+# reduce and the gathered MoE tail. Above it, rows shard. 288 covers 57
+# requests' 5-token verify and matches the latent gather, SiTU warp-decode and
+# AttnRes bank limits. From the comm's sharded-prefix floor (200 rows), rows
+# that are a multiple of 8 still shard: there the sharded tail is as fast as
+# this path at 200 rows and faster at 240. Other rows have no sharded tail and
+# would fall back to the plain all-reduce.
+K3_FUSED_DECODE_MAX_ROWS = 288
 # Decode rows with a gathered column-parallel MoE up-projection; GEMV senders to 4 rows.
 _K3_GATHER_MAX_ROWS = K3_FUSED_DECODE_MAX_ROWS
 _K3_GATHER_GEMV_MAX_ROWS = 4
