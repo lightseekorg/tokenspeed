@@ -116,3 +116,15 @@ only for changed owners. Decode rows retain their committed lengths. Each
 upload owns its pinned source until the asynchronous copy completes.
 Engram reads the raw IDs for lookbacks and hashes. The same operation writes
 the bounded IDs used by the embedding to separate storage.
+
+## Decode handoff
+
+`prepare_decode_handoff` validates dense speculative proposal chains on CUDA in
+one Triton launch instead of a sequence of per-step elementwise ops. For each
+decode row it checks `spec_candidates_ready`, verifies every step's candidate
+against `draft_sample_ids` and its selected mass in `draft_probs` (using int64
+offsets for large proposal pools), consumes `draft_sample_ids` (`-2`), computes
+context-only bootstrap and invalid masks, optionally writes explicit anchor
+overrides and clears `spec_candidates_ready`, and clears stale verify masks.
+All runtime counts, strides, and boolean mode flags stay dynamic so a single
+compiled binary serves every batch shape and step count without recompilation.

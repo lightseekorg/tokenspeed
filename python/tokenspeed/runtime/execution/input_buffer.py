@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.metadata import (
     PrepTape,
     Reg,
     prefill_input_rows,
+    prepare_decode_handoff,
     stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
@@ -888,6 +889,27 @@ class InputBuffers:
         if self._pad_tape is not None:
             # Scrubbing from row 0 also clears the dummy extends' inputs.
             self._pad_tape.run({Reg.TOKENS: 0, Reg.BS: 0})
+        if device.type == "cuda":
+            prepare_decode_handoff(
+                slots=torch.zeros((1,), dtype=torch.int64, device=device),
+                spec_candidates_ready=torch.zeros(
+                    (1,), dtype=torch.bool, device=device
+                ),
+                stopped=torch.zeros((1,), dtype=torch.bool, device=device),
+                future_input_map=torch.zeros((1, 2), dtype=torch.int32, device=device),
+                draft_sample_ids=torch.full(
+                    (1, 1), -1, dtype=torch.int32, device=device
+                ),
+                draft_probs=torch.zeros((1, 2, 1), dtype=torch.float32, device=device),
+                vocab_size=1,
+                vocab_start=0,
+                ids=None,
+                context_only_prefill=True,
+                force_single_buf=torch.zeros((1,), dtype=torch.bool, device=device),
+                invalid_drafts_buf=torch.zeros((1,), dtype=torch.bool, device=device),
+                num_extends=0,
+                clear_masks=True,
+            )
 
     def _prepare_decode_handoff(
         self,
@@ -895,8 +917,23 @@ class InputBuffers:
         slots: torch.Tensor,
         decode_input_ids: list[int] | None,
         num_extends: int,
+        *,
+        clear_masks: bool,
     ) -> torch.Tensor | None:
-        """Apply explicit anchors and check recorded proposals before clamping IDs."""
+        """Apply explicit anchors and check proposals before clamping IDs.
+
+        Args:
+            runtime_states: Active speculative state pools for this rank.
+            slots: Decode request-pool indices for the current batch.
+            decode_input_ids: Optional host anchor overrides (``-1`` keeps the
+                recorded anchor when ``context_only_prefill`` is enabled).
+            num_extends: Number of leading extend rows before the decode slice.
+            clear_masks: Whether stale verify masks must be cleared before use.
+
+        Returns:
+            A boolean tensor marking invalid decode rows, or ``None`` when no
+            proposals are invalidated.
+        """
         count = slots.numel()
         chain = runtime_states.draft_sample_ids is not None
         rows = None
@@ -919,6 +956,9 @@ class InputBuffers:
                     if token != -1
                 ]
                 if not explicit:
+                    if clear_masks:
+                        self.force_single_token_verify_buf.zero_()
+                        self.invalid_drafts_buf.zero_()
                     return None
                 packed = torch.tensor(
                     explicit, dtype=torch.int32, device="cpu", pin_memory=True
@@ -930,8 +970,43 @@ class InputBuffers:
                     decode_input_ids, dtype=torch.int32, device="cpu", pin_memory=True
                 ).to(slots.device, non_blocking=True)
 
-        ready = runtime_states.spec_candidates_ready.index_select(0, slots)
         window = runtime_states.future_input_map
+        if (
+            chain
+            and rows is None
+            and slots.is_cuda
+            and slots.dtype == torch.int64
+            and slots.is_contiguous()
+            and window.shape[1] >= 2
+            and not runtime_states.point_proposals
+            and runtime_states.local_draft_mass is None
+            and runtime_states.draft_probs is not None
+            and runtime_states.future_parent_map is None
+            and runtime_states.future_draft_q is None
+        ):
+            assert runtime_states.draft_sample_ids is not None
+            return prepare_decode_handoff(
+                slots=slots,
+                spec_candidates_ready=runtime_states.spec_candidates_ready,
+                stopped=runtime_states.stopped,
+                future_input_map=window,
+                draft_sample_ids=runtime_states.draft_sample_ids,
+                draft_probs=runtime_states.draft_probs,
+                vocab_size=runtime_states.vocab_size,
+                vocab_start=runtime_states.draft_probs_vocab_start,
+                ids=ids,
+                context_only_prefill=runtime_states.context_only_prefill,
+                force_single_buf=self.force_single_token_verify_buf,
+                invalid_drafts_buf=self.invalid_drafts_buf,
+                num_extends=num_extends,
+                clear_masks=clear_masks,
+            )
+
+        if clear_masks:
+            self.force_single_token_verify_buf.zero_()
+            self.invalid_drafts_buf.zero_()
+
+        ready = runtime_states.spec_candidates_ready.index_select(0, slots)
         force_single = None
         invalid = None
         if chain:
@@ -1003,10 +1078,8 @@ class InputBuffers:
         target = self.input_ids_buf if raw_ids is None else raw_ids
         # A graph reads the whole padded bucket. Clear a preceding handoff's
         # masks once, even if the next batch is smaller or entirely local.
-        if self._verify_masks_dirty:
-            self.force_single_token_verify_buf.zero_()
-            self.invalid_drafts_buf.zero_()
-            self._verify_masks_dirty = False
+        clear_masks = self._verify_masks_dirty
+        self._verify_masks_dirty = False
         invalid = None
         if num_extends < batch_size and (
             decode_input_ids is not None or runtime_states.context_only_prefill
@@ -1017,7 +1090,11 @@ class InputBuffers:
                 req_pool_indices_device[num_extends:],
                 decode_input_ids,
                 num_extends,
+                clear_masks=clear_masks,
             )
+        elif clear_masks:
+            self.force_single_token_verify_buf.zero_()
+            self.invalid_drafts_buf.zero_()
 
         if num_extends > 0:
             prefill_token_count = sum(forward_op.input_lengths[:num_extends])
