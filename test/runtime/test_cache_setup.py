@@ -1974,6 +1974,7 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
         disaggregation_mode="null",
         mapping=SimpleNamespace(world_size=8, world_group=tuple(range(8))),
         gpu_memory_utilization=0.9,
+        gpu_memory_reserve_gib=0.0,
     )
     target = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"]),
@@ -2193,6 +2194,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
         enforce_eager=False,
         enable_memory_saver=False,
         gpu_memory_utilization=0.9,
+        gpu_memory_reserve_gib=0.0,
         device="cuda",
         # Budget each rank locally; collective reductions are tested separately.
         mapping=Mapping(rank=0, world_size=1),
@@ -2222,11 +2224,42 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     assert abs(budget - ((50 << 30) - pool)) < (1 << 20)
 
 
-def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> None:
+def test_cache_profile_preserves_positional_budget_without_extra_reserve(monkeypatch):
+    from tokenspeed.runtime.layers.attention import utils
+
+    monkeypatch.setattr(utils, "get_available_gpu_memory", lambda device, gpu_id: 60.0)
+    budget = utils.profile_available_cache_memory_bytes(
+        _mha_config(), 0, 1, 0.75, 100.0, 4 << 30, None
+    )
+    assert budget == 31 << 30
+
+
+@pytest.mark.parametrize("rank, reserve", [(0, 35.0), (1, 36.0)])
+def test_extra_reserve_must_leave_room_for_cache(monkeypatch, rank, reserve):
+    from tokenspeed.runtime.layers.attention import utils
+
+    monkeypatch.setattr(utils, "get_available_gpu_memory", lambda device, gpu_id: 60.0)
+    with pytest.raises(ValueError, match="--gpu-memory-reserve-gib"):
+        utils.profile_available_cache_memory_bytes(
+            attn_config=_mha_config(),
+            gpu_id=0,
+            rank=rank,
+            tp_size=1,
+            gpu_memory_utilization=0.75,
+            gpu_memory_reserve_gib=reserve,
+            total_gpu_memory=100.0,
+            post_profile_bytes=0,
+        )
+
+
+def test_each_rank_leaves_its_own_pool_out_before_the_minimum(
+    monkeypatch, caplog
+) -> None:
     import threading
 
     from tokenspeed.runtime.utils import common
 
+    caplog.set_level("INFO", logger="tokenspeed.runtime.layers.attention.utils")
     local = threading.local()
     registry = _fake_around_the_budget(monkeypatch, lambda: local.free)
     # One rank: just over 60 GiB free and a 4 GiB pool; its peer: 58 GiB free, no pool.
@@ -2243,6 +2276,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
         attention_backend=None,
         drafter_attention_backend=None,
         gpu_memory_utilization=0.75,
+        gpu_memory_reserve_gib=3.5,
         mapping=SimpleNamespace(world_size=len(ranks), world_group=None),
     )
     budgets = [None] * len(ranks)
@@ -2254,7 +2288,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
                 args,
                 SimpleNamespace(),
                 0,
-                0,
+                index,
                 100.0,
                 graph_reserve_bytes=0,
                 post_profile_bytes=pool,
@@ -2274,8 +2308,10 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
     for thread in threads:
         thread.join(timeout=30)
     # 100 GiB at startup at 0.75 utilization leaves 25 GiB of headroom.
-    exact = (56 << 30) + 4095 - (25 << 30)
+    # A further 3.5 GiB per GPU leaves room for a colocated process.
+    exact = (56 << 30) + 4095 - (25 << 30) - (7 << 29)
     assert budgets == [exact, exact]
+    assert sum("GPU memory budget:" in message for message in caplog.messages) == 1
 
 
 @pytest.mark.parametrize("slots, slot_mb", [(2, 1), (0, 1), (-1, 1), (2, 0), (2, -1)])
