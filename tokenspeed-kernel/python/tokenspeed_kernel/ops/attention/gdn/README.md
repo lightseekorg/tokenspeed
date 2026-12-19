@@ -148,6 +148,16 @@ accumulator. A CTA barrier protects buffer reuse, and each transfer has its
 own completion phase. TMA row padding rereads eight keys in the first stage
 and zero-fills beyond the final stage; other tiers stage all 128 keys at once.
 
+FP32 four-token windows on Blackwell avoid the full-K V128 tile, whose 66 KB
+checkpoint leaves two CTAs per SM and the kernel latency-bound. They use V64
+from 256 request/head pairs, and from 2048 pairs with TMA state a V128 tile
+streaming four K32 chunks, which keeps CTAs in flight without repeating
+per-head work. On B200 with 16/48 and 4/12 key/value heads per rank
+(Qwen3.8-27B, Qwen3.8 Flash Next at TP4) this verifies 1.15–1.26× faster
+from 384 pairs, with bitwise identical outputs. Hopper keeps the full tile:
+on H100 it already runs near HBM bandwidth, and narrower tiles measured up
+to 2.6% slower from 1536 pairs.
+
 Warmup compiles all four combinations of Q/K/V and checkpoint transport.
 Graph capture can therefore refresh to a different supported alignment or
 stride without compiling inside capture. Descriptor extents and strides stay

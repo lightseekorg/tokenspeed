@@ -370,6 +370,106 @@ def test_wy_t16_warmup_covers_wide_state_tiles(state_dtype):
             )
 
 
+@pytest.mark.parametrize(
+    "batch,narrow,hopper",
+    # 48 value heads: 48, 384 and 2064 request/head pairs.
+    [
+        (1, (64, 1, 16, 128, 1), (64, 1, 16, 128, 1)),
+        (8, (64, 1, 16, 128, 1), (128, 1, 16, 128, 1)),
+        (43, (128, 1, 16, 32, 1), (128, 1, 16, 128, 1)),
+    ],
+)
+def test_wy_float32_four_token_config_follows_architecture(batch, narrow, hopper):
+    def config(state_dtype, token_bound, narrow_fp32_t4, *, use_tma_state=True):
+        return wy.gdn_wy_launch_config(
+            batch,
+            48,
+            token_bound,
+            state_dtype,
+            148,
+            True,
+            narrow_fp32_t4,
+            use_tma_qkv=True,
+            use_tma_state=use_tma_state,
+        )
+
+    assert config(torch.float32, 4, True) == narrow
+    assert config(torch.float32, 4, False) == hopper
+    # K32 streaming needs TMA state; without it the narrow tile reads all keys.
+    assert config(torch.float32, 4, True, use_tma_state=False)[0::3] == (64, 128)
+    for state_dtype, token_bound in (
+        (torch.bfloat16, 4),
+        (torch.float32, 8),
+        (torch.float32, 16),
+    ):
+        assert config(state_dtype, token_bound, True) == config(
+            state_dtype, token_bound, False
+        )
+
+
+@pytest.mark.parametrize("batch", [8, 43])
+def test_wy_float32_four_token_tiers(batch):
+    # 384 and 2064 request/head pairs: on Blackwell V64 K128, then V128 K32.
+    case = make_case(
+        batch=batch,
+        tokens=4,
+        dtype=torch.bfloat16,
+        state_dtype=torch.float32,
+        tree=False,
+        strided=False,
+        heads=16,
+        vheads=48,
+    )
+    state_before = case["initial_state"].clone()
+    actual = run_wy(**case)
+    torch.testing.assert_close(actual.double(), reference(case), atol=1e-4, rtol=2**-7)
+    assert torch.equal(case["initial_state"], state_before)
+
+
+def test_wy_float32_four_token_warmup_covers_tiers():
+    from utils import assert_no_cute_compile
+
+    heads, vheads = 4, 12
+
+    def inputs(batch):
+        return make_case(
+            batch=batch,
+            tokens=4,
+            dtype=torch.bfloat16,
+            state_dtype=torch.float32,
+            tree=False,
+            strided=False,
+            heads=heads,
+            vheads=vheads,
+        )
+
+    # Start cold so the graphs below capture only if warmup compiled their tiers.
+    wy._COMPILED.clear()
+    with kernel_warmup(enabled=True):
+        run_wy(**inputs(1))
+    with assert_no_cute_compile():
+        # 12, 264 and 2052 request/head pairs; the last also without TMA state.
+        for batch, unaligned_state in (
+            (1, False),
+            (22, False),
+            (171, False),
+            (171, True),
+        ):
+            case = inputs(batch)
+            if unaligned_state:
+                pool = case["initial_state"]
+                shifted = pool.new_empty((pool.numel() + 1,))[1:].view_as(pool)
+                shifted.copy_(pool)
+                case["initial_state"] = shifted
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = run_wy(**case)
+            graph.replay()
+            torch.testing.assert_close(
+                output.double(), reference(case), atol=1e-4, rtol=2**-7
+            )
+
+
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("batch,heads,vheads,offset", [(9, 2, 6, 1), (12, 8, 24, 0)])
 def test_wy_graph_with_unaligned_state_rows(state_dtype, batch, heads, vheads, offset):
