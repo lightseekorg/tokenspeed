@@ -405,6 +405,16 @@ class DeepseekV41DSpark(BaseDrafter):
                     )
         super().configure_decode_graph_scope(local=local)
 
+    def supports_point_proposals(self) -> bool:
+        # The Markov argmax is a deterministic target-vocabulary ID.
+        return True
+
+    def _clamp_output_ids(self, tokens: torch.Tensor) -> None:
+        # Clamping point proposals before publication would hide invalid draw IDs.
+        if self.runtime_states is not None and self.runtime_states.point_proposals:
+            tokens = tokens[:, :1]
+        tokens.clamp_(0, int(self.vocab_size) - 1)
+
     def bind_sampling_backend(self, sampling_backend) -> None:
         if self.runtime_states is None or self.runtime_states.draft_probs is None:
             return
@@ -1797,8 +1807,8 @@ class DeepseekV41DSpark(BaseDrafter):
             pool,
         )
         self._draft_decode_rows(base_ctx, start_pos, next_tokens)
-        next_tokens[:num_prefill_outputs].clamp_(0, int(self.vocab_size) - 1)
-        next_tokens[num_extends:].clamp_(0, int(self.vocab_size) - 1)
+        self._clamp_output_ids(next_tokens[:num_prefill_outputs])
+        self._clamp_output_ids(next_tokens[num_extends:])
         return next_tokens
 
     @torch.inference_mode()

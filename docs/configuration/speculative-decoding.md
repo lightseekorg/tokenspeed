@@ -178,11 +178,12 @@ request records a point mass. When both the target and the draft are point
 masses, rejection sampling reduces to matching their deterministic picks.
 The greedy backend uses this specialization after proposal validation.
 
-For Eagle and MTP chains on the `greedy` backend, each request slot stores
-one int32 token ID per proposal step. This identifies the entire point mass
-and lets the draft head keep its fused argmax where available. Prefill still
-exports full FP32 one-hot rows across PD. Decode checks that each row has
-unit mass only at the transmitted candidate before publishing its window.
+For Eagle, MTP and DeepSeek V4.1 DSpark chains on the `greedy` backend,
+each request slot stores one int32 token ID per proposal step. This
+identifies the entire point mass and lets the draft head keep its fused
+argmax where available. When Prefill sends proposals across PD, it still
+exports full FP32 one-hot rows. Decode checks that each row has unit mass
+only at the transmitted candidate before publishing its window.
 Greedy requests on a mixed sampling backend retain that backend's q storage.
 
 | Backend | Verification scope |
