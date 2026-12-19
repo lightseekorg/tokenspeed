@@ -290,27 +290,45 @@ class TrtllmAllReduceBackend(CommBackend):
         if not isinstance(tensor, torch.Tensor):
             return super().all_reduce(tensor, group, op=op)
 
+        result = self.try_all_reduce(tensor, group, op=op)
+        if result is not None:
+            return result
+        return self._fallback.all_reduce(tensor, group, op=op)
+
+    def try_all_reduce(
+        self,
+        tensor: torch.Tensor,
+        group: Group,
+        op: torch.distributed.ReduceOp | None,
+    ) -> torch.Tensor | None:
+        """Sums ``tensor`` on the group's armed workspace when eligible.
+
+        Args:
+            tensor: Input tensor to reduce.
+            group: Communication group tuple of global ranks.
+            op: Reduction operator, or ``None`` for ``ReduceOp.SUM``.
+
+        Returns:
+            The reduced tensor, or ``None`` when no armed workspace strategy
+            serves the reduction (for example, an unarmed group, non-``SUM``
+            operations, unsupported tensors or shapes, or oversized payloads),
+            leaving the fallback to the caller.
+        """
         if op is None:
             op = torch.distributed.ReduceOp.SUM
-
         res = self._resources.get(group)
+        if res is None or op != torch.distributed.ReduceOp.SUM:
+            return None
+        from tokenspeed_kernel.ops.communication.trtllm import (
+            trtllm_workspace_allreduce,
+        )
 
-        if res is not None and op == torch.distributed.ReduceOp.SUM:
-            from tokenspeed_kernel.ops.communication.trtllm import (
-                trtllm_workspace_allreduce,
+        result = trtllm_workspace_allreduce(tensor, res["device_group"], fp32_acc=False)
+        if result is None and self._splits_in_two(tensor, res):
+            result = self._chunked_workspace_allreduce(
+                tensor, res, chunks=2, fp32_acc=False
             )
-
-            result = trtllm_workspace_allreduce(
-                tensor, res["device_group"], fp32_acc=False
-            )
-            if result is None and self._splits_in_two(tensor, res):
-                result = self._chunked_workspace_allreduce(
-                    tensor, res, chunks=2, fp32_acc=False
-                )
-            if result is not None:
-                return result
-
-        return self._fallback.all_reduce(tensor, group, op=op)
+        return result
 
     @staticmethod
     def _workspace_rows(res: dict) -> int:
