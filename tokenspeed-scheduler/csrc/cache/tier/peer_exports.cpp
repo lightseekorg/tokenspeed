@@ -75,31 +75,22 @@ PromptPrefix PromptUpTo(const cache::PeerLookup& lookup, std::int32_t num_tokens
                   std::span{lookup.tokens}.first(static_cast<std::size_t>(num_tokens)), num_tokens);
 }
 
-// What a holder lists for `prompt`: its Device and Host hit, or, when
-// `include_disk` is set and its Disk tier extends that, the Disk-extended
-// listing, whose Disk pages the holder pushes (docs/rfcs/0006-disk-tier.md).
-PrefixProber::PrefixListing ListPeerPrefix(const CacheCoordinator& coordinator, const PromptPrefix& prompt,
-                                           bool include_disk) {
-    PrefixProber::PrefixListing listing =
-        coordinator.Prober().ListPrefix(coordinator.Prober().ProbePromptPrefix(prompt));
-    if (include_disk && coordinator.Disk().HasPool()) {
-        PrefixProber::PrefixListing with_disk =
-            coordinator.Storage().ListWithDisk(prompt, coordinator.Disk().PrefixHits(prompt));
-        if (with_disk.num_tokens > listing.num_tokens) return with_disk;
-    }
-    return listing;
-}
-
 // The listing's blocks, held and refreshed (CacheCoordinator::ExportPrefix).
 CacheCoordinator::PrefixExport ExportPeerPrefix(CacheCoordinator& coordinator, const PromptPrefix& prompt) {
+    PrefixProbe probe = coordinator.Prober().ProbePromptPrefix(prompt);
     if (coordinator.Disk().HasPool()) {
-        const PrefixProber::PrefixListing listing = ListPeerPrefix(coordinator, prompt, /*include_disk=*/true);
-        if (std::ranges::any_of(listing.pages,
+        const std::int32_t local_tokens = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
+        PromptPrefix with_keys = prompt;
+        with_keys.prepared_keys = probe.group_keys;
+        const PrefixProber::PrefixListing with_disk =
+            coordinator.Storage().ListWithDisk(with_keys, coordinator.Disk().PrefixHits(with_keys));
+        if (with_disk.num_tokens > local_tokens &&
+            std::ranges::any_of(with_disk.pages,
                                 [](const PrefixProber::ListedPage& page) { return page.tier == CacheTier::kDisk; })) {
-            return coordinator.ExportListing(listing);
+            return coordinator.ExportListing(with_disk);
         }
     }
-    return coordinator.ExportPrefix(coordinator.Prober().ProbePromptPrefix(prompt));
+    return coordinator.ExportPrefix(std::move(probe));
 }
 
 std::vector<PeerPage> Pages(const PrefixProber::PrefixListing& listing) {
@@ -115,6 +106,36 @@ std::vector<PeerPage> Pages(const PrefixProber::PrefixListing& listing) {
     return pages;
 }
 
+std::vector<PeerPage> Pages(const PrefixProber::ResolvedListing& listing) {
+    std::vector<PeerPage> pages;
+    pages.reserve(listing.pages.size());
+    for (const PrefixProber::ResolvedPage& page : listing.pages) {
+        pages.push_back(PeerPage{.group_id = page.group_id,
+                                 .slot = page.slot,
+                                 .tier = page.tier,
+                                 .block_id = page.block_id,
+                                 .slot_gen = page.slot_gen});
+    }
+    return pages;
+}
+
+std::pair<std::int32_t, std::vector<PeerPage>> ListPeerPages(const CacheCoordinator& coordinator,
+                                                             const PromptPrefix& prompt, bool include_disk) {
+    const PrefixProbe probe = coordinator.Prober().ProbePromptPrefix(prompt);
+    const std::int32_t local_tokens = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
+    if (include_disk && coordinator.Disk().HasPool()) {
+        PromptPrefix with_keys = prompt;
+        with_keys.prepared_keys = probe.group_keys;
+        PrefixProber::PrefixListing with_disk =
+            coordinator.Storage().ListWithDisk(with_keys, coordinator.Disk().PrefixHits(with_keys));
+        if (with_disk.num_tokens > local_tokens) {
+            return {with_disk.num_tokens, Pages(with_disk)};
+        }
+    }
+    const PrefixProber::ResolvedListing resolved = coordinator.Prober().ListResolvedPages(probe);
+    return {resolved.num_tokens, Pages(resolved)};
+}
+
 }  // namespace
 
 PeerAnswer PeerExports::AnswerLookup(const CacheCoordinator& coordinator, const cache::PeerLookup& lookup,
@@ -125,10 +146,10 @@ PeerAnswer PeerExports::AnswerLookup(const CacheCoordinator& coordinator, const 
                      lookup.lease.id);
         return answer;
     }
-    const PrefixProber::PrefixListing listing =
-        ListPeerPrefix(coordinator, Prompt(lookup.prefix_hashes, lookup.tokens, lookup.max_tokens), include_disk);
-    answer.num_tokens = listing.num_tokens;
-    answer.pages = Pages(listing);
+    auto [num_tokens, pages] =
+        ListPeerPages(coordinator, Prompt(lookup.prefix_hashes, lookup.tokens, lookup.max_tokens), include_disk);
+    answer.num_tokens = num_tokens;
+    answer.pages = std::move(pages);
     return answer;
 }
 
@@ -137,9 +158,9 @@ bool PeerExports::Matches(const CacheCoordinator& coordinator, const cache::Peer
     if (!WellFormed(lookup, coordinator.PrefixGranularity()) || num_tokens <= 0 || num_tokens > lookup.max_tokens) {
         return false;
     }
-    const PrefixProber::PrefixListing listing = ListPeerPrefix(
+    const auto [matched_tokens, matched_pages] = ListPeerPages(
         coordinator, PromptUpTo(lookup, num_tokens, coordinator.PrefixGranularity()), /*include_disk=*/true);
-    return listing.num_tokens == num_tokens && std::ranges::equal(Pages(listing), pages);
+    return matched_tokens == num_tokens && std::ranges::equal(matched_pages, pages);
 }
 
 bool PeerExports::CanAcceptLookup(const PeerLeaseId& lease, std::size_t pending_new_leases) const {

@@ -114,6 +114,40 @@ public:
         }
     }
 
+    // Publishes `num_tokens` (whole pages) onto the Device tier across every
+    // group (Full, SlidingWindow, State).
+    void WarmDevice(const QueryPrompt& prompt, std::int32_t num_tokens) {
+        const std::size_t n = coordinator.Store().Groups().size();
+        std::vector<BlockTable> tables(n);
+        std::vector<GroupDemand> demands;
+        demands.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (coordinator.Store().GroupIsState(i)) {
+                demands.push_back(GroupDemand{.table = &tables[i], .extent = StateStep{StateStep::Kind::kRotate}});
+            } else {
+                demands.push_back(GroupDemand{.table = &tables[i], .extent = DenseGrowth{num_tokens}});
+            }
+        }
+        const std::optional<AdmissionResult> admitted =
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                              /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
+                              /*cache_group_id=*/{});
+        ASSERT_TRUE(admitted);
+        const auto prefix = prompt.Prefix(num_tokens, /*with_tail=*/false);
+        const auto page_count = static_cast<std::size_t>(num_tokens / coordinator.Store().PrefixGranularity());
+        coordinator.CacheCompletedBlocks(
+            tables,
+            RequestProgress{
+                .completed_pages = CompletedPages{.tokens = prefix.tokens.first(static_cast<std::size_t>(num_tokens)),
+                                                  .prefix_hashes = prefix.prefix_hashes.first(page_count),
+                                                  .first_new_prefix_page = 0,
+                                                  .publish_state = true,
+                                                  .boundary_kind = CacheBoundaryKind::kEndpoint},
+                .num_computed_tokens = num_tokens},
+            admitted->access_epoch);
+        coordinator.Free(tables);
+    }
+
     std::vector<CacheKey> Restore(const PromptPrefix& prefix, std::span<const CacheKey> hits) {
         const StorageLease read = storage.StartRead(prefix, hits);
         EXPECT_TRUE(read);
@@ -995,6 +1029,218 @@ INSTANTIATE_TEST_SUITE_P(FullStateAndWindow, StorageWarmLifetimeTest,
                                             ::testing::Values(WarmReadStage::kRunning, WarmReadStage::kReady,
                                                               WarmReadStage::kDetached, WarmReadStage::kQuarantined,
                                                               WarmReadStage::kDetachBeforeQuarantine)));
+
+TEST(StorageQueryTest, ReserveExactRemotePrefixMatchesReserveExactStoragePrefix) {
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+        {.attn_kind = AttnKind::kSlidingWindow,
+         .sliding_window = 4,
+         .sink_tokens = 2,
+         .cache_blocks_per_lcm_block = 2,
+         .block_granularity = 2},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .checkpoint_granularity = 2},
+    };
+    const std::vector<std::int64_t> block_bytes(specs.size(), 1);
+    const std::vector<std::int64_t> zero(1, 0);
+
+    // Full page boundary, tail boundary, SWA slide-out (> window), and partial
+    // Device + Host split (split_tokens != device_kv_tokens).
+    for (const std::int32_t device_warm_tokens : {0, 4}) {
+        for (const std::int32_t target_tokens : {12, 14, 16, 18}) {
+            const bool with_tail = (target_tokens % 4) != 0;
+            QueryCache cache_old(4, specs, 64);
+            QueryCache cache_new(4, specs, 64);
+            const QueryPrompt prompt(18, 4);
+            if (device_warm_tokens > 0) {
+                cache_old.WarmDevice(prompt, device_warm_tokens);
+                cache_new.WarmDevice(prompt, device_warm_tokens);
+            }
+            const auto warm_prefix = prompt.Prefix(8, false);
+            const auto warm_keys = cache_old.coordinator.Storage().SharedPrefixKeys(warm_prefix, 256).keys;
+            cache_old.Warm(warm_keys);
+            cache_new.Warm(warm_keys);
+
+            auto prefix_old = prompt.Prefix(target_tokens, with_tail);
+            prefix_old.prepared_keys = cache_old.coordinator.Prober().PreparePrefixKeys(prefix_old.prefix_hashes);
+            auto prefix_new = prompt.Prefix(target_tokens, with_tail);
+            prefix_new.prepared_keys = cache_new.coordinator.Prober().PreparePrefixKeys(prefix_new.prefix_hashes);
+
+            const auto boundary = cache_old.coordinator.Storage().SharedPrefixKeys(prefix_old, 256);
+            ASSERT_EQ(boundary.max_tokens, target_tokens);
+
+            HostLandingBudget budget_old{1024, block_bytes, zero, zero, zero};
+            HostLandingBudget budget_new{1024, block_bytes, zero, zero, zero};
+            const auto res_old =
+                cache_old.coordinator.Storage().ReserveExactStoragePrefix(prefix_old, boundary.keys, budget_old);
+            const auto res_new = cache_new.coordinator.Storage().ReserveExactRemotePrefix(prefix_new, budget_new);
+            EXPECT_EQ(res_new.num_tokens, res_old.num_tokens);
+            EXPECT_EQ(res_new.num_tokens, target_tokens);
+            EXPECT_EQ(res_new.keys, res_old.keys);
+            EXPECT_EQ(res_new.logical_blocks, res_old.logical_blocks);
+            EXPECT_EQ(res_new.blocks.size(), res_old.blocks.size());
+            EXPECT_EQ(res_new.tail.has_value(), res_old.tail.has_value());
+            EXPECT_EQ(budget_new.destinations, budget_old.destinations);
+            EXPECT_EQ(budget_new.requested, budget_old.requested);
+            EXPECT_EQ(budget_new.retry, budget_old.retry);
+        }
+    }
+
+    // Multiple State groups (one unrestricted, one restricted to checkpoint
+    // granularity 4): 12 tokens satisfies both and matches
+    // ReserveExactStoragePrefix, while 14 tokens violates
+    // checkpoint_granularity=4 and is rejected by both.
+    {
+        const std::vector<CacheGroupSpec> multi_state_specs{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+            {.attn_kind = AttnKind::kSlidingWindow,
+             .sliding_window = 4,
+             .sink_tokens = 2,
+             .cache_blocks_per_lcm_block = 2,
+             .block_granularity = 2},
+            {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1},
+            {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .checkpoint_granularity = 4},
+        };
+        const std::vector<std::int64_t> ms_block_bytes(multi_state_specs.size(), 1);
+        QueryCache cache_old(4, multi_state_specs, 64);
+        QueryCache cache_new(4, multi_state_specs, 64);
+        const QueryPrompt ms_prompt(16, 4);
+        cache_old.WarmDevice(ms_prompt, 4);
+        cache_new.WarmDevice(ms_prompt, 4);
+        const auto ms_prefix = ms_prompt.Prefix(12, false);
+        const auto ms_boundary = cache_old.coordinator.Storage().SharedPrefixKeys(ms_prefix, 256);
+        ASSERT_EQ(ms_boundary.max_tokens, 12);
+        HostLandingBudget b_old{1024, ms_block_bytes, zero, zero, zero};
+        HostLandingBudget b_new{1024, ms_block_bytes, zero, zero, zero};
+        const auto r_old =
+            cache_old.coordinator.Storage().ReserveExactStoragePrefix(ms_prefix, ms_boundary.keys, b_old);
+        const auto r_new = cache_new.coordinator.Storage().ReserveExactRemotePrefix(ms_prefix, b_new);
+        EXPECT_EQ(r_new.num_tokens, r_old.num_tokens);
+        EXPECT_EQ(r_new.num_tokens, 12);
+        EXPECT_EQ(r_new.keys, r_old.keys);
+        EXPECT_EQ(r_new.logical_blocks, r_old.logical_blocks);
+        EXPECT_EQ(b_new.requested, b_old.requested);
+
+        HostLandingBudget b_reject{1024, ms_block_bytes, zero, zero, zero};
+        const auto r_reject =
+            cache_new.coordinator.Storage().ReserveExactRemotePrefix(ms_prompt.Prefix(14, true), b_reject);
+        EXPECT_EQ(r_reject.num_tokens, 0);
+        EXPECT_TRUE(r_reject.keys.empty());
+    }
+
+    // Illegal boundary (odd token count violates State checkpoint_granularity=2) must return empty.
+    QueryCache cache_illegal(4, specs, 64);
+    const QueryPrompt prompt(14, 4);
+    HostLandingBudget budget_illegal{1024, block_bytes, zero, zero, zero};
+    const auto res_illegal =
+        cache_illegal.coordinator.Storage().ReserveExactRemotePrefix(prompt.Prefix(11, true), budget_illegal);
+    EXPECT_EQ(res_illegal.num_tokens, 0);
+    EXPECT_TRUE(res_illegal.keys.empty());
+    EXPECT_FALSE(budget_illegal.retry);
+
+    // Budget retry when held + requested exceeds limit (but fits within limit alone).
+    QueryCache cache_retry(4, specs, 64);
+    const auto prefix_retry = prompt.Prefix(12, false);
+    const auto boundary_retry = cache_retry.coordinator.Storage().SharedPrefixKeys(prefix_retry, 256);
+    const std::int64_t limit = static_cast<std::int64_t>(boundary_retry.keys.size());
+    HostLandingBudget budget_retry{limit, block_bytes, {1}, zero, zero};
+    const auto res_retry = cache_retry.coordinator.Storage().ReserveExactRemotePrefix(prefix_retry, budget_retry);
+    EXPECT_EQ(res_retry.num_tokens, 0);
+    EXPECT_TRUE(res_retry.keys.empty());
+    EXPECT_TRUE(budget_retry.retry);
+}
+
+TEST(StorageQueryTest, SharedPrefixKeysIgnoresShortPreparedKeysSafely) {
+    QueryCache cache(4, FullAndStates(4, 4, 1), 64);
+    const QueryPrompt prompt(12, 4);
+    auto prefix = prompt.Prefix(12, false);
+    // Supply prepared_keys covering only 1 page while prefix spans 3 pages.
+    prefix.prepared_keys = cache.coordinator.Prober().PreparePrefixKeys(prefix.prefix_hashes.first(1));
+    const auto with_short = cache.coordinator.Storage().SharedPrefixKeys(prefix, 256);
+    prefix.prepared_keys.reset();
+    const auto reference = cache.coordinator.Storage().SharedPrefixKeys(prefix, 256);
+    EXPECT_EQ(with_short.max_tokens, reference.max_tokens);
+    EXPECT_EQ(with_short.keys, reference.keys);
+}
+
+TEST(StorageQueryTest, ListResolvedPagesMatchesListPrefixForHybridHostHit) {
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+        {.attn_kind = AttnKind::kSlidingWindow,
+         .sliding_window = 4,
+         .sink_tokens = 2,
+         .cache_blocks_per_lcm_block = 2,
+         .block_granularity = 2},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .checkpoint_granularity = 2},
+    };
+    QueryCache cache(4, specs, 64);
+    const QueryPrompt prompt(14, 4);
+    // Warm page 0 (4 tokens) on Device and the full 14-token prefix on Host so
+    // the probe exercises BOTH device_hits.locations AND host_hits.locations
+    // with non-zero floor_pages = device.full_page_tokens / granularity > 0.
+    cache.WarmDevice(prompt, 4);
+    const auto prefix = prompt.Prefix(14, true);
+    const auto keys = cache.coordinator.Storage().SharedPrefixKeys(prefix, 256).keys;
+    cache.Warm(keys);
+
+    const PrefixProbe probe = cache.coordinator.Prober().ProbePromptPrefix(prefix);
+    ASSERT_EQ(probe.device.full_page_tokens, 4);
+    ASSERT_EQ(probe.device.per_group[0].location_pool, &cache.device);
+    ASSERT_EQ(probe.host.per_group[0].location_pool, &cache.host);
+    const PrefixProber::PrefixListing full = cache.coordinator.Prober().ListPrefix(probe);
+    const PrefixProber::ResolvedListing fast = cache.coordinator.Prober().ListResolvedPages(probe);
+    // Also force the live-index MatchedLocations fallback path by clearing
+    // cached location hints so both branches of ForEachPrefixPage are
+    // differentially validated against each other.
+    PrefixProbe probe_no_hints = probe;
+    auto clear_tier_hints = [](PrefixProbe::Tier& tier) {
+        for (auto& g : tier.per_group) {
+            g.locations.clear();
+            g.location_pool = nullptr;
+        }
+        if (tier.tail) {
+            for (auto& g : tier.tail->per_group) {
+                g.locations.clear();
+                g.location_pool = nullptr;
+            }
+        }
+    };
+    clear_tier_hints(probe_no_hints.device);
+    clear_tier_hints(probe_no_hints.host);
+    const PrefixProber::PrefixListing fallback = cache.coordinator.Prober().ListPrefix(probe_no_hints);
+    ASSERT_EQ(fast.num_tokens, full.num_tokens);
+    ASSERT_EQ(fallback.num_tokens, full.num_tokens);
+    ASSERT_EQ(fast.num_tokens, 14);
+    ASSERT_EQ(fast.pages.size(), full.pages.size());
+    ASSERT_EQ(fallback.pages.size(), full.pages.size());
+    for (std::size_t i = 0; i < full.pages.size(); ++i) {
+        EXPECT_EQ(fast.pages[i].group_id, full.pages[i].key.group_id);
+        EXPECT_EQ(fast.pages[i].slot, full.pages[i].slot);
+        EXPECT_EQ(fast.pages[i].tier, full.pages[i].tier);
+        EXPECT_EQ(fast.pages[i].block_id, full.pages[i].block_id);
+        EXPECT_EQ(fast.pages[i].slot_gen, full.pages[i].slot_gen);
+        EXPECT_EQ(fallback.pages[i].key, full.pages[i].key);
+        EXPECT_EQ(fallback.pages[i].slot, full.pages[i].slot);
+        EXPECT_EQ(fallback.pages[i].tier, full.pages[i].tier);
+        EXPECT_EQ(fallback.pages[i].block_id, full.pages[i].block_id);
+        EXPECT_EQ(fallback.pages[i].slot_gen, full.pages[i].slot_gen);
+    }
+
+    // Differentially validate ExportPrefix key_for against live PrefixCacheIndex
+    // and ListPrefix across the same Device + Host + tail split.
+    const CacheCoordinator::PrefixExport exported = cache.coordinator.ExportPrefix(PrefixProbe{probe});
+    ASSERT_EQ(exported.num_tokens, full.num_tokens);
+    ASSERT_EQ(exported.blocks.size(), full.pages.size());
+    for (std::size_t i = 0; i < exported.blocks.size(); ++i) {
+        const auto& blk = exported.blocks[i];
+        const BlockPool& pool = blk.tier == CacheTier::kDevice ? cache.device : cache.host;
+        const auto live_key = cache.coordinator.Store().Groups()[blk.key.group_id].Index().KeyOf(pool, blk.block);
+        EXPECT_EQ(live_key, blk.key);
+        EXPECT_EQ(blk.key, full.pages[i].key);
+        EXPECT_EQ(blk.slot, full.pages[i].slot);
+        EXPECT_EQ(blk.tier, full.pages[i].tier);
+        EXPECT_EQ(pool.ResolveCacheBlockId(blk.key.group_id, blk.block->Location()), full.pages[i].block_id);
+    }
+}
 
 }  // namespace
 }  // namespace tokenspeed::test

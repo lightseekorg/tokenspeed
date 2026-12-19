@@ -2842,5 +2842,19 @@ TEST(PeerDiskInterleavingTest, PeerDiskWaitUsesPeerClockDeadlineAcrossPollingRou
     EXPECT_EQ(lookups[0].request_id, "r-peer");
 }
 
+TEST(PeerSchedulerTest, PreparePeerWithZeroCacheablePrefixDoesNotCrashFirstAdmission) {
+    SchedulerConfig cfg = PeerConfigFor("reader");
+    // Prompt of 2*kP=4 tokens has candidate_prefix_pages=1 while
+    // cacheablePrefixTokens() == max(4 - 4, 0) == 0.
+    cfg.prefix_replay_tokens = 2 * kP;
+    Scheduler reader{cfg};
+
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "r-zero-cacheable", .peer_holder = "holder", .tokens = MakeAlignedTokens(2, kP)}});
+    const ExecutionPlan plan = Plan(reader);
+    EXPECT_TRUE(reader.TakePeerLookups().empty());
+    EXPECT_EQ(PrefillRows(plan), (std::vector<std::pair<std::string, std::int32_t>>{{"r-zero-cacheable", 0}}));
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

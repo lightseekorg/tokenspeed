@@ -23,7 +23,7 @@ use super::{
     geometry::{RankGeometry, Spans},
     push::{PushItem, PushSpan},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use ts_pd::layout::{
     contract::Contract,
     manifest::logical_slot_ranges,
@@ -38,12 +38,46 @@ pub fn covers_interval(layout: &Contract, begin: i32, end: i32, pages: &[PeerPag
     if begin < 0 || begin >= end {
         return false;
     }
-    let slots: BTreeSet<_> = pages
-        .iter()
-        .map(|p| (p.group_id as usize, p.slot))
-        .collect();
-    if slots.len() != pages.len() {
-        return false;
+    // Fast path: `ListPrefix` emits pages strictly ascending by `(group_id, slot)`,
+    // matching the exact order of `layout.group_specs` x `logical_slot_ranges`.
+    let mut cursor = 0usize;
+    let mut fast_ok = true;
+    for (group, spec) in layout.group_specs.iter().enumerate() {
+        let Ok(ranges) = logical_slot_ranges(spec, begin.into(), end.into(), false) else {
+            return false;
+        };
+        for range in ranges {
+            let n = (range.end - range.start).max(0) as usize;
+            if n > pages.len().saturating_sub(cursor) {
+                fast_ok = false;
+                break;
+            }
+            for slot in range {
+                let p = &pages[cursor];
+                if p.group_id as usize != group || p.slot != slot as i32 {
+                    fast_ok = false;
+                    break;
+                }
+                cursor += 1;
+            }
+            if !fast_ok {
+                break;
+            }
+        }
+        if !fast_ok {
+            break;
+        }
+    }
+    if fast_ok {
+        return cursor == pages.len();
+    }
+
+    // Fallback for arbitrarily ordered manifests.
+    let mut slots = HashSet::with_capacity(pages.len());
+    for p in pages {
+        if !slots.insert((p.group_id as usize, p.slot)) {
+            return false;
+        }
     }
     let mut expected = 0usize;
     for (group, spec) in layout.group_specs.iter().enumerate() {
@@ -1403,5 +1437,40 @@ mod tests {
         // Shorten a planned fragment, leaving the last byte of the owned KV page uncovered.
         plan.groups[0][0].1.bytes_per_row = 0;
         assert!(plan.plan(&[source], &alias, &pages[..1]).is_err());
+    }
+
+    #[test]
+    fn covers_interval_fast_and_fallback_paths_agree() {
+        let contract = contract(1);
+        let p = |group_id, slot| PeerPageView {
+            group_id,
+            slot,
+            tier: PeerTier::Host,
+            block_id: slot + 1,
+            slot_gen: 0,
+        };
+        let mut expected = Vec::new();
+        for (group, spec) in contract.group_specs.iter().enumerate() {
+            for range in logical_slot_ranges(spec, 0, 16, false).unwrap() {
+                for slot in range {
+                    expected.push(p(group as u32, slot as i32));
+                }
+            }
+        }
+        assert!(covers_interval(&contract, 0, 16, &expected));
+        // Unsorted valid pages take the HashSet fallback and succeed.
+        let mut reversed = expected.clone();
+        reversed.reverse();
+        assert!(covers_interval(&contract, 0, 16, &reversed));
+        // Missing one slot fails.
+        assert!(!covers_interval(&contract, 0, 16, &expected[1..]));
+        // Duplicate slot fails.
+        let mut dup = expected.clone();
+        dup.push(expected[0]);
+        assert!(!covers_interval(&contract, 0, 16, &dup));
+        // Extra out-of-range slot fails.
+        let mut extra = expected;
+        extra.push(p(0, 99));
+        assert!(!covers_interval(&contract, 0, 16, &extra));
     }
 }

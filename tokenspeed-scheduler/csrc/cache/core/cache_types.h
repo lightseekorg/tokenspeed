@@ -343,12 +343,15 @@ struct PrefixMatch {
 // converges every group to the final common boundary.
 struct GroupPrefixProbe {
     std::vector<std::uint8_t> hits{};
-    // Optional physical lookup hints: where the probe found each hit. Hints
-    // only, owning no block or entry pointer: nothing keeps them in step with
-    // hits once the coordinator rewrites hits, and consumers recheck the pool
-    // and complete key against the live location index, falling back to key
-    // lookup on a mismatch (after relocation, slot reuse or such a rewrite).
-    // Tail/State/L3-only shapes may have no location hints.
+    // Optional physical lookup hints: where the probe found each hit. They own
+    // no block or entry pointer, so nothing keeps them in step once the cache
+    // mutates or the coordinator rewrites hits. Acquisition paths recheck the
+    // pool and complete key against the live location index, falling back to
+    // key lookup on a mismatch; same-tick read-only listing consumers
+    // (PrefixProber::ListPrefix / ListResolvedPages, called immediately after
+    // ProbePrefix with no intervening cache mutation) may resolve aligned
+    // locations directly before falling back to key lookup. Tail/State/L3-only
+    // shapes may have no location hints.
     const BlockPool* location_pool{nullptr};
     std::vector<CacheBlockLocation> locations{};
 };

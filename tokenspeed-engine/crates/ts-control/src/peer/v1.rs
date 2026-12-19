@@ -20,8 +20,8 @@
 
 //! Versioned messages for checkpoint-bound peer reads.
 use super::wire::Prompt;
-use crate::codec::{Reader, Writer};
-use std::collections::BTreeSet;
+use crate::codec::{ByteSink, Reader, Sha256Writer, SinkWriter, Writer};
+use std::collections::HashSet;
 use ts_scheduler::{PeerPageView, PeerTier};
 
 /// SHA-256 of the canonical representation agreed by the endpoints.
@@ -131,7 +131,7 @@ fn nonzero(r: &mut Reader<'_>) -> Option<u64> {
     r.u64().filter(|v| *v != 0)
 }
 impl Generation {
-    fn put(&self, w: &mut Writer) {
+    fn put<S: ByteSink>(&self, w: &mut SinkWriter<S>) {
         w.bytes(self.name.as_bytes());
         w.u64(self.incarnation);
         w.u64(self.epoch);
@@ -145,7 +145,7 @@ impl Generation {
     }
 }
 impl Key {
-    pub(super) fn put(&self, w: &mut Writer) {
+    pub(super) fn put<S: ByteSink>(&self, w: &mut SinkWriter<S>) {
         self.reader.put(w);
         w.u64(self.lease);
         self.holder.put(w);
@@ -171,7 +171,7 @@ impl Offer {
             .as_millis() as u32
     }
 
-    fn put(&self, w: &mut Writer) {
+    fn put<S: ByteSink>(&self, w: &mut SinkWriter<S>) {
         w.u64(self.id);
         w.i64(i64::from(self.end));
         w.fixed(&self.manifest);
@@ -197,7 +197,7 @@ impl Offer {
     }
 }
 
-pub(super) fn put_pages(w: &mut Writer, pages: &[PeerPageView]) {
+pub(super) fn put_pages<S: ByteSink>(w: &mut SinkWriter<S>, pages: &[PeerPageView]) {
     w.count(pages.len());
     for p in pages {
         w.u32(p.group_id);
@@ -215,11 +215,14 @@ pub(super) fn put_pages(w: &mut Writer, pages: &[PeerPageView]) {
 }
 fn pages(r: &mut Reader<'_>) -> Option<Vec<PeerPageView>> {
     let n = r.count()?;
-    if n == 0 || n > MAX_MANIFEST_ROWS {
+    // Each encoded page row is 29 bytes (u32 + i64 + u8 + i64 + u64). Reject
+    // frames that cannot hold `n` rows before preallocating.
+    if n == 0 || n > MAX_MANIFEST_ROWS || n > r.remaining() / 29 {
         return None;
     }
-    let mut seen = BTreeSet::new();
-    let mut result = Vec::new();
+    let mut result: Vec<PeerPageView> = Vec::with_capacity(n);
+    let mut prev: Option<(u32, i32)> = None;
+    let mut seen: Option<HashSet<(u32, i32)>> = None;
     for _ in 0..n {
         let group_id = r.u32()?;
         let slot = i32::try_from(r.i64()?).ok()?;
@@ -231,13 +234,30 @@ fn pages(r: &mut Reader<'_>) -> Option<Vec<PeerPageView>> {
         };
         let block_id = i32::try_from(r.i64()?).ok()?;
         let slot_gen = r.u64()?;
-        if slot < 0
-            || block_id <= 0
-            || (slot_gen != 0) != (tier == PeerTier::Disk)
-            || !seen.insert((group_id, slot))
-        {
+        if slot < 0 || block_id <= 0 || (slot_gen != 0) != (tier == PeerTier::Disk) {
             return None;
         }
+        let key = (group_id, slot);
+        if let Some(set) = seen.as_mut() {
+            if !set.insert(key) {
+                return None;
+            }
+        } else if let Some(last) = prev {
+            if key == last {
+                return None;
+            }
+            if key < last {
+                let mut set = HashSet::with_capacity(n);
+                for p in &result {
+                    set.insert((p.group_id, p.slot));
+                }
+                if !set.insert(key) {
+                    return None;
+                }
+                seen = Some(set);
+            }
+        }
+        prev = Some(key);
         result.push(PeerPageView {
             group_id,
             slot,
@@ -267,10 +287,9 @@ impl Message {
                 | Self::Ack(..)
         )
     }
-    /// Canonical little-endian encoding, beginning with the tag and version.
-    pub fn encode(&self) -> Vec<u8> {
+    /// Canonical little-endian encoding into any streaming sink.
+    pub(crate) fn encode_into<S: ByteSink>(&self, w: &mut SinkWriter<S>) {
         use Message::*;
-        let mut w = Writer::new();
         let tag = match self {
             LayoutReq(..) => 0x10,
             LayoutReply(..) => 0x11,
@@ -291,13 +310,13 @@ impl Message {
             }
             LayoutReply(query, g, s, l, descriptor) => {
                 w.u64(*query);
-                g.put(&mut w);
+                g.put(w);
                 w.fixed(s);
                 w.fixed(l);
                 w.bytes(descriptor);
             }
             Lookup(k, s, rl, hl, p) => {
-                k.put(&mut w);
+                k.put(w);
                 w.fixed(s);
                 w.fixed(rl);
                 w.fixed(hl);
@@ -309,7 +328,7 @@ impl Message {
                 w.i32s(&p.tokens);
             }
             Offered(k, o) => {
-                k.put(&mut w);
+                k.put(w);
                 w.option(o.as_ref(), |w, (o, prefix, pages)| {
                     o.put(w);
                     w.fixed(prefix);
@@ -317,26 +336,71 @@ impl Message {
                 });
             }
             Pin(k, o) | Expired(k, o) => {
-                k.put(&mut w);
-                o.put(&mut w);
+                k.put(w);
+                o.put(w);
             }
             Grant(k, o, ok) => {
-                k.put(&mut w);
-                o.put(&mut w);
+                k.put(w);
+                o.put(w);
                 w.flag(*ok);
             }
             Release(k, o, d) => {
-                k.put(&mut w);
+                k.put(w);
                 w.u64(*o);
                 w.u8(*d as u8);
             }
             Ack(k, o, d, c) => {
-                k.put(&mut w);
+                k.put(w);
                 w.u64(*o);
                 w.u8(*d as u8);
                 w.u8(*c as u8);
             }
         }
+    }
+    /// Canonical SHA-256 digest of `self.encode()` without allocating a frame buffer.
+    pub(crate) fn sha256(&self) -> Digest {
+        let mut w = Sha256Writer::new_sha256();
+        self.encode_into(&mut w);
+        w.finish_sha256()
+    }
+    /// Canonical little-endian encoding, beginning with the tag and version.
+    pub fn encode(&self) -> Vec<u8> {
+        use Message::*;
+        let cap = match self {
+            Lookup(k, _, _, _, p) => {
+                let hashes_bytes = p.prefix_hashes.iter().fold(0usize, |acc, h| {
+                    acc.saturating_add(8usize.saturating_add(h.len()))
+                });
+                2usize
+                    .saturating_add(24)
+                    .saturating_add(k.reader.name.len())
+                    .saturating_add(8)
+                    .saturating_add(24)
+                    .saturating_add(k.holder.name.len())
+                    .saturating_add(96)
+                    .saturating_add(8)
+                    .saturating_add(8)
+                    .saturating_add(hashes_bytes)
+                    .saturating_add(8)
+                    .saturating_add(p.tokens.len().saturating_mul(4))
+            }
+            Offered(k, o) => {
+                let body = o.as_ref().map_or(1usize, |(_, _, pages)| {
+                    (1 + 8 + 8 + 32 + 4 + 32 + 8usize)
+                        .saturating_add(pages.len().saturating_mul(29))
+                });
+                2usize
+                    .saturating_add(24)
+                    .saturating_add(k.reader.name.len())
+                    .saturating_add(8)
+                    .saturating_add(24)
+                    .saturating_add(k.holder.name.len())
+                    .saturating_add(body)
+            }
+            _ => 128,
+        };
+        let mut w = Writer::with_capacity(cap);
+        self.encode_into(&mut w);
         w.finish()
     }
     /// Decode bounded fields and require a complete frame, including its direction.
@@ -376,10 +440,11 @@ impl Message {
                     return None;
                 }
                 let n = r.count()?;
-                if n > max_tokens as usize {
+                // Each non-empty string takes at least 9 bytes (8-byte length + >=1 byte).
+                if n > max_tokens as usize || n > r.remaining() / 9 {
                     return None;
                 }
-                let mut prefix_hashes = Vec::new();
+                let mut prefix_hashes = Vec::with_capacity(n);
                 for _ in 0..n {
                     prefix_hashes.push(string(&mut r, 128)?);
                 }
@@ -571,5 +636,77 @@ mod tests {
             Some((offer, [4; 32], make_pages(MAX_MANIFEST_ROWS + 1))),
         );
         assert!(Message::decode(&over.encode(), true).is_none());
+    }
+
+    #[test]
+    fn offer_manifest_decode_handles_sorted_unsorted_and_duplicate_rows() {
+        let key = Key {
+            reader: generation("reader:1"),
+            holder: generation("holder:2"),
+            lease: 2,
+        };
+        let offer = Offer {
+            id: 2,
+            end: 512,
+            manifest: [7; 32],
+            submit_ms: Offer::window_ms(512 * 64),
+        };
+        let p = |group_id, slot, block_id| PeerPageView {
+            group_id,
+            slot,
+            tier: PeerTier::Host,
+            block_id,
+            slot_gen: 0,
+        };
+        // Out-of-order unique rows decode cleanly via fallback set.
+        let unsorted = Message::Offered(
+            key.clone(),
+            Some((
+                offer.clone(),
+                [5; 32],
+                vec![p(1, 2, 10), p(0, 1, 2), p(0, 0, 1), p(1, 0, 8)],
+            )),
+        );
+        assert_eq!(Message::decode(&unsorted.encode(), true), Some(unsorted));
+
+        // Adjacent duplicate rejected on sorted fast path.
+        let adj_dup = Message::Offered(
+            key.clone(),
+            Some((offer.clone(), [5; 32], vec![p(0, 0, 1), p(0, 0, 2)])),
+        );
+        assert!(Message::decode(&adj_dup.encode(), true).is_none());
+
+        // Non-adjacent duplicate rejected on unsorted fallback path.
+        let non_adj_dup = Message::Offered(
+            key.clone(),
+            Some((
+                offer.clone(),
+                [5; 32],
+                vec![p(0, 1, 2), p(1, 0, 3), p(0, 0, 1), p(0, 1, 4)],
+            )),
+        );
+        assert!(Message::decode(&non_adj_dup.encode(), true).is_none());
+
+        // Truncated Lookup / Offered claiming large counts reject immediately.
+        let mut trunc_lookup = Writer::new();
+        trunc_lookup.u8(0x12);
+        trunc_lookup.u8(VERSION);
+        key.put(&mut trunc_lookup);
+        trunc_lookup.fixed(&[1; 32]);
+        trunc_lookup.fixed(&[2; 32]);
+        trunc_lookup.fixed(&[3; 32]);
+        trunc_lookup.i64(MAX_TOKENS as i64);
+        trunc_lookup.count(MAX_TOKENS);
+        assert!(Message::decode(&trunc_lookup.finish(), false).is_none());
+
+        let mut trunc_offered = Writer::new();
+        trunc_offered.u8(0x13);
+        trunc_offered.u8(VERSION);
+        key.put(&mut trunc_offered);
+        trunc_offered.flag(true);
+        offer.put(&mut trunc_offered);
+        trunc_offered.fixed(&[4; 32]);
+        trunc_offered.count(MAX_MANIFEST_ROWS);
+        assert!(Message::decode(&trunc_offered.finish(), true).is_none());
     }
 }

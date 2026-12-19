@@ -841,16 +841,57 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
     // State checkpoint or tail paired with a Host KV suffix (split_tokens == 0);
     // the Host suffix's hits follow them in the table.
     const bool device_claims = !probe.device.per_group.empty();
+    const PreparedPrefixKeys group_keys = probe.group_keys;
+    const std::int32_t device_full_tokens = probe.device.full_page_tokens;
+    const std::size_t num_groups = store_.Groups().size();
+    std::vector<std::size_t> device_full_counts(num_groups, 0);
+    std::vector<std::size_t> host_full_counts(num_groups, 0);
+    std::vector<std::vector<CacheKey>> device_tail_keys;
+    std::vector<std::vector<CacheKey>> host_tail_keys;
+    if (device_claims) {
+        for (std::size_t i = 0; i < num_groups; ++i) {
+            device_full_counts[i] = probe.device.per_group[i].hits.size();
+        }
+        if (probe.device.tail) {
+            device_tail_keys = probe.device.tail->group_keys;
+        }
+    }
+    if (!probe.host.per_group.empty()) {
+        for (std::size_t i = 0; i < num_groups; ++i) {
+            host_full_counts[i] = probe.host.per_group[i].hits.size();
+        }
+        if (probe.host.tail) {
+            host_tail_keys = probe.host.tail->group_keys;
+        }
+    }
     out.access_epoch = history_.IssueAccessEpoch();
     AcquiredPrefix acquired = acquirePrefix(std::move(probe), out.access_epoch);
-    const auto exported = [&](std::size_t i, std::int32_t slot, CacheTier tier, CacheBlockRef block) {
-        const BlockPool* pool = tier == CacheTier::kDevice ? &store_.DevicePool() : store_.HostPool();
-        FatalCheck(pool != nullptr, "an exported Host block has no Host pool");
-        const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(*pool, block);
-        FatalCheck(key.has_value(), "an exported block has no entry");
-        return ExportedBlock{.key = *key, .slot = slot, .tier = tier, .block = std::move(block)};
+    std::size_t estimated_blocks = 0;
+    for (std::size_t i = 0; i < num_groups; ++i) {
+        if (GroupIsState(i)) {
+            ++estimated_blocks;
+            continue;
+        }
+        if (device_claims && !acquired.device.per_group.empty()) {
+            estimated_blocks += acquired.device.per_group[i].blocks.size();
+        }
+        if (!acquired.host.per_group.empty()) {
+            estimated_blocks += acquired.host.per_group[i].blocks.size();
+        }
+    }
+    out.blocks.reserve(estimated_blocks);
+    const auto key_for = [&](std::size_t i, CacheTier tier, std::size_t j) -> const CacheKey& {
+        const std::size_t full_count = tier == CacheTier::kDevice ? device_full_counts[i] : host_full_counts[i];
+        if (j < full_count) {
+            const std::int32_t begin_block = (tier == CacheTier::kDevice || GroupIsState(i))
+                                                 ? 0
+                                                 : device_full_tokens / store_.Geometry()[i].BlockGranularity();
+            return (*group_keys)[i][static_cast<std::size_t>(begin_block) + j];
+        }
+        const auto& tail_keys = tier == CacheTier::kDevice ? device_tail_keys : host_tail_keys;
+        return tail_keys[i][j - full_count];
     };
-    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+    for (std::size_t i = 0; i < num_groups; ++i) {
         std::vector<CacheBlockRef> device_blocks;
         if (device_claims && !acquired.device.per_group.empty()) {
             device_blocks = std::move(acquired.device.per_group[i].blocks);
@@ -863,20 +904,40 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
             // One checkpoint, the Device's first.
             for (auto [blocks, tier] :
                  {std::pair{&device_blocks, CacheTier::kDevice}, std::pair{&host_blocks, CacheTier::kHost}}) {
-                const auto it =
-                    std::ranges::find_if(*blocks, [](const CacheBlockRef& block) { return static_cast<bool>(block); });
-                if (it != blocks->end()) {
-                    out.blocks.push_back(exported(i, kPeerStateSlot, tier, std::move(*it)));
-                    break;
+                bool found = false;
+                for (std::size_t j = 0; j < blocks->size(); ++j) {
+                    if ((*blocks)[j]) {
+                        const CacheKey& expected_key = key_for(i, tier, j);
+#ifndef NDEBUG
+                        const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
+                        _assert(store_.Groups()[i].Index().KeyOf(pool, (*blocks)[j]) == expected_key,
+                                "ExportPrefix State key_for does not match live PrefixCacheIndex");
+#endif
+                        out.blocks.push_back(ExportedBlock{.key = expected_key,
+                                                           .slot = kPeerStateSlot,
+                                                           .tier = tier,
+                                                           .block = std::move((*blocks)[j])});
+                        found = true;
+                        break;
+                    }
                 }
+                if (found) break;
             }
             continue;
         }
         const auto export_tier = [&](std::vector<CacheBlockRef>& blocks, CacheTier tier, std::int32_t first_slot) {
             for (std::size_t j = 0; j < blocks.size(); ++j) {
                 if (blocks[j]) {
-                    out.blocks.push_back(
-                        exported(i, first_slot + static_cast<std::int32_t>(j), tier, std::move(blocks[j])));
+                    const CacheKey& expected_key = key_for(i, tier, j);
+#ifndef NDEBUG
+                    const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
+                    _assert(store_.Groups()[i].Index().KeyOf(pool, blocks[j]) == expected_key,
+                            "ExportPrefix key_for does not match live PrefixCacheIndex");
+#endif
+                    out.blocks.push_back(ExportedBlock{.key = expected_key,
+                                                       .slot = first_slot + static_cast<std::int32_t>(j),
+                                                       .tier = tier,
+                                                       .block = std::move(blocks[j])});
                 }
             }
         };
