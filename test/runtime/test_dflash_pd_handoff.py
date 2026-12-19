@@ -360,6 +360,8 @@ def test_prepare_decode_handoff_fused_matches_eager(
     context_only: bool, clear_masks: bool, with_ids: bool
 ) -> None:
     """Verify fused Triton handoff matches the eager InputBuffers fallback."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
     pool, vocab, width = 12, 32, 4
     num_extends = 2
     slot_list = [1, 3, 5, 7, 9]
@@ -408,7 +410,11 @@ def test_prepare_decode_handoff_fused_matches_eager(
     # Non-contiguous view takes the eager path while holding identical slots.
     slots_eager = torch.stack([slots_fused, slots_fused], dim=1)[:, 0]
     assert not slots_eager.is_contiguous()
-    decode_ids = [11, -1, 13, 15, -1] if with_ids else None
+    decode_ids = (
+        ([11, -1, 13, 15, -1] if context_only else [11, 12, 13, 15, 16])
+        if with_ids
+        else None
+    )
 
     inv_fused = b_fused._prepare_decode_handoff(
         s_fused, slots_fused, decode_ids, num_extends, clear_masks=clear_masks
