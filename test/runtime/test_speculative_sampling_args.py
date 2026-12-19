@@ -125,7 +125,7 @@ def test_dspark_handoff_only_for_a_real_prefill_window(role):
 
     args = _args(disaggregation_mode=role, speculative_algorithm="DSPARK")
     assert needs_pd_draft_probs(args, DSpark)
-    assert not needs_pd_draft_probs(args, DeepseekV41DSpark)
+    assert needs_pd_draft_probs(args, DeepseekV41DSpark)
 
 
 @pytest.mark.parametrize("role,tp", [("prefill", 8), ("decode", 1)])

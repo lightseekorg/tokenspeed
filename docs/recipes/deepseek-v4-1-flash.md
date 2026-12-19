@@ -264,10 +264,11 @@ Markov distributions. For the adaptive FlashInfer sampler, see
 #### Sampled verification behavior
 
 The draft applies the request's temperature, top-k, and top-p filters and
-records its proposal distribution in `RuntimeStates`. The first
-decode after a PD landing has no local proposal distribution, so it draws from
-the full target distribution before generating local proposals. Retraction
-carries the recorded distributions with the existing slot state.
+records its proposal distributions in `RuntimeStates`. After a PD handoff,
+Decode uses these distributions to verify the transferred block on its first
+step. If the request needs more tokens and the distributions are missing,
+Decode aborts the request. Retraction carries the recorded distributions
+with the existing slot state.
 
 Both full-width and packed execution use the same verifier. It accepts a
 proposal with probability `min(1, p(token)/q(token))`, samples a rejection from
