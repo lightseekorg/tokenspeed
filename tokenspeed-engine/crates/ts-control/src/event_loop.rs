@@ -3086,9 +3086,31 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 i64::from(memory_timed_out),
             ];
             let row = if coordinated { &row[..] } else { &row[..12] };
-            let reduced = if self.ranks.replica.size() == 1
-                && self.in_flight.is_empty()
-                && self.copies_confirmed_at.is_none()
+            // The round-head peer vote has finished. Lend the scheduler while
+            // waiting for other DP ranks, but only at a normal execution gate.
+            // The worker still requires a matching point on every shard.
+            let window = self.peer.as_ref().and_then(|peer| {
+                if self.copies_confirmed_at.is_some()
+                    || !self.forward_allowed(memory_resident)
+                    || self.collective_resume_pending
+                    || want_flush
+                    || self.controls.weight_head().is_some()
+                    || internal.is_some()
+                    || self.controls.drain().is_some()
+                    || memory_ready
+                    || cancel_memory
+                {
+                    return None;
+                }
+                peer.cache_window(
+                    crate::peer::CacheWait::ControlGate,
+                    self.forwards_dispatched,
+                )
+            });
+            let reduced = if window.is_some()
+                || (self.ranks.replica.size() == 1
+                    && self.in_flight.is_empty()
+                    && self.copies_confirmed_at.is_none())
             {
                 // The registered worker applies pin/release under the same scheduler lock.
                 // Cache transitions additionally require the replica to have no live leases.
@@ -3099,6 +3121,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 self.ranks.mesh.all_reduce(world, row, Reduce::Max)?
             };
+            drop(window);
             // A resume reaches DP engines independently. None may forward
             // until every peer can join its device collectives again.
             memory_resident = reduced[7] == 0;

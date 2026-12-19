@@ -37,6 +37,8 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum CacheWait {
+    // Control agreement and batch agreement can occur in the same forward.
+    ControlGate = 5,
     Execute = 1,
     DataParallel = 2,
     Complete = 3,
