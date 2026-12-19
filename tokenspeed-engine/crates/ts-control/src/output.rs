@@ -3921,20 +3921,33 @@ mod tests {
     fn peer_usage_counts_only_the_remote_prefix_used_at_the_first_commit() {
         let mut p = processor(None);
         register(&mut p, "r", 12, 1, &[]);
-        p.states.get_mut("r").unwrap().peer_usage = Some(crate::request::PeerUsage {
+        let exporter = ts_metrics::Exporter::new(&Default::default()).unwrap();
+        let meter = ts_metrics::PeerMetrics::new(
+            &exporter,
+            &ts_metrics::EngineLabels {
+                model_name: "test".into(),
+                app_key: String::new(),
+                dp_rank: 0,
+            },
+        );
+        let now = std::time::Instant::now();
+        let mut usage = crate::request::PeerUsage {
+            admission_at: Some(now),
+            disposition: "admission",
             expected: Some(8),
-            window: Some((4, 10)),
-            disposition: "unused_after_landing",
             ..Default::default()
-        });
+        };
+        usage.begin_landing(now, &meter);
+        usage.window = Some((4, 10));
+        usage.disposition = "unused_after_landing";
+        p.states.get_mut("r").unwrap().peer_usage = Some(usage);
         p.commit(&batch(&[("r", 2, 8, 12)], 1), None, &result(&[0], &[1]))
             .unwrap();
         p.commit(&batch(&[("r", 2, 10, 12)], 1), None, &result(&[7], &[1]))
             .unwrap();
-        assert_eq!(
-            p.take_request_metrics().peer_usage,
-            vec![(Some(8), 4, "used")]
-        );
+        let samples = p.take_request_metrics();
+        assert!(samples.peer_stops.is_empty());
+        assert_eq!(samples.peer_usage, vec![(Some(8), 4, "used")]);
         assert!(p.take_request_metrics().peer_usage.is_empty());
     }
 

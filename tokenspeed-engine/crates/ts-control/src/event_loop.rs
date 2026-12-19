@@ -4562,11 +4562,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if let Some(metrics) = &self.metrics {
             for (rid, result) in round.decisions {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
+                    if result == "landing" {
+                        usage.begin_landing(Instant::now(), &metrics.peer);
+                        continue;
+                    }
                     usage.disposition = result;
                     if result == "admission" {
                         usage.admission_at = Some(Instant::now());
-                    } else if result == "landing" {
-                        usage.admission_at = None;
                     } else if let Some(start) = usage.lookup_at.take() {
                         metrics.peer.stage(
                             "lookup_to_ready",
@@ -4635,14 +4637,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
                 for fetch in &fetches {
                     if let Some(usage) = self.outputs.peer_usage(&fetch.request_id) {
-                        if let Some(start) = usage.admission_at.take() {
-                            metrics.peer.stage(
-                                "admission",
-                                "ok",
-                                now.duration_since(start).as_secs_f64(),
-                            );
-                        }
-                        usage.disposition = "landing";
+                        usage.begin_landing(now, &metrics.peer);
                     }
                 }
             }
