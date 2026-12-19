@@ -986,6 +986,19 @@ def test_the_kvp_decode_topk_merge_holds_no_rows_off_gfx950() -> None:
     assert attention.kvp_decode_topk_merge_capacity(64) == (0, 0)
 
 
+def test_direct_pick_accepts_partial_verify_batches() -> None:
+    from tokenspeed.runtime.layers.attention.dcp.indexer import _direct_pick_shape
+
+    for requests in (4, 5, 15, 16, 48):
+        assert _direct_pick_shape(requests * 6, 6, 2048, 64, 12 * 576)
+    for rows in (18, 23, 25, 89, 95, 294):
+        assert not _direct_pick_shape(rows, 6, 2048, 64, 12 * 576)
+    assert not _direct_pick_shape(24, 4, 2048, 64, 12 * 576)
+    assert not _direct_pick_shape(24, 6, 1024, 64, 12 * 576)
+    assert not _direct_pick_shape(24, 6, 2048, 128, 12 * 576)
+    assert not _direct_pick_shape(24, 6, 2048, 64, 0)
+
+
 def test_k31_layers_take_the_attention_iris_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

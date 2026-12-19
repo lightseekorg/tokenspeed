@@ -244,7 +244,7 @@ def pick_after_ready(a, rank, scores, rider, positions, table, requests, out, le
     import torch
 
     n = scores.shape[0]
-    assert 96 <= n <= 288 and n % 6 == 0 and rank in range(8)
+    assert 24 <= n <= 288 and n % 6 == 0 and rank in range(8)
     assert (
         a.peers.rank == rank
         and a.peers.world_size == 8

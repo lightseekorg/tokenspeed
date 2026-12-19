@@ -967,6 +967,20 @@ def _sent_score_gather(
     return local, gather
 
 
+def _direct_pick_shape(
+    rows: int, query_group_size: int, topk: int, page_size: int, rider_bytes: int
+) -> bool:
+    """Direct peer selection handles 4 to 48 six-row groups with 12 FP8 heads."""
+    return (
+        query_group_size == 6
+        and 24 <= rows <= 288
+        and rows % 6 == 0
+        and topk == 2048
+        and page_size == 64
+        and rider_bytes == 6912
+    )
+
+
 def select_owned_dsa_topk(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -1137,13 +1151,8 @@ def select_owned_dsa_topk(
         rider_ready()
     if (
         len(group) == 8
-        and query_group_size == 6
-        and 96 <= rows <= 288
-        and rows % 6 == 0
-        and topk == 2048
-        and page_size == 64
+        and _direct_pick_shape(rows, query_group_size, topk, page_size, rider_bytes)
         and score_dtype == torch.float32
-        and rider_bytes == 6912
         and initial_tokens == 0
         and local_tokens == 0
     ):
