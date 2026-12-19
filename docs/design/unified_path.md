@@ -2278,12 +2278,12 @@ buffer after the bias projection consumes it.
 The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
-V4.1 DSpark chooses the Markov projection layout by backend class on both
-Prefill and Decode. The `greedy` backend shards the projection across attention
-TP. Sampled backends replicate it and gather sharded LM head logits once per
-block. Each rank records full-vocabulary proposal probabilities even when
-Sonic verifies sharded target logits. The drafter allocates only the selected
-backend's workspace in `runtime_states`.
+V4.1 DSpark replicates the Markov projection for FlashInfer and Sonic on
+both Prefill and Decode. Other backends load attention TP shards. When
+drafting is required, the drafter validates the backend at binding and
+allocates its workspace in `runtime_states`. Sampled drafting gathers sharded
+LM head logits once per block. Each rank records full-vocabulary proposal
+probabilities even when Sonic verifies sharded target logits.
 
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's

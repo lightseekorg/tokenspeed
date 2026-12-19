@@ -274,11 +274,15 @@ def _draft_checkpoint(model):
 
 
 @pytest.fixture
-def sonic_alias():
+def dspark_backend_aliases():
     from tokenspeed.runtime.plugins.registry import recording, register_sampling_backend
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
     with recording() as registrations:
+        register_sampling_backend("ascend_alias", AscendFullSamplingBackend)
         register_sampling_backend("sonic_alias", SonicSamplingBackend)
     try:
         yield
@@ -287,11 +291,12 @@ def sonic_alias():
             undo()
 
 
-@pytest.mark.usefixtures("sonic_alias")
+@pytest.mark.usefixtures("dspark_backend_aliases")
 @pytest.mark.parametrize(
     "backend,role,replicated",
     [
         ("greedy", "null", False),
+        ("ascend_alias", "null", False),
         ("flashinfer", "prefill", True),
         ("flashinfer", "decode", True),
         ("flashinfer_full", "null", True),

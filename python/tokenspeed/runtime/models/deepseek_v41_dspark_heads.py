@@ -45,22 +45,13 @@ from tokenspeed.runtime.sampling.backends.base import (
 
 
 def uses_sampled_dspark_proposals(backend: type[SamplingBackend]) -> bool:
-    """Choose the same V4.1 proposal rule for weight loading and sampler binding."""
-    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
-
-    if issubclass(backend, GreedySamplingBackend):
-        return False
-
+    """Whether this backend samples V4.1 proposals over the full vocabulary."""
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         FlashInferSamplingBackend,
     )
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
-    if issubclass(backend, (FlashInferSamplingBackend, SonicSamplingBackend)):
-        return True
-    raise ValueError(
-        "sampled V4.1 DSpark requires flashinfer, flashinfer_full or sonic"
-    )
+    return issubclass(backend, (FlashInferSamplingBackend, SonicSamplingBackend))
 
 
 class DSparkVanillaMarkov(nn.Module):
@@ -268,7 +259,7 @@ def dspark_sampled_workspace(
 
 
 def sample_dspark_block_sampled(
-    local_base_logits: torch.Tensor,
+    base_logits: torch.Tensor,
     bonus_token_ids: torch.Tensor,
     markov_head: DSparkVanillaMarkov,
     slots: torch.Tensor,
@@ -282,7 +273,7 @@ def sample_dspark_block_sampled(
     """Sample a block of DSpark proposals and record normalized draft laws in ``draft_probs``.
 
     Args:
-        local_base_logits: ``[rows, block, padded_vocab]`` FP32 logits for the full vocabulary.
+        base_logits: ``[rows, block, padded_vocab]`` FP32 logits for the full vocabulary.
         bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
         markov_head: Replicated bigram table and projection.
         slots: ``[rows]`` request pool indices reading scalars and Philox seeds.
@@ -290,13 +281,13 @@ def sample_dspark_block_sampled(
         start_pos: ``[rows]`` base token positions for Philox proposal keying.
         draft_probs: ``[pool_rows, width, vocab_size]`` verifier proposal table.
         workspace: Static sampled workspace from :func:`dspark_sampled_workspace`.
-        vocab_size: Real vocabulary width clipped from ``local_base_logits``.
+        vocab_size: Real vocabulary width clipped from ``base_logits``.
         output: ``[rows, block]`` int32 destination filled in place.
 
     Returns:
         ``output``, filled in place.
     """
-    rows, block, _ = local_base_logits.shape
+    rows, block, _ = base_logits.shape
     if rows == 0:
         return output
     embedding_weight = markov_head.embedding.weight
@@ -306,7 +297,7 @@ def sample_dspark_block_sampled(
     base_positions = start_pos.to(torch.int64)
     for step in range(block):
         probs = dspark_markov_softmax(
-            local_base_logits,
+            base_logits,
             step,
             bonus_token_ids,
             embedding_weight,

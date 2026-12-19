@@ -407,7 +407,9 @@ class DeepseekV41DSpark(BaseDrafter):
     def bind_sampling_backend(self, sampling_backend) -> None:
         if self.runtime_states is None or self.runtime_states.draft_probs is None:
             return
-        if not uses_sampled_dspark_proposals(type(sampling_backend)):
+        from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+        if isinstance(sampling_backend, GreedySamplingBackend):
             self.candidates, self.partials = dspark_greedy_workspace(
                 int(self.draft_model.mapping.attn.tp_size),
                 int(self.input_buffers.max_bs),
@@ -415,6 +417,10 @@ class DeepseekV41DSpark(BaseDrafter):
                 self.device,
             )
             return
+        if not uses_sampled_dspark_proposals(type(sampling_backend)):
+            raise ValueError(
+                "sampled V4.1 DSpark requires flashinfer, flashinfer_full or sonic"
+            )
         if self.draft_model.mapping.attn.tp_size > 1:
             if self.adaptive_verify is not None:
                 raise ValueError("sampled adaptive V4.1 DSpark requires attention TP1")
