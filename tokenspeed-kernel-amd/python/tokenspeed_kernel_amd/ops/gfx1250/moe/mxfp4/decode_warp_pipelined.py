@@ -1137,6 +1137,28 @@ def _route_step(
     return acc
 
 
+@gluon.jit
+def _route_match_slots(
+    TopkIds,
+    expt_id,
+    T,
+    BLOCK_M: gl.constexpr,
+    TOPK: gl.constexpr,
+    MATCH_LAYOUT: gl.constexpr,
+):
+    tokens = gl.arange(0, BLOCK_M, gl.SliceLayout(1, MATCH_LAYOUT))
+    slots = gl.arange(0, TOPK, gl.SliceLayout(0, MATCH_LAYOUT))
+    token_ids = gl.load(
+        TopkIds + tokens[:, None] * TOPK + slots[None, :],
+        mask=(tokens < T)[:, None],
+        other=-1,
+    )
+    match = token_ids == expt_id
+    first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
+    repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
+    return tokens, slots, match, first_slot, repeats
+
+
 @gluon.jit(do_not_specialize=["T"])
 def gluon_moe_decode_routes_gate_up_gfx1250(
     Y,
@@ -1300,17 +1322,6 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     MATCH_LAYOUT: gl.constexpr = gl.BlockedLayout(
         [1, 1], [32 // TOPK, TOPK], [NUM_WARPS, 1], [1, 0]
     )
-    tokens = gl.arange(0, BLOCK_M, gl.SliceLayout(1, MATCH_LAYOUT))
-    slots = gl.arange(0, TOPK, gl.SliceLayout(0, MATCH_LAYOUT))
-    token_ids = gl.load(
-        TopkIds + tokens[:, None] * TOPK + slots[None, :],
-        mask=(tokens < T)[:, None],
-        other=-1,
-    )
-    match = token_ids == expt_id
-    first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
-    repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
-    # Masked gathers read one row past X for tokens that skipped this expert.
     PRECAST: gl.constexpr = X.dtype.element_ty == gl.float8e4nv
     RING_ROWS: gl.constexpr = BLOCK_M if PRECAST else X_ROWS
     if PRECAST:
@@ -1323,6 +1334,10 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
         gathered_m = gl.where(fixed < X_ROWS, fixed, T).to(cfg.index_type)
         X_LAYOUT: gl.constexpr = cfg.shared_layout_x
     else:
+        tokens, slots, match, first_slot, repeats = _route_match_slots(
+            TopkIds, expt_id, T, BLOCK_M, TOPK, MATCH_LAYOUT
+        )
+        # Masked gathers skip tokens that did not select this expert.
         IDX_LAYOUT: gl.constexpr = gl.SliceLayout(
             0, get_tdm_gather_scatter_idx_layout(X_ROWS, NUM_WARPS)
         )
@@ -1361,6 +1376,10 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     for slot in gl.static_range(NB - 1):
         _route_issue_x(cfg, x_desc, x_buffer, gathered_m, slot, slot, 1)
     if PRECAST:
+        # All input rows are known. Match output slots while the loads run.
+        tokens, slots, match, first_slot, repeats = _route_match_slots(
+            TopkIds, expt_id, T, BLOCK_M, TOPK, MATCH_LAYOUT
+        )
         x_fp8 = None
     elif X_IN_PLACE:
         # E4M3 row t of a slot is the first half of its BF16 row t: a view
