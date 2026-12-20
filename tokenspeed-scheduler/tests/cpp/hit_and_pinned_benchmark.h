@@ -341,6 +341,10 @@ public:
     }
 
 private:
+    // always_inline + distinct per-mode assertion messages keep the two
+    // noinline toggle wrappers from being ICF-folded (GCC -fipa-icf or linker
+    // ICF) onto one code address, which would disarm Callgrind --toggle-collect
+    // for one of the modes.
     [[gnu::always_inline]] inline std::uint64_t RunAllPinnedRejectImpl(const char* admit_fail_msg,
                                                                        const char* no_alloc_msg,
                                                                        const char* no_evict_msg) {
