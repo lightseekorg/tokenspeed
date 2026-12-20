@@ -6,6 +6,6 @@ backend-path = ["."]
 [project]
 name = "tokenspeed_kernel"
 requires-python = ">=3.11"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 dynamic = ["version", "dependencies"]

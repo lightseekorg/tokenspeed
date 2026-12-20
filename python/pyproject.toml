@@ -28,7 +28,7 @@ version = "0.1.1"
 description = "TokenSpeed is a speed-of-light LLM inference engine."
 readme = "README.md"
 requires-python = ">=3.11"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 classifiers = [
     "Programming Language :: Python :: 3",

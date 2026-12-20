@@ -126,7 +126,7 @@ jobs:
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as wheel:
               metadata_name = next(name for name in wheel.namelist() if name.endswith(".dist-info/METADATA"))
-              assert "License-Expression: MIT" in wheel.read(metadata_name).decode()
+              assert "License-Expression: LicenseRef-MITNC-1.0" in wheel.read(metadata_name).decode()
               license_name = next(name for name in wheel.namelist() if name.endswith(".dist-info/licenses/LICENSE"))
               assert wheel.read(license_name) == Path("LICENSE").read_bytes()
           PY
