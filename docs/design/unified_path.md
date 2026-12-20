@@ -1084,12 +1084,17 @@ retains indexer scratch across encoder, narrowing and decoder, then releases it.
 
 Eager TP1 attention/dense with fused EP may narrow: the
 fused dispatch exchanges the actual local row counts, while the original
-DP counts remain capacity bounds. The CPU metadata gather also carries
-per-rank decode request counts. V4.1 DSpark sizes its one draft forward at
-block width times these counts, including in aggregated mixed batches.
-Prefill writes context KV; if another rank has decodes, prefill-only and
-idle ranks join its draft collectives with empty rows. A round with no
-decodes performs no draft forward. Decode graph warmup and capture use the
+DP counts remain capacity bounds. V4.1 DSpark runs one block per completing
+prompt and decode request after writing context KV. The prompt's last input
+position or the last accepted verify position ends the block's history.
+An unfinished prompt contributes no block. In a mixed batch the drafter
+skips the gap between the output spans while preserving the original cache
+and sampling slots.
+
+Fused EP uses the per-rank request counts times the block width as bounds.
+On rounds containing prefill, ordinary EP exchanges the exact draft row
+counts over the CED host group. Ranks without outputs participate in the
+same collectives with empty rows. Decode graph warmup and capture use the
 same uniform padded decode counts as their target batches.
 
 V4.1 completes deferred HC posts and reductions before stage handoffs or
@@ -2403,17 +2408,14 @@ refuses one it armed but never saw complete. These hooks consume the
 target's capture configuration; they do not change the tap selection or
 output layout.
 
-The reverse direction rides on the context as well: a target that captures
-its taps on a row subset reports it as ctx.captured_rows
-(CapturedRows(positions, prefill_spans)). V4.1's CED narrowing is the one
-producer: its taps in layers 37–39 contain no rows for incomplete prefill
-chunks, the last window of each completing prefill, and all decode rows.
-The reported prefill spans retain a zero-length entry for each incomplete
-request, preserving the original request order. DSpark's prefill seeding
-(_seed_prefill_windows) reads these spans and positions instead of the
-input-length mirror and skips zero-length spans. A target with one captured
-row per input row leaves ctx.captured_rows as None, and the drafter keeps
-its buffer-based layout.
+A target that captures only a subset of rows reports their positions and
+prefill spans in `ctx.captured_rows`. V4.1's CED decoder keeps the final
+window of each completing prompt and all decode rows. An unfinished prompt
+keeps one compute row when the batch has outputs and zero rows otherwise.
+The spans preserve request order even when a span is empty. V4.1 DSpark
+writes the decoder view's taps to the corresponding SWA slots and uses the
+completed prompts' sequence lengths to locate their last inputs. A target
+with one captured row per input row leaves `ctx.captured_rows` as `None`.
 
 ## Shared prefill convolution preparation
 
@@ -3214,8 +3216,10 @@ request per attention TP peer: `max_num_seqs // data_parallel_size >=
 attn_tp_size`. Server-argument validation rejects smaller capacities before
 allocating buffers or running a forward, including with `--disable-autotune`
 (which disables profiling, not startup warmup). Increase `--max-num-seqs` to
-at least `data_parallel_size * attn_tp_size`. Prefill-only roles do not run
-this draft decode warmup and are exempt. Other platforms run no FlashInfer
+at least `data_parallel_size * attn_tp_size`. Prefill-only roles warm the
+first block against a scratch window. They remain exempt from the minimum
+and skip tactic profiling for that block if the cap is smaller than the
+attention TP group. Other platforms run no FlashInfer
 tuning, so startup tuning has no cross-rank collectives: the draft decode
 warmup uses `min(attn_tp_size, max_decode_bs)` requests, and an empty peer
 skips its GEMMs as it does when serving fewer requests than peers. Decode
