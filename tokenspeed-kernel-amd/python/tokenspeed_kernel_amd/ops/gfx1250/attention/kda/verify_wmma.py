@@ -735,6 +735,27 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     norm_rows = gl.allocate_shared_memory(
         output.dtype.element_ty, [NORM_ROWS, D], shared_layout
     )
+    # For the eight-wave six-token solve, read both triangles from LDS
+    # before the dependent updates. The key triangle excludes the diagonal
+    # (15 terms). The query triangle includes it (21 terms).
+    PREFETCH_MIXES: gl.constexpr = WARPS == 8 and TOKENS_PER_SEQUENCE == 6
+    if PREFETCH_MIXES:
+        key_mixes = ()
+        for row in gl.static_range(TOKENS_PER_SEQUENCE):
+            for col in gl.static_range(row):
+                key_mixes += (
+                    gl.sum(mixes.slice(row * 16 + col, 1).load(scalar_layout), axis=0),
+                )
+        query_mixes = ()
+        for row in gl.static_range(TOKENS_PER_SEQUENCE):
+            for col in gl.static_range(row + 1):
+                query_mixes += (
+                    gl.sum(
+                        mixes.slice((8 + row) * 16 + col, 1).load(scalar_layout),
+                        axis=0,
+                    ),
+                )
+
     # The product rows load ahead of the solve's dependent chain.
     predictions = ()
     priors = ()
@@ -745,21 +766,25 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     for token in gl.static_range(TOKENS_PER_SEQUENCE):
         residual = values[token] - predictions[token]
         for earlier in gl.static_range(token):
-            residual -= (
-                gl.sum(mixes.slice(token * 16 + earlier, 1).load(scalar_layout), axis=0)
-                * deltas[earlier]
-            )
+            if PREFETCH_MIXES:
+                key_mix = key_mixes[token * (token - 1) // 2 + earlier]
+            else:
+                key_mix = gl.sum(
+                    mixes.slice(token * 16 + earlier, 1).load(scalar_layout), axis=0
+                )
+            residual -= key_mix * deltas[earlier]
         delta = (1.0 / (1.0 + gl.exp(-beta_logit_values[token]))) * residual
         deltas += (delta,)
         token_output = priors[token]
         for earlier in gl.static_range(token + 1):
-            token_output += (
-                gl.sum(
+            if PREFETCH_MIXES:
+                query_mix = query_mixes[token * (token + 1) // 2 + earlier]
+            else:
+                query_mix = gl.sum(
                     mixes.slice((8 + token) * 16 + earlier, 1).load(scalar_layout),
                     axis=0,
                 )
-                * deltas[earlier]
-            )
+            token_output += query_mix * deltas[earlier]
         live = output_offsets < gl.where(token < token_count, D, 0)
         if apply_norm:
             norm_rows.index(token).store(token_output.to(output.dtype.element_ty))

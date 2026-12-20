@@ -939,6 +939,7 @@ def test_public_retained_verify_preserves_output_norm(width, state_dtype):
     [
         pytest.param(1, 8, False, id="eight-splits"),
         pytest.param(3, 8, True, id="four-splits-null-row"),
+        pytest.param(12, 6, True, id="whole-head-eight-warps-null-row"),
         pytest.param(21, 6, False, id="whole-head-eight-warps"),
         pytest.param(22, 6, True, id="whole-head-four-warps-null-row"),
         pytest.param(24, 4, False, id="whole-head-short-window"),
@@ -1032,7 +1033,7 @@ def test_retained_gfx1250_output_norm_matches_the_separate_norm(batch, width, nu
         assert torch.equal(replayed, expected)
 
 
-# From 16 requests the gfx1250 verify takes the chunked WMMA kernel; these
+# From 12 requests the gfx1250 verify takes the chunked WMMA kernel; these
 # cases route smaller batches to it too: projected and raw gates, strided
 # arenas, histories that fit or fold, partial and empty windows, a null row,
 # BF16 state and the fused output norm.
