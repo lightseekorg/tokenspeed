@@ -1589,12 +1589,40 @@ def matmul(
                 f"baseline schedule; got N={N}, K={K}, block_n={block_n}, "
                 f"block_k={block_k}, schedule={schedule}, pingpong={pingpong}"
             )
-    grid_n = triton.cdiv(triton.cdiv(N, opt_flags.block_n), n_tiles)
-    grid = grid_m * grid_n * batch_size
-
     n_valid_slices = (
         a_ragged_metadata.n_slices if ragged_dimension == "M" else batch_size
     )
+
+    # Reuse one three-slot activation ring across four column tiles.
+    # For 30 and 36 rows, widen the two-tile schedule only on this path.
+    reuse_x = (
+        decode
+        and (n_tiles == 4 or (n_tiles == 2 and M in (30 * 16, 36 * 16)))
+        and (3 * 6 * 16 <= M <= 21 * 6 * 16 or 42 * 6 * 16 <= M <= 48 * 6 * 16)
+        and M % (6 * 16) == 0
+        and K == 384
+        and N == 3584
+        and kplane_rows == N
+        and n_valid_slices == 896
+        and block_m == 16
+        and block_k == block_n == 128
+        and num_buffers == 3
+        and num_warps == 4
+        and not partial_tdm
+        and gather_indx is None
+        and has_scatter
+        and y_rows == M
+        and activation_reduction_n == 1
+        and bias is None
+        and a_scale is None
+        and b_scale is not None
+        and a_torch.dtype == torch.float8_e4m3fn
+        and out_dtype == torch.bfloat16
+    )
+    if reuse_x:
+        n_tiles = 4
+    grid_n = triton.cdiv(triton.cdiv(N, opt_flags.block_n), n_tiles)
+    grid = grid_m * grid_n * batch_size
 
     a_storage = _canonicalize_storage(a.storage, 3)
     b_storage = _canonicalize_storage(b.storage, 3)
@@ -1670,34 +1698,7 @@ def matmul(
         **(
             {
                 "N_TILES": n_tiles,
-                # Four full N tiles reuse one three-slot activation ring
-                # for 7–21 or 42–48 groups of six rows with 16 routes each.
-                "REUSE_X": (
-                    n_tiles == 4
-                    and (
-                        7 * 6 * 16 <= M <= 21 * 6 * 16
-                        or 42 * 6 * 16 <= M <= 48 * 6 * 16
-                    )
-                    and M % (6 * 16) == 0
-                    and K == 384
-                    and N == 3584
-                    and kplane_rows == N
-                    and n_valid_slices == 896
-                    and block_m == 16
-                    and block_k == block_n == 128
-                    and num_buffers == 3
-                    and num_warps == 4
-                    and not partial_tdm
-                    and gather_indx is None
-                    and has_scatter
-                    and y_rows == M
-                    and activation_reduction_n == 1
-                    and bias is None
-                    and a_scale is None
-                    and b_scale is not None
-                    and a_torch.dtype == torch.float8_e4m3fn
-                    and out_dtype == torch.bfloat16
-                ),
+                "REUSE_X": reuse_x,
                 "W_CACHE_MODIFIER": _decode_w_cache_modifier(
                     int(b_torch.shape[0]) if b_torch.ndim == 3 else 1, K, N, M
                 ),
