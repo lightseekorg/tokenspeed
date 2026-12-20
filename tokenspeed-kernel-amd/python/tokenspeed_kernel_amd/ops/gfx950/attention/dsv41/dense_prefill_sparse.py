@@ -40,6 +40,8 @@ from tokenspeed_kernel_amd._triton import (
 
 __all__ = ["gluon_dsv41_dense_prefill_sparse_gfx950"]
 
+_FP32_LOWEST = gl.constexpr(-3.4028234663852886e38)
+
 
 @gluon.jit
 def _gather_kv_tile(
@@ -212,13 +214,16 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     LOG2E: gl.constexpr = 1.4426950408889634
     qk_scale = scale * LOG2E
     sink_head = head_block_idx * BLOCK_H + gl.arange(0, BLOCK_H, layout=sl_h_mma)
-    running_max = (
+    sink_log2 = (
         gl.load(
             attn_sink + sink_head,
         ).to(gl.float32)
         * LOG2E
     )
-    running_sum = gl.full([BLOCK_H], 1.0, gl.float32, sl_h_mma)
+    # A -inf sink starts from the lowest finite maximum with nothing summed,
+    # so a tile of only holes never computes exp2(-inf - -inf).
+    running_max = gl.maximum(sink_log2, _FP32_LOWEST)
+    running_sum = (sink_log2 > float("-inf")).to(gl.float32)
     acc = gl.zeros([BLOCK_H, BLOCK_D], gl.float32, mma)
 
     k_pos = gl.arange(0, BLOCK_K, layout=sl_k_kv)
@@ -590,13 +595,16 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     LOG2E: gl.constexpr = 1.4426950408889634
     qk_scale = scale * LOG2E
     sink_head = head_block_idx * BLOCK_H + gl.arange(0, BLOCK_H, layout=sl_h_mma)
-    running_max = (
+    sink_log2 = (
         gl.load(
             attn_sink + sink_head,
         ).to(gl.float32)
         * LOG2E
     )
-    running_sum = gl.full([BLOCK_H], 1.0, gl.float32, sl_h_mma)
+    # A -inf sink starts from the lowest finite maximum with nothing summed,
+    # so a tile of only holes never computes exp2(-inf - -inf).
+    running_max = gl.maximum(sink_log2, _FP32_LOWEST)
+    running_sum = (sink_log2 > float("-inf")).to(gl.float32)
     acc = gl.zeros([BLOCK_H, BLOCK_D], gl.float32, mma)
 
     k_pos = gl.arange(0, BLOCK_K, layout=sl_k_kv)
@@ -899,8 +907,9 @@ def gluon_dsv41_dense_prefill_sparse_gfx950(
         BLOCK_H=64,
         BLOCK_D=512,
         NUM_XCDS=num_xcds,
-        # Two values at most, so a workspace crossing 2 GiB compiles once more.
-        KV_INT64=kv3.numel() * kv3.element_size() >= 2**31,
+        # Sized by the whole allocation, not this view, so every batch's slice
+        # of one workspace runs the same compiled kernel.
+        KV_INT64=kv3.untyped_storage().nbytes() >= 2**31,
         num_warps=4,
     )
     return output

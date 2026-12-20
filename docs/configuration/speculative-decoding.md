@@ -258,9 +258,9 @@ verifier reads the recorded dense distribution for every position.
 Match the model, draft, output vocabulary, numerical mode, sampling parameters
 and backend on both roles. Dense chains include base DFlash, Eagle, multi-depth MTP and
 Markov DSpark. DFlash2 expands its sparse representation at the wire boundary.
-DeepSeek V4.1 DSpark only writes context during prefill. Its first decode
-uses one target draw before proposing locally. A later missing proposal
-fails the request. Trees require topology and remain outside this protocol.
+DeepSeek V4.1 DSpark sends its first block with the final prompt chunk.
+Decode verifies it immediately using the transferred SWA context and
+proposal distributions. Trees require topology and remain outside this protocol.
 
 Prefill samples one target token, the anchor. Each autoregressive draft step
 feeds its sampled token into the next step. The final prompt chunk sends the

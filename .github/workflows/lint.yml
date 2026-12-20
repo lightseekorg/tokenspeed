@@ -20,7 +20,7 @@ jobs:
       scheduler_cpp: ${{ steps.scheduler_cpp_changes.outputs.changed }}
       pre_commit_skip: ${{ steps.scheduler_cpp_changes.outputs.pre_commit_skip }}
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Classify changed files
         id: scheduler_cpp_changes
@@ -81,10 +81,10 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -154,10 +154,10 @@ jobs:
     # clang-tidy takes about 50 minutes on the four CPUs of ubuntu-latest.
     runs-on: ubuntu-latest-16-cores-hosted
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 

@@ -1893,30 +1893,32 @@ def test_dspark_block_expands_anchors_and_window_addressing(device):
 def test_dspark_sparse_outputs_preserve_inactive_rows_without_recompile(device):
     extends, width = 2, 3
     accept = torch.tensor([1, 0, 2], dtype=torch.int32, device=device)
-    positions = torch.tensor([50, 51, 52], dtype=torch.int64, device=device)
+    positions = torch.arange(50, 55, dtype=torch.int64, device=device)
     next_tokens = torch.full((3, width), -7, dtype=torch.int32, device=device)
-    starts = torch.empty(1, dtype=torch.int64, device=device)
+    starts = torch.empty(3, dtype=torch.int64, device=device)
 
     def run(outputs):
         tokens = torch.arange(
             10, 10 + outputs + width, dtype=torch.int32, device=device
         )
         next_tokens.fill_(-7)
+        starts.fill_(-1)
         dsv41.dspark_anchors(
             tokens,
             accept,
-            positions,
+            positions[outputs : outputs + width],
             extends,
             width,
             next_tokens,
-            starts,
+            starts[outputs : outputs + 1],
             num_prefill_outputs=outputs,
             decode_query_indptr=None,
         )
         assert next_tokens[:outputs, 0].tolist() == list(range(10, 10 + outputs))
         assert (next_tokens[outputs:extends] == -7).all()
         assert next_tokens[extends].tolist() == [10 + outputs + 1] * width
-        assert starts.tolist() == [51]
+        assert starts[:outputs].tolist() == [-1] * outputs
+        assert starts[outputs].item() == 51 + outputs
 
     run(1)
     with assert_no_triton_compile(implementation._dspark_anchors_kernel):

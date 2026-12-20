@@ -40,6 +40,16 @@ while it revalidates the registered range, which stalls decoding requests;
 parallel registration on such a host, disable NUMA balancing
 (`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
 on a host that keeps NUMA balancing brings the stalls back.
+
+Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
+takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
+and the kernel never moves. Registered pages are also moved by the kernel's
+memory compaction, routinely on a host whose memory the page cache fills, and
+each move suspends the process's GPU queues the same way; registration would
+ignore the variable. The pool is about half the node's memory
+(`mem_info_gtt_total` under the GPU's sysfs device), shared by every process on
+the node, so keep the sum of the ranks' Host L2 and snapshot pools below it; for
+larger ones, unset the variable and keep the registration default.
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
@@ -130,8 +140,11 @@ workspace from the KV cache budget and reduces dense-state folds. Each
 execution slot also holds a convolution ring sized by the verify width and
 convolution window. Prefill-only workers skip the decode workspace.
 
-Supported GDN and KDA configurations default to capacity 16. GDN keeps its
-usual verify path when the default capacity cannot hold the full window.
+Supported KDA configurations and GDN verify windows wider than one token
+default to capacity 16. GDN at verify width 1 (ordinary decode, or MTP with
+`--speculative-num-steps 0`) retains history only when the option is set,
+since it never replays candidates. GDN keeps its usual verify path when the
+default capacity cannot hold the full window.
 Retaining history for a wider window requires an explicit capacity.
 GDN supports ordinary decode and ReplaySSM chain verification with one
 pipeline stage and a disabled decode monokernel. The

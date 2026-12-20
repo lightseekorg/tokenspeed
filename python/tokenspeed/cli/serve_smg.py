@@ -394,6 +394,16 @@ def _free_port_avoiding_ephemeral_range() -> int:
     return port
 
 
+def _gateway_args_with_default_prometheus_host(
+    gateway_args: list[str], user_host: str
+) -> list[str]:
+    if "--prometheus-host" in gateway_args or any(
+        arg.startswith("--prometheus-host=") for arg in gateway_args
+    ):
+        return gateway_args
+    return [*gateway_args, "--prometheus-host", user_host]
+
+
 def _gateway_args_with_default_prometheus_port(gateway_args: list[str]) -> list[str]:
     """Bind the smg Prometheus exporter to a freshly allocated free port.
 
@@ -1019,6 +1029,9 @@ async def run_smg(
         # Wire the engine metrics port when Prometheus reporting is enabled.
         engine_args, metrics_url = _add_metrics_port(engine_args)
 
+        gateway_args = _gateway_args_with_default_prometheus_host(
+            gateway_args, user_host
+        )
         # Allocate the metrics port only now — see
         # _gateway_args_with_default_prometheus_port for why earlier is racy.
         gateway_args = _gateway_args_with_default_prometheus_port(gateway_args)
