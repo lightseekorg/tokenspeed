@@ -40,9 +40,30 @@ enum class HitAndPinnedMode {
     // evictions.
     kHitReacquire,
     // Full write-back Device pool with 100% of cached entries pinned by active
-    // requests, measuring steady-state rejected admission without eviction.
+    // requests. With one prefix-closed write-back group, Device segment ranking
+    // with pin reuse is enabled, so rejected admissions short-circuit via
+    // NumEntries - NumPinnedEntries == 0 in CouldFitAfterEviction without
+    // walking ranked segments or touching available_order.
     kAllPinnedReject,
+    // Full write-through Device pool with 100% of cached entries pinned by
+    // active requests. Without pin reuse, the first rejected admission lazily
+    // suspends every pinned entry out of available_order, and steady-state
+    // rejections stay O(groups) via PotentiallyEvictableEntries() == 0 without
+    // rescanning pinned entries.
+    kAllPinnedRejectWriteThrough,
 };
+
+inline bool IsAllPinnedMode(HitAndPinnedMode mode) {
+    switch (mode) {
+        case HitAndPinnedMode::kHitReacquire:
+            return false;
+        case HitAndPinnedMode::kAllPinnedReject:
+        case HitAndPinnedMode::kAllPinnedRejectWriteThrough:
+            return true;
+    }
+    Require(false, "unsupported HitAndPinnedMode");
+    return false;
+}
 
 struct HitAndPinnedConfig {
     std::int32_t branches;
@@ -85,7 +106,13 @@ inline SchedulerConfig MakeHitAndPinnedSchedulerConfig(const HitAndPinnedConfig&
     config.decode_input_tokens = 1;
     config.overlap_schedule_depth = 0;
     config.disable_l2_cache = false;
-    config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    if (workload.mode == HitAndPinnedMode::kAllPinnedRejectWriteThrough) {
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+        config.host_store_hold_max_plans = 0;
+        config.host_store_hold_max_blocks = 0;
+    } else {
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    }
     config.enable_l3_storage = false;
     config.enable_kv_cache_events = false;
     config.enable_short_prefill_first = false;
@@ -107,17 +134,23 @@ struct HitAndPinnedSample {
     Duration step;
     std::int64_t cached_device_pages{0};
     std::int64_t pinned_device_pages{0};
+    std::int64_t potentially_evictable_device_pages{0};
     std::int64_t cached_host_pages{0};
     std::uint64_t checksum{0};
 };
 
-// Populates a write-back fused Scheduler with `branches` disjoint prefix chains
-// of `pages_per_branch` pages, mirrored on Device and local Host L2.
-// - kHitReacquire frees setup handles so all entries sit cached and unpinned,
-//   then measures 100% prefix-hit reacquisition (Device touch + paired Host
-//   refresh) with zero evictions.
-// - kAllPinnedReject keeps every setup handle alive so 100% of Device capacity
-//   is pinned, then measures steady-state rejected admissions.
+// Populates a fused Scheduler with `branches` disjoint prefix chains of
+// `pages_per_branch` pages, mirrored on Device and local Host L2.
+// - kHitReacquire uses write-back and frees setup handles so all entries sit
+//   cached and unpinned, then measures 100% prefix-hit reacquisition (Device
+//   touch + paired Host refresh) with zero evictions.
+// - kAllPinnedReject uses write-back and keeps every setup handle alive so 100%
+//   of Device capacity is pinned; Device segment ranking with pin reuse is
+//   active, so steady-state rejections guard the pinned-counter short-circuit
+//   and protect against walking ranked segments.
+// - kAllPinnedRejectWriteThrough uses write-through (no pin reuse) and keeps
+//   every setup handle alive; sample 1 lazily suspends pinned entries out of
+//   available_order, and steady-state rejections guard against rescanning them.
 class HitAndPinnedWorkload {
 public:
     explicit HitAndPinnedWorkload(HitAndPinnedConfig config)
@@ -127,16 +160,18 @@ public:
           miss_hashes_{},
           pinned_tables_{},
           next_branch_(0),
-          checksum_(0) {
+          checksum_(0),
+          reuses_device_pins_(false) {
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler_);
         CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
         const BlockPool& device_pool = store.DevicePool();
         BlockPool* host_pool = store.HostPool();
         Require(host_pool != nullptr, "hit_and_pinned benchmark requires an enabled Host pool");
 
+        const bool keep_pinned = IsAllPinnedMode(config_.mode);
         const std::int32_t branch_tokens = config_.pages_per_branch * HitAndPinnedConfig::kPageSize;
         branch_hashes_.reserve(static_cast<std::size_t>(config_.branches));
-        if (config_.mode == HitAndPinnedMode::kAllPinnedReject) {
+        if (keep_pinned) {
             pinned_tables_.reserve(static_cast<std::size_t>(config_.branches));
         }
 
@@ -152,8 +187,8 @@ public:
             CacheCompletedBlocksForTest(coordinator, tables, hashes, result->access_epoch,
                                         /*first_new_prefix_page=*/0, branch_tokens, CacheBoundaryKind::kEndpoint,
                                         /*stream_completed_to_host=*/false, /*publish_state=*/false);
-            // Mirror every published Device page on Host L2 so write-back
-            // paired-Host tracking and refresh paths are active.
+            // Mirror every published Device page on Host L2 so paired-Host
+            // tracking and refresh paths are populated consistently.
             for (std::int32_t p = 0; p < config_.pages_per_branch; ++p) {
                 CacheBlockRef host_block = host_pool->AcquireBlock(0);
                 Require(static_cast<bool>(host_block), "setup Host mirror block must allocate");
@@ -162,7 +197,7 @@ public:
                     CacheKey{.group_id = 0, .content_hash = ContentHash{hashes[static_cast<std::size_t>(p)]}},
                     std::nullopt);
             }
-            if (config_.mode == HitAndPinnedMode::kAllPinnedReject) {
+            if (keep_pinned) {
                 pinned_tables_.push_back(std::move(tables));
             }
             branch_hashes_.push_back(std::move(hashes));
@@ -171,13 +206,30 @@ public:
         const auto& index = coordinator.GroupPrefixIndex(0);
         Require(index.NumEntries(device_pool) == config_.TotalPages(), "all setup pages must be cached on Device");
         Require(index.NumEntries(*host_pool) == config_.TotalPages(), "all setup pages must be cached on Host");
-        if (config_.mode == HitAndPinnedMode::kHitReacquire) {
-            Require(index.NumPinnedEntries(device_pool) == 0, "hit_reacquire setup must leave Device entries unpinned");
-        } else {
-            Require(index.NumPinnedEntries(device_pool) == config_.TotalPages(),
-                    "all_pinned_reject setup must pin every Device entry");
-            Require(device_pool.NumEmptyLcmBlocks() == 0, "all_pinned_reject setup must fill Device capacity");
-            miss_hashes_ = MakePromptHashes(config_.branches + 1, config_.query_pages);
+        reuses_device_pins_ = store.Boundaries().ReusesDevicePins();
+        switch (config_.mode) {
+            case HitAndPinnedMode::kHitReacquire:
+                Require(index.NumPinnedEntries(device_pool) == 0,
+                        "hit_reacquire setup must leave Device entries unpinned");
+                break;
+            case HitAndPinnedMode::kAllPinnedReject:
+                Require(reuses_device_pins_, "all_pinned_reject requires write-back Device pin reuse");
+                Require(index.NumPinnedEntries(device_pool) == config_.TotalPages(),
+                        "all_pinned_reject setup must pin every Device entry");
+                Require(device_pool.NumEmptyLcmBlocks() == 0, "all_pinned_reject setup must fill Device capacity");
+                miss_hashes_ = MakePromptHashes(config_.branches + 1, config_.query_pages);
+                break;
+            case HitAndPinnedMode::kAllPinnedRejectWriteThrough:
+                Require(!reuses_device_pins_, "all_pinned_reject_write_through requires Device pin reuse disabled");
+                Require(index.NumPinnedEntries(device_pool) == config_.TotalPages(),
+                        "all_pinned_reject_write_through setup must pin every Device entry");
+                Require(device_pool.NumEmptyLcmBlocks() == 0,
+                        "all_pinned_reject_write_through setup must fill Device capacity");
+                Require(
+                    static_cast<std::int64_t>(index.PotentiallyEvictableEntries(device_pool)) == config_.TotalPages(),
+                    "all_pinned_reject_write_through setup must start with every Device entry in available_order");
+                miss_hashes_ = MakePromptHashes(config_.branches + 1, config_.query_pages);
+                break;
         }
     }
 
@@ -219,6 +271,7 @@ public:
         const auto result = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt,
                                               std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
         Require(!result.has_value(), "all_pinned_reject admission must fail when every Device page is pinned");
+        Require(tables[0].NumBlocks() == 0, "all_pinned_reject must not allocate blocks on rejection");
         Require(coordinator.DeviceEvictions().admission.blocks == evictions_before,
                 "all_pinned_reject must not evict pinned pages");
         return 1U;
@@ -245,6 +298,8 @@ public:
         const auto& index = coordinator.GroupPrefixIndex(0);
         const std::int64_t cached_device = index.NumEntries(store.DevicePool());
         const std::int64_t pinned_device = index.NumPinnedEntries(store.DevicePool());
+        const std::int64_t potentially_evictable_device =
+            static_cast<std::int64_t>(index.PotentiallyEvictableEntries(store.DevicePool()));
         const std::int64_t cached_host = index.NumEntries(*store.HostPool());
         Require(cached_device == config_.TotalPages(), "Device cached page count drifted");
         Require(cached_host == config_.TotalPages(), "Host cached page count drifted");
@@ -258,12 +313,20 @@ public:
             .step = step,
             .cached_device_pages = cached_device,
             .pinned_device_pages = pinned_device,
+            .potentially_evictable_device_pages = potentially_evictable_device,
             .cached_host_pages = cached_host,
             .checksum = checksum_,
         };
     }
 
     const HitAndPinnedConfig& Config() const { return config_; }
+    bool ReusesDevicePins() const { return reuses_device_pins_; }
+    std::int64_t PotentiallyEvictableDevicePages() {
+        CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler_);
+        const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+        return static_cast<std::int64_t>(
+            coordinator.GroupPrefixIndex(0).PotentiallyEvictableEntries(store.DevicePool()));
+    }
 
 private:
     static std::vector<std::string> MakePromptHashes(std::int32_t prompt_id, std::int32_t num_pages) {
@@ -282,6 +345,7 @@ private:
     std::vector<std::vector<BlockTable>> pinned_tables_;
     std::size_t next_branch_;
     std::uint64_t checksum_;
+    bool reuses_device_pins_;
 };
 
 }  // namespace tokenspeed::benchmark

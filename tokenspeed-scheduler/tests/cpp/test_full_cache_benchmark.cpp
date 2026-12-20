@@ -269,6 +269,7 @@ TEST(HitAndPinnedBenchmark, ReacquiresMirroredHitsAndRejectsAllPinnedPool) {
         const auto sample = hit_workload.RunSample(4);
         EXPECT_EQ(sample.cached_device_pages, 32);
         EXPECT_EQ(sample.pinned_device_pages, 0);
+        EXPECT_EQ(sample.potentially_evictable_device_pages, 32);
         EXPECT_EQ(sample.cached_host_pages, 32);
         EXPECT_GT(sample.checksum, 0U);
         ExpectConsistent(sample.step, 1, "hit_reacquire");
@@ -281,10 +282,15 @@ TEST(HitAndPinnedBenchmark, ReacquiresMirroredHitsAndRejectsAllPinnedPool) {
         .mode = HitAndPinnedMode::kAllPinnedReject,
     };
     HitAndPinnedWorkload pinned_workload(pinned_config);
+    EXPECT_TRUE(pinned_workload.ReusesDevicePins());
+    EXPECT_EQ(pinned_workload.PotentiallyEvictableDevicePages(), 32);
     for (int repeat = 0; repeat < 3; ++repeat) {
         const auto sample = pinned_workload.RunSample(4);
         EXPECT_EQ(sample.cached_device_pages, 32);
         EXPECT_EQ(sample.pinned_device_pages, 32);
+        // Write-back with pin reuse short-circuits via pinned counters before
+        // touching available_order.
+        EXPECT_EQ(sample.potentially_evictable_device_pages, 32);
         EXPECT_EQ(sample.cached_host_pages, 32);
         EXPECT_GT(sample.checksum, 0U);
         ExpectConsistent(sample.step, 1, "all_pinned_reject");
@@ -293,6 +299,30 @@ TEST(HitAndPinnedBenchmark, ReacquiresMirroredHitsAndRejectsAllPinnedPool) {
     EXPECT_THROW((HitAndPinnedConfig{0, 4, 4, HitAndPinnedMode::kHitReacquire}.Validate()), std::runtime_error);
     EXPECT_THROW((HitAndPinnedConfig{4, 4, 5, HitAndPinnedMode::kHitReacquire}.Validate()), std::runtime_error);
     EXPECT_NO_THROW((HitAndPinnedConfig{4, 4, 5, HitAndPinnedMode::kAllPinnedReject}.Validate()));
+    EXPECT_NO_THROW((HitAndPinnedConfig{4, 4, 5, HitAndPinnedMode::kAllPinnedRejectWriteThrough}.Validate()));
+}
+
+TEST(HitAndPinnedBenchmark, WriteThroughAllPinnedLazilySuspendsAvailableOrder) {
+    const HitAndPinnedConfig wt_config{
+        .branches = 8,
+        .pages_per_branch = 4,
+        .query_pages = 2,
+        .mode = HitAndPinnedMode::kAllPinnedRejectWriteThrough,
+    };
+    HitAndPinnedWorkload wt_workload(wt_config);
+    EXPECT_FALSE(wt_workload.ReusesDevicePins());
+    EXPECT_EQ(wt_workload.PotentiallyEvictableDevicePages(), 32);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto sample = wt_workload.RunSample(4);
+        EXPECT_EQ(sample.cached_device_pages, 32);
+        EXPECT_EQ(sample.pinned_device_pages, 32);
+        // Without pin reuse, sample 1 lazily suspends every pinned entry out of
+        // available_order so subsequent rejections stay O(groups).
+        EXPECT_EQ(sample.potentially_evictable_device_pages, 0);
+        EXPECT_EQ(sample.cached_host_pages, 32);
+        EXPECT_GT(sample.checksum, 0U);
+        ExpectConsistent(sample.step, 1, "all_pinned_reject_write_through");
+    }
 }
 
 }  // namespace

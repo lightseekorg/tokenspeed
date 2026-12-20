@@ -34,7 +34,8 @@ namespace {
 HitAndPinnedMode ParseMode(std::string_view mode) {
     if (mode == "hit_reacquire") return HitAndPinnedMode::kHitReacquire;
     if (mode == "all_pinned_reject") return HitAndPinnedMode::kAllPinnedReject;
-    Require(false, "mode must be hit_reacquire or all_pinned_reject");
+    if (mode == "all_pinned_reject_write_through") return HitAndPinnedMode::kAllPinnedRejectWriteThrough;
+    Require(false, "mode must be hit_reacquire, all_pinned_reject, or all_pinned_reject_write_through");
     return HitAndPinnedMode::kHitReacquire;
 }
 
@@ -62,6 +63,7 @@ void Run(const HitAndPinnedConfig& config, int ops_per_sample, int warmups, int 
               << ",\"warmups\":" << warmups << ",\"repeats\":" << repeats
               << ",\"cached_device_pages\":" << samples.back().cached_device_pages
               << ",\"pinned_device_pages\":" << samples.back().pinned_device_pages
+              << ",\"potentially_evictable_device_pages\":" << samples.back().potentially_evictable_device_pages
               << ",\"cached_host_pages\":" << samples.back().cached_host_pages
               << ",\"checksum\":" << samples.back().checksum << ",\"fill_seconds\":" << fill_seconds;
     PrintTiming("step", samples, &HitAndPinnedSample::step);
@@ -76,7 +78,7 @@ int main(int argc, char** argv) {
         namespace bench = tokenspeed::benchmark;
         bench::Require(argc == 8,
                        "usage: benchmark BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE WARMUPS REPEATS "
-                       "hit_reacquire|all_pinned_reject");
+                       "hit_reacquire|all_pinned_reject|all_pinned_reject_write_through");
         const std::string_view mode = argv[7];
         bench::Run(bench::HitAndPinnedConfig{.branches = bench::ParseNonnegative(argv[1]),
                                              .pages_per_branch = bench::ParseNonnegative(argv[2]),

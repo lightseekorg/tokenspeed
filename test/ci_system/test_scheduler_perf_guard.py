@@ -85,9 +85,10 @@ def _results(
     waiting_1024_admit: float = 100.0,
     waiting_1024_api: float = 1200.0,
     aged_512_admit: float = 105.0,
-    hit_reacquire_4k_admit: float = 105.0,
-    hit_reacquire_4k_step: float = 205.0,
+    hit_reacquire_64k_admit: float = 105.0,
+    hit_reacquire_64k_step: float = 205.0,
     all_pinned_reject_4k_admit: float = 102.0,
+    all_pinned_wt_16k_admit: float = 102.0,
 ) -> dict[str, dict[str, float]]:
     results = {}
     for case in guard.INSTRUCTION_CASES:
@@ -108,9 +109,10 @@ def _results(
     results["waiting_full_slots_1024"]["admit"] = waiting_1024_admit
     results["waiting_full_slots_1024"]["api"] = waiting_1024_api
     results["aged_cache_512_dspark"]["admit"] = aged_512_admit
-    results["hit_reacquire_4k"]["admit"] = hit_reacquire_4k_admit
-    results["hit_reacquire_4k"]["step"] = hit_reacquire_4k_step
+    results["hit_reacquire_64k"]["admit"] = hit_reacquire_64k_admit
+    results["hit_reacquire_64k"]["step"] = hit_reacquire_64k_step
     results["all_pinned_reject_4k"]["admit"] = all_pinned_reject_4k_admit
+    results["all_pinned_wt_16k"]["admit"] = all_pinned_wt_16k_admit
     return results
 
 
@@ -227,15 +229,16 @@ def test_hit_and_pinned_scaling_checks_block_on_bootstrap():
     assert _status(ok, "hit_reacquire_vs_cache_size") == "passed"
     assert _status(ok, "hit_reacquire_step_vs_cache_size") == "passed"
     assert _status(ok, "all_pinned_reject_vs_entries") == "passed"
+    assert _status(ok, "all_pinned_wt_reject_vs_entries") == "passed"
 
     hit_scan = guard.instruction_report(
-        base, _results(1.0, 100.0, hit_reacquire_4k_admit=300.0)
+        base, _results(1.0, 100.0, hit_reacquire_64k_admit=300.0)
     )
     assert hit_scan["status"] == "regression"
     assert _status(hit_scan, "hit_reacquire_vs_cache_size") == "regression"
 
     hit_step_scan = guard.instruction_report(
-        base, _results(1.0, 100.0, hit_reacquire_4k_step=400.0)
+        base, _results(1.0, 100.0, hit_reacquire_64k_step=400.0)
     )
     assert hit_step_scan["status"] == "regression"
     assert _status(hit_step_scan, "hit_reacquire_step_vs_cache_size") == "regression"
@@ -246,6 +249,14 @@ def test_hit_and_pinned_scaling_checks_block_on_bootstrap():
     )
     assert pinned_scan["status"] == "regression"
     assert _status(pinned_scan, "all_pinned_reject_vs_entries") == "regression"
+    assert _status(pinned_scan, "all_pinned_wt_reject_vs_entries") == "passed"
+
+    wt_pinned_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, all_pinned_wt_16k_admit=390.0)
+    )
+    assert wt_pinned_scan["status"] == "regression"
+    assert _status(wt_pinned_scan, "all_pinned_wt_reject_vs_entries") == "regression"
+    assert _status(wt_pinned_scan, "all_pinned_reject_vs_entries") == "passed"
 
 
 def test_timing_uses_the_median_round():
@@ -443,9 +454,23 @@ printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\
     ]
     assert {item["classification"] for item in full_comparisons} == {"within_budget"}
     assert _status(report, "aged_cache_admit_vs_parents") == "passed"
+    hit_and_pinned_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith(("hit_reacquire_", "all_pinned_"))
+    ]
+    assert {item["classification"] for item in hit_and_pinned_comparisons} == {
+        "bootstrap"
+    }
+    assert _status(report, "hit_reacquire_vs_cache_size") == "passed"
+    assert _status(report, "hit_reacquire_step_vs_cache_size") == "passed"
+    assert _status(report, "all_pinned_reject_vs_entries") == "passed"
+    assert _status(report, "all_pinned_wt_reject_vs_entries") == "passed"
     assert not (out_dir / "base" / "aged_cache_128_dspark-1.callgrind").exists()
     assert not (out_dir / "base" / "host_stats_query_4k-1.callgrind").exists()
+    assert not (out_dir / "base" / "all_pinned_wt_4k-2.callgrind").exists()
     assert (out_dir / "candidate" / "aged_cache_128_dspark-1.callgrind").exists()
+    assert (out_dir / "candidate" / "all_pinned_wt_16k-6.callgrind").exists()
 
     # Candidate missing a required toggle or metric symbol must fail immediately.
     bad_nm = tmp_path / "fake-nm-missing-candidate"

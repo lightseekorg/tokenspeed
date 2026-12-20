@@ -289,23 +289,31 @@ The final argument selects the capacity condition:
 
 ## Benchmark prefix hit reacquisition and all-pinned rejection
 
-The `tokenspeed_scheduler_hit_and_pinned_benchmark` target populates a
-write-back fused scheduler with `BRANCHES` disjoint chains of `PAGES_PER_BRANCH`
-pages mirrored on Device and local Host L2. Build the target as described in
+The `tokenspeed_scheduler_hit_and_pinned_benchmark` target populates a fused
+scheduler with `BRANCHES` disjoint chains of `PAGES_PER_BRANCH` pages mirrored
+on Device and local Host L2. Build the target as described in
 [Build the full-cache benchmark](#build-the-full-cache-benchmark), but use
 `tokenspeed_scheduler_hit_and_pinned_benchmark` as the target. Pass arguments
 in the following order:
 
 ```text
-BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE WARMUPS REPEATS hit_reacquire|all_pinned_reject
+BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE WARMUPS REPEATS hit_reacquire|all_pinned_reject|all_pinned_reject_write_through
 ```
 
-- `hit_reacquire` frees setup handles and repeatedly probes, admits, and
-  releases 100% Device prefix hits, exercising Device touch and paired Host
-  recency refresh with zero evictions.
-- `all_pinned_reject` keeps every setup handle alive so 100% of Device capacity
-  is pinned, then measures steady-state rejected admissions to guard O(groups)
-  all-pinned short-circuiting.
+- `hit_reacquire` uses write-back, frees setup handles, and repeatedly probes,
+  admits, and releases 100% Device prefix hits, exercising Device touch and
+  paired Host recency refresh with zero evictions.
+- `all_pinned_reject` uses write-back and keeps every setup handle alive so
+  100% of Device capacity is pinned. With one prefix-closed write-back group,
+  Device segment ranking with pin reuse is active, so steady-state rejected
+  admissions guard the O(groups) pinned-counter short-circuit
+  (`NumEntries - NumPinnedEntries == 0`) and protect against walking ranked
+  segments.
+- `all_pinned_reject_write_through` uses write-through (pin reuse disabled) and
+  keeps every setup handle alive so 100% of Device capacity is pinned. Sample 1
+  lazily suspends every pinned entry out of `available_order`, and steady-state
+  rejected admissions guard O(groups) rejection via
+  `PotentiallyEvictableEntries() == 0` without rescanning pinned entries.
 
 ## Run the CI performance guard
 
@@ -322,8 +330,8 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   `HostCache::CacheHostBlock`, for Host L2 summaries and writes. On multi-group
   packed aged caches, it counts instructions in
   `AgedCacheWorkload::RunAdmitStep` while checking `CacheCoordinator::Admit`.
-  On write-back mirrored caches, it counts instructions in
-  `HitAndPinnedWorkload::RunHitReacquireStep` and
+  On mirrored Device+Host caches (write-back and write-through), it counts
+  instructions in `HitAndPinnedWorkload::RunHitReacquireStep` and
   `HitAndPinnedWorkload::RunAllPinnedRejectStep`, collecting the whole step
   plus an inclusive check on `CacheCoordinator::Admit`.
   Each case runs twice with different sample counts and takes the difference
@@ -340,8 +348,11 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   not trigger `Admit` or superlinear planning when request slots are full.
   Multi-group packed eviction in an aged cache must stay bounded as parent
   count grows 4x. Mirrored prefix-hit reacquisition (both `Admit` and the full
-  probe/admit/release step) must not scale with total cache size, and
-  steady-state all-pinned rejection must not scan pinned entries.
+  probe/admit/release step) must not scale with total cache size (16K to 64K
+  pages), write-back all-pinned rejection must short-circuit via pinned
+  counters without walking ranked segments, and write-through all-pinned
+  rejection must lazily suspend pinned entries once and stay O(groups) without
+  rescanning them.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
