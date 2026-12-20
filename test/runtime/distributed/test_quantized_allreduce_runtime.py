@@ -25,8 +25,8 @@ the limit a MoE layer's deferred routes are finalized inside the quantized
 kernel, bitwise the separate finalize, without the finalize launch; and a
 draft of another width fuses on the state prepared for its width."""
 
-import socket
 import traceback
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -44,12 +44,6 @@ DRAFT_HIDDEN = 4096
 MAX_FUSED = 256
 MAX_ROWS = 1024
 EPS = 1e-5
-
-
-def _port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
 
 
 def _exact(partials, residual, weight):
@@ -127,7 +121,7 @@ def _check_deferred_moe_combine(manager, norm, process_group, rank, rows) -> Non
     assert names == ["iris_quantized_residual_rmsnorm"], names
 
 
-def _main(rank: int, port: int) -> None:
+def _main(rank: int, rendezvous: str) -> None:
     from tokenspeed_kernel.ops.communication import (
         quantized_allreduce_residual_rmsnorm,
     )
@@ -151,7 +145,7 @@ def _main(rank: int, port: int) -> None:
         rank=rank, world_size=WORLD, attn_tp_size=WORLD, dense_tp_size=WORLD
     )
     pg_manager.init_distributed(
-        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="nccl"
+        mapping, distributed_init_method=rendezvous, backend="nccl"
     )
     group = mapping.attn.tp_group
     pg_manager.init_process_group(group)
@@ -251,9 +245,9 @@ def _main(rank: int, port: int) -> None:
     dist.barrier()
 
 
-def _worker(rank, port, error_dict):
+def _worker(rank, rendezvous, error_dict):
     try:
-        _main(rank, port)
+        _main(rank, rendezvous)
     except Exception:
         error_dict[rank] = traceback.format_exc()
     finally:
@@ -266,6 +260,6 @@ def test_comm_manager_quantizes_only_rows_past_the_exact_kernels():
         pytest.skip(f"Need {WORLD} GPUs, have {torch.cuda.device_count()}")
     pytest.importorskip("iris")
     error_dict = mp.Manager().dict()
-    mp.spawn(_worker, args=(_port(), error_dict), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(file_rendezvous(), error_dict), nprocs=WORLD, join=True)
     if error_dict:
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
