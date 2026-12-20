@@ -499,6 +499,14 @@ class BaseDrafter:
 
     publishes_verify_rows_in_graph = False
 
+    def eager_decode_layout(
+        self, ctx: ForwardContext, *, bs: int
+    ) -> AbstractContextManager:
+        """Wrap the eager target forward of a decode of ``bs`` requests (no
+        decode graph serves it), after its metadata refresh. Default: the
+        native full-width layout."""
+        return nullcontext()
+
     def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
         """Mark live target rows for ``bs`` requests in the packed graph."""
         raise ValueError(f"{type(self).__name__} does not support packed verification")

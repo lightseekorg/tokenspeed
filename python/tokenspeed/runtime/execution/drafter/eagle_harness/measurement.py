@@ -213,10 +213,10 @@ class CostMeasurement:
         rank: int,
         eos_token: int,
         device: torch.device,
-        verify_full_window: Callable[[int], bool],
+        verify_full_window: Callable[[], bool],
     ) -> None:
         self.run_dir = run_dir
-        # Whether every verify of a batch of n requests forwards the full window.
+        # Whether every verify forwards the full window.
         self.verify_full_window = verify_full_window
         self.config_path = os.path.join(run_dir, "config", "measure_config.json")
         self.tree_depth = tree_depth
@@ -336,6 +336,6 @@ class CostMeasurement:
         ``test/bs_<n>``; returns that directory."""
         test_dir = os.path.join(self.run_dir, "test", f"bs_{self.measured_batch_size}")
         save_records(test_dir, self.records)
-        write_full_window(test_dir, self.verify_full_window(self.measured_batch_size))
+        write_full_window(test_dir, self.verify_full_window())
         self.written = True
         return test_dir

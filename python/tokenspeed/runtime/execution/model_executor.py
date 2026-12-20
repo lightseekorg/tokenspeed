@@ -1933,7 +1933,9 @@ class ModelExecutor:
                 positions = self.input_buffers.mrope_positions_buf[:, rows]
             else:
                 positions = self.input_buffers.positions_buf[rows]
-        elif ctx.query_shard is not None:
+        else:
+            # The override spans the whole span too (an eager narrower verify
+            # forwards its leading rows: EagleHarness.target_forward_context).
             positions = positions[..., rows]
         input_ids = self.input_buffers.input_ids_buf[rows]
         model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)

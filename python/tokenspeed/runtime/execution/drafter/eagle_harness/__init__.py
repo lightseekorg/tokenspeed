@@ -42,17 +42,19 @@ decode graph is captured at 8, 16, 32, ... rows per request below the full
 window ``N`` (a batch's start at 4) and at ``N``
 (``decode_graph_query_capacities``), and the next forward replays the
 narrowest that holds the round's ``verify_num`` nodes
-(``prepare_decode_graph_token_layout``). A batch forwards each request's
-leading ``R`` window rows, gathered request-major with their tree metadata
-(``target_forward_context``). The round's finalize mirrors
+(``prepare_decode_graph_token_layout``); a batch no decode graph serves
+forwards eagerly at that width (``eager_decode_layout``). A batch forwards
+each request's leading ``R`` window rows, gathered request-major with their
+tree metadata (``target_forward_context``). The round's finalize mirrors
 ``verify_num`` to a pinned host word, tagged with the round as the go flags
 (``eagle_harness_policy_select_verify``); after ``complete_round`` the host
 waits on the finalize's event, which the depths' launches already waited
 behind, and reads it. ``pad_verify_rows`` pads the target's outputs back to
 ``N`` rows per request. A batch holding a request whose tree no tracked round
 drafted (another request's round ran since, or its slot was reset:
-``on_slots_reset``), eager forwards, chains, attention DP,
-vocabulary-sharded logits and DP sampling verify the full window.
+``on_slots_reset``), servers without decode graphs (``--enforce-eager``),
+chains, attention DP, vocabulary-sharded logits and DP sampling verify the
+full window.
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 

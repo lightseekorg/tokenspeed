@@ -133,24 +133,15 @@ def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
 
 def test_rounds_book_under_the_row_their_batch_reads():
     sizes = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
-    # Decode graphs serve 1 to 80 requests (the default capture size).
-    booked = booked_batch_sizes(sizes, 130, frozenset(range(1, 81)))
-    # A graph's batch: the largest cost data batch size not above it, whose
-    # table row it reads.
-    graphs = {1: 1, 3: 2, 13: 12, 15: 12, 16: 16, 23: 16, 79: 64, 80: 64}
-    assert {bs: booked[bs] for bs in graphs} == graphs
-    # An eager (full-window) batch: the smallest not below it, past the
-    # graphs' rows; none past the cost data.
-    eager = {81: 96, 96: 96, 97: 128, 128: 128, 129: 0}
-    assert {bs: booked[bs] for bs in eager} == eager
-    # Every batch replays a graph: none below the cost data.
-    assert booked_batch_sizes((4, 8), 9, None) == [0, 0, 0, 0, 4, 4, 4, 4, 8, 8]
-    # Unpadded graphs of 1 to 32 and 64 requests: an eager batch whose next
-    # cost data batch size a graphed batch reads books nowhere.
-    graphed = frozenset(range(1, 33)) | {64}
-    booked = booked_batch_sizes((32, 48, 64, 96), 100, graphed)
-    eager = {33: 0, 49: 0, 63: 0, 64: 64, 65: 96, 96: 96, 97: 0}
-    assert {bs: booked[bs] for bs in eager} == eager
+    booked = booked_batch_sizes(sizes, 130)
+    # The largest cost data batch size not above it, whose table row it
+    # reads: a decode graph's batch (1 to 80 by default) and an eager one
+    # (past 80) alike.
+    rows = {1: 1, 3: 2, 13: 12, 15: 12, 16: 16, 23: 16, 80: 64}
+    rows |= {81: 64, 96: 96, 97: 96, 128: 128, 129: 128}
+    assert {bs: booked[bs] for bs in rows} == rows
+    # None below the cost data.
+    assert booked_batch_sizes((4, 8), 9) == [0, 0, 0, 0, 4, 4, 4, 4, 8, 8]
 
 
 def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
@@ -161,7 +152,7 @@ def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
         accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
     )
     cpu = torch.device("cpu")
-    stats = AcceptStats(8, booked_batch_sizes((12, 16), 16, None), 16, cpu)
+    stats = AcceptStats(8, booked_batch_sizes((12, 16), 16), 16, cpu)
     ranked = torch.arange(1, 9, dtype=torch.float32)
     # Every request accepts slots 0, 2, 5 (flat indices b * 8 + slot).
     slots = torch.tensor([0, 2, 5, -1, -1, -1, -1, -1], dtype=torch.int32)

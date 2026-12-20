@@ -145,11 +145,8 @@ run on the draft-tree path and share its requirements, with these limits:
   others), and within the serving modes' row limit below. The cost data
   should cover the served batch sizes
   (`measure_run --max-bs`): a larger batch uses the largest measured one's
-  costs. Speculative serving runs batches past
-  `--max-cudagraph-capture-size` (80 by default; 8 on GPUs under 25 GB
-  with fewer than 4 ranks) eagerly; `measure_run`'s engine keeps the
-  default and records, with each batch size's costs, whether it verified
-  that batch at the full window.
+  costs. `measure_run` records, with each batch size's costs, whether its
+  engine verified that batch at the full window.
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
@@ -171,7 +168,9 @@ run on the draft-tree path and share its requirements, with these limits:
 
 On ROCm a tree round verifies its requests at the narrowest captured verify
 width holding the round's `verify_num` nodes: 8, 16, 32, ... below the full
-window (a batch's start at 4), then the full window.
+window (a batch's start at 4), then the full window. A batch past
+`--max-cudagraph-capture-size` (80 by default; 8 on GPUs under 25 GB with
+fewer than 4 ranks) runs eagerly at the same width.
 A narrower verify runs faster but accepts fewer tokens, and which width wins
 depends on the target, the draft, the GPU, the batch size and the context.
 EAGLE-Harness caps each round's verify width with a verify width table (the
@@ -227,11 +226,9 @@ run directory that serving reads (`--speculative-data-path RUN`):
    accepted tokens per round millisecond and prints the table: the
    acceptance curves and the round times come from the logs, and
    measure_run's costs only add the verify cost differences between widths
-   and contexts. Batch sizes the cost data records as
-   verifying the full window (those `measure_run`'s engine ran eagerly, past
-   its capture size) cap nothing; `--max-graph-bs N` treats the batches
-   above `N` so too, for a server with a smaller
-   `--max-cudagraph-capture-size`:
+   and contexts. Batch sizes the cost data records as verifying the full
+   window cap nothing (in cost data from before the record: those past 80,
+   which its engine ran eagerly):
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
@@ -266,14 +263,11 @@ or shipped, caps it per batch), fewer when the tree drafts fewer nodes
 (`1 + topk + (steps - 1) * topk^2`) or its cost data measured only narrower
 widths (cost data measured with `--num-draft-tokens 8` serves window 8;
 exec mode 2, which measures into the run directory, does not read it).
-Batches past `--max-cudagraph-capture-size` verify the whole window eagerly,
-so a wider window costs most at high concurrency: on MI355X, window 32 runs
-256 requests a third slower than window 16 at the default capture size.
-At window 16 with `--max-num-seqs` above 80 (the default capture size),
-raise `--max-cudagraph-capture-size` too: on MI355X, 128 concurrent requests
-ran 15.8% faster with it set to 128. `measure_run` keeps the default, so a
-table built from its cost data caps no measured batch size above 80. On ROCm,
-`--sampling-backend triton` fails to capture
+The table caps eager batches (past `--max-cudagraph-capture-size`) too, so a
+wider window costs little at high concurrency: on MI355X at the default
+capture size, window 32 runs 256 requests 6% slower than window 16, and a
+capture size of 128 runs 128 concurrent requests at window 16 within 1% of
+the default. On ROCm, `--sampling-backend triton` fails to capture
 (`hipErrorStreamCaptureUnsupported`) 192 requests at window 16 and 128 at
 window 32; 160 and 80 capture.
 The server logs the window it picks; an explicit
@@ -281,11 +275,9 @@ The server logs the window it picks; an explicit
 from its own run directory: across nodes, set the window explicitly.
 
 The server logs the table it runs (`EAGLE-Harness verify width table`).
-Chains, platforms whose rounds chain on the device (CUDA), servers without
-decode graphs (`--enforce-eager`) and batch sizes no decode graph serves
-(past `--max-cudagraph-capture-size`, or between capture sizes under
-`--disable-cuda-graph-padding`) always verify the full window, and no table
-caps their trees. Attention DP and vocabulary-sharded or DP-sampled logits
+Chains, platforms whose rounds chain on the device (CUDA) and servers
+without decode graphs (`--enforce-eager`) always verify the full window, and
+no table caps their trees. Attention DP and vocabulary-sharded or DP-sampled logits
 verify the full window too, but an explicit
 `TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees.
 

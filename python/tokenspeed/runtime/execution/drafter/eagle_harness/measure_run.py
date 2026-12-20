@@ -32,8 +32,8 @@ rounds record the draft and verify stage samples, see :mod:`measurement`),
 then times one attention layer of the target's verify and of the draft's
 lanes over the context range with the kernels serving runs
 (:func:`attention_samples`), at the rows the engine's verifies forwarded
-(its full-window record: chains, rounds chained on the device and batches
-no decode graph serves verify the full window), and processes everything
+(its full-window record: chains, rounds chained on the device and engines
+without decode graphs verify the full window), and processes everything
 into ``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`), keeping the record
 there for ``offline_w``. A batch whose averages do not converge is measured
 again (three retries).
@@ -344,9 +344,8 @@ def measured_verify_rows(
 ) -> dict[int, list[int]]:
     """The rows per request each verify width forwards (the narrowest verify
     graph holding it) -> those widths; the full window for every width when
-    the engine verified the batch so (``full_window``, its record: chains,
-    rounds chained on the device, and batches no decode graph serves, such
-    as those past ``--max-cudagraph-capture-size``, which run eagerly)."""
+    the engine verified the batch so (``full_window``, its record: chains
+    and rounds chained on the device)."""
     verify_rows: dict[int, list[int]] = {}
     for w in verifies:
         rows = verify_graph_width(

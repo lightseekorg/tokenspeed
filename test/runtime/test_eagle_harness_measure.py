@@ -46,7 +46,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
     DEFAULT_SPECULATIVE_CAPTURE_SIZE,
-    graph_batch_sizes,
     keep_full_window,
     read_full_window,
     write_full_window,
@@ -180,7 +179,7 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
         CostMeasurement(
             run_dir=str(tmp_path), tree_depth=13, tp_group=None, file_group=None,
             rank=rank, eos_token=7, device=torch.device("cuda"),
-            verify_full_window=lambda batch_size: batch_size > 2,
+            verify_full_window=lambda: True,
         )  # fmt: skip
         for rank in (0, 1)
     ]
@@ -217,7 +216,7 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
         for category in ("model_slm", "model_llm")
     }
     assert counts == {"model_slm": MEASURED_ROUNDS, "model_llm": MEASURED_ROUNDS}
-    # With the engine's full-window record of the batch (3 requests).
+    # With the engine's full-window record.
     assert read_full_window(test_dir) is True
 
 
@@ -300,7 +299,7 @@ def test_attention_samples_cover_the_context_grid(
         assert all(r.time_intervals > 0 and r.measure_count == 2 for r in records)
 
 
-def test_an_eager_batch_measures_full_window_verifies() -> None:
+def test_a_full_window_batch_measures_full_window_verifies() -> None:
     from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
 
     args = SimpleNamespace(num_draft_tokens=32)
@@ -308,8 +307,8 @@ def test_an_eager_batch_measures_full_window_verifies() -> None:
     graphed = {4: [1, 4], 8: [8], 16: [16], 32: [32]}
     rows = measure_run.measured_verify_rows(args, 16, widths, full_window=False)
     assert rows == graphed
-    # The engine verified the batch at the full window (eagerly, past its
-    # CUDA graph sizes): so does every width's timing.
+    # The engine verified the batch at the full window (e.g. under
+    # --enforce-eager): so does every width's timing.
     rows = measure_run.measured_verify_rows(args, 16, widths, full_window=True)
     assert rows == {32: widths}
 
@@ -321,10 +320,9 @@ def test_an_eager_batch_measures_full_window_verifies() -> None:
 def test_speculative_serving_graphs_batches_up_to_its_capture_size(
     monkeypatch, gpu_memory_mib: int, capture_size: int
 ) -> None:
-    """The capture size the engine's full-window record follows: speculative
-    serving's default (offline_w's for cost data without the record) on GPUs
-    of 25 GB or more, 8 on a smaller one with fewer than four ranks, whose
-    batches above 8 verify the full window eagerly."""
+    """Speculative serving's decode graphs reach its default capture size
+    (offline_w's for cost data without the full-window record) on GPUs of
+    25 GB or more, 8 on a smaller one with fewer than four ranks."""
     from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
         decode_graph_floors,
     )
@@ -344,11 +342,8 @@ def test_speculative_serving_graphs_batches_up_to_its_capture_size(
         max_num_seqs=32,
     )
     assert server_args.max_cudagraph_capture_size == capture_size
-    graphed = graph_batch_sizes(
-        decode_graph_floors(server_args), server_args.enforce_eager
-    )
-    assert max(graphed) == min(capture_size, 32)
-    assert (16 in graphed) is (capture_size >= 16)
+    padded = [bs for bs, _ in decode_graph_floors(server_args)]
+    assert max(padded) == min(capture_size, 32)
 
 
 if __name__ == "__main__":

@@ -234,9 +234,9 @@ def test_build_interpolates_a_window_below_the_widest_measured_width() -> None:
     assert table.rows == ((16, (12, 12)),)
 
 
-def test_build_costs_an_eager_batchs_verifies_at_the_full_window() -> None:
-    # Window 32, bs16 past the CUDA graph sizes (8; the cost data's
-    # full-window record): measure_run timed every width eagerly, at 32 rows;
+def test_build_costs_a_full_window_batchs_verifies_at_the_full_window() -> None:
+    # Window 32, bs16 measured at the full window (the cost data's
+    # full-window record): measure_run timed every width at 32 rows;
     # serving logged the full window (w32).
     data = {16: _cost([{1: 30.0, 4: 30.0, 8: 30.2, 16: 30.4}])}
     al = {**_AL, 32: 4.2}
@@ -353,27 +353,23 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
         )
         return json.loads((run / run_dir_w_table(16)).read_text())
 
-    # measure_run's engine verified bs16 eagerly (say a capture size of 8):
-    # every width forwards the full window, so it caps nothing.
+    # measure_run's engine verified bs16 at the full window (say under
+    # --enforce-eager): it has no narrower costs, so it caps nothing.
     write_full_window(str(run / "cost" / "bs_16"), True)
     written = build()
     assert written["caps"] == {"1": [16]}
     assert written["meta"]["full_window_batch_sizes"] == [16]
-    # A batch measured at the full window has no narrower costs: a server
-    # capturing it (--max-graph-bs) does not make it a graphed batch.
-    written = build("--max-graph-bs", "16")
-    assert written["caps"] == {"1": [16]}
-    assert written["meta"]["full_window_batch_sizes"] == [16]
     write_full_window(str(run / "cost" / "bs_16"), False)
     assert build()["caps"] == {"16": [8]}
-    # --max-graph-bs: a server capturing fewer batch sizes verifies bs16
-    # eagerly; without a record (older cost data) it replaces the default 80.
-    written = build("--max-graph-bs", "8")
-    assert written["caps"] == {"1": [16]}
-    assert written["meta"]["full_window_batch_sizes"] == [16]
+    assert build()["meta"]["full_window_batch_sizes"] == []
+    # Cost data from before the record: its engine verified the batches past
+    # speculative serving's default capture size eagerly, at the full window.
     (run / "cost" / "bs_16" / FULL_WINDOW_RECORD).unlink()
     assert build()["caps"] == {"16": [8]}
-    assert build("--max-graph-bs", "8")["caps"] == {"1": [16]}
+    monkeypatch.setattr(offline_w, "DEFAULT_SPECULATIVE_CAPTURE_SIZE", 8)
+    written = build()
+    assert written["caps"] == {"1": [16]}
+    assert written["meta"]["full_window_batch_sizes"] == [16]
 
 
 def test_the_builder_loads_no_device_kernels() -> None:

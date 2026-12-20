@@ -900,6 +900,17 @@ def _verify_width(rounds: _Rounds, slot: int) -> int:
     )
 
 
+def _eager_verify_width(rounds: _Rounds, slot: int) -> int:
+    """The rows an eager decode of the request in ``slot`` forwards
+    (``eager_decode_layout``); the forward's own after it."""
+    rounds.buffers.req_pool_indices_host = (slot,)
+    drafter = rounds.drafter
+    with drafter.eager_decode_layout(rounds.decode_ctx(1), bs=1):
+        rows = drafter._graph_query_tokens
+    assert drafter._graph_query_tokens is None
+    return rows
+
+
 def _executor(rounds: _Rounds) -> SimpleNamespace:
     """The ``ModelExecutor`` state its slot resets touch, around ``rounds``."""
     executor = SimpleNamespace(
@@ -1487,11 +1498,13 @@ def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
 
 @needs_host_chain
 @torch.inference_mode()
-def test_eager_verifies_take_no_verify_width_cap(tmp_path, monkeypatch) -> None:
-    """An eager forward verifies the full window: batch sizes no decode graph
-    serves keep their verify uncapped, and under ``eager_decode`` (a server
-    without decode graphs) every round verifies the full window, whatever
-    the table's source."""
+def test_only_servers_without_decode_graphs_take_no_verify_width_cap(
+    tmp_path, monkeypatch
+) -> None:
+    """Batch sizes no decode graph serves verify packed eagerly
+    (``eager_decode_layout``), so the table caps them as it caps graphed
+    ones; under ``eager_decode`` (a server without decode graphs) every round
+    verifies the full window, whatever the table's source."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
@@ -1500,11 +1513,11 @@ def test_eager_verifies_take_no_verify_width_cap(tmp_path, monkeypatch) -> None:
     table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
     caps = VerifyCaps(table, "run_dir")
     monkeypatch.setattr(drafter_module, "resolve_verify_caps", lambda *key: caps)
-    # Graphs serve batches 1 to 4 (padded to 2 and 4); 5 and up run none.
+    # Graphs serve batches 1 to 4 (padded to 2 and 4); 5 and up run eagerly.
     drafter.harness = replace(drafter.harness, decode_graph_floors=((2, 0), (4, 2)))
     policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
-    assert policy.verify_cap[1:6] == [NODES, 4, 4, 4, NODES]
-    assert set(policy.verify_cap[5:]) == {NODES}
+    assert policy.verify_cap[1] == NODES
+    assert set(policy.verify_cap[2:]) == {4}
     # Without decode graphs every verify is eager: no table applies.
     drafter.harness = replace(drafter.harness, eager_decode=True)
     assert drafter._verify_full_only()
@@ -1779,13 +1792,80 @@ def test_a_narrow_decode_graph_forwards_the_full_graphs_rows_of_the_tree(
 
 @needs_host_chain
 @torch.inference_mode()
+@pytest.mark.parametrize("eager_decode", [False, True])
+def test_an_eager_decode_verifies_at_the_width_a_graph_would(
+    tmp_path, eager_decode
+) -> None:
+    """A decode no decode graph serves (past the capture size) forwards
+    eagerly at the width a graph of its batch would replay: the narrowest
+    holding the settled round's ``verify_num``, its rows up to that width the
+    full window's on the same inputs, bit for bit, and its rows past it zero.
+    A server without decode graphs (``eager_decode``) forwards the full
+    window."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    drafter.harness = replace(drafter.harness, eager_decode=eager_decode)
+    target = _Target(rounds)
+    runner = _runner(rounds, target)
+    # No decode graph serves the batch.
+    runner.max_capture_bs = 0
+    rng = random.Random(5)
+    empty = torch.zeros(0, dtype=torch.int32)
+    widths = set()
+    for _ in range(12):
+        rounds.draft(1, rng)
+        rounds.finish_round(1)
+        rounds.buffers.input_ids_buf[:NODES] = torch.tensor(
+            [rng.randrange(VOCAB) for _ in range(NODES)], dtype=torch.int32
+        )
+        target.forwarded.clear()
+        tokens = runner(
+            1,
+            rounds.decode_ctx(1),
+            None,
+            extend_with_prefix=False,
+            extend_prefix_lens=empty,
+            extend_prefix_lens_cpu=empty,
+            extend_seq_lens=empty,
+            extend_seq_lens_cpu=empty,
+            extend_replay_lens_cpu=empty,
+            extend_prompt_lens_cpu=empty,
+            block_tables_cpu={},
+            settle=drafter.complete_round,
+            block_tables={},
+        )[0].clone()
+        verify_num = int(drafter.policy.verify_num.item())
+        width = (
+            NODES
+            if eager_decode
+            else next(w for w in (8, 16, NODES) if w >= verify_num)
+        )
+        assert target.forwarded == {width: width}
+        assert drafter._graph_query_tokens is None
+        widths.add(width)
+        logits, hidden = target.logits.clone(), target.hidden.clone()
+        full_tokens = target(bs=1, ctx=rounds.decode_ctx(1), sampling_info=None)[0]
+        assert target.forwarded[None] == NODES
+        assert torch.equal(logits[:width], target.logits[:width])
+        assert torch.equal(hidden[:width], target.hidden[:width])
+        assert torch.equal(tokens[:width], full_tokens[:width])
+        assert not logits[width:].any() and not hidden[width:].any()
+    assert widths == ({NODES} if eager_decode else {8, 16})
+
+
+@needs_host_chain
+@torch.inference_mode()
 def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
     tmp_path,
 ) -> None:
     """A batch's narrower verify graph forwards each request's leading window
     rows: the target forward reads them request-major from the front of the
-    input buffers and the packed tree metadata, and both are restored for
-    the sampler and the commit; outputs pad back per request."""
+    input buffers and the packed tree metadata (an eager forward's M-RoPE
+    positions override too), and both are restored for the sampler and the
+    commit; outputs pad back per request."""
     _write_cost_data(str(tmp_path))
     rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
     drafter, buffers = rounds.drafter, rounds.buffers
@@ -1838,6 +1918,23 @@ def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
             )
             assert torch.equal(inputs.row_parent(bs, width), parent[:bs, :width])
             assert inputs.row_parent(bs, width).is_contiguous()
+            # An eager forward's override: build_positions_override's view.
+            executor = object.__new__(ModelExecutor)
+            executor.config = SimpleNamespace(pp_size=1, model_is_mrope=True)
+            executor._active_positions_override = buffers.mrope_positions_buf[:, :full]
+            executor._active_multimodal_context = None
+            executor.input_buffers = buffers
+            executor.runtime_states = SimpleNamespace(has_request_token_history=False)
+            executor.prefill_graph = SimpleNamespace(select_buckets=lambda *_: None)
+            executor.model_runner = SimpleNamespace(
+                forward=lambda _ctx, model_ids, model_positions, **_: (
+                    model_ids,
+                    model_positions,
+                )
+            )
+            model_ids, model_positions = executor._run_target_forward(ctx)
+            assert torch.equal(model_ids, leading(ids))
+            assert torch.equal(model_positions, leading(positions.expand(3, -1) + 7))
         hidden = torch.randn((bs * width, HIDDEN), device="cuda")
         assert ctx.input_num_tokens == full
         for buffer, saved in zip(
@@ -1997,13 +2094,13 @@ def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
 
 @needs_host_chain
 @torch.inference_mode()
-def test_acceptance_curves_book_an_eager_verify_at_the_full_window(
+def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
     tmp_path, monkeypatch
 ) -> None:
     """``ACCEPT_STATS`` books a verify at the width it forwarded: a decode
-    graph's (``prepare_decode_graph_token_layout``), and the full window for
-    an eager forward or a graph of one (full-window) capacity after it, not
-    the graph's stale narrower width."""
+    graph's or an eager decode's (``prepare_decode_graph_token_layout``,
+    ``eager_decode_layout``), and the full window for a graph of one
+    (full-window) capacity after a narrower one, not its stale width."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
@@ -2029,7 +2126,7 @@ def test_acceptance_curves_book_an_eager_verify_at_the_full_window(
     # A round's open books the verify of the forward before it.
     round_(graph=True)
     booked = []
-    for kind in ("graph", "graph", "single", "graph", "eager"):
+    for kind in ("graph", "graph", "single", "eager", "graph", "eager"):
         if kind == "graph":
             booked.append(_verify_width(rounds, 0))
         elif kind == "single":
@@ -2041,9 +2138,9 @@ def test_acceptance_curves_book_an_eager_verify_at_the_full_window(
                 assert _verify_width(rounds, 0) == NODES
             booked.append(NODES)
         else:
-            booked.append(NODES)
+            booked.append(_eager_verify_width(rounds, 0))
         round_(kind != "eager")
-    assert booked[1] < NODES
+    assert booked[1] < NODES and booked[3] < NODES
     bucket = drafter.policy.cost_batch_size[1]
     rounds_at = {}
     for width in booked:

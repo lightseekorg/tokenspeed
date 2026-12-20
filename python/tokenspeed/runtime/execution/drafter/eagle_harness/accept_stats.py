@@ -37,35 +37,22 @@ rounds' host time.
 from __future__ import annotations
 
 import time
-from collections.abc import Container, Iterable
+from collections.abc import Iterable
 
 import torch
 
 __all__ = ["AcceptStats", "booked_batch_sizes"]
 
 
-def booked_batch_sizes(
-    cost_batch_sizes: Iterable[int], max_bs: int, graphed: Container[int] | None
-) -> list[int]:
+def booked_batch_sizes(cost_batch_sizes: Iterable[int], max_bs: int) -> list[int]:
     """Live batch size (0 to ``max_bs``) -> the cost data batch size its
-    rounds book under (0: none). A batch a decode graph serves (``graphed``;
-    None: every batch) books under the verify width table row it reads: the
-    largest cost data batch size not above it. A batch no decode graph
-    serves verifies eagerly at the full window, which serving does not cap:
-    it books under the smallest cost data batch size not below it when that
-    is above every graphed batch (``offline_w`` scores a batch size the cost
-    data measured eagerly at the full window alone), else nowhere (a graphed
-    batch reads that row)."""
+    rounds book under: the verify width table row it reads, the largest cost
+    data batch size not above it (0: none). A decode graph's batch and an
+    eager one verify alike (``EagleHarness.eager_decode_layout``)."""
     sizes = sorted(cost_batch_sizes)
-    top = max_bs if graphed is None else max(graphed, default=0)
-    booked = [0]
-    for bs in range(1, max_bs + 1):
-        if graphed is None or bs in graphed:
-            booked.append(max((m for m in sizes if m <= bs), default=0))
-        else:
-            up = min((m for m in sizes if m >= bs), default=0)
-            booked.append(up if up > top else 0)
-    return booked
+    return [0] + [
+        max((m for m in sizes if m <= bs), default=0) for bs in range(1, max_bs + 1)
+    ]
 
 
 def _curve_widths(width: int) -> list[int]:

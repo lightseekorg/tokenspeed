@@ -29,14 +29,12 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable
 
 __all__ = [
     "BATCH_MIN_VERIFY_WIDTH",
     "DEFAULT_SPECULATIVE_CAPTURE_SIZE",
     "FULL_WINDOW_RECORD",
     "MIN_VERIFY_WIDTH",
-    "graph_batch_sizes",
     "keep_full_window",
     "read_full_window",
     "verify_graph_width",
@@ -46,9 +44,9 @@ __all__ = [
 
 # The largest batch speculative serving runs in a CUDA graph by default
 # (ServerArgs' --max-cudagraph-capture-size; 8 on GPUs under 25 GB with
-# fewer than 4 ranks): batches above it run eagerly, verifying the full
-# window. offline_w costs them so when the cost data has no full-window
-# record.
+# fewer than 4 ranks). Cost data without a full-window record was measured
+# by an engine whose eager batches, above it, verified the full window:
+# offline_w costs them so.
 DEFAULT_SPECULATIVE_CAPTURE_SIZE = 80
 # A measured batch's record, beside its samples (test/bs_<n>) and its cost
 # (cost/bs_<n>): {"full_window": whether the measurement engine verified the
@@ -97,23 +95,6 @@ def verify_graph_width(
         w
         for w in verify_graph_widths(batch_size, window, full_only=full_only)
         if w >= min(verify_num, window)
-    )
-
-
-def graph_batch_sizes(
-    floors: Iterable[tuple[int, int]], eager_decode: bool
-) -> frozenset[int] | None:
-    """The live batch sizes a decode graph serves, from each graph's (padded
-    batch, floor) (``decode_graph_floors``: it serves floor + 1 to padded
-    batch requests): none under ``eager_decode``, None (any) without floors
-    (attention DP). The others verify eagerly, at the full window."""
-    if eager_decode:
-        return frozenset()
-    floors = tuple(floors)
-    if not floors:
-        return None
-    return frozenset(
-        bs for padded, floor in floors for bs in range(floor + 1, padded + 1)
     )
 
 

@@ -322,9 +322,7 @@ def check_chain_measure_shape(num_steps: int, num_draft_tokens: int) -> None:
 
 
 # The verify window (--speculative-num-draft-tokens) of an EAGLE-Harness tree
-# that does not set one; the verify width table caps it per batch. Batches past
-# the decode graphs (above 80 requests by default) verify the whole window
-# eagerly, which a window of 32 doubles.
+# that does not set one; the verify width table caps it per batch.
 DEFAULT_TREE_VERIFY_WINDOW = 16
 
 

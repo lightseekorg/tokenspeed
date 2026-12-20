@@ -769,7 +769,6 @@ class DevicePolicy:
         chain_width_table: ChainWidthTable,
         device: torch.device,
         w_table: WTable | None = None,
-        graph_batch_sizes: frozenset[int] | None = None,
     ) -> None:
         self.chain = compute_intensity == "chain_intensity"
         self.node_top_k = node_top_k
@@ -821,13 +820,6 @@ class DevicePolicy:
         w_caps = None
         if w_table is not None:
             w_caps = w_table_caps(w_table, max_bs, verify_num)
-            # A batch no decode graph serves verifies eagerly, at the full
-            # window (``graph_batch_sizes``, None: every batch size replays
-            # a graph): a cap would only shrink its tree.
-            if graph_batch_sizes is not None:
-                for bs in range(1, max_bs + 1):
-                    if bs not in graph_batch_sizes:
-                        w_caps[bs] = [verify_num] * len(w_caps[bs])
             verify_cap = [max(row) for row in w_caps]
             if all(min(row) == max(row) for row in w_caps):
                 w_caps = None

@@ -50,12 +50,12 @@ Calibrate, then build::
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
         build --run-dir RUN --accept-log acc_*.log
 
-Batch sizes whose measured verifies forwarded the full window (the cost
-data's full-window record: measure_run's engine served them with no decode
-graph, e.g. past its ``--max-cudagraph-capture-size``) verify the full
-window at every width: the build costs them so. ``--max-graph-bs N`` costs
-the batches above ``N`` so too, for a server with a smaller capture size;
-cost data without the record takes speculative serving's default of 80.
+Batch sizes whose measured verifies forwarded the full window at every
+width (the cost data's full-window record, e.g. a measure_run engine under
+``--enforce-eager``) have no narrower costs: the build costs them so. Cost
+data without the record was measured when eager batches, past speculative
+serving's default capture size of 80, verified the full window: the build
+takes those so.
 
 Batch sizes the logs or the cost data miss get no row (a batch reads its
 nearest lower row); rows equal to the one below them, leading uncapped rows
@@ -191,9 +191,10 @@ def build_w_table(
     graph, and the widest measured width's for the narrowest graph holding
     it. A window below the widest measured width interpolates its cost
     instead (the widths past it ran on wider graphs). A batch in
-    ``full_window`` (the batch sizes serving verifies eagerly) forwards the
-    full window at every width, so it scores the full window alone (its
-    curve must reach ``verify_num``), and its row caps nothing.
+    ``full_window`` (the batch sizes the cost data measured at the full
+    window) forwards the full window at every width, so it scores the full
+    window alone (its curve must reach ``verify_num``), and its row caps
+    nothing.
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -221,15 +222,13 @@ def build_w_table(
             al.update(logged[w]["al"])
         base = _verify_ms(cost, 0)
         # measure_run times a width on the narrowest verify graph holding it,
-        # or at the full window for an eager batch: a graph costs its own
+        # or at the full window for a full-window batch: a graph costs its own
         # width's time, else that of the widest measured width that ran on it
         # (width 1 runs on a batch's 4-row graph; the widest measured width,
         # on the narrowest graph holding it). A window below the widest
         # measured width interpolates: the widths past it ran on wider graphs.
-        eager = bs in full_window
-        graph = {
-            w: verify_graph_width(bs, w, verify_num, full_only=eager) for w in base
-        }
+        full = bs in full_window
+        graph = {w: verify_graph_width(bs, w, verify_num, full_only=full) for w in base}
 
         def cost_width(w: int) -> int:
             if w in base or w == verify_num < max(base):
@@ -245,9 +244,9 @@ def build_w_table(
             continue
         # Each verify graph measure_run timed, once (a cap between two graph
         # widths forwards the wider one's rows and accepts fewer).
-        # An eager batch forwards the full window at every width: only it
-        # scores (narrower widths would differ by timing noise alone).
-        if eager:
+        # A full-window batch forwards the full window at every width: only
+        # it scores (narrower widths would differ by timing noise alone).
+        if full:
             widths = [verify_num]
         else:
             widths = [w for w in sorted(set(graph.values())) if 1 < w <= verify_num]
@@ -355,15 +354,6 @@ def main(argv: list[str] | None = None) -> None:
         "interval start)",
     )
     b.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
-    b.add_argument(
-        "--max-graph-bs",
-        type=int,
-        default=0,
-        help="cost the batches above this size as eager full-window verifies "
-        "too, for a server with a smaller --max-cudagraph-capture-size (default: "
-        "the cost data's full-window record alone; without one, "
-        f"{DEFAULT_SPECULATIVE_CAPTURE_SIZE})",
-    )
     a = ap.parse_args(argv)
     cost_dir = os.path.join(a.run_dir, "cost")
     cost_data = load_cost_data(cost_dir)
@@ -371,15 +361,9 @@ def main(argv: list[str] | None = None) -> None:
     full_window = set()
     for bs in cost_data:
         recorded = read_full_window(os.path.join(cost_dir, f"bs_{bs}"))
-        # A batch measured at the full window has no narrower costs: it stays
-        # a full-window batch whatever the server's capture size.
-        if a.max_graph_bs:
-            eager = recorded is True or bs > a.max_graph_bs
-        elif recorded is None:
-            eager = bs > DEFAULT_SPECULATIVE_CAPTURE_SIZE
-        else:
-            eager = recorded
-        if eager:
+        if recorded is None:
+            recorded = bs > DEFAULT_SPECULATIVE_CAPTURE_SIZE
+        if recorded:
             full_window.add(bs)
     table, report = build_w_table(
         cost_data,
@@ -400,7 +384,7 @@ def main(argv: list[str] | None = None) -> None:
         "accept_logs": [os.path.basename(p) for p in a.accept_log],
         "verify_num": verify_num,
         "min_rounds": a.min_rounds,
-        # The cost data batch sizes costed as eager full-window verifies.
+        # The cost data batch sizes costed as full-window verifies.
         "full_window_batch_sizes": sorted(full_window),
     }
     print(json.dumps(data))
