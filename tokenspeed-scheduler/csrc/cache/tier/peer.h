@@ -70,7 +70,9 @@ inline std::string_view CanonicalPeerEndpoint(std::string_view endpoint) {
 // may select kDevice to serve its resident history.
 enum class PeerLandingTier { kDevice, kHost };
 
-// Explicit at the runtime/scheduler boundary; nothing here has a default.
+// Explicit at the runtime/scheduler boundary; required limits, lifetimes,
+// timeouts, and incarnation are zero-initialized and rejected by Validate()
+// when left at zero.
 struct PeerConfig {
     // The name other replicas address this one by, as the router's holder
     // hint carries it. A lease names its reader by it.
