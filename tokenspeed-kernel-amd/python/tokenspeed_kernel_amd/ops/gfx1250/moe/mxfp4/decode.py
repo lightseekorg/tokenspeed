@@ -738,9 +738,24 @@ def _matmul_decode(
     pid = gl.program_id(0)
     # Map over the padded grid so the tile does not wait on the active block
     # count; padding blocks carry a -1 schedule entry and exit here.
-    _, pid_m, pid_n, _ = compute_pids(
-        pid, grid_m, grid_n, grid_m * grid_n, XCD_SWIZZLE, GROUP_M, SPLIT_K
-    )
+    if REUSE_X and GROUP_M == 8 and XCD_SWIZZLE == 1:
+        gl.static_assert(BLOCK_N == 128 and N_TILES == 4 and SPLIT_K == 1)
+        # The reuse path covers 3584 columns with four 128-column tiles per
+        # program. Each full group has eight M blocks and seven N blocks.
+        # Keep the same mapping as _swizzle2d for the final partial group.
+        base_m = pid // 56 * 8
+        if base_m + 8 <= grid_m:
+            pid_m = base_m + (pid & 7)
+            pid_n = (pid // 8) % 7
+        else:
+            height = grid_m - base_m
+            gl.assume(height >= 1)
+            pid_m = base_m + pid % height
+            pid_n = (pid % 56) // height
+    else:
+        _, pid_m, pid_n, _ = compute_pids(
+            pid, grid_m, grid_n, grid_m * grid_n, XCD_SWIZZLE, GROUP_M, SPLIT_K
+        )
     block_schedule = gl.load(XBlockSchedule + pid_m)
     if block_schedule == -1:
         return

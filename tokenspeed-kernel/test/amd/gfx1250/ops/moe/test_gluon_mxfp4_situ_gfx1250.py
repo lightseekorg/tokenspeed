@@ -1050,3 +1050,60 @@ def test_eight_row_projected_gate_input(monkeypatch: pytest.MonkeyPatch) -> None
         if use:
             with pytest.raises(ValueError, match="projected FP8"):
                 apply(x_quantized=(x,))
+
+
+def test_decode_down_reuse_last_group_gfx1250(monkeypatch: pytest.MonkeyPatch) -> None:
+    gen = torch.Generator(device="cuda").manual_seed(354)
+    module, raw = _make_mxfp4_module(
+        num_experts=896,
+        hidden_size=3584,
+        intermediate_size=384,
+        top_k=16,
+        generator=gen,
+    )
+    del raw
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    kernel = fused._matmul_decode
+    launches = []
+
+    class Down:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                if kwargs["W_KPLANE_ROWS"] == 3584:
+                    launches.append((grid, kwargs["REUSE_X"]))
+                    if reload_inputs:
+                        kwargs["REUSE_X"] = False
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(fused, "_matmul_decode", Down())
+    # Give each expert one row, then give the first n - 56 experts 16
+    # more. All 840 + n blocks are live, including the last group of
+    # 2, 4, 6 or 8 blocks. Spreading each run over tokens keeps IDs unique.
+    for n in (66, 60, 78, 96, 252):
+        counts = torch.ones(896, dtype=torch.int64)
+        counts[: n - 56] += 16
+        ids = torch.arange(896).repeat_interleave(counts)
+        ids = ids.view(16, n).t().contiguous().to(device="cuda", dtype=torch.int32)
+        x = torch.randn(n, 3584, device="cuda", dtype=torch.bfloat16, generator=gen)
+        logits = torch.randn(n, 896, device="cuda", generator=gen)
+        apply = partial(
+            kernel_moe_apply,
+            plan,
+            x,
+            module,
+            logits,
+            topk_ids=ids,
+            topk_weights=logits.gather(1, ids.long()).softmax(dim=1),
+            routing_staged=False,
+        )
+        launches.clear()
+        reload_inputs = True
+        ref = apply().clone()
+        reload_inputs = False
+        got = apply()
+        assert launches == [(((840 + n) * 7,), True)] * 2
+        assert torch.isfinite(ref).all() and torch.count_nonzero(ref) > 0
+        assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
