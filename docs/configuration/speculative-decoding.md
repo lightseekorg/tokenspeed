@@ -209,7 +209,7 @@ run directory that serving reads (`--speculative-data-path RUN`):
    logged (`TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1`, which needs the round
    stats on), and run a representative benchmark at the concurrencies you
    serve; one log per run. While it logs, the server runs no table, so
-   every round verifies its full width (it logs so at startup):
+   every round verifies uncapped (it logs so at startup):
 
    ```bash
    TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \
@@ -222,9 +222,10 @@ run directory that serving reads (`--speculative-data-path RUN`):
 
 3. Build the table into `RUN/w_table_h16.json` (`h<W>` is the verify window,
    `--speculative-num-draft-tokens`). It scores each width by the
-   accepted tokens per round millisecond (the logged acceptance curves and
-   round times, with measure_run's costs for widths and contexts the logs
-   miss) and prints the table. Batch sizes the cost data records as
+   accepted tokens per round millisecond and prints the table: the
+   acceptance curves and the round times come from the logs, and
+   measure_run's costs only add the verify cost differences between widths
+   and contexts. Batch sizes the cost data records as
    verifying the full window (those `measure_run`'s engine ran eagerly, past
    its capture size) cap nothing; `--max-graph-bs N` treats the batches
    above `N` so too, for a server with another
@@ -248,8 +249,8 @@ Serving then reads, the first that applies:
   `{"step": 1024, "caps": {"5": [16], "16": [8]}}` at window 32);
 - `RUN/w_table_h<W'>.json` of another window `W'` (the nearest wider one,
   else the widest narrower one);
-- none: tree rounds verify their full width, and the server warns that the
-  run directory has no table.
+- none: tree rounds verify uncapped, and the server warns that the run
+  directory has no table.
 
 A table that names another window (`"window"`) than the server's runs with
 its caps limited to the narrower window, and the server logs it: a server
@@ -266,6 +267,11 @@ exec mode 2, which measures into the run directory, does not read it).
 Batches past `--max-cudagraph-capture-size` verify the whole window eagerly,
 so a wider window costs most at high concurrency: on MI355X, window 32 runs
 256 requests a third slower than window 16 at the default capture size.
+With `--max-num-seqs` above 80 (the default capture size), raise
+`--max-cudagraph-capture-size` too: on MI355X at window 16, 128 concurrent
+requests ran 15.8% faster with it set to 128. On ROCm with
+`--sampling-backend triton`, 160 captures at window 16 and 80 at window 32;
+192 at window 16 and 128 at window 32 fail to capture.
 The server logs the window it picks; an explicit
 `--speculative-num-draft-tokens` always wins. Each node picks its default
 from its own run directory: across nodes, set the window explicitly.

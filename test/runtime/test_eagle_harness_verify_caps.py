@@ -269,7 +269,7 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
 def test_accept_stats_calibration_runs_no_table(monkeypatch, tmp_path) -> None:
     (tmp_path / RUN_DIR_W_TABLE).write_text(_TABLE)
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS", "1")
-    # The acceptance curves are measured at the full width: neither the run
+    # The acceptance curves are measured uncapped: neither the run
     # directory's table nor the measured one.
     want = VerifyCaps(None, "accept_stats")
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == want

@@ -34,9 +34,9 @@ for verify window ``W`` (``--speculative-num-draft-tokens``).
 A drafter's table, the first that applies:
 
 1. ``TOKENSPEED_EAGLE_HARNESS_W_TABLE`` when set: inline JSON or a JSON
-   file's path; empty for none (full-width verifies).
+   file's path; empty for none (uncapped verifies).
 2. None while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates: the
-   acceptance curves are measured at the full width.
+   acceptance curves are measured uncapped.
 3. The run directory's table of the verify window
    (``<speculative-data-path>/w_table_h<W>.json``, :func:`run_dir_w_table`),
    else its window-free one (``w_table.json``, :data:`RUN_DIR_W_TABLE`).
@@ -44,7 +44,7 @@ A drafter's table, the first that applies:
    (:data:`MEASURED_W_TABLES`).
 5. The run directory's table of another window (the nearest wider one,
    else the widest narrower one).
-6. None: every round verifies its full width (the drafter warns that the
+6. None: every round verifies uncapped (the drafter warns that the
    run directory has no table).
 
 A table that names another verify window (``"window"``) than the server's

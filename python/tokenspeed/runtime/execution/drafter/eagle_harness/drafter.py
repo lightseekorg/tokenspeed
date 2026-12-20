@@ -559,14 +559,14 @@ class EagleHarness(Eagle4):
         elif caps.source == "accept_stats":
             logger.info(
                 "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS calibrates "
-                "the acceptance curves at the full width: no verify width table "
+                "the acceptance curves uncapped: no verify width table "
                 "(set TOKENSPEED_EAGLE_HARNESS_W_TABLE to run one anyway)."
             )
         elif caps.source == "none" and not full_only:
             logger.warning(
                 "EAGLE-Harness: no verify width table for this target "
                 f"({harness.data_path}/{run_dir_w_table(verify_num)} missing): "
-                "tree rounds verify their full width. Build one with "
+                "tree rounds verify uncapped. Build one with "
                 "python -m tokenspeed.runtime.execution.drafter.eagle_harness."
                 "offline_w build (docs/configuration/speculative-decoding.md)."
             )
