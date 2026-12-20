@@ -1112,6 +1112,8 @@ def test_rmsnorm_quantize_fp8_group32_swa_scatter_matches_separate_operations(
     cache = torch.empty_strided(
         (9, 64, 528), (2**28 + 16, 528, 1), dtype=torch.uint8, device=device
     )
+    pad_sentinel = 0xA5
+    cache[0].fill_(pad_sentinel)
     cache[8].zero_()
     expected = cache.clone()
 
@@ -1151,6 +1153,8 @@ def test_rmsnorm_quantize_fp8_group32_swa_scatter_matches_separate_operations(
     assert torch.equal(got_s.contiguous(), want_s.contiguous())
     assert torch.equal(cache[8], expected[8])
     assert cache[8].any()
+    # Reserved pad page 0 must remain untouched by the pad-slot-0 token.
+    assert bool((cache[0] == pad_sentinel).all())
 
     # Varying batch sizes and cache page counts must not recompile the kernel.
     with assert_no_triton_compile(implementation._rmsnorm_fp8_group32_swa_insert):

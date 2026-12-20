@@ -3068,8 +3068,12 @@ class DeepseekV41Attention(nn.Module):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
             q_norm_result = None
+            # Only architectures whose decode attention rotates queries in the
+            # attention kernel itself (Blackwell fused decode and CDNA4/gfx950)
+            # fold SWA scatter into q-norm; CDNA5 keeps query RoPE inside the
+            # stream_fork overlapped with the aux-stream indexer.
             rotates_decode_query = fused_decode or (
-                not canonical_attention and self._out_rope_cache(qr) is not None
+                not canonical_attention and current_platform().is_cdna4
             )
             if (
                 mode.is_decode()
@@ -3077,9 +3081,6 @@ class DeepseekV41Attention(nn.Module):
                 and rows.keep_rows is None
                 and query_gather is None
             ):
-                # Where attention rotates decode queries itself (gfx950 or
-                # Blackwell fused decode), write this step's SWA rows in the q
-                # latent's norm launch instead of a separate SWA scatter.
                 self.rotary_emb._prepare_cache(swa.device)
                 q_norm_result = backend.write_decode_swa_with_q_norm(
                     self.layer_id,
@@ -3097,6 +3098,9 @@ class DeepseekV41Attention(nn.Module):
                     swa_norm_eps=self.kv_norm.variance_epsilon,
                 )
             swa_written_with_q_norm = q_norm_result is not None
+            # Blackwell fused decode rotates queries inside FlashMLA; setting
+            # decode_query_rope would pass query_rope_cache into forward_v41
+            # and double-rotate the query.
             decode_query_rope = swa_written_with_q_norm and not fused_decode
             if swa_written_with_q_norm:
                 qr, q_input, q_scale = q_norm_result
