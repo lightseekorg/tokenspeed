@@ -190,6 +190,82 @@ def test_moe_fused_tail_one_rank():
     assert tail.failures.item() == 0
 
 
+def test_moe_fused_tail_weighted_slots():
+    """Folding the routed sum into the tail preserves its BF16 boundary."""
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.moetail_fused import (
+        K3FusedTail,
+        iris_k3moe_fused_tail,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (
+        _launch_weighted_topk_reduce_gfx1250,
+    )
+
+    device = torch.device("cuda")
+    size = 8 * (_LATENT + _HIDDEN)
+    mailboxes = _mailboxes(1, size, device)
+    tail = K3FusedTail(_local_lamport(0, 1, size, mailboxes), device)
+    generator = torch.Generator(device=device).manual_seed(3729)
+
+    def random(*shape, dtype=torch.bfloat16):
+        return torch.randn(shape, device=device, generator=generator, dtype=dtype)
+
+    weight = random(_HIDDEN, _LATENT) / 60
+    norm = random(_LATENT)
+    prefix = random(8, _HIDDEN + 64)[:, :_HIDDEN]
+    payload = random(size)
+    slots = random(8 * 16, _LATENT)
+    weights = random(8, 16, dtype=torch.float32)
+    signal = _peer_signal_store()
+
+    def run(rows, folded):
+        buf = payload[: rows * (_LATENT + _HIDDEN)]
+        routed = buf[: rows * _LATENT].view(rows, _LATENT)
+        inputs = slots[: rows * 16], weights[:rows]
+        if folded:
+            # The producer leaves the ordinary routed buffer unwritten.
+            routed.fill_(float("nan"))
+        else:
+            _launch_weighted_topk_reduce_gfx1250(
+                *inputs,
+                block_n=128 if rows == 8 else 256,
+                out=routed,
+                out_dtype=torch.bfloat16,
+            )
+        return tail.run(
+            buf,
+            rows,
+            prefix[:rows],
+            weight,
+            norm,
+            _EPS,
+            weighted_slots=inputs if folded else None,
+            peer_signal_store=signal,
+            timeout_ticks=_TIMEOUT_TICKS,
+        )
+
+    for rows in (8, 1, 5, 3, 4, 2, 6, 7):
+        # A prior routed slice can overlap the new shared slice.
+        payload.normal_(generator=generator)
+        reference = run(rows, False)
+        assert torch.isfinite(reference).all()
+        assert torch.equal(run(rows, True), reference)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), assert_no_triton_compile(iris_k3moe_fused_tail):
+        with torch.cuda.graph(graph, stream=stream):
+            result = run(8, True)
+        for _ in range(3):
+            slots.normal_(generator=generator)
+            weights.normal_(generator=generator)
+            reference = run(8, False)
+            graph.replay()
+            assert torch.equal(result, reference)
+    torch.cuda.current_stream().wait_stream(stream)
+    assert tail.failures.item() == 0
+
+
 def test_moe_fused_tail_eight_emulated_ranks():
     """Seven peers' pushes, written ahead into the mailbox, reduce in rank order;
     the rank's own pushes and slot retirement follow the Lamport protocol."""

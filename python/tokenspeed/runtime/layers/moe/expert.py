@@ -962,6 +962,7 @@ class MoELayer(torch.nn.Module):
         *,
         routing_staged: bool,
         live_rows: torch.Tensor | None = None,
+        allow_weighted_slots: bool = False,
     ):
         """Run the planned MoE kernel over this layer's weights.
 
@@ -1005,6 +1006,8 @@ class MoELayer(torch.nn.Module):
             out: Optional caller-owned destination for the finalized rows;
                 requires ``supports_out``. The kernel returns its own tensor
                 when the destination's shape or layout does not fit.
+            allow_weighted_slots: Accept unweighted decode rows and their FP32
+                weights in place of the finalized output where supported.
             defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
                 slot rows for the caller to reduce; requires
                 ``supports_defer_topk_reduce``.
@@ -1047,6 +1050,8 @@ class MoELayer(torch.nn.Module):
         use_kernel_routing = topk_output.format.is_bypassed() or (
             self.support_routing and not self.supports_precomputed_topk
         )
+        if use_kernel_routing and allow_weighted_slots:
+            raise ValueError("Weighted decode slots require precomputed routing")
         if use_kernel_routing:
             if topk_output.router_logits is None:
                 raise ValueError("in-kernel MoE routing requires router logits")
@@ -1101,6 +1106,7 @@ class MoELayer(torch.nn.Module):
             out=out,
             defer_topk_reduce=defer_topk_reduce,
             routing_staged=routing_staged,
+            **({"allow_weighted_slots": True} if allow_weighted_slots else {}),
         )
         if not do_finalize and output[1] is None:
             # Some precomputed-route kernels (Triton MXFP4) return no route

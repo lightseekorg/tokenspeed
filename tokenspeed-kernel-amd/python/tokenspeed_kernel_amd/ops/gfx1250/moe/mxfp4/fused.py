@@ -3830,7 +3830,8 @@ def _route_free_decode_moe(
     situ_linear_beta: float,
     out_dtype: torch.dtype,
     out: torch.Tensor | None,
-) -> torch.Tensor | None:
+    allow_weighted_slots: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """The FP8-activation decode MoE without its routing launch at the batch
     sizes ``_ROUTE_FREE_DECODE`` lists, else None. Each GEMM row has the bits
     of the routed launch's, so the output does too."""
@@ -3897,6 +3898,15 @@ def _route_free_decode_moe(
         out_dtype=out_dtype,
         n_tiles=n_tiles,
     )
+    if (
+        allow_weighted_slots
+        and tokens <= 8
+        and shape == (896, 3584, 384, 16, True)
+        and flat.dtype == torch.bfloat16
+        and flat.shape == (tokens * 16, 3584)
+        and flat.is_contiguous()
+    ):
+        return flat, topk_weights
     # Paired down tiles at eight rows populate 224 waves in the final
     # reduction with 128 columns per wave, up from 112 with 256 columns.
     narrow = tokens == 8 and n_tiles == 2 and out_dtype == torch.bfloat16
@@ -3945,7 +3955,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     out: torch.Tensor | None = None,
     partial_tdm: bool = False,
     live_rows: torch.Tensor | None = None,
-) -> torch.Tensor:
+    allow_weighted_slots: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Dispatch + combine for gfx1250 MXFP4-weight MoE with precomputed top-k.
 
     Args:
@@ -3984,7 +3995,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             FP8 prefill. The caller guarantees zero outputs for the suffix.
 
     Returns:
-        Tensor shaped ``(n_tokens, hidden_size)``.
+        With allow_weighted_slots, eligible decode shapes may return the
+        unweighted expert rows and FP32 weights. Otherwise a tensor shaped ``(n_tokens, hidden_size)``.
     """
     if activation_dtype not in ("fp8", "mxfp4"):
         raise ValueError(
@@ -4063,6 +4075,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             situ_linear_beta=situ_linear_beta,
             out_dtype=out_dtype,
             out=out,
+            allow_weighted_slots=allow_weighted_slots,
         )
         if route_free is not None:
             return route_free
@@ -4323,6 +4336,28 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             scale_load_mode="swizzle",
             **{**launch, "block_m": down_block_m},
         )
+    if (
+        allow_weighted_slots
+        and decode
+        and activation_dtype == "fp8"
+        and activation == "situ"
+        and live_rows is None
+        and not partial_tdm
+        and 30 <= tokens <= 126
+        and tokens % 6 == 0
+        and num_experts == 896
+        and top_k == 16
+        and hidden_states.shape == (tokens, 3584)
+        and int(w13_raw.shape[-1]) == 768
+        and flat.shape == (tokens * 16, 3584)
+        and flat.dtype == torch.bfloat16
+        and flat.is_contiguous()
+        and topk_weights.shape == (tokens, 16)
+        and topk_weights.dtype == torch.float32
+        and topk_weights.is_contiguous()
+        and topk_weights.device == flat.device
+    ):
+        return flat, topk_weights
     return _weighted_topk_reduce_gfx1250(
         flat,
         topk_weights,

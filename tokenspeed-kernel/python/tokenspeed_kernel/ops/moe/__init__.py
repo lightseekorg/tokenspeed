@@ -2880,6 +2880,7 @@ def moe_plan(
         "supports_valid_token_mask": "valid_token_mask" in apply_spec.features,
         "supports_live_prefix": "live_prefix" in apply_spec.features,
         "latent_fp8_eight_rows": "latent_fp8_eight_rows" in apply_spec.features,
+        "weighted_decode_slots": "weighted_decode_slots" in apply_spec.features,
         "decode_low_latency_rows": (
             kernel.impl._tokenspeed_decode_low_latency_rows
             if "decode_low_latency" in apply_spec.features
@@ -3153,6 +3154,7 @@ def moe_apply(
     *,
     routing_staged: bool,
     live_rows: torch.Tensor | None = None,
+    allow_weighted_slots: bool = False,
 ):
     """Apply a planned MoE kernel.
 
@@ -3214,6 +3216,8 @@ def moe_apply(
         out: Optional caller-owned destination for the finalized rows;
             requires ``supports_out``. The kernel writes into it when its
             shape and layout fit and otherwise returns its own tensor.
+        allow_weighted_slots: Accept unweighted decode rows and their FP32
+            weights in place of the finalized output where supported.
         defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k slot
             rows for the caller to reduce instead of the finalized rows;
             requires ``supports_defer_topk_reduce``.
@@ -3293,6 +3297,17 @@ def moe_apply(
         output_kwargs["live_rows"] = live_rows
     if out is not None:
         output_kwargs["out"] = out
+    if allow_weighted_slots:
+        if (
+            not plan.get("weighted_decode_slots")
+            or not do_finalize
+            or defer_topk_reduce
+            or live_rows is not None
+            or topk_weights is None
+            or topk_ids is None
+        ):
+            raise ValueError("Weighted decode slots require precomputed routing")
+        output_kwargs["allow_weighted_slots"] = True
     if defer_topk_reduce:
         output_kwargs["defer_topk_reduce"] = True
     return kernel(

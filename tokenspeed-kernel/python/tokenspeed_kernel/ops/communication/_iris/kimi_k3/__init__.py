@@ -546,6 +546,63 @@ class K3IrisState:
             self._lamport_moe_shapes(shapes) or self._two_shot_moe_shapes(shapes)
         ) and shapes[0][1] == 3584
 
+    def can_weighted_two_shot(self, tensors):
+        shapes = tuple(tuple(t.shape) for t in tensors)
+        if len(shapes) != 2 or len(shapes[0]) != 2:
+            return False
+        m = shapes[0][0]
+        return (
+            current_platform().is_cdna5
+            and self.all_reduce.world_size == 8
+            and self.all_reduce.dtype == torch.bfloat16
+            and 30 <= m <= 126
+            and m % 6 == 0
+            and shapes == ((m, 3584), (m, 7168))
+            and self.all_reduce.owns_outputs(tensors)
+            and self._two_shot_moe_shapes(shapes)
+            and not self._lamport_moe_shapes(shapes)
+        )
+
+    def weighted_two_shot(self, tensors, slots, weights):
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            iris_arch_policy,
+        )
+        from tokenspeed_kernel.ops.communication._iris.kimi_k3.moe_reduce import (
+            iris_k3_weighted_twoshot_u4,
+        )
+
+        m = tensors[0].shape[0]
+        if not (
+            self.can_weighted_two_shot(tensors)
+            and slots.shape == (m * 16, 3584)
+            and slots.is_contiguous()
+            and slots.dtype == torch.bfloat16
+            and weights.shape == (m, 16)
+            and weights.is_contiguous()
+            and weights.dtype == torch.float32
+            and weights.device == slots.device == tensors[0].device
+        ):
+            raise ValueError("Unexpected weighted two-shot inputs")
+        total = m * (3584 + 7168)
+        out = torch.empty(total, device=slots.device, dtype=slots.dtype)
+        iris_k3_weighted_twoshot_u4[(total // _K3_TWO_SHOT_ALIGN,)](
+            slots,
+            weights,
+            self.all_reduce.producer.data,
+            self.two_shot_region,
+            out,
+            self.two_shot_epochs,
+            self.two_shot_peer_addresses,
+            RANK=self.all_reduce.rank_in_group,
+            WORLD_SIZE=8,
+            total_elements=total,
+            MAX_SHARD_ELEMENTS=self.two_shot_max_numel // 8,
+            NUM_STAGES=3,
+            PEER_SIGNAL_STORE_CACHE=iris_arch_policy().peer_signal_store,
+            num_warps=1,
+        )
+        return self.all_reduce.producer.views(out, ((m, 3584), (m, 7168)))
+
     def reduce_moe(
         self,
         tensors: tuple[torch.Tensor, ...],
@@ -752,6 +809,7 @@ class K3IrisState:
         *,
         norm_weight: torch.Tensor,
         eps: float,
+        weighted_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Return ``prefix + rmsnorm(routed) @ projection_weight.T + shared`` for decode rows.
 
@@ -773,6 +831,7 @@ class K3IrisState:
             projection_weight,
             norm_weight,
             eps,
+            weighted_slots=weighted_slots,
             peer_signal_store=iris_arch_policy().peer_signal_store,
         )
 

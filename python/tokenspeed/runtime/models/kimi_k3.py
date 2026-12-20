@@ -3448,8 +3448,9 @@ class KimiLinearMoE(nn.Module):
         *,
         defer_topk_reduce: bool,
         live_rows: torch.Tensor | None = None,
+        allow_weighted_slots: bool = False,
         x_quantized: tuple[torch.Tensor, ...] | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run the selected SiTU MoE (kernel-routing or precomputed-TopK)."""
         plan = self.execution_plan
         if not (
@@ -3474,6 +3475,7 @@ class KimiLinearMoE(nn.Module):
             out=out,
             defer_topk_reduce=defer_topk_reduce,
             routing_staged=False,
+            **({"allow_weighted_slots": True} if allow_weighted_slots else {}),
             **({"x_quantized": x_quantized} if x_quantized is not None else {}),
             **({"live_rows": live_rows} if live_rows is not None else {}),
         )
@@ -3684,6 +3686,44 @@ class KimiLinearMoE(nn.Module):
                     defer_topk_reduce=defer_topk_reduce,
                 )
         else:
+            up_proj = self.routed_expert_up_proj
+            norm = self.routed_expert_norm
+            # Both decode tails consume the same unreduced expert slots.
+            # Larger batches use a two-shot exchange before the output projection.
+            small_tail = num_tokens <= 8
+            weighted_exchange = (
+                30 <= num_tokens <= 126
+                and num_tokens % 6 == 0
+                and ctx is not None
+                and ctx.forward_mode.is_decode()
+            )
+            allow_weighted_slots = (
+                (small_tail or weighted_exchange)
+                and outputs is not None
+                and lane is None
+                and experts_out is not None
+                and not prefix_is_sharded
+                and precompute_topk
+                and not defer_topk_reduce
+                and self.iris_state is not None
+                and num_tokens < self.row_shard_min_tokens
+                and not up_proj.narrowed
+                and up_proj.solution == "auto"
+                and norm is not None
+                and getattr(self.experts, "plan", {}).get(
+                    "weighted_decode_slots", False
+                )
+                and (
+                    self.iris_state.can_moe_fused_tail(
+                        outputs, prefix_sum, up_proj.weight, norm.weight
+                    )
+                    if small_tail
+                    else self.iris_state.can_weighted_two_shot(outputs)
+                )
+                and not self.iris_state.can_moe_gather_tail(
+                    *outputs, prefix_sum, up_proj.weight, norm.weight
+                )
+            )
             routed, shared_partial = self._replicated_moe_experts(
                 hidden_states,
                 shared_out,
@@ -3692,7 +3732,23 @@ class KimiLinearMoE(nn.Module):
                 max_num_tokens_per_gpu,
                 experts_out,
                 defer_topk_reduce,
+                allow_weighted_slots=allow_weighted_slots,
             )
+            if allow_weighted_slots and isinstance(routed, tuple):
+                if weighted_exchange:
+                    routed, shared = self.iris_state.weighted_two_shot(outputs, *routed)
+                    routed = norm(routed)
+                    return up_proj.forward_add3(routed, prefix_sum, shared).view(
+                        num_tokens, hidden_size
+                    )
+                return self.iris_state.moe_fused_tail(
+                    outputs,
+                    prefix_sum,
+                    up_proj.weight,
+                    norm_weight=norm.weight,
+                    eps=norm.variance_epsilon,
+                    weighted_slots=routed,
+                )
         # Both producers have joined before the tail reads their symmetric outputs.
         # Its final gather completes before the next producer can reuse the input.
         up_proj = self.routed_expert_up_proj
@@ -3909,7 +3965,8 @@ class KimiLinearMoE(nn.Module):
         max_num_tokens_per_gpu: int,
         experts_out: torch.Tensor | None,
         defer_topk_reduce: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        allow_weighted_slots: bool = False,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         """Project, route and run the experts on rows every rank holds whole."""
         precompute_topk = routing_output_format.is_standard()
         rows_replicated = (
@@ -4106,6 +4163,12 @@ class KimiLinearMoE(nn.Module):
                 out=experts_out,
                 defer_topk_reduce=defer_topk_reduce,
                 live_rows=live_rows,
+                allow_weighted_slots=(
+                    allow_weighted_slots
+                    and rows_replicated
+                    and shared_partial.shape == shared_out.shape
+                    and shared_partial.data_ptr() == shared_out.data_ptr()
+                ),
                 **({"x_quantized": x_quantized} if x_quantized is not None else {}),
             )
         return routed, shared_partial

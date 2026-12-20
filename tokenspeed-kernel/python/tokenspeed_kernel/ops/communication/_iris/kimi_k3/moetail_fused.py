@@ -205,6 +205,8 @@ def _poll_flags(ptr, need, call, failures, TIMEOUT: gl.constexpr):
 
 @gluon.jit
 def _k3moe_fused_reduce_tile(
+    route_rows,
+    route_weights,
     payload,
     mailbox,
     epochs,
@@ -237,7 +239,25 @@ def _k3moe_fused_reduce_tile(
     stride: gl.constexpr = WORLD_SIZE * MAX_ELEMENTS
     offsets = _tile_offsets(tile, layout)
     generation = gl.load(epochs + tile).to(gl.uint32).to(gl.uint64) % NUM_STAGES
-    local = _iris_sanitize_lamport_bf16(gl.amd.cdna4.buffer_load(payload, offsets))
+    if route_rows is None:
+        partial = gl.amd.cdna4.buffer_load(payload, offsets)
+    elif tile < M * ROUTED:
+        # The expert projection writes 16 contiguous BF16 rows per token.
+        # Keep the summation order and round once before the peer push.
+        row_local = tile // ROUTED
+        accum = gl.zeros([64, 8], gl.float32, layout=layout)
+        for slot in gl.static_range(16):
+            weight_local = gl.load(route_weights + row_local * 16 + slot).to(gl.float32)
+            # offsets already includes row_local * K.
+            source_offset = offsets + (row_local * 15 + slot) * K
+            values = gl.amd.cdna5.buffer_load(
+                route_rows, source_offset.to(gl.int32)
+            ).to(gl.float32)
+            accum += values * weight_local
+        partial = accum.to(gl.bfloat16)
+    else:
+        partial = gl.amd.cdna4.buffer_load(payload, offsets)
+    local = _iris_sanitize_lamport_bf16(partial)
     # Peers wait on this push; the weights only need to land before the WMMA.
     if WORLD_SIZE > 1:
         published = ()
@@ -356,6 +376,8 @@ def iris_k3moe_fused_tail(
     failures,
     prefix_stride,
     eps,
+    route_rows,
+    route_weights,
     M: gl.constexpr,
     K: gl.constexpr,
     N: gl.constexpr,
@@ -428,6 +450,8 @@ def iris_k3moe_fused_tail(
     )
     if pid < TILES:
         _k3moe_fused_reduce_tile(
+            route_rows,
+            route_weights,
             payload,
             mailbox,
             epochs,
@@ -591,6 +615,7 @@ class K3FusedTail:
         weight: torch.Tensor,
         norm_weight: torch.Tensor,
         eps: float,
+        weighted_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         peer_signal_store: str,
         timeout_ticks: int = 0,
@@ -601,6 +626,21 @@ class K3FusedTail:
         A nonzero ``timeout_ticks`` bounds every wait, counting expiries in
         ``failures``; ``compile_only`` builds the kernel without a launch.
         """
+        route_rows = route_weights = None
+        if weighted_slots is not None:
+            route_rows, route_weights = weighted_slots
+            if not (
+                self.k == 3584
+                and 1 <= rows <= 8
+                and route_rows.shape == (rows * 16, self.k)
+                and route_rows.dtype == torch.bfloat16
+                and route_weights.shape == (rows, 16)
+                and route_weights.dtype == torch.float32
+                and route_rows.device == route_weights.device == payload.device
+                and route_rows.is_contiguous()
+                and route_weights.is_contiguous()
+            ):
+                raise ValueError("Invalid K3 decode slots or weights")
         lamport = self.lamport
         out = torch.empty((rows, self.n), dtype=torch.bfloat16, device=payload.device)
         grid = (self.n // K3_FUSED_TAIL_BLOCK_N,)
@@ -626,6 +666,8 @@ class K3FusedTail:
             self.failures,
             prefix.stride(0),
             float(eps),
+            route_rows,
+            route_weights,
             M=rows,
             K=self.k,
             N=self.n,

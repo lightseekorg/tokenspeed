@@ -428,3 +428,82 @@ def iris_k3moe_lamport_twoshot_shared_rs(
             NUM_STAGES,
             PEER_SIGNAL_STORE_CACHE,
         )
+
+
+@gluon.jit(do_not_specialize=["total_elements"])
+def iris_k3_weighted_twoshot_u4(
+    slot_ptr,
+    probability_ptr,
+    input_ptr,
+    region_sym_ptr,
+    output_ptr,
+    epochs,
+    regions,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    total_elements,
+    MAX_SHARD_ELEMENTS: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+):
+    gl.static_assert(WORLD_SIZE == 8)
+    # One subgroup of 4-byte packs per program spreads pushes over more CUs.
+    VECTOR: gl.constexpr = 2
+    TILE: gl.constexpr = 64 * VECTOR
+    gl.static_assert(MAX_SHARD_ELEMENTS % TILE == 0)
+    gl.static_assert(NUM_STAGES >= 3)
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
+    # Each lane owns 64 / SUBGROUP_SIZE consecutive packs of the 64-pack tile.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [64 // SUBGROUP_SIZE, VECTOR], [SUBGROUP_SIZE, 1], [1, 1], [1, 0]
+    )
+    pack = gl.program_id(0) * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
+    element = gl.arange(0, VECTOR, layout=gl.SliceLayout(0, layout))
+    offsets = pack[:, None] * VECTOR + element[None, :]
+    total_elements = gl.multiple_of(total_elements, WORLD_SIZE * TILE)
+    shard = gl.multiple_of(total_elements // WORLD_SIZE, TILE)
+    stage = gl.load(epochs + gl.program_id(0)).to(gl.uint32).to(gl.uint64) % NUM_STAGES
+    # chunks[delta] is this rank's tile of shard (RANK + delta) % WORLD_SIZE.
+    chunks = ()
+    for delta in gl.static_range(WORLD_SIZE):
+        peer = (RANK + delta) % WORLD_SIZE
+        # Each shard spans 3/8 of the routed section. Only shard 2 crosses the boundary.
+        if (RANK + delta) % WORLD_SIZE < 3:
+            start = peer * shard + gl.program_id(0) * TILE
+            if start < total_elements // 3:
+                row = start // 3584
+                first = peer * shard + offsets + row * (15 * 3584)
+                acc = gl.zeros([64, VECTOR], gl.float32, layout=layout)
+                for block in range(0, 16, 4):
+                    for j in gl.static_range(4):
+                        slot = block + j
+                        w = gl.load(probability_ptr + row * 16 + slot).to(gl.float32)
+                        x = gl.amd.cdna5.buffer_load(
+                            slot_ptr, (first + slot * 3584).to(gl.int32)
+                        ).to(gl.float32)
+                        acc += x * w
+                local = acc.to(gl.bfloat16)
+            else:
+                local = gl.amd.cdna4.buffer_load(input_ptr + peer * shard, offsets)
+        else:
+            local = gl.amd.cdna4.buffer_load(input_ptr + peer * shard, offsets)
+        chunks += (_iris_sanitize_lamport_bf16(local),)
+    _iris_lamport_twoshot_tile(
+        chunks,
+        region_sym_ptr,
+        output_ptr,
+        epochs,
+        regions,
+        offsets,
+        shard,
+        stage,
+        layout,
+        RANK,
+        WORLD_SIZE,
+        MAX_SHARD_ELEMENTS,
+        NUM_STAGES,
+        PEER_SIGNAL_STORE_CACHE,
+        # Each wave32 TP8 push has seven destinations. A fixed cyclic order
+        # pairs ranks one to one at each step without seven code paths.
+        FIXED_ORDER=WORLD_SIZE == 8 and SUBGROUP_SIZE == 32,
+    )

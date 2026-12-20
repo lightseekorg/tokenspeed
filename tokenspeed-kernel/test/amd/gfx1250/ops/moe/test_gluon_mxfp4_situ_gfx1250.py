@@ -990,6 +990,55 @@ def test_gfx1250_situ_live_reduction_span() -> None:
         check(2**31)
 
 
+def test_weighted_expert_slots_decode() -> None:
+    """The consumer can combine the slots or use the caller-owned output."""
+    gen = torch.Generator(device="cuda").manual_seed(2587)
+    module, raw = _make_mxfp4_module(
+        num_experts=896,
+        hidden_size=3584,
+        intermediate_size=384,
+        top_k=16,
+        generator=gen,
+    )
+    del raw
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    assert plan["weighted_decode_slots"]
+    for rows in (8, 18, 24, 29, *range(30, 127, 6), 31, 127, 132, 8):
+        x = torch.randn(rows, 3584, device="cuda", dtype=torch.bfloat16, generator=gen)
+        logits = torch.randn(rows, 896, device="cuda", generator=gen)
+        scores, ids = logits.topk(16, dim=1)
+        weights = scores.softmax(dim=1)
+        out = torch.empty_like(x)
+        apply = partial(
+            kernel_moe_apply,
+            plan,
+            x,
+            module,
+            logits,
+            topk_ids=ids.int(),
+            topk_weights=weights,
+            routing_staged=False,
+            out=out,
+        )
+        reference = apply()
+        assert reference.data_ptr() == out.data_ptr()
+        reference = reference.clone()
+        assert torch.isfinite(reference).all() and torch.count_nonzero(reference)
+        out.fill_(torch.nan)
+        got = apply(allow_weighted_slots=True)
+        if rows == 8 or (30 <= rows <= 126 and rows % 6 == 0):
+            flat, probs = got
+            assert flat.shape == (rows * 16, 3584) and flat.is_contiguous()
+            assert probs.data_ptr() == weights.data_ptr()
+            assert torch.isnan(out).all()
+            got = fused._weighted_topk_reduce_gfx1250(
+                flat, probs, out=out, out_dtype=x.dtype
+            )
+        assert isinstance(got, torch.Tensor) and got.data_ptr() == out.data_ptr()
+        assert torch.equal(reference.view(torch.uint8), got.view(torch.uint8))
+
+
 def test_eight_row_projected_gate_input(monkeypatch: pytest.MonkeyPatch) -> None:
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import warp_pipelined as wp
 
