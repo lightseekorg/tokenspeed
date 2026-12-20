@@ -518,15 +518,21 @@ def test_no_triton_recompile_across_batch_sizes_and_strides(device):
     ) = _make_tensors(
         max_tokens, hidden_size, num_streams, torch.bfloat16, torch.float32, device, 71
     )
+
     # A padded view whose row stride is not a multiple of 16: the other
     # alignment class Triton specializes row strides on.
-    padded = torch.empty(
-        (max_tokens, num_streams * hidden_size + 7),
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    padded[:, : num_streams * hidden_size].copy_(streams)
-    strided_streams = padded[:, : num_streams * hidden_size]
+    def padded_view(pad: int) -> torch.Tensor:
+        padded = torch.empty(
+            (max_tokens, num_streams * hidden_size + pad),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        padded[:, : num_streams * hidden_size].copy_(streams)
+        return padded[:, : num_streams * hidden_size]
+
+    strided_streams = padded_view(7)
+    # Unwarmed row strides, one per alignment class: only the class is keyed.
+    aligned_streams, unaligned_streams = padded_view(16), padded_view(11)
 
     def run_all(rows: int, src: torch.Tensor, max_forget: float, eps: float) -> None:
         wide_residual_init(update[:rows], num_streams)
@@ -585,6 +591,8 @@ def test_no_triton_recompile_across_batch_sizes_and_strides(device):
         for rows in (2, 3, 15, 16, 17, 32, 65, 128, 257):
             run_all(rows, streams, 0.2, 1e-6)
             run_all(rows, strided_streams, 0.05, 1e-5)
+            run_all(rows, aligned_streams, 0.1, 1e-5)
+            run_all(rows, unaligned_streams, 0.15, 1e-6)
 
 
 def test_int64_row_offsets_exceeding_int32_strided(device):
