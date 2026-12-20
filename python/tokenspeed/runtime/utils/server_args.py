@@ -487,6 +487,34 @@ def _filesystem_type(path: str) -> str:
     return fs_type
 
 
+def generation_config_penalties(
+    model: str, trust_remote_code: bool, revision: str | None
+) -> list[str]:
+    """Sampling defaults in a model's generation_config that only the full
+    samplers apply, as ``name=value`` strings. Empty when there are none or
+    the config cannot be read."""
+    try:
+        from tokenspeed.runtime.utils.hf_transformers_utils import (
+            get_generation_config,
+        )
+
+        config = get_generation_config(
+            model, trust_remote_code=trust_remote_code, revision=revision
+        )
+    except Exception:
+        return []
+    if config is None:
+        return []
+    found = []
+    repetition_penalty = getattr(config, "repetition_penalty", None)
+    if repetition_penalty is not None and float(repetition_penalty) != 1.0:
+        found.append(f"repetition_penalty={repetition_penalty}")
+    min_p = getattr(config, "min_p", None)
+    if min_p:
+        found.append(f"min_p={min_p}")
+    return found
+
+
 @dataclasses.dataclass
 class ServerArgs:
     # Model and tokenizer
@@ -1727,14 +1755,42 @@ class ServerArgs:
             ),
         ):
             _require_choice(flag, value, choices)
+        model_defaults = (
+            generation_config_penalties(
+                self.model, self.trust_remote_code, self.revision
+            )
+            if current_platform().is_nvidia
+            and self.sampling_backend in (None, "flashinfer", "triton")
+            else []
+        )
         if self.sampling_backend is None:
             # Choose the platform sampler that respects request-level parameters.
             if current_platform().is_nvidia:
-                self.sampling_backend = "flashinfer"
+                # The gateway sends the model's generation_config sampling
+                # defaults with every request; flashinfer would refuse them.
+                self.sampling_backend = (
+                    "flashinfer_full" if model_defaults else "flashinfer"
+                )
+                if model_defaults:
+                    logger.info(
+                        "Using --sampling-backend flashinfer_full: the model's "
+                        "generation_config sets %s, which flashinfer does not "
+                        "apply.",
+                        ", ".join(model_defaults),
+                    )
             elif current_platform().is_npu:
                 self.sampling_backend = "ascend_full"
             else:
                 self.sampling_backend = "greedy"
+        elif model_defaults:
+            logger.warning(
+                "The model's generation_config sets %s, which "
+                "--sampling-backend %s does not apply; requests that carry it "
+                "(the gateway adds it to every request by default) are "
+                "refused. Use flashinfer_full or triton_full.",
+                ", ".join(model_defaults),
+                self.sampling_backend,
+            )
 
     def resolve_launcher_topology(self):
         """Fill in unset multi-node arguments from the launcher environment."""

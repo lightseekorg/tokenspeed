@@ -205,6 +205,10 @@ class SamplingBackend(ABC):
     # Admission checks this exclusive bound. None means the backend handles
     # every positive finite top_k itself, before writing device scalars.
     top_k_exclusive_max: int | None = 128
+    # Request features (``SamplingParams.requested_features()`` names) this
+    # backend does not apply. Admission refuses a request asking for one
+    # rather than sampling as if it were absent.
+    ignored_request_features: frozenset[str] = frozenset()
     # Backends whose verify() takes draft trees (tree=TreeVerifyBatch).
     supports_tree_verify: bool = False
     # Packed target rows use query_start_loc CSR offsets; candidates and

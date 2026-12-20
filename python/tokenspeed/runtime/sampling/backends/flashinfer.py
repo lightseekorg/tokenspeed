@@ -172,9 +172,9 @@ class FlashInferSamplingBackend(SamplingBackend):
     rejection) for multi-step verification.
 
     Scope is deliberately narrow — temperature / top_k / top_p only —
-    keeping the hot path to 2 kernels. Requests asking for min_p, penalties,
-    or logit_bias are silently ignored; use `flashinfer_full` if any of those
-    matter for the workload.
+    keeping the hot path to 2 kernels. Admission refuses requests asking for
+    min_p, penalties, or logit_bias (``ignored_request_features``); use
+    `flashinfer_full` if any of those matter for the workload.
 
     ``config.sampling_stream == "per-request"`` swaps the single-step kernel
     for the Gumbel-max pool route (``_sample_per_request``), including
@@ -187,6 +187,15 @@ class FlashInferSamplingBackend(SamplingBackend):
     _HAS_POOL_STATE = True
     supports_tree_verify = True
     supports_packed_verify: bool = True
+    ignored_request_features = frozenset(
+        (
+            "frequency_penalty",
+            "logit_bias",
+            "min_p",
+            "presence_penalty",
+            "repetition_penalty",
+        )
+    )
     _SUPPORTS_DP_VERIFY = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     # Only over sampled drafts (speculative sampling); checked in __init__.

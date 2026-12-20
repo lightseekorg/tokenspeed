@@ -668,6 +668,8 @@ class HostConfig:
         in_flight_depth: Dispatched forwards that may await commit.
         vocab_size: Token ids in the vocabulary.
         eos_token_ids: The model's EOS ids.
+        ignored_sampling_features: Request features the selected sampler
+            does not apply; admission refuses a request asking for one.
         top_k_exclusive_max: The selected sampler's admission bound; None
             when the backend normalizes every positive finite top_k.
         max_model_len: The longest request, prompt and output.
@@ -783,6 +785,7 @@ class HostConfig:
     vocab_size: int
     eos_token_ids: tuple[int, ...]
     top_k_exclusive_max: int | None
+    ignored_sampling_features: tuple[str, ...]
     max_model_len: int
     max_req_input_len: int
     logprob_servability: LogprobServability
@@ -2029,6 +2032,11 @@ class HostBootstrap:
                 top_k_exclusive_max=get_sampling_backend_class(
                     server_args
                 ).top_k_exclusive_max,
+                ignored_sampling_features=tuple(
+                    sorted(
+                        get_sampling_backend_class(server_args).ignored_request_features
+                    )
+                ),
                 max_model_len=max_model_len,
                 max_req_input_len=max_req_input_len,
                 logprob_servability=LogprobServability.of(
