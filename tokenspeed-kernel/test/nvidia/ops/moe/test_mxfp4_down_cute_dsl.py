@@ -145,13 +145,10 @@ def _tune(w, monkeypatch, *, num_experts: int) -> None:
         _apply(w, *_routes(64, 1, num_experts=num_experts))
 
 
-def _tuned_fc2(w, x, ids, weights, num_experts: int):
+def _tuned_configs(w, x, ids, weights, num_experts: int):
     from flashinfer.tllm_enums import ActivationType
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
         trtllm_fp4_block_scale_moe_gemm_configs,
-    )
-    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
-        fc2_config,
     )
 
     local_experts = w.w13_weight.shape[0]
@@ -172,7 +169,61 @@ def _tuned_fc2(w, x, ids, weights, num_experts: int):
         tune_max_num_tokens=64,
     )
     assert configs is not None
-    return fc2_config(configs.tile_n, configs.fc2_config, x.device.index)
+    return configs
+
+
+def _verify_route_launches(w, routes, num_experts: int, device: int) -> bool:
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
+        fc2_config,
+        gemm_config_name,
+    )
+
+    down_ran = False
+    for route in routes:
+        configs = _tuned_configs(w, *route, num_experts)
+        fc2 = fc2_config(configs.tile_n, configs.fc2_config, device)
+        names = _launched(lambda: _apply(w, *route))
+        if fc2.input_scale_layout != "8x4" or fc2.k_slices != 1:
+            fc2_name = gemm_config_name(configs.fc2_config, device)
+            assert not any("Mxfp4DownKernel" in name for name in names), names
+            assert any(fc2_name in name for name in names), (fc2_name, names)
+            continue
+        assert any("Mxfp4DownKernel" in name for name in names), names
+        down_ran = True
+    return down_ran
+
+
+def _tune_unsplit_8x4(w, monkeypatch, *, num_experts: int, device: int) -> None:
+    from flashinfer.autotuner import AutoTuner
+    from tokenspeed_kernel.thirdparty.flashinfer import trtllm_moe
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
+        fc2_config,
+    )
+
+    runner_type = trtllm_moe._entrypoints()["TrtllmMoERunner"]
+    original_valid = runner_type.get_valid_tactics
+
+    def unsplit_valid_tactics(self, inputs, profile):
+        tactics = original_valid(self, inputs, profile)
+        space = self.get_factorized_tactic_space(inputs)
+        allowed = {
+            (int(candidate.tactic[0]), int(candidate.tactic[1]))
+            for candidate in space.all_tactics()
+            if (
+                (
+                    cfg := fc2_config(int(candidate.tactic[0]), candidate.fc2, device)
+                ).input_scale_layout
+                == "8x4"
+                and cfg.k_slices == 1
+            )
+        }
+        selected = [t for t in tactics if (int(t[0]), int(t[1])) in allowed]
+        assert selected, "no unsplit 8x4 FC2 tactic available for routed shape"
+        return selected
+
+    monkeypatch.setattr(runner_type, "get_valid_tactics", unsplit_valid_tactics)
+    monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+    _tune(w, monkeypatch, num_experts=num_experts)
 
 
 @pytest.fixture
@@ -194,17 +245,18 @@ def test_down_matches_trtllm_fc2_bitwise(
 ) -> None:
     w = _weights(ispp=ispp, local_experts=local_experts, ep_rank=ep_rank)
     num_experts = local_experts * (ep_rank + 1)
+    device = torch.cuda.current_device()
     _tune(w, monkeypatch, num_experts=num_experts)
     routes = [_routes(n, n, num_experts=num_experts) for n in (9, 16, 40, 64)]
     with torch.no_grad():
-        for route in routes:
-            fc2 = _tuned_fc2(w, *route, num_experts)
-            names = _launched(lambda: _apply(w, *route))
-            if fc2.input_scale_layout != "8x4" or fc2.k_slices != 1:
-                assert not any("Mxfp4DownKernel" in name for name in names), names
-                assert any("bmm_" in name for name in names), names
-                continue
-            assert any("Mxfp4DownKernel" in name for name in names), names
+        down_ran = _verify_route_launches(w, routes, num_experts, device)
+        if not down_ran:
+            # Autotuning picked split-K or non-8x4 FC2 for every route above;
+            # re-tune with unsplit 8x4 tactics so the bitwise check still covers
+            # cute_dsl_mxfp4_down on this geometry.
+            _tune_unsplit_8x4(w, monkeypatch, num_experts=num_experts, device=device)
+            down_ran = _verify_route_launches(w, routes, num_experts, device)
+        assert down_ran
         down = []
         for route in routes:
             down.append([t.clone() for t in _apply(w, *route)])

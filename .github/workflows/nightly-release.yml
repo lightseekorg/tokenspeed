@@ -66,7 +66,6 @@ jobs:
     uses: ./.github/workflows/release-tokenspeed-kernel-amd-nightly.yml
     permissions:
       contents: read
-      id-token: write
     with:
       version_date: ${{ needs.prepare.outputs.version_date }}
       publish_github: true
@@ -94,7 +93,6 @@ jobs:
     uses: ./.github/workflows/release-tokenspeed-kernel-rocm.yml
     permissions:
       contents: read
-      id-token: write
     with:
       nightly: true
       version_date: ${{ needs.prepare.outputs.version_date }}

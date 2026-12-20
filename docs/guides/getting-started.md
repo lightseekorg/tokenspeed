@@ -172,24 +172,35 @@ activated Python 3.11 or later environment:
    cd tokenspeed
    ```
 
-2. Install the kernel package first. Its Python package metadata installs the
+2. Install the build tools required by the non-isolated editable installs:
+
+   ```bash
+   export PIP_BREAK_SYSTEM_PACKAGES=1
+   pip install "setuptools==83.0.0" wheel
+   ```
+
+   For CUDA builds outside the runner container, install
+   `tokenspeed-kernel/python/requirements/cuda.txt` before building the kernel
+   package, or omit `--no-build-isolation` so `pip` provisions them in an
+   isolated build environment.
+
+3. Install the kernel package first. Its Python package metadata installs the
    selected backend dependencies automatically, including the backend's
    Mooncake build. Installing the local package before the runtime also
    satisfies the runtime's development-version dependency floor:
 
    ```bash
-   export PIP_BREAK_SYSTEM_PACKAGES=1
    pip install -e tokenspeed-kernel/python/ --no-build-isolation
    ```
 
-3. Install the engine package, which builds the native extensions and C++
+4. Install the engine package, which builds the native extensions and C++
    scheduler together:
 
    ```bash
    pip install -e tokenspeed-engine/
    ```
 
-4. Install the Python runtime as an editable package:
+5. Install the Python runtime as an editable package:
 
    ```bash
    pip install -e "./python" --no-build-isolation

@@ -1,6 +1,6 @@
 [build-system]
 requires = [
-    "scikit-build-core>=0.9.5",
+    "scikit-build-core>=0.11.0",
     "nanobind>=3.1.0",
     "tokenspeed-spdlog==1.17.0",
     "cmake>=3.22",

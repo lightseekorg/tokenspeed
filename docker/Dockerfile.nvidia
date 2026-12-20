@@ -89,6 +89,7 @@ ADD --keep-git-dir=true https://github.com/lightseekorg/tokenspeed.git#${TOKENSP
 # Install every TokenSpeed package from this checkout so the image always
 # contains the source being built, rather than published package wheels.
 RUN python3 -m pip install cmake ninja && \
+    python3 -m pip install -r tokenspeed-kernel/python/requirements/cuda.txt --no-build-isolation && \
     MAX_JOBS=${MAX_JOBS} \
     FLASHINFER_CUDA_ARCH_LIST="${CUDA_ARCH_LIST}" \
     TOKENSPEED_KERNEL_BACKEND=cuda \
