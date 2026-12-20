@@ -331,9 +331,10 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   packed aged caches, it counts instructions in
   `AgedCacheWorkload::RunAdmitStep` while checking `CacheCoordinator::Admit`.
   On mirrored Device+Host caches (write-back and write-through), it counts
-  instructions in `HitAndPinnedWorkload::RunHitReacquireStep` and
-  `HitAndPinnedWorkload::RunAllPinnedRejectStep`, collecting the whole step
-  plus an inclusive check on `CacheCoordinator::Admit`.
+  instructions in `HitAndPinnedWorkload::RunHitReacquireStep`,
+  `HitAndPinnedWorkload::RunAllPinnedRejectStep`, and
+  `HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep`, collecting the
+  whole step plus an inclusive check on `CacheCoordinator::Admit`.
   Each case runs twice with different sample counts and takes the difference
   to cancel setup. The counts are exact, so a change of more than 2% fails the
   job.

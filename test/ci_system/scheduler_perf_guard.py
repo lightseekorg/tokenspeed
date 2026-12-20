@@ -79,6 +79,9 @@ HIT_REACQUIRE_FUNCTIONS = (
 ALL_PINNED_REJECT_FUNCTIONS = (
     "tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep(",
 )
+ALL_PINNED_WT_REJECT_FUNCTIONS = (
+    "tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep(",
+)
 
 SCHEDULER_API_METRICS: tuple[tuple[str, str | None], ...] = (
     ("api", None),
@@ -361,7 +364,7 @@ INSTRUCTION_CASES = (
         ("256", "16", "4", "4", "all_pinned_reject_write_through"),
         2,
         6,
-        ALL_PINNED_REJECT_FUNCTIONS,
+        ALL_PINNED_WT_REJECT_FUNCTIONS,
         HIT_AND_PINNED_METRICS,
     ),
     InstructionCase(
@@ -370,7 +373,7 @@ INSTRUCTION_CASES = (
         ("1024", "16", "4", "4", "all_pinned_reject_write_through"),
         2,
         6,
-        ALL_PINNED_REJECT_FUNCTIONS,
+        ALL_PINNED_WT_REJECT_FUNCTIONS,
         HIT_AND_PINNED_METRICS,
     ),
 )

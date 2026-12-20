@@ -370,6 +370,7 @@ fi
 if [ "$name" = "tokenspeed_scheduler_hit_and_pinned_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000004000 W tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(unsigned long)"
   echo "0000000000004010 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep()"
+  echo "0000000000004020 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep()"
 fi
 """,
     )
@@ -500,6 +501,124 @@ echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
         ]
     )
     assert bad_exit == 2
+
+
+def test_run_instructions_bootstraps_write_through_when_base_has_write_back_only(
+    tmp_path,
+):
+    candidate_dir = tmp_path / "candidate"
+    base_dir = tmp_path / "base"
+    candidate_dir.mkdir()
+    base_dir.mkdir()
+
+    all_binaries = {case.binary for case in guard.INSTRUCTION_CASES}
+    for binary in all_binaries:
+        (candidate_dir / binary).write_text("candidate\n", encoding="utf-8")
+        (base_dir / binary).write_text("base\n", encoding="utf-8")
+
+    nm_script = tmp_path / "fake-nm"
+    _write_executable(
+        nm_script,
+        """#!/bin/sh
+set -eu
+for arg do bin="$arg"; done
+name="${bin##*/}"
+dir="${bin%/*}"
+side="${dir##*/}"
+echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
+echo "0000000000001010 T tokenspeed::Scheduler::NextExecutionPlan(int)"
+echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
+echo "0000000000001030 T tokenspeed::CacheCoordinator::Admit(int)"
+if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
+  echo "0000000000002000 W tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(int)"
+  echo "0000000000002010 W tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(int)"
+  echo "0000000000002020 T tokenspeed::HostCache::CacheHostBlock(int)"
+  echo "0000000000002030 T tokenspeed::HostCache::NumPinnedHostCachedBlocks() const"
+fi
+if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ]; then
+  echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_hit_and_pinned_benchmark" ]; then
+  echo "0000000000004000 W tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(unsigned long)"
+  echo "0000000000004010 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep()"
+  if [ "$side" = "candidate" ]; then
+    echo "0000000000004020 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep()"
+  fi
+fi
+""",
+    )
+
+    valgrind_script = tmp_path / "fake-valgrind"
+    _write_executable(
+        valgrind_script,
+        """#!/bin/sh
+set -eu
+out=""
+for arg do
+  case "$arg" in
+    --callgrind-out-file=*) out="${arg#--callgrind-out-file=}" ;;
+  esac
+done
+stem="${out##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+total=$((1000 + samples * 100))
+printf 'events: Ir\\nsummary: %d\\ntotals: %d\\n' "$total" "$total" > "$out"
+""",
+    )
+
+    annotate_script = tmp_path / "fake-annotate"
+    _write_executable(
+        annotate_script,
+        """#!/bin/sh
+set -eu
+for arg do callgrind_file="$arg"; done
+stem="${callgrind_file##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+cost=$((500 + samples * 50))
+printf '  %d (50.00%%)  ???:tokenspeed::CacheCoordinator::Admit(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::NumPinnedHostCachedBlocks() [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\\n' "$cost"
+""",
+    )
+
+    out_dir = tmp_path / "out"
+    exit_code = guard.main(
+        [
+            "instructions",
+            "--candidate",
+            str(candidate_dir),
+            "--base",
+            str(base_dir),
+            "--output",
+            str(out_dir),
+            "--valgrind",
+            str(valgrind_script),
+            "--callgrind-annotate",
+            str(annotate_script),
+            "--nm",
+            str(nm_script),
+        ]
+    )
+    assert exit_code == 0
+    report = json.loads((out_dir / "instructions.json").read_text(encoding="utf-8"))
+    assert report["status"] == "bootstrap"
+    wb_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith(("hit_reacquire_", "all_pinned_reject_"))
+    ]
+    assert {item["classification"] for item in wb_comparisons} == {"within_budget"}
+    wt_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("all_pinned_wt_")
+    ]
+    assert {item["classification"] for item in wt_comparisons} == {"bootstrap"}
+    assert (out_dir / "base" / "all_pinned_reject_1k-2.callgrind").exists()
+    assert not (out_dir / "base" / "all_pinned_wt_4k-2.callgrind").exists()
+    assert (out_dir / "candidate" / "all_pinned_wt_4k-2.callgrind").exists()
 
 
 def test_a_candidate_without_benchmarks_is_an_error(tmp_path):

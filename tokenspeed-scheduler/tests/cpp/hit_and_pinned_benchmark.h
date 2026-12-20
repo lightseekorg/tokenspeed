@@ -78,10 +78,12 @@ struct HitAndPinnedConfig {
     void Validate() const {
         Require(branches > 0 && pages_per_branch > 0 && query_pages > 0,
                 "branches, pages_per_branch, and query_pages must be positive");
+        const std::int64_t total_pages = TotalPages();
         if (mode == HitAndPinnedMode::kHitReacquire) {
             Require(query_pages <= pages_per_branch, "query_pages must not exceed pages_per_branch for hit_reacquire");
+        } else {
+            Require(query_pages <= total_pages, "query_pages must not exceed total_pages for all-pinned modes");
         }
-        const std::int64_t total_pages = TotalPages();
         Require(total_pages + 1 <= std::numeric_limits<std::int32_t>::max(), "pool pages must fit int32");
         Require(std::int64_t{pages_per_branch} * kPageSize <= std::numeric_limits<std::int32_t>::max(),
                 "branch token count must fit int32");
@@ -257,40 +259,46 @@ public:
         return step_sum;
     }
 
-    // Marked noinline so Callgrind collects the rejected admission as one
-    // bounded step while inclusive checks verify CacheCoordinator::Admit.
+    // Marked noinline so Callgrind collects the write-back rejected admission
+    // as one bounded step while inclusive checks verify CacheCoordinator::Admit.
     [[gnu::noinline]] std::uint64_t RunAllPinnedRejectStep() {
-        CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler_);
-        const std::int32_t query_tokens = config_.query_pages * HitAndPinnedConfig::kPageSize;
-        std::vector<BlockTable> tables(1);
-        const std::vector<GroupDemand> demands{
-            GroupDemand{.table = &tables[0], .extent = DenseGrowth{query_tokens}, .reserve_tokens = 0},
-        };
-        const auto evictions_before = coordinator.DeviceEvictions().admission.blocks;
-        auto probe = coordinator.Prober().ProbePrefix(miss_hashes_);
-        const auto result = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt,
-                                              std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-        Require(!result.has_value(), "all_pinned_reject admission must fail when every Device page is pinned");
-        Require(tables[0].NumBlocks() == 0, "all_pinned_reject must not allocate blocks on rejection");
-        Require(coordinator.DeviceEvictions().admission.blocks == evictions_before,
-                "all_pinned_reject must not evict pinned pages");
-        return 1U;
+        return RunAllPinnedRejectImpl("all_pinned_reject admission must fail when every Device page is pinned",
+                                      "all_pinned_reject must not allocate blocks on rejection",
+                                      "all_pinned_reject must not evict pinned pages");
+    }
+
+    // Separate noinline entry point for write-through all-pinned rejection so
+    // the perf guard can bootstrap write-through cases independently when a
+    // base binary only implements write-back all_pinned_reject.
+    [[gnu::noinline]] std::uint64_t RunAllPinnedWriteThroughRejectStep() {
+        return RunAllPinnedRejectImpl(
+            "all_pinned_reject_write_through admission must fail when every Device page is pinned",
+            "all_pinned_reject_write_through must not allocate blocks on rejection",
+            "all_pinned_reject_write_through must not evict pinned pages");
     }
 
     HitAndPinnedSample RunSample(std::int32_t ops_per_sample) {
         Require(ops_per_sample > 0, "ops_per_sample must be positive");
         std::uint64_t sample_checksum = 0;
         const Duration step = Measure([&] {
-            if (config_.mode == HitAndPinnedMode::kHitReacquire) {
-                for (std::int32_t op = 0; op < ops_per_sample; ++op) {
-                    const std::size_t branch = next_branch_ % branch_hashes_.size();
-                    ++next_branch_;
-                    sample_checksum += RunHitReacquireStep(branch);
-                }
-            } else {
-                for (std::int32_t op = 0; op < ops_per_sample; ++op) {
-                    sample_checksum += RunAllPinnedRejectStep();
-                }
+            switch (config_.mode) {
+                case HitAndPinnedMode::kHitReacquire:
+                    for (std::int32_t op = 0; op < ops_per_sample; ++op) {
+                        const std::size_t branch = next_branch_ % branch_hashes_.size();
+                        ++next_branch_;
+                        sample_checksum += RunHitReacquireStep(branch);
+                    }
+                    break;
+                case HitAndPinnedMode::kAllPinnedReject:
+                    for (std::int32_t op = 0; op < ops_per_sample; ++op) {
+                        sample_checksum += RunAllPinnedRejectStep();
+                    }
+                    break;
+                case HitAndPinnedMode::kAllPinnedRejectWriteThrough:
+                    for (std::int32_t op = 0; op < ops_per_sample; ++op) {
+                        sample_checksum += RunAllPinnedWriteThroughRejectStep();
+                    }
+                    break;
             }
         });
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler_);
@@ -307,6 +315,10 @@ public:
             Require(pinned_device == 0, "hit_reacquire leaked Device pins");
         } else {
             Require(pinned_device == config_.TotalPages(), "all_pinned_reject lost Device pins");
+            if (config_.mode == HitAndPinnedMode::kAllPinnedRejectWriteThrough) {
+                Require(potentially_evictable_device == 0,
+                        "all_pinned_reject_write_through must suspend every pinned Device entry");
+            }
         }
         checksum_ += sample_checksum;
         return HitAndPinnedSample{
@@ -329,6 +341,25 @@ public:
     }
 
 private:
+    [[gnu::always_inline]] inline std::uint64_t RunAllPinnedRejectImpl(const char* admit_fail_msg,
+                                                                       const char* no_alloc_msg,
+                                                                       const char* no_evict_msg) {
+        CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler_);
+        const std::int32_t query_tokens = config_.query_pages * HitAndPinnedConfig::kPageSize;
+        std::vector<BlockTable> tables(1);
+        const std::vector<GroupDemand> demands{
+            GroupDemand{.table = &tables[0], .extent = DenseGrowth{query_tokens}, .reserve_tokens = 0},
+        };
+        const auto evictions_before = coordinator.DeviceEvictions().admission.blocks;
+        auto probe = coordinator.Prober().ProbePrefix(miss_hashes_);
+        const auto result = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt,
+                                              std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+        Require(!result.has_value(), admit_fail_msg);
+        Require(tables[0].NumBlocks() == 0, no_alloc_msg);
+        Require(coordinator.DeviceEvictions().admission.blocks == evictions_before, no_evict_msg);
+        return 1U;
+    }
+
     static std::vector<std::string> MakePromptHashes(std::int32_t prompt_id, std::int32_t num_pages) {
         const std::int32_t tokens = num_pages * HitAndPinnedConfig::kPageSize;
         std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens));
