@@ -2731,6 +2731,44 @@ def _validate_mhc_post_pre_norm(
     return residual.numel() // (4 * hidden_size), hidden_size
 
 
+@cache
+def _cuda_sm_count(device_index: int) -> int:
+    """Return the multiprocessor count of CUDA device ``device_index``."""
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _mhc_post_pre_norm_maxnreg(device: torch.device, num_tokens: int) -> int:
+    """Select the NVIDIA register cap from 5- vs 6-CTA/SM wave counts.
+
+    At 96 registers/thread (5 CTAs/SM for 4 warps) the register-resident kernel
+    compiles without local-memory spills, whereas 80 registers/thread (6
+    CTAs/SM) spills four registers. Use 96 whenever both caps need the same
+    number of CTA waves, and drop to 80 only when 6 CTAs/SM saves a full wave.
+    """
+    device_index = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    sm_count = _cuda_sm_count(device_index)
+    waves_96 = triton.cdiv(num_tokens, 5 * sm_count)
+    waves_80 = triton.cdiv(num_tokens, 6 * sm_count)
+    return 96 if waves_96 == waves_80 else 80
+
+
+def _mhc_post_pre_norm_reg_variants(
+    args: Mapping[str, Any],
+) -> tuple[dict[str, tuple[int, ...]], ...]:
+    """Return NVIDIA register-cap variants to precompile during warmup."""
+    if "maxnreg" in args:
+        return ({"maxnreg": (80, 96)},)
+    return ()
+
+
+register_triton_warmup(
+    _mhc_post_pre_norm_hc4_reg_kernel,
+    variants=_mhc_post_pre_norm_reg_variants,
+)
+
+
 def _launch_mhc_post_pre_norm_hc4(
     comb: torch.Tensor,
     residual: torch.Tensor,
@@ -2776,14 +2814,16 @@ def _launch_mhc_post_pre_norm_hc4(
     enable_pdl = pdl_enabled()
     launch_kwargs: dict[str, object] = {"launch_pdl": True} if enable_pdl else {}
     if num_tiles <= _MHC_POST_PRE_REG_MAX_TILES:
-        # Cap registers on NVIDIA so 4-warp CTAs keep 6-CTA/SM wave occupancy
-        # across batches above 760 tokens while avoiding x_out spill/reload.
+        # Use spill-free 96 regs/thread (5 CTAs/SM) whenever wave count matches
+        # 80 regs/thread (6 CTAs/SM), falling back to 80 only to save a wave.
         if current_platform().is_nvidia:
-            launch_kwargs["maxnreg"] = 80
+            launch_kwargs["maxnreg"] = _mhc_post_pre_norm_maxnreg(
+                residual.device, num_tokens
+            )
         kernel = _mhc_post_pre_norm_hc4_reg_kernel
     else:
         kernel = _mhc_post_pre_norm_hc4_kernel
-    kernel[(num_tokens,)](
+    kernel_launcher(kernel, (num_tokens,))(
         comb.view(-1, 4, 4),
         residual.view(-1, 4, hidden_size),
         post.view(-1, 4),

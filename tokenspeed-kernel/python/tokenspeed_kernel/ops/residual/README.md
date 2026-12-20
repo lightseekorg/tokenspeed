@@ -120,14 +120,17 @@ one combine-norm launch.
 pre-mix weighted sum, BF16 rounding, and RMSNorm in one Triton launch while
 leaving coefficient computation (`v41_hc_mixes`) free to overlap on an auxiliary
 stream. Hidden sizes up to 5,120 keep the rounded BF16 pre-mix tiles in
-registers across the variance reduction (capped at 80 registers per thread on
-NVIDIA GPUs to preserve CTA occupancy) instead of spilling and reloading
-through `x_out`; wider hidden sizes fall back to the two-pass tiled kernel.
+registers across the variance reduction instead of spilling and reloading
+through `x_out`; wider hidden sizes fall back to the two-pass tiled kernel. On
+NVIDIA GPUs, the register-resident kernel uses 96 registers per thread
+(spill-free, 5 CTAs/SM) whenever the CTA wave count matches 80 registers per
+thread (6 CTAs/SM), and drops to 80 only in token-count bands where 6 CTAs/SM
+saves a wave; both variants precompile during startup warmup.
 
 `mhc_post_pre_norm_fp8_swizzled` extends the same pass with group-32 E4M3
 quantization and 1D `F8_128x4` `uint8` UE8M0 scales (including tail-row zero
 padding when `tokens % 128 != 0`) for prepacked block-scaled GEMMs. Token
-counts remain dynamic so one compiled binary serves every batch size.
+counts remain dynamic so the precompiled variants serve every batch size.
 
 `mhc_stream_mean` computes the mean across the stream axis `-2` of contiguous
 `[..., HC, H]` residuals in FP32 with one vectorized Triton launch over column

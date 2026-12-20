@@ -40,10 +40,11 @@ from tokenspeed_kernel.ops.residual.triton import (
     _mhc_stream_mean_kernel,
     triton_mhc_stream_mean,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("tokens", [1, 7, 133, 256, 640])
+@pytest.mark.parametrize("tokens", [1, 7, 133, 256, 640, 800])
 @pytest.mark.parametrize("hidden", [384, 512, 2048, 4608, 5120, 6144])
 def test_mhc_post_pre_norm_matches_unfused(tokens: int, hidden: int) -> None:
     """Verify fused mhc_post_pre_norm matches unfused mhc_post + pre-norm."""
@@ -69,7 +70,7 @@ def test_mhc_post_pre_norm_matches_unfused(tokens: int, hidden: int) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("tokens", [1, 7, 133, 256, 640])
+@pytest.mark.parametrize("tokens", [1, 7, 133, 256, 640, 800])
 @pytest.mark.parametrize("hidden", [384, 512, 5120, 6144])
 def test_mhc_post_pre_norm_fp8_swizzled_matches_unfused(
     tokens: int, hidden: int
@@ -106,20 +107,21 @@ def test_mhc_post_pre_norm_fp8_swizzled_matches_unfused(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("hidden", [5120, 6144])
 def test_mhc_post_pre_norm_no_recompile_across_tokens(hidden: int) -> None:
-    """Verify varying token counts reuse one compiled fused kernel per mode."""
+    """Verify warmup compiles all register-cap variants across token counts."""
     device = torch.device("cuda")
     weight = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
     h4 = torch.randn((4, hidden), dtype=torch.bfloat16, device=device)
     r4 = torch.randn((4, 4, hidden), dtype=torch.bfloat16, device=device)
     p4 = torch.ones((4, 4), dtype=torch.float32, device=device)
     c4 = torch.eye(4, dtype=torch.float32, device=device).expand(4, 4, 4).contiguous()
-    mhc_post_pre_norm(h4, r4, p4, c4, p4, weight, 1e-6)
-    mhc_post_pre_norm_fp8_swizzled(h4, r4, p4, c4, p4, weight, 1e-6)
+    with kernel_warmup(enabled=True):
+        mhc_post_pre_norm(h4, r4, p4, c4, p4, weight, 1e-6)
+        mhc_post_pre_norm_fp8_swizzled(h4, r4, p4, c4, p4, weight, 1e-6)
 
     with assert_no_triton_compile(
         _mhc_post_pre_norm_hc4_reg_kernel, _mhc_post_pre_norm_hc4_kernel
     ):
-        for tokens in (1, 17, 133, 256, 512, 640, 768):
+        for tokens in (1, 17, 133, 256, 512, 640, 768, 912, 1024):
             h = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
             r = torch.randn((tokens, 4, hidden), dtype=torch.bfloat16, device=device)
             p = torch.ones((tokens, 4), dtype=torch.float32, device=device)
