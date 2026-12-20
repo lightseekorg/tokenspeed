@@ -255,8 +255,7 @@ def run_dir_w_table(window: int) -> str:
 # (target model_type, hidden size, layers, verify window, GPU arch) -> verify
 # width table measured (offline_w build). Built with every served batch in a
 # CUDA graph (--max-cudagraph-capture-size 256): at the default of 80 the
-# batches above it run eagerly (or are not admitted), so their W=0 rows run
-# no W=0 round.
+# batches above it run eagerly, their W=0 rounds too.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, built from cost data to 16k
     # tokens and the curves of a chat (60 rounds, c1-c256) and an 8k-prefix

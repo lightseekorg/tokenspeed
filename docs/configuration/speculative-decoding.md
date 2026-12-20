@@ -181,9 +181,10 @@ its mean cached length `// step` (the last one for longer contexts). The
 table is built offline; there is no online tuning.
 
 An entry of 0 is W=0: rounds of that batch size and context draft nothing
-and each request verifies its root alone on a one-row graph (plain decode,
-one token per request), and the draft step of that forward writes only the
-draft's K/V (`[0]`: W=0 at every context). For example,
+and each request verifies its root alone (plain decode, one token per
+request; on a one-row graph, or eagerly for a batch past
+`--max-cudagraph-capture-size`), and the draft step of that forward writes
+only the draft's K/V (`[0]`: W=0 at every context). For example,
 `{"24": [8], "96": [0, 0, 0, 8]}` is width 8 from 24 requests, and W=0 from
 96 below 3072 tokens of prompt. The host decides W=0 per round from the
 batch size and the batch's mean prompt length, which it has before the
@@ -265,11 +266,9 @@ run directory that serving reads (`--speculative-data-path RUN`):
    loses 22-26% at 15k.
    The H32 table is W=0 from 192 requests below 8k tokens of context
    (192 and 256 requests measured to 8k; at 96 and 128 W=0 loses there).
-   Both were built with batches up to 256 in CUDA graphs: their W=0 rows
-   need a `--max-cudagraph-capture-size` of at least 128 (H16) or 192
-   (H32): at the default 80 those batches run eagerly (or, at the default
-   `--max-num-seqs` of 80, are not admitted), and the server captures no
-   W=0 graphs (it logs so).
+   Both were built with batches up to 256 in CUDA graphs; at the default
+   capture size of 80 those batches run their W=0 rounds eagerly (at the
+   default `--max-num-seqs` of 80 they are not admitted).
 
 Serving then reads, the first that applies:
 
