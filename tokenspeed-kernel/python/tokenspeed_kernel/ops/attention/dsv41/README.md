@@ -93,13 +93,15 @@ its NaN check on rows that short, so their uninitialized logits are never
 inspected. Rows, lengths, candidate blocks and slots stay bit-identical to
 the separate finish, write and slot passes.
 
-Candidate block maxima remain FP32, with the newest-block pinning and
-logical-position mapping. Converting BF16 scores to FP32 for this reduction
-does not recover precision lost when the producer wrote BF16. Equal BF16
-scores may select different valid boundary ties from an FP32-score Top-K.
-Correctness checks therefore compare selected score multisets against the
-same BF16 input, while model-quality checks must assess the precision change
-separately. The Hopper score producer retains FP32 output.
+Native candidate block maxima preserve the producer's score dtype (BF16 on
+Blackwell, FP32 on Hopper), with the newest-block pinning and logical-position
+mapping. Because `max` and `+inf`/`-inf` pinning over BF16 scores are exact in
+BF16, keeping BF16 halves block-score traffic and routes candidate Top-K
+through DeepSelect's BF16 kernel. Equal BF16 scores may select different valid
+boundary ties from an FP32-score Top-K. Correctness checks therefore compare
+selected score multisets against the same BF16 input, while model-quality
+checks must assess the precision change separately. The Hopper score producer
+retains FP32 output.
 
 Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
 batching MXFP4 prefill queries across requests. The dense scorer packs each
