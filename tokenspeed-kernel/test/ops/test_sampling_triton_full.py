@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     apply_penalties_logit_bias_inplace,
     penalties,
     selected_token_logprobs,
+    set_prompt_mask_bits,
     verify,
     verify_chain_target_sampled,
 )
@@ -155,10 +156,12 @@ def test_chain_verifier_reuses_compile_for_mixed_batch_target_rows(
             assert torch.all(run(first) == width - 1)
 
 
+@pytest.mark.parametrize("with_prompt", [False, True])
 @pytest.mark.parametrize("with_chain", [False, True])
 def test_apply_penalties_logit_bias_inplace_matches_torch_reference(
     device: str,
     with_chain: bool,
+    with_prompt: bool,
 ) -> None:
     torch.manual_seed(1234)
     bs, n, vocab_size, pool_rows = 2, 3, 257, 5
@@ -198,10 +201,32 @@ def test_apply_penalties_logit_bias_inplace_matches_torch_reference(
     active = counts_sel > 0
     counts_f = counts_sel.to(ref.dtype)
     active_f = active.to(ref.dtype)
+    prompt_mask = None
+    repeated = active
+    if with_prompt:
+        # Prompt tokens take the repetition penalty only: 40 and 256 are
+        # new to slot 1, 17 is counted too, slot 3 has the word's high bit.
+        prompt_mask = torch.zeros(
+            (pool_rows, (vocab_size + 31) // 32), dtype=torch.int32, device=device
+        )
+        prompt = {1: [17, 40, 256, 40], 3: [31, 63, 5000]}
+        slots = [slot for slot, ids in prompt.items() for _ in ids]
+        set_prompt_mask_bits(
+            prompt_mask,
+            torch.tensor(slots, dtype=torch.int32, device=device),
+            torch.tensor(sum(prompt.values(), []), dtype=torch.int32, device=device),
+            vocab_size,
+        )
+        in_prompt = torch.zeros(
+            (pool_rows, vocab_size), dtype=torch.bool, device=device
+        )
+        for slot, ids in prompt.items():
+            in_prompt[slot, [t for t in ids if t < vocab_size]] = True
+        repeated = active | in_prompt.index_select(0, expanded_pool)
     rep_sel = rep.index_select(0, expanded_pool).to(ref.dtype).unsqueeze(-1)
     freq_sel = freq.index_select(0, expanded_pool).to(ref.dtype).unsqueeze(-1)
     pres_sel = pres.index_select(0, expanded_pool).to(ref.dtype).unsqueeze(-1)
-    scales = torch.where(active, rep_sel.expand_as(ref), torch.ones_like(ref))
+    scales = torch.where(repeated, rep_sel.expand_as(ref), torch.ones_like(ref))
     ref = torch.where(ref > 0, ref / scales, ref * scales)
     ref = ref - freq_sel * counts_f - pres_sel * active_f
     ref = ref + logit_bias.index_select(0, expanded_pool).to(ref.dtype)
@@ -217,6 +242,7 @@ def test_apply_penalties_logit_bias_inplace_matches_torch_reference(
         rep,
         num_tokens_per_req=n,
         candidates=candidates,
+        prompt_mask=prompt_mask,
     )
 
     assert returned.data_ptr() == out.data_ptr()
@@ -258,6 +284,29 @@ def test_penalty_kernel_reuses_compile_after_one_token_offset(device: str) -> No
     expected = torch.zeros_like(logits[-1])
     expected[2 : width + 1] = -1
     torch.testing.assert_close(logits[-1], expected)
+
+
+def test_prompt_mask_bits_reuse_compile_across_batch_sizes(device: str) -> None:
+    vocab = 100
+    mask = torch.zeros((3, (vocab + 31) // 32), dtype=torch.int32, device=device)
+
+    def run(slots: list[int], tokens: list[int]) -> None:
+        set_prompt_mask_bits(
+            mask,
+            torch.tensor(slots, dtype=torch.int32, device=device),
+            torch.tensor(tokens, dtype=torch.int32, device=device),
+            vocab,
+        )
+
+    kernel = penalties._set_prompt_mask_bits_kernel
+    kernel.device_caches.clear()
+    run([1], [0])
+    with assert_no_triton_compile(kernel):
+        run([2, 2, 1, 2], [31, 31, 99, 100])
+    words = mask.cpu()
+    assert words[1, 0] == 1 and words[1, 3] == 1 << 3
+    assert words[2, 0] == -(2**31)  # bit 31 is the int32 sign bit
+    assert words[0].eq(0).all() and words[2, 1:].eq(0).all()
 
 
 def test_accumulate_counts_inplace_matches_index_put_reference(device: str) -> None:

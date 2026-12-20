@@ -47,7 +47,9 @@ the test doesn't invoke any flashinfer kernels.
 import dataclasses
 import os
 import sys
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -912,6 +914,87 @@ class TestTritonFullIndependentState:
                 request_pool_indices=[1],
                 sampling_params_list=[sp],
             )
+
+
+@pytest.mark.parametrize(
+    "backend_cls", [FlashInferFullSamplingBackend, TritonFullSamplingBackend]
+)
+class TestRepetitionPenaltyCoversPrompt:
+    """repetition_penalty covers a request's recorded prompt tokens (as in
+    HF and vLLM); frequency and presence penalties stay output-only."""
+
+    def _argmax_after_penalties(self, backend, slots):
+        # Token 5 leads token 9 unless a penalty of 1.5 scales it down.
+        logits = torch.zeros((len(slots), VOCAB), device="cuda")
+        logits[:, 5], logits[:, 9] = 2.0, 1.8
+        info = SamplingBatchInfo(
+            req_pool_indices=torch.tensor(slots, dtype=torch.int32, device="cuda"),
+            valid_cache_lengths=torch.zeros(
+                (POOL + 1,), dtype=torch.int32, device="cuda"
+            ),
+            vocab_size=VOCAB,
+            device="cuda",
+        )
+        sampled, _ = backend.sample(
+            LogitsProcessorOutput(next_token_logits=logits), info
+        )
+        return sampled.tolist()
+
+    def test_only_repetition_penalty_reads_the_prompt(self, backend_cls):
+        backend = backend_cls(_make_config())
+        assert backend.needs_prompt_tokens
+        backend.prepare_step(
+            admission_ids=[1, 2, 3],
+            request_pool_indices=[1, 2, 3],
+            sampling_params_list=[
+                _sp("rep", top_k=1, repetition_penalty=1.5),
+                _sp("pres", top_k=1, presence_penalty=1.0, frequency_penalty=1.0),
+                _sp("unrecorded", top_k=1, repetition_penalty=1.5),
+            ],
+        )
+        backend.record_prompt_tokens([1, 2], [[5, 7, 5], [5]])
+        assert self._argmax_after_penalties(backend, [1, 2, 3]) == [9, 5, 5]
+
+        # A new occupant of slot 1 starts without the old prompt.
+        backend.prepare_step(
+            admission_ids=[4],
+            request_pool_indices=[1],
+            sampling_params_list=[_sp("next", top_k=1, repetition_penalty=1.5)],
+        )
+        assert self._argmax_after_penalties(backend, [1]) == [5]
+
+    def test_executor_records_penalized_prompts(self, backend_cls):
+        from tokenspeed.runtime.execution.model_executor import ModelExecutor
+        from tokenspeed.runtime.execution.types import RequestHistorySeeds
+
+        backend = backend_cls(_make_config())
+        sps = [
+            _sp("chunk", repetition_penalty=1.5),
+            _sp("plain"),
+            _sp("cached", repetition_penalty=1.5),
+        ]
+        backend.prepare_step(
+            admission_ids=[1, 2, 3],
+            request_pool_indices=[1, 2, 3],
+            sampling_params_list=sps,
+        )
+        executor = ModelExecutor.__new__(ModelExecutor)
+        executor.sampling_backend = backend
+        # The scheduler's forward op is a C++ object; these are the fields read.
+        forward_op = SimpleNamespace(
+            request_pool_indices=[1, 2, 3],
+            input_lengths=[2, 1, 1],
+            input_ids=np.array([5, 6, 7, 8], dtype=np.int32),
+        )
+        seeds = RequestHistorySeeds(slots=(3,), prefix_lengths=(2,), tokens=((10, 11),))
+        executor._record_prompt_tokens(forward_op, sps, seeds, num_extends=3)
+
+        def prompt(slot):
+            bits = backend._prompt_mask[slot].cpu().view(torch.uint8)
+            ids = torch.arange(bits.numel() * 8)
+            return ids[(bits.repeat_interleave(8) >> (ids % 8)) & 1 == 1].tolist()
+
+        assert [prompt(1), prompt(2), prompt(3)] == [[5, 6], [], [8, 10, 11]]
 
 
 class TestPrepareStepGuardRails:

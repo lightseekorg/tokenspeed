@@ -80,6 +80,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
 
     # verify() here adds penalties and logit processors with no tree path yet.
     supports_tree_verify = False
+    needs_prompt_tokens = True
 
     def reads_sparse_draft_q(self) -> bool:
         # Full verification uses dense q after applying the target processors.
@@ -128,6 +129,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         self._rep_pen_pool = torch.full(
             (pool_rows,), 1.0, dtype=torch.bfloat16, device=config.device
         )
+        self._init_prompt_mask(pool_rows)
         self._min_p_row_max = torch.empty(
             (config.max_bs * config.max_draft_tokens_per_req,),
             dtype=torch.float32,
@@ -214,6 +216,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         self._rep_pen_pool[pool_idx].fill_(float(sp.repetition_penalty))
 
         self._counts[pool_idx].fill_(0)
+        self._prompt_mask[pool_idx].fill_(0)
         self._logit_bias[pool_idx].fill_(0.0)
 
         bias_map = getattr(sp, "logit_bias", None) if sp is not None else None
@@ -242,6 +245,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         return [
             *super().slot_state_rows(slot),
             self._counts[slot],
+            self._prompt_mask[slot],
             self._logit_bias[slot],
             self._min_p_pool[slot],
             self._freq_pen_pool[slot],
@@ -266,6 +270,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             self._rep_pen_pool,
             num_tokens_per_req=1 if candidates is None else candidates.shape[1],
             candidates=candidates,
+            prompt_mask=self._prompt_mask,
         )
 
     @nvtx_range("sampling:accum_counts", color="yellow")

@@ -88,7 +88,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
       * Per-batch-row bf16 penalty scalars flowing through SamplingBatchInfo.
 
     sample() / verify() apply (in order, BEFORE temperature/softmax):
-      1. repetition (multiplicative): logits = where(count>0,
+      1. repetition (multiplicative), on counted and prompt tokens:
+         logits = where(count>0 | in_prompt,
          where(logits>0, logits/rep, logits*rep), logits)
       2. frequency + presence (additive):
          logits -= freq_pen * count + pres_pen * (count>0)
@@ -102,6 +103,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
 
     # verify() here adds penalties and logit processors with no tree path yet.
     supports_tree_verify = False
+    needs_prompt_tokens = True
 
     _SUPPORTS_DP_VERIFY = False
 
@@ -150,6 +152,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         self._rep_pen_pool = torch.full(
             (pool_rows,), 1.0, dtype=torch.bfloat16, device=config.device
         )
+        self._init_prompt_mask(pool_rows)
+        self._bit_shifts = torch.arange(32, dtype=torch.int32, device=config.device)
 
     # ------------------------------------------------------------------
     # Lifecycle hooks
@@ -170,6 +174,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         # Zero the slot's count row (history from the previous occupant is
         # no longer applicable).
         self._counts[pool_idx].fill_(0)
+        self._prompt_mask[pool_idx].fill_(0)
 
         # Zero + scatter logit_bias for the new rid. Zeroing the whole row
         # first rather than diffing because the previous occupant's bias
@@ -206,6 +211,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         return [
             *super().slot_state_rows(slot),
             self._counts[slot],
+            self._prompt_mask[slot],
             self._logit_bias[slot],
             self._min_p_pool[slot],
             self._freq_pen_pool[slot],
@@ -244,9 +250,23 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             self._pres_pen_pool.index_select(0, pool_idx).to(logits.dtype).unsqueeze(-1)
         )
 
-        # 1. Repetition (multiplicative). scales is 1.0 where count==0, else
-        # rep_pen. Apply as logits/scales where logits>0, logits*scales else.
-        scales = torch.where(active, rep.expand_as(logits), torch.ones_like(logits))
+        # 1. Repetition (multiplicative). scales is rep_pen where the token was
+        # counted or is in the prompt (one mask bit per id), else 1.0. Apply as
+        # logits/scales where logits>0, logits*scales else.
+        in_prompt = (
+            (
+                (
+                    self._prompt_mask.index_select(0, pool_idx).unsqueeze(-1)
+                    >> self._bit_shifts
+                )
+                & 1
+            )
+            .flatten(1)[:, : logits.shape[1]]
+            .bool()
+        )
+        scales = torch.where(
+            active | in_prompt, rep.expand_as(logits), torch.ones_like(logits)
+        )
         logits = torch.where(logits > 0, logits / scales, logits * scales)
 
         # 2. Frequency + presence (additive). Fused into a single subtract.
