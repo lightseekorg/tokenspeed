@@ -532,12 +532,12 @@ class ServerArgs:
     max_prefill_tokens: int = 8192
     # Optional bound on summed per-request KV pages in a local prefill batch.
     chunk_prefill_kv_size: int | None = None
-    # Opt-in, prefill servers: the most tokens a prefill chunk that cannot
-    # finish its prompt gives up, page-aligned, so that bootstrapped prompts
-    # waiting behind it that fit whole run in the same forward
-    # (docs/design/scheduler.md section 1.1). 0 is off; at most half of
-    # chunked_prefill_size; a decode server ignores it.
+    # A long prompt can make room for whole prompts in the same forward.
+    # A fused server needs an explicit bound on how often it can do so.
     prefill_chunk_yield_tokens: int = 0
+    prefill_chunk_yield_max_rounds: int | None = dataclasses.field(
+        default=None, kw_only=True
+    )
     enable_mixed_batch: bool = False
     # Decode rounds owed to the running decodes after each prefill round; 0 is
     # off (docs/design/scheduler.md §3.3).
@@ -2182,11 +2182,11 @@ class ServerArgs:
 
     @property
     def scheduler_prefill_chunk_yield_tokens(self) -> int:
-        """The tokens this engine's prefill chunks give up for whole prompts
-        waiting behind them: the flag on a prefill server, 0 on a decode
-        server, which computes no prompt (validate_cache_options refuses the
-        flag on every other server)."""
-        if self.disaggregation_mode != "prefill":
+        """A shared PD launch may pass the same settings to both servers.
+
+        A decode server computes no prompt and disables chunk yielding.
+        """
+        if self.disaggregation_mode == "decode":
             return 0
         return self.prefill_chunk_yield_tokens
 
@@ -3444,20 +3444,32 @@ class ServerArgs:
                     "--kvstore-write-policy write_back does not support "
                     f"{', '.join(unsupported)}"
                 )
-        # The yield belongs to the prefill scheduler, which never retracts; a
-        # decode server takes the flag as a no-op, so a PD launcher may pass
-        # it to both roles.
         if self.prefill_chunk_yield_tokens < 0:
             raise ValueError(
-                "--prefill-chunk-yield-tokens must be non-negative; got "
+                "--prefill-chunk-yield-tokens must be non-negative, got "
                 f"{self.prefill_chunk_yield_tokens}"
             )
-        if self.prefill_chunk_yield_tokens > 0:
-            if self.disaggregation_mode not in ("prefill", "decode"):
+        if self.prefill_chunk_yield_tokens and self.disaggregation_mode == "encode":
+            raise ValueError(
+                "--prefill-chunk-yield-tokens is unavailable on encode servers"
+            )
+        rounds = self.prefill_chunk_yield_max_rounds
+        if rounds is not None:
+            if not self.prefill_chunk_yield_tokens:
                 raise ValueError(
-                    "--prefill-chunk-yield-tokens is for prefill servers "
-                    "(--disaggregation-mode prefill; a decode server ignores it)"
+                    "--prefill-chunk-yield-max-rounds requires positive "
+                    "--prefill-chunk-yield-tokens"
                 )
+            # The scheduler reserves INT32_MAX for the unbounded P-role policy.
+            if not 0 < rounds < (1 << 31) - 1:
+                raise ValueError(
+                    "--prefill-chunk-yield-max-rounds must be a positive finite "
+                    f"limit below 2147483647, got {rounds}"
+                )
+        elif self.prefill_chunk_yield_tokens and self.disaggregation_mode == "null":
+            raise ValueError(
+                "Fused prefill chunk yielding requires --prefill-chunk-yield-max-rounds"
+            )
 
     def validate_chunked_prefill_size(self):
         """Refuse a --chunked-prefill-size the rest of the launch cannot use."""
@@ -3471,8 +3483,7 @@ class ServerArgs:
                 f"chunked_prefill_size must be <= max_prefill_tokens: {self.chunked_prefill_size=} > {self.max_prefill_tokens=}"
             )
         if (
-            self.prefill_chunk_yield_tokens > 0
-            and self.disaggregation_mode == "prefill"
+            self.scheduler_prefill_chunk_yield_tokens > 0
             and self.prefill_chunk_yield_tokens > self.chunked_prefill_size // 2
         ):
             raise ValueError(
@@ -4504,17 +4515,20 @@ class ServerArgs:
             type=int,
             default=ServerArgs.prefill_chunk_yield_tokens,
             metavar="N",
-            help="Prefill servers: the room, in tokens, a prefill chunk that "
-            "cannot finish its prompt makes for bootstrapped prompts waiting "
-            "behind it that fit whole (counted past their prefix hit), so they "
-            "run complete in the same forward instead of waiting for the long "
-            "prompt's chunk to pass. The chunk ends on an earlier page and gives "
-            "up fewer than N plus one page, only while such prompts wait and "
-            "only what they take. 0 (default) is off: no chunk gives way; at "
-            "most half of --chunked-prefill-size. A decode server ignores it. "
-            "Whatever N, a prefill server fills the budget a chunk leaves on "
-            "its own with bootstrapped prompts that fit whole in it. See "
-            "docs/design/scheduler.md section 1.1.",
+            help="Allow an incomplete prefill chunk to make room for up to N "
+            "uncached tokens from whole waiting prompts in the same forward. "
+            "The chunk ends on a page boundary. Use at most half the chunk "
+            "size. Zero disables yielding. Fused servers also require "
+            "--prefill-chunk-yield-max-rounds. Decode servers ignore both flags.",
+        )
+        parser.add_argument(
+            "--prefill-chunk-yield-max-rounds",
+            type=int,
+            default=ServerArgs.prefill_chunk_yield_max_rounds,
+            metavar="Y",
+            help="Limit each prompt to Y rounds of giving up prefill tokens. "
+            "Requires positive --prefill-chunk-yield-tokens. Required on fused "
+            "servers and unbounded when omitted on prefill servers.",
         )
         parser.add_argument(
             "--prefill-scheduling-policy",

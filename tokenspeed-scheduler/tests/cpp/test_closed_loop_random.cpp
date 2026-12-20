@@ -47,8 +47,8 @@
 // after every plan no retraction image was refused once planned; and under
 // write-back, after every plan, the blocks evicted for the cache (by
 // admission, watermark, stranded suffix or restore) equal the sum of the drain's
-// outcomes, the dead and demoted entries it dropped included. On the P role
-// a plan leaves at most one prefill incomplete, and it runs last, after any
+// outcomes, the dead and demoted entries it dropped included. On P and in
+// fused yield tests a plan leaves at most one prefill incomplete, after any
 // whole prompts run beside its chunk, prefill_chunk_yield_tokens or not: the
 // completing prefills form a prefix of the batch. With KV cache events on,
 // every plan's drain removes only blocks the feed stored and stores none
@@ -122,8 +122,9 @@ struct LoopKnobs {
     std::int32_t device_pages_factor{1};
     // A chunk budget in place of 48 tokens (0: none).
     std::int32_t chunk_budget{0};
-    // SchedulerConfig::prefill_chunk_yield_tokens (0: off; the P role only).
+    // SchedulerConfig::prefill_chunk_yield_tokens (0: off).
     std::int32_t yield_tokens{0};
+    std::optional<std::int32_t> yield_max_rounds;
     // SchedulerConfig::enable_short_prefill_first: new prompts are admitted
     // by rank, and so is what fills the budget a chunk leaves.
     bool short_prefill_first{false};
@@ -209,7 +210,7 @@ struct ClosedLoop {
     // eviction write-back ops so far.
     std::uint64_t decode_only_write_backs{0};
     std::uint64_t eviction_ops{0};
-    // The P role's plans with an incomplete prefill that whole prompts ran
+    // Plans with an incomplete prefill that whole prompts ran
     // beside (filling the budget its chunk left or, with
     // prefill_chunk_yield_tokens, given way to), how many of those chunks
     // ended on a page (with restricted State groups, a segment), and the
@@ -217,8 +218,7 @@ struct ClosedLoop {
     std::uint64_t yielding_chunks{0};
     std::uint64_t yielding_chunks_on_page{0};
     std::uint64_t carried_prompts{0};
-    // The P role's requests a plan left incomplete: each later chunk of
-    // theirs is a resident's.
+    // Requests left incomplete by an earlier plan.
     std::set<std::string> prefilling;
     // With KV cache events: per rank, the blocks the feed reports stored,
     // and how many stored events the first rank's feed carried.
@@ -341,6 +341,7 @@ struct ClosedLoop {
         cfg.drop_short_prompt_end_checkpoints = knobs.drop_short_prompt_ends;
         cfg.demote_superseded_state_checkpoints = knobs.demote;
         cfg.prefill_chunk_yield_tokens = knobs.yield_tokens;
+        if (knobs.yield_max_rounds) cfg.prefill_chunk_yield_max_rounds = *knobs.yield_max_rounds;
         cfg.enable_short_prefill_first = knobs.short_prefill_first;
         cfg.cache_groups.push_back(CacheGroupConfig{.group_id = "full_attention",
                                                     .block_granularity = history_block,
@@ -621,7 +622,7 @@ struct ClosedLoop {
         }
         const ForwardBatch* batch = FindForwardBatch(plan);
         const bool runs_forward = batch != nullptr && !batch->request_ids.empty();
-        if (role == Role::kP && runs_forward) {
+        if ((role == Role::kP || knobs.yield_tokens > 0) && runs_forward) {
             // At most one prefill is left incomplete, the head of line, and
             // it runs last: the completing prefills form a prefix of the
             // batch, whole prompts run beside its chunk included.
@@ -649,7 +650,8 @@ struct ClosedLoop {
                 std::uint64_t carried = 0;
                 for (std::size_t i = 0; i < *incomplete; ++i) {
                     const std::string& id = batch->request_ids[i];
-                    carried += !prefilling.contains(id) && (resident || Serial(id) > Serial(holder)) ? 1 : 0;
+                    const bool behind = resident || (role == Role::kP && Serial(id) > Serial(holder));
+                    carried += !prefilling.contains(id) && behind ? 1 : 0;
                 }
                 if (carried > 0) {
                     ++yielding_chunks;
@@ -1164,6 +1166,28 @@ TEST(ClosedLoopRandomTest, DemotionChainsNeverRaiseAndDrain) {
             }
         }
     }
+}
+
+// Mixed and separate rounds, overlapping results, retractions, aborts and
+// packed pages. Every mirrored rank must order the completing rows alike.
+TEST(ClosedLoopRandomTest, BoundedFusedYieldsKeepMirroredRanksInSyncAndDrain) {
+    std::uint64_t carried = 0;
+    for (unsigned seed = 0; seed < 16; ++seed) {
+        SCOPED_TRACE(seed);
+        ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/true,
+                        LoopKnobs{.chunk_budget = 24,
+                                  .yield_tokens = 12,
+                                  .yield_max_rounds = 2,
+                                  .short_prefill_first = seed % 2 == 0,
+                                  .full_attention_only = true});
+        ASSERT_NO_THROW(loop.Run());
+        carried += loop.carried_prompts;
+        for (const auto& scheduler : loop.schedulers) {
+            EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
+            EXPECT_TRUE(scheduler->CanClearCache());
+        }
+    }
+    EXPECT_GT(carried, 0u);
 }
 
 // prefill_chunk_yield_tokens on the P role, at half the chunk budget: 16

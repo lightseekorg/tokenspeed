@@ -337,10 +337,9 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("prefix_cache_gds_disk_block_costs", &tokenspeed::SchedulerConfig::prefix_cache_gds_disk_block_costs)
         .def_rw("checkpoint_retention_requests", &tokenspeed::SchedulerConfig::checkpoint_retention_requests)
         .def_rw("checkpoint_retention_leaf_distance", &tokenspeed::SchedulerConfig::checkpoint_retention_leaf_distance)
-        // P role: the most tokens a prefill chunk that cannot finish gives up
-        // for whole prompts behind it (0 is off, at most half of
-        // max_scheduled_tokens), and the most rounds one prompt gives way
-        // (unbounded by default; positive while the yield is on).
+        // A partial prefill may give up at most half of max_scheduled_tokens
+        // for whole prompts (0 is off). Fused needs a finite round bound
+        // for a resident, while P can yield without a bound.
         .def_rw("prefill_chunk_yield_tokens", &tokenspeed::SchedulerConfig::prefill_chunk_yield_tokens)
         .def_rw("prefill_chunk_yield_max_rounds", &tokenspeed::SchedulerConfig::prefill_chunk_yield_max_rounds)
         .def_rw("max_remote_admissions_per_round", &tokenspeed::SchedulerConfig::max_remote_admissions_per_round);

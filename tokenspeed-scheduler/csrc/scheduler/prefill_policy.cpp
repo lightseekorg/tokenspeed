@@ -104,8 +104,11 @@ CarryResult carryWholePrompts(PrefillSchedulingContext& context, std::span<const
         if (!prompt.request->Is<fsm::Submitted>() || !context.Eligible(*prompt.request) ||
             prompt.tokens > budget.tokens)
             continue;
+        // A changed prefix hit may increase the work after the holder runs.
+        // Fused must stay within the space it explicitly gave up.
+        const auto limit = context.Config().role == Role::kFused ? prompt.tokens : budget.tokens;
         const auto admission =
-            context.Admit({{prompt.index, prompt.request}, budget.tokens, 0, PrefillCompletion::kRequireComplete});
+            context.Admit({{prompt.index, prompt.request}, limit, 0, PrefillCompletion::kRequireComplete});
         if (admission.status == PrefillAdmissionStatus::kScheduled)
             ++result.admitted;
         else if (admission.status == PrefillAdmissionStatus::kCapacityBlocked ||
@@ -213,9 +216,8 @@ private:
     std::vector<Candidate> pending_;
 };
 
-// Shared serial policy: residents first; a partial keeps the line and only
-// P-role whole prompts may use its remaining budget. New policies need not
-// use this algorithm: Schedule can submit any safe selection and quota.
+// Residents keep priority. A partial can share only with whole prompts,
+// and only P fills any remaining budget without an explicit yield.
 template <typename Selection, typename NewPrompts>
 bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPrompts& new_prompts, bool resident,
                   std::optional<std::vector<WholePrompt>>& whole_prompts) {
@@ -234,6 +236,7 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         std::vector<WholePrompt> carried;
         std::int32_t yield_tokens = 0;
         if (config.prefill_chunk_yield_tokens > 0 &&
+            (config.role == Role::kP || (resident && budget.request_slots > 0 && budget.batch_slots > 1)) &&
             request->PrefillRoundsGivenWay() < config.prefill_chunk_yield_max_rounds &&
             (resident ? request->UnscheduledPrefillSize() : request->PrefillSize()) > budget.tokens) {
             if (!whole_prompts) whole_prompts = wholePromptsAfter(context, from, resident ? request : nullptr);

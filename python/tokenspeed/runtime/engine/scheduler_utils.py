@@ -159,6 +159,7 @@ def make_config(
     checkpoint_retention_requests: int | None = None,
     checkpoint_retention_leaf_distance: int | None = None,
     prefill_chunk_yield_tokens: int = 0,
+    prefill_chunk_yield_max_rounds: int | None = None,
     kv_cache_proactive_eviction_watermark: float | None = None,
     kv_cache_proactive_eviction_fraction: float | None = None,
     shared_l2_config: SharedL2Config | None = None,
@@ -293,14 +294,11 @@ def make_config(
             many later requests of the newest on their branch rank as it does. None keeps the
             scheduler's default, 0.
         prefill_chunk_yield_tokens:
-            ``--prefill-chunk-yield-tokens``: the most tokens a prefill chunk
-            that cannot finish its prompt gives up, page-aligned, so that
-            bootstrapped prompts waiting behind it that fit whole run in the
-            same forward. 0 is off: no chunk gives way; the prefill role only,
-            at most half of ``max_scheduled_tokens``
-            (``SchedulerConfig::Validate`` refuses it elsewhere). The prefill
-            role fills the budget a chunk leaves on its own whatever this
-            value (docs/design/scheduler.md section 1.1).
+            Uncached tokens a long prefill may give up to whole prompts in
+            the same forward. Zero disables yielding.
+        prefill_chunk_yield_max_rounds:
+            Maximum rounds per prompt that may give up tokens. Required for
+            fused yielding. None preserves unbounded prefill-server behavior.
         shared_l2_config: With a shared L2 pool as the Host tier
             (``--shared-l2-config``), the scheduler's limits on its writes, a
             ``SharedL2Config``: the Host pages are then the pool's proxy and
@@ -334,6 +332,16 @@ def make_config(
             "prefill_chunk_yield_tokens must be non-negative; "
             f"got {prefill_chunk_yield_tokens}."
         )
+    if prefill_chunk_yield_max_rounds is not None:
+        if not prefill_chunk_yield_tokens:
+            raise ValueError(
+                "prefill_chunk_yield_max_rounds requires positive prefill_chunk_yield_tokens"
+            )
+        if not 0 < prefill_chunk_yield_max_rounds < (1 << 31) - 1:
+            raise ValueError(
+                "prefill_chunk_yield_max_rounds must be a positive finite limit "
+                f"below 2147483647, got {prefill_chunk_yield_max_rounds}"
+            )
     cfg = SchedulerConfig()
     cfg.num_device_pages = num_device_pages
     cfg.max_scheduled_tokens = max_scheduled_tokens
@@ -397,6 +405,8 @@ def make_config(
     if prefill_chunk_yield_tokens:
         # Set only when on, for the same reason.
         cfg.prefill_chunk_yield_tokens = prefill_chunk_yield_tokens
+    if prefill_chunk_yield_max_rounds is not None:
+        cfg.prefill_chunk_yield_max_rounds = prefill_chunk_yield_max_rounds
     if shared_l2_config is not None:
         # Likewise set only with a pool.
         cfg.shared_l2_config = shared_l2_config

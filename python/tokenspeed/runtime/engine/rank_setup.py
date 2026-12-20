@@ -444,6 +444,11 @@ def scheduler_config_from_args(
         checkpoint_retention_requests=server_args.checkpoint_retention_requests,
         checkpoint_retention_leaf_distance=server_args.checkpoint_retention_leaf_distance,
         prefill_chunk_yield_tokens=server_args.scheduler_prefill_chunk_yield_tokens,
+        prefill_chunk_yield_max_rounds=(
+            None
+            if server_args.disaggregation_mode == "decode"
+            else server_args.prefill_chunk_yield_max_rounds
+        ),
         shared_l2_config=shared_l2_config,
     )
     config.peer_config = peer_config

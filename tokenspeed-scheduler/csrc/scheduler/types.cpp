@@ -201,12 +201,21 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: prefill_chunk_yield_tokens (--prefill-chunk-yield-tokens) must be >= 0");
     }
-    // The fused role retracts the largest incomplete prefill first, which a
-    // carried prompt could make the yielding request itself; the D role
-    // computes no prompt.
-    if (prefill_chunk_yield_tokens > 0 && role != Role::kP) {
-        throw std::invalid_argument(
-            "Scheduler: prefill_chunk_yield_tokens (--prefill-chunk-yield-tokens) is for the P role only");
+    if (prefill_chunk_yield_tokens > 0 && role == Role::kD) {
+        throw std::invalid_argument("Scheduler: prefill_chunk_yield_tokens is unavailable on the D role");
+    }
+    if (prefill_chunk_yield_tokens > 0 && role == Role::kFused) {
+        if (prefill_chunk_yield_max_rounds == std::numeric_limits<std::int32_t>::max()) {
+            throw std::invalid_argument(
+                "Scheduler: fused prefill_chunk_yield_tokens requires a finite prefill_chunk_yield_max_rounds");
+        }
+        // The fused carry's projected Device demand only covers ordinary KV groups.
+        if (has_l1_mapped_host_pool || std::ranges::any_of(cache_groups, [](const CacheGroupConfig& group) {
+                return group.attn_kind == AttnKind::kState || group.replayable;
+            })) {
+            throw std::invalid_argument(
+                "Scheduler: fused prefill_chunk_yield_tokens excludes State, replayable and L1 mapped Host groups");
+        }
     }
     if (prefill_chunk_yield_tokens > max_scheduled_tokens / 2) {
         throw std::invalid_argument(

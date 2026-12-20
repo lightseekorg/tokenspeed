@@ -2079,8 +2079,8 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
             // prompt admits at once and the peer's prefill rides
             // plan.remote_prefill beside whatever batch this round built.
             // Everything else is local prefill work joining the model batch.
-            // No chunk yield: it is a P-role option, and the P role never
-            // retracts.
+            // A capacity grant after retraction belongs to the blocked
+            // request alone. It never yields to a waiting prompt.
             const std::int32_t budget = remote_grant ? blocker->PrefillSize() : build.token_budget;
             const bool first_admission = blocker->Is<fsm::Submitted>();
             if (auto admitted =
@@ -2308,6 +2308,32 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     return true;
 }
 
+bool Scheduler::canCarryFusedPrompt(const Request& holder, const Request& prompt) const {
+    // Fused may retract a partial prompt under pressure. Require the normal
+    // generation reserve on both rows and leave room for another full chunk.
+    if (!holder.ReserveCoversGeneration(kRetractionSafeSteps) ||
+        !prompt.ReserveCoversGeneration(kRetractionSafeSteps)) {
+        return false;
+    }
+    // Charge even a cached prefix, which admission can pin. Each group page
+    // may activate its own parent. Ordinary admission still checks actual fit.
+    const std::int64_t extent = std::int64_t{prompt.PrefillSize()} +
+                                std::max(config_.decode_input_tokens, prompt.RemainingNewTokens()) +
+                                std::int64_t{config_.overlap_schedule_depth} * config_.decode_input_tokens +
+                                CapacityModel::DraftWindowTokens(config_);
+    // A hit can retain a tail's copy sources and a private copy for the
+    // prompt end simultaneously (CapacityModel::SingleRequestGroupPages).
+    const std::int64_t tail = config_.disable_prefix_cache ? 0 : config_.prefix_granularity - 1;
+    std::int64_t extra_parents = 0;
+    for (const auto& group : config_.cache_groups) {
+        const std::int64_t page = group.block_granularity;
+        extra_parents +=
+            CeilDiv(extent, page) + 2 * CeilDiv(tail, page) + CeilDiv(std::int64_t{config_.max_scheduled_tokens}, page);
+        if (extra_parents > coordinator_.TotalLcmBlocks()) return false;
+    }
+    return belowPrefillWatermark(extra_parents);
+}
+
 std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Request* resident_holder,
                                                          bool has_state_group) {
     const auto& ready = request.GetIf<fsm::Submitted>()->admission.storage_hold;
@@ -2357,8 +2383,8 @@ std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Reque
 
 bool Scheduler::prefillAllowed(const Request& request, const PlanBuild& build) const {
     return config_.role != Role::kFused ||
-           (build.options.allow_prefill &&
-            (request.Is<fsm::Prefilling>() || !build.options.apply_prefill_watermark || belowPrefillWatermark()));
+           (build.options.allow_prefill && (request.Is<fsm::Prefilling>() || !build.options.apply_prefill_watermark ||
+                                            belowPrefillWatermark(/*extra_parents=*/0)));
 }
 
 // Count a prefill formation before the resident takes its chunk, even when

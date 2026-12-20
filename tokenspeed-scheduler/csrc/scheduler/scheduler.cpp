@@ -1043,13 +1043,13 @@ Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
             probe.has_decode_work = true;
         }
     }
-    probe.wants_prefill = resident_prefill || (pending_prefill && belowPrefillWatermark());
+    probe.wants_prefill = resident_prefill || (pending_prefill && belowPrefillWatermark(/*extra_parents=*/0));
     return probe;
 }
 
-bool Scheduler::belowPrefillWatermark() const {
+bool Scheduler::belowPrefillWatermark(std::int64_t extra_parents) const {
     const std::int64_t total_pages = coordinator_.TotalLcmBlocks();
-    if (total_pages > 0 && static_cast<std::int64_t>(ActiveLcmBlocks()) * 10 > total_pages * 9) {
+    if (total_pages > 0 && (ActiveLcmBlocks() + extra_parents) * 10 > total_pages * 9) {
         return false;
     }
     const BlockPool& pool = coordinator_.Store().DevicePool();
