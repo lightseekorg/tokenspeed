@@ -26,8 +26,9 @@ must equal the trtllm-gen FC2's bit for bit (K-ordered MMAs of the native
 config's K into FP32, one BF16 rounding): per route tile against every
 unsplit FC2 config launched alone, and through the whole routed call against
 the fused one. The gate must keep the fused call for split-K FC2 configs and
-unaligned geometry, row counts must not recompile the kernel, and the tactic
-lookup must agree with FlashInfer's own.
+unaligned geometry; the test checks that fallback explicitly when tuning
+selects it. Row counts must not recompile the kernel, and the tactic lookup
+must agree with FlashInfer's own.
 """
 
 from __future__ import annotations
@@ -144,6 +145,36 @@ def _tune(w, monkeypatch, *, num_experts: int) -> None:
         _apply(w, *_routes(64, 1, num_experts=num_experts))
 
 
+def _tuned_fc2(w, x, ids, weights, num_experts: int):
+    from flashinfer.tllm_enums import ActivationType
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
+        trtllm_fp4_block_scale_moe_gemm_configs,
+    )
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
+        fc2_config,
+    )
+
+    local_experts = w.w13_weight.shape[0]
+    configs = trtllm_fp4_block_scale_moe_gemm_configs(
+        (ids, weights),
+        torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device),
+        torch.empty(
+            x.shape[0], HIDDEN // 32, dtype=torch.float8_e4m3fn, device=x.device
+        ),
+        w.w13_weight,
+        w.w13_weight_scale.view(torch.float8_e4m3fn),
+        num_experts,
+        w.top_k,
+        w.intermediate_size_per_partition,
+        local_experts,
+        do_finalize=False,
+        activation_type=ActivationType.Situ,
+        tune_max_num_tokens=64,
+    )
+    assert configs is not None
+    return fc2_config(configs.tile_n, configs.fc2_config, x.device.index)
+
+
 @pytest.fixture
 def registry():
     registry = KernelRegistry.get()
@@ -167,7 +198,12 @@ def test_down_matches_trtllm_fc2_bitwise(
     routes = [_routes(n, n, num_experts=num_experts) for n in (9, 16, 40, 64)]
     with torch.no_grad():
         for route in routes:
+            fc2 = _tuned_fc2(w, *route, num_experts)
             names = _launched(lambda: _apply(w, *route))
+            if fc2.input_scale_layout != "8x4" or fc2.k_slices != 1:
+                assert not any("Mxfp4DownKernel" in name for name in names), names
+                assert any("bmm_" in name for name in names), names
+                continue
             assert any("Mxfp4DownKernel" in name for name in names), names
         down = []
         for route in routes:
