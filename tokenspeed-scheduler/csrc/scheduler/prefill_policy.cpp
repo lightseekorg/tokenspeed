@@ -239,14 +239,20 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
             (config.role == Role::kP || (resident && budget.request_slots > 0 && budget.batch_slots > 1)) &&
             request->PrefillRoundsGivenWay() < config.prefill_chunk_yield_max_rounds &&
             (resident ? request->UnscheduledPrefillSize() : request->PrefillSize()) > budget.tokens) {
-            if (!whole_prompts) whole_prompts = wholePromptsAfter(context, from, resident ? request : nullptr);
             const std::int64_t holder_end =
                 resident ? std::int64_t{request->PrefillSize() - request->UnscheduledPrefillSize()} + budget.tokens
                          : request->PrefillSize();
             const auto holder_pages =
                 CheckedInt32(holder_end / config.prefix_granularity + (holder_end % config.prefix_granularity != 0));
-            carried = carriedPrompts(context, *whole_prompts, from, !resident, holder_pages);
-            for (const auto& prompt : carried) yield_tokens += prompt.tokens;
+            // A restored resident can be skipped when its prefix exhausts the KV budget.
+            // Probe only when a carry has room. Fused probes depend on this holder's reserve.
+            if (config.role == Role::kP || config.max_kv_page_num == 0 || holder_pages < budget.kv_pages) {
+                if (config.role == Role::kFused || !whole_prompts) {
+                    whole_prompts = wholePromptsAfter(context, from, resident ? request : nullptr);
+                }
+                carried = carriedPrompts(context, *whole_prompts, from, !resident, holder_pages);
+                for (const auto& prompt : carried) yield_tokens += prompt.tokens;
+            }
         }
         const auto result = context.Admit({*candidate, budget.tokens, yield_tokens, PrefillCompletion::kAllowPartial});
         if (result.status == PrefillAdmissionStatus::kStopped) return false;

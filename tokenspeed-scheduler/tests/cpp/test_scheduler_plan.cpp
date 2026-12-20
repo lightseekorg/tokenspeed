@@ -2262,6 +2262,48 @@ TEST_F(FusedChunkYieldSuite, ARecoveredHolderResumesAtTheYieldedBoundaryWithItsR
     EXPECT_TRUE(scheduler_->CanClearCache());
 }
 
+TEST_F(FusedChunkYieldSuite, OnlyTheResidentThatCanAdvanceDeterminesWhetherToYield) {
+    for (auto [skipped_budget, holder_budget] : {std::pair{0, 8}, {8, 0}}) {
+        SCOPED_TRACE(holder_budget);
+        auto cfg = MakeConfig();
+        cfg.max_kv_page_num = 21;
+        cfg.prefill_chunk_yield_tokens = 2;
+        cfg.debug_force_retraction_interval = -1;
+        cfg.debug_force_retraction_max_per_request = 1;
+        cfg.disable_l2_cache = true;
+        SetTestSnapshotPool(cfg);
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+
+        // Each partial prefill is retracted once. The cached prefix puts
+        // 'skip' eight tokens further along than 'hold' after restore.
+        Submit(RequestSpec{.request_id = "seed", .tokens = MakeTokens(8, 101), .max_new_tokens = 8});
+        ASSERT_EQ(Round(), "P:seed");
+        SendFinish("seed");
+        Submit(RequestSpec{.request_id = "end", .tokens = MakeTokens(26), .max_new_tokens = 8});
+        ASSERT_EQ(Round({"end"}), "P:end");
+        Submit(RequestSpec{.request_id = "skip", .tokens = MakeTokens(24, 101), .max_new_tokens = skipped_budget});
+        ASSERT_EQ(Round({"skip"}), "P:skip");
+        Submit(RequestSpec{.request_id = "hold", .tokens = MakeTokens(20, 201), .max_new_tokens = holder_budget});
+        ASSERT_EQ(Round({"hold"}), "P:hold");
+        ASSERT_EQ(Round({"end"}), "P:end");
+        ASSERT_EQ(Round({"end"}), "P:end");
+
+        // Finishing 'end' takes 13 pages. The remaining eight cover only
+        // the existing prefix of 'skip', but 'hold' has room to advance.
+        Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(2, 301), .max_new_tokens = 8});
+        const auto plan = PlanOnce();
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        if (holder_budget > 0) {
+            EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"end", "short", "hold"}));
+            EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{2, 2, 4}));
+        } else {
+            EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"end", "hold"}));
+            EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{2, 6}));
+        }
+    }
+}
+
 TEST_F(FusedChunkYieldSuite, LeavesAPartiallyReservedOrUnbudgetedRequestInOrder) {
     for (auto [holder_budget, short_budget] : {std::pair{0, 8}, {4097, 8}, {8, 0}, {8, 4097}}) {
         auto cfg = MakeConfig();

@@ -530,7 +530,9 @@ intervals and the priority of a blocked resident are unchanged.
 
 A fused carry can compete with the partial prefill for future KV pages.
 Both requests must have a declared generation budget covered by the normal
-admission reserve (§2). Before yielding and again before admitting each
+admission reserve (§2). If a restored prompt cannot advance within the
+remaining batch KV budget, the next resident uses its own reserve to decide
+whether to yield. Before yielding and again before admitting each
 carried prompt, the scheduler checks the 90% active-parent watermark with
 room for that prompt's full input (including cached pages it could pin),
 its generation or decode slot, whichever is larger, and another full chunk
