@@ -238,8 +238,10 @@ def test_collapse_backs_the_aligned_interior_with_huge_pages():
     interior = (start + buffer.numel()) // (2 << 20) * (2 << 20) - (
         -(-start // (2 << 20)) * (2 << 20)
     )
+    # The kernel may merge the mapping with an anonymous neighbour, so smaps
+    # can report more than its 16 MiB.
     size, huge = _mapping_huge_page_bytes(start)
-    assert size == 16 << 20 and huge >= interior > 0
+    assert size >= 16 << 20 and huge >= interior > 0
     assert torch.all(buffer == 3).item()
     del buffer
     mapping.close()
