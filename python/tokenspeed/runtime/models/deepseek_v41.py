@@ -3068,16 +3068,18 @@ class DeepseekV41Attention(nn.Module):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
             q_norm_result = None
+            rotates_decode_query = fused_decode or (
+                not canonical_attention and self._out_rope_cache(qr) is not None
+            )
             if (
                 mode.is_decode()
-                and not fused_decode
-                and not canonical_attention
+                and rotates_decode_query
                 and rows.keep_rows is None
                 and query_gather is None
             ):
-                # Where the backend fuses them (gfx950), this step's SWA rows
-                # are written in the q latent's norm launch, and the attention
-                # rotates the query itself.
+                # Where attention rotates decode queries itself (gfx950 or
+                # Blackwell fused decode), write this step's SWA rows in the q
+                # latent's norm launch instead of a separate SWA scatter.
                 self.rotary_emb._prepare_cache(swa.device)
                 q_norm_result = backend.write_decode_swa_with_q_norm(
                     self.layer_id,
@@ -3094,8 +3096,9 @@ class DeepseekV41Attention(nn.Module):
                     swa_norm_weight=self.kv_norm.weight,
                     swa_norm_eps=self.kv_norm.variance_epsilon,
                 )
-            decode_query_rope = q_norm_result is not None
-            if decode_query_rope:
+            swa_written_with_q_norm = q_norm_result is not None
+            decode_query_rope = swa_written_with_q_norm and not fused_decode
+            if swa_written_with_q_norm:
                 qr, q_input, q_scale = q_norm_result
             else:
                 qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
@@ -3109,6 +3112,7 @@ class DeepseekV41Attention(nn.Module):
                     plan=self._q_norm_quant_plan,
                 )
         else:
+            swa_written_with_q_norm = False
             decode_query_rope = False
             qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
             q_scale = None
@@ -3392,9 +3396,9 @@ class DeepseekV41Attention(nn.Module):
             elif swa.shape[0]:
                 swa = _attention_norm(swa, self.kv_norm)
                 swa = self.rotary_emb.apply_owned(swa, positions, False)
-            swa_written = decode_query_rope
+            swa_written = swa_written_with_q_norm
             if (
-                not decode_query_rope
+                not swa_written
                 and not fused_decode
                 and q.is_cuda
                 and mode.is_decode()
