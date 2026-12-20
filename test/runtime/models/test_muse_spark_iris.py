@@ -23,10 +23,10 @@ weight ownership, ordinary all-reduce, expert-TP routes and the owned forward.""
 
 import importlib.util
 import os
-import socket
 import sys
 import traceback
 from functools import partial
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 
 import pytest
@@ -66,12 +66,6 @@ def _kernel_test_utils():
 assert_no_triton_compile = _kernel_test_utils().assert_no_triton_compile
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
 def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
     if not torch.cuda.is_available():
         pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
@@ -98,13 +92,13 @@ def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
 
-def _communication_worker(rank, world_size, port, check, backend, error_dict):
+def _communication_worker(rank, world_size, rendezvous, check, backend, error_dict):
     try:
         device = torch.device("cuda", rank)
         torch.cuda.set_device(device)
         dist.init_process_group(
             backend,
-            init_method=f"tcp://localhost:{port}",
+            init_method=rendezvous,
             rank=rank,
             world_size=world_size,
         )
@@ -1920,7 +1914,7 @@ def test_muse_runtime_collective_replay(check, backend, world_size):
     _skip_if_unsupported(world_size, "Muse collective replay")
     _spawn_and_collect(
         _communication_worker,
-        (world_size, _get_open_port(), check, backend),
+        (world_size, file_rendezvous(), check, backend),
         world_size,
     )
 
@@ -1932,7 +1926,7 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
         _communication_worker,
         (
             8,
-            _get_open_port(),
+            file_rendezvous(),
             partial(
                 _muse_tp_owned_forward_worker,
                 quantized=True,

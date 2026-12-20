@@ -26,8 +26,8 @@ logits must equal its rows times the whole embedding table.
 """
 
 import os
-import socket
 import sys
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -43,12 +43,6 @@ WORLD = 4
 ATTN_TP = 2
 VOCAB = 256
 HIDDEN = 32
-
-
-def _open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
 
 
 class _Backbone(nn.Module):
@@ -71,7 +65,7 @@ class _Backbone(nn.Module):
         )
 
 
-def _rank(rank: int, port: int, lm_head_tp_size: int | None) -> None:
+def _rank(rank: int, rendezvous: str, lm_head_tp_size: int | None) -> None:
     from transformers import PretrainedConfig
 
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -92,7 +86,7 @@ def _rank(rank: int, port: int, lm_head_tp_size: int | None) -> None:
         lm_head_tp_size=lm_head_tp_size,
     )
     pg_manager.init_distributed(
-        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+        mapping, distributed_init_method=rendezvous, backend="gloo"
     )
     group = mapping.attn.tp_group
     pg_manager.init_process_group(group, backend="gloo")
@@ -137,4 +131,4 @@ def _rank(rank: int, port: int, lm_head_tp_size: int | None) -> None:
     "lm_head_tp_size", [None, ATTN_TP, WORLD], ids=["default", "attn_tp", "world"]
 )
 def test_tied_head_gathers_the_vocabulary_under_attention_dp(lm_head_tp_size):
-    mp.spawn(_rank, args=(_open_port(), lm_head_tp_size), nprocs=WORLD, join=True)
+    mp.spawn(_rank, args=(file_rendezvous(), lm_head_tp_size), nprocs=WORLD, join=True)

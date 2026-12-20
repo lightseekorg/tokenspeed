@@ -31,6 +31,7 @@ collective.
 import gc
 import pickle
 import queue
+import tempfile
 import time
 import traceback
 from collections.abc import Callable
@@ -39,6 +40,15 @@ from typing import Any
 
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+
+def file_rendezvous() -> str:
+    """Returns a fresh ``file://`` init method for one group of spawned ranks.
+
+    A TCP port probed and released before the ranks start can be taken by
+    another process first; a new file cannot.
+    """
+    return f"file://{tempfile.mkdtemp(prefix='rendezvous-')}/store"
 
 
 def _serve(
