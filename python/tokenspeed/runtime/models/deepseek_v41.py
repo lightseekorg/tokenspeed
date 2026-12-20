@@ -5271,8 +5271,17 @@ class DeepseekV41Model(nn.Module):
                     ),
                 )
             else:
+                namespace = (
+                    f"group-{mapping.rank // group_size}"
+                    if group_size < mapping.world_size
+                    else None
+                )
                 self.engram_group = EngramGroup(
-                    group_size, store_path, device, host=host_table
+                    group_size,
+                    store_path,
+                    device,
+                    host=host_table,
+                    namespace=namespace,
                 )
             engram_storage = self.engram_group
         elif host_table and config.engram_layer_ids:

@@ -524,6 +524,13 @@ or `s3://` checkpoint.
 A store that has admitted a full group rejects later workers. To replace a
 worker or reload weights, restart the whole group with a fresh store.
 
+On a multi-node CUDA engine, `--engram-group-size` may also divide the engine
+world size (for example, `--engram-group-size 4` on a four-node, four-GPU
+engine) to partition the engine into disjoint contiguous shard groups. Each
+subgroup uses its own namespace inside `--engram-group-store`, so all nodes can
+share one store server or directory while keeping Engram gathers within each
+node's NVLink domain when GPU HBM fits the smaller shard count.
+
 ## Serve on Ascend 950
 
 On Ascend 950, the dense target head writes FP32 logits with DeepGEMM, and

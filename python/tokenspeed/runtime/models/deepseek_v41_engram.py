@@ -731,6 +731,8 @@ class EngramGroup:
         device: Local CUDA device that reads the mapped rows.
         host: Allocate each shard in its local host NUMA node when true, HBM otherwise.
         timeout: Maximum wait for peers at one startup stage.
+        namespace: Optional key prefix isolating disjoint subgroups sharing one
+            store. ``None`` uses the store's root namespace.
     """
 
     def __init__(
@@ -741,6 +743,7 @@ class EngramGroup:
         *,
         host: bool,
         timeout: timedelta = timedelta(minutes=30),
+        namespace: str | None = None,
     ):
         if device.type != "cuda" or torch.version.cuda is None:
             raise ValueError("Engram group shards require NVIDIA CUDA devices")
@@ -751,11 +754,14 @@ class EngramGroup:
         )
         self.size = size
         self.host = host
+        self.namespace = namespace
         self.ready = False
         self.timeout = timeout
         # Retain the exporting tables until every peer has finished mapping and loading.
         self._loading_tables: list[torch.Tensor] = []
-        self.store, self.rank = join_engram_group(store, size, host, timeout)
+        self.store, self.rank = join_engram_group(
+            store, size, host, timeout, namespace=namespace
+        )
         try:
             if not fabric_allocation_supported(self.device.index):
                 raise RuntimeError(
@@ -819,8 +825,10 @@ class EngramGroup:
             )
             self._loading_tables.append(table)
             placement = "host NUMA" if self.host else "HBM"
+            group_label = f" ({self.namespace})" if self.namespace is not None else ""
             logger.info(
-                f"Engram layer {layer}: {local_bytes / 2**30:.2f} GiB of {placement} on group rank {self.rank}/{self.size}"
+                f"Engram layer {layer}: {local_bytes / 2**30:.2f} GiB of {placement} "
+                f"on group rank {self.rank}/{self.size}{group_label}"
             )
             return table, bounds[self.rank], bounds[self.rank + 1], local_bytes
         except Exception as exc:

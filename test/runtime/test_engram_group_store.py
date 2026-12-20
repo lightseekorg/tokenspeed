@@ -52,6 +52,12 @@ def _join(store: str, size: int) -> int:
     return rank
 
 
+def _join_namespaced(store: str, size: int, namespace: str) -> int:
+    """Join a namespaced HBM subgroup and return its rank in a worker."""
+    _, rank = join_engram_group(store, size, False, _TIMEOUT, namespace=namespace)
+    return rank
+
+
 def _join_in_processes(store: str, size: int) -> list[int]:
     """Join ``size`` members from spawned processes; return the sorted ranks."""
     spawn = multiprocessing.get_context("spawn")
@@ -174,3 +180,39 @@ def test_store_server_entry_point_admits_members_until_terminated():
         server.terminate()
         returncode = server.wait(timeout=60)
     assert (rank, returncode) == (0, 0)
+
+
+@pytest.mark.parametrize("tcp_store", [False, True], ids=["directory", "tcp"])
+def test_namespaced_subgroups_share_one_store(tmp_path, tcp_store):
+    """Disjoint namespaces form independent groups over a single store."""
+    if tcp_store:
+        server = serve_engram_group_store("127.0.0.1", 0)
+        store = f"tcp://127.0.0.1:{server.port}"
+    else:
+        store = str(tmp_path / "engram-subgroups")
+
+    spawn = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=4, mp_context=spawn) as pool:
+        results = list(
+            pool.map(
+                _join_namespaced,
+                [store] * 4,
+                [2] * 4,
+                ["group-0", "group-0", "group-1", "group-1"],
+            )
+        )
+    assert sorted(results[:2]) == [0, 1]
+    assert sorted(results[2:]) == [0, 1]
+
+    # Each full subgroup rejects an extra joiner independently.
+    for namespace in ("group-0", "group-1"):
+        with pytest.raises(RuntimeError, match="full or stale"):
+            _join_namespaced(store, 2, namespace)
+
+    # A settings failure in a new subgroup does not poison filled subgroups.
+    assert _join_namespaced(store, 2, "group-2") == 0
+    with pytest.raises(ValueError, match="settings differ"):
+        join_engram_group(store, 2, True, _TIMEOUT, namespace="group-2")
+    group0_store = open_engram_group_store(store, _TIMEOUT)
+    assert not group0_store.check(["group-0/failure", "group-1/failure"])
+    assert group0_store.check(["group-2/failure"])
