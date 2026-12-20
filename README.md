@@ -72,6 +72,20 @@ LightSeek's work is advanced by the support of [sponsors and partners](https://l
 For hardware prerequisites, nightly wheels, source installation, and runtime
 verification, follow the [getting started guide](https://lightseek.org/tokenspeed/guides/getting-started).
 
+## Open source and open research
+
+TokenSpeed is distributed under the [MIT License](./LICENSE).
+
+We believe that the freedom to study, use, modify, and share software
+should extend to everyone, regardless of affiliation.
+
+We support open research, reproducible results, and the free exchange
+of ideas. We encourage everyone who benefits from open-source
+infrastructure to contribute back to the community.
+
+These principles express our values and impose no additional conditions
+on the MIT License.
+
 ## Citation
 
 ```bibtex

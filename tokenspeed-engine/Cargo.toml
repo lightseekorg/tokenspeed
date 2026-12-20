@@ -19,7 +19,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "LicenseRef-MITNC-1.0"
+license = "MIT"
 repository = "https://github.com/lightseekorg/tokenspeed"
 rust-version = "1.85"
 readme = "README.md"

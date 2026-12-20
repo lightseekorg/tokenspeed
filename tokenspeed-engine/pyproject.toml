@@ -16,7 +16,7 @@ description = "TokenSpeed's engine control plane: the ts-host rank binary and th
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["numpy", "setproctitle"]
-license = "LicenseRef-MITNC-1.0"
+license = "MIT"
 license-files = ["LICENSE"]
 
 [tool.setuptools]
