@@ -795,6 +795,8 @@ class DevicePolicy:
         self.publishes_verify_num = publishes_verify_num(
             compute_intensity, eagle_harness_device_chain_available()
         )
+        # The cost data's batch sizes, ascending.
+        self.cost_batch_sizes = tuple(sorted(cost_data))
         # Each live batch size's cost data batch size (the tables' nearest).
         self.cost_batch_size = [0] + [
             min(cost_data, key=lambda m: (abs(m - bs), -m))

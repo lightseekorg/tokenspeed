@@ -208,8 +208,10 @@ run directory that serving reads (`--speculative-data-path RUN`):
 2. Calibrate the acceptance: serve on `RUN` with the acceptance curves
    logged (`TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1`, which needs the round
    stats on), and run a representative benchmark at the concurrencies you
-   serve; one log per run. While it logs, the server runs no table, so
-   every round verifies uncapped (it logs so at startup):
+   serve; one log per run. Add the other flags you serve with, such as
+   `--max-num-seqs` and `--max-cudagraph-capture-size`. While it logs, the
+   server runs no table, so every round verifies uncapped (it logs so at
+   startup):
 
    ```bash
    TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \
@@ -217,7 +219,7 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --speculative-draft-model-path DRAFT --speculative-exec-mode 0 \
        --speculative-compute-intensity high_intensity \
        --speculative-eagle-topk 4 --speculative-num-steps 12 \
-       --speculative-data-path RUN --sampling-backend triton ... > acc_c64.log 2>&1
+       --speculative-data-path RUN --sampling-backend triton > acc_c64.log 2>&1
    ```
 
 3. Build the table into `RUN/w_table_h16.json` (`h<W>` is the verify window,

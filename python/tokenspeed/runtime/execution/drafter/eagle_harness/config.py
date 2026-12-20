@@ -330,20 +330,24 @@ DEFAULT_TREE_VERIFY_WINDOW = 16
 
 def cost_data_verify_width(data_path: str) -> int | None:
     """The widest verify width the cost data under ``data_path`` measured
-    (its smallest batch size's first target interval; None: no readable
-    cost data)."""
+    (over its readable batch sizes' first target intervals, as ``offline_w``
+    infers the window: a small batch measures fewer widths; None: no
+    readable cost data)."""
     cost_dir = os.path.join(data_path, "cost")
     try:
         sizes = measured_batch_sizes(cost_dir)
-        if not sizes:
-            return None
-        path = os.path.join(
-            cost_dir, f"bs_{sizes[0]}", "model_llm", "model_interval_0.json"
-        )
-        with open(path, encoding="utf-8") as f:
-            return int(max(json.load(f)["index"])) + 1
-    except (OSError, ValueError, KeyError, TypeError):
+    except OSError:
         return None
+    widest = None
+    for bs in sizes:
+        path = os.path.join(cost_dir, f"bs_{bs}", "model_llm", "model_interval_0.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                width = int(max(json.load(f)["index"])) + 1
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        widest = width if widest is None else max(widest, width)
+    return widest
 
 
 def default_tree_verify_window(server_args: ServerArgs) -> tuple[int, str]:

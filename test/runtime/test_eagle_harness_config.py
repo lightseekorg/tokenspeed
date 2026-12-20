@@ -315,6 +315,20 @@ class TestEagleHarnessConfig:
         assert cost_data_verify_width(str(tmp_path)) == 32
         assert tree().speculative_num_draft_tokens == 16
         assert tree(nodes=32).speculative_num_draft_tokens == 32
+        # The widest over the batch sizes: high intensity to 4 measures width
+        # 1 alone at one request, 1 and 4 at 16 requests.
+        run = tmp_path / "high4"
+        for bs, widths in ((1, [1]), (16, [1, 4])):
+            d = run / "cost" / f"bs_{bs}" / "model_llm"
+            d.mkdir(parents=True)
+            (d / "model_interval_0.json").write_text(
+                json.dumps({"index": [w - 1 for w in widths]})
+            )
+        assert cost_data_verify_width(str(run)) == 4
+        assert tree(speculative_data_path=str(run)).speculative_num_draft_tokens == 4
+        # A batch size still measuring (no interval yet) is skipped.
+        (run / "cost" / "bs_32" / "model_llm").mkdir(parents=True)
+        assert cost_data_verify_width(str(run)) == 4
         # Other trees still need their node budget.
         with pytest.raises(ValueError, match="node budget"):
             self._resolve_tree("EAGLE3", 4, 5, None)

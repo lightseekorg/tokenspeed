@@ -72,6 +72,7 @@ from tokenspeed.runtime.execution.drafter.eagle import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (
     AcceptStats,
+    booked_batch_sizes,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     EagleHarnessConfig,
@@ -307,7 +308,11 @@ class EagleHarness(Eagle4):
             ):
                 self._accept_stats = AcceptStats(
                     self.spec_num_tokens,
-                    self.policy.cost_batch_size,
+                    booked_batch_sizes(
+                        self.policy.cost_batch_sizes,
+                        max_bs,
+                        self._graph_batch_sizes(),
+                    ),
                     max_bs,
                     self.device,
                 )

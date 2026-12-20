@@ -179,20 +179,21 @@ def build_w_table(
     """Per batch size with cost data and acceptance curves and per context
     bucket of ``step`` tokens up to the one holding ``max_context`` (0: the
     cost data's last interval start, so every interval is scored): the verify
-    graph width (of those the cost data measured, and the one forwarding its
-    widest's rows) with the most accepted tokens per round time (module
-    docstring).
+    graph width (of the graphs the cost data's widths verify on) with the
+    most accepted tokens per round time (module docstring).
 
     The curve is the widest well-measured verify's (``min_rounds``), with
     widths past it from wider verifies; a round at width ``W`` takes the
     logged time at ``W`` when well measured, else at the widest well-measured
-    width ``R`` with a cost, plus ``cost(W, L) - cost(R, 0)``. A width past
-    the cost data's widest whose verify forwards the rows it was timed at
-    takes its cost: the narrowest verify graph holding the widest, or the
-    full window for a batch in ``full_window`` (the batch sizes serving
-    verifies eagerly). Such a batch forwards the full window at every width,
-    so it scores the full window alone (its curve must reach ``verify_num``),
-    and its row caps nothing.
+    width ``R`` with a cost, plus ``cost(W, L) - cost(R, 0)``. A graph
+    width the cost data did not measure takes the cost of the widest
+    measured width timed on that graph: width 1's for a batch's 4-row
+    graph, and the widest measured width's for the narrowest graph holding
+    it. A window below the widest measured width interpolates its cost
+    instead (the widths past it ran on wider graphs). A batch in
+    ``full_window`` (the batch sizes serving verifies eagerly) forwards the
+    full window at every width, so it scores the full window alone (its
+    curve must reach ``verify_num``), and its row caps nothing.
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -220,14 +221,20 @@ def build_w_table(
             al.update(logged[w]["al"])
         base = _verify_ms(cost, 0)
         # measure_run times a width on the narrowest verify graph holding it,
-        # or at the full window for an eager batch: a verify past its widest
-        # width forwarding the same rows costs what that width measured.
-        top = max(base)
+        # or at the full window for an eager batch: a graph costs its own
+        # width's time, else that of the widest measured width that ran on it
+        # (width 1 runs on a batch's 4-row graph; the widest measured width,
+        # on the narrowest graph holding it). A window below the widest
+        # measured width interpolates: the widths past it ran on wider graphs.
         eager = bs in full_window
-        top_graph = verify_graph_width(bs, top, verify_num, full_only=eager)
+        graph = {
+            w: verify_graph_width(bs, w, verify_num, full_only=eager) for w in base
+        }
 
         def cost_width(w: int) -> int:
-            return top if top < w <= top_graph else w
+            if w in base or w == verify_num < max(base):
+                return w
+            return max((m for m, g in graph.items() if g == w), default=w)
 
         # The reference: the widest well-measured verify with a cost.
         ref = max(
@@ -236,15 +243,14 @@ def build_w_table(
         )
         if ref is None:
             continue
-        # The verify graphs measure_run measured, and the widest verify
-        # forwarding its widest's rows (width 1 verifies the root alone, in
-        # the narrowest graph: no speculation).
+        # Each verify graph measure_run timed, once (a cap between two graph
+        # widths forwards the wider one's rows and accepts fewer).
         # An eager batch forwards the full window at every width: only it
         # scores (narrower widths would differ by timing noise alone).
         if eager:
             widths = [verify_num]
         else:
-            widths = [w for w in sorted({*base, top_graph}) if 1 < w <= verify_num]
+            widths = [w for w in sorted(set(graph.values())) if 1 < w <= verify_num]
         row, scores = [], []
         for k in range(buckets):
             # begin_round's interval of the bucket's middle.

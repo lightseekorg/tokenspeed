@@ -185,15 +185,53 @@ def test_build_costs_a_verify_past_the_widest_measured_width() -> None:
     table, report = build_w_table(
         data, accept, verify_num=32, full_window=(), step=1024
     )
-    # Width 16: 4.0 / (40 - 10) ms beats 4.2 / 40 ms at 24, 4.3 / 40 ms at
-    # 32 and 3.6 / 28 at 8.
+    # Width 16: 4.0 / (40 - 10) ms beats 2.6 / 22 ms at 4, 3.6 / 28 at 8
+    # and 4.3 / 40 ms at 32. Width 24 is no graph: a cap of 24 forwards the
+    # 32-row graph.
     assert table.rows == ((16, (16, 16)),)
-    assert report[16][0][32][1] == report[16][0][24][1] == 40.0
+    assert set(report[16][0]) == {4, 8, 16, 32}
+    assert report[16][0][32][1] == 40.0
     assert report[16][0][16][1] == 30.0
     # Cost data up to a rung (16): the w32 verify's graph is not measured.
     data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0}])}
     with pytest.raises(ValueError):
         build_w_table(data, accept, verify_num=32, full_window=(), step=1024)
+
+
+def test_build_scores_the_4_row_graph_width_1_timed() -> None:
+    # High intensity at 4 requests measures widths 1, 8 and 16: width 1 ran
+    # on the batch's 4-row graph, which a cap of 4 replays.
+    data = {4: _cost([{1: 10.0, 8: 20.0, 16: 30.0}])}
+    accept = {4: {16: {"rounds": 100, "ms": 40.0, "requests": 400, "al": _AL}}}
+    table, report = build_w_table(data, accept, verify_num=16, full_window=())
+    # 2.6 / (40 + 10 - 30) ms at 4 beats 3.6 / 30 ms at 8 and 4.0 / 40 at 16.
+    assert set(report[4][0]) == {4, 8, 16}
+    assert report[4][0][4][:2] == (2.6, 20.0)
+    assert table.rows == ((4, (4, 4)),)
+    # Curves only through 4 still make the row.
+    accept = {
+        4: {4: {"rounds": 100, "ms": 20.0, "requests": 400, "al": {1: 1.0, 4: 2.6}}}
+    }
+    table, _ = build_w_table(data, accept, verify_num=16, full_window=())
+    assert table.rows == ((4, (4, 4)),)
+    # One request: width 1 ran on the 8-row graph, which width 8 measured.
+    data = {1: _cost([{1: 10.0, 8: 10.5, 16: 11.0}])}
+    accept = {1: {16: {"rounds": 100, "ms": 20.0, "requests": 100, "al": _AL}}}
+    _, report = build_w_table(data, accept, verify_num=16, full_window=())
+    assert set(report[1][0]) == {8, 16}
+
+
+def test_build_interpolates_a_window_below_the_widest_measured_width() -> None:
+    # Cost data to 32, served at window 12 (graphs 4, 8, 12): widths 16 and
+    # 32 ran on wider graphs than the 12-row one, which interpolates 22 ms.
+    data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0, 32: 40.0}])}
+    al = {1: 1.0, 2: 1.7, 4: 2.6, 8: 3.6, 12: 3.8}
+    accept = {16: {12: {"rounds": 100, "ms": 31.0, "requests": 1600, "al": al}}}
+    table, report = build_w_table(data, accept, verify_num=12, full_window=())
+    # 3.8 / 31 ms at 12 beats 3.6 / (31 + 21 - 22) ms at 8 and 2.6 / 24 at 4.
+    assert set(report[16][0]) == {4, 8, 12}
+    assert report[16][0][12][1] == 31.0 and report[16][0][8][1] == 30.0
+    assert table.rows == ((16, (12, 12)),)
 
 
 def test_build_costs_an_eager_batchs_verifies_at_the_full_window() -> None:

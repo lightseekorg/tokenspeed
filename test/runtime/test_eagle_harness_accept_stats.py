@@ -35,6 +35,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness import (  # noqa: E402
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (  # noqa: E402
     AcceptStats,
+    booked_batch_sizes,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (  # noqa: E402
     BatchCost,
@@ -128,6 +129,76 @@ def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
     )
     table, _ = build_w_table({1: cost}, accept, verify_num=8, full_window=())
     assert table.rows == ((1, (8, 8)),)
+
+
+def test_rounds_book_under_the_row_their_batch_reads():
+    sizes = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+    # Decode graphs serve 1 to 80 requests (the default capture size).
+    booked = booked_batch_sizes(sizes, 130, frozenset(range(1, 81)))
+    # A graph's batch: the largest cost data batch size not above it, whose
+    # table row it reads.
+    graphs = {1: 1, 3: 2, 13: 12, 15: 12, 16: 16, 23: 16, 79: 64, 80: 64}
+    assert {bs: booked[bs] for bs in graphs} == graphs
+    # An eager (full-window) batch: the smallest not below it, past the
+    # graphs' rows; none past the cost data.
+    eager = {81: 96, 96: 96, 97: 128, 128: 128, 129: 0}
+    assert {bs: booked[bs] for bs in eager} == eager
+    # Every batch replays a graph: none below the cost data.
+    assert booked_batch_sizes((4, 8), 9, None) == [0, 0, 0, 0, 4, 4, 4, 4, 8, 8]
+    # Unpadded graphs of 1 to 32 and 64 requests: an eager batch whose next
+    # cost data batch size a graphed batch reads books nowhere.
+    graphed = frozenset(range(1, 33)) | {64}
+    booked = booked_batch_sizes((32, 48, 64, 96), 100, graphed)
+    eager = {33: 0, 49: 0, 63: 0, 64: 64, 65: 96, 96: 96, 97: 0}
+    assert {bs: booked[bs] for bs in eager} == eager
+
+
+def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
+    # 15 requests, cost data at 12 and 16: the rounds build row 12, which
+    # 15 requests read (row 16 starts at 16).
+    clock = iter(0.02 * i for i in range(MIN_ROUNDS + 1))
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
+    cpu = torch.device("cpu")
+    stats = AcceptStats(8, booked_batch_sizes((12, 16), 16, None), 16, cpu)
+    ranked = torch.arange(1, 9, dtype=torch.float32)
+    # Every request accepts slots 0, 2, 5 (flat indices b * 8 + slot).
+    slots = torch.tensor([0, 2, 5, -1, -1, -1, -1, -1], dtype=torch.int32)
+    path = torch.where(slots >= 0, slots + 8 * torch.arange(15)[:, None], -1)
+    for _ in range(MIN_ROUNDS):
+        stats.open_round(15, extends=False)
+        stats.verify_width(8)
+        stats.path[:15] = path
+        stats.accepted(15, 0, ranked, torch.zeros(1, dtype=torch.int32))
+    stats.open_round(15, extends=False)
+    text = stats.summary()
+    assert text.startswith(f"bs12 w8 {MIN_ROUNDS}r 20.00ms")
+    log = tmp_path / "acc_c15.log"
+    log.write_text(f"x EAGLE-Harness accept curves: {text}\n")
+    target = IntervalCost(value=[9000.0, 9000.0], ratio=[1.0, 1.0], index=[0, 7])
+    draft = IntervalCost(value=[100.0], ratio=[1.0], index=[0])
+    cost = BatchCost(
+        intervals=[(target, draft)], cache_length_step=1024, model_ratio=[90.0]
+    )
+    table, _ = build_w_table(
+        {12: cost, 16: cost},
+        parse_accept_logs([str(log)]),
+        verify_num=8,
+        full_window=(),
+    )
+    assert table.rows == ((12, (8, 8)),) and table.widths(15) == (8, 8)
+
+
+def test_a_batch_booked_nowhere_books_nothing():
+    stats = AcceptStats(8, [0, 0], 1, torch.device("cpu"))
+    stats.open_round(1, extends=False)
+    stats.verify_width(8)
+    stats.path[0, :2] = torch.tensor([0, 1], dtype=torch.int32)
+    ranked = torch.arange(1, 9, dtype=torch.float32)
+    stats.accepted(1, 0, ranked, torch.zeros(1, dtype=torch.int32))
+    stats.open_round(1, extends=False)
+    assert stats.summary() == "" and stats._all_sums.numel() == 0
 
 
 def test_curve_reaches_a_window_of_32():

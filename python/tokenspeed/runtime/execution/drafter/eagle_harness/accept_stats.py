@@ -26,20 +26,46 @@ A verify tree lists its nodes in rank order (root first, every node after
 its ancestors), so the accepted path of a round verified at width ``W``
 also gives the accepted length the round would have had at every narrower
 width ``w``: the path's nodes in the first ``w`` slots. Per cost data batch
-size and verify width this books, over the requests of clean rounds (same
-batch as the round that drafted the tree, no prefill; not ranked flat across
-requests, unless there is only one), the actual accepted length at each
-width ``w <= W`` next to the policy's prediction (its ranked scores' prefix
-sums, which size the verify), and the rounds' host time.
+size (:func:`booked_batch_sizes`) and verify width this books, over the
+requests of clean rounds (same batch as the round that drafted the tree, no
+prefill; not ranked flat across requests, unless there is only one), the
+actual accepted length at each width ``w <= W`` next to the policy's
+prediction (its ranked scores' prefix sums, which size the verify), and the
+rounds' host time.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Container, Iterable
 
 import torch
 
-__all__ = ["AcceptStats"]
+__all__ = ["AcceptStats", "booked_batch_sizes"]
+
+
+def booked_batch_sizes(
+    cost_batch_sizes: Iterable[int], max_bs: int, graphed: Container[int] | None
+) -> list[int]:
+    """Live batch size (0 to ``max_bs``) -> the cost data batch size its
+    rounds book under (0: none). A batch a decode graph serves (``graphed``;
+    None: every batch) books under the verify width table row it reads: the
+    largest cost data batch size not above it. A batch no decode graph
+    serves verifies eagerly at the full window, which serving does not cap:
+    it books under the smallest cost data batch size not below it when that
+    is above every graphed batch (``offline_w`` scores a batch size the cost
+    data measured eagerly at the full window alone), else nowhere (a graphed
+    batch reads that row)."""
+    sizes = sorted(cost_batch_sizes)
+    top = max_bs if graphed is None else max(graphed, default=0)
+    booked = [0]
+    for bs in range(1, max_bs + 1):
+        if graphed is None or bs in graphed:
+            booked.append(max((m for m in sizes if m <= bs), default=0))
+        else:
+            up = min((m for m in sizes if m >= bs), default=0)
+            booked.append(up if up > top else 0)
+    return booked
 
 
 def _curve_widths(width: int) -> list[int]:
@@ -57,8 +83,9 @@ class AcceptStats:
 
     Args:
         window: The verify window (widest verify, slots per request).
-        cost_batch_size: Live batch size -> cost data batch size (a list
-            indexed by live batch size, entry 0 unused).
+        cost_batch_size: Live batch size -> the cost data batch size its
+            rounds book under (a list indexed by live batch size, entry 0
+            unused; 0: not booked; :func:`booked_batch_sizes`).
         max_bs: The largest batch.
         device: The accepted paths' device.
     """
@@ -74,7 +101,7 @@ class AcceptStats:
         # sums, predicted sums, [requests, flat rounds, ...] in row 2.
         # Allocated here, with the drafter (in the memory saver's runtime
         # states region): serving books into views of it.
-        buckets = sorted(set(cost_batch_size[1:]))
+        buckets = sorted(set(cost_batch_size[1:]) - {0})
         self._bucket = {b: i for i, b in enumerate(buckets)}
         self._all_sums = torch.zeros(
             (len(buckets), window, 3, window), dtype=torch.float64, device=device
@@ -96,7 +123,7 @@ class AcceptStats:
         last, self._last = self._last, (now, bs, None if extends else bs)
         if last is not None and last[2] == bs and not extends:
             width = self._verify_width
-            if width is not None:
+            if width is not None and self.cost_batch_size[bs]:
                 key = (self.cost_batch_size[bs], width)
                 t = self._times.setdefault(key, [0, 0.0])
                 t[0] += 1
@@ -121,6 +148,8 @@ class AcceptStats:
         own."""
         width = self._verify_width
         if num_extends > 0 or width is None or self._tree_bs != bs or bs <= 0:
+            return
+        if not self.cost_batch_size[bs]:
             return
         n = self.window
         key = (self.cost_batch_size[bs], width)
