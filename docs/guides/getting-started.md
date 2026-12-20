@@ -179,10 +179,15 @@ activated Python 3.11 or later environment:
    pip install "setuptools==83.0.0" wheel
    ```
 
-   For CUDA builds outside the runner container, install
-   `tokenspeed-kernel/python/requirements/cuda.txt` before building the kernel
-   package, or omit `--no-build-isolation` so `pip` provisions them in an
-   isolated build environment.
+   For CUDA builds in any active environment that does not already have the
+   CUDA build dependencies installed (including a fresh virtual environment
+   inside the runner container), install them before the non-isolated editable
+   install, or omit `--no-build-isolation` so `pip` provisions them in an
+   isolated build environment:
+
+   ```bash
+   pip install -r tokenspeed-kernel/python/requirements/cuda.txt
+   ```
 
 3. Install the kernel package first. Its Python package metadata installs the
    selected backend dependencies automatically, including the backend's
