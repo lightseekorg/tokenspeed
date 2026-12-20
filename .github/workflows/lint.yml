@@ -193,7 +193,43 @@ jobs:
           LLVM_CONFIG="$bin/llvm-config" python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
             --plugin "$RUNNER_TEMP/scheduler_tidy.so" \
             --test
-          echo "SCHEDULER_CLANG_TIDY=$bin/clang-tidy" >> "$GITHUB_ENV"
+          echo "SCHEDULER_LLVM_CONFIG=$bin/llvm-config" >> "$GITHUB_ENV"
+
+      - name: Identify clang-tidy cache environment
+        id: tidy-env
+        # Assign first so bash -e propagates a key-computation failure instead
+        # of writing an empty key that silently stops invalidating the cache.
+        run: |
+          set -euo pipefail
+          bin="$("$SCHEDULER_LLVM_CONFIG" --bindir)"
+          jobs="$(nproc)"
+          # A container's CPU limit is a quota, which nproc does not report.
+          if read -r quota period < /sys/fs/cgroup/cpu.max 2>/dev/null && [[ "$quota" != max ]]; then
+            jobs="$(((quota + period - 1) / period))"
+          fi
+          env_key="$(
+            {
+              printf '%s\n' "${RUNNER_OS}-${RUNNER_ARCH}"
+              uname -sm
+              "$bin/clang-tidy" --version
+              "$bin/clang++" --version
+              c++ --version
+              cmake --version
+              python -c 'import importlib.metadata as m; print(m.version("nanobind"), m.version("tokenspeed-spdlog"))'
+            } | sha256sum | awk '{print $1}'
+          )"
+          {
+            echo "jobs=${jobs}"
+            echo "key=${env_key}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore the clang-tidy cache
+        id: clang-tidy-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/clang-tidy-cache
+          key: scheduler-cpp-clang-tidy-${{ steps.tidy-env.outputs.key }}-${{ hashFiles('tokenspeed-scheduler/**', '.github/workflows/lint.yml') }}
+          restore-keys: scheduler-cpp-clang-tidy-${{ steps.tidy-env.outputs.key }}-
 
       - name: Configure scheduler compile database
         run: |
@@ -205,17 +241,10 @@ jobs:
 
       - name: Lint scheduler C++
         run: |
+          set -euo pipefail
           cpp_files="$(git ls-files tokenspeed-scheduler | grep -E '\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$')"
-          jobs="$(nproc)"
-          # A container's CPU limit is a quota, which nproc does not report.
-          if read -r quota period < /sys/fs/cgroup/cpu.max 2>/dev/null && [[ "$quota" != max ]]; then
-            jobs="$(((quota + period - 1) / period))"
-          fi
-          # Largest first, so that the slowest translation units do not run alone at the end.
-          # Plugin and fixture sources are compiled separately above.
-          tidy_files="$(printf '%s\n' "$cpp_files" | grep -E '\.(c|cc|cpp|cxx)$' | grep -v '^tokenspeed-scheduler/tests/clang_tidy/' | xargs -r ls -S || true)"
+          jobs="${{ steps.tidy-env.outputs.jobs }}"
           format_count="$(printf '%s\n' "$cpp_files" | sed '/^$/d' | wc -l)"
-          tidy_count="$(printf '%s\n' "$tidy_files" | sed '/^$/d' | wc -l)"
 
           echo "Running clang-format on ${format_count} files with ${jobs} workers"
           printf '%s\n' "$cpp_files" | xargs -r -n 16 -P "$jobs" sh -c '
@@ -223,9 +252,19 @@ jobs:
             clang-format --dry-run --Werror "$@"
           ' sh
 
-          echo "Running clang-tidy on ${tidy_count} translation units with ${jobs} workers"
-          printf '%s\n' "$tidy_files" | xargs -r -n 1 -P "$jobs" sh -c '
-            echo "clang-tidy: $1"
-            "$SCHEDULER_CLANG_TIDY" --load="$RUNNER_TEMP/scheduler_tidy.so" --checks=tokenspeed-* \
-              -p tokenspeed-scheduler/build "$1"
-          ' sh
+          LLVM_CONFIG="$SCHEDULER_LLVM_CONFIG" python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
+            --all-files \
+            --all-checks \
+            --plugin "$RUNNER_TEMP/scheduler_tidy.so" \
+            --build-dir tokenspeed-scheduler/build \
+            --cache-dir "$RUNNER_TEMP/clang-tidy-cache" \
+            --prune-cache \
+            -j "$jobs"
+
+      # Pull requests restore main's cache; only main publishes one.
+      - name: Save the clang-tidy cache
+        if: github.event_name == 'push' && steps.clang-tidy-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/clang-tidy-cache
+          key: ${{ steps.clang-tidy-cache.outputs.cache-primary-key }}
