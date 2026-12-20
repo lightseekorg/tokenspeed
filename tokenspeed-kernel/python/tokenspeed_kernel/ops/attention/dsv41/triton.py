@@ -5237,10 +5237,13 @@ def prepare_scores(logits, lengths, block_size, alignment, pin_newest):
         )
     else:
         group = triton.next_power_of_2(block_size)
+        tile_blocks = 128
         contiguous_pow2, aligned_16b, vec_align = _reduce_blocks_vec_params(
-            logits, scores, block_size, group, 128
+            logits, scores, block_size, group, tile_blocks
         )
-        kernel_launcher(_reduce_blocks, (logits.shape[0], triton.cdiv(stride, 128)))(
+        kernel_launcher(
+            _reduce_blocks, (logits.shape[0], triton.cdiv(stride, tile_blocks))
+        )(
             logits,
             lengths,
             scores,
@@ -5256,7 +5259,7 @@ def prepare_scores(logits, lengths, block_size, alignment, pin_newest):
             pin_newest,
             True,
             alignment,
-            128,
+            tile_blocks,
             contiguous_pow2,
             aligned_16b,
             vec_align,

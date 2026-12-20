@@ -503,25 +503,38 @@ def test_native_block_scores_bf16_nan_and_pinning():
     width, block_size, alignment = 1024, 8, 64
     logits = torch.randn((4, width), dtype=torch.bfloat16, device="cuda")
     lengths = torch.tensor([0, 9, 17, width], dtype=torch.int32, device="cuda")
-    logits[1, :8] = float("nan")
+    # Single NaN inside a finite full block must propagate through tl.max.
+    logits[1, 3] = float("nan")
     logits[1, 8] = 0.0
-    logits[2, 16] = float("nan")  # NaN in pinned newest block must stay NaN.
-    logits[2, 20] = float("nan")  # NaN past causal end must not leak.
+    # Post-end NaN inside a partial newest block with finite live lane must not
+    # leak and must pin block 1 to +inf.
+    logits[1, 12] = float("nan")
+    # Live NaN in pinned newest block must stay NaN rather than pinning +inf.
+    logits[2, 16] = float("nan")
     logits[3, 24:32] = -float("inf")
 
     actual, ends = prepare_native_block_scores(logits, lengths, block_size, alignment)
     assert actual.dtype == torch.bfloat16
-    expected, expected_ends = prepare_scores(
-        logits, lengths, block_size, alignment, True
+
+    columns = torch.arange(width, device="cuda")
+    live = logits.float().masked_fill(
+        columns[None, :] >= lengths[:, None], -float("inf")
     )
+    ref = torch_dsv41_block_maxima(live, lengths).to(torch.bfloat16)
+    expected_ends = (lengths + block_size - 1) // block_size
     torch.testing.assert_close(ends, expected_ends, rtol=0, atol=0)
-    for row, end in enumerate(ends.tolist()):
+    for row, end in enumerate(expected_ends.tolist()):
         initialized = min(
             actual.shape[1], (end + alignment - 1) // alignment * alignment
         )
+        expected_row = torch.full(
+            (initialized,), -float("inf"), dtype=torch.bfloat16, device="cuda"
+        )
+        if end:
+            expected_row[:end] = ref[row, :end]
         torch.testing.assert_close(
             actual[row, :initialized],
-            expected[row, :initialized].to(torch.bfloat16),
+            expected_row,
             rtol=0,
             atol=0,
             equal_nan=True,
