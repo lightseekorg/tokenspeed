@@ -566,7 +566,7 @@ def test_row_bounded_candidates_match_the_gathered_selection(topk, rows_per_cu, 
     assert torch.equal(scores, expected_scores)
 
 
-@pytest.mark.parametrize("pages", [2048, 2052, 4096, 4097])
+@pytest.mark.parametrize("pages", [2048, 2052, 4096, 4097, 16386])
 @pytest.mark.parametrize("tied", [True, False])
 def test_row_bounded_candidates_at_tile_boundaries(pages, tied):
     # A partial last page leaves its unused scores and all later pages unset.
@@ -632,13 +632,13 @@ def test_row_bounded_candidates_at_tile_boundaries(pages, tied):
     assert torch.all(dst[:, topk:] == 7.0)
 
 
-# Past the 16384 page positions staged in LDS, a row's pages map through
-# global memory (a KVP8 decode table spans --max-model-len: 16386 pages at
-# 1048560 tokens): selections that reach into the tail pages or lie only
-# there, a row ending inside its last page, and ties at the k-th score.
-@pytest.mark.parametrize("pages", [16384, 16386])
-def test_row_bounded_candidates_map_pages_past_the_staged_positions(pages):
-    rows, topk, staged = 8, 2048, 16384 * _PAGE_SIZE
+# Check the shorter staged prefix and keep coverage of the last two pages
+# of a wide table. Include ties and selections that lie entirely in the tail.
+@pytest.mark.parametrize(
+    "pages,staged_pages", [(16384, 16384), (16386, 4096), (16386, 16384)]
+)
+def test_row_bounded_candidates_map_pages_past_the_staged_positions(pages, staged_pages):
+    rows, topk, staged = 8, 2048, staged_pages * _PAGE_SIZE
     width = pages * _PAGE_SIZE
     generator = torch.Generator(device="cuda").manual_seed(pages)
     logits = torch.randn((rows, width), device="cuda", generator=generator)
@@ -665,7 +665,7 @@ def test_row_bounded_candidates_map_pages_past_the_staged_positions(pages):
         lengths=lengths,
         scores_out=torch.full((rows, topk), 7.0, device="cuda"),
     )
-    if pages > 16384:
+    if pages > staged_pages:
         assert (offsets[2:6] >= staged).any(dim=1).all()
     assert gluon_dsa_row_bounded_candidates_supported(positions)
 

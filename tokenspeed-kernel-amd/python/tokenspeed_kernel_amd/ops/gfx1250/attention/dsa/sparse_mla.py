@@ -3700,6 +3700,19 @@ def _dsa_topk_indices(
             compact_cap = 0
             radix0_bits = _ROW_BOUNDED_TOPK_RADIX0_BITS
     rows = logits.shape[0]
+    # Wide tables already use global lookups beyond the staged prefix.
+    # Stage 16 KiB here so the owned selector can keep the first score
+    # tile in registers across radix passes.
+    position_limit = _ROW_BOUNDED_CANDIDATE_MAX_PAGES
+    if (
+        positions is not None
+        and positions.shape[1] > position_limit
+        and topk == 2048
+        and page_size == 64
+        and block_n == 8192
+        and num_warps == 32
+    ):
+        position_limit = 4096
     _dsa_wave32_radix_topk_kernel[(rows,)](
         logits,
         block_table,
@@ -3730,12 +3743,12 @@ def _dsa_topk_indices(
             if positions is None
             else min(
                 max(triton.next_power_of_2(positions.shape[1]), 32 * num_warps),
-                _ROW_BOUNDED_CANDIDATE_MAX_PAGES,
+                position_limit,
             )
         ),
         POSITION_TAIL=(
             positions is not None
-            and positions.shape[1] > _ROW_BOUNDED_CANDIDATE_MAX_PAGES
+            and positions.shape[1] > position_limit
         ),
         SAMPLED_FIRST_PASS=compact_cap > 0,
         num_warps=num_warps,
@@ -3853,8 +3866,8 @@ def gluon_dsa_row_bounded_candidates_gfx1250(
         logits: Contiguous FP32 scores shaped ``[rows, columns]``.
         row_ends: Contiguous int32 row lengths shaped ``[rows]``.
         positions: int32 ``[rows, pages]`` logical page of each row's
-            ``page_size``-column page, with contiguous rows; the first
-            ``_ROW_BOUNDED_CANDIDATE_MAX_PAGES`` are staged in LDS.
+            ``page_size``-column page, with contiguous rows.
+            Up to ``_ROW_BOUNDED_CANDIDATE_MAX_PAGES`` are staged in LDS.
         page_size: Columns (and logical positions) per page.
         topk: Number of columns to select: 512, 1024, or 2048.
         scores_out: FP32 ``[rows, >= topk]`` with contiguous rows.
