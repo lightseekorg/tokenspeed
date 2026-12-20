@@ -201,10 +201,22 @@ def _dspark_markov_stage1_kernel(
     )
     probs_row_ptr = probs_ptr + row * (zero64 + probs_row_stride)
 
-    base = tl.load(base_row_ptr + offs, mask=mask, other=float("-inf")).to(tl.float32)
-    bias = tl.load(probs_row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    # Stream read-once base logits with evict_first and keep workspace.probs
+    # hot in L2 (evict_last) for the immediately following stage2_norm pass.
+    base = tl.load(
+        base_row_ptr + offs,
+        mask=mask,
+        other=float("-inf"),
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    bias = tl.load(
+        probs_row_ptr + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_last",
+    ).to(tl.float32)
     logits = base + bias
-    tl.store(probs_row_ptr + offs, logits, mask=mask)
+    tl.store(probs_row_ptr + offs, logits, mask=mask, eviction_policy="evict_last")
 
     valid_logits = tl.where(mask, logits, float("-inf"))
     blk_max = tl.max(valid_logits, axis=0)
@@ -325,12 +337,14 @@ def _dspark_markov_stage1_triton_dot_kernel(
                 row_base_ptr + col_offs[None, :],
                 mask=row_mask[:, None] & col_mask[None, :],
                 other=float("-inf"),
+                eviction_policy="evict_first",
             ).to(tl.float32)
             logits = base + acc
             tl.store(
                 probs_base + col_offs[None, :],
                 logits,
                 mask=row_mask[:, None] & col_mask[None, :],
+                eviction_policy="evict_last",
             )
 
             sub_logits = tl.where(col_mask[None, :], logits, float("-inf"))
@@ -450,13 +464,18 @@ def _dspark_markov_stage2_norm_kernel(
     if top_k == 1:
         win_idx = tl.load(row_win_idx_ptr + row)
         p_out = tl.where(n_mask & (offs == win_idx), 1.0, 0.0).to(tl.float32)
-        tl.store(dst, p_out, mask=n_mask)
+        tl.store(dst, p_out, mask=n_mask, eviction_policy="evict_last")
     else:
         global_max = tl.load(row_max_ptr + row)
         inv_sum = tl.load(row_inv_sum_ptr + row)
         temp = tl.maximum(tl.load(temps_ptr + row).to(tl.float32), 1.0e-20)
         inv_temp_log2e = _LOG2E / temp
-        logits = tl.load(dst, mask=n_mask, other=float("-inf")).to(tl.float32)
+        logits = tl.load(
+            dst,
+            mask=n_mask,
+            other=float("-inf"),
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         valid = (
             n_mask
             & (logits != float("-inf"))
@@ -466,7 +485,7 @@ def _dspark_markov_stage2_norm_kernel(
         p_out = tl.where(
             valid, tl.exp2((logits - global_max) * inv_temp_log2e) * inv_sum, 0.0
         )
-        tl.store(dst, p_out, mask=n_mask)
+        tl.store(dst, p_out, mask=n_mask, eviction_policy="evict_last")
 
 
 @triton.jit(
@@ -507,8 +526,13 @@ def _dspark_scatter_and_mass_kernel(
 
     offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
     n_mask = offs < vocab_size
+    # Keep workspace.probs hot in L2 for the following selection pass and mark
+    # write-once draft_probs stores evict_first so they do not evict probs.
     p = tl.load(
-        probs_ptr + row * (zero64 + probs_row_stride) + offs, mask=n_mask, other=0.0
+        probs_ptr + row * (zero64 + probs_row_stride) + offs,
+        mask=n_mask,
+        other=0.0,
+        eviction_policy="evict_last",
     ).to(tl.float32)
 
     write_slot = tl.load(write_slots_ptr + row * (zero64 + write_slots_stride)).to(
@@ -519,7 +543,7 @@ def _dspark_scatter_and_mass_kernel(
         + write_slot * (zero64 + draft_probs_slot_stride)
         + (zero64 + step) * (zero64 + draft_probs_step_stride)
     )
-    tl.store(dst_base + offs, p, mask=n_mask)
+    tl.store(dst_base + offs, p, mask=n_mask, eviction_policy="evict_first")
 
     blk_mass = tl.sum(tl.where(n_mask, p, 0.0), axis=0)
     blk_max = tl.max(tl.where(n_mask, p, -1.0), axis=0)
