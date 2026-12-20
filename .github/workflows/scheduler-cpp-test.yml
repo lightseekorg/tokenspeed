@@ -23,7 +23,7 @@ concurrency:
 jobs:
   test:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest-16-cores-hosted
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
@@ -33,17 +33,23 @@ jobs:
           # the scheduler's own targets fails it
           # (TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS).
           - name: gcc
+            runs_on: ubuntu-latest-16-cores-hosted
             sanitize: ""
             cxx_flags: "-O1"
             werror: "ON"
           # AddressSanitizer with LeakSanitizer, and UndefinedBehaviorSanitizer.
           # -O1 without NDEBUG keeps the debug-only invariant checks.
           - name: asan-ubsan
+            runs_on: ubuntu-latest-16-cores-hosted
             sanitize: "address;undefined"
             cxx_flags: "-O1 -g1"
             werror: "OFF"
           # ThreadSanitizer, for the GDS rank worker thread and its queues.
+          # Runs on ubuntu-latest because ubuntu-latest-16-cores-hosted is a
+          # container with a read-only /proc/sys and cannot lower
+          # vm.mmap_rnd_bits for GCC 13 ThreadSanitizer.
           - name: tsan
+            runs_on: ubuntu-latest
             sanitize: "thread"
             cxx_flags: "-O1 -g1"
             werror: "OFF"
@@ -110,7 +116,14 @@ jobs:
       # ThreadSanitizer: unexpected memory mapping").
       - name: Reduce ASLR entropy for ThreadSanitizer
         if: matrix.sanitize == 'thread'
-        run: sudo sysctl -w vm.mmap_rnd_bits=28
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          actual="$(sysctl -n vm.mmap_rnd_bits)"
+          if [[ "$actual" -ne 28 ]]; then
+            echo "expected vm.mmap_rnd_bits=28, got ${actual}" >&2
+            exit 1
+          fi
 
       - name: Configure scheduler C++ tests
         run: |
@@ -204,26 +217,35 @@ jobs:
                   elapsed = res["elapsed"]
                   shard_tests = 0
                   report_ok = False
+                  report_error = ""
                   if res["json_path"].exists():
-                      report = json.loads(res["json_path"].read_text())
-                      shard_tests = int(report.get("tests", 0))
-                      total_tests += shard_tests
-                      report_ok = (
-                          int(report.get("failures", 0)) == 0
-                          and int(report.get("errors", 0)) == 0
-                      )
-                      if require_passed:
-                          for suite in report.get("testsuites", []):
-                              for case in suite.get("testsuite", []):
-                                  full_name = f"{case.get('classname')}.{case.get('name')}"
-                                  if full_name == require_passed:
-                                      if case.get("status") != "RUN":
-                                          status = str(case.get("status", "UNKNOWN"))
-                                      elif case.get("failures"):
-                                          status = "FAILED"
-                                      else:
-                                          status = str(case.get("result", "UNKNOWN"))
-                                      required_statuses.append(status)
+                      try:
+                          report = json.loads(
+                              res["json_path"].read_text(encoding="utf-8", errors="replace")
+                          )
+                          if not isinstance(report, dict):
+                              raise ValueError("unexpected JSON report root")
+                          shard_tests = int(report.get("tests", 0))
+                          total_tests += shard_tests
+                          report_ok = (
+                              int(report.get("failures", 0)) == 0
+                              and int(report.get("errors", 0)) == 0
+                          )
+                          if require_passed:
+                              for suite in report.get("testsuites", []):
+                                  for case in suite.get("testsuite", []):
+                                      full_name = f"{case.get('classname')}.{case.get('name')}"
+                                      if full_name == require_passed:
+                                          if case.get("status") != "RUN":
+                                              status = str(case.get("status", "UNKNOWN"))
+                                          elif case.get("failures"):
+                                              status = "FAILED"
+                                          else:
+                                              status = str(case.get("result", "UNKNOWN"))
+                                          required_statuses.append(status)
+                      except (ValueError, TypeError, AttributeError) as exc:
+                          report_ok = False
+                          report_error = f"unparseable report ({exc})"
                   ok = (
                       not res["timed_out"]
                       and res["returncode"] == 0
@@ -241,6 +263,8 @@ jobs:
                           if res["timed_out"]
                           else f"exit={res['returncode']}, shard_status={res['status_ok']}, report_ok={report_ok}"
                       )
+                      if report_error:
+                          reason = f"{reason}, {report_error}"
                       print(
                           f"shard {idx}/{shards}: FAILED ({reason}, {elapsed:.1f}s)",
                           flush=True,

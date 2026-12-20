@@ -441,7 +441,8 @@ GCC 13's ThreadSanitizer can abort at startup with
 `FATAL: ThreadSanitizer: unexpected memory mapping` on kernels with 32 bits of
 mmap randomization (`vm.mmap_rnd_bits`), including recent Ubuntu releases.
 `setarch -R` disables address-space randomization for the run without root. CI
-instead lowers `vm.mmap_rnd_bits` to 28.
+runs `tsan` on `ubuntu-latest` (writable `/proc/sys`), lowers
+`vm.mmap_rnd_bits` to 28, and verifies the setting took effect.
 
 ### Verify ASan poisoning coverage
 

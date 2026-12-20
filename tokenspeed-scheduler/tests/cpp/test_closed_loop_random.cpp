@@ -72,6 +72,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -958,6 +959,33 @@ struct RoleWriteBackCase {
 
 namespace {
 
+template <std::size_t kShards>
+consteval std::array<SeedRange, kShards> SplitSeedRange(SeedRange range) {
+    static_assert(kShards > 0);
+    if (range.end <= range.begin || (range.end - range.begin) % static_cast<unsigned>(kShards) != 0) {
+        throw std::invalid_argument("seed range must divide evenly into non-empty shards");
+    }
+    const unsigned width = (range.end - range.begin) / static_cast<unsigned>(kShards);
+    std::array<SeedRange, kShards> shards{};
+    for (std::size_t i = 0; i < kShards; ++i) {
+        const unsigned offset = static_cast<unsigned>(i) * width;
+        shards[i] = SeedRange{range.begin + offset, range.begin + offset + width};
+    }
+    return shards;
+}
+
+constexpr SeedRange kPrefillRoleSeeds{0, 64};
+constexpr SeedRange kMirroredPrefillSeeds{16, 48};
+constexpr SeedRange kPrefillDropShortSeeds{0, 32};
+constexpr SeedRange kFusedRoleSeeds{0, 64};
+constexpr SeedRange kMirroredFusedSeeds{64, 80};
+
+constexpr auto kPrefillRoleShards = SplitSeedRange<4>(kPrefillRoleSeeds);
+constexpr auto kMirroredPrefillShards = SplitSeedRange<4>(kMirroredPrefillSeeds);
+constexpr auto kPrefillDropShortShards = SplitSeedRange<4>(kPrefillDropShortSeeds);
+constexpr auto kFusedRoleShards = SplitSeedRange<8>(kFusedRoleSeeds);
+constexpr auto kMirroredFusedShards = SplitSeedRange<4>(kMirroredFusedSeeds);
+
 std::string SeedRangeName(const ::testing::TestParamInfo<SeedRange>& info) {
     return "Seeds" + std::to_string(info.param.begin) + "To" + std::to_string(info.param.end - 1);
 }
@@ -989,7 +1017,7 @@ TEST(ClosedLoopRandomTest, SeedConfigurationsCoverAllPoliciesAndShards) {
     {
         std::map<std::int32_t, std::uint64_t> wb_seeds;
         std::uint64_t deferred_seeds = 0;
-        for (unsigned seed = 0; seed < 64; ++seed) {
+        for (unsigned seed = kPrefillRoleSeeds.begin; seed < kPrefillRoleSeeds.end; ++seed) {
             const ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/false, LoopKnobs{});
             if (loop.write_back) {
                 ++wb_seeds[loop.kv_shards];
@@ -1003,7 +1031,7 @@ TEST(ClosedLoopRandomTest, SeedConfigurationsCoverAllPoliciesAndShards) {
     }
     {
         std::map<std::int32_t, std::uint64_t> wb_seeds;
-        for (unsigned seed = 16; seed < 48; ++seed) {
+        for (unsigned seed = kMirroredPrefillSeeds.begin; seed < kMirroredPrefillSeeds.end; ++seed) {
             const ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/false, LoopKnobs{});
             if (loop.write_back) {
                 ++wb_seeds[loop.kv_shards];
@@ -1015,7 +1043,7 @@ TEST(ClosedLoopRandomTest, SeedConfigurationsCoverAllPoliciesAndShards) {
     }
     {
         std::uint64_t wb_seeds = 0;
-        for (unsigned seed = 0; seed < 32; ++seed) {
+        for (unsigned seed = kPrefillDropShortSeeds.begin; seed < kPrefillDropShortSeeds.end; ++seed) {
             const ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/false, LoopKnobs{.drop_short_prompt_ends = true});
             wb_seeds += loop.write_back ? 1u : 0u;
         }
@@ -1025,7 +1053,7 @@ TEST(ClosedLoopRandomTest, SeedConfigurationsCoverAllPoliciesAndShards) {
         std::map<std::int32_t, std::uint64_t> wb_seeds;
         std::uint64_t forced_retraction_seeds = 0;
         std::uint64_t held_seeds = 0;
-        for (unsigned seed = 0; seed < 64; ++seed) {
+        for (unsigned seed = kFusedRoleSeeds.begin; seed < kFusedRoleSeeds.end; ++seed) {
             const ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/false, LoopKnobs{});
             if (loop.write_back) {
                 ++wb_seeds[loop.kv_shards];
@@ -1043,7 +1071,7 @@ TEST(ClosedLoopRandomTest, SeedConfigurationsCoverAllPoliciesAndShards) {
         std::uint64_t wb_seeds = 0;
         std::uint64_t forced_retraction_seeds = 0;
         std::uint64_t held_seeds = 0;
-        for (unsigned seed = 64; seed < 80; ++seed) {
+        for (unsigned seed = kMirroredFusedSeeds.begin; seed < kMirroredFusedSeeds.end; ++seed) {
             const ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/false, LoopKnobs{});
             wb_seeds += loop.write_back ? 1u : 0u;
             forced_retraction_seeds += loop.force_retraction_interval != 0 ? 1u : 0u;
@@ -1120,8 +1148,7 @@ TEST_P(PrefillRoleClosedLoopTest, NeverRaisesAndDrains) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, PrefillRoleClosedLoopTest,
-                         ::testing::Values(SeedRange{0, 16}, SeedRange{16, 32}, SeedRange{32, 48}, SeedRange{48, 64}),
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, PrefillRoleClosedLoopTest, ::testing::ValuesIn(kPrefillRoleShards),
                          SeedRangeName);
 
 class MirroredPrefillClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
@@ -1168,8 +1195,7 @@ TEST_P(MirroredPrefillClosedLoopTest, SchedulersPlanAlike) {
 }
 
 INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, MirroredPrefillClosedLoopTest,
-                         ::testing::Values(SeedRange{16, 24}, SeedRange{24, 32}, SeedRange{32, 40}, SeedRange{40, 48}),
-                         SeedRangeName);
+                         ::testing::ValuesIn(kMirroredPrefillShards), SeedRangeName);
 
 class PrefillRoleDroppingShortPromptEndsClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
 
@@ -1207,8 +1233,7 @@ TEST_P(PrefillRoleDroppingShortPromptEndsClosedLoopTest, NeverRaisesAndDrains) {
 }
 
 INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, PrefillRoleDroppingShortPromptEndsClosedLoopTest,
-                         ::testing::Values(SeedRange{0, 8}, SeedRange{8, 16}, SeedRange{16, 24}, SeedRange{24, 32}),
-                         SeedRangeName);
+                         ::testing::ValuesIn(kPrefillDropShortShards), SeedRangeName);
 
 class GdsHybridPressureClosedLoopTest : public ::testing::TestWithParam<RoleSeedRange> {};
 
@@ -1340,9 +1365,7 @@ TEST_P(FusedRoleClosedLoopTest, NeverRaisesAndDrains) {
     EXPECT_GT(aborts, 0u);
 }
 
-INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, FusedRoleClosedLoopTest,
-                         ::testing::Values(SeedRange{0, 8}, SeedRange{8, 16}, SeedRange{16, 24}, SeedRange{24, 32},
-                                           SeedRange{32, 40}, SeedRange{40, 48}, SeedRange{48, 56}, SeedRange{56, 64}),
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, FusedRoleClosedLoopTest, ::testing::ValuesIn(kFusedRoleShards),
                          SeedRangeName);
 
 class MirroredFusedClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
@@ -1386,8 +1409,7 @@ TEST_P(MirroredFusedClosedLoopTest, SchedulersPlanAlike) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, MirroredFusedClosedLoopTest,
-                         ::testing::Values(SeedRange{64, 68}, SeedRange{68, 72}, SeedRange{72, 76}, SeedRange{76, 80}),
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, MirroredFusedClosedLoopTest, ::testing::ValuesIn(kMirroredFusedShards),
                          SeedRangeName);
 
 class DemotionChainsClosedLoopTest : public ::testing::TestWithParam<RoleWriteBackCase> {};
