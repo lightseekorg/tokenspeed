@@ -144,6 +144,7 @@ def _host_mxfp8_row_gather_kernel(
     is_sorted: tl.constexpr,
     canonical: tl.constexpr,
     packed_scales: tl.constexpr,
+    vec_u64: tl.constexpr,
     floor_exponent: tl.constexpr,
 ):
     # Each program handles rows_per_program lookup entries. When canonical is
@@ -152,11 +153,14 @@ def _host_mxfp8_row_gather_kernel(
     # floor), as quantizing the dequantized BF16 row would. When canonical is
     # True, the table was already canonicalized in place once after load, so
     # valid rows copy their bytes directly and invalid ids emit zero codes
-    # with floor_exponent. When is_sorted is True, entries come in table-row
-    # order and only the first entry of each run of equal ids (head[e] == e)
-    # reads the host; it writes its output row dst[e], which
-    # _copy_duplicate_rows_kernel then copies to the rest of the run.
-    # packed_scales selects the scale output layout (see _scale_ptrs).
+    # with floor_exponent. When vec_u64 is True (aligned canonical rows with
+    # power-of-two dim divisible by 128), codes transfer as 64-bit words and
+    # four-group exponents transfer as 32-bit words with evict_first streaming
+    # loads. When is_sorted is True, entries come in table-row order and only
+    # the first entry of each run of equal ids (head[e] == e) reads the host;
+    # it writes its output row dst[e], which _copy_duplicate_rows_kernel then
+    # copies to the rest of the run. packed_scales selects the scale output
+    # layout (see _scale_ptrs).
     entry = tl.program_id(0).to(tl.int64) * rows_per_program + tl.arange(
         0, rows_per_program
     )
@@ -175,66 +179,107 @@ def _host_mxfp8_row_gather_kernel(
         ).to(tl.int64)
         dst = entry
     valid = live & (idx >= 0) & (idx < n_rows)
-    host_rows = tl.cast(
-        table_ptr + tl.where(valid, idx, 0) * table_stride, tl.pointer_type(tl.uint8)
-    )
-    cols = tl.arange(0, block_dim)
-    groups = tl.arange(0, block_dim // 32)
-    col_mask = cols < dim
-    group_mask = groups < (dim // 32)
-    codes = tl.load(
-        host_rows[:, None] + cols[None, :],
-        mask=valid[:, None] & col_mask[None, :],
-        other=0,
-    )
-    if canonical:
-        exponents = tl.load(
-            host_rows[:, None] + dim + groups[None, :],
-            mask=valid[:, None] & group_mask[None, :],
-            other=floor_exponent,
+    row_base = table_ptr + tl.where(valid, idx, 0) * table_stride
+    if canonical and vec_u64:
+        cols_u64 = tl.arange(0, dim // 8)
+        words_per_entry: tl.constexpr = dim // 128
+        words = tl.arange(0, words_per_entry)
+        host_codes_u64 = tl.cast(row_base, tl.pointer_type(tl.uint64))
+        codes_u64 = tl.load(
+            host_codes_u64[:, None] + cols_u64[None, :],
+            mask=valid[:, None],
+            other=0,
+            eviction_policy="evict_first",
         )
+        codes_out_u64 = tl.cast(codes_ptr, tl.pointer_type(tl.uint64))
         tl.store(
-            codes_ptr + dst[:, None] * dim + cols[None, :],
-            codes,
-            mask=live[:, None] & col_mask[None, :],
+            codes_out_u64 + dst[:, None] * (dim // 8) + cols_u64[None, :],
+            codes_u64,
+            mask=live[:, None],
         )
-        tl.store(
-            _scale_ptrs(
-                scales_ptr, dst, groups, n_columns, scale_stride, dim, packed_scales
-            ),
-            exponents,
-            mask=live[:, None] & group_mask[None, :],
+        floor_word: tl.constexpr = floor_exponent * 0x01010101
+        host_exp_u32 = tl.cast(row_base + dim, tl.pointer_type(tl.uint32))
+        exp_u32 = tl.load(
+            host_exp_u32[:, None] + words[None, :],
+            mask=valid[:, None],
+            other=floor_word,
+            eviction_policy="evict_first",
         )
+        if packed_scales:
+            dst_token = dst // n_columns
+            dst_col = dst % n_columns
+            word_idx = dst_col[:, None] * words_per_entry + words[None, :]
+            tl.store(
+                scales_ptr + word_idx * scale_stride + dst_token[:, None],
+                exp_u32.to(tl.int32, bitcast=True),
+                mask=live[:, None],
+            )
+        else:
+            scales_out_u32 = tl.cast(scales_ptr, tl.pointer_type(tl.uint32))
+            tl.store(
+                scales_out_u32 + dst[:, None] * words_per_entry + words[None, :],
+                exp_u32,
+                mask=live[:, None],
+            )
     else:
-        exponents = tl.load(
-            host_rows[:, None] + dim + groups[None, :],
-            mask=valid[:, None] & group_mask[None, :],
+        host_rows = tl.cast(row_base, tl.pointer_type(tl.uint8))
+        cols = tl.arange(0, block_dim)
+        groups = tl.arange(0, block_dim // 32)
+        col_mask = cols < dim
+        group_mask = groups < (dim // 32)
+        codes = tl.load(
+            host_rows[:, None] + cols[None, :],
+            mask=valid[:, None] & col_mask[None, :],
             other=0,
         )
-        scale = (exponents.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        values = tl.reshape(
-            codes.to(tl.float8e4nv, bitcast=True).to(tl.float32),
-            (rows_per_program, block_dim // 32, 32),
-        ) * tl.expand_dims(scale, 2)
-        amax = tl.maximum(tl.max(tl.abs(values), 2), 1.0e-4)
-        bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
-        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-        inverse_scale = 1.0 / (exponent << 23).to(tl.float32, bitcast=True)
-        quantized = (values * tl.expand_dims(inverse_scale, 2)).to(tl.float8e4nv)
-        tl.store(
-            codes_ptr + dst[:, None] * dim + cols[None, :],
-            tl.reshape(
-                quantized.to(tl.uint8, bitcast=True), (rows_per_program, block_dim)
-            ),
-            mask=live[:, None] & col_mask[None, :],
-        )
-        tl.store(
-            _scale_ptrs(
-                scales_ptr, dst, groups, n_columns, scale_stride, dim, packed_scales
-            ),
-            exponent.to(tl.uint8),
-            mask=live[:, None] & group_mask[None, :],
-        )
+        if canonical:
+            exponents = tl.load(
+                host_rows[:, None] + dim + groups[None, :],
+                mask=valid[:, None] & group_mask[None, :],
+                other=floor_exponent,
+            )
+            tl.store(
+                codes_ptr + dst[:, None] * dim + cols[None, :],
+                codes,
+                mask=live[:, None] & col_mask[None, :],
+            )
+            tl.store(
+                _scale_ptrs(
+                    scales_ptr, dst, groups, n_columns, scale_stride, dim, packed_scales
+                ),
+                exponents,
+                mask=live[:, None] & group_mask[None, :],
+            )
+        else:
+            exponents = tl.load(
+                host_rows[:, None] + dim + groups[None, :],
+                mask=valid[:, None] & group_mask[None, :],
+                other=0,
+            )
+            scale = (exponents.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+            values = tl.reshape(
+                codes.to(tl.float8e4nv, bitcast=True).to(tl.float32),
+                (rows_per_program, block_dim // 32, 32),
+            ) * tl.expand_dims(scale, 2)
+            amax = tl.maximum(tl.max(tl.abs(values), 2), 1.0e-4)
+            bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+            exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            inverse_scale = 1.0 / (exponent << 23).to(tl.float32, bitcast=True)
+            quantized = (values * tl.expand_dims(inverse_scale, 2)).to(tl.float8e4nv)
+            tl.store(
+                codes_ptr + dst[:, None] * dim + cols[None, :],
+                tl.reshape(
+                    quantized.to(tl.uint8, bitcast=True), (rows_per_program, block_dim)
+                ),
+                mask=live[:, None] & col_mask[None, :],
+            )
+            tl.store(
+                _scale_ptrs(
+                    scales_ptr, dst, groups, n_columns, scale_stride, dim, packed_scales
+                ),
+                exponent.to(tl.uint8),
+                mask=live[:, None] & group_mask[None, :],
+            )
 
 
 # Row bounds and table strides vary per table and chunk; exclude them from JIT.
@@ -357,6 +402,29 @@ def _warmup_compile(kernel, *args, **kwargs) -> None:
         compiled._init_handles()
 
 
+def _can_vec_u64_gather(
+    *,
+    canonical: bool,
+    dim: int,
+    block_dim: int,
+    table_ptr: int,
+    table_stride: int,
+    codes_bytes: torch.Tensor,
+    scales: torch.Tensor,
+    packed_scales: bool,
+) -> bool:
+    """Return whether canonical MXFP8 rows satisfy the 64-bit gather path."""
+    return (
+        canonical
+        and dim == block_dim
+        and dim % 128 == 0
+        and table_ptr % 8 == 0
+        and table_stride % 8 == 0
+        and codes_bytes.data_ptr() % 8 == 0
+        and (packed_scales or scales.data_ptr() % 4 == 0)
+    )
+
+
 def _launch_mxfp8_row_gather(
     table: torch.Tensor,
     indices: torch.Tensor,
@@ -368,11 +436,13 @@ def _launch_mxfp8_row_gather(
 ) -> None:
     """Gather packed MXFP8 table rows into ``codes`` and ``scales`` in place.
 
-    Lookups under ``_SORT_MIN_ROWS`` entries read one row per entry; larger
-    ones sort the ids on the device, read each distinct row once and copy it
-    to the entries that repeat it. Ids outside ``[0, rows)`` yield zero codes
-    with ``_FLOOR_EXPONENT`` scales. During warmup the path not taken is
-    precompiled too.
+    Lookups under ``_SORT_MIN_ROWS`` entries run unsorted (packing
+    ``_ROWS_PER_PROGRAM`` rows per program on the aligned 64-bit canonical path,
+    or one row per program otherwise); larger ones sort the ids on the device,
+    read each distinct row once and copy it to the entries that repeat it. Ids
+    outside ``[0, rows)`` yield zero codes with ``_FLOOR_EXPONENT`` scales.
+    During warmup every eligible sorted/unsorted and vectorized/scalar variant
+    is precompiled too.
 
     Args:
         table: GPU-visible uint8 ``[rows, D + D / 32]`` table; each row holds
@@ -403,8 +473,21 @@ def _launch_mxfp8_row_gather(
     scale_stride = scales.stride(1) if packed_scales else 0
     table_ptr = current_platform().device_visible_data_ptr(table)
     codes_bytes = codes.view(torch.uint8)
+    vec_u64 = _can_vec_u64_gather(
+        canonical=canonical,
+        dim=dim,
+        block_dim=block_dim,
+        table_ptr=table_ptr,
+        table_stride=table.stride(0),
+        codes_bytes=codes_bytes,
+        scales=scales,
+        packed_scales=packed_scales,
+    )
+    vec_eligible = canonical and dim == block_dim and dim % 128 == 0
+    unsorted_rpp = _ROWS_PER_PROGRAM if vec_u64 else 1
+    num_warps = 2 if vec_u64 else 4
     if entries < _SORT_MIN_ROWS:
-        _host_mxfp8_row_gather_kernel[(entries,)](
+        _host_mxfp8_row_gather_kernel[(triton.cdiv(entries, unsorted_rpp),)](
             table_ptr=table_ptr,
             ids_ptr=indices,
             dst_ptr=indices,  # Unused when is_sorted=False.
@@ -420,44 +503,77 @@ def _launch_mxfp8_row_gather(
             scale_stride=scale_stride,
             dim=dim,
             block_dim=block_dim,
-            rows_per_program=1,
+            rows_per_program=unsorted_rpp,
             is_sorted=False,
             canonical=canonical,
             packed_scales=packed_scales,
+            vec_u64=vec_u64,
             floor_exponent=_FLOOR_EXPONENT,
+            num_warps=num_warps,
         )
         if is_warming_up():
             # Startup dummy forwards rarely reach _SORT_MIN_ROWS; precompile
-            # the sorted path and duplicate-row fanout too.
+            # the sorted path, duplicate-row fanout, and alignment fallback.
             warm_i64 = torch.zeros((1,), dtype=torch.int64, device=codes.device)
             warm_ids = (
                 warm_i64
                 if indices.dtype == torch.int64
                 else torch.zeros((1,), dtype=indices.dtype, device=codes.device)
             )
-            _warmup_compile(
-                _host_mxfp8_row_gather_kernel,
-                table_ptr=table_ptr,
-                ids_ptr=warm_ids,
-                dst_ptr=warm_i64,
-                head_ptr=warm_i64,
-                codes_ptr=codes_bytes,
-                scales_ptr=scales,
-                n_entries=1,
-                n_rows=table.shape[0],
-                n_columns=1,
-                index_stride_token=1,
-                index_stride_column=0,
-                table_stride=table.stride(0),
-                scale_stride=scale_stride,
-                dim=dim,
-                block_dim=block_dim,
-                rows_per_program=_ROWS_PER_PROGRAM,
-                is_sorted=True,
-                canonical=canonical,
-                packed_scales=packed_scales,
-                floor_exponent=_FLOOR_EXPONENT,
-            )
+            vec_modes = (False, True) if vec_eligible else (False,)
+            for warm_vec in vec_modes:
+                warm_nw = 2 if warm_vec else 4
+                if warm_vec != vec_u64:
+                    _warmup_compile(
+                        _host_mxfp8_row_gather_kernel,
+                        table_ptr=table_ptr,
+                        ids_ptr=indices,
+                        dst_ptr=indices,
+                        head_ptr=indices,
+                        codes_ptr=codes_bytes,
+                        scales_ptr=scales,
+                        n_entries=entries,
+                        n_rows=table.shape[0],
+                        n_columns=indices.shape[1],
+                        index_stride_token=indices.stride(0),
+                        index_stride_column=indices.stride(1),
+                        table_stride=table.stride(0),
+                        scale_stride=scale_stride,
+                        dim=dim,
+                        block_dim=block_dim,
+                        rows_per_program=_ROWS_PER_PROGRAM if warm_vec else 1,
+                        is_sorted=False,
+                        canonical=canonical,
+                        packed_scales=packed_scales,
+                        vec_u64=warm_vec,
+                        floor_exponent=_FLOOR_EXPONENT,
+                        num_warps=warm_nw,
+                    )
+                _warmup_compile(
+                    _host_mxfp8_row_gather_kernel,
+                    table_ptr=table_ptr,
+                    ids_ptr=warm_ids,
+                    dst_ptr=warm_i64,
+                    head_ptr=warm_i64,
+                    codes_ptr=codes_bytes,
+                    scales_ptr=scales,
+                    n_entries=1,
+                    n_rows=table.shape[0],
+                    n_columns=1,
+                    index_stride_token=1,
+                    index_stride_column=0,
+                    table_stride=table.stride(0),
+                    scale_stride=scale_stride,
+                    dim=dim,
+                    block_dim=block_dim,
+                    rows_per_program=_ROWS_PER_PROGRAM,
+                    is_sorted=True,
+                    canonical=canonical,
+                    packed_scales=packed_scales,
+                    vec_u64=warm_vec,
+                    floor_exponent=_FLOOR_EXPONENT,
+                    num_warps=warm_nw,
+                )
             _warmup_compile(
                 _copy_duplicate_rows_kernel,
                 warm_i64,
@@ -503,7 +619,9 @@ def _launch_mxfp8_row_gather(
         is_sorted=True,
         canonical=canonical,
         packed_scales=packed_scales,
+        vec_u64=vec_u64,
         floor_exponent=_FLOOR_EXPONENT,
+        num_warps=num_warps,
     )
     _copy_duplicate_rows_kernel[grid](
         dst,
@@ -519,29 +637,60 @@ def _launch_mxfp8_row_gather(
         packed_scales=packed_scales,
     )
     if is_warming_up():
-        _warmup_compile(
-            _host_mxfp8_row_gather_kernel,
-            table_ptr=table_ptr,
-            ids_ptr=indices,
-            dst_ptr=indices,
-            head_ptr=indices,
-            codes_ptr=codes_bytes,
-            scales_ptr=scales,
-            n_entries=entries,
-            n_rows=table.shape[0],
-            n_columns=indices.shape[1],
-            index_stride_token=indices.stride(0),
-            index_stride_column=indices.stride(1),
-            table_stride=table.stride(0),
-            scale_stride=scale_stride,
-            dim=dim,
-            block_dim=block_dim,
-            rows_per_program=1,
-            is_sorted=False,
-            canonical=canonical,
-            packed_scales=packed_scales,
-            floor_exponent=_FLOOR_EXPONENT,
-        )
+        vec_modes = (False, True) if vec_eligible else (False,)
+        for warm_vec in vec_modes:
+            warm_nw = 2 if warm_vec else 4
+            if warm_vec != vec_u64:
+                _warmup_compile(
+                    _host_mxfp8_row_gather_kernel,
+                    table_ptr=table_ptr,
+                    ids_ptr=sorted_ids,
+                    dst_ptr=dst,
+                    head_ptr=head,
+                    codes_ptr=codes_bytes,
+                    scales_ptr=scales,
+                    n_entries=entries,
+                    n_rows=table.shape[0],
+                    n_columns=indices.shape[1],
+                    index_stride_token=1,
+                    index_stride_column=0,
+                    table_stride=table.stride(0),
+                    scale_stride=scale_stride,
+                    dim=dim,
+                    block_dim=block_dim,
+                    rows_per_program=_ROWS_PER_PROGRAM,
+                    is_sorted=True,
+                    canonical=canonical,
+                    packed_scales=packed_scales,
+                    vec_u64=warm_vec,
+                    floor_exponent=_FLOOR_EXPONENT,
+                    num_warps=warm_nw,
+                )
+            _warmup_compile(
+                _host_mxfp8_row_gather_kernel,
+                table_ptr=table_ptr,
+                ids_ptr=indices,
+                dst_ptr=indices,
+                head_ptr=indices,
+                codes_ptr=codes_bytes,
+                scales_ptr=scales,
+                n_entries=entries,
+                n_rows=table.shape[0],
+                n_columns=indices.shape[1],
+                index_stride_token=indices.stride(0),
+                index_stride_column=indices.stride(1),
+                table_stride=table.stride(0),
+                scale_stride=scale_stride,
+                dim=dim,
+                block_dim=block_dim,
+                rows_per_program=_ROWS_PER_PROGRAM if warm_vec else 1,
+                is_sorted=False,
+                canonical=canonical,
+                packed_scales=packed_scales,
+                vec_u64=warm_vec,
+                floor_exponent=_FLOOR_EXPONENT,
+                num_warps=warm_nw,
+            )
 
 
 @register_kernel(
