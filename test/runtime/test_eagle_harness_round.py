@@ -95,6 +95,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # 
     VerifyCaps,
     parse_w_table,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (  # noqa: E402
+    verify_graph_widths,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
     CaptureHiddenMode,
     ForwardMode,
@@ -1596,16 +1599,16 @@ class _Target:
     """Stands in for the target forward as ``ModelExecutor`` runs it inside
     the drafter's ``target_forward_context``: each row's logits and hidden
     state a function of its input token alone, written (padded to the window
-    by ``target_forward_outputs``) to fixed buffers the test reads after a
-    replay. Logs the rows each captured width forwards."""
+    by ``target_forward_outputs``) to fixed buffers of ``bs`` requests the
+    test reads after a replay. Logs the rows each captured width forwards."""
 
-    def __init__(self, rounds: _Rounds) -> None:
+    def __init__(self, rounds: _Rounds, bs: int = 1) -> None:
         generator = torch.Generator().manual_seed(0)
         self.drafter, self.buffers = rounds.drafter, rounds.buffers
         self.embed = torch.randn((VOCAB, HIDDEN), generator=generator).cuda()
         self.table = torch.randn((VOCAB, 128), generator=generator).cuda()
-        self.logits = torch.zeros((NODES, 128), device="cuda")
-        self.hidden = torch.zeros((NODES, HIDDEN), device="cuda")
+        self.logits = torch.zeros((bs * NODES, 128), device="cuda")
+        self.hidden = torch.zeros((bs * NODES, HIDDEN), device="cuda")
         self.forwarded: dict[int | None, int] = {}
 
     def __call__(self, *, bs: int, ctx: ForwardContext, sampling_info) -> tuple:
@@ -1793,38 +1796,43 @@ def test_a_narrow_decode_graph_forwards_the_full_graphs_rows_of_the_tree(
 @needs_host_chain
 @torch.inference_mode()
 @pytest.mark.parametrize("eager_decode", [False, True])
+@pytest.mark.parametrize("bs", [1, 4])
 def test_an_eager_decode_verifies_at_the_width_a_graph_would(
-    tmp_path, eager_decode
+    tmp_path, eager_decode, bs
 ) -> None:
     """A decode no decode graph serves (past the capture size) forwards
     eagerly at the width a graph of its batch would replay: the narrowest
-    holding the settled round's ``verify_num``, its rows up to that width the
-    full window's on the same inputs, bit for bit, and its rows past it zero.
-    A server without decode graphs (``eager_decode``) forwards the full
-    window."""
+    holding the settled round's ``verify_num``, each request's leading rows
+    (request-major for a batch), its rows up to that width the full window's
+    on the same inputs, bit for bit, and its rows past it zero. A server
+    without decode graphs (``eager_decode``) forwards the full window."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
     rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
     drafter.harness = replace(drafter.harness, eager_decode=eager_decode)
-    target = _Target(rounds)
+    # Bound as the executor binds them: a batch's narrower verify packs them.
+    tree = drafter.tree_spec
+    tree.verify_inputs = TreeVerifyInputs(tree.mask_buf, NODES, tree.parent_buf)
+    target = _Target(rounds, bs)
     runner = _runner(rounds, target)
     # No decode graph serves the batch.
     runner.max_capture_bs = 0
+    graph_widths = verify_graph_widths(bs, NODES, full_only=False)
     rng = random.Random(5)
     empty = torch.zeros(0, dtype=torch.int32)
     widths = set()
     for _ in range(12):
-        rounds.draft(1, rng)
-        rounds.finish_round(1)
-        rounds.buffers.input_ids_buf[:NODES] = torch.tensor(
-            [rng.randrange(VOCAB) for _ in range(NODES)], dtype=torch.int32
+        rounds.draft(bs, rng)
+        rounds.finish_round(bs)
+        rounds.buffers.input_ids_buf[: bs * NODES] = torch.tensor(
+            [rng.randrange(VOCAB) for _ in range(bs * NODES)], dtype=torch.int32
         )
         target.forwarded.clear()
         tokens = runner(
-            1,
-            rounds.decode_ctx(1),
+            bs,
+            rounds.decode_ctx(bs),
             None,
             extend_with_prefix=False,
             extend_prefix_lens=empty,
@@ -1839,20 +1847,23 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(
         )[0].clone()
         verify_num = int(drafter.policy.verify_num.item())
         width = (
-            NODES
-            if eager_decode
-            else next(w for w in (8, 16, NODES) if w >= verify_num)
+            NODES if eager_decode else next(w for w in graph_widths if w >= verify_num)
         )
-        assert target.forwarded == {width: width}
+        assert target.forwarded == {bs * width: bs * width}
         assert drafter._graph_query_tokens is None
         widths.add(width)
-        logits, hidden = target.logits.clone(), target.hidden.clone()
-        full_tokens = target(bs=1, ctx=rounds.decode_ctx(1), sampling_info=None)[0]
-        assert target.forwarded[None] == NODES
-        assert torch.equal(logits[:width], target.logits[:width])
-        assert torch.equal(hidden[:width], target.hidden[:width])
-        assert torch.equal(tokens[:width], full_tokens[:width])
-        assert not logits[width:].any() and not hidden[width:].any()
+        logits = target.logits.clone().view(bs, NODES, -1)
+        hidden = target.hidden.clone().view(bs, NODES, -1)
+        full_tokens = target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+        assert target.forwarded[None] == bs * NODES
+        full_logits = target.logits.view(bs, NODES, -1)
+        full_hidden = target.hidden.view(bs, NODES, -1)
+        assert torch.equal(logits[:, :width], full_logits[:, :width])
+        assert torch.equal(hidden[:, :width], full_hidden[:, :width])
+        assert torch.equal(
+            tokens.view(bs, NODES)[:, :width], full_tokens.view(bs, NODES)[:, :width]
+        )
+        assert not logits[:, width:].any() and not hidden[:, width:].any()
     assert widths == ({NODES} if eager_decode else {8, 16})
 
 
