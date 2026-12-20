@@ -664,7 +664,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                 probs,
                 top_ks,
                 top_ps,
-                filter_apply_order="joint",
+                # Same filter law as verify() and every other sampling path:
+                # top-p applies to the top-k-renormalized distribution.
+                filter_apply_order="top_k_first",
                 seed=seeds,
                 offset=offsets,
                 deterministic=True,
