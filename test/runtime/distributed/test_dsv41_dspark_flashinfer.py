@@ -161,7 +161,7 @@ def _check_tp_drafts(rank, world_size, device, group):
         return expected, target
 
     def run():
-        drafter._draft_decode_rows(ctx, positions, tokens)
+        drafter._draft_blocks(ctx, positions, tokens)
         return verifier.verify(
             LogitsProcessorOutput(logits.clone()), info, tokens, tree=None
         )

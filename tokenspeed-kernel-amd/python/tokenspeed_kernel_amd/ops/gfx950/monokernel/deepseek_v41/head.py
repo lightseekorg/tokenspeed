@@ -147,16 +147,6 @@ class HeadOps:
 
 
 @gluon.constexpr_function
-def _bf16_layout(num_warps):
-    return gl.amd.AMDMFMALayout(
-        version=4,
-        instr_shape=[16, 16, 32],
-        transposed=True,
-        warps_per_cta=[1, num_warps],
-    )
-
-
-@gluon.constexpr_function
 def _split_layout(num_warps):
     """Return the rank-3 BF16 MFMA layout of a woa task.
 

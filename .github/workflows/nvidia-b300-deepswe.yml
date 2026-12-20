@@ -60,6 +60,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR: ${{ inputs.pr }}
+          TASK_COUNT: ${{ inputs.task_count }}
+          SAMPLE_SEED: ${{ inputs.sample_seed }}
+          CONCURRENCY: ${{ inputs.concurrency }}
         run: |
           set -euo pipefail
           if [ -z "$PR" ]; then
@@ -95,8 +98,8 @@ jobs:
             echo
             echo "- Source: [$link]($link)"
             echo "- Commit: \`$sha\`"
-            echo "- Tasks: ${{ inputs.task_count }} (seed ${{ inputs.sample_seed }})"
-            echo "- Pier concurrency: ${{ inputs.concurrency }}"
+            echo "- Tasks: $TASK_COUNT (seed $SAMPLE_SEED)"
+            echo "- Pier concurrency: $CONCURRENCY"
           } >> "$GITHUB_STEP_SUMMARY"
 
   run:
@@ -115,7 +118,7 @@ jobs:
       PIER_KIMI_CODE_BINARY: /cache/kimi-code/0.29.0/bin/kimi
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
@@ -162,7 +165,7 @@ jobs:
 
       - name: Upload DeepSWE results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: b300-kimi-k3-deepswe-${{ github.run_id }}-${{ github.run_attempt }}
           path: .ci-artifacts/

@@ -3433,7 +3433,10 @@ def triton_dsv41_dspark_workspace(
     return out
 
 
-@triton.jit(do_not_specialize=["EXTENDS", "PREFILL_OUTPUTS"])
+@triton.jit(
+    do_not_specialize=["EXTENDS", "PREFILL_OUTPUTS"],
+    do_not_specialize_on_alignment=["POSITIONS", "START"],
+)
 def _dspark_anchors_kernel(
     TOKENS,
     ACCEPT,

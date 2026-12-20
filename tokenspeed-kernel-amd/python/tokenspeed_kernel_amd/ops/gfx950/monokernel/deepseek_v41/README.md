@@ -1,18 +1,19 @@
 # DeepSeek V4.1 Flash decode monokernels
 
-These kernels run one DeepSeek V4.1 Flash (`deepseek_v41`) decoder layer as
-persistent launches per rank of a TP group (attention TP = MoE TP, MoE EP
-1), for 1 to 48 token rows of a decode step: the FFN half as one launch,
-and for most layers the whole layer as two launches, the attention front,
-then the FFN launch from the rotated query (the attention core, the output
-projections, and the FFN half). They use the building blocks in
-[`../README.md`](../README.md). That file also gives the launch contract and
-the rules for writing a stage.
+These kernels run one DeepSeek V4.1 Flash (`deepseek_v41`) decoder layer on
+each rank of a TP group, with attention TP equal to MoE TP and MoE EP1. A
+decode step can contain 1 to 48 token rows. The FFN half runs as one persistent
+launch. For most layers, the whole layer runs as two launches: an attention
+front, followed by an FFN launch that starts from the rotated query and also
+runs the attention core and output projections.
+
+The kernels use the building blocks in [`../README.md`](../README.md). That
+document also describes the launch contract and the rules for writing a stage.
 
 ## Kernels
 
 | Kernel | Layer part |
-|---|---|
+| --- | --- |
 | `gluon_deepseek_v41_ffn_gfx950` | From the attention's unreduced `wo_b` output to the MoE output, all-reduced. With `proj`, from the attention output (`wo_a` and `wo_b` first); with `core_widths` as well, from the rotated query (the attention core first). |
 | `gluon_deepseek_v41_front_gfx950` | From the attention input's group-32 E4M3 codes to the rotated query and the step's SWA rows. It exchanges nothing with other ranks. |
 
@@ -63,33 +64,39 @@ their launchers (`launch_gluon_deepseek_v41_ffn_gfx950`,
 ### Serving
 
 `python/tokenspeed/runtime/models/deepseek_v41_monokernel.py` is the runtime
-seam. With `--decode-monokernel`, every decoder layer of a decode step of
-`k * tokens_per_request <= 48` rows (`<= 32` at TP2) runs as two launches when it has a BF16
-`wo_a` and runs without KV parallelism (all 40 layers): the front, then the
-FFN launch from the rotated query. A layer entered from the previous
-launch's boundary takes its input from it; the others (the first layer, and
-the layers after an Engram write or a stage end) compute it with the
-regular mHC entry. A KV source's front also writes its compressed rows
-(the compressor, the index key and both cache packs), and an index source's
-front also projects its indexer's query and selects its top-k rows (the scores, the
-radix selects, the candidate source's block select and the global slots),
-which the backend records as the layer's selection
-(`fused_compressor_write`, `fused_index_selection`). The attention
-backend hands the core its operands (`decode_core_inputs`: the window's
-slots, the global cache and the layer's top-k selection, which a Reuse layer
-takes from its index source; a window-only layer has no global rows). Other
-layers run their attention sublayer with the regular code (its output left
-unreduced) and their FFN half as the launch.
-Other forwards run the regular layers: past 48 rows (8 requests' DSpark
-verify blocks), or past 32 rows at TP2 (`woa` runs one round). Startup
-packs every layer and fails naming each layer it cannot pack.
+seam. With `--decode-monokernel`, every decoder layer of a decode step of at
+most 48 rows (`k * tokens_per_request`), or 32 rows at TP2, runs as two
+launches when it has a BF16 `wo_a` and runs without KV parallelism; all 40
+layers qualify. The front launch runs first, followed by the FFN launch from
+the rotated query.
+
+A layer entered from the previous launch's boundary takes its input from that
+boundary. The first layer and layers after an Engram write or stage end compute
+the input with the regular mHC entry. A KV source's front also writes its
+compressed rows: the compressor, index key, and both cache packs. An index
+source's front also projects its indexer query and selects its top-k rows,
+including scoring, radix selection, candidate-source block selection, and
+global slots. The backend records these as the layer's selection through
+`fused_compressor_write` and `fused_index_selection`.
+
+The attention backend passes the core its operands through
+`decode_core_inputs`: the window's slots, global cache, and layer's top-k
+selection. A Reuse layer takes its selection from its index source; a
+window-only layer has no global rows. Other layers run their attention
+sublayer with the regular code, leaving its output unreduced, and run their
+FFN half as the launch.
+
+Other forwards use the regular layers, including forwards past 48 rows (8
+requests' DSpark verify blocks) or past 32 rows at TP2 (the limit at which
+`woa` still runs one round). Startup packs every layer and fails with an error
+that names each layer it cannot pack.
 
 ## Stages
 
 One launch has 256 CTAs of 8 warps. The stages, in plan order:
 
 | Stage | Module | Tasks | Work |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `aput` | `seam.py` | 160 | This rank's partial of 32 columns to every rank: up to 8 rows as tagged pairs, past them as plain words under a flag a task. |
 | `seam` | `seam.py` | 160 | The ranks' partials folded in rank order; the attention post (`mhc_post`'s FMA order); the FFN input's collapse `y` (rounded to BF16, as `mhc_apply_pre`; up to 16 rows also as tagged pairs for the router); partial sums of `y^2`, the 24 mixes and the streams' squares. |
 | `nrm` | `moe_input.py` | 1 a row | The FFN norm's scale. |
@@ -108,7 +115,7 @@ A launch from the rotated query starts with the attention core and the
 output projections in place of `aput`:
 
 | Stage | Module | Tasks | Work |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `att` | `core.py` | rows x 10 | One 64-key tile of a row's keys (the window's 2, then the top-k's 8), every head: the tile's softmax from an empty state (max, sum, unnormalized `P V`). |
 | `atc` | `core.py` | rows x heads / 16 x 8 | 16 heads and 64 dims of a row: the tiles' states merged with the sink, normalized and, in dims 448.., rotated back. |
 | `woa` | `head.py` | groups x 32 (64 at TP4), x 16-row tiles | 32 of a group's `wo_a` columns of a 16-row tile: the grouped GEMM's 4 K splits on four warp groups, added in split order, rounded to BF16, group-32 E4M3 in its epilogue. |
@@ -118,7 +125,7 @@ A launch with the next layer's boundary runs `mix` after `topk` (it also
 publishes the mixes) and replaces `red` with:
 
 | Stage | Module | Tasks | Work |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `join` | `seam.py` | 160 | `seam` on the MoE partials: the fold, the FFN sublayer's post on its seam task's `res'`, the next attention input's collapse and its partial sums with the next layer's mixes (also to global memory, for the next front's `fmx`). |
 | `xa` | `moe_input.py` | 40 | Its own norm scale from the join's partials; the next attention input as BF16 and group-32 E4M3. |
 
@@ -127,7 +134,7 @@ attention entry, in place of `xa` (`join` stores the streams written
 through):
 
 | Stage | Module | Tasks | Work |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `egt` | `engram.py` | rows x 24 | A row's hash column: its table row from the rank that owns it (rank 0 for an id past the table: zeros), dequantized to BF16, group-32 E4M3, to every rank. |
 | `ewk` | `engram.py` | 200 at TP4 | 32 of this rank's quarter of `wkv`'s columns for every row (the K halves one after the other), rounded to BF16, to every rank. |
 | `egg` | `engram.py` | rows x 4 | A stream's normalized-dot gate and the gated value added to it. |
@@ -136,7 +143,7 @@ through):
 The front's stages, in plan order (`layer.FRONT_BASES`):
 
 | Stage | Module | Tasks | Work |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `fmx` | `seam.py` | 1 a row (after a launch's join) | `mix` on the join's partials: the layer's attention mixes. |
 | `ent` | `entry.py` | 160 (a front from the streams) | `seam`'s collapse without a fold or post: the input `y` with the incoming pre mix, its partial sums with the layer's mixes. |
 | `exa` | `entry.py` | 40 (a front from the streams) | `xa` on `ent`'s partials: the attention input as BF16 and group-32 E4M3, written through. |
@@ -204,7 +211,7 @@ FP32 rounding.
 Tests are in `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/`:
 
 | Test | Covers |
-|---|---|
+| --- | --- |
 | `test_deepseek_v41_seam_gfx950.py` | The seam across four ranks against the regular fold and mHC kernels. |
 | `test_deepseek_v41_route_gfx950.py` | The MoE input's encodings, the router and the top-k against the regular kernels. |
 | `test_deepseek_v41_shared_gfx950.py` | The shared expert against the regular MXFP8 GEMM and SiLU quantizer. |

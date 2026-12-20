@@ -207,6 +207,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
         });
     }
     std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> locations;
+    // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): pure boolean validation across distinct blocks
     for (const auto& [block, count] : counts) {
         if (!block->IsOwnedBy(*pool) || !pool->IsOccupied(block->Location()) || count.indexed > 1 ||
             count.observed != count.storage + count.indexed || !locations.insert(block->Location()).second) {

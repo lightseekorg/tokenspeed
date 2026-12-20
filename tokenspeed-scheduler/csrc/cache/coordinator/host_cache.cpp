@@ -33,9 +33,6 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/eviction_candidates.h"
-#include "cache/coordinator/eviction_plan.h"
-#include "cache/coordinator/flat_hash_map.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_placement_demand.h"
 #include "utils.h"
