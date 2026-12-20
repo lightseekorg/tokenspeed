@@ -31,7 +31,9 @@ requests of clean rounds (same batch as the round that drafted the tree, no
 prefill; not ranked flat across requests, unless there is only one), the
 actual accepted length at each width ``w <= W`` next to the policy's
 prediction (its ranked scores' prefix sums, which size the verify), and the
-rounds' host time.
+rounds' host time. W=0 rounds (the root alone) book their host time at
+width 1 (``bs<B> w1``), which ``offline_w build`` reads as the W=0 round
+cost.
 """
 
 from __future__ import annotations
@@ -132,9 +134,16 @@ class AcceptStats:
         tree's ranked scores, ``flat`` its flat flag. A flat round's scores
         rank the flattened batch, not each request's nodes: it is only
         counted, unless it has one request, whose flattened scores are its
-        own."""
+        own. A W=0 round (verify width 1, the root alone) has no curve, only
+        its time."""
         width = self._verify_width
-        if num_extends > 0 or width is None or self._tree_bs != bs or bs <= 0:
+        if (
+            num_extends > 0
+            or width is None
+            or self._tree_bs != bs
+            or bs <= 0
+            or width == 1
+        ):
             return
         if not self.cost_batch_size[bs]:
             return

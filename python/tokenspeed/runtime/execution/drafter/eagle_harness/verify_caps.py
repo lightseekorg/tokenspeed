@@ -90,6 +90,14 @@ class WTable:
     and a round whose mean cached length is ``L`` reads that row's entry
     ``L // step``, its last for longer contexts.
 
+    An entry of 0 is W=0: rounds of that batch size and context draft
+    nothing and verify each request's root alone (:meth:`w0`; ``[0]``: at
+    every context). The host decides W=0 before the round, from its batch's
+    mean prompt length (the drafter). Where a round drafts at a W=0 entry
+    (device-chained rounds, full-window-only verifies, or a batch the host
+    put in a drafting round), it reads the nearest lower row's entry there
+    (no cap below the first).
+
     ``window`` is the verify window it was built for (None: any).
 
     Its JSON (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``, ``w_table_h<W>.json``):
@@ -110,9 +118,10 @@ class WTable:
         if sizes != sorted(set(sizes)):
             raise ValueError(f"verify width table: batch sizes {sizes} unsorted")
         for bs, widths in self.rows:
-            if bs < 1 or not widths or min(widths) < 1:
+            if bs < 1 or not widths or min(widths) < 0:
                 raise ValueError(
-                    f"verify width table: batch {bs}: needs BS >= 1 and caps >= 1"
+                    f"verify width table: batch {bs}: needs BS >= 1 and caps >= 0"
+                    " (0: W=0)"
                 )
         if self.window is not None and self.window < 1:
             raise ValueError(f"verify width table: window {self.window} is not >= 1")
@@ -124,7 +133,7 @@ class WTable:
         Raises:
             ValueError: ``data`` is not ``{"step": S, "caps": {"BS": [W,
                 ...]}}`` (plus ``"window"`` and ``"meta"``) with integers
-                ``S, BS, W >= 1`` (and window).
+                ``S, BS >= 1`` (and window) and ``W >= 0``.
         """
         if not isinstance(data, dict) or set(data) - {"step", "caps", "window", "meta"}:
             raise ValueError(
@@ -152,8 +161,16 @@ class WTable:
             data["window"] = self.window
         return data
 
+    @property
+    def w0_from(self) -> int:
+        """The smallest batch size with a W=0 entry (0: none)."""
+        for bs, widths in self.rows:
+            if min(widths) == 0:
+                return bs
+        return 0
+
     def widths(self, bs: int) -> tuple[int, ...] | None:
-        """The caps per context bucket of ``bs`` requests (None: no cap)."""
+        """The row ``bs`` requests read, per context bucket (None: no cap)."""
         found = None
         for first_bs, widths in self.rows:
             if first_bs > bs:
@@ -161,13 +178,23 @@ class WTable:
             found = widths
         return found
 
-    def cap(self, bs: int, cached_len: int, verify_num: int) -> int:
-        """The verify width cap of ``bs`` requests at mean cached length
-        ``cached_len`` and verify window ``verify_num``."""
+    def _entry(self, widths: tuple[int, ...], cached_len: int) -> int:
+        return widths[min(cached_len // self.step, len(widths) - 1)]
+
+    def w0(self, bs: int, cached_len: int) -> bool:
+        """Whether rounds of ``bs`` requests at mean cached length
+        ``cached_len`` are W=0."""
         widths = self.widths(bs)
-        if widths is None:
-            return verify_num
-        return min(widths[min(cached_len // self.step, len(widths) - 1)], verify_num)
+        return widths is not None and self._entry(widths, cached_len) == 0
+
+    def cap(self, bs: int, cached_len: int, verify_num: int) -> int:
+        """The verify width cap of a drafting round of ``bs`` requests at mean
+        cached length ``cached_len`` and verify window ``verify_num``: a W=0
+        entry reads as the nearest lower row's there."""
+        for first_bs, widths in reversed(self.rows):
+            if first_bs <= bs and self._entry(widths, cached_len) > 0:
+                return min(self._entry(widths, cached_len), verify_num)
+        return verify_num
 
     def summary(self) -> str:
         """The rows, one ``BS:[W, ...]`` each."""
@@ -226,23 +253,36 @@ def run_dir_w_table(window: int) -> str:
 
 
 # (target model_type, hidden size, layers, verify window, GPU arch) -> verify
-# width table measured (offline_w build).
+# width table measured (offline_w build). Built with every served batch in a
+# CUDA graph (--max-cudagraph-capture-size 256): at the default of 80 the
+# batches above it run eagerly (or are not admitted), so their W=0 rows run
+# no W=0 round.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, built from cost data to 16k
     # tokens and the curves of a chat (60 rounds, c1-c256) and an 8k-prefix
     # (c32, c64) benchmark: width 8 from 24 requests at every context (below,
     # width 16 accepts 15-17% more tokens for 7-14% longer rounds; from 24,
-    # width 8 keeps 75-85% of them for 21-32% shorter rounds).
+    # width 8 keeps 75-85% of them for 21-32% shorter rounds). W=0 from 128
+    # requests below 1k tokens of context: the default build of these
+    # curves makes it W=0 from 96 below 3k, but a build from coding and math
+    # curves alone makes it this, which serves those 2-3.5% faster at 128
+    # requests (the chat benchmarks within 1.5%); W=0 loses 22-26% at 15k.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
-        {"step": 1024, "caps": {"24": [8]}}
+        {"step": 1024, "caps": {"24": [8], "128": [0, 8]}}
     ),
     # The same with H32, the same benchmarks: width 32 below 5 requests
     # (2-17% more tokens per round time than width 16), 16 from 5 and 8
     # from 16 at every context (from 16, width 8 keeps 83-99% of width 16's
     # tokens for 21-52% shorter rounds); offline_w's buckets
     # below 12 requests, few rounds each, smoothed to the majority width.
+    # W=0 from 192 requests below 8k tokens of context (+42% at none, +8%
+    # at 7k; the cost data ends at 8k there); at 96 and 128 it loses (1-31%).
     ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
-        {"step": 1024, "caps": {"5": [16], "16": [8]}, "window": 32}
+        {
+            "step": 1024,
+            "caps": {"5": [16], "16": [8], "192": [0, 0, 0, 0, 0, 0, 0, 0, 8]},
+            "window": 32,
+        }
     ),
 }
 

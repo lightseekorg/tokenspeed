@@ -180,6 +180,19 @@ the largest `BS` not above it (no cap below the first row) and the entry of
 its mean cached length `// step` (the last one for longer contexts). The
 table is built offline; there is no online tuning.
 
+An entry of 0 is W=0: rounds of that batch size and context draft nothing
+and each request verifies its root alone on a one-row graph (plain decode,
+one token per request), and the draft step of that forward writes only the
+draft's K/V (`[0]`: W=0 at every context). For example,
+`{"24": [8], "96": [0, 0, 0, 8]}` is width 8 from 24 requests, and W=0 from
+96 below 3072 tokens of prompt. The host decides W=0 per round from the
+batch size and the batch's mean prompt length, which it has before the
+round; the generated tokens' count is on the GPU, so the prompt length is a
+lower bound of the context. Large
+batches of short contexts gain from it when the target's verify, not
+acceptance, bounds the throughput; the root verify's attention grows with
+the context, so at long contexts drafting wins again.
+
 Build it before serving, once per (target, draft, GPU, draft shape), into the
 run directory that serving reads (`--speculative-data-path RUN`):
 
@@ -221,19 +234,42 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --speculative-data-path RUN --sampling-backend triton > acc_c64.log 2>&1
    ```
 
+   For W=0, also log W=0 rounds' time: the same runs with every round W=0
+   (`TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}'`),
+   at the concurrencies where W=0 may win (`acc_w0_c128.log`, ...). Without
+   these logs no entry is W=0.
+
 3. Build the table into `RUN/w_table_h16.json` (`h<W>` is the verify window,
    `--speculative-num-draft-tokens`). It scores each width by the
    accepted tokens per round millisecond and prints the table: the
    acceptance curves and the round times come from the logs, and
    measure_run's costs only add the verify cost differences between widths
-   and contexts. Batch sizes the cost data records as verifying the full
-   window cap nothing (in cost data from before the record: those past 80,
-   which its engine ran eagerly):
+   and contexts (W=0 accepts the root alone in its logged round time). Each
+   context bucket is W=0 from the smallest batch size from which W=0 wins
+   it in every row whose cost data times a root verify. Batch sizes the cost
+   data records as verifying the full window cap nothing and are never W=0
+   (in cost data from before the record: those past 80, which its engine ran
+   eagerly):
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
        build --run-dir RUN --accept-log acc_*.log
    ```
+
+   `--max-context` limits the table's contexts to those up to it (default:
+   as far as the cost data measured). The shipped Qwen3.8-27B H16 table
+   is W=0 from 128 requests below 1k tokens of context, as a build from
+   coding and math curves makes it (a build from chat curves makes it W=0
+   from 96 below 3k; the narrower region serves coding and math 2-3.5%
+   faster at 128 requests and chat within 1.5%). In the chat build W=0
+   loses 22-26% at 15k.
+   The H32 table is W=0 from 192 requests below 8k tokens of context
+   (192 and 256 requests measured to 8k; at 96 and 128 W=0 loses there).
+   Both were built with batches up to 256 in CUDA graphs: their W=0 rows
+   need a `--max-cudagraph-capture-size` of at least 128 (H16) or 192
+   (H32): at the default 80 those batches run eagerly (or, at the default
+   `--max-num-seqs` of 80, are not admitted), and the server captures no
+   W=0 graphs (it logs so).
 
 Serving then reads, the first that applies:
 
@@ -244,8 +280,13 @@ Serving then reads, the first that applies:
   `RUN/w_table.json` (a table from before per-window files);
 - the table shipped for the (target, verify window, GPU) in
   `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`; Qwen3.8-27B +
-  EAGLE-4 on MI355X: `{"step": 1024, "caps": {"24": [8]}}` at window 16,
-  `{"step": 1024, "caps": {"5": [16], "16": [8]}}` at window 32);
+  EAGLE-4 on MI355X, at window 16 and 32:
+
+  ```json
+  {"step": 1024, "caps": {"24": [8], "128": [0, 8]}}
+  {"step": 1024, "caps": {"5": [16], "16": [8], "192": [0, 0, 0, 0, 0, 0, 0, 0, 8]}}
+  ```
+
 - `RUN/w_table_h<W'>.json` of another window `W'` (the nearest wider one,
   else the widest narrower one);
 - none: tree rounds verify uncapped, and the server warns that the run
@@ -279,7 +320,9 @@ Chains, platforms whose rounds chain on the device (CUDA) and servers
 without decode graphs (`--enforce-eager`) always verify the full window, and
 no table caps their trees. Attention DP and vocabulary-sharded or DP-sampled logits
 verify the full window too, but an explicit
-`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees.
+`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees. Where rounds
+draft at a W=0 entry (all of those, and sampled trees) it reads as the
+nearest lower row's entry there.
 
 ## Draft-prob rejection sampling
 

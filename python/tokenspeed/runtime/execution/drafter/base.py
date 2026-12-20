@@ -134,6 +134,13 @@ class BaseDrafter:
     # One verify and one draft projection per graph, with separate logits processors.
     supports_block_vocab_projection = False
 
+    @property
+    def root_verify_decodes(self) -> bool:
+        """Whether the target decodes a one-row verify's linear-attention
+        state in place, its root always accepted (EAGLE-Harness W=0
+        rounds)."""
+        return False
+
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
     supports_sparse_draft_q = False

@@ -268,6 +268,23 @@ class CachePoolBinding:
         for backend in self.child_backends():
             backend.set_verify_query_width(rows_per_request)
 
+    def root_verify_decode_supported(self) -> bool:
+        """Whether a one-row tree verify (each request verifies its root
+        alone: an EAGLE-Harness W=0 round) is exact on every node: a paged
+        leaf must decode the root over the committed prefix alone, not the
+        window keys past it (``PagedAttentionBackend._tree_root_seq_lens``)."""
+        return all(
+            backend.root_verify_decode_supported() for backend in self.child_backends()
+        )
+
+    def set_root_verify_decode(self, enabled: bool) -> None:
+        """Whether a one-row tree verify (each request verifies its root
+        alone: an EAGLE-Harness W=0 round) decodes like a plain decode step:
+        state backends then update their recurrent state in place and commit
+        nothing after acceptance (the root is always accepted)."""
+        for backend in self.child_backends():
+            backend.set_root_verify_decode(enabled)
+
     def materialize_recurrent_state(self, slots: torch.Tensor | None) -> None:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():

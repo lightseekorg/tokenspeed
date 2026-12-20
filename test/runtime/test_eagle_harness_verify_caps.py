@@ -83,7 +83,7 @@ def test_w_table_parses_inline_and_file(tmp_path) -> None:
         '{"step": 64, "caps": {"0": [8]}}',
         '{"step": 64, "caps": {"x": [8]}}',
         '{"step": 64, "caps": {"1": []}}',
-        '{"step": 64, "caps": {"1": [0]}}',
+        '{"step": 64, "caps": {"1": [-1]}}',
         '{"step": 64, "caps": {"1": [true]}}',
         '{"step": 64, "caps": {"1": 8}}',
         '{"step": 64, "caps": {"1": [8]}, "stpe": 1}',  # an unknown key
@@ -123,10 +123,39 @@ def test_w_table_caps_per_context_bucket() -> None:
     assert w_table_caps(table, 2, 8)[2] == [4, 8, 8]
 
 
+def test_w_table_w0_entries_per_batch_size_and_context() -> None:
+    # A bs-only W=0 row (``[0]``: W=0 at every context) still loads.
+    old = parse_w_table('{"step": 1024, "caps": {"4": [16, 8], "96": [0], "128": [0]}}')
+    assert old.w0_from == 96 and parse_w_table(_TABLE).w0_from == 0
+    assert old.w0(96, 0) and old.w0(500, 100_000) and not old.w0(95, 0)
+    assert parse_w_table('{"step": 64, "caps": {"1": [0, 0]}}').w0_from == 1
+    # W=0 at short contexts alone: W=8 from 3072 tokens.
+    table = parse_w_table('{"step": 1024, "caps": {"24": [8], "96": [0, 0, 0, 8]}}')
+    assert table.w0_from == 96
+    assert table.w0(96, 0) and table.w0(256, 3071)
+    assert not table.w0(256, 3072) and not table.w0(256, 100_000)
+    assert not table.w0(95, 0) and not table.w0(8, 0)
+    assert table.cap(256, 3072, 16) == table.cap(96, 50_000, 16) == 8
+    # A drafting round at a W=0 entry reads the nearest lower row's there
+    # (no cap below the first).
+    assert table.cap(200, 0, 16) == 8 and old.cap(200, 5000, 16) == 8
+    assert parse_w_table('{"step": 64, "caps": {"8": [0]}}').cap(8, 0, 16) == 16
+    mixed = parse_w_table('{"step": 1024, "caps": {"4": [0, 16], "8": [8, 0]}}')
+    assert mixed.w0_from == 4 and mixed.w0(4, 0) and not mixed.w0(8, 0)
+    assert mixed.cap(4, 0, 16) == 16 and mixed.cap(8, 5000, 32) == 16
+    caps = w_table_caps(old, 100, 16)
+    assert caps[3] == [16, 16] and caps[4] == caps[100] == [16, 8]
+
+
 def test_measured_target_runs_its_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
     assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 256)] == [16, 16, 16, 8, 8]
     assert table.cap(24, 64 * 1024, 16) == 8
+    # W=0 from 128 requests below 1024 tokens of context.
+    assert table.w0_from == 128
+    assert table.w0(128, 1023) and table.w0(256, 0)
+    assert not table.w0(128, 1024) and not table.w0(127, 0) and not table.w0(96, 0)
+    assert table.cap(128, 1024, 16) == table.cap(96, 0, 16) == 8
     assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
 
@@ -135,6 +164,11 @@ def test_measured_h32_table() -> None:
     caps = [table.cap(bs, 0, 32) for bs in (1, 4, 5, 15, 16, 256)]
     assert caps == [32, 32, 16, 16, 8, 8]
     assert table.window == 32
+    # W=0 from 192 requests below 8192 tokens of context.
+    assert table.w0_from == 192
+    assert table.w0(192, 8191) and table.w0(256, 0)
+    assert not table.w0(192, 8192) and not table.w0(191, 0) and not table.w0(128, 0)
+    assert table.cap(192, 8192, 32) == 8
     assert resolve_verify_caps(QWEN, 32, "gfx950") == VerifyCaps(table, "measured")
 
 

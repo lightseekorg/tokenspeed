@@ -484,7 +484,11 @@ class Eagle(HiddenStateDrafter):
         bs: int,
         draft_input: EagleDraftInput,
         narrowing: AcceptedPrefixPublisher,
-    ) -> tuple[LogitsProcessorOutput, DsaTopKState]:
+        *,
+        kv_only: bool,
+    ) -> tuple[LogitsProcessorOutput | None, DsaTopKState]:
+        """Draft step 0 over the verified rows; ``kv_only`` writes their
+        draft K/V alone and returns no logits."""
 
         buffers = self.input_buffers
         forward_mode = draft_input.forward_mode
@@ -515,6 +519,7 @@ class Eagle(HiddenStateDrafter):
             all_decode_or_idle=draft_input.all_decode_or_idle,
             draft_narrowing=narrowing,
             query_shard=draft_input.query_shard,
+            draft_kv_only=kv_only,
         )
         # The step-0 rows: the whole span, or the target's shard of it.
         rows = (
@@ -862,7 +867,9 @@ class Eagle(HiddenStateDrafter):
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
 
         # Step 0: the logits processor prunes its outputs to one row per request.
-        logits_output, dsa_topk = self._run_first_step(bs, draft_input, narrowing)
+        logits_output, dsa_topk = self._run_first_step(
+            bs, draft_input, narrowing, kv_only=False
+        )
 
         if self.tree_lanes is None:
             draft_ids = self.sample_draft_step(logits_output, step=0)

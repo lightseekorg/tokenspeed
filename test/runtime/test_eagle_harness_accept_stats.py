@@ -205,3 +205,16 @@ def test_curve_reaches_a_window_of_32():
         "1q [1:1.000/1.000 2:1.000/1.000 4:2.000/1.000 8:2.000/1.000 "
         "16:2.000/1.000 32:3.000/1.000]"
     ), text
+
+
+def test_w0_rounds_book_time_at_width_1_and_no_curve():
+    stats = _stats()
+    flat = torch.zeros(1, dtype=torch.int32)
+    stats.open_round(2, extends=False)
+    # A W=0 round's tree (the root alone) is verified on the one-row graph.
+    stats.verify_width(1)
+    stats.path[:2] = torch.tensor([[0] + [-1] * 7, [8] + [-1] * 7], dtype=torch.int32)
+    stats.accepted(2, 0, torch.ones(8), flat)
+    stats.open_round(2, extends=False)
+    text = stats.summary()
+    assert text.startswith("bs2 w1 1r ") and text.endswith("ms")

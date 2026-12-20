@@ -27,6 +27,7 @@ path from the original implementation.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import replace
 
 import torch
 from torch import nn
@@ -37,6 +38,7 @@ from tokenspeed.runtime.execution.context import (
     ForwardContext,
     report_collective_sizing,
 )
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.attention.configs.base import resolve_cache_layer_types
 from tokenspeed.runtime.layers.common import concat
@@ -106,6 +108,14 @@ class LlamaAttention(BaseLlamaAttention):
         v: torch.Tensor,
         ctx: ForwardContext,
     ) -> torch.Tensor:
+        if ctx.draft_kv_only:
+            # Write the K/V rows a later round's draft attends; attend nothing.
+            if ctx.draft_narrowing is not None:
+                ctx.draft_narrowing.publish_accepted_prefix()
+                if ctx.attn_backend.supports_narrowed_draft_decode(ctx.forward_mode):
+                    ctx = replace(ctx, forward_mode=ForwardMode.DECODE)
+            self.attn.prologue(q, k, v, positions, ctx)
+            return None
         # Only the active draft first step narrows; later steps delegate to base.
         if ctx.draft_narrowing is None:
             return super()._attn(positions, q, k, v, ctx)
@@ -317,6 +327,8 @@ class Eagle3DecoderLayer(BaseDecoderLayer):
             hidden_states=hidden_states,
             ctx=ctx,
         )
+        if hidden_states is None:
+            return None, None
         residual = self._maybe_narrow_residual(residual, ctx)
 
         # Fused post-attn allreduce + norm (uses attn tp group)
@@ -396,6 +408,8 @@ class Eagle3DecoderLayer(BaseDecoderLayer):
             hidden_states=hidden_states,
             ctx=ctx,
         )
+        if hidden_states is None:
+            return None, None
         residual = self._maybe_narrow_residual(residual, ctx)
         hidden_states, residual = self.comm_manager.post_attn_comm(
             hidden_states, residual, ctx
@@ -551,6 +565,8 @@ class Eagle3LlamaModel(BaseTransformerModel):
             self.norm,
             fuse_embed_reduce=fuse_embed_reduce,
         )
+        if hidden_states is None:
+            return None, None
 
         # Decide on pre-slice token count so this matches the path midlayer
         # actually took; under draft reduce, hidden_states.shape[0] shrinks.
@@ -640,6 +656,10 @@ class LlamaForCausalLMEagle3(BaseCausalLM):
         **kwargs,
     ) -> torch.Tensor:
         with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
+            if ctx.draft_kv_only:
+                model_kwargs = self.prepare_model_kwargs(ctx, input_ids, kwargs)
+                self.model(input_ids, positions, ctx, **model_kwargs)
+                return None
             return super().forward(ctx, input_ids, positions, **kwargs)
 
     def prepare_model_kwargs(

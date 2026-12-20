@@ -256,6 +256,79 @@ def test_build_costs_a_full_window_batchs_verifies_at_the_full_window() -> None:
     assert table.rows == ((16, (32, 32)),)
 
 
+def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
+    # Root verify (width 1) 5 ms, 1 ms dearer in the second interval.
+    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
+    data = {bs: _cost(costs) for bs in (8, 64, 96, 128)}
+    al = {1: 1.0, 8: 3.0, 16: 3.1}
+
+    def logs(bs: int, w0_ms: float | None) -> dict:
+        e = {8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al}}
+        if w0_ms is not None:
+            # W=0 rounds: time at width 1, no curve.
+            e[1] = {"rounds": 100, "ms": w0_ms, "requests": 0, "al": {}}
+        return e
+
+    # Buckets 0, 1 read interval 0, buckets 2-4 interval 1. Width 8 wins
+    # the drafting widths: 3.0 / 30 ms (31 ms in interval 1), so W=0 wins
+    # below 10 ms (below 31 / 3 ms with its root verify 1 ms dearer).
+    accept = {
+        8: logs(8, 9.5),
+        64: logs(64, 8.5),
+        96: logs(96, 9.4),
+        128: logs(128, 8.0),
+    }
+    kw = {"verify_num": 16, "max_context": 4096, "full_window": ()}
+    table, report = build_w_table(data, accept, **kw)
+    # Every row wins interval 0: buckets 0 and 1 are W=0 from 8. bs8 loses
+    # interval 1 (10.5 ms), bs64 wins it, but bs96 does not (10.4 ms):
+    # buckets 2-4 are W=0 from 128.
+    short = (0, 0, 8, 8, 8)
+    assert table.rows == ((8, short), (64, short), (96, short), (128, (0,) * 5))
+    assert table.w0_from == 8 and table.w0(96, 2047) and not table.w0(96, 2048)
+    assert report[128][2][0] == (1.0, 9.0, round(1000 * 128 / 9.0, 1))
+    accept[96] = logs(96, 8.9)
+    table, _ = build_w_table(data, accept, **kw)
+    assert compact_w_table(table, 16) == WTable(
+        step=1024, rows=((8, (0, 0, 8)), (64, (0,)))
+    )
+    # Without W=0 logs (or too few rounds) no entry is W=0.
+    accept[128][1]["rounds"] = 5
+    assert build_w_table(data, accept, **kw)[0].w0_from == 0
+    for bs in accept:
+        accept[bs].pop(1, None)
+    assert build_w_table(data, accept, **kw)[0].w0_from == 0
+
+
+def test_build_leaves_eager_rows_out_of_w0() -> None:
+    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
+    data = {bs: _cost(costs) for bs in (64, 128, 256)}
+    al = {1: 1.0, 8: 3.0, 16: 3.1}
+    accept = {
+        bs: {8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al}}
+        for bs in data
+    }
+    # bs64 and bs128 win W=0 everywhere (8.5, 8 ms); bs256 logged no W=0
+    # round, so as a graphed row it loses W=0 and no row is W=0. Run eagerly
+    # (full_window: past the server's CUDA graph sizes), no round of it is
+    # W=0 and the row keeps the full window.
+    for bs, ms in ((64, 8.5), (128, 8.0)):
+        accept[bs][1] = {"rounds": 100, "ms": ms, "requests": 0, "al": {}}
+    kw = {"verify_num": 16, "max_context": 4096}
+    table, _ = build_w_table(data, accept, full_window=(), **kw)
+    assert table.w0_from == 0
+    table, _ = build_w_table(data, accept, full_window={256}, **kw)
+    assert table.rows == ((64, (0,) * 5), (128, (0,) * 5), (256, (16,) * 5))
+
+
+def test_parse_accept_logs_reads_w0_rounds(tmp_path) -> None:
+    log = tmp_path / "w0.log"
+    log.write_text("x EAGLE-Harness accept curves: bs96 w1 300r 25.00ms\n")
+    assert parse_accept_logs([str(log)]) == {
+        96: {1: {"rounds": 300, "ms": 25.0, "requests": 0, "al": {}}}
+    }
+
+
 def test_build_needs_a_well_measured_curve() -> None:
     data = {4: _cost([{1: 10.0, 8: 11.0}])}
     accept = {4: {8: {"rounds": 5, "ms": 20.0, "requests": 20, "al": _AL}}}
