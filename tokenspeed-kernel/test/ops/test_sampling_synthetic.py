@@ -280,3 +280,23 @@ def test_synthetic_target_draw_dense_contiguous_law_and_no_recompile():
                 frontiers,
             )
             torch.testing.assert_close(out, sampled[:batch], rtol=0, atol=0)
+
+
+def test_synthetic_target_draw_skips_zero_tiles_and_preserves_law():
+    """All-zero 1024-column tiles write -inf sentinels and never win reduction."""
+    rows, width, vocab = 16000, 4, 3077
+    probs = torch.zeros(rows, width, vocab, device="cuda", dtype=torch.float32)
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
+    row = torch.arange(rows, device="cuda")
+    # Support sits entirely inside tile 0 ([0, 1024)), leaving tiles 1..3 all zero.
+    support = torch.tensor([17, 513, 1020], device="cuda")
+    target_w = torch.tensor([0.2, 0.3, 0.5], device="cuda")
+    probs[row[:, None], (lengths.long() - 1)[:, None], support] = target_w
+    slots = row.flip(0)
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 42)
+    frontiers = torch.full((rows,), 4096, device="cuda", dtype=torch.int32)
+
+    sampled = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    assert torch.isin(sampled, support).all().item()
+    counts = torch.bincount(sampled, minlength=vocab).float() / rows
+    torch.testing.assert_close(counts[support], target_w, atol=0.015, rtol=0.0)
