@@ -358,6 +358,8 @@ def test_make_config_requires_and_maps_the_host_write_policy():
         storage_config=None,
         num_disk_pages=0,
         disk_config=None,
+        host_store_hold_max_plans=None,
+        host_store_hold_max_blocks=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         max_consecutive_prefill_rounds=0,
@@ -1292,6 +1294,113 @@ def test_an_unknown_host_write_policy_is_refused():
         ServerArgs(model="x", max_num_seqs=8, kvstore_write_policy="write_around")
 
 
+_HOLD = ["--kvstore-store-hold-max-plans", "32", "--kvstore-store-hold-max-blocks"]
+_HOLD_OFF = [
+    "--kvstore-store-hold-max-plans",
+    "0",
+    "--kvstore-store-hold-max-blocks",
+    "0",
+]
+
+
+@pytest.mark.parametrize(
+    "flags, caps",
+    [
+        ([], (0, 0)),
+        ([*_HOLD, "2048"], (32, 2048)),
+        (["--disaggregation-mode", "prefill"], (0, 0)),
+        (["--disaggregation-mode", "decode"], (None, None)),
+        (["--kvstore-write-policy", "write_back"], (None, None)),
+        (["--disable-kvstore"], (None, None)),
+        (["--disaggregation-mode", "decode", *_HOLD_OFF], (None, None)),
+    ],
+    ids=["default", "fused", "prefill", "decode", "write_back", "no_host", "decode_0"],
+)
+def test_the_host_store_hold_follows_its_flags(flags, caps):
+    # Write-through streaming to the local Host L2 states the hold, 0 and 0
+    # (no hold) when the flags are not given. Elsewhere the caps stay unset,
+    # even when given as 0 and 0: SchedulerConfig.Validate accepts unset or
+    # 0 and 0 there and refuses positive caps.
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert (cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks) == caps
+
+
+@pytest.mark.parametrize(
+    "flags, message",
+    [
+        (
+            ["--disaggregation-mode", "decode", *_HOLD, "2048"],
+            "apply only to --kvstore-write-policy write_through",
+        ),
+        (
+            ["--kvstore-write-policy", "write_back", *_HOLD, "2048"],
+            "apply only to --kvstore-write-policy write_through",
+        ),
+        (
+            ["--disaggregation-mode", "prefill", *_HOLD, "2048"],
+            "on a fused server",
+        ),
+        (["--disable-kvstore", *_HOLD, "2048"], "apply only to"),
+        (["--kvstore-store-hold-max-plans", "32"], "must be given together"),
+        ([*_HOLD, "0"], r"both be 0 \(no hold\) or both positive"),
+        ([*_HOLD, "-1"], "must not be negative"),
+        (
+            [
+                "--kvstore-store-hold-max-plans",
+                "-1",
+                "--kvstore-store-hold-max-blocks",
+                "0",
+            ],
+            "must not be negative",
+        ),
+        (
+            ["--disaggregation-mode", "decode", *_HOLD, "0"],
+            r"both be 0 \(no hold\) or both positive",
+        ),
+    ],
+    ids=[
+        "decode",
+        "write_back",
+        "prefill",
+        "no_host",
+        "plans_alone",
+        "one_zero",
+        "negative",
+        "negative_plans_zero_blocks",
+        "decode_one_zero",
+    ],
+)
+def test_the_host_store_hold_is_refused_where_it_cannot_apply(flags, message):
+    with pytest.raises(ValueError, match=message):
+        prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+
+
+class _ConfigWithoutHold:
+    """Stands in for an older engine wheel's SchedulerConfig, which has no
+    hold fields and, like a nanobind class, refuses new attributes."""
+
+    __slots__ = ()
+
+
+@pytest.mark.parametrize("caps", [(None, None), (0, 0)], ids=["unset", "off"])
+def test_a_binding_without_the_hold_runs_without_one(caps):
+    # A default write-through server passes 0 and 0; an older engine holds
+    # nothing, so it starts without setting fields it does not have.
+    scheduler_utils.set_store_hold_caps(
+        _ConfigWithoutHold(), *caps, binding_holds=False
+    )
+
+
+def test_a_binding_without_the_hold_refuses_positive_caps():
+    with pytest.raises(ValueError, match="has no Host store hold"):
+        scheduler_utils.set_store_hold_caps(
+            _ConfigWithoutHold(), 32, 2048, binding_holds=False
+        )
+
+
 def test_a_decode_server_takes_the_in_forward_state_checkpoint_flag_as_a_no_op():
     # A decode server computes no prompt, so a PD launcher may pass the flag
     # to both roles while disabling prefix caching only on decode; neither
@@ -1417,6 +1526,8 @@ def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
         num_disk_pages=0,
         disk_config=None,
         host_write_policy="write_through",
+        host_store_hold_max_plans=None,
+        host_store_hold_max_blocks=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         max_consecutive_prefill_rounds=0,
