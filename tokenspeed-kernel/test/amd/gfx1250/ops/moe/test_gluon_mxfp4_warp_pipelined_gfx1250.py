@@ -499,6 +499,8 @@ def test_decode_exact_activation_matches_a8w4_bits_gfx1250(case: Case) -> None:
     "case",
     [
         Case(12, 16, 3584, 384, 16, "situ", False, False),
+        # Enough routed tiles for multiple trips through the persistent loop.
+        Case(96, 896, 3584, 384, 16, "situ", False, False),
         Case(8, 896, 3584, 384, 16, "situ", False, False),
         Case(6, 32, 2048, 768, 8, "situ", True, True),
     ],
@@ -535,7 +537,11 @@ def test_decode_kplane_gate_up_matches_nmajor_bits_gfx1250(
             y_global_scale=w2.act_scale,
             activation=_activation(case),
             out_dtype=torch.float8_e4m3fn,
-            tiles=warp_pipelined.DECODE_TILES,
+            tiles=(
+                replace(warp_pipelined.DECODE_TILES, xcd_swizzle=8)
+                if case.tokens > 16
+                else warp_pipelined.DECODE_TILES
+            ),
             exact_activation=exact,
         )
 
@@ -558,14 +564,15 @@ def test_decode_kplane_gate_up_matches_nmajor_bits_gfx1250(
         )
 
     pairs = [(routed(w13), routed(planes))]
-    for block_k in (256, 512):
-        pairs.append((route_free(w13, block_k), route_free(planes, block_k)))
-    if case.tokens == 8:
-        # The four-buffer K-plane kernel reads every token even when a
-        # token skipped the expert. Compare to the masked N-major gather.
-        pairs.append((route_free(w13, 256), route_free(planes, 256, 4)))
-    if case.tokens > 8:
-        pairs.append((route_free(w13, 256), route_free(planes, 256, 2, True)))
+    if case.tokens <= 16:
+        for block_k in (256, 512):
+            pairs.append((route_free(w13, block_k), route_free(planes, block_k)))
+        if case.tokens == 8:
+            # The four-buffer K-plane kernel reads every token even when a
+            # token skipped the expert. Compare to the masked N-major gather.
+            pairs.append((route_free(w13, 256), route_free(planes, 256, 4)))
+        if case.tokens > 8:
+            pairs.append((route_free(w13, 256), route_free(planes, 256, 2, True)))
     torch.cuda.synchronize()
     for nmajor, kplane in pairs:
         assert torch.count_nonzero(nmajor.view(torch.uint8)).item() > 0

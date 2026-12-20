@@ -614,6 +614,19 @@ def _load_dst_rows(
     return gl.load(WriteBackIndx + start_m + off_m + rows, mask=in_bounds, other=-1)
 
 
+@gluon.jit
+def _compute_decode_tile(pgm, sched, K, off_k_x, B, stride_b_e, expt_id, pid_n, N):
+    loop_k = K - off_k_x
+    acc = _k_loop_steady(pgm, loop_k, sched)
+    bias = load_bias(pgm.cfg, B, stride_b_e, expt_id, pid_n, N, 0, pgm.cfg.BLOCK_N)
+    # The warp-pipeline pass would merge drain stages placed directly
+    # in the tile loop into one pipelined body; a one-trip loop with a
+    # runtime bound keeps them a flat drain.
+    for _ in range(gl.minimum(gl.cdiv(loop_k, pgm.cfg.BLOCK_K), 1)):
+        acc = _k_loop_tail(pgm, loop_k, acc, sched)
+    return acc, bias
+
+
 # Token and routed-row counts, and the routing buffers whose alignment follows
 # them, vary per batch; specializing on them would recompile while serving.
 _PER_BATCH_ARGS = [
@@ -833,20 +846,24 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
                 BLOCK_M,
                 COPY_ROW_LAYOUT,
             )
+        # On the K-plane SiTU gate, overlap the next expert's routing
+        # metadata reads with this tile's K loop. The descriptors do not
+        # touch the ring, which stays live until the tail completes.
+        EARLY_SETUP: gl.constexpr = (
+            USE_GATHER
+            and EXACT_ACTIVATION
+            and DO_SITU
+            and N_EXPTS_TOT == 896
+            and W_KPLANE_ROWS == 768
+            and BLOCK_K == 512
+            and not WARP_PIPELINE
+        )
         for tile in range(pid, total_tiles, nprog):
-            loop_k = K - off_k_x
-            acc = _k_loop_steady(pgm, loop_k, sched)
-            bias = load_bias(cfg, B, stride_b_e, expt_id, pid_n, N, 0, BLOCK_N)
-            # The warp-pipeline pass would merge drain stages placed directly
-            # in the tile loop into one pipelined body; a one-trip loop with a
-            # runtime bound keeps them a flat drain.
-            for _ in range(gl.minimum(gl.cdiv(loop_k, BLOCK_K), 1)):
-                acc = _k_loop_tail(pgm, loop_k, acc, sched)
+            if not EARLY_SETUP:
+                acc, bias = _compute_decode_tile(
+                    pgm, sched, K, off_k_x, B, stride_b_e, expt_id, pid_n, N
+                )
 
-            # Issue the next tile's leading K tiles into the drained ring so
-            # their latency hides under this tile's epilogue. Predicated
-            # rather than branched: TDM ops under scf.if make the wait-count
-            # analysis walk every path combination across the tile loop.
             next_tile = tile + nprog
             (
                 n_expt_id,
@@ -890,6 +907,15 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
                 address_index_type,
                 W_KPLANE_ROWS,
             )
+            if EARLY_SETUP:
+                acc, bias = _compute_decode_tile(
+                    pgm, sched, K, off_k_x, B, stride_b_e, expt_id, pid_n, N
+                )
+
+            # Issue the next tile's leading K tiles into the drained ring so
+            # their latency hides under this tile's epilogue. Predicated
+            # rather than branched: TDM ops under scf.if make the wait-count
+            # analysis walk every path combination across the tile loop.
             next_pgm = RingProgram(
                 cfg,
                 x_buffer,
