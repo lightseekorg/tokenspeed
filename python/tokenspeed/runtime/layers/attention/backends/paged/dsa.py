@@ -1508,7 +1508,8 @@ class DSABackend(PagedAttentionBackend):
         # The dense delegate describes the whole extend span (its page table
         # and lengths serve the indexer's workspace slots); the shard is this
         # leaf's: it attends local rows against gathered history below.
-        self._dense_backend.init_forward_metadata(
+        # Sparse attention never replays prefix chunks, so no prefix loops.
+        self._dense_backend.init_forward_metadata_without_prefix_loops(
             bs,
             num_extends,
             seq_lens,
@@ -1521,7 +1522,6 @@ class DSABackend(PagedAttentionBackend):
             extend_with_prefix=extend_with_prefix,
             query_shard=None,
             page_table_cpu=None,
-            **kwargs,
         )
         self.query_shard_metadata = None
         if query_shard is not None and query_shard.size > 1:

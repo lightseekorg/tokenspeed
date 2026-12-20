@@ -1119,7 +1119,7 @@ def nvidia_rsag_all_gather_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
     # Each CTA owns the same stripe on every rank, including across graph replays.
-    counter = mailbox + 3 * slot_vecs * 2 + pid
+    counter = mailbox + 3 * tl.cast(slot_vecs, tl.int64) * 2 + pid
     slot = tl.load(counter)
     chunk = tl.full((), 0, tl.int64)
     while chunk < total_vecs:
@@ -1164,7 +1164,7 @@ def nvidia_rsag_all_gather_kernel(
                 )
             sync_threads()
 
-        block = pid * BLOCK_SIZE
+        block = tl.cast(pid, tl.int64) * BLOCK_SIZE
         while block < size:
             i = block + tid
             mask = i < size
@@ -1208,7 +1208,10 @@ def nvidia_create_rsag_state(
     # so we don't accidentally re-enable autograd just to escape inference.
     elements = max_tokens * hidden_size
     rs_elements = (elements + 7) // 8 * 8
-    slot_vecs = min(rs_elements // 8, _AG_SLOT_BYTES // 16)
+    # An eighth of the workspace, at least 2 MiB: a gather takes at most 8 barrier rounds.
+    slot_vecs = min(
+        rs_elements // 8, max(_AG_SLOT_BYTES // 16, triton.cdiv(rs_elements // 8, 8))
+    )
     control_words = _RSAG_TOKEN_ALL_GATHER_BLOCKS
     with torch.inference_mode(False), torch.no_grad():
         storage = symm_mem.empty(

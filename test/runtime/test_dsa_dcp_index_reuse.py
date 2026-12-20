@@ -496,7 +496,7 @@ def _kvp_leaf(rank, *, degree=4):
     backend._prefill_page_table = None
     backend._prefill_index_columns = None
     backend._dense_backend = SimpleNamespace(
-        init_forward_metadata=lambda *args, **kwargs: None,
+        init_forward_metadata_without_prefix_loops=lambda *args, **kwargs: None,
         chunked_prefill_metadata=None,
     )
     return backend

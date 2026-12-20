@@ -175,6 +175,7 @@ from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_context_length
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -1103,6 +1104,8 @@ class ModelExecutor:
         self.runtime_states.reset_states(
             slots, torch.zeros_like(slots, dtype=torch.int32)
         )
+        if self.drafter is not None:
+            self.drafter.on_slots_reset(None)
         # Reset execution slots after the last fill so capture dummy forwards
         # never read served slots.
         self.device_module.current_stream(self.device).wait_stream(
@@ -1249,11 +1252,13 @@ class ModelExecutor:
             else freeze_gc(self.config.enable_cudagraph_gc)
         ):
             if not self.forward_step.disable:
-                self.forward_step.capture(entries=entries, observer=observer)
+                with startup_phase("graph.capture.decode"):
+                    self.forward_step.capture(entries=entries, observer=observer)
             if not self.prefill_graph.disable:
-                self.prefill_graph.capture(
-                    self.forward_step, entries=entries, observer=observer
-                )
+                with startup_phase("graph.capture.prefill"):
+                    self.prefill_graph.capture(
+                        self.forward_step, entries=entries, observer=observer
+                    )
                 # Only a drafter that declared the ladder gets a window to fill.
                 if self.captures_drafter_prefill_graph:
                     self.drafter.capture_prefill_graph(
@@ -2395,6 +2400,7 @@ class ModelExecutor:
         else:
             with self.drafter.target_forward_context(ctx):
                 logits_output = self._run_target_forward(ctx)
+            logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not
@@ -3058,10 +3064,12 @@ class ModelExecutor:
         num_extends = forward_op.num_extends()
         if num_extends <= 0:
             return
+        slots = forward_op.request_pool_indices[:num_extends]
         rows = self._write_valid_cache_lengths(
-            forward_op.request_pool_indices[:num_extends],
-            forward_op.prefill_lengths[:num_extends],
+            slots, forward_op.prefill_lengths[:num_extends]
         )
+        if self.drafter is not None:
+            self.drafter.on_slots_reset(slots)
         self.attn_backend.reset_request_workspace(rows, stream=self.execution_stream)
 
     def _write_valid_cache_lengths(self, pool_indices, lengths) -> torch.Tensor:
@@ -3136,6 +3144,8 @@ class ModelExecutor:
                 ),
             )
         num_extends = forward_op.num_extends()
+        if num_extends > 0 and self.drafter is not None:
+            self.drafter.on_slots_reset(forward_op.request_pool_indices[:num_extends])
         packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
         if not packed_extend:
             self._reset_valid_cache_length(forward_op)

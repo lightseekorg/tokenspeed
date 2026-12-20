@@ -32,8 +32,7 @@ import numpy as np
 import torch
 from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache import zero_byte_ranges, zero_page_groups
-from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields, zero_page_fields
-from tokenspeed_kernel.ops.metadata import uses_packed_prefill_metadata
+from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields
 
 from tokenspeed.runtime.cache.host_allocation import (
     _RegisteredHostBuffer,
@@ -708,30 +707,19 @@ class CacheArena:
             for region_id, ranges in self.storage_plan.split_ranges(segments).items():
                 zero_byte_ranges(self.regions[region_id], ranges, device=self.device)
             return
-        # Ascend consumes one packed descriptor across groups on the clearing
+        # One packed descriptor clears every group in one launch on the clearing
         # stream. The field pointers belong to this arena for its lifetime.
-        if uses_packed_prefill_metadata(self.buffer.device):
-            zero_page_groups(
-                self.buffer,
-                [
-                    (
-                        ids,
-                        self._zero_field_tables[gid][1],
-                        self._zero_field_tables[gid][2],
-                    )
-                    for gid, ids in zip(groups, arrays, strict=True)
-                ],
-            )
-            return
-        pages, spans = self._upload_block_ids(arrays, columns=1)
-        for group_id, start, ids in zip(groups, spans, arrays, strict=True):
-            _, fields, max_field_bytes = self._zero_field_tables[group_id]
-            zero_page_fields(
-                self.buffer,
-                pages[start : start + ids.size],
-                fields,
-                max_field_bytes=max_field_bytes,
-            )
+        zero_page_groups(
+            self.buffer,
+            [
+                (
+                    ids,
+                    self._zero_field_tables[gid][1],
+                    self._zero_field_tables[gid][2],
+                )
+                for gid, ids in zip(groups, arrays, strict=True)
+            ],
+        )
 
     def copy_blocks(self, block_pairs_by_group: Mapping[str, np.ndarray]) -> None:
         """Copy local physical blocks whole onto other blocks of their group.

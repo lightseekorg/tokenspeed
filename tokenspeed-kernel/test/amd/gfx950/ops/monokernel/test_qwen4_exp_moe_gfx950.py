@@ -109,15 +109,18 @@ def _routing_kernel(scratch, step, experts_out, weights_out, PLAN: gl.constexpr)
     gl.store(weights_out + r * 16 + k, weights, mask=r < R)
 
 
+# A wave a row, the rows padded to a power of two: 1, 2, 4 (3 rows, one
+# masked) and 8 (5 rows, and all 8) between the geometries, and one row at
+# each.
 @pytest.mark.parametrize(
     "geo, rows",
     [
         pytest.param(qref.FLASH_NEXT, r, id=f"{qref.FLASH_NEXT.name}-{r}")
-        for r in (1, 2, 3, 4, 8)
+        for r in (1, 3, 8)
     ]
     + [
         pytest.param(qref.QWEN4_35B, r, id=f"{qref.QWEN4_35B.name}-{r}")
-        for r in (1, 2, 5, 8)
+        for r in (1, 2, 5)
     ],
 )
 def test_routing_picks_top_experts(geo, rows):

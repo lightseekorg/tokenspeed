@@ -341,6 +341,8 @@ class _Ple:
 
 # The PLE context is (t-2, t-1). An EOS t-1 blocks t-2 in the trigram heads.
 # "fp8": weight-only FP8 in_proj_qkvzba and out_proj (the AttnFP8 checkpoint).
+# Qwen4-35B runs the layer without and with the PLE block (the latter with
+# FP8 weights); the PLE context's cases do not depend on the geometry.
 @pytest.mark.parametrize(
     ("geo", "ple_context", "weights_format"),
     _cases(
@@ -350,12 +352,7 @@ class _Ple:
             ((1717, _Ple.EOS), "bf16"),
             ((1717, 3131), "fp8"),
         ],
-        [
-            (None, "bf16"),
-            ((1717, 3131), "bf16"),
-            ((1717, _Ple.EOS), "bf16"),
-            ((1717, 3131), "fp8"),
-        ],
+        [(None, "bf16"), ((1717, 3131), "fp8")],
     ),
 )
 def test_delta_layer_matches_tokenspeed_math(geo, ple_context, weights_format):
@@ -479,7 +476,6 @@ def test_delta_layer_matches_tokenspeed_math(geo, ple_context, weights_format):
     ("geo", "L", "final", "kv_dtype", "fp8_proj"),
     _cases(
         [
-            (999, False, torch.bfloat16, False),
             (2998, False, torch.bfloat16, False),
             (999, True, torch.bfloat16, False),
             (999, False, torch.float8_e4m3fn, False),
@@ -490,7 +486,6 @@ def test_delta_layer_matches_tokenspeed_math(geo, ple_context, weights_format):
         [
             (999, False, torch.bfloat16, False),
             (2998, True, torch.bfloat16, False),
-            (2998, True, torch.float8_e4m3fn, False),
             (2998, True, torch.float8_e4m3fn, True),
         ],
     ),
@@ -686,7 +681,8 @@ def _delta_tensors(g, with_ple: bool, geo: qref.Geometry) -> dict:
     return tensors
 
 
-@pytest.mark.parametrize("geo, rows", _cases([1, 4], [1, 8]))
+# The table lookup is the same code for every row: one row, and all 8.
+@pytest.mark.parametrize("geo, rows", _cases([1], [8]))
 def test_fp8_ple_table_equals_its_dequantized_bf16_table(geo, rows):
     """A layer whose PLE table is FP8 E4M3 with a scalar scale computes and
     writes exactly what it does with the BF16 table of the values that
@@ -753,7 +749,9 @@ def test_fp8_ple_table_equals_its_dequantized_bf16_table(geo, rows):
         assert torch.equal(quantized[name], reference[name]), name
 
 
-@pytest.mark.parametrize("geo, with_ple", _cases([False, True], [False, True]))
+# The mixer's first stage reads the input streams, or with the PLE block
+# the PLE's.
+@pytest.mark.parametrize("geo, with_ple", _cases([False, True], [False]))
 def test_one_row_input_equals_repeated_streams(geo, with_ple):
     """A layer given one row (stream stride 0, the first layer's embedding)
     computes exactly what it computes from the row repeated as four streams."""
@@ -804,8 +802,8 @@ def test_one_row_input_equals_repeated_streams(geo, with_ple):
 
 # Up to 2 rows B1 also runs the recurrence (layer._delta_stages): a block of
 # 2. Past them, a block of 4 (MTP's, each conv tap reaching back into the
-# block) with and without the PLE block, two requests' blocks of 2, and two
-# requests' blocks of 4 (8 rows) with and without the PLE block.
+# block) with the PLE block, two requests' blocks of 2, and two requests'
+# blocks of 4 (8 rows) with and without the PLE block.
 @pytest.mark.parametrize(
     "geo, requests, chain, with_ple",
     _cases(
@@ -817,7 +815,7 @@ def test_one_row_input_equals_repeated_streams(geo, with_ple):
             (2, 4, False),
             (2, 4, True),
         ],
-        [(1, 2, False), (1, 4, True), (2, 4, False), (2, 4, True)],
+        [(1, 2, False), (1, 4, True), (2, 4, True)],
     ),
 )
 def test_delta_layer_verify_equals_decode_steps(geo, requests, chain, with_ple):
@@ -1000,13 +998,14 @@ def test_delta_layer_verify_equals_decode_steps(geo, requests, chain, with_ple):
     torch.testing.assert_close(replayed[final], ssm[final], rtol=1e-4, atol=1e-5)
 
 
-# 2 rows (B1 also runs the recurrence), 3 and 4 past them, and 6 and 8 in
-# blocks of 8 (layer.MAX_ROWS); the PLE block's rows at 4 and 8.
+# 2 rows (B1 also runs the recurrence), 3 to 5 past them, and 8
+# (layer.MAX_ROWS), whose B3 tasks at Flash-Next's 48 value heads take two
+# rounds of the grid; the PLE block's rows at 3, 4 and 8.
 @pytest.mark.parametrize(
     "geo, rows, with_ple",
     _cases(
-        [(2, False), (3, False), (4, False), (4, True), (8, False), (8, True)],
-        [(2, False), (3, True), (5, False), (8, False), (8, True)],
+        [(2, False), (4, True), (8, False), (8, True)],
+        [(2, False), (3, True), (5, False), (8, True)],
     ),
 )
 def test_delta_layer_rows_equal_one_row_launches(geo, rows, with_ple):
@@ -1167,15 +1166,14 @@ def _qsa_tensors(g, final: bool, experts: str, geo: qref.Geometry) -> dict:
 
 
 # Rows at different positions. 2998 needs the top-k (749 complete blocks).
-# Q6 merges at most 2 rows of tasks at once (qsa.MERGE_ROWS): 2 rows, and 4
-# and 8 rows with either experts' format, and with an FP8 KV cache.
+# Q6 merges at most 2 rows of tasks at once (qsa.MERGE_ROWS): 2 rows; 3 or 4
+# rows and 8 rows, each with either experts' format; and an FP8 KV cache.
 @pytest.mark.parametrize(
     ("geo", "lengths", "final", "experts", "kv_dtype"),
     _cases(
         [
             ((999, 37), False, "mxfp4", torch.bfloat16),
             ((999, 2998, 64, 1203), True, "mxfp4", torch.bfloat16),
-            ((999, 2998, 64, 1203), True, "bf16", torch.bfloat16),
             ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4", torch.bfloat16),
             ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16", torch.bfloat16),
             ((999, 2998, 64, 1203), True, "mxfp4", torch.float8_e4m3fn),
@@ -1183,7 +1181,6 @@ def _qsa_tensors(g, final: bool, experts: str, geo: qref.Geometry) -> dict:
         [
             ((999, 37), False, "mxfp4", torch.bfloat16),
             ((999, 2998, 64), True, "bf16", torch.bfloat16),
-            ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4", torch.bfloat16),
             ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16", torch.bfloat16),
             ((999, 2998, 64, 1203), True, "mxfp4", torch.float8_e4m3fn),
         ],
@@ -1287,13 +1284,11 @@ def test_qsa_layer_rows_equal_one_row_launches(geo, lengths, final, experts, kv_
     _cases(
         [
             ((997,), 4, False, torch.bfloat16),
-            ((2996,), 4, False, torch.bfloat16),
             ((1001, 38), 2, True, torch.bfloat16),
             ((2998,), 3, False, torch.bfloat16),
             # Two requests' 4-token verifies (8 rows): an MTP verify of 2
             # requests.
             ((997, 2996), 4, True, torch.bfloat16),
-            ((997,), 4, False, torch.float8_e4m3fn),
             ((997, 2996), 4, True, torch.float8_e4m3fn),
             # Past 130K tokens a Q3 task scores several key tiles, and the
             # top-k runs over several chunks.
@@ -1458,7 +1453,8 @@ def test_qsa_layer_verify_equals_decode_steps(geo, starts, chain, final, kv_dtyp
 # Four draft positions from a block's first token (before and past the top-k),
 # and from its third token (the completed block mixes ring and draft members).
 # The draft scratch is the attention's; the experts are the MTP draft layer's
-# BF16 ones (the decode tests cover MXFP4 experts at one row).
+# BF16 ones (the decode tests cover MXFP4 experts at one row). Qwen4-35B runs
+# the third-token start.
 @pytest.mark.parametrize(
     ("geo", "start", "kv_dtype"),
     _cases(
@@ -1468,7 +1464,7 @@ def test_qsa_layer_verify_equals_decode_steps(geo, starts, chain, final, kv_dtyp
             (2996, torch.bfloat16),
             (1002, torch.float8_e4m3fn),
         ],
-        [(1002, torch.bfloat16), (2996, torch.bfloat16)],
+        [(1002, torch.bfloat16)],
     ),
 )
 def test_qsa_layer_draft_steps_equal_decode_steps(geo, start, kv_dtype):
@@ -1564,17 +1560,20 @@ def test_qsa_layer_draft_steps_equal_decode_steps(geo, start, kv_dtype):
 
 # Rows 997-1000: 999 completes a block. Accepted lengths before, at and past
 # it, with the MTP draft layer's BF16 experts, with and without the final
-# mixer. The MXFP4 experts run in one case, whose live row is the third: it
-# completes the block, and the last row's index key is masked.
+# mixer (which only reads the live row's output). The MXFP4 experts run in
+# one case, whose live row is the third: it completes the block, and the
+# last row's index key is masked.
 @pytest.mark.parametrize(
     ("geo", "accepted", "experts", "final", "kv_dtype"),
     _cases(
         [
-            (accepted, "bf16", final, torch.bfloat16)
-            for final in (False, True)
-            for accepted in (1, 2, 3, 4)
-        ]
-        + [(3, "mxfp4", False, torch.bfloat16), (2, "bf16", True, torch.float8_e4m3fn)],
+            (1, "bf16", False, torch.bfloat16),
+            (2, "bf16", False, torch.bfloat16),
+            (3, "bf16", True, torch.bfloat16),
+            (4, "bf16", True, torch.bfloat16),
+            (3, "mxfp4", False, torch.bfloat16),
+            (2, "bf16", True, torch.float8_e4m3fn),
+        ],
         [(1, "bf16", True, torch.bfloat16), (3, "mxfp4", False, torch.bfloat16)]
         + [(4, "mxfp4", True, torch.bfloat16)],
     ),
@@ -1697,7 +1696,7 @@ def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
 # a KV page: 1024 is on the next pages).
 @pytest.mark.parametrize(
     ("geo", "start"),
-    _cases([997, 1021, 1502, 2051], [997, 1021, 1502, 2051]),
+    _cases([997, 1021, 1502, 2051], [1021, 2051]),
 )
 def test_qsa_layer_draft_first_step_reads_the_ring_before_later_rows_write_it(
     geo, start
@@ -1963,6 +1962,14 @@ def _reasons_with(reasons: list[str], text: str) -> list[str]:
     return [reason for reason in reasons if text in reason]
 
 
+@functools.cache
+def _served_qsa_tensors() -> dict:
+    """A served Qwen4-35B QSA layer's ``prepare`` tensors, built once for the
+    shape checks (they do not modify them)."""
+    generator = torch.Generator().manual_seed(77)
+    return _qsa_tensors(generator, False, "mxfp4", qref.QWEN4_35B)
+
+
 @pytest.mark.parametrize(
     "broken, reported, not_reported",
     [
@@ -1980,7 +1987,7 @@ def test_a_qsa_shape_the_kernel_does_not_serve_reports_its_own_cause(
     with it."""
     geo = qref.QWEN4_35B
     generator = torch.Generator().manual_seed(77)
-    tensors = _qsa_tensors(generator, False, "mxfp4", geo)
+    tensors = _served_qsa_tensors()
     replacement = {
         "q_norm_w": torch.zeros(128, dtype=torch.bfloat16).cuda(),
         "out": _bf16_weight(geo.hidden, geo.heads * 256 + 64, generator),

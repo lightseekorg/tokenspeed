@@ -31,15 +31,46 @@ cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
 L2 can hold startup for a long time. Setting any registration
 option, in either the `cuda` or `hip` spelling, keeps your choice.
 
-On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
-nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
-buffers are private anonymous memory that NUMA balancing migrates between NUMA
-nodes, and each migration makes the GPU driver suspend the process's queues
-while it revalidates the registered range, which stalls decoding requests;
-`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
-parallel registration on such a host, disable NUMA balancing
-(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
-on a host that keeps NUMA balancing brings the stalls back.
+Registered buffers are private anonymous memory that the GPU driver tracks
+without pinning it. Whenever the kernel moves one of their pages, the driver
+suspends all of the process's GPU queues while it revalidates the whole
+registered range, which stalls the forward pass. Two kernel mechanisms move
+such pages:
+
+- **Compaction** migrates movable 4 KiB pages whenever an allocation needs
+  contiguous memory the host lacks, which happens routinely on a host whose
+  memory the page cache fills. Compaction does not move transparent huge
+  pages, so the registration default backs the buffers with them where the
+  host allows it: it also sets `glibc.malloc.hugetlb=1` in `GLIBC_TUNABLES`
+  for the engine's processes, so glibc maps the buffers PyTorch registers
+  with transparent huge pages. This needs glibc 2.35 or later, a PMD-sized
+  THP policy of `always` or `madvise`, and Linux 6.1 or later (for
+  `MADV_COLLAPSE`, below); elsewhere ROCm keeps `hipHostMalloc`. Other glibc tunables are kept. An explicit
+  `glibc.malloc.hugetlb` is kept too; `0` keeps 4 KiB pages, so ROCm then
+  keeps `hipHostMalloc`. Registration options set explicitly get no tunable
+  from the launcher: add `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` yourself to
+  keep the huge pages. Pages faulted while the host had no free huge page
+  stay 4 KiB, so after allocating a Host L2 or snapshot pool the engine
+  collapses them into huge pages (`MADV_COLLAPSE`) and logs the coverage; it
+  warns about pages left in 4 KiB, which compaction can still move, and
+  about explicitly chosen registration on an older kernel, which cannot
+  collapse them.
+- **Kernel NUMA balancing** (`/proc/sys/kernel/numa_balancing` nonzero)
+  migrates pages between NUMA nodes, huge pages included, so ROCm keeps the
+  serial `hipHostMalloc` default on such hosts; `hipHostMalloc` memory is a
+  shared mapping that NUMA balancing skips. To keep parallel registration on
+  such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
+  setting the registration options explicitly on a host that keeps NUMA
+  balancing brings the stalls back.
+
+Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
+takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
+and the kernel never moves; registration would ignore the variable. The pool is
+about half the node's memory (`mem_info_gtt_total` under the GPU's sysfs
+device), shared by every process on the node, so keep the sum of the ranks'
+Host L2 and snapshot pools below it; for larger ones, unset the variable and
+keep the registration default.
+
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
@@ -130,8 +161,11 @@ workspace from the KV cache budget and reduces dense-state folds. Each
 execution slot also holds a convolution ring sized by the verify width and
 convolution window. Prefill-only workers skip the decode workspace.
 
-Supported GDN and KDA configurations default to capacity 16. GDN keeps its
-usual verify path when the default capacity cannot hold the full window.
+Supported KDA configurations and GDN verify windows wider than one token
+default to capacity 16. GDN at verify width 1 (ordinary decode, or MTP with
+`--speculative-num-steps 0`) retains history only when the option is set,
+since it never replays candidates. GDN keeps its usual verify path when the
+default capacity cannot hold the full window.
 Retaining history for a wider window requires an explicit capacity.
 GDN supports ordinary decode and ReplaySSM chain verification with one
 pipeline stage and a disabled decode monokernel. The
@@ -241,13 +275,15 @@ chunk size and preserves KV cache and OS page sizes. Different ranks register
 concurrently. Add `--kvstore-host-register-serialize` to serialize both
 pools' registrations with the same node-local, per-user lock. This requires a
 positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
-same `/tmp` when it is unset. The lock directory must belong to the current
-user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
-`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
-hard-linked files, and unsafe ownership or permissions are rejected. The
-lock file remains in place after release so workers keep using one inode.
-Use an umask that preserves owner access, such as `0077`. Permission validation
-errors also identify the process umask as a possible cause.
+same `/tmp` when it is unset or its parent directory does not exist (such as a
+host `XDG_RUNTIME_DIR` inherited into a container). The lock directory must
+belong to the current user with mode `0700`; when falling back to `/tmp`,
+TokenSpeed creates `/tmp/tokenspeed-host-register-<uid>`. Lock files use mode
+`0600`. Symlinks, hard-linked files, and unsafe ownership or permissions are
+rejected. The lock file remains in place after release so workers keep using
+one inode. Use an umask that preserves owner access, such as `0077`.
+Permission validation errors also identify the process umask as a possible
+cause.
 
 This path bypasses the PyTorch pinned allocator, including its registration
 thread setting and power-of-two reservation buckets. Each pool's reservation

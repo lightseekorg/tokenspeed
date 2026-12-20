@@ -56,7 +56,7 @@ jobs:
       model_test_has_tasks: ${{ steps.plan.outputs.model_test_has_tasks }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install plan dependency
         # pypi.org occasionally returns "Content-Type: Unknown" for the simple
@@ -92,7 +92,7 @@ jobs:
     continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Checkout CI actions
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/actions
           persist-credentials: false
@@ -125,7 +125,7 @@ jobs:
     continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Checkout CI actions
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/actions
           persist-credentials: false

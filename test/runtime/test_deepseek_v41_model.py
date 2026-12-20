@@ -6798,6 +6798,25 @@ def test_v41_fused_router_matches_the_unfused_router(monkeypatch):
         )
 
 
+def test_v41_fused_router_keeps_int64_ids_for_mega_moe(monkeypatch):
+    """MegaMoE keeps MegaGate's int64 IDs when routing is unstaged."""
+    calls = []
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
+    hidden = torch.randn(4, 256, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+
+    mega_moe = _router_moe(experts=4, hidden=256)
+    mega_moe.use_mega_moe = True
+    mega_out = mega_moe._compute_topk_output(hidden, None)
+    assert mega_out.router_logits is None
+    assert mega_out.topk_ids.dtype == torch.int64
+
+    plain_moe = _router_moe(experts=4, hidden=256)
+    plain_moe.use_mega_moe = False
+    plain_out = plain_moe._compute_topk_output(hidden, None)
+    assert plain_out.router_logits is None
+    assert plain_out.topk_ids.dtype == torch.int32
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 @torch.inference_mode()
 def test_ratio1_wkv_weights_proj_in_place_refresh_and_parity(device):

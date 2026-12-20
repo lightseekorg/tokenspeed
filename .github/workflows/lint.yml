@@ -20,7 +20,7 @@ jobs:
       scheduler_cpp: ${{ steps.scheduler_cpp_changes.outputs.changed }}
       pre_commit_skip: ${{ steps.scheduler_cpp_changes.outputs.pre_commit_skip }}
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Classify changed files
         id: scheduler_cpp_changes
@@ -81,16 +81,16 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install pre-commit hook
         run: |
-          python -m pip install pre-commit ruff "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
+          python -m pip install pre-commit ruff "nanobind>=3.1.0" tokenspeed-spdlog==1.17.0
           pre-commit install
 
       - name: Linting
@@ -111,6 +111,12 @@ jobs:
 
       - name: Check CI path filter and MI450 report digest
         run: python -m pytest -q test/ci_system/test_ci_path_filter.py test/ci_system/test_mi450_sim_report_digest.py
+
+      - name: Check CI task pipeline and Slurm submission
+        run: python -m pytest -q test/ci_system/test_pipeline.py test/ci_system/test_slurm_submit.py test/ci_system/test_serving_startup.py
+
+      - name: Check CI test planning and dispatch workflows
+        run: python -m pytest -q test/ci_system/test_dispatch_workflows.py
 
       - name: Lint scheduler Python and file starts
         run: |
@@ -148,16 +154,16 @@ jobs:
     # clang-tidy takes about 50 minutes on the four CPUs of ubuntu-latest.
     runs-on: ubuntu-latest-16-cores-hosted
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install scheduler C++ lint tools
         run: |
-          python -m pip install pyyaml "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
+          python -m pip install pyyaml "nanobind>=3.1.0" tokenspeed-spdlog==1.17.0
           # Use the same formatter as local pre-commit, regardless of runner image.
           python - <<'PY'
           import subprocess

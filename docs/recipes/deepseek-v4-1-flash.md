@@ -146,7 +146,11 @@ EP8 rank of an H20 with CUDA graph replay:
 
 To use same-checkpoint DSpark decoding, turn on **DSpark speculative
 decoding**, which adds `--speculative-algorithm DSPARK`. No draft checkpoint
-is needed. The draft seeds its context windows from the decoder's kept rows.
+is needed. The draft seeds its context windows from the decoder's kept rows
+and uses the first sampled token to propose a block when the prompt completes.
+For PD, run matching versions and block widths on both roles. The first
+block travels with its [proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
+so Decode can verify it on its first step.
 With fixed-width FlashInfer verification and attention TP greater than one,
 DSpark selects each proposal by distributed Markov argmax and records a
 one-hot distribution. FlashInfer uses these distributions for rejection
@@ -260,10 +264,11 @@ Markov distributions. For the adaptive FlashInfer sampler, see
 #### Sampled verification behavior
 
 The draft applies the request's temperature, top-k, and top-p filters and
-records its proposal distribution in `RuntimeStates`. The first
-decode after a PD landing has no local proposal distribution, so it draws from
-the full target distribution before generating local proposals. Retraction
-carries the recorded distributions with the existing slot state.
+records its proposal distributions in `RuntimeStates`. After a PD handoff,
+Decode uses these distributions to verify the transferred block on its first
+step. If the request needs more tokens and the distributions are missing,
+Decode aborts the request. Retraction carries the recorded distributions
+with the existing slot state.
 
 Both full-width and packed execution use the same verifier. It accepts a
 proposal with probability `min(1, p(token)/q(token))`, samples a rejection from
