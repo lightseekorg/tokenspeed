@@ -98,9 +98,10 @@ concurrent sessions:
 
 - Up to 64 running requests, with a decode graph for each batch size from 1 to
   32 and for 48 and 64.
-- `--decode-monokernel` runs the FFN half of each decoder layer as one
-  persistent kernel on gfx950 in decode steps of up to 48 token rows (8
-  requests of 6 DSpark verify rows). Larger steps take the regular path.
+- `--decode-monokernel` runs each decoder layer as persistent kernels on
+  gfx950 in decode steps of up to 12 token rows (2 requests of 6 DSpark verify
+  rows). Larger steps take the regular path, which is faster from 3 requests
+  on at TP4.
 - `--deepseek-v41-indexer-query-parallel-size 4` splits the long-prefill
   indexer's query projections and scoring over the four attention ranks. The
   KV cache stays replicated.
