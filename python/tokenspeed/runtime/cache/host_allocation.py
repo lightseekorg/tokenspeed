@@ -35,8 +35,6 @@ from contextlib import contextmanager, nullcontext
 from functools import cache
 from time import sleep
 
-from tokenspeed.runtime.utils import launcher
-
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
 
@@ -377,6 +375,10 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
             with the coverage reached.
     """
     import time
+
+    # Imported here: tokenspeed.runtime.utils imports this module, so a
+    # module-level import would be circular.
+    from tokenspeed.runtime.utils import launcher
 
     start = buffer.data_ptr()
     stop = start + buffer.numel() * buffer.element_size()
