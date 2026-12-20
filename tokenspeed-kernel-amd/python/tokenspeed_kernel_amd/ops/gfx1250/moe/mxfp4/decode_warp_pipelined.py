@@ -1254,9 +1254,16 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
         route = pid // grid_n
         pid_n = pid - route * grid_n
 
+    PRECAST: gl.constexpr = X.dtype.element_ty == gl.float8e4nv
     ROUTE_LAYOUT: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    routes = gl.arange(0, BLOCK_M * TOPK, ROUTE_LAYOUT)
-    ids = gl.load(TopkIds + routes, mask=routes < T * TOPK, other=-1)
+    if PRECAST and GATHER_ALL_ROWS and X_ROWS == 8 and TOPK == 16:
+        # All eight rows are live. Only their 128 slots can contain an
+        # earlier route to this expert.
+        routes = gl.arange(0, X_ROWS * TOPK, ROUTE_LAYOUT)
+        ids = gl.load(TopkIds + routes)
+    else:
+        routes = gl.arange(0, BLOCK_M * TOPK, ROUTE_LAYOUT)
+        ids = gl.load(TopkIds + routes, mask=routes < T * TOPK, other=-1)
     expt_id = gl.load(TopkIds + route)
     # Only an expert's first route computes it, for every token at once.
     earlier = gl.max(((routes < route) & (ids == expt_id)).to(gl.int32), axis=0)
@@ -1322,7 +1329,6 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     MATCH_LAYOUT: gl.constexpr = gl.BlockedLayout(
         [1, 1], [32 // TOPK, TOPK], [NUM_WARPS, 1], [1, 0]
     )
-    PRECAST: gl.constexpr = X.dtype.element_ty == gl.float8e4nv
     RING_ROWS: gl.constexpr = BLOCK_M if PRECAST else X_ROWS
     if PRECAST:
         gl.static_assert(GATHER_ALL_ROWS and X_ROWS == 8 and not X_IN_PLACE)
