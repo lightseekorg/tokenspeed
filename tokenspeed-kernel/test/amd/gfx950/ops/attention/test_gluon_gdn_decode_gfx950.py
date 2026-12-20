@@ -32,8 +32,10 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+from tokenspeed_kernel.ops.attention._signature import (  # noqa: E402
+    attention_format_signature,
+)
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
-    _attention_format_signature,
     gdn_decode_mtp,
     gdn_decode_step,
     gdn_verify_fuses_output_norm,
@@ -124,7 +126,7 @@ def test_value_heads_the_launcher_rejects_select_triton(op, value_head_dim, expe
     kernel = select_kernel(
         "attention",
         op,
-        _attention_format_signature(q=probe, k=probe, v=probe),
+        attention_format_signature(q=probe, k=probe, v=probe),
         traits=traits,
     )
     assert kernel.name == expected

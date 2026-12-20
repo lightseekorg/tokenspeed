@@ -50,7 +50,7 @@ from torch import nn
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.execution.drafter import get_drafter_impl
+from tokenspeed.runtime.execution.drafter import get_drafter_impl, needs_pd_draft_probs
 from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
     DeepseekV41DSpark,
 )
@@ -845,17 +845,17 @@ def test_draft_forward_graph_and_context_seeding(
         _assert_drafts_follow_their_rows(adapter, windows, pool, sampled=sampled)
 
 
-def _make_forward_drafter(
-    adapter, backend: str, *, synthetic_acceptance_length: float | None
-) -> tuple[DeepseekV41DSpark, SamplingBackend]:
-    from test.runtime.block_draft_test_utils import make_v41_drafter
-
+def _make_forward_sampler(
+    backend: str,
+    *,
+    width: int,
+    vocab: int,
+    synthetic_acceptance_length: float | None,
+) -> SamplingBackend:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
-    width = adapter.model.block_size + 1
-    vocab = adapter.model.config.vocab_size
     config = SamplingBackendConfig(
         synthetic_acceptance_length=synthetic_acceptance_length,
         sampling_stream="per-request" if backend == "flashinfer" else "batch",
@@ -879,6 +879,20 @@ def _make_forward_drafter(
             sp.normalize(None)
         slots = [1, 2, 3]
         sampler.prepare_step(slots, slots, params, width)
+    return sampler
+
+
+def _make_forward_drafter(
+    adapter, backend: str, *, synthetic_acceptance_length: float | None
+) -> tuple[DeepseekV41DSpark, SamplingBackend]:
+    from test.runtime.block_draft_test_utils import make_v41_drafter
+
+    sampler = _make_forward_sampler(
+        backend,
+        width=adapter.model.block_size + 1,
+        vocab=adapter.model.config.vocab_size,
+        synthetic_acceptance_length=synthetic_acceptance_length,
+    )
     saver = TorchMemorySaverAdapter.create(enable=False, device="cuda:0")
     return make_v41_drafter(adapter, sampler, saver), sampler
 
@@ -1104,48 +1118,32 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
 
 
 def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
-    """Drive run() through a fake V4.1 backend: extend rows seed, decode rows draft."""
+    """Draft the last prompt row and the accepted decode row in one batch."""
     drafter, _ = _make_forward_drafter(
         adapter, "greedy", synthetic_acceptance_length=None
     )
     ib = drafter.input_buffers
+    states = drafter.runtime_states
     width = drafter.spec_num_tokens
-    # One extend request of 5 tokens at positions 198..202 whose CED decoder
-    # kept its last 3 rows (200..202), and one decode row whose verify window
-    # covers positions 300..305 with 4 accepted tokens. The taps -- and the
-    # rows the drafter writes -- follow the decoder view, not the raw extend.
-    extend_positions = torch.arange(200, 203, device="cuda:0")
+    ib.req_pool_indices_buf.copy_(torch.tensor([4, 3, 2], device="cuda:0"))
+    ib.state_write_req_pool_indices_buf.copy_(torch.tensor([7, 3, 5], device="cuda:0"))
+    # CED keeps the completing prompt's tail, one compute-only row of an
+    # unfinished prompt and the full verify block of the decode request.
+    extend_positions = torch.tensor([200, 201, 202, 7], device="cuda:0")
     decode_positions = torch.arange(300, 306, device="cuda:0")
-    metas = {
-        ForwardMode.EXTEND: SimpleNamespace(
-            positions=torch.arange(198, 203, device="cuda:0"),
-            swa_write_slots=_paged_slots(torch.arange(198, 203, device="cuda:0"), 64),
-            request_indices=torch.zeros(5, dtype=torch.int64, device="cuda:0"),
-        ),
-        ForwardMode.DECODE: SimpleNamespace(
-            positions=decode_positions,
-            swa_write_slots=_paged_slots(decode_positions, 64),
-            request_indices=torch.ones(6, dtype=torch.int64, device="cuda:0"),
-        ),
-    }
-    kept = SimpleNamespace(
-        positions=extend_positions,
-        swa_write_slots=_paged_slots(extend_positions, 64),
-        request_indices=torch.zeros(3, dtype=torch.int64, device="cuda:0"),
-    )
+    kept = SimpleNamespace(positions=extend_positions)
     view_positions = torch.cat((extend_positions, decode_positions))
     view = V41DecoderView(
         SimpleNamespace(
             positions=view_positions,
+            seq_lens=torch.tensor([203, 8, 306], dtype=torch.int32, device="cuda:0"),
             swa_write_slots=_paged_slots(view_positions, 64),
-            request_indices=torch.cat(
-                (kept.request_indices, metas[ForwardMode.DECODE].request_indices)
-            ),
+            request_indices=torch.tensor([0, 0, 0, 1] + [2] * width, device="cuda:0"),
         ),
         kept,
-        (V41PrefillSpan(0, 0, 200, 3, 200),),
-        torch.tensor([2, 3, 4, 5, 6, 7, 8, 9, 10], device="cuda:0"),
-        torch.tensor([2, 3, 4, 5, 6, 7, 8], device="cuda:0"),
+        (V41PrefillSpan(0, 0, 200, 3, 200), V41PrefillSpan(1, 3, 7, 1, 7)),
+        torch.tensor([2, 3, 4, 12, 13, 14, 15, 16, 17, 18], device="cuda:0"),
+        torch.tensor([2, 4, 5, 6, 7, 8, 9], device="cuda:0"),
     )
     seen = {"groups": set()}
 
@@ -1156,34 +1154,36 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
         return _history_slots(start_pos, 128, 64), None
 
     backend = SimpleNamespace(
-        query_metadata=lambda mode: metas[mode],
         decoder_view=lambda: view,
         window_slots=window_slots,
     )
-    ib.extend_seq_lens_cpu[:1] = 5
-    ctx = _ctx(None, 3 + width, ForwardMode.MIXED)
-    ctx.bs, ctx.num_extends = 2, 1
-    ctx.output_layout = ForwardOutputLayout(1, 1, 1, width)
-    ctx.attn_backend, ctx.token_to_kv_pool = backend, pool
+    ctx = _ctx(backend, 13 + width, ForwardMode.MIXED)
+    ctx.bs, ctx.num_extends = 3, 2
+    ctx.output_layout = ForwardOutputLayout(2, 1, 1, width)
+    ctx.token_to_kv_pool = pool
     hidden = torch.randn(
-        3 + width, drafter.hidden_width, dtype=torch.bfloat16, device="cuda:0"
+        4 + width, drafter.hidden_width, dtype=torch.bfloat16, device="cuda:0"
     )
     output_tokens = torch.arange(1, 2 + width, device="cuda:0", dtype=torch.int32)
-    accept_lengths = torch.tensor([1, 4], device="cuda:0", dtype=torch.int32)
+    accept_lengths = torch.tensor([1, 0, 4], device="cuda:0", dtype=torch.int32)
     windows.zero_()
+    drafter.next_tokens_buf.fill_(-1)
     next_tokens = drafter.run(
         base_ctx=ctx,
         logits_output=SimpleNamespace(hidden_states=hidden),
         output_tokens=output_tokens,
         accept_lengths=accept_lengths,
     )
-    assert next_tokens.shape == (2, width)
-    assert torch.isfinite(next_tokens.float()).all()
-    # The extend row proposes nothing beyond its bonus; the decode row does.
-    assert (next_tokens[0] == output_tokens[0]).all()
-    assert next_tokens[1, 0] == output_tokens[1 + 3]
-    assert seen["start_pos"].tolist() == [303]
-    assert seen["requests"].tolist() == [1]
+    assert next_tokens.shape == (3, width)
+    assert (next_tokens[1] == -1).all()
+    assert next_tokens[0, 0] == output_tokens[0]
+    assert next_tokens[2, 0] == output_tokens[1 + 3]
+    assert (states.draft_sample_ids[[4, 3, 2]] == -1).all()
+    assert not states.invalid_draft_rows(
+        torch.tensor([7, 5], device="cuda:0"), next_tokens[[0, 2], 1:]
+    ).any()
+    assert seen["start_pos"].tolist() == [202, 303]
+    assert seen["requests"].tolist() == [0, 2]
     assert seen["groups"] == {"v41.swa"}
     # Exactly the kept extend rows and the verify rows were written; the two
     # extend rows the decoder dropped (198, 199) were never captured.
@@ -1547,7 +1547,13 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
     # The runner's GPU initialization is outside this CPU checkpoint test.
     runner = Mock(spec=ModelRunner)
     runner.model, runner.mapping, runner.device = adapter, mapping, "cpu"
-    runner.server_args = ServerArgs(model="unused", disaggregation_mode=mode)
+    runner.server_args = ServerArgs(
+        model="unused",
+        disaggregation_mode=mode,
+        speculative_algorithm="DSPARK",
+        speculative_num_steps=5,
+        speculative_num_draft_tokens=6,
+    )
     kwargs = dict(
         spec_num_tokens=6,
         spec_num_steps=5,
@@ -1559,22 +1565,20 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
         vocab_size=adapter.model.config.vocab_size,
     )
     drafter = DeepseekV41DSpark(**kwargs)
+    assert needs_pd_draft_probs(runner.server_args, type(drafter)) == (mode != "null")
     # Idle and active ranks must perform the same number of block forwards.
     assert drafter.idle_forward_global_num_tokens(
         [0, 18], [0, 3], global_num_decodes=[0, 3]
     ) == [[0, 15]]
     assert drafter.idle_forward_global_num_tokens(
         [128, 18], [1, 3], global_num_decodes=[0, 3]
-    ) == [[0, 15]]
+    ) == [[5, 15]]
     assert drafter.idle_forward_global_num_tokens(
         [140, 18], [3, 3], global_num_decodes=[2, 3]
-    ) == [[10, 15]]
-    assert (
-        drafter.idle_forward_global_num_tokens(
-            [128, 128], [1, 1], global_num_decodes=[0, 0]
-        )
-        == []
-    )
+    ) == [[15, 15]]
+    assert drafter.idle_forward_global_num_tokens(
+        [128, 0], [1, 0], global_num_decodes=[0, 0]
+    ) == [[5, 0]]
     assert (
         adapter.lm_head.weight.shape[0]
         == adapter.model.markov_projection.weight.shape[0]
@@ -2780,6 +2784,99 @@ def _sampled_draft_round(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
     reason="sampled V4.1 DSpark verifiers require NVIDIA CUDA",
 )
+@torch.inference_mode()
+def test_prefill_first_block_survives_pd(monkeypatch):
+    from test.runtime.test_deepseek_v41_cache import _extend, _tables, _verify_backend
+    from test.runtime.test_deepseek_v41_inputs import _op, _state
+
+    from tokenspeed.runtime.engine.result_buffers import (
+        completed_result,
+        unpack_draft_probs,
+    )
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.execution.types import ModelExecutionResult
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+
+    draft, verifier = _sampled_draft_round(
+        monkeypatch, "flashinfer", "block", None, adaptive=False
+    )
+    drafter, buffers = draft.drafter, draft.drafter.input_buffers
+    source = drafter.runtime_states
+    vocab, width = source.vocab_size, drafter.spec_num_tokens
+    device = draft.tokens.device
+    prefill_sampler = _make_forward_sampler(
+        "flashinfer",
+        width=1,
+        vocab=vocab,
+        synthetic_acceptance_length=None,
+    )
+    drafter.bind_sampling_backend(prefill_sampler)
+    backend = _verify_backend("cuda:0", 2, width)
+    tables = _tables("cuda:0")
+    ctx = _ctx(backend, 137, ForwardMode.EXTEND)
+    ctx.bs = ctx.num_extends = 2
+    ctx.output_layout = ForwardOutputLayout(2, 1, 0, width)
+    ctx.token_to_kv_pool = SimpleNamespace(dspark_kv=lambda stage: draft.windows[stage])
+    slots = torch.tensor([1, 2], device=device)
+    buffers.req_pool_indices_buf[:2].copy_(slots)
+    buffers.state_write_req_pool_indices_buf[:2].copy_(slots)
+    # The first prompt completes after a prefix hit. Only its last 128 rows
+    # enter the draft window. The second prompt has no sampled token yet.
+    _extend(backend, tables, [130, 7], [64, 0], [0, 0], [194, 25])
+    view = backend.decoder_view()
+    hidden = torch.randn(
+        view.metadata.positions.numel(),
+        drafter.hidden_width,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    source.draft_probs[2].fill_(-7)
+    drafter.next_tokens_buf[1].fill_(-1)
+    tokens = drafter.run(
+        ctx,
+        LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden),
+        torch.tensor([17], dtype=torch.int32, device=device),
+        torch.tensor([1, 0], dtype=torch.int32, device=device),
+    )
+    assert tokens[0, 0] == 17
+    assert (tokens[1] == -1).all()
+    assert (source.draft_probs[2] == -7).all()
+    assert (source.draft_sample_ids[2] == -1).all()
+    source.publish_draft_window(
+        slots[:1], tokens[:1], proposed=drafter.proposes_on_prefill
+    )
+    q = source.bootstrap_draft_probs(slots[:1])
+    torch.testing.assert_close(q.sum(-1), torch.ones(1, width - 1, device=device))
+    exported = completed_result(
+        ModelExecutionResult(
+            output_tokens=tokens[:1, 0].cpu(),
+            output_lengths=torch.ones(1, dtype=torch.int32),
+            next_input_ids=tokens[:1].cpu(),
+            bootstrap_draft_probs=([0], q.cpu()),
+        ),
+        serving_compiles=None,
+        grammar_terminated_at=None,
+    )
+
+    dest = RuntimeStates(8, vocab, vocab, width, device=device)
+    dest.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+    dest.valid_cache_lengths[1] = 194
+    dest.write_remote_spec_candidate_ids(
+        1, exported[4][0], unpack_draft_probs(exported[10][0])
+    )
+    op = _op({"a": _state([1] * 194, [17])}, ["a"], [1], [width], [], [], [17])
+    invalid = buffers.load_round_inputs(op, dest, width, [17], ngram_inputs=None)
+    assert not invalid.any()
+    assert not buffers.force_single_token_verify_buf[0]
+    candidates = buffers.input_ids_buf[:width].view(1, width)
+    assert torch.equal(candidates, tokens[:1])
+    _check_markov_verification(verifier, dest, slots[:1], candidates, adaptive=False)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="sampled V4.1 DSpark verifiers require NVIDIA CUDA",
+)
 @pytest.mark.parametrize(
     "sampling_backend,rejection_method,synthetic_acceptance_length,adaptive",
     [
@@ -3214,17 +3311,28 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
 
     # As in serving: the windows live in the target's pool, and the drafter
     # owns neither a draft pool nor a draft attention backend.
+    states = RuntimeStates(4, 128, 128, 6, device=device)
+    states.init_draft_probs(spec_num_tokens=6, reject_threshold=2.0)
     drafter = DeepseekV41DSpark(
         spec_num_tokens=6,
         spec_num_steps=5,
         draft_model_runner=SimpleNamespace(
-            model=adapter, mapping=adapter.mapping, device=device
+            model=adapter,
+            mapping=adapter.mapping,
+            device=device,
+            server_args=ServerArgs(model="unused", disaggregation_mode="prefill"),
         ),
         attn_backend=None,
         token_to_kv_pool=None,
-        runtime_states=RuntimeStates(4, 128, 128, 6, device=device),
+        runtime_states=states,
         input_buffers=InputBuffers(2, 1024, 4, device=device),
         vocab_size=128,
+    )
+    drafter.wire_target(adapter)
+    drafter.bind_sampling_backend(
+        _make_forward_sampler(
+            "greedy", width=1, vocab=128, synthetic_acceptance_length=None
+        )
     )
     torch.cuda.synchronize()
     _dspark_anchors_kernel.device_caches.clear()

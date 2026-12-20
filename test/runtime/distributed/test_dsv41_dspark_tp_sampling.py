@@ -186,7 +186,7 @@ def _check_verifier(drafter, verifier, ctx):
     )
 
     def run():
-        drafter._draft_decode_rows(ctx, drafter.start_pos_buf, tokens)
+        drafter._draft_blocks(ctx, drafter.start_pos_buf, tokens)
         # Accept the first chain and reject the second chain at proposal two.
         target = tokens.roll(-1, dims=1)
         target[1, 1].fill_(7)
@@ -279,7 +279,7 @@ def _check_release_cycles(drafter, ctx, barrier):
     def draft():
         states.reset_draft_probs(slots)
         tokens[:, 1:].fill_(-1)
-        drafter._draft_decode_rows(ctx, drafter.start_pos_buf, tokens)
+        drafter._draft_blocks(ctx, drafter.start_pos_buf, tokens)
         assert not states.invalid_draft_rows(slots, tokens[:, 1:]).any()
         return tokens[:, 1:].cpu(), states.draft_probs[slots, :-1].cpu()
 

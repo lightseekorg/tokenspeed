@@ -145,9 +145,15 @@ EP8 rank of an H20 with CUDA graph replay:
 ## Enable DSpark speculative decoding
 
 Turn on **DSpark speculative decoding** (`--speculative-algorithm DSPARK`)
-to use the draft weights in the target checkpoint. Fixed-width sampling
-supports attention TP greater than one with `--sampling-backend` set to
-`flashinfer`, `flashinfer_full`, or `sonic`.
+to use the draft weights in the target checkpoint. The draft seeds its
+context windows from the decoder's kept rows and uses the first sampled
+token to propose a block when the prompt completes. For PD, run matching
+versions and block widths on both roles. The first block travels with its
+[proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
+so Decode can verify it on its first step.
+
+Fixed-width sampling supports attention TP greater than one with
+`--sampling-backend` set to `flashinfer`, `flashinfer_full`, or `sonic`.
 [Block verification](../configuration/speculative-decoding.md#block-verification-experimental)
 requires `flashinfer`.
 
@@ -252,10 +258,11 @@ the costs.
 #### Sampled verification behavior
 
 With adaptive FlashInfer, the draft applies the request's temperature, top-k,
-and top-p filters and records its proposal distribution in `RuntimeStates`.
-The first decode after a PD landing has no local proposal, so it draws from
-the full target distribution before generating local proposals. Retraction
-carries the recorded distributions with the existing slot state.
+and top-p filters and records its proposal distributions in `RuntimeStates`.
+After a PD handoff, Decode uses these distributions to verify the transferred
+block on its first step. If the request needs more tokens and the distributions
+are missing, Decode aborts the request. Retraction carries the recorded
+distributions with the existing slot state.
 
 Both full-width and packed execution use the same verifier. It accepts a
 proposal with probability `min(1, p(token)/q(token))`, samples a rejection from
