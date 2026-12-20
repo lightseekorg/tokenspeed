@@ -517,7 +517,8 @@ def render_script(
 # GB300 nodes keep large model snapshots on their local RAID.  Keep the
 # source configurable for other coordinators while exposing one stable path
 # to server containers.
-local_model_root="${TS_CI_LOCAL_MODEL_ROOT:-/scratch/${USER}-models}"
+local_user="${USER:-$(id -un)}"
+local_model_root="${TS_CI_LOCAL_MODEL_ROOT:-/scratch/${local_user}-models}"
 if [ -d "$local_model_root" ]; then
   model_mounts+=("$local_model_root:/models:ro")
 fi

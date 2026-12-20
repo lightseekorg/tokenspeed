@@ -40,7 +40,7 @@ jobs:
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event_name == 'pull_request' && github.sha || inputs.ref || 'main' }}
           persist-credentials: false
@@ -62,7 +62,7 @@ jobs:
     env:
       TOKENSPEED_KERNEL_TEST_PART: ${{ matrix.part }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve-ref.outputs.commit }}
           persist-credentials: false
@@ -87,7 +87,7 @@ jobs:
             cat "$RUNNER_TEMP/native-library-report/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: ${{ matrix.part == 'all' && 'nvidia-kernel-library-tests' || format('nvidia-kernel-library-tests-{0}', matrix.part) }}

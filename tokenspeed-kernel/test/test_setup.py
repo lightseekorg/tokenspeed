@@ -20,10 +20,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import runpy
 import shutil
 import subprocess
 import tarfile
+import tomllib
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -346,7 +348,8 @@ def test_sdist_includes_requirements_and_python_sources(
             name.split("/", maxsplit=1)[1] for name in archive.getnames() if "/" in name
         }
     expected_files = {
-        f"requirements/{path.name}" for path in REQUIREMENTS_DIR.glob("*.txt")
+        "_build_backend.py",
+        *(f"requirements/{path.name}" for path in REQUIREMENTS_DIR.glob("*.txt")),
     }
     expected_files.update(
         path.relative_to(source).as_posix()
@@ -514,3 +517,85 @@ def test_cuda_compile_command_preserves_optional_launcher(
             "source.o",
         ]
     ]
+
+
+def _load_build_backend():
+    backend_path = SETUP_PY.parent / "_build_backend.py"
+    spec = importlib.util.spec_from_file_location(
+        "_test_tokenspeed_kernel_build_backend", backend_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_pep517_backend_declares_cuda_build_requires_without_pip(monkeypatch) -> None:
+    monkeypatch.chdir(SETUP_PY.parent)
+    pyproject = tomllib.loads((SETUP_PY.parent / "pyproject.toml").read_text())
+    build_system = pyproject["build-system"]
+    assert build_system["build-backend"] == "_build_backend"
+    assert build_system["backend-path"] == ["."]
+    assert not any(
+        canonicalize_name(Requirement(req).name) == "pip"
+        for req in build_system["requires"]
+    )
+
+    backend = _load_build_backend()
+    cuda_reqs = set(_direct_requirements(REQUIREMENTS_DIR / "cuda.txt"))
+
+    monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", "cuda")
+    monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
+    for hook in (
+        backend.get_requires_for_build_wheel,
+        backend.get_requires_for_build_editable,
+    ):
+        assert cuda_reqs <= set(hook())
+
+    monkeypatch.setenv("TOKENSPEED_KERNEL_CUDA_VARIANT", "cu129")
+    for hook in (
+        backend.get_requires_for_build_wheel,
+        backend.get_requires_for_build_editable,
+    ):
+        names = {canonicalize_name(Requirement(req).name) for req in hook()}
+        assert {"torch", "flashinfer-python"}.isdisjoint(names)
+
+    monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
+    for target in ("rocm", "npu"):
+        monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", target)
+        for hook in (
+            backend.get_requires_for_build_wheel,
+            backend.get_requires_for_build_editable,
+        ):
+            names = {canonicalize_name(Requirement(req).name) for req in hook()}
+            assert {"torch", "flashinfer-python"}.isdisjoint(names)
+
+
+def test_pep517_wheel_and_editable_builds_skip_nested_pip(
+    tmp_path, monkeypatch
+) -> None:
+    backend = _load_build_backend()
+    monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", "cuda")
+    monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
+
+    setup_kwargs = _capture_setup_kwargs(monkeypatch, "cuda")
+    distribution = setuptools.Distribution(setup_kwargs)
+    build_native = setup_kwargs["cmdclass"]["build_native"](distribution)
+    built_ext = []
+    monkeypatch.setattr(build_native, "run_command", built_ext.append)
+    monkeypatch.setattr(
+        subprocess,
+        "check_call",
+        lambda *args, **kwargs: pytest.fail(f"unexpected subprocess call: {args}"),
+    )
+
+    def fake_build(wheel_directory, config_settings=None, metadata_directory=None):
+        build_native.run()
+        return "tokenspeed_kernel.whl"
+
+    monkeypatch.setattr(backend._orig, "build_wheel", fake_build)
+    monkeypatch.setattr(backend._orig, "build_editable", fake_build)
+
+    assert backend.build_wheel(str(tmp_path)) == "tokenspeed_kernel.whl"
+    assert backend.build_editable(str(tmp_path)) == "tokenspeed_kernel.whl"
+    assert built_ext == ["build_ext", "build_ext"]

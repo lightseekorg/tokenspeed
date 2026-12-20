@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=69.5.1", "wheel", "apache-tvm-ffi==0.1.13.post3"]
-build-backend = "setuptools.build_meta"
+requires = ["setuptools>=77.0.0", "wheel", "apache-tvm-ffi==0.1.13.post3"]
+build-backend = "_build_backend"
+backend-path = ["."]
 
 [project]
 name = "tokenspeed_kernel"
 requires-python = ">=3.11"
-dynamic = ["version", "dependencies"]
-
-[tool.setuptools]
+license = "MIT"
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]
+dynamic = ["version", "dependencies"]
