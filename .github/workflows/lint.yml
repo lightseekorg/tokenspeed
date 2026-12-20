@@ -153,6 +153,10 @@ jobs:
     if: needs.changes.outputs.scheduler_cpp == 'true'
     # clang-tidy takes about 50 minutes on the four CPUs of ubuntu-latest.
     runs-on: ubuntu-latest-16-cores-hosted
+    env:
+      # Avoid writing mtime-stamped .pyc files into tokenspeed-scheduler/ before
+      # hashFiles() computes the clang-tidy cache key.
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -228,7 +232,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/clang-tidy-cache
-          key: scheduler-cpp-clang-tidy-${{ steps.tidy-env.outputs.key }}-${{ hashFiles('tokenspeed-scheduler/**', '.github/workflows/lint.yml') }}
+          key: scheduler-cpp-clang-tidy-${{ steps.tidy-env.outputs.key }}-${{ hashFiles('tokenspeed-scheduler/**', '!tokenspeed-scheduler/**/__pycache__/**', '.github/workflows/lint.yml') }}
           restore-keys: scheduler-cpp-clang-tidy-${{ steps.tidy-env.outputs.key }}-
 
       - name: Configure scheduler compile database

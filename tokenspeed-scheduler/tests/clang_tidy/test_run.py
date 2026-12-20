@@ -547,6 +547,98 @@ class SchedulerTidyRunnerTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(invoked(), ["b.cpp"])
 
+            # -Wp,... preprocessor pass-through flags fail open as uncacheable.
+            db_wp = [dict(db[0]), dict(db[1])]
+            db_wp[0]["arguments"] = [*db_wp[0]["arguments"], "-Wp,-DEXTRA_PP=1"]
+            (build2 / "compile_commands.json").write_text(
+                json.dumps(db_wp), encoding="utf-8"
+            )
+            rc = runner.run_clang_tidy(
+                files=[src_a2],
+                plugin_path=plugin2,
+                build_dir=build2,
+                toolchain=tc,
+                all_checks=True,
+                jobs=1,
+                cache_dir=cache_dir,
+                prune_cache=False,
+                repo_root=repo2,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(invoked(), ["a.cpp"])
+            rc = runner.run_clang_tidy(
+                files=[src_a2],
+                plugin_path=plugin2,
+                build_dir=build2,
+                toolchain=tc,
+                all_checks=True,
+                jobs=1,
+                cache_dir=cache_dir,
+                prune_cache=False,
+                repo_root=repo2,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(invoked(), ["a.cpp"])
+
+    def test_build_depfile_command_preserves_wp_and_strips_warnings(self) -> None:
+        cmd = runner.build_depfile_command(
+            [
+                "/usr/bin/c++",
+                "-std=c++20",
+                "-Wall",
+                "-Wno-dangling-reference",
+                "-Wa,--noexecstack",
+                "-Wl,--as-needed",
+                "-Wp,-DFOO=1",
+                "-o",
+                "a.o",
+                "-c",
+                "a.cpp",
+            ],
+            clangxx=Path("/usr/bin/clang++"),
+            depfile_path=Path("/tmp/a.d"),
+        )
+        self.assertEqual(
+            cmd,
+            [
+                "/usr/bin/clang++",
+                "-std=c++20",
+                "-Wp,-DFOO=1",
+                "a.cpp",
+                "-Qunused-arguments",
+                "-M",
+                "-MF",
+                "/tmp/a.d",
+            ],
+        )
+
+    def test_save_pass_cache_preserves_recency_order_when_capping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            # Lexicographically smallest key ("0000") is active and refreshed,
+            # while "ffff" is older and untouched.
+            runner.save_pass_cache(
+                cache_dir,
+                existing={},
+                verified={"0000": "a.cpp", "ffff": "b.cpp", "8888": "c.cpp"},
+                prune=False,
+                max_entries=3,
+            )
+            loaded = runner.load_pass_cache(cache_dir)
+            self.assertEqual(list(loaded.keys()), ["0000", "ffff", "8888"])
+
+            # Refresh "0000" and add "4444": "ffff" (oldest unrefreshed) must be
+            # evicted, not "0000".
+            runner.save_pass_cache(
+                cache_dir,
+                existing=loaded,
+                verified={"0000": "a.cpp", "4444": "d.cpp"},
+                prune=False,
+                max_entries=3,
+            )
+            after = runner.load_pass_cache(cache_dir)
+            self.assertEqual(list(after.keys()), ["8888", "0000", "4444"])
+
 
 if __name__ == "__main__":
     unittest.main()

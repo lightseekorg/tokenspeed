@@ -529,11 +529,12 @@ def build_depfile_command(
         ):
             index += 1
             continue
-        # Warning, assembler, and linker flags do not affect preprocessing or
-        # header resolution, and stripping them avoids GCC-only warning errors
-        # when extracting dependencies with clang++. The full original flags
-        # are still hashed into the cache key.
-        if arg.startswith(("-W", "-Wa,", "-Wl,")):
+        # Warning (-W...), assembler (-Wa,...), and linker (-Wl,...) flags do
+        # not affect preprocessing or header resolution, and stripping them
+        # avoids GCC-only warning errors when extracting dependencies with
+        # clang++. Never strip -Wp,... (preprocessor pass-through flags); the
+        # full original flags are still hashed into the cache key.
+        if arg.startswith("-W") and not arg.startswith("-Wp,"):
             index += 1
             continue
         cmd.append(arg)
@@ -677,8 +678,10 @@ def compute_tu_cache_key(
     entry = compile_index[resolved_tu]
     if entry is None:
         return None, "multiple conflicting compile_commands.json entries"
-    if not entry.arguments or any(arg.startswith("@") for arg in entry.arguments):
-        return None, "unsupported response file or empty compile command"
+    if not entry.arguments or any(
+        arg.startswith(("@", "-Wp,")) for arg in entry.arguments
+    ):
+        return None, "unsupported response file, -Wp, option, or empty compile command"
 
     depfile_path = depfile_dir / f"tu_{depfile_id}.d"
     dep_cmd = build_depfile_command(entry.arguments, toolchain.clangxx, depfile_path)
@@ -767,23 +770,27 @@ def save_pass_cache(
     existing: dict[str, str],
     verified: dict[str, str],
     prune: bool,
+    max_entries: int = MAX_CACHE_ENTRIES,
 ) -> None:
-    """Atomically write passing TU digests to cache_dir."""
+    """Atomically write passing TU digests to cache_dir.
+
+    Preserves insertion/recency order in JSON (without sort_keys) and refreshes
+    re-verified digests to the tail so unpruned caches evict oldest entries
+    rather than lexicographically smallest digests.
+    """
     if prune:
         merged = dict(verified)
     else:
-        merged = dict(existing)
+        merged = {k: v for k, v in existing.items() if k not in verified}
         merged.update(verified)
-        if len(merged) > MAX_CACHE_ENTRIES:
-            # Keep the most recently inserted keys within the entry cap.
-            keys = list(merged.keys())[-MAX_CACHE_ENTRIES:]
+        if len(merged) > max_entries:
+            keys = list(merged.keys())[-max_entries:]
             merged = {k: merged[k] for k in keys}
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir / CACHE_FILE_NAME
     payload = json.dumps(
         {"format_version": CACHE_FORMAT_VERSION, "entries": merged},
-        sort_keys=True,
         indent=2,
     )
     fd, tmp_name = tempfile.mkstemp(
