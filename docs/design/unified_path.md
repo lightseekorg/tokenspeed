@@ -611,6 +611,14 @@ int64 before multiplying a page by its size. Eager, captured and draft
 windows all publish int64 slots, including after ownership translation.
 Cache binding checks the translated page and slot ranges before allocation.
 
+Replayable sliding-window groups declared via
+`compact_decode_block_table_groups()` (DeepSeek V4.1's SWA and compressor-tail
+groups) skip full-width expansion during pure decode: the scheduler bridge
+carries their compact `(windows, first_cols)` views inside the same single H2D
+upload, and `refresh_decode_metadata` updates the persistent decode tables in
+place with `update_windowed_page_table`, tracking each row's active column span
+in `attention_state` so stale spans clear without touching reclaimed columns.
+
 Helpers that memoize tensors created inside capture must not return those
 tensors to eager callers. Keeping a Python reference preserves the allocation,
 but an earlier graph sharing the same private pool can overwrite its contents

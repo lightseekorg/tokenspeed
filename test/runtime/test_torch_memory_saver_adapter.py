@@ -620,6 +620,7 @@ def _check_managed_metadata_on_cuda():
             num_requests=count,
             validate_page_ids=True,
             host_tables=host_tables,
+            compact_group_ids=frozenset(),
         )
         packed = dict(metadata.tables(active_forward_op=forward_op))
         with saver.named_region("executor_inputs"):
@@ -648,6 +649,59 @@ def _check_managed_metadata_on_cuda():
             )
         )
         _check_weights_release_and_resume(saver, retained)
+
+    # Compact decode block-table updates keep persistent tables and dirty spans
+    # in attention_state with zero ordinary CUDA allocator occupancy on sleep.
+    from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+        update_windowed_page_table,
+    )
+
+    with saver.named_region("attention_state"):
+        windowed_dest = torch.zeros((4, 64), dtype=torch.int32, device="cuda")
+        windowed_spans = torch.zeros((4, 2), dtype=torch.int32, device="cuda")
+    dest_ptr = windowed_dest.data_ptr()
+    spans_ptr = windowed_spans.data_ptr()
+    for step_idx, (count, first_col) in enumerate(((2, 10), (4, 40), (2, 0))):
+        page_id = (step_idx % 2) + 1
+        win_np = np.full((count, 2), page_id, dtype=np.int32)
+        spans_np = np.tile(
+            np.array([first_col, first_col + 2], dtype=np.int32), (count, 1)
+        )
+        compact_op = SimpleNamespace(
+            block_table_windows=lambda w=win_np, c=first_col + 2: {
+                group.group_id: (w, c)
+            },
+            block_table_spans=lambda s=spans_np: {group.group_id: s},
+        )
+        compact_meta = build_managed_cache_metadata(
+            compact_op,
+            memory_saver_adapter=saver,
+            device="cuda",
+            contract=arena.runtime_contract,
+            num_requests=count,
+            validate_page_ids=True,
+            host_tables=False,
+            compact_group_ids=frozenset({group.group_id}),
+        )
+        cw = compact_meta.tables(active_forward_op=compact_op).compact_windows[
+            group.group_id
+        ]
+        update_windowed_page_table(
+            cw.windows,
+            cw.first_cols,
+            windowed_dest[:count],
+            windowed_spans[:count],
+            count,
+        )
+        torch.cuda.synchronize()
+        step_retained = list(retained) + [
+            (windowed_dest, dest_ptr, windowed_dest.cpu()),
+            (windowed_spans, spans_ptr, windowed_spans.cpu()),
+        ]
+        _check_weights_release_and_resume(saver, step_retained)
+    assert (windowed_dest[:2, 10:12] == 0).all()
+    assert (windowed_dest[:2, 40:42] == 0).all()
+    assert (windowed_dest[:2, :2] == 1).all()
 
     from tokenspeed_kernel.ops.attention.kda import (
         build_kda_prefill_plan,
@@ -2548,6 +2602,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
                 else {}
             ),
             spans={"full": np.array([[0, 1]] * len(op.request_ids), dtype=np.int32)},
+            compact_windows={},
         )
 
     monkeypatch.setattr(cache_metadata, "packed_block_tables_from_forward_op", pack)
@@ -2578,6 +2633,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
             num_requests=count,
             validate_page_ids=True,
             host_tables=host_tables,
+            compact_group_ids=frozenset(),
         )
         table = metadata.tables(active_forward_op=op)["full"]
         tensor = tensors[-1]

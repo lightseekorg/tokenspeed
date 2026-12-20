@@ -58,6 +58,9 @@ from tokenspeed.runtime.execution.memory_delta import (
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import ForwardLogprobs
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     compute_max_logical_pages_for_capture,
 )
@@ -1594,13 +1597,16 @@ class ForwardStepRunner:
                 str(spec.group_id)
                 for spec in self.token_to_kv_pool.arena.cache_group_specs
             )
-            missing = set(published) - set(block_tables or {})
+            delivered = set(block_tables or {})
+            if isinstance(block_tables, BatchBlockTables):
+                delivered |= set(block_tables.compact_windows)
+            missing = set(published) - delivered
             if missing:
                 raise RuntimeError(
                     f"ForwardStepRunner: block_tables at bs={bs} "
                     f"({ctx.forward_mode.name}) is missing published cache "
                     f"groups {sorted(missing)} (delivered: "
-                    f"{sorted(block_tables or {})})."
+                    f"{sorted(delivered)})."
                 )
 
         # _can_use_graph already requires a decode mode, so this branches on
