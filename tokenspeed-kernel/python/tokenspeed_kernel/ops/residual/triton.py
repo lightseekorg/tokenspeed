@@ -1755,6 +1755,716 @@ def _mhc_pre_layer_norm_hc4_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+_MHC_POST_PRE_REG_MAX_TILES = 5
+
+
+@triton.jit
+def _mhc_post_pre_tile_pass1(
+    tile_idx: tl.constexpr,
+    tile_h: tl.constexpr,
+    hidden_size: tl.constexpr,
+    token_hidden_offset,
+    token_residual_offset,
+    hidden_states,
+    residual,
+    residual_out,
+    post0,
+    post1,
+    post2,
+    post3,
+    p0,
+    p1,
+    p2,
+    p3,
+    c00,
+    c01,
+    c02,
+    c03,
+    c10,
+    c11,
+    c12,
+    c13,
+    c20,
+    c21,
+    c22,
+    c23,
+    c30,
+    c31,
+    c32,
+    c33,
+):
+    """Run one mHC post-mix tile, returning BF16 pre-mix and FP32 square sum."""
+    offs = tile_idx * tile_h + tl.arange(0, tile_h)
+    mask = offs < hidden_size
+    hv = tl.load(
+        hidden_states + token_hidden_offset + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    acc0 = post0 * hv
+    acc1 = post1 * hv
+    acc2 = post2 * hv
+    acc3 = post3 * hv
+
+    rv0 = tl.load(
+        residual + token_residual_offset + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    acc0 = tl.fma(c00, rv0, acc0)
+    acc1 = tl.fma(c01, rv0, acc1)
+    acc2 = tl.fma(c02, rv0, acc2)
+    acc3 = tl.fma(c03, rv0, acc3)
+
+    rv1 = tl.load(
+        residual + token_residual_offset + hidden_size + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    acc0 = tl.fma(c10, rv1, acc0)
+    acc1 = tl.fma(c11, rv1, acc1)
+    acc2 = tl.fma(c12, rv1, acc2)
+    acc3 = tl.fma(c13, rv1, acc3)
+
+    rv2 = tl.load(
+        residual + token_residual_offset + hidden_size * 2 + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    acc0 = tl.fma(c20, rv2, acc0)
+    acc1 = tl.fma(c21, rv2, acc1)
+    acc2 = tl.fma(c22, rv2, acc2)
+    acc3 = tl.fma(c23, rv2, acc3)
+
+    rv3 = tl.load(
+        residual + token_residual_offset + hidden_size * 3 + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    acc0 = tl.fma(c30, rv3, acc0)
+    acc1 = tl.fma(c31, rv3, acc1)
+    acc2 = tl.fma(c32, rv3, acc2)
+    acc3 = tl.fma(c33, rv3, acc3)
+
+    r0 = acc0.to(tl.bfloat16)
+    r1 = acc1.to(tl.bfloat16)
+    r2 = acc2.to(tl.bfloat16)
+    r3 = acc3.to(tl.bfloat16)
+    tl.store(
+        residual_out + token_residual_offset + offs,
+        r0,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        residual_out + token_residual_offset + hidden_size + offs,
+        r1,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        residual_out + token_residual_offset + hidden_size * 2 + offs,
+        r2,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        residual_out + token_residual_offset + hidden_size * 3 + offs,
+        r3,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+
+    # Preserve the BF16 rounding boundary before RMSNorm.
+    li = (
+        p0 * r0.to(tl.float32)
+        + p1 * r1.to(tl.float32)
+        + p2 * r2.to(tl.float32)
+        + p3 * r3.to(tl.float32)
+    ).to(tl.bfloat16)
+    li_f32 = li.to(tl.float32)
+    return li, tl.sum(tl.where(mask, li_f32 * li_f32, 0.0), axis=0)
+
+
+@triton.jit
+def _mhc_post_pre_tile_pass2(
+    li,
+    tile_idx: tl.constexpr,
+    tile_h: tl.constexpr,
+    hidden_size: tl.constexpr,
+    k_tiles: tl.constexpr,
+    token_id,
+    token_hidden_offset,
+    norm_scale,
+    weight,
+    x_out,
+    q_out,
+    s_out,
+    quantize_fp8: tl.constexpr,
+):
+    """Apply RMSNorm and optional swizzled FP8 quantization to one tile."""
+    offs = tile_idx * tile_h + tl.arange(0, tile_h)
+    mask = offs < hidden_size
+    w = tl.load(weight + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(
+        tl.float32
+    )
+    normalized = (li.to(tl.float32) * norm_scale * w).to(tl.bfloat16)
+    tl.store(x_out + token_hidden_offset + offs, normalized, mask=mask)
+    if quantize_fp8:
+        values = tl.reshape(normalized.to(tl.float32), (tile_h // 32, 32))
+        amax = tl.maximum(tl.max(tl.abs(values), 1), 1.0e-4)
+        raw = amax * (1.0 / 448.0)
+        bits = raw.to(tl.int32, bitcast=True)
+        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        scale = (exponent << 23).to(tl.float32, bitcast=True)
+        quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (tile_h,)).to(
+            tl.float8e4nv
+        )
+        tl.store(q_out + token_hidden_offset + offs, quantized, mask=mask)
+        scale_cols = tile_idx * (tile_h // 32) + tl.arange(0, tile_h // 32)
+        scale_offset = _fp8_swizzled_scale_offset(token_id, scale_cols, k_tiles)
+        tl.store(
+            s_out + scale_offset,
+            exponent.to(tl.uint8),
+            mask=scale_cols < hidden_size // 32,
+        )
+
+
+@triton.jit
+def _mhc_post_pre_reg_pass1(
+    tile_h: tl.constexpr,
+    hidden_size: tl.constexpr,
+    num_tiles: tl.constexpr,
+    token_hidden_offset,
+    token_residual_offset,
+    hidden_states,
+    residual,
+    residual_out,
+    post0,
+    post1,
+    post2,
+    post3,
+    p0,
+    p1,
+    p2,
+    p3,
+    c00,
+    c01,
+    c02,
+    c03,
+    c10,
+    c11,
+    c12,
+    c13,
+    c20,
+    c21,
+    c22,
+    c23,
+    c30,
+    c31,
+    c32,
+    c33,
+):
+    """Run pass-1 tiles 0..2, returning BF16 pre-mix tiles and partial sum."""
+    li0, var_sum = _mhc_post_pre_tile_pass1(
+        0,
+        tile_h,
+        hidden_size,
+        token_hidden_offset,
+        token_residual_offset,
+        hidden_states,
+        residual,
+        residual_out,
+        post0,
+        post1,
+        post2,
+        post3,
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    )
+    li1 = li0
+    li2 = li0
+    if num_tiles >= 2:
+        li1, v1 = _mhc_post_pre_tile_pass1(
+            1,
+            tile_h,
+            hidden_size,
+            token_hidden_offset,
+            token_residual_offset,
+            hidden_states,
+            residual,
+            residual_out,
+            post0,
+            post1,
+            post2,
+            post3,
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+        var_sum += v1
+    if num_tiles >= 3:
+        li2, v2 = _mhc_post_pre_tile_pass1(
+            2,
+            tile_h,
+            hidden_size,
+            token_hidden_offset,
+            token_residual_offset,
+            hidden_states,
+            residual,
+            residual_out,
+            post0,
+            post1,
+            post2,
+            post3,
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+        var_sum += v2
+    return li0, li1, li2, var_sum
+
+
+@triton.jit
+def _mhc_post_pre_reg_pass1_hi(
+    li0,
+    tile_h: tl.constexpr,
+    hidden_size: tl.constexpr,
+    num_tiles: tl.constexpr,
+    token_hidden_offset,
+    token_residual_offset,
+    hidden_states,
+    residual,
+    residual_out,
+    post0,
+    post1,
+    post2,
+    post3,
+    p0,
+    p1,
+    p2,
+    p3,
+    c00,
+    c01,
+    c02,
+    c03,
+    c10,
+    c11,
+    c12,
+    c13,
+    c20,
+    c21,
+    c22,
+    c23,
+    c30,
+    c31,
+    c32,
+    c33,
+):
+    """Run pass-1 tiles 3..4, returning BF16 pre-mix tiles and partial sum."""
+    li3 = li0
+    li4 = li0
+    var_sum = tl.zeros((), dtype=tl.float32)
+    if num_tiles >= 4:
+        li3, v3 = _mhc_post_pre_tile_pass1(
+            3,
+            tile_h,
+            hidden_size,
+            token_hidden_offset,
+            token_residual_offset,
+            hidden_states,
+            residual,
+            residual_out,
+            post0,
+            post1,
+            post2,
+            post3,
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+        var_sum += v3
+    if num_tiles >= 5:
+        li4, v4 = _mhc_post_pre_tile_pass1(
+            4,
+            tile_h,
+            hidden_size,
+            token_hidden_offset,
+            token_residual_offset,
+            hidden_states,
+            residual,
+            residual_out,
+            post0,
+            post1,
+            post2,
+            post3,
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+        var_sum += v4
+    return li3, li4, var_sum
+
+
+@triton.jit
+def _mhc_post_pre_reg_pass2(
+    li0,
+    li1,
+    li2,
+    li3,
+    li4,
+    tile_h: tl.constexpr,
+    hidden_size: tl.constexpr,
+    num_tiles: tl.constexpr,
+    k_tiles: tl.constexpr,
+    token_id,
+    token_hidden_offset,
+    norm_scale,
+    weight,
+    x_out,
+    q_out,
+    s_out,
+    quantize_fp8: tl.constexpr,
+):
+    """Apply RMSNorm and optional FP8 quantization across up to five tiles."""
+    _mhc_post_pre_tile_pass2(
+        li0,
+        0,
+        tile_h,
+        hidden_size,
+        k_tiles,
+        token_id,
+        token_hidden_offset,
+        norm_scale,
+        weight,
+        x_out,
+        q_out,
+        s_out,
+        quantize_fp8,
+    )
+    if num_tiles >= 2:
+        _mhc_post_pre_tile_pass2(
+            li1,
+            1,
+            tile_h,
+            hidden_size,
+            k_tiles,
+            token_id,
+            token_hidden_offset,
+            norm_scale,
+            weight,
+            x_out,
+            q_out,
+            s_out,
+            quantize_fp8,
+        )
+    if num_tiles >= 3:
+        _mhc_post_pre_tile_pass2(
+            li2,
+            2,
+            tile_h,
+            hidden_size,
+            k_tiles,
+            token_id,
+            token_hidden_offset,
+            norm_scale,
+            weight,
+            x_out,
+            q_out,
+            s_out,
+            quantize_fp8,
+        )
+    if num_tiles >= 4:
+        _mhc_post_pre_tile_pass2(
+            li3,
+            3,
+            tile_h,
+            hidden_size,
+            k_tiles,
+            token_id,
+            token_hidden_offset,
+            norm_scale,
+            weight,
+            x_out,
+            q_out,
+            s_out,
+            quantize_fp8,
+        )
+    if num_tiles >= 5:
+        _mhc_post_pre_tile_pass2(
+            li4,
+            4,
+            tile_h,
+            hidden_size,
+            k_tiles,
+            token_id,
+            token_hidden_offset,
+            norm_scale,
+            weight,
+            x_out,
+            q_out,
+            s_out,
+            quantize_fp8,
+        )
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _mhc_post_pre_norm_hc4_reg_kernel(
+    comb,
+    residual,
+    post,
+    hidden_states,
+    pre_mix,
+    weight,
+    residual_out,
+    x_out,
+    q_out,
+    s_out,
+    num_tokens,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    tile_h: tl.constexpr,
+    quantize_fp8: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    """Register-resident hc=4 post+pre-norm for up to five 1024-wide tiles."""
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    token_id = tl.program_id(0).to(tl.int64)
+    token_hidden_offset = token_id * hidden_size
+    token_residual_offset = token_id * (4 * hidden_size)
+    post_base = token_id * 4
+    comb_base = token_id * 16
+
+    post0 = tl.load(post + post_base).to(tl.float32)
+    post1 = tl.load(post + post_base + 1).to(tl.float32)
+    post2 = tl.load(post + post_base + 2).to(tl.float32)
+    post3 = tl.load(post + post_base + 3).to(tl.float32)
+    p0 = tl.load(pre_mix + post_base).to(tl.float32)
+    p1 = tl.load(pre_mix + post_base + 1).to(tl.float32)
+    p2 = tl.load(pre_mix + post_base + 2).to(tl.float32)
+    p3 = tl.load(pre_mix + post_base + 3).to(tl.float32)
+
+    c00 = tl.load(comb + comb_base + 0).to(tl.float32)
+    c01 = tl.load(comb + comb_base + 1).to(tl.float32)
+    c02 = tl.load(comb + comb_base + 2).to(tl.float32)
+    c03 = tl.load(comb + comb_base + 3).to(tl.float32)
+    c10 = tl.load(comb + comb_base + 4).to(tl.float32)
+    c11 = tl.load(comb + comb_base + 5).to(tl.float32)
+    c12 = tl.load(comb + comb_base + 6).to(tl.float32)
+    c13 = tl.load(comb + comb_base + 7).to(tl.float32)
+    c20 = tl.load(comb + comb_base + 8).to(tl.float32)
+    c21 = tl.load(comb + comb_base + 9).to(tl.float32)
+    c22 = tl.load(comb + comb_base + 10).to(tl.float32)
+    c23 = tl.load(comb + comb_base + 11).to(tl.float32)
+    c30 = tl.load(comb + comb_base + 12).to(tl.float32)
+    c31 = tl.load(comb + comb_base + 13).to(tl.float32)
+    c32 = tl.load(comb + comb_base + 14).to(tl.float32)
+    c33 = tl.load(comb + comb_base + 15).to(tl.float32)
+
+    num_tiles: tl.constexpr = (hidden_size + tile_h - 1) // tile_h
+    k_tiles: tl.constexpr = (hidden_size + 127) // 128
+
+    # Keep BF16 pre-mix tiles in registers instead of spilling through x_out.
+    li0, li1, li2, var_sum = _mhc_post_pre_reg_pass1(
+        tile_h,
+        hidden_size,
+        num_tiles,
+        token_hidden_offset,
+        token_residual_offset,
+        hidden_states,
+        residual,
+        residual_out,
+        post0,
+        post1,
+        post2,
+        post3,
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    )
+    li3, li4, var_sum_hi = _mhc_post_pre_reg_pass1_hi(
+        li0,
+        tile_h,
+        hidden_size,
+        num_tiles,
+        token_hidden_offset,
+        token_residual_offset,
+        hidden_states,
+        residual,
+        residual_out,
+        post0,
+        post1,
+        post2,
+        post3,
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    )
+    var_sum += var_sum_hi
+    norm_scale = tl.rsqrt(var_sum / hidden_size + eps)
+    _mhc_post_pre_reg_pass2(
+        li0,
+        li1,
+        li2,
+        li3,
+        li4,
+        tile_h,
+        hidden_size,
+        num_tiles,
+        k_tiles,
+        token_id,
+        token_hidden_offset,
+        norm_scale,
+        weight,
+        x_out,
+        q_out,
+        s_out,
+        quantize_fp8,
+    )
+
+    if quantize_fp8:
+        padded_m = ((num_tokens + 127) // 128) * 128
+        pad_row = num_tokens + token_id
+        while pad_row < padded_m:
+            for t in tl.static_range(0, num_tiles):
+                scale_cols = t * (tile_h // 32) + tl.arange(0, tile_h // 32)
+                pad_offset = _fp8_swizzled_scale_offset(pad_row, scale_cols, k_tiles)
+                tl.store(
+                    s_out + pad_offset,
+                    tl.zeros((tile_h // 32,), dtype=tl.uint8),
+                    mask=scale_cols < k_tiles * 4,
+                )
+            pad_row += num_tokens
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
 @triton.jit(do_not_specialize=["num_tokens"])
 def _mhc_post_pre_norm_hc4_kernel(
     comb,
@@ -2021,6 +2731,80 @@ def _validate_mhc_post_pre_norm(
     return residual.numel() // (4 * hidden_size), hidden_size
 
 
+def _launch_mhc_post_pre_norm_hc4(
+    comb: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    hidden_states: torch.Tensor,
+    pre: torch.Tensor,
+    norm_weight: torch.Tensor,
+    residual_out: torch.Tensor,
+    x_out: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    num_tokens: int,
+    hidden_size: int,
+    norm_eps: float,
+    *,
+    quantize_fp8: bool,
+) -> None:
+    """Launch register-resident or tiled hc=4 fused post+pre-norm kernel.
+
+    Writes ``residual_out`` and ``x_out`` in place; when ``quantize_fp8`` is
+    True, also writes ``codes`` and ``scales`` in place.
+
+    Args:
+        comb: Contiguous FP32 combine weights ``[..., 4, 4]``.
+        residual: Contiguous BF16 residual streams ``[..., 4, H]``.
+        post: Contiguous FP32 post weights ``[..., 4]`` or ``[..., 4, 1]``.
+        hidden_states: Contiguous BF16 sublayer output ``[..., H]``.
+        pre: Contiguous FP32 consumer pre weights ``[..., 4]``.
+        norm_weight: Contiguous BF16 RMSNorm weight ``[H]``.
+        residual_out: Preallocated BF16 residual output matching ``residual``.
+        x_out: Preallocated BF16 normalized output matching ``hidden_states``.
+        codes: Preallocated E4M3 codes when ``quantize_fp8`` is True; unused
+            otherwise.
+        scales: Preallocated 1D ``uint8`` UE8M0 scales when ``quantize_fp8`` is
+            True; unused otherwise.
+        num_tokens: Number of token rows to process.
+        hidden_size: Hidden width ``H``.
+        norm_eps: Positive RMSNorm epsilon.
+        quantize_fp8: Whether to emit swizzled group-32 FP8 codes and scales.
+    """
+    tile_h = min(1024, triton.next_power_of_2(hidden_size))
+    num_tiles = triton.cdiv(hidden_size, tile_h)
+    enable_pdl = pdl_enabled()
+    launch_kwargs: dict[str, object] = {"launch_pdl": True} if enable_pdl else {}
+    if num_tiles <= _MHC_POST_PRE_REG_MAX_TILES:
+        # Cap registers on NVIDIA so 4-warp CTAs keep 6-CTA/SM wave occupancy
+        # across batches above 760 tokens while avoiding x_out spill/reload.
+        if current_platform().is_nvidia:
+            launch_kwargs["maxnreg"] = 80
+        kernel = _mhc_post_pre_norm_hc4_reg_kernel
+    else:
+        kernel = _mhc_post_pre_norm_hc4_kernel
+    kernel[(num_tokens,)](
+        comb.view(-1, 4, 4),
+        residual.view(-1, 4, hidden_size),
+        post.view(-1, 4),
+        hidden_states.view(-1, hidden_size),
+        pre.view(-1, 4),
+        norm_weight,
+        residual_out,
+        x_out,
+        codes,
+        scales,
+        num_tokens,
+        hidden_size=hidden_size,
+        eps=norm_eps,
+        tile_h=tile_h,
+        quantize_fp8=quantize_fp8,
+        enable_pdl=enable_pdl,
+        num_warps=4,
+        **launch_kwargs,
+    )
+
+
 @register_kernel(
     "residual",
     "mhc_post_pre_norm",
@@ -2064,27 +2848,21 @@ def triton_mhc_post_pre_norm(
     residual_out = torch.empty_like(residual)
     x_out = torch.empty_like(hidden_states)
     if num_tokens:
-        tile_h = min(1024, triton.next_power_of_2(hidden_size))
-        enable_pdl = pdl_enabled()
-        _mhc_post_pre_norm_hc4_kernel[(num_tokens,)](
-            comb.view(-1, 4, 4),
-            residual.view(-1, 4, hidden_size),
-            post.view(-1, 4),
-            hidden_states.view(-1, hidden_size),
-            pre.view(-1, 4),
+        _launch_mhc_post_pre_norm_hc4(
+            comb,
+            residual,
+            post,
+            hidden_states,
+            pre,
             norm_weight,
             residual_out,
             x_out,
             x_out,
             x_out,
             num_tokens,
-            hidden_size=hidden_size,
-            eps=norm_eps,
-            tile_h=tile_h,
+            hidden_size,
+            norm_eps,
             quantize_fp8=False,
-            enable_pdl=enable_pdl,
-            num_warps=4,
-            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return residual_out, x_out
 
@@ -2139,27 +2917,21 @@ def triton_mhc_post_pre_norm_fp8_swizzled(
     scale_count = triton.cdiv(num_tokens, 128) * 128 * triton.cdiv(hidden_size, 128) * 4
     scales = torch.empty((scale_count,), dtype=torch.uint8, device=residual.device)
     if num_tokens:
-        tile_h = min(1024, triton.next_power_of_2(hidden_size))
-        enable_pdl = pdl_enabled()
-        _mhc_post_pre_norm_hc4_kernel[(num_tokens,)](
-            comb.view(-1, 4, 4),
-            residual.view(-1, 4, hidden_size),
-            post.view(-1, 4),
-            hidden_states.view(-1, hidden_size),
-            pre.view(-1, 4),
+        _launch_mhc_post_pre_norm_hc4(
+            comb,
+            residual,
+            post,
+            hidden_states,
+            pre,
             norm_weight,
             residual_out,
             x_out,
             codes,
             scales,
             num_tokens,
-            hidden_size=hidden_size,
-            eps=norm_eps,
-            tile_h=tile_h,
+            hidden_size,
+            norm_eps,
             quantize_fp8=True,
-            enable_pdl=enable_pdl,
-            num_warps=4,
-            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return residual_out, x_out, codes, scales
 

@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.residual import (
 )
 from tokenspeed_kernel.ops.residual.triton import (
     _mhc_post_pre_norm_hc4_kernel,
+    _mhc_post_pre_norm_hc4_reg_kernel,
     _mhc_stream_mean_kernel,
     triton_mhc_stream_mean,
 )
@@ -43,7 +44,7 @@ from tokenspeed_kernel.ops.residual.triton import (
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("tokens", [1, 7, 133, 256, 640])
-@pytest.mark.parametrize("hidden", [384, 512, 4608, 5120])
+@pytest.mark.parametrize("hidden", [384, 512, 2048, 4608, 5120, 6144])
 def test_mhc_post_pre_norm_matches_unfused(tokens: int, hidden: int) -> None:
     """Verify fused mhc_post_pre_norm matches unfused mhc_post + pre-norm."""
     torch.manual_seed(tokens * 10007 + hidden)
@@ -69,7 +70,7 @@ def test_mhc_post_pre_norm_matches_unfused(tokens: int, hidden: int) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("tokens", [1, 7, 133, 256, 640])
-@pytest.mark.parametrize("hidden", [384, 512, 5120])
+@pytest.mark.parametrize("hidden", [384, 512, 5120, 6144])
 def test_mhc_post_pre_norm_fp8_swizzled_matches_unfused(
     tokens: int, hidden: int
 ) -> None:
@@ -103,10 +104,10 @@ def test_mhc_post_pre_norm_fp8_swizzled_matches_unfused(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_mhc_post_pre_norm_no_recompile_across_tokens() -> None:
+@pytest.mark.parametrize("hidden", [5120, 6144])
+def test_mhc_post_pre_norm_no_recompile_across_tokens(hidden: int) -> None:
     """Verify varying token counts reuse one compiled fused kernel per mode."""
     device = torch.device("cuda")
-    hidden = 5120
     weight = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
     h4 = torch.randn((4, hidden), dtype=torch.bfloat16, device=device)
     r4 = torch.randn((4, 4, hidden), dtype=torch.bfloat16, device=device)
@@ -115,7 +116,9 @@ def test_mhc_post_pre_norm_no_recompile_across_tokens() -> None:
     mhc_post_pre_norm(h4, r4, p4, c4, p4, weight, 1e-6)
     mhc_post_pre_norm_fp8_swizzled(h4, r4, p4, c4, p4, weight, 1e-6)
 
-    with assert_no_triton_compile(_mhc_post_pre_norm_hc4_kernel):
+    with assert_no_triton_compile(
+        _mhc_post_pre_norm_hc4_reg_kernel, _mhc_post_pre_norm_hc4_kernel
+    ):
         for tokens in (1, 17, 133, 256, 512, 640, 768):
             h = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
             r = torch.randn((tokens, 4, hidden), dtype=torch.bfloat16, device=device)
@@ -173,6 +176,43 @@ def test_mhc_stream_mean_int64_offset_above_int32() -> None:
     assert torch.equal(
         got[:4], torch.zeros((4, hidden), dtype=torch.bfloat16, device=device)
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_mhc_post_pre_norm_int64_offset_above_int32() -> None:
+    """Verify int64 row indexing for post+pre-norm above 2^31 BF16 elements."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    # Residual [1_050_000, 4, 512] in BF16 exceeds 2^31 elements (~11 GB total).
+    if free_bytes < 16 * (1024**3):
+        pytest.skip("requires at least 16 GiB free GPU memory")
+    device = torch.device("cuda")
+    tokens = 1_050_000
+    hidden = 512
+    hidden_states = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+    residual = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16, device=device)
+    post = torch.zeros((tokens, 4), dtype=torch.float32, device=device)
+    comb = torch.zeros((tokens, 4, 4), dtype=torch.float32, device=device)
+    pre = torch.zeros((tokens, 4), dtype=torch.float32, device=device)
+    weight = torch.randn((hidden,), dtype=torch.bfloat16, device=device)
+
+    tail_h = torch.randn((8, hidden), dtype=torch.bfloat16, device=device)
+    tail_r = torch.randn((8, 4, hidden), dtype=torch.bfloat16, device=device)
+    tail_p = torch.randn((8, 4), dtype=torch.float32, device=device)
+    tail_c = torch.randn((8, 4, 4), dtype=torch.float32, device=device)
+    tail_pre = torch.randn((8, 4), dtype=torch.float32, device=device)
+    hidden_states[-8:] = tail_h
+    residual[-8:] = tail_r
+    post[-8:] = tail_p
+    comb[-8:] = tail_c
+    pre[-8:] = tail_pre
+
+    got_res, got_x = mhc_post_pre_norm(
+        hidden_states, residual, post, comb, pre, weight, 1e-6
+    )
+    ref_res = mhc_post(tail_h, tail_r, tail_p, tail_c)
+    ref_x = mhc_apply_pre(ref_res, tail_pre, norm_weight=weight, norm_eps=1e-6)
+    assert torch.equal(got_res[-8:], ref_res)
+    torch.testing.assert_close(got_x[-8:], ref_x, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

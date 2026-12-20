@@ -117,11 +117,14 @@ one combine-norm launch.
 ## Fused mHC post+pre-norm and stream mean
 
 `mhc_post_pre_norm` fuses the four-stream mHC post-mapping with the consumer's
-pre-mix weighted sum, BF16 rounding, and RMSNorm in one tiled Triton launch
-while leaving coefficient computation (`v41_hc_mixes`) free to overlap on an
-auxiliary stream.
+pre-mix weighted sum, BF16 rounding, and RMSNorm in one Triton launch while
+leaving coefficient computation (`v41_hc_mixes`) free to overlap on an auxiliary
+stream. Hidden sizes up to 5,120 keep the rounded BF16 pre-mix tiles in
+registers across the variance reduction (capped at 80 registers per thread on
+NVIDIA GPUs to preserve CTA occupancy) instead of spilling and reloading
+through `x_out`; wider hidden sizes fall back to the two-pass tiled kernel.
 
-`mhc_post_pre_norm_fp8_swizzled` extends the same tiled pass with group-32 E4M3
+`mhc_post_pre_norm_fp8_swizzled` extends the same pass with group-32 E4M3
 quantization and 1D `F8_128x4` `uint8` UE8M0 scales (including tail-row zero
 padding when `tokens % 128 != 0`) for prepacked block-scaled GEMMs. Token
 counts remain dynamic so one compiled binary serves every batch size.
