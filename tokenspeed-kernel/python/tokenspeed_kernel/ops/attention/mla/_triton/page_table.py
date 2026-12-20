@@ -319,6 +319,9 @@ def _update_windowed_page_table_kernel(
             val = tl.load(win + idx.to(tl.int64), in_win, other=0)
             tl.store(out + new_start_i64 + idx.to(tl.int64), val, in_win)
 
+    # Every warp in the CTA reads PrevSpans at the top of the kernel; ensure
+    # those loads finish before any warp publishes the updated bounds.
+    tl.debug_barrier()
     tl.store(span_ptr, new_start)
     tl.store(span_ptr + 1, new_end)
 

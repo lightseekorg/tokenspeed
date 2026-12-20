@@ -943,14 +943,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     f"V4.1 {gid} table exceeds initialized context capacity"
                 )
             # Packed-target refresh passes the persistent table itself; skip
-            # self-copy so windowed-dirty entries stay intact.
-            if (
-                src.data_ptr() == dest.data_ptr()
-                and src.shape == dest.shape
-                and src.stride() == dest.stride()
-                and actual_bs == bs
-            ):
-                continue
+            # self-copy so windowed-dirty entries stay intact. Reject partial
+            # aliases that would mutate ``src`` before copying.
+            src_storage = src.untyped_storage().data_ptr()
+            dest_storage = dest.untyped_storage().data_ptr()
+            if src_storage == dest_storage:
+                if (
+                    src.data_ptr() == dest.data_ptr()
+                    and src.shape == dest.shape
+                    and src.stride() == dest.stride()
+                    and actual_bs == bs
+                ):
+                    continue
+                raise ValueError(
+                    f"V4.1 {gid} table aliases persistent decode storage with "
+                    f"mismatched shape/bounds ({tuple(src.shape)}, actual_bs={actual_bs}) "
+                    f"vs ({tuple(dest.shape)}, bs={bs})"
+                )
             if self._windowed_dirty.get(gid, False):
                 full_dest = self._decode_buffers.block_tables[gid]
                 spans = self._windowed_dirty_spans[gid]

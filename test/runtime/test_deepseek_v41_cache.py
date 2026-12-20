@@ -7624,6 +7624,22 @@ def test_refresh_decode_metadata_compact_windowed_tracking():
     )
     check_compact(4, 4, bt6)
 
+    # 6b. A partial alias of the persistent decode table is rejected explicitly.
+    partial_alias = {
+        gid: tbl[:2] for gid, tbl in backend._decode_buffers.block_tables.items()
+    }
+    with pytest.raises(ValueError, match="aliases persistent decode storage"):
+        backend.refresh_decode_metadata(
+            4,
+            2,
+            torch.arange(4, dtype=torch.int64),
+            torch.full((4,), 64, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=partial_alias,
+            num_extends=0,
+            for_graph_replay=True,
+        )
+
     # 7. Pool rebind clears windowed dirty tracking cleanly.
     backend.set_cache_pool(_pool(_recipe("cpu"), "cpu"))
     assert backend._windowed_dirty_spans == {}
