@@ -109,19 +109,24 @@ def test_mhc_post_pre_norm_fp8_swizzled_matches_unfused(
 def test_mhc_post_pre_norm_no_recompile_across_tokens(hidden: int) -> None:
     """Verify warmup compiles all register-cap variants across token counts."""
     device = torch.device("cuda")
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     weight = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
     h4 = torch.randn((4, hidden), dtype=torch.bfloat16, device=device)
     r4 = torch.randn((4, 4, hidden), dtype=torch.bfloat16, device=device)
     p4 = torch.ones((4, 4), dtype=torch.float32, device=device)
     c4 = torch.eye(4, dtype=torch.float32, device=device).expand(4, 4, 4).contiguous()
+    torch.cuda.synchronize()
+    _mhc_post_pre_norm_hc4_reg_kernel.device_caches.clear()
+    _mhc_post_pre_norm_hc4_kernel.device_caches.clear()
     with kernel_warmup(enabled=True):
         mhc_post_pre_norm(h4, r4, p4, c4, p4, weight, 1e-6)
         mhc_post_pre_norm_fp8_swizzled(h4, r4, p4, c4, p4, weight, 1e-6)
 
+    sweep = (1, 17, 133, 256, 512, 5 * sm_count, 5 * sm_count + 1, 6 * sm_count + 1)
     with assert_no_triton_compile(
         _mhc_post_pre_norm_hc4_reg_kernel, _mhc_post_pre_norm_hc4_kernel
     ):
-        for tokens in (1, 17, 133, 256, 512, 640, 768, 912, 1024):
+        for tokens in sweep:
             h = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
             r = torch.randn((tokens, 4, hidden), dtype=torch.bfloat16, device=device)
             p = torch.ones((tokens, 4), dtype=torch.float32, device=device)

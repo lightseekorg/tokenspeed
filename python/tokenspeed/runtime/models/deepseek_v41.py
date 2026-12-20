@@ -1090,6 +1090,49 @@ def _try_warmup_mega_mhc_step(
     return fp8_ok, bf16_ok, staged_ok
 
 
+def _warmup_mhc_post_pre_norm(layers: list[DeepseekV41DecoderLayer]) -> None:
+    """Warm fused mHC post+pre-norm BF16 and swizzled FP8 register-cap variants.
+
+    Runs inside ``kernel_warmup(enabled=True)`` so ``register_triton_warmup``
+    precompiles both NVIDIA register-cap variants (80 and 96 regs/thread) even
+    on combined prefill+decode workers whose extend warmup does not hit the
+    swizzled FP8 join or wave-saving token bands.
+    """
+    warmed: set[tuple[torch.device, int, float]] = set()
+    for module in layers:
+        dev = module.attn_norm.weight.device
+        hidden = module.attn_norm.weight.numel()
+        eps = float(module.attn_norm.variance_epsilon)
+        key = (dev, hidden, eps)
+        if key in warmed:
+            continue
+        warmed.add(key)
+        with torch.inference_mode(), kernel_warmup(enabled=True):
+            hidden_states = torch.zeros((1, hidden), dtype=torch.bfloat16, device=dev)
+            residual = torch.zeros((1, 4, hidden), dtype=torch.bfloat16, device=dev)
+            post = torch.zeros((1, 4), dtype=torch.float32, device=dev)
+            comb = torch.zeros((1, 4, 4), dtype=torch.float32, device=dev)
+            pre = torch.zeros((1, 4), dtype=torch.float32, device=dev)
+            mhc_post_pre_norm(
+                hidden_states,
+                residual,
+                post,
+                comb,
+                pre,
+                module.attn_norm.weight,
+                eps,
+            )
+            mhc_post_pre_norm_fp8_swizzled(
+                hidden_states,
+                residual,
+                post,
+                comb,
+                pre,
+                module.attn_norm.weight,
+                eps,
+            )
+
+
 def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> None:
     """Precompile MegaMHC BF16, FP8, and staged shifted join kernels."""
     warm_counts = _mega_mhc_warmup_counts(max_tokens)
@@ -2909,7 +2952,7 @@ class DeepseekV41Attention(nn.Module):
         handoff_codes: torch.Tensor | None,
         handoff_scales: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        """Write the FP8 graph inputs when supplied, otherwise finish the projection."""
+        """Write FP8 graph inputs when supplied, else finish projection."""
         backend, mode = ctx.attn_backend, ctx.forward_mode
         if mode is None:
             raise ValueError("V4.1 attention requires an explicit forward mode")
@@ -7172,6 +7215,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             if max_tokens is None:
                 max_tokens = _max_forward_tokens()
             _warmup_mega_mhc(layers, max_tokens)
+            _warmup_mhc_post_pre_norm(layers)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens

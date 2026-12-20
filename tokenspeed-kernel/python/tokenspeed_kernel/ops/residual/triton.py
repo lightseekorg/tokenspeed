@@ -2354,6 +2354,7 @@ def _mhc_post_pre_norm_hc4_reg_kernel(
     c33 = tl.load(comb + comb_base + 15).to(tl.float32)
 
     num_tiles: tl.constexpr = (hidden_size + tile_h - 1) // tile_h
+    tl.static_assert(num_tiles <= 5, "reg kernel holds at most five tiles")
     k_tiles: tl.constexpr = (hidden_size + 127) // 128
 
     # Keep BF16 pre-mix tiles in registers instead of spilling through x_out.
