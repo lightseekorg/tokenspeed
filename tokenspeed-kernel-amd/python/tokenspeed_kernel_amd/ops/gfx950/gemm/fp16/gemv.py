@@ -99,6 +99,8 @@ __all__ = [
 
 NUM_WARPS = 4
 MAX_M = 16
+# The furthest activation element a launch may read (32-bit byte offsets).
+_X_MAX_ELEMENTS = 1 << 30
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _WAVE = 64
 # FMA tile: a lane loads 16 bytes (8 elements) of every 512-element chunk.
@@ -1257,7 +1259,8 @@ def launch_gluon_gemv_a16w16_gfx950(
     """Run the decode GEMV ``out = x @ weight.T``.
 
     Args:
-        x: ``[M, K]`` fp16/bf16 activations with unit inner stride,
+        x: ``[M, K]`` fp16/bf16 activations with unit inner stride (rows any
+            number of elements apart, up to 2^30 elements in all),
             ``1 <= M <= 16`` and ``K`` a multiple of 16.
         weight: Contiguous ``[N, K]`` weight in ``x``'s dtype.
         out: ``[M, N]`` destination in ``x``'s dtype with unit inner stride.
@@ -1280,6 +1283,11 @@ def launch_gluon_gemv_a16w16_gfx950(
         raise ValueError(f"out must be [{m}, {n}] and x and out row-major")
     if not supports_gluon_gemv_a16w16_gfx950(m, n, k):
         raise ValueError(f"decode GEMV does not support M={m}, N={n}, K={k}")
+    # The tile's activation offsets (row x stride_xm + k) are 32-bit buffer
+    # offsets in elements, and a byte offset must stay below 2^31: rows that
+    # far apart would wrap.
+    if (m - 1) * x.stride(0) + k > _X_MAX_ELEMENTS:
+        raise ValueError(f"decode GEMV rows {x.stride(0)} elements apart overflow")
     cus = torch.cuda.get_device_properties(x.device).multi_processor_count
     rows, block_m, block_n, block_k, stages, num_warps = _config(m, n, k, cus)
     gluon_gemv_a16w16_gfx950[(triton.cdiv(n, rows),)](
