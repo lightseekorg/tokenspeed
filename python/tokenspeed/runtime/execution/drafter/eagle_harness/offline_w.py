@@ -54,7 +54,7 @@ Batch sizes whose measured verifies forwarded the full window (the cost
 data's full-window record: measure_run's engine served them with no decode
 graph, e.g. past its ``--max-cudagraph-capture-size``) verify the full
 window at every width: the build costs them so. ``--max-graph-bs N`` costs
-the batches above ``N`` so too, for a server with another capture size;
+the batches above ``N`` so too, for a server with a smaller capture size;
 cost data without the record takes speculative serving's default of 80.
 
 Batch sizes the logs or the cost data miss get no row (a batch reads its
@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> None:
         type=int,
         default=0,
         help="cost the batches above this size as eager full-window verifies "
-        "too, for a server with another --max-cudagraph-capture-size (default: "
+        "too, for a server with a smaller --max-cudagraph-capture-size (default: "
         "the cost data's full-window record alone; without one, "
         f"{DEFAULT_SPECULATIVE_CAPTURE_SIZE})",
     )

@@ -1132,8 +1132,8 @@ def test_a_prefill_joining_a_capped_batch_drafts_at_its_cap(tmp_path, graphs) ->
     verify reads their trees with the batch's: the round takes the joined
     batch's cap (two or more requests capped at 4 here), not its own
     uncapped one (one request), so its trees hold at most the cap's nodes and
-    the joined batch verifies on the cap's width bucket, not a full-width
-    one. The next decode round of one request is uncapped again."""
+    the joined batch verifies on the cap's width bucket, not a wider one.
+    The next decode round of one request is uncapped again."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )

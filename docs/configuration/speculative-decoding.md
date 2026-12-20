@@ -147,9 +147,9 @@ run on the draft-tree path and share its requirements, with these limits:
   (`measure_run --max-bs`): a larger batch uses the largest measured one's
   costs. Speculative serving runs batches past
   `--max-cudagraph-capture-size` (80 by default; 8 on GPUs under 25 GB
-  with fewer than 4 ranks) eagerly; `measure_run`'s engine keeps the default and records, with each
-  batch size's costs, whether it verified that batch eagerly at the full
-  window.
+  with fewer than 4 ranks) eagerly; `measure_run`'s engine keeps the
+  default and records, with each batch size's costs, whether it verified
+  that batch at the full window.
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
@@ -228,7 +228,7 @@ run directory that serving reads (`--speculative-data-path RUN`):
    and contexts. Batch sizes the cost data records as
    verifying the full window (those `measure_run`'s engine ran eagerly, past
    its capture size) cap nothing; `--max-graph-bs N` treats the batches
-   above `N` so too, for a server with another
+   above `N` so too, for a server with a smaller
    `--max-cudagraph-capture-size`:
 
    ```bash
@@ -267,11 +267,13 @@ exec mode 2, which measures into the run directory, does not read it).
 Batches past `--max-cudagraph-capture-size` verify the whole window eagerly,
 so a wider window costs most at high concurrency: on MI355X, window 32 runs
 256 requests a third slower than window 16 at the default capture size.
-With `--max-num-seqs` above 80 (the default capture size), raise
-`--max-cudagraph-capture-size` too: on MI355X at window 16, 128 concurrent
-requests ran 15.8% faster with it set to 128. On ROCm with
-`--sampling-backend triton`, 160 captures at window 16 and 80 at window 32;
-192 at window 16 and 128 at window 32 fail to capture.
+At window 16 with `--max-num-seqs` above 80 (the default capture size),
+raise `--max-cudagraph-capture-size` too: on MI355X, 128 concurrent requests
+ran 15.8% faster with it set to 128. `measure_run` keeps the default, so a
+table built from its cost data caps no measured batch size above 80. On ROCm,
+`--sampling-backend triton` fails to capture
+(`hipErrorStreamCaptureUnsupported`) 192 requests at window 16 and 128 at
+window 32; 160 and 80 capture.
 The server logs the window it picks; an explicit
 `--speculative-num-draft-tokens` always wins. Each node picks its default
 from its own run directory: across nodes, set the window explicitly.
