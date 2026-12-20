@@ -250,3 +250,33 @@ def test_synthetic_target_draw_uses_int64_vocab_offsets():
         torch.zeros(1, device="cuda", dtype=torch.int32),
     )
     assert actual.tolist() == [6, 6]
+
+
+def test_synthetic_target_draw_dense_contiguous_law_and_no_recompile():
+    """Contiguous dense distributions match target probabilities without JIT."""
+    rows, width, vocab = 16000, 3, 2053
+    probs = torch.full((rows, width, vocab), 1e-6, device="cuda", dtype=torch.float32)
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
+    row = torch.arange(rows, device="cuda")
+    support = torch.tensor([5, 1029, 2051], device="cuda")
+    target_w = torch.tensor([0.25, 0.35, 0.40], device="cuda")
+    probs[row[:, None], (lengths.long() - 1)[:, None], support] = target_w
+    probs = probs / probs.sum(dim=-1, keepdim=True)
+    slots = row.clone()
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 41)
+    frontiers = torch.full((rows,), 1000, device="cuda", dtype=torch.int32)
+
+    sampled = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    counts = torch.bincount(sampled, minlength=vocab).float() / rows
+    torch.testing.assert_close(counts[support], target_w, atol=0.015, rtol=0.0)
+
+    with assert_no_triton_compile(_synthetic_target_partials, _synthetic_target_reduce):
+        for batch in (1, 17, 168):
+            out = sample_synthetic_targets(
+                probs[:batch],
+                lengths[:batch],
+                slots[:batch],
+                seeds,
+                frontiers,
+            )
+            torch.testing.assert_close(out, sampled[:batch], rtol=0, atol=0)
