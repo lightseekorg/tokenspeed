@@ -637,7 +637,9 @@ def test_row_bounded_candidates_at_tile_boundaries(pages, tied):
 @pytest.mark.parametrize(
     "pages,staged_pages", [(16384, 16384), (16386, 4096), (16386, 16384)]
 )
-def test_row_bounded_candidates_map_pages_past_the_staged_positions(pages, staged_pages):
+def test_row_bounded_candidates_map_pages_past_the_staged_positions(
+    pages, staged_pages
+):
     rows, topk, staged = 8, 2048, staged_pages * _PAGE_SIZE
     width = pages * _PAGE_SIZE
     generator = torch.Generator(device="cuda").manual_seed(pages)

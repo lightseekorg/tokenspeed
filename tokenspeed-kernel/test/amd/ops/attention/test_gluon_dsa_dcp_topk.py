@@ -236,6 +236,7 @@ def _merged_then_compacted(table, virtual_blocks, positions, scores, q_len, topk
     + [(8, 7, 1, 2048, "uniform")]
     + [(8, 64, 4, 2048, band) for band in ("tied", "narrow", "single")]
     + [(8, 8, 1, 2048, band) for band in ("zero", "suffix")]
+    + [(8, 90, 6, 2048, "tied"), (8, 258, 6, 2048, "suffix")]
     + [(8, 288, 6, 2048, "uniform")],
 )
 def test_owned_selection_is_each_ranks_share_of_the_merge(

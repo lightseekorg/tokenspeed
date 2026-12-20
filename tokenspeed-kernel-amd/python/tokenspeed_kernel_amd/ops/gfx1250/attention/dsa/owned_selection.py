@@ -239,6 +239,19 @@ def _select_owned_warp_picks_kernel(
         [BUCKETS],
         gl.PaddedSharedLayout.with_identity_for([[BUCKETS, 1]], [BUCKETS], [0]),
     )
+    local = gl.arange(0, WIDTH, layout=rank_layout)
+    if VECTOR_LOADS:
+        # Overlap this rank's scores and positions with the radix passes.
+        # All positions are allocated, but only the winners can index pages.
+        own = gl.load(
+            scores
+            + row.to(gl.int64) * WIDTH
+            + rank * rank_stride
+            + gl.max_contiguous(gl.multiple_of(local, 4), WIDTH // LANES)
+        )
+        own = gl.where(own == own, own, -float("inf"))
+        early_position = gl.load(positions + row.to(gl.int64) * position_stride + local)
+        request = gl.load(query_requests + row).to(gl.int64)
     slot_zeros = gl.zeros([SLOTS], gl.int32, layout=slot_layout)
     histogram_a.store(slot_zeros)
     histogram_b.store(slot_zeros)
@@ -315,16 +328,7 @@ def _select_owned_warp_picks_kernel(
     )
     threshold = gl.where(live_count > 0, threshold, float("inf"))
 
-    local = gl.arange(0, WIDTH, layout=rank_layout)
-    if VECTOR_LOADS:
-        own = gl.load(
-            scores
-            + row.to(gl.int64) * WIDTH
-            + rank * rank_stride
-            + gl.max_contiguous(gl.multiple_of(local, 4), WIDTH // LANES)
-        )
-        own = gl.where(own == own, own, -float("inf"))
-    else:
+    if not VECTOR_LOADS:
         own = _rank_scores(scores + row.to(gl.int64) * WIDTH, rank, rank_stride, local)
     own_live = own != -float("inf")
     if whole & (threshold != 0.0):
@@ -343,10 +347,13 @@ def _select_owned_warp_picks_kernel(
         keep = (own > threshold) & own_live
         ordinal = gl.cumsum(own_tie.to(gl.int32), 0)
         keep = keep | (own_tie & (ordinal <= quota))
-    position = gl.load(
-        positions + row.to(gl.int64) * position_stride + local, mask=keep, other=0
-    )
-    request = gl.load(query_requests + row).to(gl.int64)
+    if VECTOR_LOADS:
+        position = gl.where(keep, early_position, 0)
+    else:
+        position = gl.load(
+            positions + row.to(gl.int64) * position_stride + local, mask=keep, other=0
+        )
+        request = gl.load(query_requests + row).to(gl.int64)
     page = gl.load(
         local_page_table + request * table_stride + position // PAGE,
         mask=keep,

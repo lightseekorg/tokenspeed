@@ -3746,10 +3746,7 @@ def _dsa_topk_indices(
                 position_limit,
             )
         ),
-        POSITION_TAIL=(
-            positions is not None
-            and positions.shape[1] > position_limit
-        ),
+        POSITION_TAIL=(positions is not None and positions.shape[1] > position_limit),
         SAMPLED_FIRST_PASS=compact_cap > 0,
         num_warps=num_warps,
         waves_per_eu=waves_per_eu,
