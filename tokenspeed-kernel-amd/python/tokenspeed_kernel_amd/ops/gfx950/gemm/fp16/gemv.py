@@ -1136,7 +1136,12 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (160, 4096): frozenset({4}),
     (288, 4096): frozenset({4, 16}),  # MoE router gate
     (4096, 1536): frozenset({4, 16}),
-    (4096, 2048): frozenset({16}),
+    # KDA o_proj, fused q|k|v|beta|f_a|g_a projection and output-gate up
+    # projection: 13-41%, 13-27% and 29-38% faster than the default at 1-16
+    # rows in cold-weight graph replay on MI350X (the o_proj ties it at 5-16).
+    (4096, 2048): frozenset({1, 4, 16}),
+    (6416, 4096): frozenset({1, 4, 16}),
+    (2048, 128): frozenset({1, 4, 16}),
     # DeepSeek V4.1 Flash TP4.
     (32, 5120): frozenset({1, 4, 16}),
     # Attention QKV with the output gate, 8192-wide hidden.
