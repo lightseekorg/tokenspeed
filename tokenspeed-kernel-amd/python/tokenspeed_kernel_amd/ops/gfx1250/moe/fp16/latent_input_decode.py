@@ -617,8 +617,8 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     multiply the workgroups, so 64-column tiles halve the activation re-reads.
     Past 128 tokens those would take a second wave of workgroups, and
     128-column tiles keep the grid within one. Row tiles of a column tile run
-    on one XCD, so they read its weight slices through one L2; 33-64 tokens
-    order their column tiles that way too. The 64-column tiles stream
+    on one XCD, so they read its weight slices through one L2. For 17–64
+    tokens, group adjacent column tiles by XCD. The 64-column tiles stream
     256-deep K tiles through a four-deep ring, the 128-column ones 128-deep
     tiles through a five-deep ring, and the 16-column ones keep 256-deep
     tiles. The accumulators take the K chunks in order, so the K tile leaves
@@ -631,7 +631,7 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
         # rows in cache for the other workgroups on the same XCD.
         return _SmallBatchConfig(16, 256, 8, 2, _NUM_XCDS, ".cs")
     if tokens <= 32:
-        return _NoSplitConfig(32, 16, 256, 6, ((1, 0),))
+        return _NoSplitConfig(32, 16, 256, 6, ((1, 0),), _NUM_XCDS)
     if tokens <= 64:
         return _NoSplitConfig(64, 16, 256, 6, ((1, 0), (2, 0)), _NUM_XCDS)
     if tokens <= 128:

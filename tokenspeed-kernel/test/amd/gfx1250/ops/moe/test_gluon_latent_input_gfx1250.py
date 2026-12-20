@@ -112,6 +112,20 @@ def test_small_batch_weight_order_preserves_bits(tokens: int) -> None:
         assert torch.equal(output.view(torch.uint8), reference.view(torch.uint8))
 
 
+def test_decode_column_order_preserves_bits() -> None:
+    """Cover partial and full 32-row tiles and the first 64-row tile."""
+    packed, views = _weights()
+    for tokens in (17, 24, 32, 33):
+        hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+        original = replace(_decode_config(tokens), num_xcds=1)
+        expected = _launch_decode(hidden, packed, GATE_CLAMP, UP_CLAMP, original)
+        got = launch_gluon_latent_input_decode_gfx1250(
+            hidden, *views, packed, beta=GATE_CLAMP, linear_beta=UP_CLAMP
+        )
+        for output, reference in zip(got, expected, strict=True):
+            assert torch.equal(output.view(torch.uint8), reference.view(torch.uint8))
+
+
 def test_decode_batch_sizes_share_binaries() -> None:
     """Only the row-tile bucket specializes the decode kernels. Warm each
     bucket and integer class once; every other batch size reuses them."""
