@@ -581,9 +581,20 @@ def test_cuda_canonical_mxfp8_vectorized_high_exponents_and_unaligned_fallback(
         canonical = raw.clone().pin_memory()
         host_gather.canonicalize_mxfp8_table(canonical, device="cuda:0")
 
+        # Natural packed width for dim=128 is 132 bytes (stride % 8 == 4), so
+        # pad the aligned table to an 8-byte row stride so both dim=128 and
+        # dim=256 execute the vectorized vec_u64 path.
+        width = canonical.shape[1]
+        aligned_stride = (width + 7) // 8 * 8
+        aligned_storage = torch.zeros(
+            (48, aligned_stride), dtype=torch.uint8
+        ).pin_memory()
+        aligned_storage[:, :width].copy_(canonical)
+        aligned_table = aligned_storage[:, :width]
+        assert aligned_table.stride(0) % 8 == 0
+
         # Odd row stride forces the scalar fallback path even for dim in
         # (128, 256) and tests warmup coverage of both vec_u64 variants.
-        width = canonical.shape[1]
         odd_storage = torch.zeros((48, width + 1), dtype=torch.uint8).pin_memory()
         odd_storage[:, :width].copy_(canonical)
         odd_table = odd_storage[:, :width]
@@ -592,7 +603,7 @@ def test_cuda_canonical_mxfp8_vectorized_high_exponents_and_unaligned_fallback(
         warm_ids = torch.randint(0, 48, (2, 4), device="cuda:0", dtype=torch.int64)
         with kernel_warmup(enabled=True):
             host_gather.canonical_mxfp8_row_gather(
-                canonical, warm_ids, None, None, scale_layout=scale_layout
+                aligned_table, warm_ids, None, None, scale_layout=scale_layout
             )
 
         ids = torch.randint(0, 48, (9, 8), generator=generator, dtype=torch.int64)
@@ -606,7 +617,7 @@ def test_cuda_canonical_mxfp8_vectorized_high_exponents_and_unaligned_fallback(
             triton_host_gather._copy_duplicate_rows_kernel,
         ):
             vec_codes, vec_scales = host_gather.canonical_mxfp8_row_gather(
-                canonical, ids_cuda, None, None, scale_layout=scale_layout
+                aligned_table, ids_cuda, None, None, scale_layout=scale_layout
             )
             odd_codes, odd_scales = host_gather.canonical_mxfp8_row_gather(
                 odd_table, ids_cuda, None, None, scale_layout=scale_layout

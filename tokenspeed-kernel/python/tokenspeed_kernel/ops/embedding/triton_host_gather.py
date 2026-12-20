@@ -64,9 +64,9 @@ def _host_uint8_row_gather_kernel(
 # read, and neighbouring rows share page walks once sorted. Each distinct row
 # is then read once. Below it, sorting costs more than it saves.
 _SORT_MIN_ROWS = 32768
-# Rows per program on the sorted path: their host reads are issued together,
-# so more of them are in flight while each waits on the host link. Unsorted
-# lookups are small and run one row per program.
+# Rows per program on the sorted path and the aligned 64-bit canonical path:
+# their reads are issued together so more stay in flight while waiting on the
+# host or peer link. Scalar unsorted lookups run one row per program.
 _ROWS_PER_PROGRAM = 4
 # Canonical UE8M0 exponent for an all-zero / invalid row under the 1e-4 amax
 # floor: ceil_log2(1e-4 / 448.0) + 127 = 105 (2^-22).
