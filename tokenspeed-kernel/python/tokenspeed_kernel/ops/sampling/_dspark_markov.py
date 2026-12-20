@@ -27,7 +27,6 @@ from dataclasses import dataclass
 import torch
 
 _DSPARK_MARKOV_BLOCK_V: int = 2048
-_DSPARK_MARKOV_CUDA_MM_BLOCK_V: int = 4096
 
 __all__ = [
     "DsparkMarkovSampleWorkspace",
@@ -124,11 +123,7 @@ def dspark_markov_sample_workspace(
             "dspark_markov_sample_workspace requires max_rows >= 0, vocab_size > 0, "
             f"rank > 0; got {max_rows=} {vocab_size=} {rank=}"
         )
-    block_size_v = (
-        _DSPARK_MARKOV_CUDA_MM_BLOCK_V
-        if dspark_markov_uses_cuda_mm(device, embed_dtype)
-        else _DSPARK_MARKOV_BLOCK_V
-    )
+    block_size_v = _DSPARK_MARKOV_BLOCK_V
     num_blocks = (vocab_size + block_size_v - 1) // block_size_v
     block_p = 1 << (num_blocks - 1).bit_length()
     return DsparkMarkovSampleWorkspace(

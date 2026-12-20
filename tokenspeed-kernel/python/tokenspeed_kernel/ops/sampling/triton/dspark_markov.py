@@ -755,7 +755,7 @@ def triton_dspark_markov_softmax(
             workspace.probs.stride(0),
             workspace.partial_max.stride(0),
             BLOCK_V=workspace.block_size_v,
-            num_warps=8,
+            num_warps=4,
         )
     else:
         use_ieee_dot = embedding.dtype == torch.float32
@@ -803,7 +803,6 @@ def triton_dspark_markov_softmax(
         block_p=workspace.block_p,
         num_warps=2,
     )
-    stage2_warps = 8 if workspace.block_size_v >= 4096 else 4
     _dspark_markov_stage2_norm_kernel[(num_blocks, rows)](
         workspace.probs,
         workspace.temperatures,
@@ -814,7 +813,7 @@ def triton_dspark_markov_softmax(
         vocab_size,
         workspace.probs.stride(0),
         block_v=workspace.block_size_v,
-        num_warps=stage2_warps,
+        num_warps=8,
     )
     return workspace.probs[:rows]
 
@@ -880,7 +879,6 @@ def triton_dspark_probs_scatter_and_sample(
         raise ValueError("workspace embedding shape/dtype mismatch")
 
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
-    sample_warps = 8 if workspace.block_size_v >= 4096 else 4
     _dspark_scatter_and_mass_kernel[(num_blocks, rows)](
         probs,
         write_slots,
@@ -896,7 +894,7 @@ def triton_dspark_probs_scatter_and_sample(
         write_slots.stride(0),
         workspace.partial_max.stride(0),
         BLOCK_V=workspace.block_size_v,
-        num_warps=sample_warps,
+        num_warps=4,
     )
 
     _dspark_select_and_embed_kernel[(rows,)](
@@ -928,5 +926,5 @@ def triton_dspark_probs_scatter_and_sample(
         BLOCK_P=workspace.block_p,
         COPY_K=_COPY_K,
         GATHER_EMBED=gather_next_embed,
-        num_warps=sample_warps,
+        num_warps=4,
     )

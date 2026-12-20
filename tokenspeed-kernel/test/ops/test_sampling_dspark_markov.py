@@ -451,12 +451,7 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
         dtype=dtype,
         seed=103,
     )
-    expected_block_v = (
-        4096
-        if torch.version.hip is None and dtype in (torch.bfloat16, torch.float16)
-        else 2048
-    )
-    assert ws.block_size_v == expected_block_v
+    assert ws.block_size_v == 2048
     t_pool.fill_(0.85)
     k_pool[3] = 1
     slots = torch.arange(rows, device="cuda", dtype=torch.int32)
