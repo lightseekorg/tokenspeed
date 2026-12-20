@@ -321,8 +321,10 @@ without decode graphs (`--enforce-eager`) always verify the full window, and
 no table caps their trees. Attention DP and vocabulary-sharded or DP-sampled logits
 verify the full window too, but an explicit
 `TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees. Where rounds
-draft at a W=0 entry (all of those, and sampled trees) it reads as the
-nearest lower row's entry there.
+draft at a W=0 entry (all of those) it reads as the nearest lower row's entry
+there. Sampled trees take W=0 rounds as greedy ones do: a root alone has no
+draft token to accept, so its verify samples the root's token from the
+target's distribution, as a plain decode does.
 
 ## Draft-prob rejection sampling
 

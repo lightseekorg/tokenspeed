@@ -611,7 +611,8 @@ class EagleHarness(Eagle4):
         the table its rounds read (None: none): the verify width table's
         first row with a W=0 entry, where the host launches each round's
         depths and picks its verify graph (a device policy with narrower
-        verify graphs, not in exec mode 2, greedy trees).
+        verify graphs, not in exec mode 2), greedy or sampled trees alike
+        (``_write_root_tree``).
         A round is W=0 where its batch's entry for the batch's mean prompt
         length is (``_skip_round``). Its one-row verify graphs from that padded
         batch draft K/V only, so a round from it reads no draft output and the
@@ -634,11 +635,10 @@ class EagleHarness(Eagle4):
             not isinstance(self.policy, DevicePolicy)
             or self._verify_full_only()
             or self.measurement is not None
-            or self.harness.sampled_trees
         ):
             logger.warning(
-                "EAGLE-Harness W=0 rounds need host-launched greedy rounds on "
-                "narrower verify graphs; running without them"
+                "EAGLE-Harness W=0 rounds need host-launched rounds on narrower "
+                "verify graphs; running without them"
             )
             return 0, None
         if not self.tree_spec.root_verify_supported:
@@ -1695,8 +1695,9 @@ class EagleHarness(Eagle4):
         root alone (the token ``draft`` wrote at pool node 0), the next
         round's inputs; slots past it repeat the root with parent -1, as
         ``_write_verify_tree``'s unused slots do. Eager, on the live rows.
-        W=0 rounds are greedy (``_make_w0_from`` refuses sampled trees), so
-        no draft q is published."""
+        It publishes no draft q: the root has no child, so a sampled tree's
+        verify reads no q and draws the root's token from p' alone, as a
+        plain decode samples it (greedy: its argmax)."""
         pool, state = self._pool, self._round
         top_index = state["top_index"][:bs]
         top_index[:, 0].zero_()

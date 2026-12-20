@@ -315,5 +315,55 @@ def test_sampled_tree_emits_the_target_distribution(route):
     _assert_follows(torch.cat(first), p_root, "first token")
 
 
+@pytest.mark.parametrize("route", list(ROUTES))
+def test_a_root_only_tree_samples_as_a_plain_decode(route):
+    """An EAGLE-Harness W=0 round's tree: the root alone, every slot repeating
+    it with parent -1 and its rows past the root zero (a narrower verify pads
+    them), over the draft q an earlier round published for these requests.
+    The root has no child, so no q is read: every request accepts the root
+    alone, a sampling request's token follows p' of the root row, as a plain
+    decode draws it, and a greedy request in the same batch emits the
+    root row's argmax."""
+    n, nc, rounds = 8, 8, 160
+    generator = torch.Generator().manual_seed(3)
+    greedy = dict(temperature=0.0, top_k=-1, top_p=1.0)
+    params = [greedy if b % 2 else ROUTES[route] for b in range(BS)]
+    backend = _backend(n, params, f"root_{route}", tree=True)
+    root_logits = torch.randn(VOCAB, generator=generator) * 2
+    p_root = _route_probs(root_logits, ROUTES[route])
+    best = int(root_logits.argmax())
+    logits = torch.zeros(BS, n, VOCAB)
+    logits[:, 0] = root_logits
+    logits = logits.flatten(0, 1).cuda()
+    root = 7
+    candidates = torch.full((BS, n), root, dtype=torch.int32, device="cuda")
+    parents = torch.full((BS, n), -1, dtype=torch.int32, device="cuda")
+    depths = torch.zeros((BS, n), dtype=torch.int32, device="cuda")
+    # A drafted round's tables: every node past the root sampled, its q
+    # proposing the root token alone.
+    rows = BS + 1
+    q = torch.zeros(rows, n, nc)
+    q[:, :, 0] = 1.0
+    q_ids = torch.full((rows, n, nc), root, dtype=torch.int32)
+    slot = torch.arange(-1, n - 1, dtype=torch.int32).repeat(rows, 1)
+    pos = torch.zeros(rows, n, dtype=torch.int32)
+    draft_q = DraftTreeQ(
+        q=q.cuda(), q_ids=q_ids.cuda(), slot=slot.cuda(), pos=pos.cuda()
+    )
+    first = []
+    for step in range(rounds):
+        predict, accept_length = backend.verify(
+            LogitsProcessorOutput(next_token_logits=logits.clone()),
+            _info(16 * step, None),
+            candidates,
+            tree=TreeVerifyBatch(parents=parents, depths=depths, draft_q=draft_q),
+        )
+        assert (accept_length == 1).all()
+        predict = predict.view(BS, n)[:, 0].cpu()
+        assert (predict[1::2] == best).all()
+        first.append(predict[::2])
+    _assert_follows(torch.cat(first), p_root, "root token")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
