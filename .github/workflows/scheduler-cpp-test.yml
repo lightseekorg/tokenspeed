@@ -119,7 +119,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo sysctl -w vm.mmap_rnd_bits=28
-          actual="$(sysctl -n vm.mmap_rnd_bits)"
+          actual="$(sudo sysctl -n vm.mmap_rnd_bits)"
           if [[ "$actual" -ne 28 ]]; then
             echo "expected vm.mmap_rnd_bits=28, got ${actual}" >&2
             exit 1
