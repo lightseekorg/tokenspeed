@@ -684,13 +684,36 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
             gl.zeros([HISTORY, 16], gl.float32, rows_layout)
         )
         gl.barrier()
-        for back in range(start.to(gl.int32)):
-            record = start.to(gl.int32) - 1 - back
-            decayed_key = history_keys.index(record).load(score_channels) * record_decay
-            history_scores.index(record).store(
-                gl.sum(window_score_rows * decayed_key[None, :], axis=1)
+        if TOKENS_PER_SEQUENCE == 6 and CAPACITY == 16 and D == 128 and H == 12:
+            # Fetch the next record while scoring the current one. Leave the
+            # last score outside the loop so a single record needs no lookahead.
+            live_count = start.to(gl.int32)
+            this_key = history_keys.index(live_count - 1).load(score_channels)
+            this_decay = history_decays.index(live_count - 1).load(score_channels)
+            for back in range(live_count - 1):
+                current = live_count - 1 - back
+                next_key = history_keys.index(current - 1).load(score_channels)
+                next_decay = history_decays.index(current - 1).load(score_channels)
+                weighted_key = this_key * record_decay
+                record_decay *= this_decay
+                history_scores.index(current).store(
+                    gl.sum(window_score_rows * weighted_key[None, :], axis=1)
+                )
+                this_key = next_key
+                this_decay = next_decay
+            final_key = this_key * record_decay
+            history_scores.index(0).store(
+                gl.sum(window_score_rows * final_key[None, :], axis=1)
             )
-            record_decay *= history_decays.index(record).load(score_channels)
+            record_decay *= this_decay
+        else:
+            for back in range(start.to(gl.int32)):
+                record = start.to(gl.int32) - 1 - back
+                decayed_key = history_keys.index(record).load(score_channels) * record_decay
+                history_scores.index(record).store(
+                    gl.sum(window_score_rows * decayed_key[None, :], axis=1)
+                )
+                record_decay *= history_decays.index(record).load(score_channels)
         acc = cdna5.wmma(
             history_scores.reinterpret(gl.float32, [HISTORY, 16], rows_shared)
             .permute([1, 0])

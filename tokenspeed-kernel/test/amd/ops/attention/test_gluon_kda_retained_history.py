@@ -142,9 +142,10 @@ def _case(
     both_gates=False,
     state_dtype=torch.float32,
     output_norm=False,
+    heads=1,
 ):
     torch.manual_seed(611)
-    heads, dim = 1, 128
+    dim = 128
     lengths = [width] if lengths is None else lengths
     batch = len(lengths)
     pages = batch + 2
@@ -1041,6 +1042,14 @@ def test_retained_gfx1250_output_norm_matches_the_separate_norm(batch, width, nu
 @pytest.mark.parametrize(
     "case",
     [
+        pytest.param(
+            dict(capacity=16, width=6, initial_length=1, heads=12),
+            id="single-record",
+        ),
+        pytest.param(
+            dict(capacity=16, width=6, initial_length=10, heads=12),
+            id="last-fitting-history",
+        ),
         pytest.param(dict(capacity=8, width=4, initial_length=2), id="fits"),
         pytest.param(
             dict(capacity=8, width=4, initial_length=6, strided=False),
