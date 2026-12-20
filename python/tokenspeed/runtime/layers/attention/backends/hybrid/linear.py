@@ -233,6 +233,13 @@ class HybridLinearAttnBackend(AttentionBackend):
             backend.needs_remote_cache_admissions for backend in self.child_backends()
         )
 
+    @property
+    def requires_npu_graph_update(self) -> bool:
+        return any(
+            getattr(backend, "requires_npu_graph_update", True)
+            for backend in self.child_backends()
+        )
+
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         for backend in self.child_backends():
             backend.prepare_remote_cache_slots(slot_indices)

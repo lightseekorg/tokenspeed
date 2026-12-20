@@ -198,20 +198,25 @@ class NanGuard:
         )
 
     def merge_oov(
-        self, output_tokens: torch.Tensor, ctx: ForwardContext, vocab_size: int
+        self,
+        output_tokens: torch.Tensor,
+        ctx: ForwardContext,
+        vocab_size: int,
+        flags_out: torch.Tensor | None = None,
     ) -> None:
         """Backstop: flag requests whose sampled ids fall outside [0, vocab).
 
         Catches corruption past the logits (sampler/verify kernel output) and
         covers DP-sharded steps. Token ids are already rank-synced here.
         """
+        target_flags = self.flags if flags_out is None else flags_out
         layout = ctx.output_layout
         if (
             output_tokens.device.type == "npu"
             and layout.num_extends == 0
             and layout.num_decodes > 0
             and layout.decode_width >= 1
-            and self.flags.dtype == torch.int32
+            and target_flags.dtype == torch.int32
         ):
             from tokenspeed_kernel.ops.sampling.ascend import (
                 has_nan_merge_oov_decode,
@@ -221,12 +226,16 @@ class NanGuard:
             if has_nan_merge_oov_decode():
                 nan_merge_oov_decode_npu(
                     output_tokens.reshape(-1),
-                    self.flags,
+                    target_flags,
                     int(vocab_size),
                     int(layout.decode_width),
                 )
                 return
-        self._or_per_request((output_tokens < 0) | (output_tokens >= vocab_size), ctx)
+        self._or_per_request(
+            (output_tokens < 0) | (output_tokens >= vocab_size),
+            ctx,
+            flags_out=target_flags,
+        )
 
     def audit_input_logprob_targets(
         self,
@@ -278,11 +287,18 @@ class NanGuard:
         """Async D2H of this step's flags (order with the copy event)."""
         return self.flags[: self._bs].to("cpu", non_blocking=True)
 
-    def _or_per_request(self, rows: torch.Tensor, ctx: ForwardContext) -> None:
+    def _or_per_request(
+        self,
+        rows: torch.Tensor,
+        ctx: ForwardContext,
+        *,
+        flags_out: torch.Tensor | None = None,
+    ) -> None:
         """OR a per-row bool vector into per-request flags.
 
         Prefill rows may be omitted; flags always use original request rows.
         """
+        target_flags = self.flags if flags_out is None else flags_out
         ne = ctx.num_extends
         nd = ctx.bs - ne
         layout = ctx.output_layout
@@ -290,9 +306,9 @@ class NanGuard:
         decode_requests = layout.decode_request_slice
         decode_outputs = layout.decode_output_slice
         if layout.num_prefill_outputs:
-            self.flags[prefill] |= rows[prefill].to(torch.int32)
+            target_flags[prefill] |= rows[prefill].to(torch.int32)
         if nd > 0:
-            self.flags[decode_requests] |= (
+            target_flags[decode_requests] |= (
                 rows[decode_outputs].view(nd, -1).any(dim=-1).to(torch.int32)
             )
 
@@ -316,7 +332,9 @@ class _DisabledNanGuard(NanGuard):
     def audit_logits(self, logits_output, ctx) -> None:
         pass
 
-    def merge_oov(self, output_tokens, ctx, vocab_size) -> None:
+    def merge_oov(
+        self, output_tokens, ctx, vocab_size, flags_out=None
+    ) -> None:
         pass
 
     def audit_input_logprob_targets(

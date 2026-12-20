@@ -483,6 +483,7 @@ class R2ContractAndUnitTests(unittest.TestCase):
         if torch is None:
             self.skipTest("torch not available on CPU host")
         import tokenspeed.runtime.execution.model_executor as me_mod
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
         from tokenspeed.runtime.execution.model_executor import ModelExecutor
         import tokenspeed_kernel_npu.ops.metadata as npu_meta_mod
 
@@ -529,7 +530,9 @@ class R2ContractAndUnitTests(unittest.TestCase):
         def _fake_mega_prep(**kwargs):
             prep_calls.append(kwargs["bs"])
 
-        def _fake_forward_step(*, bs, mega_prepared=False, **kwargs):
+        def _fake_forward_step(*, bs, mega_prepared=False, settle=None, **kwargs):
+            if mega_prepared and settle is not None:
+                settle()
             step_calls.append((executor.config.grammar_backend, bs, mega_prepared))
             return (
                 torch.zeros((bs, 4), dtype=torch.int32),
@@ -676,7 +679,13 @@ class R2ContractAndUnitTests(unittest.TestCase):
         ), unittest.mock.patch.object(
             me_mod, "setup_grammar_step", lambda **kwargs: None
         ):
-            for backend, expected_mega in (("none", True), (None, True), ("xgrammar", False)):
+            active_grammar = SimpleNamespace(grammars=[object()], advance_mask=None)
+            for backend, g_in in (
+                ("none", None),
+                (None, None),
+                ("xgrammar", None),
+                ("xgrammar", active_grammar),
+            ):
                 executor.config.grammar_backend = backend
                 ModelExecutor.execute_forward_op(
                     executor,
@@ -688,20 +697,65 @@ class R2ContractAndUnitTests(unittest.TestCase):
                     sampled_top_k=0,
                     stop_criteria=(),
                     admission_ids=[1],
+                    grammar_inputs=g_in,
                 )
 
-        self.assertEqual(plan_calls, [("none", 1), (None, 1)])
-        self.assertEqual(prep_calls, [1, 1])
+        self.assertEqual(plan_calls, [("none", 1), (None, 1), ("xgrammar", 1)])
+        self.assertEqual(prep_calls, [1, 1, 1])
         self.assertEqual(
             step_calls,
-            [("none", 1, True), (None, 1, True), ("xgrammar", 1, False)],
+            [
+                ("none", 1, True),
+                (None, 1, True),
+                ("xgrammar", 1, True),
+                ("xgrammar", 1, False),
+            ],
         )
+
+        # Capturable grammar (including Ascend NpuCapturableGrammarExecutor)
+        # must still take mega_interstep_decode_prep and dispatch setup_grammar_step
+        # inside settle() so the graph host node receives its add_batch.
+        from tokenspeed.runtime.grammar.capturable_grammar import (
+            CapturableGrammarExecutor,
+        )
+
+        executor.grammar_runtime = object.__new__(CapturableGrammarExecutor)
+        executor.config.grammar_backend = "xgrammar"
+        grammar_calls = []
+        sentinel = object()
+
+        def _fake_setup_grammar(**kwargs):
+            grammar_calls.append(kwargs["grammar_inputs"])
+            return sentinel
+
+        with unittest.mock.patch.object(
+            npu_meta_mod, "mega_interstep_decode_prep", _fake_mega_prep
+        ), unittest.mock.patch.object(
+            me_mod, "setup_grammar_step", _fake_setup_grammar
+        ):
+            for g_in in (None, active_grammar):
+                res = ModelExecutor.execute_forward_op(
+                    executor,
+                    forward_op,
+                    [],
+                    ngram_inputs=None,
+                    request_history_seeds=None,
+                    input_logprob_plan=None,
+                    sampled_top_k=0,
+                    stop_criteria=(),
+                    admission_ids=[1],
+                    grammar_inputs=g_in,
+                )
+                self.assertIs(res.grammar_completion, sentinel)
+        self.assertEqual(grammar_calls, [None, active_grammar])
+        self.assertEqual(step_calls[-2:], [("xgrammar", 1, True), ("xgrammar", 1, True)])
 
     def test_plan_packed_block_tables_host_and_stage_mega_interstep_h2d(self):
         if torch is None:
             self.skipTest("torch not available on CPU host")
         import numpy as np
         from tokenspeed.runtime.execution.input_buffer import InputBuffers
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
         from tokenspeed.runtime.execution.model_executor import ModelExecutor
 
         executor = object.__new__(ModelExecutor)
@@ -776,6 +830,425 @@ class R2ContractAndUnitTests(unittest.TestCase):
             [[0, 10, 11, 12, -1], [20, 21, 22, -1, -1]],
         )
         self.assertEqual(tables["kda_state"].tolist(), [[3, 4], [5, 6]])
+
+    def test_detect_platform_prefers_npu_over_cuda(self):
+        from unittest.mock import patch
+
+        from tokenspeed_kernel import platform as plat_mod
+
+        fake_npu = plat_mod.PlatformInfo(
+            vendor="ascend",
+            arch_version=plat_mod.ArchVersion(9, 1),
+            device_name="Ascend910B2C",
+            device_count=1,
+            total_memory=64 << 30,
+            memory_bandwidth=0.0,
+            sm_count=24,
+            max_threads_per_sm=0,
+            max_shared_memory_per_sm=0,
+        )
+        with (
+            patch.object(plat_mod, "_npu_is_available", return_value=True),
+            patch.object(plat_mod, "_detect_npu_platform", return_value=fake_npu),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(
+                plat_mod,
+                "_detect_cuda_platform",
+                side_effect=AssertionError("must not pick CUDA when NPU is available"),
+            ),
+        ):
+            info = plat_mod._detect_platform()
+        self.assertEqual(info.vendor, "ascend")
+        self.assertFalse(info.is_nvidia)
+
+    def test_fallback_try_mega_prepare_merges_target_and_draft_into_single_launch(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+        from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+        from tokenspeed_kernel_npu.ops import metadata as meta_mod
+
+        events: list[str] = []
+        launches: list[dict] = []
+
+        runner = ForwardStepRunner.__new__(ForwardStepRunner)
+        runner.device = "npu:0"
+        runner.draft_attn_backend = object()
+        runner.drafter = SimpleNamespace(
+            draft_seq_lens_buf=torch.zeros(8, dtype=torch.int32)
+        )
+
+        def fake_collect(
+            padded_bs,
+            actual_bs,
+            req_pool_indices,
+            seq_lens,
+            *,
+            forward_mode,
+            block_tables,
+            use_graph,
+            include_draft=True,
+        ):
+            events.append(f"collect:{include_draft}")
+            self.assertTrue(include_draft)
+            return {
+                "unpacked_tables": {"sources": [torch.zeros((4, 2), dtype=torch.int32)]},
+                "kda_op": None,
+                "kda_qsl_op": None,
+                "tls_op": None,
+                "finalize": lambda: events.append("finalize"),
+            }
+
+        runner.collect_mega_decode_ops = fake_collect
+
+        seq_lens = torch.tensor([16, 24, 32, 40], dtype=torch.int32)
+        req_pool = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+
+        def fake_launch(**kwargs):
+            events.append("launch")
+            launches.append(kwargs)
+
+        with (
+            patch.object(meta_mod, "mega_decode_tables_and_state_available", return_value=True),
+            patch.object(meta_mod, "mega_decode_tables_and_state", side_effect=fake_launch),
+        ):
+            ok = runner._try_mega_prepare_decode_metadata(
+                4,
+                4,
+                req_pool,
+                seq_lens,
+                forward_mode=ForwardMode.DECODE,
+                use_graph=True,
+                settle=lambda: events.append("settle"),
+                block_tables={},
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(events, ["collect:True", "settle", "launch", "finalize"])
+        self.assertEqual(runner.drafter.draft_seq_lens_buf[:4].tolist(), [16, 24, 32, 40])
+
+    def test_dflash_context_cache_locations_reuses_decode_window_without_kernel(self):
+        from types import SimpleNamespace
+
+        from tokenspeed.runtime.execution.drafter.dflash import DFlash
+        from tokenspeed.runtime.layers.attention.backends.paged.router import (
+            CacheGroupRouter,
+        )
+
+        bs, width = 4, 8
+        precomputed = torch.arange(bs * width, dtype=torch.int64) + 100
+        router = CacheGroupRouter.__new__(CacheGroupRouter)
+        router._stacks = SimpleNamespace(decode_locs=precomputed.unsqueeze(0))
+        router._decode_request_offset = 0
+        router.spec_num_tokens = width
+        router.decode_write_locations = SimpleNamespace(tokens_per_req=width)
+        router._draft_history_index = lambda: 0
+
+        uniform_calls = []
+        router.draft_write_locations_uniform = (
+            lambda out, starts, w: uniform_calls.append((starts.tolist(), w))
+        )
+
+        drafter = DFlash.__new__(DFlash)
+        drafter.attn_backend = router
+        drafter.spec_num_tokens = width
+        drafter.draft_query_width = width
+        drafter.tree_spec = None
+        drafter._mega_post_verify_state = None
+        drafter.context_starts_buf = torch.zeros(bs, dtype=torch.int64)
+        drafter.context_locs_buf = torch.zeros(bs * width, dtype=torch.int64)
+        drafter.input_buffers = SimpleNamespace(
+            positions_buf=torch.arange(bs * width, dtype=torch.int64)
+        )
+
+        ctx = SimpleNamespace(
+            num_extends=0, bs=bs, input_num_tokens=bs * width, decode_query_indptr=None
+        )
+        locs = DFlash._context_cache_locations(drafter, ctx)
+        self.assertEqual(locs.data_ptr(), precomputed.data_ptr())
+        self.assertEqual(locs.tolist(), precomputed.tolist())
+        self.assertEqual(uniform_calls, [])
+
+        # DSpark (narrowed draft_query_width) must fall back to draft_write_locations_uniform.
+        drafter.draft_query_width = width - 1
+        DFlash._context_cache_locations(drafter, ctx)
+        self.assertEqual(len(uniform_calls), 1)
+
+        # Active _mega_post_verify_state (decode_locs already overwritten for next proposal) must fall back.
+        drafter.draft_query_width = width
+        drafter._mega_post_verify_state = (bs, None, None)
+        DFlash._context_cache_locations(drafter, ctx)
+        self.assertEqual(len(uniform_calls), 2)
+
+    def test_non_mrope_skips_mrope_padding_scrub_and_pure_decode_history_skips_cumsum(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from tokenspeed.runtime.execution.input_buffer import InputBuffers
+
+        ib = InputBuffers(
+            max_bs=8,
+            max_num_tokens=64,
+            state_write_padding_pool_index=16,
+            device="cpu",
+            model_is_mrope=False,
+        )
+        ib.mrope_positions_buf.fill_(77)
+
+        # Pure decode history layout must not call torch.cumsum.
+        with patch.object(
+            torch,
+            "cumsum",
+            side_effect=AssertionError("pure decode history should use arange, not cumsum"),
+        ):
+            ib.prepare_request_token_history_inputs(
+                batch_size=4, num_extends=0, decode_width=8
+            )
+        self.assertEqual(ib.input_start_offsets_buf[:5].tolist(), [0, 8, 16, 24, 32])
+        self.assertEqual(ib.active_request_mask_buf[:4].tolist(), [True, True, True, True])
+
+        # Non-MRoPE fallback scrub must leave mrope_positions_buf untouched.
+        ib._pad_tape = None
+        fwd = SimpleNamespace(
+            request_ids=["r0", "r1"],
+            num_extends=lambda: 0,
+            request_pool_indices=[0, 1],
+            input_lengths=[8, 8],
+            decode_input_ids=None,
+            execution_slots=[0, 1],
+            execution_slot_fresh=[False, False],
+            extend_prefix_lens=[],
+            prefill_lengths=[],
+        )
+        states = SimpleNamespace(
+            has_request_token_history=False,
+            valid_cache_lengths=torch.tensor([10, 20], dtype=torch.int32),
+        )
+        with patch(
+            "tokenspeed.runtime.execution.input_buffer.fused_decode_input_prep",
+            side_effect=lambda **kw: None,
+        ):
+            ib.fill_input_buffers(fwd, states, total_tokens=16)
+        self.assertTrue((ib.mrope_positions_buf == 77).all().item())
+
+    def test_deferred_verify_packs_d2h_and_fuses_frontier_and_overlaps_clamp_on_d2h_stream(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+        from tokenspeed.runtime.execution.model_executor import ModelExecutor
+        from tokenspeed.runtime.execution.nan_guard import NanGuard
+        from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+        from tokenspeed.runtime.sampling.backends.ascend_full import (
+            AscendFullSamplingBackend,
+        )
+
+        bs, width, vocab = 4, 8, 128
+        max_pad = 8
+        pack_size = max_pad * width + 3 * max_pad
+        pack_buf = torch.zeros(pack_size, dtype=torch.int32)
+        pred_view = pack_buf[: bs * width]
+        acc_view = pack_buf[max_pad * width : max_pad * width + bs]
+        req_ends_view = pack_buf[max_pad * width + max_pad : max_pad * width + 2 * max_pad]
+        nan_pack_view = pack_buf[max_pad * width + 2 * max_pad : max_pad * width + 3 * max_pad]
+
+        # Build minimal AscendFullSamplingBackend stub without hardware init.
+        sb = AscendFullSamplingBackend.__new__(AscendFullSamplingBackend)
+        sb.config = SimpleNamespace(
+            enable_output_cumulative_probs=False,
+            enable_output_logprobs=False,
+        )
+        sb._max_pad_bs = max_pad
+        sb._predict_max = max_pad * width
+        sb._output_pack_buf = pack_buf
+        sb._accept_length_buf = pack_buf[max_pad * width : max_pad * width + max_pad]
+        sb._request_ends_pack_buf = req_ends_view
+        sb._nan_flags_pack_buf = nan_pack_view
+        sb._last_verify_flags = (False, False, False, False)
+        sb._armed_nan = False
+
+        def _arm():
+            sb._armed_nan = True
+
+        def _consume():
+            used = sb._armed_nan
+            sb._armed_nan = False
+            return used
+
+        def _clear():
+            sb._armed_nan = False
+
+        sb.arm_packed_nan_flags = _arm
+        sb.consume_packed_nan_flags = _consume
+        sb.clear_packed_nan_flags = _clear
+
+        # Simulate NpuLiteDFlash with deferred verify & Op2 frontier fusion.
+        class _FakeLiteDFlash:
+            supports_mega_post_verify_prep = False
+            supports_fused_state_publish = True
+            draft_sampler = None
+
+            def __init__(self):
+                self._verified_lengths = None
+                self._frontier_advanced = False
+
+            def rewrite_verify_outputs(self, ctx, tokens, lengths):
+                self._verified_lengths = lengths
+
+            def arm_state_publish(self, indices):
+                pass
+
+            def run(self, base_ctx, logits_output, output_tokens, accept_lengths):
+                self._frontier_advanced = True
+                return torch.zeros((base_ctx.bs, width), dtype=torch.int32)
+
+            def consume_published_in_draft(self):
+                return True
+
+            def consume_frontier_advanced_in_draft(self):
+                v = self._frontier_advanced
+                self._frontier_advanced = False
+                return v
+
+        drafter = _FakeLiteDFlash()
+        executor = ModelExecutor.__new__(ModelExecutor)
+        executor.drafter = drafter
+        executor.sampling_backend = sb
+        executor.tree_spec = None
+        executor.full_vocab_topk = None
+        executor._simulated_accept_length = None
+        executor.grammar_runtime = None
+        executor.config = SimpleNamespace(pp_size=1, pp_rank=0, spec_num_tokens=width)
+        executor.device = "cpu"
+        executor.request_ends = torch.zeros(max_pad, dtype=torch.int32)
+        executor.nan_guard = NanGuard(max_pad, "cpu")
+        executor.input_buffers = SimpleNamespace(
+            req_pool_indices_buf=torch.arange(max_pad, dtype=torch.int64),
+            state_write_req_pool_indices_buf=torch.arange(max_pad, dtype=torch.int64),
+            input_lengths_buf=torch.full((max_pad,), width, dtype=torch.int32),
+            extend_prompt_lens_buf=torch.zeros(max_pad, dtype=torch.int32),
+            state_write_padding_pool_index=max_pad,
+        )
+
+        stop_req_ends_ptrs = []
+
+        def fake_apply_stop(
+            indices, tokens, lengths, in_lens, ext_lens, req_ends, **kwargs
+        ):
+            stop_req_ends_ptrs.append(req_ends.data_ptr())
+            req_ends.copy_(torch.tensor([0, 1, 0, 0], dtype=torch.int32))
+
+        executor.runtime_states = SimpleNamespace(
+            apply_stop_conditions=fake_apply_stop,
+            vocab_size=vocab,
+            valid_cache_lengths=torch.zeros(max_pad + 1, dtype=torch.int32),
+            ngram_accepted_tokens=None,
+        )
+
+        def fake_sample_and_verify(logits_out, sampling_info, ctx, candidates):
+            pred_view.fill_(5)
+            pred_view[2 * width] = vocab + 10  # OOV on row 2
+            acc_view.copy_(torch.tensor([3, 0, 2, 4], dtype=torch.int32))
+            nan_pack_view[1] = 1  # NaN on row 1
+            return pred_view, acc_view
+
+        executor._sample_and_verify = fake_sample_and_verify
+
+        ctx = SimpleNamespace(
+            bs=bs,
+            num_extends=0,
+            forward_mode=ForwardMode.DECODE,
+            decode_query_indptr=None,
+            output_layout=ForwardOutputLayout(0, 0, bs, width),
+        )
+        from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+
+        logits_out = LogitsProcessorOutput(next_token_logits=None)
+        sampling_info = SimpleNamespace(vocab_mask=None)
+
+        out_tok, out_acc = ModelExecutor._run_sampling(
+            executor, logits_out, sampling_info, ctx, candidates=torch.zeros((bs, width), dtype=torch.int32)
+        )
+        self.assertEqual(stop_req_ends_ptrs, [req_ends_view.data_ptr()])
+        self.assertEqual(sb.last_verify_flags, (False, False, True, True))
+        self.assertEqual(executor._mega_post_verify_flags, (False, False, True, True))
+
+        # Verify NanGuard.merge_oov merges OOV bit directly into _nan_flags_pack_buf.
+        executor.nan_guard.merge_oov(out_tok, ctx, vocab, flags_out=sb._nan_flags_pack_buf)
+        self.assertEqual(nan_pack_view[:bs].tolist(), [0, 1, 1, 0])
+        self.assertEqual(executor.nan_guard.flags[:bs].tolist(), [0, 0, 0, 0])
+
+        # Verify drafter_accept_lengths is skipped and frontier_in_draft updates flags.
+        executor.forward_step = SimpleNamespace(draft_overlap=None)
+        executor.attn_backend = SimpleNamespace(
+            prepare_pending_recurrent_state=lambda *a, **kw: None,
+            prepare_recurrent_state_acceptance=lambda *a, **kw: None,
+            prepare_cache_batch=lambda *a, **kw: None,
+            writeback_accepted_kv=lambda *a, **kw: None,
+        )
+        executor.dspark_context_producer = None
+        executor.device_module = SimpleNamespace(current_stream=lambda: None)
+        executor._run_target_forward = lambda c: logits_out
+        executor._decode_candidates = lambda c: torch.zeros((bs, width), dtype=torch.int32)
+        executor._record_draft_final_cache_step = lambda ne: None
+        drafter.prepare_target_forward = lambda c: None
+        drafter.target_forward_context = lambda c: nullcontext()
+        drafter.clear_mega_post_verify_state = lambda: None
+
+        with patch(
+            "tokenspeed.runtime.execution.model_executor.drafter_accept_lengths",
+            side_effect=AssertionError("redundant drafter_accept_lengths clamp must be skipped"),
+        ):
+            ModelExecutor._forward_step(executor, bs=bs, ctx=ctx, sampling_info=sampling_info)
+
+        self.assertTrue(executor._last_step_mega_frontier_advanced)
+        self.assertTrue(executor._last_step_mega_packed_d2h)
+        self.assertTrue(executor._last_step_mega_packed_nan)
+        self.assertEqual(sb.last_verify_flags, (False, True, True, True))
+
+        # Verify plugin MegaDraftRuntime / NpuLiteDFlash enable_advance_frontier wiring.
+        dflash_verify_path = (
+            PLUGIN_ROOT
+            / "tokenspeed_longcat"
+            / "kernels"
+            / "_ascend"
+            / "dflash_verify.py"
+        )
+        plugin_dflash_path = (
+            PLUGIN_ROOT
+            / "tokenspeed_longcat"
+            / "models"
+            / "lite"
+            / "_ascend"
+            / "non_bitwise"
+            / "dflash.py"
+        )
+        if dflash_verify_path.exists() and plugin_dflash_path.exists():
+            dv_src = dflash_verify_path.read_text(encoding="utf-8")
+            pd_src = plugin_dflash_path.read_text(encoding="utf-8")
+            self.assertIn("enable_advance_frontier=advance_frontier", dv_src)
+            self.assertIn("d._frontier_advanced_in_draft = advance_frontier", dv_src)
+            self.assertIn("def consume_frontier_advanced_in_draft", pd_src)
+            self.assertIn("_verified_lengths_unclamped", pd_src)
+
+    def test_mega_decode_prep_asc_has_zero_tile_and_batched_scalar_stores(self):
+        asc_path = (
+            KERNEL_ROOT
+            / "src"
+            / "metadata"
+            / "npu_metadata_ops"
+            / "mega_decode_prep.asc"
+        )
+        if not asc_path.exists():
+            self.skipTest(f"kernel repo not adjacent at {asc_path}")
+        src = asc_path.read_text(encoding="utf-8")
+        self.assertIn("zero_i32", src)
+        self.assertIn("pipe.InitBuffer(zero_buf, kMegaTableTile * sizeof(int32_t));", src)
+        self.assertIn("PipeBarrier<PIPE_MTE3>();", src)
+        self.assertIn("single_tile_pos", src)
 
 
 if __name__ == "__main__":

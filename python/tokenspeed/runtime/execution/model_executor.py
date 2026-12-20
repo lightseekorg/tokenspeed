@@ -769,6 +769,7 @@ class ModelExecutor:
                 state_write_padding_pool_index=config.max_req_pool_size,
                 device=self.device,
                 reads_state_checkpoints=config.state_checkpoint_in_forward,
+                model_is_mrope=config.model_is_mrope,
             )
             # Group-keyed zeroing requests carry scheduler (virtual) block IDs; this
             # rank's position in the KVP group selects the pages it owns.
@@ -916,10 +917,16 @@ class ModelExecutor:
         if config.spec_draft_tree:
             self._init_tree_spec(max_bs)
 
+        dev_type = getattr(self.device, "type", None)
+        is_npu_dev = (
+            dev_type == "npu"
+            if isinstance(dev_type, str)
+            else str(self.device) == "npu" or str(self.device).startswith("npu:")
+        )
         self.grammar_runtime = create_grammar_runtime(
             grammar_backend=config.grammar_backend,
             disable_capturable=config.disable_capturable_grammar,
-            is_nvidia=current_platform().is_nvidia,
+            is_nvidia=(not is_npu_dev and current_platform().is_nvidia),
             max_bs=max_bs,
             vocab_size=config.vocab_size,
             max_tokens_per_req=spec_num_tokens,
@@ -1132,9 +1139,16 @@ class ModelExecutor:
 
     def _get_d2h_stream(self):
         stream = getattr(self, "_d2h_stream", None)
-        if stream is None and self.device == "npu":
-            stream = self.device_module.Stream()
-            self._d2h_stream = stream
+        if stream is None:
+            dev_type = getattr(self.device, "type", None)
+            is_npu = (
+                dev_type == "npu"
+                if isinstance(dev_type, str)
+                else str(self.device) == "npu" or str(self.device).startswith("npu:")
+            )
+            if is_npu:
+                stream = self.device_module.Stream()
+                self._d2h_stream = stream
         return stream
 
     def _wait_prev_d2h_event(self, *, synchronize: bool = False) -> None:
@@ -1803,9 +1817,10 @@ class ModelExecutor:
             CapturableGrammarExecutor,
         )
 
+        runtime = getattr(self, "grammar_runtime", None)
         return (
-            self.grammar_runtime
-            if isinstance(self.grammar_runtime, CapturableGrammarExecutor)
+            runtime
+            if isinstance(runtime, CapturableGrammarExecutor)
             else None
         )
 
@@ -1816,9 +1831,10 @@ class ModelExecutor:
             EagerGrammarBuffers,
         )
 
+        runtime = getattr(self, "grammar_runtime", None)
         return (
-            self.grammar_runtime
-            if isinstance(self.grammar_runtime, EagerGrammarBuffers)
+            runtime
+            if isinstance(runtime, EagerGrammarBuffers)
             else None
         )
 
@@ -2098,6 +2114,7 @@ class ModelExecutor:
         drafter = self.drafter
         ib = self.input_buffers
         self._mega_post_verify_applied = False
+        self._mega_post_verify_flags = (False, False, False, False)
         if drafter is not None and hasattr(drafter, "clear_mega_post_verify_state"):
             drafter.clear_mega_post_verify_state()
         if (
@@ -2113,7 +2130,6 @@ class ModelExecutor:
             and self._simulated_accept_length is None
             and not self.sampling_backend.config.enable_output_cumulative_probs
             and not self.sampling_backend.config.enable_output_logprobs
-            and sampling_info.vocab_mask is None
             and logits_output.input_token_logprobs is None
             and type(self.runtime_states).apply_stop_conditions
             is RuntimeStates.apply_stop_conditions
@@ -2193,6 +2209,14 @@ class ModelExecutor:
                 has_defer = hasattr(self.sampling_backend, "arm_deferred_verify_counts")
                 if has_defer:
                     self.sampling_backend.arm_deferred_verify_counts()
+                has_pack_nan = (
+                    self.nan_guard.is_enabled
+                    and hasattr(self.sampling_backend, "arm_packed_nan_flags")
+                    and getattr(self.sampling_backend, "_nan_flags_pack_buf", None)
+                    is not None
+                )
+                if has_pack_nan:
+                    self.sampling_backend.arm_packed_nan_flags()
                 try:
                     output_tokens, accept_lengths = self._sample_and_verify(
                         logits_output, sampling_info, ctx, candidates
@@ -2202,13 +2226,55 @@ class ModelExecutor:
                         if hasattr(self.sampling_backend, "consume_deferred_verify_counts")
                         else None
                     )
+                    consumed_packed_nan = (
+                        bool(self.sampling_backend.consume_packed_nan_flags())
+                        if has_pack_nan
+                        and hasattr(self.sampling_backend, "consume_packed_nan_flags")
+                        else False
+                    )
                 finally:
                     if hasattr(self.sampling_backend, "clear_deferred_verify_counts"):
                         self.sampling_backend.clear_deferred_verify_counts()
+                    if hasattr(self.sampling_backend, "clear_packed_nan_flags"):
+                        self.sampling_backend.clear_packed_nan_flags()
                 counts_tensor, _ = (
                     deferred_counts if deferred_counts is not None else (None, None)
                 )
                 stop_indices = ib.state_write_req_pool_indices_buf[: ctx.bs]
+                pack_d2h_meta = (
+                    isinstance(self.sampling_backend, AscendFullSamplingBackend)
+                    and getattr(self.sampling_backend, "_max_pad_bs", 0) >= ctx.bs
+                    and getattr(self.sampling_backend, "_output_pack_buf", None)
+                    is not None
+                    and getattr(self.sampling_backend, "_accept_length_buf", None)
+                    is not None
+                    and getattr(self.sampling_backend, "_request_ends_pack_buf", None)
+                    is not None
+                    and output_tokens.data_ptr()
+                    == self.sampling_backend._output_pack_buf.data_ptr()
+                    and accept_lengths.data_ptr()
+                    == self.sampling_backend._accept_length_buf.data_ptr()
+                    and accept_lengths.numel() >= ctx.bs
+                )
+                packed_nan = pack_d2h_meta and consumed_packed_nan
+                request_ends_arg = (
+                    self.sampling_backend._request_ends_pack_buf[: ctx.bs]
+                    if pack_d2h_meta
+                    else self.request_ends[: ctx.bs]
+                )
+                if self.nan_guard.is_enabled:
+                    if packed_nan:
+                        nan_flags_arg = self.sampling_backend._nan_flags_pack_buf[
+                            : ctx.bs
+                        ]
+                    else:
+                        if consumed_packed_nan:
+                            self.nan_guard.flags[: ctx.bs] |= (
+                                self.sampling_backend._nan_flags_pack_buf[: ctx.bs]
+                            )
+                        nan_flags_arg = self.nan_guard.flags
+                else:
+                    nan_flags_arg = None
                 if drafter.run_mega_post_verify_prep(
                     ctx,
                     output_tokens=output_tokens,
@@ -2217,19 +2283,25 @@ class ModelExecutor:
                     stop_token_ids=self.runtime_states.stop_token_ids,
                     token_limits=self.runtime_states.token_limits,
                     stopped=self.runtime_states.stopped,
-                    request_ends=self.request_ends[: ctx.bs],
+                    request_ends=request_ends_arg,
                     padding_index=ib.state_write_padding_pool_index,
-                    nan_flags=(
-                        self.nan_guard.flags if self.nan_guard.is_enabled else None
-                    ),
+                    nan_flags=nan_flags_arg,
                     vocab_size=self.runtime_states.vocab_size,
                     counts=counts_tensor,
                     counts_pool_indices=(
                         stop_indices if counts_tensor is not None else None
                     ),
                 ):
+                    flags = (False, False, pack_d2h_meta, packed_nan)
+                    if hasattr(self.sampling_backend, "set_last_verify_flags"):
+                        self.sampling_backend.set_last_verify_flags(flags)
+                    self._mega_post_verify_flags = flags
                     self._mega_post_verify_applied = True
                     return output_tokens, accept_lengths
+                if consumed_packed_nan and self.nan_guard.is_enabled and packed_nan:
+                    self.nan_guard.flags[: ctx.bs] |= (
+                        self.sampling_backend._nan_flags_pack_buf[: ctx.bs]
+                    )
                 if counts_tensor is not None and hasattr(
                     self.sampling_backend, "_accumulate_accepted_prefix"
                 ):
@@ -2265,24 +2337,72 @@ class ModelExecutor:
             )
             if sampling_info.vocab_mask is None:
                 logits_output.logprob_scores = full_scores
-        output_tokens, accept_lengths = sample_with_diagnostics(
-            logits_output,
-            sampling_info,
-            ctx.output_layout,
-            lambda: self._sample_and_verify(
-                logits_output, sampling_info, ctx, candidates
-            ),
-            enabled=self.sampling_backend.config.enable_output_cumulative_probs,
-            # The drafter rewrites its verify outputs before anything reads
-            # them, the diagnostic included; the stop conditions below cut
-            # what the drafter has the round commit.
-            finalize=(
-                None
-                if drafter is None
-                else lambda tokens, lengths: drafter.rewrite_verify_outputs(
-                    ctx, tokens, lengths
-                )
-            ),
+        can_pack_d2h = (
+            ctx.num_extends == 0
+            and ctx.bs > 0
+            and isinstance(self.sampling_backend, AscendFullSamplingBackend)
+            and getattr(self.sampling_backend, "_max_pad_bs", 0) >= ctx.bs
+            and getattr(self.sampling_backend, "_output_pack_buf", None) is not None
+            and getattr(self.sampling_backend, "_accept_length_buf", None) is not None
+            and getattr(self.sampling_backend, "_request_ends_pack_buf", None)
+            is not None
+        )
+        has_pack_nan = (
+            can_pack_d2h
+            and self.nan_guard.is_enabled
+            and hasattr(self.sampling_backend, "arm_packed_nan_flags")
+            and getattr(self.sampling_backend, "_nan_flags_pack_buf", None) is not None
+        )
+        if has_pack_nan:
+            self.sampling_backend.arm_packed_nan_flags()
+        try:
+            output_tokens, accept_lengths = sample_with_diagnostics(
+                logits_output,
+                sampling_info,
+                ctx.output_layout,
+                lambda: self._sample_and_verify(
+                    logits_output, sampling_info, ctx, candidates
+                ),
+                enabled=self.sampling_backend.config.enable_output_cumulative_probs,
+                # The drafter rewrites its verify outputs before anything reads
+                # them, the diagnostic included; the stop conditions below cut
+                # what the drafter has the round commit.
+                finalize=(
+                    None
+                    if drafter is None
+                    else lambda tokens, lengths: drafter.rewrite_verify_outputs(
+                        ctx, tokens, lengths
+                    )
+                ),
+            )
+            consumed_packed_nan = (
+                bool(self.sampling_backend.consume_packed_nan_flags())
+                if has_pack_nan
+                and hasattr(self.sampling_backend, "consume_packed_nan_flags")
+                else False
+            )
+        finally:
+            if has_pack_nan and hasattr(
+                self.sampling_backend, "clear_packed_nan_flags"
+            ):
+                self.sampling_backend.clear_packed_nan_flags()
+        pack_d2h_meta = (
+            can_pack_d2h
+            and output_tokens.data_ptr()
+            == self.sampling_backend._output_pack_buf.data_ptr()
+            and accept_lengths.data_ptr()
+            == self.sampling_backend._accept_length_buf.data_ptr()
+            and accept_lengths.numel() >= ctx.bs
+        )
+        packed_nan = pack_d2h_meta and consumed_packed_nan
+        if consumed_packed_nan and not packed_nan and self.nan_guard.is_enabled:
+            self.nan_guard.flags[: ctx.bs] |= (
+                self.sampling_backend._nan_flags_pack_buf[: ctx.bs]
+            )
+        request_ends_arg = (
+            self.sampling_backend._request_ends_pack_buf[: ctx.bs]
+            if pack_d2h_meta
+            else self.request_ends[: ctx.bs]
         )
         self.runtime_states.apply_stop_conditions(
             ib.state_write_req_pool_indices_buf[: ctx.bs],
@@ -2290,12 +2410,17 @@ class ModelExecutor:
             accept_lengths,
             ib.input_lengths_buf[: ctx.bs],
             ib.extend_prompt_lens_buf[: ctx.num_extends],
-            self.request_ends[: ctx.bs],
+            request_ends_arg,
             num_extends=ctx.num_extends,
             num_prefill_outputs=ctx.output_layout.num_prefill_outputs,
             decode_width=ctx.output_layout.decode_width,
             padding_index=ib.state_write_padding_pool_index,
         )
+        if pack_d2h_meta:
+            flags = (False, False, True, packed_nan)
+            if hasattr(self.sampling_backend, "set_last_verify_flags"):
+                self.sampling_backend.set_last_verify_flags(flags)
+            self._mega_post_verify_flags = flags
         if full_scores is not None:
             prediction_rows = None
             if self.tree_spec is not None and ctx.num_extends == 0:
@@ -2631,9 +2756,22 @@ class ModelExecutor:
         # so the output processor can terminate it. Covers sampler/verify kernel
         # corruption and DP-sharded steps that audit_logits cannot attribute.
         if not mega_post_verified:
-            self.nan_guard.merge_oov(
-                output_tokens, ctx, self.runtime_states.vocab_size
+            oov_flags = (
+                self.sampling_backend._nan_flags_pack_buf
+                if self._last_step_mega_packed_nan
+                else None
             )
+            if oov_flags is not None:
+                self.nan_guard.merge_oov(
+                    output_tokens,
+                    ctx,
+                    self.runtime_states.vocab_size,
+                    flags_out=oov_flags,
+                )
+            else:
+                self.nan_guard.merge_oov(
+                    output_tokens, ctx, self.runtime_states.vocab_size
+                )
 
         # Fork sampler-output D2H onto the grammar side stream so the
         # next step's host node can advance the matcher.
@@ -2651,7 +2789,10 @@ class ModelExecutor:
                 indices = self.forward_step.draft_overlap.snapshot(indices)
             draft_accept_lengths = accept_lengths
             if ctx.output_layout.num_decodes and not (
-                mega_post_verified
+                (
+                    mega_post_verified
+                    or getattr(self.drafter, "_verified_lengths", None) is not None
+                )
                 and getattr(self.drafter, "draft_sampler", None) is None
             ):
                 draft_accept_lengths = drafter_accept_lengths(
@@ -2674,13 +2815,35 @@ class ModelExecutor:
                     if fuse_state_publish
                     else False
                 )
+                frontier_in_draft = bool(
+                    getattr(
+                        self.drafter,
+                        "consume_frontier_advanced_in_draft",
+                        lambda: False,
+                    )()
+                )
             except Exception:
                 if fuse_state_publish:
                     self.drafter.consume_published_in_draft()
+                getattr(
+                    self.drafter,
+                    "consume_frontier_advanced_in_draft",
+                    lambda: False,
+                )()
                 raise
             finally:
                 if hasattr(self.drafter, "clear_mega_post_verify_state"):
                     self.drafter.clear_mega_post_verify_state()
+            if frontier_in_draft:
+                self._last_step_mega_frontier_advanced = True
+                updated_flags = (
+                    self._last_step_mega_post_verified,
+                    True,
+                    self._last_step_mega_packed_d2h,
+                    self._last_step_mega_packed_nan,
+                )
+                if hasattr(self.sampling_backend, "set_last_verify_flags"):
+                    self.sampling_backend.set_last_verify_flags(updated_flags)
             # _update_runtime_state skips future_input_map when drafter is
             # active — drafter writes the next-round inputs directly, and the
             # row's candidate columns are real from here on.
@@ -2939,6 +3102,8 @@ class ModelExecutor:
                             0, 0, padded_bs, self.config.output_length
                         ),
                     )
+                elif self.eager_grammar_buffers is not None:
+                    self.eager_grammar_buffers.clear_if_dirty()
                 # Replay includes the captured sampler and drafter collectives.
                 # Dummy rows participate without publishing output tokens.
                 # The draft router's idle refresh zeroes its history stack rows,
@@ -3522,18 +3687,26 @@ class ModelExecutor:
             block_tables_cpu: dict[str, torch.Tensor] = {}
             cache_metadata = None
 
+            has_active_grammar = grammar_inputs is not None and any(
+                grammar_inputs.grammars
+            )
+            has_history_seeds = request_history_seeds is not None and bool(
+                request_history_seeds.slots
+            )
+            has_input_logprob_plan = input_logprob_plan is not None and bool(
+                input_logprob_plan.row_starts
+            )
             mega_candidate = (
                 num_extends == 0
                 and bs > 0
                 and total_tokens > 0
                 and ngram_inputs is None
                 and self.input_buffers.ngram_previous_tokens_buf is None
-                and request_history_seeds is None
-                and input_logprob_plan is None
+                and not has_history_seeds
+                and not has_input_logprob_plan
                 and self.tree_spec is None
                 and multimodal_context is None
-                and grammar_inputs is None
-                and self.config.grammar_backend in (None, "none")
+                and (self.capturable_grammar is not None or not has_active_grammar)
                 and not self._validate_page_ids
                 and self.sampling_backend.config.synthetic_acceptance_length is None
                 and self.config.query_shard_size <= 1
@@ -3679,7 +3852,11 @@ class ModelExecutor:
                         valid_cache_lengths=self.runtime_states.valid_cache_lengths,
                         input_ids=self.input_buffers.input_ids_buf,
                         future_input_map=self.runtime_states.future_input_map,
-                        mrope_positions=self.input_buffers.mrope_positions_buf,
+                        mrope_positions=(
+                            self.input_buffers.mrope_positions_buf
+                            if getattr(self.config, "model_is_mrope", False)
+                            else None
+                        ),
                         execution_slots=self.input_buffers.execution_slots_buf,
                         fresh_execution_slots=(
                             self.input_buffers._row_slots[0]
@@ -3775,14 +3952,112 @@ class ModelExecutor:
                     if timing_enabled:
                         input_fill_done = time.perf_counter()
                         input_fill_ms = (input_fill_done - timing_start) * 1000.0
+                    eager_grammar = self.eager_grammar_buffers
+                    if eager_grammar is not None:
+                        eager_grammar.clear_if_dirty()
                     self._prev_decode_bs = bs
                     grammar_completion = None
                     forward_logprobs = None
                     ctx = mega_ctx
-                    settle = lambda: None  # noqa: E731
+                    if self.capturable_grammar is not None:
+
+                        def settle() -> None:
+                            nonlocal grammar_completion
+                            grammar_completion = setup_grammar_step(
+                                sampling_info=sampling_info,
+                                bs=bs,
+                                is_spec_decode=self.drafter is not None,
+                                grammar_inputs=grammar_inputs,
+                                grammar_runtime=self.grammar_runtime,
+                                input_ids_buf=self.input_buffers.input_ids_buf[
+                                    :total_tokens
+                                ],
+                                grammar_backend=self.config.grammar_backend,
+                                output_layout=output_layout,
+                            )
+                    else:
+                        settle = lambda: None  # noqa: E731
                     mega_prepared = True
+                    if not getattr(self, "_logged_mega_interstep_hit", False):
+                        self._logged_mega_interstep_hit = True
+                        logger.info(
+                            "R2 mega_interstep_decode_prep ACTIVE on NPU decode "
+                            f"(bs={bs}, total_tokens={total_tokens}, "
+                            f"capturable_grammar={self.capturable_grammar is not None})"
+                        )
 
             if not mega_prepared:
+                _dev_type = getattr(self.device, "type", None)
+                _is_npu = (
+                    _dev_type == "npu"
+                    if isinstance(_dev_type, str)
+                    else str(self.device) == "npu"
+                    or str(self.device).startswith("npu:")
+                )
+                _logged_misses = getattr(self, "_logged_mega_interstep_misses", None)
+                if (
+                    num_extends == 0
+                    and bs > 0
+                    and total_tokens > 0
+                    and _is_npu
+                    and (_logged_misses is None or len(_logged_misses) < 4)
+                ):
+                    if not mega_candidate:
+                        miss_reasons = [
+                            name
+                            for name, failed in (
+                                ("ngram_inputs", ngram_inputs is not None),
+                                (
+                                    "ngram_previous_tokens_buf",
+                                    self.input_buffers.ngram_previous_tokens_buf
+                                    is not None,
+                                ),
+                                ("history_seeds", has_history_seeds),
+                                ("input_logprob_plan", has_input_logprob_plan),
+                                ("tree_spec", self.tree_spec is not None),
+                                ("multimodal_context", multimodal_context is not None),
+                                (
+                                    "active_eager_grammar",
+                                    has_active_grammar
+                                    and self.capturable_grammar is None,
+                                ),
+                                ("validate_page_ids", bool(self._validate_page_ids)),
+                                (
+                                    "synthetic_acceptance",
+                                    self.sampling_backend.config.synthetic_acceptance_length
+                                    is not None,
+                                ),
+                                ("query_shard_size", self.config.query_shard_size > 1),
+                                (
+                                    "future_parent_map",
+                                    self.runtime_states.future_parent_map is not None,
+                                ),
+                                (
+                                    "future_draft_q",
+                                    self.runtime_states.future_draft_q is not None,
+                                ),
+                            )
+                            if failed
+                        ]
+                        miss_detail = f"mega_candidate=False ({','.join(miss_reasons)})"
+                    elif mega_plan is None:
+                        miss_detail = (
+                            f"plan_mega_interstep=None (device={self.forward_step.device!r}, "
+                            f"moe_rows={len(getattr(self.forward_step, 'moe_source_rows', ()))})"
+                        )
+                    else:
+                        miss_detail = (
+                            "collect_mega_decode_ops_or_stacked_state_tables=None"
+                        )
+                    if _logged_misses is None:
+                        _logged_misses = set()
+                        self._logged_mega_interstep_misses = _logged_misses
+                    if miss_detail not in _logged_misses:
+                        _logged_misses.add(miss_detail)
+                        logger.info(
+                            "R2 mega_interstep_decode_prep skipped on NPU decode "
+                            f"(bs={bs}, total_tokens={total_tokens}): {miss_detail}"
+                        )
                 # Outside the graph: in-graph sites only OR into the flag buffer.
                 self.nan_guard.reset(bs)
                 if packed_extend:
@@ -4236,13 +4511,13 @@ class ModelExecutor:
                 # forward and reduces to no_grad when inference mode is disabled,
                 # where output_tokens isn't an inference tensor anyway).
                 vocab_size = self.runtime_states.vocab_size
-                if not getattr(self, "_last_step_mega_post_verified", False):
-                    with maybe_inference_mode():
-                        output_tokens.clamp_(0, vocab_size - 1)
-
+                need_clamp = not getattr(
+                    self, "_last_step_mega_post_verified", False
+                )
                 d2h_stream = self._get_d2h_stream()
                 mega_packed = None
                 used_d2h_stream = False
+                clamped_on_d2h = False
                 if getattr(self, "_last_step_mega_packed_d2h", False):
                     get_mega_d2h = getattr(
                         self.sampling_backend, "get_packed_mega_output_d2h", None
@@ -4251,15 +4526,27 @@ class ModelExecutor:
                         if d2h_stream is not None:
                             d2h_stream.wait_stream(self.execution_stream)
                             with self.device_module.stream(d2h_stream):
+                                if need_clamp:
+                                    with maybe_inference_mode():
+                                        output_tokens.clamp_(0, vocab_size - 1)
+                                    clamped_on_d2h = True
                                 mega_packed = get_mega_d2h(
                                     output_tokens, output_lengths, bs
                                 )
                             if mega_packed is not None:
                                 used_d2h_stream = True
+                            elif clamped_on_d2h:
+                                self.execution_stream.wait_stream(d2h_stream)
                         else:
+                            if need_clamp:
+                                with maybe_inference_mode():
+                                    output_tokens.clamp_(0, vocab_size - 1)
                             mega_packed = get_mega_d2h(
                                 output_tokens, output_lengths, bs
                             )
+                if mega_packed is None and need_clamp and not clamped_on_d2h:
+                    with maybe_inference_mode():
+                        output_tokens.clamp_(0, vocab_size - 1)
 
                 if mega_packed is not None:
                     (

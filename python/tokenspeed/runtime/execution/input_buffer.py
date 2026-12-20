@@ -68,6 +68,7 @@ class InputBuffers:
         state_write_padding_pool_index: int,
         device: str = "cuda",
         reads_state_checkpoints: bool = False,
+        model_is_mrope: bool = True,
     ):
         self.device = device
         # Whether the scheduler may give extend rows in-forward State
@@ -75,6 +76,7 @@ class InputBuffers:
         # carries extend_state_checkpoint_lens (a scheduler build without the
         # option has no such field).
         self.reads_state_checkpoints = reads_state_checkpoints
+        self.model_is_mrope = bool(model_is_mrope)
         self.max_num_tokens = max_num_tokens
         self.state_write_padding_pool_index = state_write_padding_pool_index
         self.max_bs = max_bs
@@ -176,6 +178,13 @@ class InputBuffers:
             )
         if decode_width <= 0:
             raise ValueError("request-token history decode width must be positive")
+        if num_extends == 0:
+            self.prepare_request_token_history_graph_inputs(
+                active_bs=batch_size,
+                padded_bs=batch_size,
+                decode_width=decode_width,
+            )
+            return
         lengths = self.request_token_history_input_lengths_buf[:batch_size]
         lengths.copy_(self.input_lengths_buf[:batch_size])
         lengths[num_extends:].fill_(decode_width)
@@ -201,8 +210,10 @@ class InputBuffers:
             device=self.device,
             out=self.input_start_offsets_buf[: padded_bs + 1],
         )
-        self.active_request_mask_buf[:active_bs].fill_(True)
-        self.active_request_mask_buf[active_bs:padded_bs].fill_(False)
+        if active_bs > 0:
+            self.active_request_mask_buf[:active_bs].fill_(True)
+        if active_bs < padded_bs:
+            self.active_request_mask_buf[active_bs:padded_bs].fill_(False)
 
     def init_ngram_buffers(
         self, context_len: int, hash_params: NGramHashParams | None, vocab_size: int
@@ -796,7 +807,8 @@ class InputBuffers:
             if total_tokens < self.max_num_tokens:
                 self.input_ids_buf[total_tokens:].fill_(1)
                 self.positions_buf[total_tokens:].fill_(0)
-                self.mrope_positions_buf[:, total_tokens:].zero_()
+                if getattr(self, "model_is_mrope", True):
+                    self.mrope_positions_buf[:, total_tokens:].zero_()
             if batch_size < self.max_bs:
                 self.req_pool_indices_buf[batch_size:].fill_(0)
                 self.state_write_req_pool_indices_buf[batch_size:].fill_(

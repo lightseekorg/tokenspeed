@@ -372,6 +372,19 @@ class EagerGrammarBuffers:
             vocab_size,
             self.candidates.data_ptr(),
         )
+        self._dirty_rows: int = 0
+
+    def clear_if_dirty(self) -> bool:
+        """Reset any rows dirtied by a prior grammar batch back to all-allowed (-1).
+
+        Returns True if a device fill was issued, False when already clean.
+        """
+        dirty = getattr(self, "_dirty_rows", 0)
+        if dirty > 0:
+            self.bitmask[:dirty].fill_(-1)
+            self._dirty_rows = 0
+            return True
+        return False
 
     def fill(
         self,
@@ -400,7 +413,12 @@ class EagerGrammarBuffers:
             output_layout.decode_width,
         )
         rows = len(grammars) * n if has_candidates else len(grammars)
+        prev_dirty = getattr(self, "_dirty_rows", 0)
         self.bitmask[:rows].copy_(self.host_bitmask[:rows], non_blocking=True)
+        self._dirty_rows = max(prev_dirty, rows)
+        if prev_dirty > rows:
+            self.bitmask[rows:prev_dirty].fill_(-1)
+        self._dirty_rows = rows
 
 
 def bind_grammar_mask_buf(
@@ -497,9 +515,8 @@ def setup_grammar_step(
         )
         return None
     # The captured graph reads this memory whether or not it was filled:
-    # clear what a grammar batch left.
-    rows = bs * eager_buffers.max_tokens_per_req if is_spec_decode else bs
-    eager_buffers.bitmask[:rows].fill_(-1)
+    # clear any rows left dirty by a prior grammar batch once.
+    eager_buffers.clear_if_dirty()
     return None
 
 

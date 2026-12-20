@@ -22,6 +22,8 @@
 config, its cache geometry and groups, the cache ops a plan carries and
 their acknowledgments, and the block tables a forward reads."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple

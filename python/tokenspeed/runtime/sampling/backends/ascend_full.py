@@ -228,6 +228,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     def reset_last_verify_flags(self) -> None:
         self._last_verify_flags = (False, False, False, False)
 
+    def set_last_verify_flags(self, flags: tuple[bool, bool, bool, bool]) -> None:
+        self._last_verify_flags = flags
+
     def get_packed_mega_output_d2h(
         self,
         output_tokens: torch.Tensor,

@@ -86,6 +86,13 @@ def draft_local_argmax_pack_npu(
         out = torch.empty(
             (base_logits.shape[0],), dtype=torch.int64, device=base_logits.device
         )
+    if (
+        added_logits is None
+        and base_bias is None
+        and added_bias is None
+        and len(op_out.default._schema.arguments) == 3
+    ):
+        return op_out(base_logits, int(org_vocab_start), out)
     return op_out(
         base_logits,
         int(org_vocab_start),

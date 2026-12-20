@@ -1467,9 +1467,19 @@ class ForwardStepRunner:
             "floors": floors,
         }
 
+    def _is_npu_device(self) -> bool:
+        dev = getattr(self, "device", None)
+        if dev is None:
+            return False
+        dev_type = getattr(dev, "type", None)
+        if isinstance(dev_type, str):
+            return dev_type == "npu"
+        dev_str = str(dev)
+        return dev_str == "npu" or dev_str.startswith("npu:")
+
     def plan_mega_interstep(self, bs: int, ctx: ForwardContext):
         """Return pre-computed interstep plan for R2 mega fusion, or ``None``."""
-        if self.device != "npu":
+        if not self._is_npu_device():
             return None
         from tokenspeed_kernel_npu.ops.metadata import mega_interstep_decode_prep_available
 
@@ -1645,7 +1655,7 @@ class ForwardStepRunner:
         block_tables: dict | None,
     ) -> bool:
         """Fallback decode-tables fusion when caller did not run mega_interstep."""
-        if self.device != "npu":
+        if not self._is_npu_device():
             return False
         from tokenspeed_kernel_npu.ops.metadata import (
             mega_decode_tables_and_state,
@@ -1654,6 +1664,42 @@ class ForwardStepRunner:
 
         if not mega_decode_tables_and_state_available():
             return False
+        # When both target and draft backends support mega decode ops, settle
+        # first (draining any pending async draft) and fuse target + draft into
+        # ONE single mega_decode_tables_and_state launch instead of two.
+        if (
+            self.draft_attn_backend is not None
+            and self.drafter is not None
+            and hasattr(self.drafter, "draft_seq_lens_buf")
+        ):
+            combined_bundle = self.collect_mega_decode_ops(
+                padded_bs,
+                actual_bs,
+                req_pool_indices,
+                seq_lens,
+                forward_mode=forward_mode,
+                block_tables=block_tables,
+                use_graph=use_graph,
+                include_draft=True,
+            )
+            if (
+                combined_bundle is not None
+                and combined_bundle.get("kda_qsl_op") is None
+            ):
+                settle()
+                self.drafter.draft_seq_lens_buf[:padded_bs].copy_(
+                    seq_lens[:padded_bs]
+                )
+                ut = combined_bundle["unpacked_tables"]
+                kda_op = combined_bundle.get("kda_op") or {}
+                tls_op = combined_bundle.get("tls_op") or {}
+                mega_decode_tables_and_state(
+                    **ut,
+                    **kda_op,
+                    **tls_op,
+                )
+                combined_bundle["finalize"]()
+                return True
         target_bundle = self.collect_mega_decode_ops(
             padded_bs,
             actual_bs,
@@ -2056,8 +2102,14 @@ class ForwardStepRunner:
                 )
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
-            if self.device == "npu" and getattr(
-                self.attn_backend, "requires_npu_graph_update", True
+            if self._is_npu_device() and (
+                getattr(self.attn_backend, "requires_npu_graph_update", True)
+                or (
+                    self.draft_attn_backend is not None
+                    and getattr(
+                        self.draft_attn_backend, "requires_npu_graph_update", True
+                    )
+                )
             ):
                 _update_npu_graph_lengths(graph, seq_lens)
             query_tokens = (
@@ -2105,7 +2157,7 @@ class ForwardStepRunner:
                 live_requests[1].fill_(padded_bs)
             try:
                 with (
-                    torch.inference_mode() if self.device == "npu" else nullcontext(),
+                    torch.inference_mode() if self._is_npu_device() else nullcontext(),
                     nvtx_range("graph_replay", color="red"),
                 ):
                     if self.drafter is not None:

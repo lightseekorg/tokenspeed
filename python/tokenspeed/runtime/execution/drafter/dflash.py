@@ -1363,6 +1363,20 @@ class DFlash(BaseDrafter):
             # A PD prefill worker may never publish a decode window.
             return backend.extend_span_locations()
         width = self.spec_num_tokens
+        if (
+            ctx.num_extends == 0
+            and ctx.bs > 0
+            and ctx.input_num_tokens == ctx.bs * width
+            and self.draft_query_width == width
+            and ctx.decode_query_indptr is None
+            and getattr(self, "tree_spec", None) is None
+            and getattr(self, "_mega_post_verify_state", None) is None
+        ):
+            getter = getattr(backend, "draft_history_decode_window", None)
+            if callable(getter):
+                window = getter(ctx.bs, width)
+                if window is not None:
+                    return window
         first = ctx.input_num_tokens - (ctx.bs - ctx.num_extends) * width
         # Extend requests resolve stale non-negative starts; their slots are dropped.
         starts = self.context_starts_buf[: ctx.bs]

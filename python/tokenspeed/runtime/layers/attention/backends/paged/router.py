@@ -1090,6 +1090,30 @@ class CacheGroupRouter(AttentionBackend):
             max_tokens=self.stacks.group_capacity_tokens(gid),
         )
 
+    def draft_history_decode_window(
+        self, bs: int, width: int
+    ) -> torch.Tensor | None:
+        """Return pre-published decode write slots for the draft history group.
+
+        On pure uniform decode where the interstep prep already computed the
+        trailing ``width`` slots ``[seq_lens - width, seq_lens)`` into
+        ``stacks.decode_locs``, returning that address-stable slice directly
+        avoids launching an extra ``compute_out_cache_loc_uniform`` kernel at
+        the start of every decode graph replay.
+        """
+        if (
+            bs <= 0
+            or width <= 0
+            or getattr(self, "_stacks", None) is None
+            or self._decode_request_offset != 0
+            or self._decode_tokens_per_req != width
+            or self.decode_write_locations is None
+            or self.decode_write_locations.tokens_per_req != width
+        ):
+            return None
+        i = self._draft_history_index()
+        return self.stacks.decode_locs[i, : bs * width]
+
     def draft_write_locations_uniform(
         self, out: torch.Tensor, cache_start: torch.Tensor, num_tokens: int
     ) -> torch.Tensor:
@@ -1381,6 +1405,13 @@ class CacheGroupRouter(AttentionBackend):
     def supports_mla_projected_value_decode(self) -> bool:
         return all(
             getattr(leaf, "supports_mla_projected_value_decode", False)
+            for leaf in self.leaves.values()
+        )
+
+    @property
+    def requires_npu_graph_update(self) -> bool:
+        return not self.leaves or any(
+            getattr(leaf, "requires_npu_graph_update", True)
             for leaf in self.leaves.values()
         )
 

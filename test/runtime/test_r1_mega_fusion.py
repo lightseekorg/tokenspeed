@@ -660,7 +660,7 @@ def test_model_executor_run_sampling_and_mega_state_cleanup(monkeypatch):
     assert drafter.completed is True
     assert drafter._mega_post_verify_state[0] == 2
 
-    # 2. Fallback path (e.g. vocab_mask present) clears any prior _mega_post_verify_state.
+    # 2. vocab_mask skips Path A (verify_and_post) and runs Path B (run_mega_post_verify_prep).
     monkeypatch.setattr(
         me_mod,
         "sample_with_diagnostics",
@@ -677,6 +677,19 @@ def test_model_executor_run_sampling_and_mega_state_cleanup(monkeypatch):
         ctx,
         candidates,
     )
+    assert drafter.prep_calls == 1
+    assert executor._mega_post_verify_applied is True
+    assert drafter._mega_post_verify_state is not None
+
+    # 2b. True fallback (e.g. output logprobs enabled) clears any prior _mega_post_verify_state.
+    sampling_backend.config.enable_output_logprobs = True
+    executor._run_sampling(
+        logits_output,
+        SimpleNamespace(vocab_mask=None),
+        ctx,
+        candidates,
+    )
+    sampling_backend.config.enable_output_logprobs = False
     assert executor._mega_post_verify_applied is False
     assert drafter._mega_post_verify_state is None
 
@@ -700,7 +713,7 @@ def test_model_executor_run_sampling_and_mega_state_cleanup(monkeypatch):
         candidates,
     )
     assert deferred_calls == {"armed": 1, "cleared": 1}
-    assert drafter.prep_calls == 1
+    assert drafter.prep_calls == 2
     assert executor._mega_post_verify_applied is True
     assert drafter._mega_post_verify_state is not None
     drafter.clear_mega_post_verify_state()

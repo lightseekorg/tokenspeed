@@ -567,13 +567,13 @@ def _detect_platform() -> PlatformInfo:
             "tokenspeed-kernel requires PyTorch with NVIDIA CUDA or AMD ROCm support."
         ) from None
 
+    if _npu_is_available():
+        return _detect_npu_platform()
+
     if torch.cuda.is_available():
         if hasattr(torch.version, "hip") and torch.version.hip:
             return _detect_rocm_platform()
         return _detect_cuda_platform()
-
-    if _npu_is_available():
-        return _detect_npu_platform()
 
     raise RuntimeError(
         "tokenspeed-kernel requires an NVIDIA CUDA, AMD ROCm, or Ascend NPU device."
