@@ -396,6 +396,20 @@ def _dsa_selected_dense_wmma_kernel(
         and KV_SPLITS == 32
         and TOPK == 2048
     )
+    # An unsplit rank-major record tile can start at the first slot
+    # without waiting for the row length. The whole slot row is allocated.
+    PREFETCH_SLOTS: gl.constexpr = (
+        RECORDS
+        and SCORE_LAYOUT_SOFTMAX
+        and HAS_ROPE
+        and HEADS_PER_RANK == 12
+        and num_heads == 96
+        and BLOCK_H == 16
+        and BLOCK_K == 64
+        and KV_LORA_RANK == 512
+        and ROPE_LAYOUT_DIM == 64
+        and TOPK == 2048
+    )
     STAGES: gl.constexpr = 1 if ONE_TILE else 2
     token = gl.program_id(0)
     head_block = gl.program_id(1)
@@ -406,7 +420,10 @@ def _dsa_selected_dense_wmma_kernel(
         gl.minimum(gl.load(topk_lens + token).to(tl.int32), TOPK),
     )
 
-    if ONE_TILE:
+    if PREFETCH_SLOTS:
+        slot_row = topk_slots + token.to(tl.int64) * stride_topk_t
+        first_slots = gl.load(slot_row + gl.arange(0, BLOCK_K, layout=slot_layout))
+    elif ONE_TILE:
         # Each split owns 64 in-bounds slot indices, even for padded rows.
         slot_offsets = gl.arange(0, BLOCK_K, layout=slot_layout)
         offsets = split_id * BLOCK_K + slot_offsets
@@ -582,16 +599,22 @@ def _dsa_selected_dense_wmma_kernel(
                 IS_FP8,
             )
     elif tile_start < tile_end:
-        gl.amd.cdna5.tdm.async_load(
-            slot_desc, [0, tile_start * BLOCK_K], slot_buffers.index(0)
-        )
-        gl.amd.cdna5.tdm.async_load(
-            slot_desc,
-            [0, gl.minimum(tile_start + 1, tile_end - 1) * BLOCK_K],
-            slot_buffers.index(1),
-        )
-        gl.amd.cdna5.tdm.async_wait(1)
-        slots = slot_buffers.index(0).reshape([BLOCK_K]).load(slot_layout)
+        if PREFETCH_SLOTS:
+            slots = first_slots
+            ahead = gl.load(
+                slot_row + gl.minimum(1, tile_end - 1) * BLOCK_K + slot_offsets
+            )
+        else:
+            gl.amd.cdna5.tdm.async_load(
+                slot_desc, [0, tile_start * BLOCK_K], slot_buffers.index(0)
+            )
+            gl.amd.cdna5.tdm.async_load(
+                slot_desc,
+                [0, gl.minimum(tile_start + 1, tile_end - 1) * BLOCK_K],
+                slot_buffers.index(1),
+            )
+            gl.amd.cdna5.tdm.async_wait(1)
+            slots = slot_buffers.index(0).reshape([BLOCK_K]).load(slot_layout)
         cur_valid = (slots >= 0) & (tile_start * BLOCK_K + slot_offsets < valid_len)
         safe_slots = gl.where(cur_valid, slots, total_slots)
         gl.amd.cdna5.tdm.async_gather(lora_desc, safe_slots, lora_buffers.index(0))
@@ -599,25 +622,38 @@ def _dsa_selected_dense_wmma_kernel(
             gl.amd.cdna5.tdm.async_gather(rope_desc, safe_slots, rope_buffers.index(0))
         buffer_index: tl.int32 = 0
 
-        # Slot loads run one tile ahead of the KV gathers. Keep the current
-        # latent and optional RoPE gathers plus the next slot load outstanding.
-        # The last tile prefetches only out-of-range rows.
-        TDM_PIPELINE_DEPTH: gl.constexpr = 3 if HAS_ROPE else 2
+        # Keep one tile of gathers outstanding. Only the shared-memory
+        # path also has a TDM slot load in flight.
+        TDM_PIPELINE_DEPTH: gl.constexpr = (
+            2 if PREFETCH_SLOTS else (3 if HAS_ROPE else 2)
+        )
         split_len = gl.minimum(valid_len, tile_end * BLOCK_K)
         for tile in tl.range(0, split_tiles):
             next_buffer = 1 - buffer_index
-            gl.amd.cdna5.tdm.async_load(
-                slot_desc,
-                [
-                    0,
-                    gl.minimum(tile_start + tile + 2, tile_end - 1) * BLOCK_K,
-                ],
-                slot_buffers.index(tile % 2),
-            )
-            gl.amd.cdna5.tdm.async_wait(TDM_PIPELINE_DEPTH)
-            next_slots = (
-                slot_buffers.index((tile + 1) % 2).reshape([BLOCK_K]).load(slot_layout)
-            )
+            if PREFETCH_SLOTS:
+                # Carry one block of indices in registers. Clamp the final
+                # read to the row and mask the dummy gather below.
+                next_slots = ahead
+                ahead = gl.load(
+                    slot_row
+                    + gl.minimum(tile + 2, tile_end - 1) * BLOCK_K
+                    + slot_offsets
+                )
+            else:
+                gl.amd.cdna5.tdm.async_load(
+                    slot_desc,
+                    [
+                        0,
+                        gl.minimum(tile_start + tile + 2, tile_end - 1) * BLOCK_K,
+                    ],
+                    slot_buffers.index(tile % 2),
+                )
+                gl.amd.cdna5.tdm.async_wait(TDM_PIPELINE_DEPTH)
+                next_slots = (
+                    slot_buffers.index((tile + 1) % 2)
+                    .reshape([BLOCK_K])
+                    .load(slot_layout)
+                )
             next_valid = (next_slots >= 0) & (
                 (tile_start + tile + 1) * BLOCK_K + slot_offsets < split_len
             )

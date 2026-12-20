@@ -167,6 +167,25 @@ def test_split_records_reuse_workspace(degree, local_heads, tokens):
     assert (storage[:16] == -1).all() and (storage[-16:] == -1).all()
 
 
+@pytest.mark.parametrize("tokens", [43, 256, 257])
+def test_decode_records_clamp_slot_lookahead(tokens):
+    q, cache, slots, lengths = _inputs(tokens, 8, 12, seed=tokens)
+    # Keep stale indices past each live prefix and a hole on a tile boundary.
+    lengths[-8:] = torch.tensor(
+        [0, 1, 63, 64, 65, 128, TOPK - 1, TOPK], device=q.device, dtype=lengths.dtype
+    )
+    slots[-4:, 63] = -1
+    kwargs = _kwargs(cache, slots, lengths)
+    expected = _dispatched(q, kwargs)
+    storage = torch.full(
+        (expected.numel() + 32,), -1, dtype=torch.int32, device=q.device
+    )
+    actual = dsa_decode_dcp_records(q=q, workspace=storage[16:-16], **kwargs)
+    assert actual.data_ptr() == storage[16:].data_ptr()
+    assert torch.equal(actual, expected)
+    assert (storage[:16] == -1).all() and (storage[-16:] == -1).all()
+
+
 # 48 rows run 16-head tiles, 288 rows 32-head tiles.
 @pytest.mark.parametrize("tokens", [24, 48, 288])
 def test_decode_records_stay_within_fp8_error_of_an_fp64_reference(tokens):
