@@ -28,12 +28,14 @@ materializing BF16. When a host table is consumed exclusively through MXFP8
 gathers, `canonicalize_mxfp8_table` rewrites its rows in place once after load
 (zero extra persistent host memory) so `canonical_mxfp8_row_gather` can copy
 the pre-canonicalized bytes and scales directly on every forward without
-repeating the FP8->FP32->amax->FP8 round trip. When `D` is a power of two divisible by 128 and the table base pointer and row
-stride, and the output buffers, are 8-byte aligned (4-byte aligned for
-canonical scales), `canonical_mxfp8_row_gather` transfers codes as 64-bit words
-and four-group exponents as 32-bit words with streaming `evict_first` loads,
-packing `_ROWS_PER_PROGRAM` rows per program on both the unsorted and sorted
-paths.
+repeating the FP8->FP32->amax->FP8 round trip. When `D` is a power of two
+divisible by 128 and the table base pointer, row stride (`table.stride(0)`),
+and output buffers are 8-byte aligned (4-byte aligned for canonical scales),
+`canonical_mxfp8_row_gather` transfers codes as 64-bit words and four-group
+exponents as 32-bit words with streaming `evict_first` loads, packing
+`_ROWS_PER_PROGRAM` rows per program on both the unsorted and sorted paths
+(contiguous `D = 128` tables have a 132-byte row stride and need row padding
+to use the 64-bit path).
 
 Both gathers write the scales in the layout their GEMM reads, which the caller
 names explicitly (`scale_layout`): `"canonical"` is contiguous uint8

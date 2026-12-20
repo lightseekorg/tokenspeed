@@ -117,6 +117,7 @@ def _scale_ptrs(
         "scale_stride",
     ],
     do_not_specialize_on_alignment=[
+        "table_ptr",
         "ids_ptr",
         "dst_ptr",
         "head_ptr",

@@ -580,6 +580,7 @@ def test_cuda_canonical_mxfp8_vectorized_high_exponents_and_unaligned_fallback(
         )
         canonical = raw.clone().pin_memory()
         host_gather.canonicalize_mxfp8_table(canonical, device="cuda:0")
+        torch.cuda.synchronize("cuda:0")
 
         # Natural packed width for dim=128 is 132 bytes (stride % 8 == 4), so
         # pad the aligned table to an 8-byte row stride so both dim=128 and
@@ -592,6 +593,12 @@ def test_cuda_canonical_mxfp8_vectorized_high_exponents_and_unaligned_fallback(
         aligned_storage[:, :width].copy_(canonical)
         aligned_table = aligned_storage[:, :width]
         assert aligned_table.stride(0) % 8 == 0
+        # Row-sliced view starts at an 8-byte (not 16-byte) aligned pointer
+        # when aligned_stride % 16 == 8 (e.g., dim=128 stride=136, dim=256
+        # stride=264), verifying table_ptr is not specialized on 16-byte align.
+        shifted_table = aligned_table[1:]
+        assert shifted_table.data_ptr() % 8 == 0
+        assert shifted_table.data_ptr() % 16 == 8
 
         # Odd row stride forces the scalar fallback path even for dim in
         # (128, 256) and tests warmup coverage of both vec_u64 variants.
@@ -619,6 +626,13 @@ def test_cuda_canonical_mxfp8_vectorized_high_exponents_and_unaligned_fallback(
             vec_codes, vec_scales = host_gather.canonical_mxfp8_row_gather(
                 aligned_table, ids_cuda, None, None, scale_layout=scale_layout
             )
+            shifted_codes, shifted_scales = host_gather.canonical_mxfp8_row_gather(
+                shifted_table,
+                (ids_cuda - 1).clamp(min=-1),
+                None,
+                None,
+                scale_layout=scale_layout,
+            )
             odd_codes, odd_scales = host_gather.canonical_mxfp8_row_gather(
                 odd_table, ids_cuda, None, None, scale_layout=scale_layout
             )
@@ -626,6 +640,17 @@ def test_cuda_canonical_mxfp8_vectorized_high_exponents_and_unaligned_fallback(
         assert torch.equal(vec_scales, ref_scales)
         assert torch.equal(odd_codes.view(torch.uint8), ref_codes.view(torch.uint8))
         assert torch.equal(odd_scales, ref_scales)
+        ref_shifted_codes, ref_shifted_scales = host_gather.mxfp8_row_gather(
+            raw[1:].pin_memory(),
+            (ids_cuda - 1).clamp(min=-1),
+            None,
+            None,
+            scale_layout=scale_layout,
+        )
+        assert torch.equal(
+            shifted_codes.view(torch.uint8), ref_shifted_codes.view(torch.uint8)
+        )
+        assert torch.equal(shifted_scales, ref_shifted_scales)
 
 
 @pytest.mark.parametrize(
