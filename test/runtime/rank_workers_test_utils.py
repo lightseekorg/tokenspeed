@@ -28,9 +28,11 @@ failed case, starts new ranks: after a failure a peer may still wait in a
 collective.
 """
 
+import atexit
 import gc
 import pickle
 import queue
+import shutil
 import tempfile
 import time
 import traceback
@@ -48,7 +50,9 @@ def file_rendezvous() -> str:
     A TCP port probed and released before the ranks start can be taken by
     another process first; a new file cannot.
     """
-    return f"file://{tempfile.mkdtemp(prefix='rendezvous-')}/store"
+    path = tempfile.mkdtemp(prefix="rendezvous-")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return f"file://{path}/store"
 
 
 def _serve(
