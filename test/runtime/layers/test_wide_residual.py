@@ -22,12 +22,22 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
 import pytest
 import torch
 from torch import nn
 
-from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm, RMSNorm
-from tokenspeed.runtime.layers.wide_residual import (
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=15, suite="runtime-1gpu")
+
+from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm, RMSNorm  # noqa: E402
+from tokenspeed.runtime.layers.wide_residual import (  # noqa: E402
     WideResidualConnection,
     WideResidualReader,
     WideResidualReadout,

@@ -140,7 +140,7 @@ math).
   one or two reads (each with optional RMSNorm) in a single launch, reading the
   newly written rounded streams.
 
-All row offsets are computed in `int64` before adding tile offsets, and all row
-counts, row strides, `eps`, and `max_forget` values are runtime scalars
-(`do_not_specialize`), so varying batch sizes never trigger Triton
-recompilation.
+All row offsets are computed in `int64` before adding tile offsets. Row counts,
+`eps`, and `max_forget` are runtime scalars (`do_not_specialize`), and row
+strides are specialized only on their 16-alignment, which keeps row bases
+vectorizable; varying batch sizes never trigger Triton recompilation.

@@ -500,7 +500,8 @@ def test_validation_errors(device):
 
 
 def test_no_triton_recompile_across_batch_sizes_and_strides(device):
-    """Varying token counts, strides, eps, and max_forget must not recompile."""
+    """Varying token counts, eps, and max_forget, and strides within an
+    alignment class, must not recompile."""
     hidden_size = 3072
     num_streams = 3
     max_tokens = 257
@@ -517,7 +518,8 @@ def test_no_triton_recompile_across_batch_sizes_and_strides(device):
     ) = _make_tensors(
         max_tokens, hidden_size, num_streams, torch.bfloat16, torch.float32, device, 71
     )
-    # Non-multiple-of-16 padded view to verify stride specialization is off.
+    # A padded view whose row stride is not a multiple of 16: the other
+    # alignment class Triton specializes row strides on.
     padded = torch.empty(
         (max_tokens, num_streams * hidden_size + 7),
         dtype=torch.bfloat16,
@@ -571,8 +573,9 @@ def test_no_triton_recompile_across_batch_sizes_and_strides(device):
             eps2=eps,
         )
 
-    # Warm once on a single row count.
+    # Warm once per row-stride alignment class on a single row count.
     run_all(1, streams, MAX_FORGET, EPS)
+    run_all(1, strided_streams, MAX_FORGET, EPS)
 
     with assert_no_triton_compile(
         _wide_residual_init_kernel,

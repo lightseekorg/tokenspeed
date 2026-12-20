@@ -72,9 +72,9 @@ def _rms_norm_store_row(
     tl.store(out_row_ptr + cols, out, mask=mask)
 
 
-@triton.jit(
-    do_not_specialize=["hidden_row_stride", "out_row_stride"],
-)
+# Row strides stay specialized in every kernel here: Triton keys only their
+# 16-alignment, which keeps the row bases vectorizable.
+@triton.jit
 def _wide_residual_init_kernel(
     hidden_ptr,
     out_ptr,
@@ -101,13 +101,7 @@ def _wide_residual_init_kernel(
 
 
 @triton.jit(
-    do_not_specialize=[
-        "streams_row_stride",
-        "update_row_stride",
-        "extra_update_row_stride",
-        "out_row_stride",
-        "max_forget",
-    ],
+    do_not_specialize=["max_forget"],
 )
 def _wide_residual_write_kernel(
     streams_ptr,
@@ -156,17 +150,7 @@ def _wide_residual_write_kernel(
 
 
 @triton.jit(
-    do_not_specialize=[
-        "streams_row_stride",
-        "new_streams_row_stride",
-        "update_row_stride",
-        "extra_update_row_stride",
-        "out1_row_stride",
-        "out2_row_stride",
-        "max_forget",
-        "eps1",
-        "eps2",
-    ],
+    do_not_specialize=["max_forget", "eps1", "eps2"],
 )
 def _wide_residual_fused_kernel(
     streams_ptr,
