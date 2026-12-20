@@ -214,5 +214,6 @@ def test_namespaced_subgroups_share_one_store(tmp_path, tcp_store):
     with pytest.raises(ValueError, match="settings differ"):
         join_engram_group(store, 2, True, _TIMEOUT, namespace="group-2")
     group0_store = open_engram_group_store(store, _TIMEOUT)
-    assert not group0_store.check(["group-0/failure", "group-1/failure"])
+    assert not group0_store.check(["group-0/failure"])
+    assert not group0_store.check(["group-1/failure"])
     assert group0_store.check(["group-2/failure"])
