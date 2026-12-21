@@ -195,13 +195,17 @@ def test_packed_matches_independent_images_and_isolation(backend, num_images):
     reason="torch reports synchronizing operations only on CUDA",
 )
 @pytest.mark.parametrize("backend", ["triton_attn", "flashinfer_cudnn"])
+@pytest.mark.parametrize("pixels", ["device", "pinned"])
 @torch.inference_mode()
-def test_new_image_sizes_do_not_wait_for_the_device(backend):
+def test_new_image_sizes_do_not_wait_for_the_device(backend, pixels):
     model = _model(backend).to(device="cuda", dtype=torch.bfloat16)
     items = [_item(h, w) for h, w in [(4, 4), (3, 5)]]
     for item in items:
-        # The embedder moves the pixels before it calls the encoder.
-        item.feature = item.feature.to("cuda")
+        # The embedder moves the pixels before it calls the encoder; an
+        # encode-only rank passes them pinned.
+        item.feature = (
+            item.feature.to("cuda") if pixels == "device" else item.feature.pin_memory()
+        )
     expected = model.embed_media(items)  # Compiles the kernels.
 
     vision.get_vision_cos_sin.cache_clear()
@@ -213,6 +217,16 @@ def test_new_image_sizes_do_not_wait_for_the_device(backend):
         torch.cuda.set_sync_debug_mode(previous)
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_token_types_may_live_on_the_device():
+    model = _model("triton_attn").to(device="cuda", dtype=torch.bfloat16)
+    item = _item(3, 5)
+    expected = model.embed_one(item)
+    item.model_specific_data["types"] = item.model_specific_data["types"].to("cuda")
+    torch.testing.assert_close(model.embed_one(item), expected, atol=0, rtol=0)
 
 
 def test_cudnn_uses_singleton_batches():
