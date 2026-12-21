@@ -2445,7 +2445,7 @@ TEST(AsyncWarmLanding, ReopensForAnEvictedStateEvenWithCompleteHistory) {
 }
 
 TEST(AsyncWarmLanding, RepairsSkippedDeviceTailWhileTheBoundaryIsPublished) {
-    for (const int missing : {2, 0}) {
+    for (const std::uint32_t missing : {2u, 0u}) {
         SCOPED_TRACE(missing);
         auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
         cfg.peer_config->min_fetch_tokens = 1;
