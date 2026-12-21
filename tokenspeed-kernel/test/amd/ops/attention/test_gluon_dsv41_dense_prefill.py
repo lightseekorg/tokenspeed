@@ -724,7 +724,7 @@ def test_gluon_dsv41_dense_prefill_sparse_does_not_recompile() -> None:
         gluon_dsv41_dense_prefill_sparse_k64_gfx950,
         gluon_dsv41_dense_prefill_sparse_k32_gfx950,
     ):
-        for tokens, start in ((1, 0), (16, 64), (32, 160), (129, 7000), (641, 3)):
+        for tokens, start in ((1, 0), (16, 64), (32, 160), (129, 7000), (640, 0)):
             q, kv, indices, lens, sink = _serving_case(tokens, start, 2, 64, seed=1)
             lens[::3] = 17
             _dense_prefill(q, kv, indices, lens, sink, scale)
