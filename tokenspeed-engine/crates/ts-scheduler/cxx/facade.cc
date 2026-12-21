@@ -609,6 +609,10 @@ std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { retur
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.EffectiveActiveLcmBlocks(); }
 
+std::uint64_t sole_peer_prefill(const tokenspeed::Scheduler& scheduler, std::int32_t max_suffix_tokens) {
+    return scheduler.SolePeerPrefill(max_suffix_tokens);
+}
+
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate();
     return PrefillGateProbe{

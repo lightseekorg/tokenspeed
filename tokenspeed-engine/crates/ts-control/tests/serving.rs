@@ -4665,6 +4665,8 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                     prefill_delay: Some(PrefillDelay {
                         attempt_interval: 2,
                         any_interval: 4,
+                        peer_max_tokens: 0,
+                        peer_grace_rounds: 0,
                         single_round,
                     }),
                     ..Setup::default()

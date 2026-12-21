@@ -175,6 +175,9 @@ public:
         bool has_decode_work;
     };
     PrefillGateProbe ProbePrefillGate() const;
+    // Nonzero local lease identity only while the sole request has a usable
+    // Host landing. Its expected suffix bounds who may request an early window.
+    std::uint64_t SolePeerPrefill(std::int32_t max_suffix_tokens) const;
 
     // Above this pressure hold new prompts back when delay is enabled.
     // Resident chunks must be able to consume their own reservations.

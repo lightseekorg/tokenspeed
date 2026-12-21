@@ -163,3 +163,28 @@ is `--max-num-seqs` divided by the attention-DP size, and a full batch
 already defers prefill silently (`PlanBuild::Full`). A deployment that wants
 the gate to choose *when* to prefill, rather than have a full batch choose
 for it, must leave slots free.
+
+## Optional early window for a landed peer prompt
+
+With attention DP and prefill delay enabled, a positive
+`--peer-prefill-max-tokens` lets a single idle rank request one extra window.
+The limit is on the expected uncached suffix at the confirmed Host boundary.
+The default is zero. The ordinary ALL and ANY votes, admission capacity checks
+and local scheduling policy still take precedence.
+
+The scheduler reports a local lease identity only for a single submitted
+prompt with a live Host landing below the watermark. In the existing demand
+word, 0 means no demand, 1 means regular demand and 2 means eligible peer
+demand. Only the local scheduler retains the lease identity. If exactly one
+rank wants prefill, that rank voted 2 and others are decoding, a closed ALL
+point may admit that prompt. The rank rechecks the same lease at plan time.
+A new request, an expired hold or a cache clear invalidates the opportunity.
+No further collective or device allocation is needed.
+
+`--peer-prefill-grace-rounds` additionally permits this vote just after an
+empty ANY point. Zero disables that exception. Use fewer grace rounds than
+the ANY interval. A successful extra prefill resets the ordinary age, so all
+ranks also carry the previous ANY deadline until it passes or the group
+becomes idle. Rejected or unused votes never consume the window. An extra
+slot may move a mixed round earlier and split requests that would have
+batched. Check decode throughput and first-token latency before enabling it.

@@ -742,7 +742,13 @@ pub struct PrefillDelay {
     /// the next ALL point is `attempt_interval` rounds later. An idle engine
     /// still admits at once.
     pub single_round: bool,
+    /// Maximum expected uncached suffix for a supplemental peer window. Zero disables it.
+    pub peer_max_tokens: i32,
+    /// Decode ticks to allow a late vote after an empty ANY point.
+    pub peer_grace_rounds: u64,
 }
+
+mod peer_window;
 
 impl PrefillDelay {
     /// Whether round `rounds` since the last prefill round is an ANY point
@@ -921,6 +927,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// prefill work to schedule, and whether it would decode this round.
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
+    peer_window: peer_window::Window,
     /// Some receiving rank had a handed slot awaiting its copy out at the
     /// last round: its release is what the next item leases.
     epd_copies_pending: bool,
@@ -1062,6 +1069,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
+            peer_window: peer_window::Window::default(),
             epd_copies_pending: false,
         }
     }
@@ -4747,12 +4755,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         let _span = profile::span("EventLoop::dp_round");
+        let peer_delay = self.config.prefill_delay.filter(|d| d.peer_max_tokens > 0);
+        let lease = peer_delay
+            .filter(|_| wants_prefill && !has_decode_work && world.ranks().len() > 1)
+            .and_then(|d| self.scheduler.sole_peer_prefill(d.peer_max_tokens));
+        // 0 = no demand, 1 = ordinary demand, 2 = one eligible landed prompt.
+        // Lease identities remain local. All three use the original vote word.
         let row = [
             num_tokens,
             batch_size,
             num_extends,
             i64::from(*stop),
-            i64::from(wants_prefill),
+            i64::from(wants_prefill) + i64::from(lease.is_some()),
             i64::from(has_decode_work),
             i64::from(has_prompt_rows),
         ];
@@ -4775,6 +4789,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
+        let previous_age = self.rounds_since_prefill;
         // The counter is rank-identical: it reads only the gathered rows.
         self.rounds_since_prefill =
             if rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0) {
@@ -4782,6 +4797,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 self.rounds_since_prefill.saturating_add(1)
             };
+        if let Some(delay) = peer_delay {
+            self.peer_window.advance(
+                delay,
+                previous_age,
+                self.rounds_since_prefill,
+                &rows,
+                lease,
+                self.prefill_allowed(),
+            );
+        }
         Ok(Some(DpRound {
             num_tokens: rows.iter().map(|row| row[0]).collect(),
             batch_sizes: rows.iter().map(|row| row[1]).collect(),
@@ -4872,7 +4897,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if self.config.prefill_delay.is_none() {
             return true;
         }
-        self.prefill_allowed() && self.scheduler.probe_prefill_gate().wants_prefill
+        if self.prefill_allowed() || self.peer_window.due() {
+            return self.scheduler.probe_prefill_gate().wants_prefill;
+        }
+        // A new request must never inherit another request's early permission.
+        self.peer_window
+            .permits(|limit| self.scheduler.sole_peer_prefill(limit))
     }
 
     /// The pipeline's last stage's results of a forward: only it sampled;
@@ -5726,6 +5756,8 @@ mod tests {
         let delay = |single_round| PrefillDelay {
             attempt_interval: 3,
             any_interval: 6,
+            peer_max_tokens: 0,
+            peer_grace_rounds: 0,
             single_round,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {
