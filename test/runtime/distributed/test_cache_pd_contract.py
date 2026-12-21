@@ -258,6 +258,18 @@ def test_disaggregated_peer_contract_preserves_recipe_policies(role):
     assert peer.to_wire_bytes() == local.to_wire_bytes()
 
 
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_disaggregated_peer_contract_leaves_missing_policy_unset(role):
+    local = _contract(
+        (_group_spec("kv", "full_history", None),),
+        (_field("kv", "kv.k"),),
+    )
+    peer = build_peer_cache_transfer_contract(
+        local.plan, local.group_specs, local.transfer_schema, disaggregation_mode=role
+    )
+    assert json.loads(peer.to_wire_bytes())["group_specs"][0]["transfer_policy"] is None
+
+
 def test_contract_wire_form_has_no_version_field() -> None:
     layout = _layout()
     contract_payload = json.loads(layout.to_wire_bytes())
