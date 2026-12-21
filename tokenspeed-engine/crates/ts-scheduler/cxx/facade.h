@@ -89,6 +89,7 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
                   rust::Slice<const StorageDoneView> done, rust::Slice<const DiskDoneView> disk_done,
                   bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
                   rust::Slice<const CacheEvent> cache_events);
+void publish_peer_landings(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events);
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events);
 bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle);
 std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
@@ -119,6 +120,7 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler);
+std::uint64_t sole_peer_prefill(const tokenspeed::Scheduler& scheduler, std::int32_t max_suffix_tokens);
 CacheGroupPages cache_group_pages(const tokenspeed::Scheduler& scheduler, rust::Str group_id);
 std::unique_ptr<tokenspeed::KvEventBatch> drain_kv_events(tokenspeed::Scheduler& scheduler);
 std::unique_ptr<tokenspeed::KvEventBatch> make_kv_event_batch(rust::Slice<const KvEventView> events);

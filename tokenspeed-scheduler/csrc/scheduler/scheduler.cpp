@@ -1023,6 +1023,24 @@ std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_s
     return curve;
 }
 
+std::uint64_t Scheduler::SolePeerPrefill(std::int32_t max_suffix_tokens) const {
+    if (max_suffix_tokens <= 0 || config_.role != Role::kFused || !peer_host_landings_ || requests_.size() != 1) {
+        return 0;
+    }
+    const auto& request = *requests_.front();
+    const auto* submitted = request.GetIf<fsm::Submitted>();
+    if (!submitted) return 0;
+    const auto& hold = submitted->admission.storage_hold;
+    const auto& landed = submitted->admission.peer_landing;
+    if (!landed || landed->cache_cleared || landed->ready_hold_expired || !hold ||
+        !hold->lease.IssuedBy(*peer_host_landings_) || peer_now_us_ >= hold->deadline_us) {
+        return 0;
+    }
+    const std::int64_t suffix = static_cast<std::int64_t>(request.PrefillSize()) - landed->end_tokens;
+    if (suffix <= 0 || suffix > max_suffix_tokens || !belowPrefillWatermark()) return 0;
+    return hold->lease.OperationId();
+}
+
 Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
     PrefillGateProbe probe{.wants_prefill = false, .has_decode_work = false};
     if (config_.role != Role::kFused) {

@@ -163,3 +163,33 @@ is `--max-num-seqs` divided by the attention-DP size, and a full batch
 already defers prefill silently (`PlanBuild::Full`). A deployment that wants
 the gate to choose *when* to prefill, rather than have a full batch choose
 for it, must leave slots free.
+
+## Optional early window for a landed peer prompt
+
+With attention DP and prefill delay enabled, a positive
+`--peer-prefill-max-tokens` lets a single idle replica request one extra window.
+The limit is on the expected uncached suffix at the confirmed Host boundary.
+The default is zero. The ordinary ALL and ANY votes, admission capacity checks
+and local scheduling policy still take precedence.
+
+The scheduler reports a local lease identity only for a single submitted
+prompt with a live Host landing below the watermark. In the existing demand
+word, 0 means no demand, 1 means regular demand and 2 plus the replica
+leader's global rank identifies eligible peer demand. Only the local
+scheduler retains the lease identity. At a closed ALL point exactly one
+replica may advance a prompt while others decode. All its TP members must
+vote for the same replica and no other demand may be present. Each member
+rechecks its own lease at plan time.
+A new request, an expired hold or a cache clear invalidates the opportunity.
+No further collective or device allocation is needed.
+
+`--peer-prefill-grace-rounds` additionally permits this vote just after an
+empty ANY point. Zero disables that exception. Use fewer grace rounds than
+the ANY interval. A successful extra prefill resets the ordinary age, so all
+ranks also carry the previous ANY deadline until it passes, a normal prefill
+runs or the group becomes idle. This deadline still requires a gathered
+demand vote. With single-round mode, a supplemental admission immediately
+before ANY is skipped to avoid consecutive prefill rounds during decode.
+Rejected or unused votes never consume the window. An extra
+slot may move a mixed round earlier and split requests that would have
+batched. Check decode throughput and first-token latency before enabling it.

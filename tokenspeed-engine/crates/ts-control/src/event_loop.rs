@@ -742,7 +742,13 @@ pub struct PrefillDelay {
     /// the next ALL point is `attempt_interval` rounds later. An idle engine
     /// still admits at once.
     pub single_round: bool,
+    /// Maximum expected uncached suffix for a supplemental peer window. Zero disables it.
+    pub peer_max_tokens: i32,
+    /// Decode ticks to allow a late vote after an empty ANY point.
+    pub peer_grace_rounds: u64,
 }
+
+mod peer_window;
 
 impl PrefillDelay {
     /// Whether round `rounds` since the last prefill round is an ANY point
@@ -921,6 +927,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// prefill work to schedule, and whether it would decode this round.
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
+    peer_window: peer_window::Window,
     /// Some receiving rank had a handed slot awaiting its copy out at the
     /// last round: its release is what the next item leases.
     epd_copies_pending: bool,
@@ -967,6 +974,31 @@ struct ReplicaReports {
     replay_completed: Option<u64>,
 }
 
+/// Consume only feedback from an ordinary control agreement. A remote
+/// flush, weight operation, internal operation or memory transition may
+/// have become visible after the reader lent its scheduler.
+pub(crate) fn publish_gate_landings(
+    peer: &mut Peer,
+    scheduler: &mut Scheduler,
+    now_us: i64,
+    reduced: &[i64],
+) -> Result<Option<crate::peer::PeerRound>, LoopError> {
+    if reduced[0] != 0
+        || reduced[2..=3] != [0, 0]
+        || reduced[5..=6] != [0, 0]
+        || reduced[7..=8] != [0, 0]
+    {
+        return Ok(None);
+    }
+    let Some(batch) = peer.gate_landings(now_us)? else {
+        return Ok(None);
+    };
+    scheduler
+        .publish_peer_landings(batch.now_us, &batch.events)
+        .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+    Ok(Some(batch))
+}
+
 impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// A loop over `scheduler`, with `outputs` configured for the engine's
     /// speculation and streaming. `frontend` is used only on the replica's
@@ -999,6 +1031,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .map(|(limit, timeout)| {
                 crate::epd_admission::Gate::new(limit, timeout, ranks.replica.index() == 0)
             });
+        let peer_window = peer_window::Window::new(ranks.replica.size());
         let replay_retirements = data_plane
             .replay_retirement_enabled()
             .then(ReplayRetirements::default);
@@ -1062,6 +1095,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
+            peer_window,
             epd_copies_pending: false,
         }
     }
@@ -3107,7 +3141,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     self.forwards_dispatched,
                 )
             });
-            let reduced = if window.is_some()
+            let had_peer_window = window.is_some();
+            let reduced = if had_peer_window
                 || (self.ranks.replica.size() == 1
                     && self.in_flight.is_empty()
                     && self.copies_confirmed_at.is_none())
@@ -3133,6 +3168,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 memory_timed_out = reduced[14] != 0;
             }
             want_flush = reduced[0] > 0;
+            // Finish only confirmations already agreed while the scheduler
+            // was unlocked. The ordinary control flow owns all other feedback.
+            if had_peer_window && !memory_ready && !cancel_memory && !memory_timed_out {
+                if let Some(peer) = self.peer.as_mut() {
+                    if let Some(batch) = publish_gate_landings(
+                        peer,
+                        &mut self.scheduler,
+                        self.peer_now_us,
+                        &reduced,
+                    )? {
+                        self.peer_now_us = batch.now_us;
+                        self.record_peer_progress(batch);
+                    }
+                }
+            }
             all_have_head = reduced[1] == -1;
             let reload_heads = reduced[2] == RELOAD_GATE_CODE || -reduced[3] == RELOAD_GATE_CODE;
             if reload_heads {
@@ -4582,6 +4632,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         let round = peer.agree_with_scheduler(reports, &mut self.scheduler)?;
         self.peer_now_us = round.now_us;
+        peer.sample_scheduler(&mut self.scheduler, round.now_us);
+        self.scheduler
+            .advance_peer(round.now_us, &round.events)
+            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        let changed = !round.events.is_empty();
+        self.record_peer_progress(round);
+        Ok(changed)
+    }
+
+    fn record_peer_progress(&mut self, round: crate::peer::PeerRound) {
         if let Some(metrics) = &self.metrics {
             for (rid, result) in round.decisions {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
@@ -4614,11 +4674,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        peer.sample_scheduler(&mut self.scheduler, round.now_us);
-        self.scheduler
-            .advance_peer(round.now_us, &round.events)
-            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        Ok(!round.events.is_empty())
     }
 
     /// Submit a plan's Host/I/O prefetch operations (L3, Disk, and Peer) along
@@ -4719,12 +4774,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         let _span = profile::span("EventLoop::dp_round");
+        let peer_delay = self.config.prefill_delay.filter(|d| d.peer_max_tokens > 0);
+        let lease = peer_delay
+            .filter(|_| {
+                wants_prefill && !has_decode_work && world.size() > self.ranks.replica.size()
+            })
+            .and_then(|d| self.scheduler.sole_peer_prefill(d.peer_max_tokens));
+        // Mirrored TP members identify the same replica even when interleaved
+        // in the world group. Lease identities stay local.
+        let demand = if lease.is_some() {
+            2 + self.ranks.replica.ranks()[0] as i64
+        } else {
+            i64::from(wants_prefill)
+        };
         let row = [
             num_tokens,
             batch_size,
             num_extends,
             i64::from(*stop),
-            i64::from(wants_prefill),
+            demand,
             i64::from(has_decode_work),
             i64::from(has_prompt_rows),
         ];
@@ -4747,6 +4815,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
+        let previous_age = self.rounds_since_prefill;
         // The counter is rank-identical: it reads only the gathered rows.
         self.rounds_since_prefill =
             if rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0) {
@@ -4754,6 +4823,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 self.rounds_since_prefill.saturating_add(1)
             };
+        if let Some(delay) = peer_delay {
+            self.peer_window.advance(
+                delay,
+                previous_age,
+                self.rounds_since_prefill,
+                &rows,
+                lease,
+                self.prefill_allowed(),
+            );
+        }
         Ok(Some(DpRound {
             num_tokens: rows.iter().map(|row| row[0]).collect(),
             batch_sizes: rows.iter().map(|row| row[1]).collect(),
@@ -4844,7 +4923,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if self.config.prefill_delay.is_none() {
             return true;
         }
-        self.prefill_allowed() && self.scheduler.probe_prefill_gate().wants_prefill
+        if self.prefill_allowed() || self.peer_window.due(&self.dp_wants_prefill) {
+            return self.scheduler.probe_prefill_gate().wants_prefill;
+        }
+        // A new request must never inherit another request's early permission.
+        self.peer_window
+            .permits(|limit| self.scheduler.sole_peer_prefill(limit))
     }
 
     /// The pipeline's last stage's results of a forward: only it sampled;
@@ -5698,6 +5782,8 @@ mod tests {
         let delay = |single_round| PrefillDelay {
             attempt_interval: 3,
             any_interval: 6,
+            peer_max_tokens: 0,
+            peer_grace_rounds: 0,
             single_round,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {

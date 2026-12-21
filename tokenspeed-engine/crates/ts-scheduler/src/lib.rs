@@ -1063,6 +1063,11 @@ mod ffi {
             disk_quarantined: &[u64],
             cache_events: &[CacheEvent],
         ) -> Result<()>;
+        fn publish_peer_landings(
+            scheduler: Pin<&mut Scheduler>,
+            now_us: i64,
+            events: &[PeerEventView],
+        ) -> Result<()>;
         fn advance_peer(
             scheduler: Pin<&mut Scheduler>,
             now_us: i64,
@@ -1137,6 +1142,7 @@ mod ffi {
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
         fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
+        fn sole_peer_prefill(scheduler: &Scheduler, max_suffix_tokens: i32) -> u64;
         fn cache_group_pages(scheduler: &Scheduler, group_id: &str) -> CacheGroupPages;
         #[namespace = "tokenspeed"]
         type KvEventBatch;
@@ -1532,6 +1538,15 @@ impl Scheduler {
         ffi::advance_peer(self.pinned(), now_us, events)
     }
 
+    /// Stamp successful ACKs at publication without expiring unrelated leases.
+    pub fn publish_peer_landings(
+        &mut self,
+        now_us: i64,
+        events: &[PeerEventView],
+    ) -> Result<(), cxx::Exception> {
+        ffi::publish_peer_landings(self.pinned(), now_us, events)
+    }
+
     /// Enable independent reservations into the Host landing tier.
     pub fn enable_async_host_peer(&mut self) -> bool {
         ffi::enable_async_host_peer(self.pinned())
@@ -1696,6 +1711,11 @@ impl Scheduler {
     pub fn probe_prefill_gate(&self) -> PrefillGateProbe {
         let _span = profile::span("Scheduler::probe_prefill_gate");
         ffi::probe_prefill_gate(self.get())
+    }
+
+    /// Local Host lease of a single waiting peer prompt within the suffix budget.
+    pub fn sole_peer_prefill(&self, max_suffix_tokens: i32) -> Option<std::num::NonZeroU64> {
+        std::num::NonZeroU64::new(ffi::sole_peer_prefill(self.get(), max_suffix_tokens))
     }
 
     /// One cache group's page counts.

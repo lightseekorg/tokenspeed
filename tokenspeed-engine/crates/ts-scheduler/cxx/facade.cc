@@ -263,6 +263,22 @@ rust::Vec<rust::String> ToRustStrings(const std::vector<std::string>& values) {
 
 }  // namespace
 
+void publish_peer_landings(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events) {
+    // Stamp new holds at publication. Only the regular peer round may run expiry.
+    tokenspeed::ExecutionEvent execution_event;
+    execution_event.With(tokenspeed::cache::PeerTick{.now_us = now_us, .expire = false});
+    for (const PeerEventView& event : events) {
+        if (event.kind != PeerEventKind::FetchDone || event.num_tokens <= 0) {
+            throw std::invalid_argument("expected successful peer landing");
+        }
+        execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
+                                                              .num_tokens = event.num_tokens,
+                                                              .lease = FromView(event.lease),
+                                                              .frozen = false});
+    }
+    scheduler.Advance(execution_event);
+}
+
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events) {
     // Advance peer_now_us_ first (without expiring) so holder events answered
     // against the pre-tick state (Lookup, Pin, Release) stamp against now_us
@@ -593,6 +609,10 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.EffectiveActiveLcmBlocks(); }
+
+std::uint64_t sole_peer_prefill(const tokenspeed::Scheduler& scheduler, std::int32_t max_suffix_tokens) {
+    return scheduler.SolePeerPrefill(max_suffix_tokens);
+}
 
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate();

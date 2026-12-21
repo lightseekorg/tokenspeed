@@ -865,6 +865,8 @@ class HostConfig:
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
     prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
+    peer_prefill_max_tokens: int = 0
+    peer_prefill_grace_rounds: int = 0
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -2179,6 +2181,8 @@ class HostBootstrap:
                 ),
                 eager_grammar=specs.uses_eager_grammar,
                 prefill_delay=server_args.prefill_delay,
+                peer_prefill_max_tokens=server_args.peer_prefill_max_tokens,
+                peer_prefill_grace_rounds=server_args.peer_prefill_grace_rounds,
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,

@@ -795,7 +795,27 @@ impl HostConfig {
                              {attempt_interval} and {any_interval}"
                         )));
                     }
+                    // Older Python bootstraps use the same delay tuple without peer fields.
+                    let peer_max_tokens = config
+                        .getattr_opt("peer_prefill_max_tokens")?
+                        .map(|v| v.extract::<i32>())
+                        .transpose()?
+                        .unwrap_or_default();
+                    let peer_grace_rounds = config
+                        .getattr_opt("peer_prefill_grace_rounds")?
+                        .map(|v| v.extract::<u64>())
+                        .transpose()?
+                        .unwrap_or_default();
+                    if peer_max_tokens < 0
+                        || (peer_max_tokens > 0 && peer_grace_rounds >= any_interval)
+                    {
+                        return Err(pyo3::exceptions::PyValueError::new_err(
+                            "invalid peer prefill token limit or grace interval",
+                        ));
+                    }
                     Some(PrefillDelay {
+                        peer_max_tokens,
+                        peer_grace_rounds,
                         attempt_interval,
                         any_interval,
                         single_round,

@@ -115,3 +115,35 @@ def test_engine_rejects_the_gateway_prefill_policy_flag(policy, capsys):
         prepare_server_args(["--model", "x", "--prefill-policy", policy])
     assert error.value.code == 2
     assert "unrecognized arguments: --prefill-policy" in capsys.readouterr().err
+
+
+def test_peer_prefill_windows_are_opt_in_and_do_not_enable_delay():
+    args = ServerArgs(model="x", max_num_seqs=8)
+    assert args.peer_prefill_max_tokens == 0
+    assert args.peer_prefill_grace_rounds == 0
+    args.peer_prefill_max_tokens = 512
+    assert args.prefill_delay is None
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--prefill-attempt-interval",
+            "4",
+            "--prefill-any-attempt-interval",
+            "8",
+            "--peer-prefill-max-tokens",
+            "512",
+            "--peer-prefill-grace-rounds",
+            "2",
+        ]
+    )
+    assert args.prefill_delay == (4, 8, False)
+    assert (args.peer_prefill_max_tokens, args.peer_prefill_grace_rounds) == (512, 2)
+    args.peer_prefill_grace_rounds = 8
+    with pytest.raises(ValueError, match="smaller than the ANY interval"):
+        _ = args.prefill_delay
+    args.peer_prefill_max_tokens = -1
+    with pytest.raises(ValueError, match="non-negative"):
+        _ = args.prefill_delay

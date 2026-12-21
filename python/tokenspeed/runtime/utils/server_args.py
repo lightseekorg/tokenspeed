@@ -569,6 +569,8 @@ class ServerArgs:
     # an ALL point while any rank decodes, so a backlog does not drain in
     # consecutive prefill rounds. Requires prefill_attempt_interval.
     prefill_single_round: bool = False
+    peer_prefill_max_tokens: int = 0
+    peer_prefill_grace_rounds: int = 0
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -4235,6 +4237,16 @@ class ServerArgs:
         an incompletely configured gate."""
         attempt = self.prefill_attempt_interval
         any_attempt = self.prefill_any_attempt_interval
+        if self.peer_prefill_max_tokens < 0 or self.peer_prefill_grace_rounds < 0:
+            raise ValueError("peer prefill token and grace limits must be non-negative")
+        if (
+            self.peer_prefill_max_tokens
+            and any_attempt
+            and self.peer_prefill_grace_rounds >= any_attempt
+        ):
+            raise ValueError(
+                "--peer-prefill-grace-rounds must be smaller than the ANY interval"
+            )
         if attempt is None and any_attempt is None:
             if self.prefill_single_round:
                 raise ValueError(
@@ -5070,6 +5082,20 @@ class ServerArgs:
             "rounds; the next ALL point is --prefill-attempt-interval rounds "
             "later. An idle engine still admits at once. Requires "
             "--prefill-attempt-interval.",
+        )
+        parser.add_argument(
+            "--peer-prefill-max-tokens",
+            type=int,
+            default=ServerArgs.peer_prefill_max_tokens,
+            help="Allow an idle rank to start a single landed peer request with "
+            "at most this many expected uncached tokens. Zero disables early windows.",
+        )
+        parser.add_argument(
+            "--peer-prefill-grace-rounds",
+            type=int,
+            default=ServerArgs.peer_prefill_grace_rounds,
+            help="Rounds after an empty ANY point that may admit a late peer "
+            "landing. Zero limits extra attempts to ALL points.",
         )
         # Other runtime options
         parser.add_argument(

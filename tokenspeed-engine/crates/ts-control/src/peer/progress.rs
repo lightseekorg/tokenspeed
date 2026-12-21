@@ -63,6 +63,17 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    #[cfg(test)]
+    pub(super) fn from_results(results: mpsc::Receiver<Result<PeerRound, PeerError>>) -> Self {
+        Self {
+            point: Arc::new(Mutex::new(None)),
+            stop: Arc::new(AtomicBool::new(false)),
+            interrupt: None,
+            thread: None,
+            results,
+        }
+    }
+
     pub fn start(
         mut mesh: Option<(Mesh, Group)>,
         control: Arc<Mutex<Control>>,
@@ -174,6 +185,7 @@ impl Progress {
         loop {
             match self.results.try_recv() {
                 Ok(Ok(result)) => {
+                    round.now_us = round.now_us.max(result.now_us);
                     round.decisions.extend(result.decisions);
                     round.events.extend(result.events);
                     round.landed.extend(result.landed);
