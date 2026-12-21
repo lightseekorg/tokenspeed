@@ -1741,7 +1741,7 @@ class K3IrisState:
         """
         assert self.attnres is not None
         # At eight rows on gfx1250, a separate row epilogue lets the
-        # one-shot reduction use 112 single-wave programs. Keep the fused
+        # one-shot reduction use 112 programs. Keep the fused
         # path when the one-shot mailbox or payload window is unavailable.
         split = (
             partial.shape[0] == 8
@@ -1840,6 +1840,10 @@ class K3IrisState:
         lamport = self.lamport
         if lamport is None or numel > lamport.max_numel:
             return None
+        # With just 112 tiles, a second wave halves the peer reads per lane.
+        two_waves = (
+            rows == 8 and lamport.peers.world_size == 8 and current_platform().is_cdna5
+        )
         output = torch.empty_like(partial)
         iris_lamport_allreduce[(numel // lamport.BLOCK_ELEMENTS,)](
             partial,
@@ -1853,7 +1857,7 @@ class K3IrisState:
             MAX_ELEMENTS=lamport.max_numel,
             NUM_STAGES=lamport.NUM_STAGES,
             PEER_SIGNAL_STORE_CACHE=iris_arch_policy().peer_signal_store,
-            num_warps=lamport.NUM_SUBGROUPS,
+            num_warps=2 if two_waves else lamport.NUM_SUBGROUPS,
         )
         return output
 

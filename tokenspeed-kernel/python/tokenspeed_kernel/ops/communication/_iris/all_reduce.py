@@ -1171,9 +1171,11 @@ def iris_lamport_allreduce(
     TOTAL_ELEMENTS = gl.multiple_of(TOTAL_ELEMENTS, 512)
     gl.static_assert(NUM_STAGES >= 3)
     SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
-    # Each lane owns 64 / SUBGROUP_SIZE consecutive 16-byte packs of the tile.
+    # Share the 64 packs across the waves without changing the mailbox tile.
+    WAVES: gl.constexpr = hip_utils.num_warps()
+    gl.static_assert(SUBGROUP_SIZE * WAVES <= 64)
     layout: gl.constexpr = gl.BlockedLayout(
-        [64 // SUBGROUP_SIZE, 8], [SUBGROUP_SIZE, 1], [1, 1], [1, 0]
+        [64 // (SUBGROUP_SIZE * WAVES), 8], [SUBGROUP_SIZE, 1], [WAVES, 1], [1, 0]
     )
     pack = gl.program_id(0) * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, 8, layout=gl.SliceLayout(0, layout))

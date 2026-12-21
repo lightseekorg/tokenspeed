@@ -316,9 +316,9 @@ def test_iris_allgather_rmsnorm_mxfp4_stores_reach_l2_before_release():
     assert releases[1][2], releases
 
 
-@pytest.mark.parametrize("world_size", (2, 4, 8))
-def test_iris_lamport_codegen_gfx1250(world_size, tmp_path):
-    """Each lane moves two 16-byte packs, and every peer read retries.
+@pytest.mark.parametrize("world_size,num_warps", [(2, 1), (4, 1), (8, 1), (8, 2)])
+def test_iris_lamport_codegen_gfx1250(world_size, num_warps, tmp_path):
+    """Each lane moves one or two 16-byte packs, and every peer read retries.
 
     Publication goes to peers with plain stores, which reach the fabric an order
     of magnitude faster than write-through ones on gfx1250. Only the local
@@ -340,7 +340,7 @@ def test_iris_lamport_codegen_gfx1250(world_size, tmp_path):
         constexprs={
             "RANK": world_size - 1,
             "WORLD_SIZE": world_size,
-            "MAX_ELEMENTS": 6 * 10752,
+            "MAX_ELEMENTS": 288 * 1024 if num_warps == 2 else 6 * 10752,
             "NUM_STAGES": ar.ProducerLamport.NUM_STAGES,
             "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
         },
@@ -349,13 +349,14 @@ def test_iris_lamport_codegen_gfx1250(world_size, tmp_path):
     kernel = triton.compile(
         source,
         target=triton.backends.compiler.GPUTarget("hip", "gfx1250", 32),
-        options={"num_warps": ar.ProducerLamport.NUM_SUBGROUPS},
+        options={"num_warps": num_warps},
     )
     assembly = kernel.asm["amdgcn"]
-    (tmp_path / f"lamport-ws{world_size}.amdgcn").write_text(assembly)
+    (tmp_path / f"lamport-ws{world_size}-w{num_warps}.amdgcn").write_text(assembly)
     lines = assembly.splitlines()
 
-    peer_reads = 2 * (world_size - 1)
+    packs_per_lane = 2 // num_warps
+    peer_reads = packs_per_lane * (world_size - 1)
     polls = [
         index
         for index, line in enumerate(lines)
@@ -372,7 +373,7 @@ def test_iris_lamport_codegen_gfx1250(world_size, tmp_path):
     assert len(resets) == peer_reads
     assert all("SCOPE_SYS" in line for line in resets), resets
     # Peer publications plus this rank's output.
-    assert len(stores) - len(resets) == peer_reads + 2
+    assert len(stores) - len(resets) == peer_reads + packs_per_lane
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
 
 
