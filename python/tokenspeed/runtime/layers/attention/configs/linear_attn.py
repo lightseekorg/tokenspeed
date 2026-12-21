@@ -70,6 +70,7 @@ class LinearAttnConfig(AttnComponentSpec):
     # Explicit records per history slot and layer, including the verify window.
     # None lets the backend use its default replay behavior.
     history_capacity: int | None = None
+    gdn_verify_backend: str = "triton"
     # Whether that workspace exists: Mamba2 rebuilds a branch's state by replaying its ancestors instead.
     tree_node_state_workspace: ClassVar[bool] = True
 

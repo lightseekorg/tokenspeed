@@ -75,7 +75,7 @@ verification, follow the [getting started guide](https://lightseek.org/tokenspee
 ## Open research
 
 Everyone can use, study, modify, and share TokenSpeed under the same
-[MIT License](./LICENSE), regardless of affiliation.
+[MIT License](https://github.com/lightseekorg/tokenspeed/blob/main/LICENSE), regardless of affiliation.
 
 ## Citation
 
