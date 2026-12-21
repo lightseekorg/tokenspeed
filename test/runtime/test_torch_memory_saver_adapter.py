@@ -3197,7 +3197,12 @@ def _bind_sampled_dspark_drafter(
     executor.memory_saver_adapter = saver
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
-        SimpleNamespace(prefill_only=prefill_only, spec_draft_tree=False), width
+        SimpleNamespace(
+            prefill_only=prefill_only,
+            spec_draft_tree=False,
+            enable_adaptive_verify=False,
+        ),
+        width,
     )
     assert drafter._sampled_workspace is not None
     return states, sampler, drafter._sampled_workspace
