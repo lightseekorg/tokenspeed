@@ -404,3 +404,30 @@ do not specialize the kernel.
 Prepare before graph capture and close collectively after destroying graphs;
 release/resume rebuilds the symmetric workspace through the communication
 lifecycle.
+
+### Six-route mHC input on MNNVL
+
+Use `supports_allreduce_mhc_post_norm(..., routed_top_k=6)` before deferring
+expert finalization. The routed input requires a one-shot MNNVL reduction
+at width 5120 on 2, 4, 8 or 16 ranks. The four HC streams are independent
+of the communication group size.
+
+On 2 or 4 ranks the fused kernel can use the full 128-row scale tile when
+the armed workspace has room for `rows * ranks * 5120 * 2` bytes per buffer.
+It reuses capacity already reserved for two-shot reductions. On 8 or 16
+ranks the ordinary traffic limit also applies (12 and 6 rows by default).
+An explicit `TOKENSPEED_MNNVL_ONESHOT_BYTES` limit applies on every group.
+Dense mHC and other reductions keep their usual one-shot/two-shot policy.
+
+Pass the routed rows, weights, permutation and
+optional shared contribution as `DeferredExpertRows` to the same
+`allreduce_mhc_post_norm` operation that consumes a dense contribution.
+The kernel sums routes in FP32, skips absent experts, adds the optional
+shared result and rounds once to BF16 before the existing rank-order
+exchange. The mHC post, shifted pre and RMSNorm use the same operations as
+the ordinary boundary. Both variants return the updated residual and
+normalized BF16 rows. When the following projection accepts F8_128x4
+scales, supply `fp8_out=MXFP8Rows.empty_swizzled(rows, 5120, device)`.
+The routed kernel then quantizes in registers and clears padding up to
+128 rows. Omitting the destination skips quantization and scale writes.
+Inputs and outputs belong to one forward or its captured graph.

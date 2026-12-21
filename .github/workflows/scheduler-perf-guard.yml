@@ -122,6 +122,7 @@ jobs:
               tokenspeed_scheduler_host_stats_benchmark \
               tokenspeed_scheduler_waiting_queue_benchmark \
               tokenspeed_scheduler_aged_cache_benchmark \
+              tokenspeed_scheduler_hit_and_pinned_benchmark \
               tokenspeed_scheduler_gds_benchmark \
               tokenspeed_scheduler_gds_intervals_benchmark \
               tokenspeed_scheduler_hybrid_policy_benchmark \

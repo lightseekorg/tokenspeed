@@ -233,6 +233,7 @@ def test_gdn_chain_pdl_toggle(
             pad_slot_id=-1,
             validate_data=False,
             parent_indices=None,
+            ready_history_row_step=None,
         )
         if steps == 1:
             # Actual decode uses packed, strided Q/K/V views.
@@ -348,6 +349,7 @@ def test_tree_conv_waits_for_initial_windows(width, restore_pdl):
             conv_state_indices=base,
             output_state_indices=out_rows,
             parent_indices=parents,
+            ready_history_row_step=None,
         )
 
     pdl_enabled(True)

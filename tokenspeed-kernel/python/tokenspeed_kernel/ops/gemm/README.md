@@ -608,3 +608,16 @@ the block decoder plus planned BF16 GEMM, including partial blocks.
 This compatibility choice does not depend on the serving batch size; an
 explicit unavailable kernel override still fails. Both paths read canonical
 codes and scales on every forward, including after in-place weight updates.
+
+### Low-row MXFP8 grouped output projection
+
+Blackwell uses split-K for grouped projections with BF16 or quantized output
+for up to 64 rows, 2,048 total output channels and 65,536 output elements.
+This admits 64 rows at 1,024 channels and 32 rows at 2,048 channels.
+K is 4,096. Read-only weights and packed 32-channel scales must have the
+prepared DeepGEMM layout. Each CTA computes 128 output channels over one
+of 16 slices of 256 input channels. Both outputs use the same FP32 sum
+of partials rounded to BF16. The FP8 epilogue quantizes that BF16 result
+and packs its UE8M0 scales. The per-call temporary
+has one FP32 entry per split and output in the rounded row bucket.
+The different FP32 addition order can change rounding near an FP8 boundary.

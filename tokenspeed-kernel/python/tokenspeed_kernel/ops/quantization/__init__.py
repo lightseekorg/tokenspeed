@@ -16,6 +16,7 @@
 # SOFTWARE.
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 import torch
@@ -24,6 +25,8 @@ from tokenspeed_kernel.selection import KernelPlan, SelectedKernel, select_kerne
 from tokenspeed_kernel.signature import dense_format_signature
 
 __all__ = [
+    "MXFP8Rows",
+    "mxfp8_swizzled_scale_count",
     "dequantize_fp8_block",
     "quantize_fp8",
     "output_fp8_quant_pack",
@@ -42,6 +45,47 @@ __all__ = [
     "silu_and_mul_quantize_fp8_group128",
     "silu_and_mul_quantize_fp8_group32",
 ]
+
+
+def mxfp8_swizzled_scale_count(rows: int, k: int) -> int:
+    """Number of F8_128x4 bytes for [rows, k] activations, including padding."""
+    return -(-rows // 128) * 128 * -(-k // 128) * 4
+
+
+@dataclass(frozen=True)
+class MXFP8Rows:
+    """Group-32 E4M3 activations with row-addressable or F8_128x4 scales.
+
+    Keep both tensor fields visible to CUDA graph breaks. Row-addressable
+    scales may contain several exponents per word. Swizzled scales cover
+    complete 128-row tiles, including their zero padding.
+    """
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+    layout: Literal["rowwise", "swizzled"]
+
+    @classmethod
+    def empty_swizzled(cls, rows: int, width: int, device: torch.device) -> MXFP8Rows:
+        """Allocate codes and swizzled scale storage for a producer to fill."""
+        if width <= 0 or width % 32:
+            raise ValueError("MXFP8 requires whole groups of 32 channels")
+        count = mxfp8_swizzled_scale_count(rows, width)
+        return cls(
+            torch.empty((rows, width), device=device, dtype=torch.float8_e4m3fn),
+            torch.empty(count, device=device, dtype=torch.uint8),
+            "swizzled",
+        )
+
+    def leading(self, rows: int) -> MXFP8Rows:
+        """Select a live prefix, preserving the interleaved scale bands of exact buckets."""
+        if rows == self.codes.shape[0]:
+            return self
+        if not 0 <= rows < self.codes.shape[0]:
+            raise ValueError("MXFP8 row count exceeds the activation")
+        if self.layout == "swizzled":
+            raise ValueError("Swizzled projection scales require an exact row count")
+        return MXFP8Rows(self.codes[:rows], self.scales[:rows], self.layout)
 
 
 def rmsnorm_mxfp4_quant(

@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
     is_flash_mla_fused_decode_available,
 )
+from tokenspeed_kernel.ops.quantization import MXFP8Rows, rmsnorm_quantize_fp8_group32
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import NoKernelFoundError
 
@@ -176,12 +177,16 @@ def _load_decode_projections(attn, *, seed):
     assert attn.wo_b_fp8 and attn.wo_b_scales is not None
 
 
-def _real_backend(*, max_bs=1):
+def _real_backend(*, max_bs=1, heads=64, index_topk=4):
     recipe = cache_test._recipe("cuda")
     config = recipe.attn_config
-    spec = replace(config.component(DeepseekV41Config), num_attention_heads=64)
+    spec = replace(
+        config.component(DeepseekV41Config),
+        num_attention_heads=heads,
+        index_topk=index_topk,
+    )
     config = replace(config, components=(spec,))
-    assert spec.num_attention_heads == 64 and spec.head_dim == 512
+    assert spec.num_attention_heads == heads and spec.head_dim == 512
     assert spec.kv_owners[1] < 0 and spec.index_sources[1] < 0
     default_packing = (
         cache_test._config("cuda")
@@ -219,6 +224,64 @@ def _decode(attn, backend, tables, hidden):
         _ctx(backend, 1, ForwardMode.DECODE),
         reduce_output=True,
     )
+
+
+@torch.inference_mode()
+def test_grouped_decode_uses_compact_heads_and_swizzled_input(pdl_for_fp8_gemm):
+    from tokenspeed_kernel.ops.attention.dsv41.cute_dsl import supports_h16_decode
+    from torch.profiler import ProfilerActivity, profile
+
+    if not torch.cuda.is_available() or not supports_h16_decode():
+        pytest.skip("requires SM100-SM103 and PTX 9.2")
+    torch.manual_seed(41)
+    config = _supported_config(groups=2)
+    config.num_attention_heads = 16
+    config.index_head_dim = 128
+    config.index_n_heads = 32
+    config.index_topk = 512
+    config.hidden_size = 512
+    with torch.device("cuda"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.2.attn",
+            aux_stream=None,
+        )
+    _initialize(attn)
+    _load_decode_projections(attn, seed=431)
+    backend, tables = _real_backend(heads=16, index_topk=512)
+    hidden, codes, scales = rmsnorm_quantize_fp8_group32(
+        torch.randn(1, config.hidden_size, dtype=torch.bfloat16, device="cuda"),
+        torch.ones(config.hidden_size, dtype=torch.bfloat16, device="cuda"),
+        config.rms_norm_eps,
+        scale_layout="swizzled",
+        return_normalized=True,
+        override=None,
+        solution="triton",
+    )
+    expected = _decode(attn, backend, tables, hidden)
+    ctx = _ctx(backend, 1, ForwardMode.DECODE)
+    positions = backend.query_metadata(ForwardMode.DECODE).positions
+    with active_forward(ctx), profile(activities=[ProfilerActivity.CUDA]) as prof:
+        actual = attn(
+            positions,
+            hidden,
+            ctx,
+            reduce_output=True,
+            hidden_fp8=MXFP8Rows(codes, scales, "swizzled"),
+        )
+        torch.cuda.synchronize()
+    kernels = [
+        event.name
+        for event in prof.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    assert any("_h16_split_cute" in name for name in kernels)
+    assert any("_h16_reduce_cute" in name for name in kernels)
+    _assert_bitwise(actual, expected)
 
 
 def _require_fused_cuda():
