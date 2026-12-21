@@ -658,6 +658,10 @@ def test_adaptive_replay_without_history_masks_padding(provider, live, overlap):
     runner, _, _ = _runner(
         use_graph=True, has_drafter=False, consumers=(), fail_forward=False
     )
+    del runner._can_use_graph
+    runner.disable = runner.disable_padding = False
+    runner.dp_size = 1
+    runner.max_capture_bs = 4
     del runner._prepare_request_token_history_graph_inputs
     del runner._prepare_decode_metadata
     runner.draft_attn_backend = None
@@ -666,11 +670,11 @@ def test_adaptive_replay_without_history_masks_padding(provider, live, overlap):
     runner.max_tokens_per_req = runner.config.spec_num_tokens = 8
     runner.config.enable_adaptive_verify = True
     runner.config.spec_algo = "DFLASH"
-    runner.input_buffers = ib = InputBuffers(4, 32, 8, "cpu")
+    runner.input_buffers = ib = InputBuffers(8, 64, 8, "cpu")
     runner.runtime_states = states = RuntimeStates(8, 2, 2, 8, "cpu")
     states.init_draft_probs(spec_num_tokens=8, reject_threshold=2.0)
     states.draft_probs.fill_(0.5)
-    ib.active_request_mask_buf.fill_(live != 4)
+    ib.active_request_mask_buf[:4].fill_(live != 4)
     pools = SpeculativeSamplingPools(
         torch.ones(9), torch.full((9,), 2), torch.ones(9), torch.zeros(9)
     )
@@ -700,6 +704,17 @@ def test_adaptive_replay_without_history_masks_padding(provider, live, overlap):
     assert not lengths[live:].any()
     if live == 2:
         assert lengths.tolist() == [8, 8, 0, 0]
+
+    # The next batch fills the serving buffers but exceeds the capture ladder.
+    # Former padding and rows outside the last graph must all contribute feedback.
+    def eager_forward(*, bs, ctx, sampling_info):
+        provider.prepare_step(states, ib, pools, bs=bs, layout=None)
+        return ib.input_ids_buf[: bs * 8], ib.seq_lens_buf[:bs], None, None, None
+
+    runner._forward_func = eager_forward
+    _run(runner, ForwardMode.DECODE, bs=ib.max_bs)
+    assert provider.online.has_q[: ib.max_bs].all()
+    assert torch.isfinite(provider.online.feedback_logits(ib.max_bs)).all()
 
 
 @pytest.mark.parametrize("updates,callbacks", [(True, [1]), (False, [1]), (True, [])])

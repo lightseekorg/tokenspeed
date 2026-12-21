@@ -1720,6 +1720,19 @@ class ForwardStepRunner:
                 self._prepare_request_token_history_graph_inputs(
                     active_bs=bs, padded_bs=padded_bs
                 )
+            elif (
+                self.device == "npu"
+                and ctx.forward_mode.is_decode()
+                and self.config.enable_adaptive_verify
+                and (
+                    self.runtime_states is None
+                    or not self.runtime_states.has_request_token_history
+                )
+            ):
+                # Eager decode can reuse rows left inactive by a padded replay.
+                self.input_buffers.prepare_active_request_mask(
+                    active_bs=bs, padded_bs=padded_bs
+                )
 
             # Live delivery guard: a live batch must carry every published
             # group's table — the persistent decode buffers (and the extend
