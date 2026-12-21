@@ -11,7 +11,7 @@ The following table summarizes the observability command-line parameters:
 | `--enable-log-request-stats`, `--enable-request-time-stats-logging` | Log a one-line per-request performance summary on finish/abort. For details, see [Per-request stats](#per-request-stats). |
 | `--enable-metrics` | Enable the selected metrics reporters. |
 | `--metrics-reporters` | Select `prometheus` or an installed metric output; repeat for multiple. Defaults to `prometheus`. |
-| `--metrics-reporter-config` | JSON file mapping external reporter names to their settings. See [metric output plugins](../metrics-plugins.md). |
+| `--metrics-reporter-config` | JSON file mapping external reporter names to their settings. See [metric output plugins](../guides/metrics-plugins.md). |
 | `--metrics-port` | Port for the engine's `/metrics` HTTP endpoint. Defaults to an automatically allocated free port (logged at startup). |
 | `--metrics-host` | Bind host for the `/metrics` endpoint. Defaults to `--host`. |
 | `--prefill-execution-time-new-tokens-buckets` | Comma-separated positive integer upper bounds for bucketing `tokenspeed:prefill_execution_time_by_new_tokens_seconds` by uncached prompt tokens (`prompt_tokens - cached_tokens`), e.g. `1024,4096,16384,65536,131072`. Values above the largest bound go into `gt_<max>`. Unset omits bucketed series. |
@@ -89,7 +89,7 @@ Enable it while debugging a page-table fault. The model executor reads it once
 at startup. Prefill-graph capture scans the tables it builds either way.
 
 To send observations to another monitoring system, install and select a
-[metric output plugin](../metrics-plugins.md). Selecting only external outputs
+[metric output plugin](../guides/metrics-plugins.md). Selecting only external outputs
 does not start a Prometheus endpoint.
 
 ## Prometheus metrics
@@ -108,7 +108,9 @@ Where the endpoint lives depends on the launch mode:
   `/metrics` on `--metrics-port` (an allocated free port if unset). `ts serve` pins this
   port itself and prints `engine metrics available at http://...` once ready.
   The gateway's own router metrics are separate: smg serves them on its
-  `--prometheus-port`, which `ts serve` also allocates per launch.
+  `--prometheus-host` and `--prometheus-port`. The host defaults to the gateway
+  `--host`, and `ts serve` allocates the port per launch. Set both explicitly
+  when a scrape target needs a stable address.
 - **Multi-node**: every node's launcher serves its own node's `/metrics` the
   same way. Scrape every node — the multiprocess directory is node-local, so
   no single endpoint covers the whole cluster.
@@ -235,16 +237,35 @@ The following table describes the request lifecycle log events:
 
 | Event | When it appears | Fields besides `rid` |
 | --- | --- | --- |
-| `ts_request_accepted` | The engine registers the request. | Role, session ID when present, input tokens, and effective maximum new tokens |
+| `ts_request_accepted` | The engine registers the request. | Role, session ID when present, input tokens, sampling and stopping parameters, streaming and logprob settings, and any structured-output constraint |
 | `ts_prefill_kv_transfer_queued` | A prefill rank queues the final KV chunk for a data transfer. | Bootstrap room, rank, token range `[start_idx, end_idx)`, and block count across cache groups |
 | `ts_decode_kv_transfer_success` | The decode replica confirms receipt of KV and the bootstrap token. | Bootstrap room, rank, cached tokens, and output token count |
 | `ts_decode_kv_transfer_failed` | The decode replica confirms transfer failure. | Bootstrap room (also retained as `room` for compatibility), rank, and failure reason when available |
 | `ts_request_finished` | The engine releases the request or refuses it at admission. | Role, prompt, cached and completion token counts, finish and abort reasons, `e2e_latency_s` when the frontend supplied a creation time, and optional `request_stats` |
 
+The accepted event records the resolved `temperature`, `top_p`, `top_k`,
+`min_p`, `seed`, `frequency_penalty`, `presence_penalty`, `repetition_penalty`,
+`min_new_tokens`, `max_new_tokens`, and `ignore_eos`. It also records the effective
+`stop_token_ids` (including model EOS IDs, or empty with `ignore_eos`) and any
+request-supplied `thinking_budget`.
+For example, a zero-temperature request logs `temperature=1.0`, `top_k=1`, and
+`seed=0` after greedy normalization. A disabled top-k logs its internal value
+of 1073741824. A constrained request also logs the full `json_schema`, `regex`,
+`ebnf`, or `structural_tag` it carries after ingress processing. On reasoning
+models that wrap a JSON schema in a structural tag, the log shows that tag.
+
+`stream` and `stream_interval` describe how the engine delivers outputs. The
+interval is in tokens and includes the server default when a streaming request
+omits its override. Non-streaming requests show the engine's periodic flush
+interval. `return_logprob`, `logprob_start_len`, `top_logprobs_num`, and
+`return_full_vocab_topk` describe the logprobs requested. The start position
+is resolved against the prompt length and applies when logprobs are enabled.
+
 These events are enabled for every request at the default `INFO` log level, with
 `WARN` for a failed transfer. They are independent of the request-stats flag.
-Request admission and completion use the same logging ranks as the per-request
-stats. Each PD role records its own completion time. Ingress refusals have a
+Attention-TP rank zero in each group logs request admission and completion.
+`--enable-log-request-stats` adds detail to the completion event. Each PD
+role records its own completion time. Ingress refusals have a
 finish event only. A duplicate-ID refusal logs a finish event for the rejected
 submission with an abort reason; the original request with that ID remains live
 and emits its own finish event later.
@@ -353,8 +374,11 @@ GPU, and a Host block once its parent is stored on either medium. A block on
 both media is stored on each. Under `--kvstore-write-policy write_back`, a
 block the GPU evicts is reported `BlockRemoved` on the GPU and, once its copy
 lands, `BlockStored` on the Host. A Host block read from L3 for a prefix this
-engine never published carries no tokens to describe it and publishes
-nothing.
+engine never published carries no tokens to describe it and publishes nothing
+until an admitting prompt supplies the page's tokens, at which point a resident
+full-page boundary recovers its descriptor and emits `BlockStored` on
+`CPU_PINNED` (partial-page Host tails without a local publication remain
+undescribed).
 
 The following example enables ZMQ publication on `tcp://*:5557` with the
 `kv-events` topic. Replace the endpoint and topic with the values for your
@@ -390,28 +414,34 @@ attention DP leader offsets its port from the configured `endpoint` (and
 whenever `data_parallel_size > 1`.
 
 By default, the publisher coalesces single-round `BlockStored` linear
-`parent -> child` chains and contiguous same-medium `BlockRemoved` runs into
-multi-block wire events without adding cross-round batching delay, preserving
-phase boundaries and cross-medium parent-first / leaf-first ordering.
+`parent -> child` chains and per-medium `BlockRemoved` batches within each
+contiguous removal phase into multi-block wire events without adding
+cross-round batching delay. Within each removal phase, non-empty removals are
+bucketed by medium and emitted in fixed `Disk -> Host -> Device` order,
+preserving phase boundaries, cross-medium parent-first `BlockStored` ordering,
+and per-medium leaf-first `BlockRemoved` ordering. Cross-medium depth-primary
+ordering for `BlockRemoved` is no longer guaranteed; subscribers should apply
+removals independently per `(medium, hash)`.
 `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS` sets the maximum blocks per merged
 wire event (default `128`, valid range `0..=1024`). Subscribers that assume
-one block per event can roll back to byte-identical single-block payloads by
-setting `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS=1` (or `0`). Malformed or
-out-of-range values fail startup.
+one block per event or cross-medium depth-primary `BlockRemoved` ordering can
+roll back to byte-identical single-block payloads by setting
+`TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS=1` (or `0`). Malformed or out-of-range
+values fail startup.
 
 ## PD KV transfer metrics
 
 In a PD-disaggregated deployment (`--disaggregation-mode prefill` /
 `decode`), both engine roles record KV cache transfer metrics when metrics
-are enabled (`--enable-metrics --metrics-reporters prometheus`). The following
-table describes the three metrics, which all carry the `model_name` and
-`app_key` labels:
+are enabled (`--enable-metrics --metrics-reporters prometheus`). All of these
+metrics carry the `model_name` and `app_key` labels.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `tokenspeed:kv_transfer_latency_seconds` | Histogram | Wall time of one KV transfer send to a peer, recorded on the prefill node (one sample per peer per transferred chunk — per layerwise interval in layerwise mode, except an interval with nothing for that peer; buckets span 1 ms to 60 s). |
-| `tokenspeed:kv_transfer_timeouts_total` | Counter | Transfers that timed out, with a bounded `stage` label: `bootstrapping` (prefill never received the cache manifest; `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`), `waiting_for_admission` (decode never published its manifest; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`), or `waiting_for_input` (decode never received the transfer-done signal; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`). |
+| `tokenspeed:kv_transfer_timeouts_total` | Counter | Transfers that timed out, with a bounded `stage` label: `bootstrapping` (prefill never received the cache manifest, and the decode stopped reporting the request waiting; `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`), `waiting_for_admission` (decode never published its manifest; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`), or `waiting_for_input` (decode never received the transfer-done signal, and the prefill stopped reporting progress on the request; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`). See [Admission timeouts](pd-transport.md#admission-timeouts). |
 | `tokenspeed:kv_transfer_failures_total` | Counter | Transfers aborted on failure: send failures on the prefill node, and rooms failed on prefill-node loss (heartbeat) on the decode node. Timeouts are counted separately. |
+| `tokenspeed:decode_kv_timeout_releases_total` | Counter | Decode rooms the replica agreed to release on timeout without confirming that remote writes had stopped. The replica leader counts each room once by `protocol`. Retirement after receiving all cancellation acknowledgments is excluded. A late write could overwrite reused KV. |
 
 Every prefill server states its policy ([P/D admission](pd-transport.md#pd-admission)) in
 what it registers with the bootstrap server (`decode_allocation_policy`,

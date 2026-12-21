@@ -37,7 +37,6 @@ from typing import Protocol
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
-from tokenspeed_kernel.ops.attention.dsa.triton import workspace_topk_to_global_slots
 from tokenspeed_kernel.ops.residual import (
     mhc_post,
     mhc_pre,
@@ -69,6 +68,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
 from tokenspeed.runtime.layers.dense.fp8 import (
     GroupFp8Rows,
@@ -111,7 +111,6 @@ from tokenspeed.runtime.models.deepseek_v3 import (
 from tokenspeed.runtime.models.glm5 import (
     GlmDsaDecodeTopK,
     GlmDsaIndexer,
-    GlmDsaPrefillTopK,
     GlmMoeDsaAttention,
     load_fused_indexer_projection,
 )
@@ -413,7 +412,12 @@ class Glm53FlashIndexerOutput:
 
 
 class Glm53FlashMoE(MoEBlock):
-    """DeepSeek routing with GLM-5.3-Flash's clamped SwiGLU experts."""
+    """DeepSeek routing with GLM-5.3-Flash's clamped SwiGLU experts.
+
+    An MXFP4 checkpoint's shared expert runs inside the routed experts'
+    launch where the selected kernel takes it (the gfx950 A4W4 MoE); other
+    checkpoints and kernels keep the separate shared expert.
+    """
 
     def __init__(
         self,
@@ -483,7 +487,11 @@ class Glm53FlashMoE(MoEBlock):
             experts,
             shared_experts,
             alt_stream,
-            fusions=(MoEBlockFusion.FINALIZE_ADD_SHARED,),
+            fusions=(
+                MoEBlockFusion.FINALIZE_ADD_SHARED,
+                MoEBlockFusion.ROUTER_TOPK,
+                MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,
+            ),
         )
 
 
@@ -1260,8 +1268,8 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         indexer_output: Glm53FlashIndexerOutput,
         ctx: ForwardContext,
         num_prefill_tokens: int,
-    ) -> GlmDsaPrefillTopK | None:
-        selected = ctx.attn_backend.require_kpool_runtime().select_prefill(
+    ) -> DsaPrefillTopK | None:
+        return ctx.attn_backend.require_kpool_runtime().select_prefill(
             query=indexer_output.query,
             weights=indexer_output.weights,
             softmax_scale=self.indexer.weights_softmax_scale,
@@ -1269,21 +1277,6 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
             backend=ctx.attn_backend,
             layer_id=self.attn_mqa.layer_id,
             num_prefill_tokens=num_prefill_tokens,
-        )
-        if selected is None:
-            return None
-        return GlmDsaPrefillTopK(
-            workspace_indices=selected.workspace_indices,
-            topk_lens=selected.topk_lens,
-            page_table=selected.page_table,
-            seq_lens=selected.seq_lens,
-            kv_seq_lens=selected.kv_seq_lens,
-            max_seq_len=selected.max_seq_len,
-            kv_workspace_slots=selected.kv_workspace_slots,
-            topk_slots=workspace_topk_to_global_slots(
-                workspace_indices=selected.workspace_indices,
-                kv_workspace_slots=selected.kv_workspace_slots,
-            ),
         )
 
 
@@ -1443,10 +1436,14 @@ class Glm53FlashDecoderLayer(nn.Module):
             return None
         return self.self_attn.fused_qkv_a_proj_with_mqa
 
-    def _ffn_fp8_consumer(self) -> nn.Module:
+    def _ffn_fp8_consumer(self) -> nn.Module | None:
         """The block-FP8 projection the MLP input feeds besides the router:
-        the shared expert's or the dense MLP's gate/up projection."""
+        the shared expert's or the dense MLP's gate/up projection. None when
+        the routed launch runs the shared expert, which then reads only the
+        BF16 rows."""
         if self.is_moe_layer:
+            if self.mlp.shared_expert_fused:
+                return None
             return self.mlp.shared_experts.gate_up_proj
         return self.mlp.gate_up_proj
 

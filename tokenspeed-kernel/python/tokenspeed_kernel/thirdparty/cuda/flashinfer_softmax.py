@@ -23,33 +23,25 @@
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 from typing import Optional, Union
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _WORKSPACE_BYTES = 1 * 1024 * 1024
 
 
 @functools.cache
 def _load_module():
-    import tvm_ffi
-
-    so_path = (
-        Path(__file__).parent / "objs" / "flashinfer_softmax" / "flashinfer_softmax.so"
-    )
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel flashinfer_softmax library not found at {so_path}. "
-            "Run: pip install -e tokenspeed-kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("flashinfer_softmax")
 
 
 @functools.cache
 def _get_workspace(device: torch.device) -> torch.Tensor:
-    return torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+    with persistent_workspace_region():
+        return torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
 
 
 def softmax(
@@ -98,4 +90,36 @@ def softmax(
         skip_greedy_top_ks,
         enable_pdl,
     )
+    return output
+
+
+def softmax_batch_invariant(
+    logits: torch.Tensor,
+    *,
+    temperature: torch.Tensor,
+    enable_pdl: bool | None = None,
+) -> torch.Tensor:
+    """Normalize rows using the same CUDA reduction as a single request.
+
+    ``logits`` is a contiguous CUDA tensor of shape ``[rows, vocab]`` with
+    dtype BF16, FP16, or FP32. ``temperature`` is a contiguous FP32 tensor
+    on the same device with shape ``[rows]`` or ``[rows, 1]``, with one
+    temperature per row. ``enable_pdl`` overrides the platform PDL setting
+    when supplied.
+
+    Return FP32 probabilities of shape ``[rows, vocab]`` on the logits device.
+    """
+    # Match the dispatch thresholds in flashinfer_softmax.cu.
+    rows, vocab = logits.shape
+    if rows <= 128 or vocab < 24576:
+        return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
+    output = torch.empty_like(logits, dtype=torch.float32)
+    for start in range(0, rows, 128):
+        tile = slice(start, start + 128)
+        softmax(
+            logits[tile],
+            temperature=temperature[tile],
+            enable_pdl=enable_pdl,
+            out=output[tile],
+        )
     return output

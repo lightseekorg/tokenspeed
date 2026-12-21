@@ -44,9 +44,9 @@ from tokenspeed_kernel import platform  # noqa: E402
 if (
     not platform.ArchVersion(10, 0)
     <= platform.current_platform().arch_version
-    <= platform.ArchVersion(10, 3)
+    <= platform.ArchVersion(10, 7)
 ):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+    pytest.skip("requires SM100 to SM107", allow_module_level=True)
 
 from tokenspeed_kernel import selection, signature  # noqa: E402
 from tokenspeed_kernel.ops import gemm  # noqa: E402
@@ -252,7 +252,8 @@ def _check(case, *, positive, weights_dtype=torch.float32):
         assert q_quant.shape == (rows, HEADS, DIM) and q_quant.is_contiguous()
         assert torch.equal(q_quant.view(torch.uint8), q_ref.view(torch.uint8))
         assert q_scales is None
-        assert torch.equal(_bits(folded_w), _bits(w_ref))
+        assert folded_w.dtype == weights_dtype
+        assert torch.equal(_bits(folded_w), _bits(w_ref.to(weights_dtype)))
 
     # The projection: one BF16 step from FP64, plus the FP32 accumulation bound.
     exact = q_norm_ref.double() @ case["weight"].double().T
@@ -287,15 +288,16 @@ def test_the_front_matches_the_launches_it_replaces(
 
 @pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("rows", [1, 17, 32])
-def test_mxfp4_front_folds_head_weights_in_both_logits_dtypes(
-    weights_dtype, rows
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
+def test_front_folds_head_weights_in_both_logits_dtypes(
+    index_k_format, weights_dtype, rows
 ) -> None:
     case = _case(
         rows,
         seed=100 + rows,
         slot_dtype=torch.int64,
         norm_dtype=torch.float32,
-        index_k_format="mxfp4",
+        index_k_format=index_k_format,
     )
     _check(case, positive=False, weights_dtype=weights_dtype)
 
@@ -387,14 +389,8 @@ def test_far_pages_past_int32_offsets(index_k_format, slot_dtype) -> None:
     assert torch.equal(_bits(far["kv_a"]), _bits(near["kv_a"]))
 
 
-@pytest.mark.parametrize(
-    "index_k_format,weights_dtype",
-    [
-        ("fp8_scaled", torch.float32),
-        ("mxfp4", torch.float32),
-        ("mxfp4", torch.bfloat16),
-    ],
-)
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
 def test_the_front_replays_in_a_cuda_graph_without_tracing(
     index_k_format, weights_dtype
 ) -> None:

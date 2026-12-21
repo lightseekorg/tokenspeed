@@ -203,6 +203,16 @@ class IrisBackend(CommBackend):
             raise RuntimeError("cannot replace a prepared Iris pull exchange")
         self._pull_exchanges[group] = state
 
+    def pull_exchange(self, group: Group) -> "IrisPullExchange | None":
+        """The group's installed pull exchange, or None."""
+        return self._pull_exchanges.get(group)
+
+    def lends_exchange_input(self, nbytes: int, group: Group) -> bool:
+        """Whether :meth:`acquire_exchange_input` of ``nbytes`` borrows the
+        group's pull exchange input."""
+        state = self._pull_exchanges.get(group)
+        return state is not None and 0 < nbytes <= state.max_bytes
+
     def acquire_exchange_input(
         self, nbytes: int, like: torch.Tensor, group: Group
     ) -> torch.Tensor:
@@ -545,6 +555,21 @@ class IrisBackend(CommBackend):
             max_bytes=max_bytes,
         )
 
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Whether the prepared Lamport two-shot fuses the mHC post for this spec.
+
+        The fused pull is slower than the pull and a separate post, so only
+        the Lamport two-shot is admitted.
+        """
+        if not current_platform().is_cdna4:
+            return False
+        state = self.state(group, x.dtype)
+        return (
+            state is not None
+            and state.lamport_mhc_post_serves(tuple(x.shape))
+            and self.can_acquire_all_reduce_outputs((tuple(x.shape),), x, group)
+        )
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
@@ -552,17 +577,25 @@ class IrisBackend(CommBackend):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Fuse CDNA4 all-reduce and mHC post when prepared Iris state permits.
 
-        Return None on other platforms, without state, or for ineligible operands.
+        A producer-direct ``tensor`` takes the prepared reduction; a partial in
+        ordinary memory, or one with an ``addend``, takes the Lamport
+        two-shot. Return None on other platforms, without state, or for
+        ineligible operands.
         """
         if not current_platform().is_cdna4:
             return None
         state = self.state(group, tensor.dtype)
-        if state is None or not state.can_reduce_mhc_post(tensor, residual, post, comb):
+        if state is None:
             return None
-        return state.all_reduce_symmetric_mhc_post(tensor, residual, post, comb)
+        if addend is None and state.can_reduce_mhc_post(tensor, residual, post, comb):
+            return state.all_reduce_symmetric_mhc_post(tensor, residual, post, comb)
+        if state.can_reduce_mhc_post_local(tensor, addend, residual, post, comb):
+            return state.all_reduce_mhc_post_local(tensor, addend, residual, post, comb)
+        return None
 
     def can_reduce_outputs(
         self,
@@ -666,8 +699,6 @@ class IrisBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
     ) -> torch.Tensor:
         raise NotImplementedError("Use AutoBackend for token-aware ops")
 

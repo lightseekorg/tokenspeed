@@ -355,6 +355,10 @@ def iris_pull_allgather_columns(
         mask = local_word < LOCAL_WORDS
         row = local_word // LOCAL_HIDDEN_WORDS
         column = local_word % LOCAL_HIDDEN_WORDS
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the WORLD_SIZE
+        # remote reads.
+        loaded = ()
         for peer in gl.static_range(0, WORLD_SIZE):
             peer_heap = _iris_heap_base(peer, *heaps)
             peer_input = tl.cast(
@@ -363,14 +367,20 @@ def iris_pull_allgather_columns(
             output_offset = (
                 row * TOTAL_HIDDEN_WORDS + peer * LOCAL_HIDDEN_WORDS + column
             )
-            packed = gl.load(
-                peer_input + output_offset,
-                mask=mask,
-                other=0,
-                cache_modifier=PEER_PAYLOAD_LOAD_CACHE,
+            loaded += (
+                gl.load(
+                    peer_input + output_offset,
+                    mask=mask,
+                    other=0,
+                    cache_modifier=PEER_PAYLOAD_LOAD_CACHE,
+                ),
+            )
+        for peer in gl.static_range(0, WORLD_SIZE):
+            output_offset = (
+                row * TOTAL_HIDDEN_WORDS + peer * LOCAL_HIDDEN_WORDS + column
             )
             gl.amd.cdna4.buffer_store(
-                packed,
+                loaded[peer],
                 output_words,
                 output_offset.to(gl.int32),
                 mask=mask,
@@ -402,6 +412,7 @@ def iris_pull_allgather_rows(
     RANK: gl.constexpr,
     WIDTH: gl.constexpr,
     PRODUCER_WRITES_THROUGH: gl.constexpr,
+    EXIT_BARRIER: gl.constexpr,
     FLAG_ROWS: gl.constexpr,
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
@@ -411,8 +422,11 @@ def iris_pull_allgather_rows(
 
     Each source holds ceil(rows / WORLD_SIZE) rows of WIDTH features. Copy valid rows in
     rank order into output and mask padding beyond rows. Publish producer writes
-    through ready_flags, then wait for all peer reads before source is reused.
-    PRODUCER_WRITES_THROUGH selects the matching input-publication protocol.
+    through ready_flags. EXIT_BARRIER then waits for all peer reads before
+    source is reused, on the second FLAG_ROWS block of ready_flags; without it
+    the caller must not write source before the group's next collective has
+    passed its entry wait. PRODUCER_WRITES_THROUGH selects the matching
+    input-publication protocol.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
     program = gl.program_id(0)
@@ -435,25 +449,35 @@ def iris_pull_allgather_rows(
     lanes = gl.arange(0, BLOCK, layout=layout)
     for tile in range(program, gl.cdiv(local_elements, BLOCK), gl.num_programs(0)):
         offsets = tile * BLOCK + lanes
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the WORLD_SIZE
+        # remote reads.
+        loaded = ()
         for step in gl.static_range(WORLD_SIZE):
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
             mask = (offsets < local_elements) & (destination < rows * WIDTH)
-            values = gl.amd.cdna4.buffer_load(
-                peers[(RANK + step) % WORLD_SIZE], offsets, mask, 0, cache=".cg"
+            loaded += (
+                gl.amd.cdna4.buffer_load(
+                    peers[(RANK + step) % WORLD_SIZE], offsets, mask, 0, cache=".cg"
+                ),
             )
-            gl.amd.cdna4.buffer_store(values, output, destination, mask)
-    # The next producer may reuse the owner scratch.
-    WAIT_VMEM()
-    gl.barrier()
-    _iris_rendezvous(
-        ready_flags + FLAG_ROWS * WORLD_SIZE,
-        heaps,
-        program,
-        epoch,
-        RANK,
-        NUM_WARPS,
-        False,
-    )
+        for step in gl.static_range(WORLD_SIZE):
+            destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
+            mask = (offsets < local_elements) & (destination < rows * WIDTH)
+            gl.amd.cdna4.buffer_store(loaded[step], output, destination, mask)
+    if EXIT_BARRIER:
+        # The next producer may reuse the owner scratch.
+        WAIT_VMEM()
+        gl.barrier()
+        _iris_rendezvous(
+            ready_flags + FLAG_ROWS * WORLD_SIZE,
+            heaps,
+            program,
+            epoch,
+            RANK,
+            NUM_WARPS,
+            False,
+        )
 
 
 @gluon.jit
@@ -475,7 +499,6 @@ def iris_fused_pull_allgather_rmsnorm_mxfp4(
     block_k: gl.constexpr,
     input_published: gl.constexpr,
     num_warps: gl.constexpr,
-    WAIT_STORES: gl.constexpr,
 ):
     """Gather BF16 feature shards, apply RMSNorm, and quantize to MXFP4.
 
@@ -503,14 +526,10 @@ def iris_fused_pull_allgather_rmsnorm_mxfp4(
             local,
             mask=offsets < local_width,
         )
-        # The barrier the compiler inserts before the one-thread release does
-        # not wait for memory, and the releasing thread's buffer_wbl2 and
-        # s_waitcnt vmcnt(0) cover only its own subgroup's stores. So each
-        # subgroup first waits until its stores reach L2 (s_waitcnt vmcnt(0)
-        # on gfx950).
-        WAIT_STORES()
 
     epoch_ptr = ready_flags + row * WORLD_SIZE + rank
+    # The release covers every subgroup's stores: before the barrier ahead of
+    # a release atomic, the compiler has every subgroup wait for its own.
     ready_epoch = gl.atomic_add(epoch_ptr, 1, sem="release", scope="sys") + 1
     _iris_sync_peers(ready_flags, row, ready_epoch, heaps, rank, num_warps)
 

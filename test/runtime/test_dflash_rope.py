@@ -222,6 +222,68 @@ def test_layerless_draft_reports_no_rope_table():
     assert model.rope_positions is None
 
 
+@pytest.mark.parametrize("service_limit", [4096, 1048576])
+def test_dspark_default_rope_covers_speculation_at_context_limit(
+    tmp_path, monkeypatch, service_limit
+):
+    from transformers import Qwen3Config
+
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+    from tokenspeed.runtime.models.dspark import DSparkDraftModel
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.server_args import ServerArgs, spec_rope_positions
+
+    native_limit = 1048576
+    checkpoint = Qwen3Config(
+        hidden_size=32,
+        head_dim=8,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        num_hidden_layers=1,
+        intermediate_size=32,
+        vocab_size=64,
+        max_position_embeddings=native_limit,
+        rope_parameters={"rope_type": "default", "rope_theta": 1e6},
+        architectures=["Qwen3ForCausalLM"],
+    )
+    target_path, draft_path = tmp_path / "target", tmp_path / "draft"
+    checkpoint.save_pretrained(target_path)
+    checkpoint.update(
+        dict(
+            architectures=["DSparkDraftModel"],
+            block_size=8,
+            markov_rank=4,
+            dflash_config={"target_layer_ids": [0], "mask_token_id": 4},
+        )
+    )
+    checkpoint.save_pretrained(draft_path)
+    args = ServerArgs(
+        model=str(target_path),
+        speculative_algorithm="DSPARK",
+        speculative_draft_model_path=str(draft_path),
+        max_model_len=service_limit,
+    )
+    args.mapping.rank = 0
+    target = load_model_config(args, str(target_path), draft_of=None)
+    config = load_model_config(args, str(draft_path), draft_of=target)
+    monkeypatch.setitem(
+        global_server_args_dict,
+        "speculative_num_draft_tokens",
+        args.speculative_num_draft_tokens,
+    )
+    model = DSparkDraftModel(config.hf_config, args.mapping)
+    table = model.layers[0].self_attn.rotary_emb.cos_sin_cache
+    last = spec_rope_positions(service_limit, args.speculative_num_draft_tokens) - 1
+    positions = torch.tensor([service_limit - 1, last])
+    frequencies = 1.0 / (1e6 ** (torch.arange(0, 8, 2).float() / 8))
+    angles = positions.float()[:, None] * frequencies
+    torch.testing.assert_close(
+        table.cpu()[positions], torch.cat([angles.cos(), angles.sin()], -1)
+    )
+    # A shorter service keeps the ordinary checkpoint table, which can be shared.
+    assert table.size(0) == max(native_limit, last + 1)
+
+
 @pytest.mark.parametrize(
     ("context", "rows"), [(32, 64), (128, 160), (129, 128), (None, 128)]
 )

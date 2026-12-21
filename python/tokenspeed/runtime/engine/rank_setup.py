@@ -22,6 +22,7 @@
 model config, the process groups, the request length limits and the C++
 scheduler's config. The native host runs these steps during rank startup."""
 
+import json
 from collections.abc import Callable
 
 import torch
@@ -46,6 +47,7 @@ from tokenspeed.runtime.layers.moe.utils import (
 from tokenspeed.runtime.layers.rotary_embedding import deepseek_yarn_native_positions
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict_update
+from tokenspeed.runtime.utils.hf_transformers_utils import normalize_ergo_dspark_mask
 from tokenspeed.runtime.utils.server_args import (
     PortArgs,
     ServerArgs,
@@ -121,6 +123,7 @@ def load_model_config(
     quantization = server_args.quantization
     dtype = server_args.dtype
     revision = server_args.revision
+    model_override_args = server_args.hf_overrides
     context_length = server_args.max_model_len
     dflash = draft_of is not None and server_args.speculative_algorithm == "DFLASH"
     if dflash:
@@ -132,6 +135,12 @@ def load_model_config(
         # draft inside the target checkpoint can use the target's.
         if not server_args.draft_model_path_use_base:
             revision = server_args.speculative_draft_model_revision
+            # An independent draft owns its checkpoint's quantization metadata.
+            # Target overrides must not replace it or quantize a BF16 draft.
+            draft_overrides = json.loads(model_override_args)
+            if draft_overrides is not None:
+                draft_overrides.pop("quantization_config", None)
+                model_override_args = json.dumps(draft_overrides)
         if dtype == "auto":
             # A draft is fed the target's hidden states and borrows its
             # embedding and LM head, so the two dtypes have to agree.
@@ -141,7 +150,7 @@ def load_model_config(
         trust_remote_code=server_args.trust_remote_code,
         revision=revision,
         context_length=context_length,
-        model_override_args=server_args.hf_overrides,
+        model_override_args=model_override_args,
         dtype=dtype,
         quantization=quantization,
         server_args=server_args,
@@ -160,8 +169,11 @@ def load_model_config(
                 f"context is {draft_of.context_len} tokens."
             )
         config.context_len = draft_of.context_len
-        hf_config.dflash_target_context_len = draft_of.context_len
     if draft_of is not None:
+        if server_args.speculative_algorithm == "DSPARK":
+            normalize_ergo_dspark_mask(draft_of.hf_config, config.hf_config)
+        if server_args.speculative_algorithm in ("DFLASH", "DSPARK"):
+            config.hf_config.dflash_target_context_len = draft_of.context_len
         # Declared on every draft's config (a draft has no config class that
         # declares it). Only a draft with decode monokernels of a target they
         # serve takes them (DRAFT_MONOKERNEL_TARGETS), and packs every piece
@@ -374,6 +386,7 @@ def scheduler_config_from_args(
     prefill_kv_rows = min(prefill_limits) if prefill_limits else 0
     geometry = specs.cache_geometry
     has_l3 = server_args.kvstore_storage_backend is not None
+    store_hold_max_plans, store_hold_max_blocks = server_args.store_hold_caps()
     config = make_config(
         num_device_pages=geometry.num_device_pages,
         max_scheduled_tokens=max_scheduled_tokens,
@@ -396,6 +409,8 @@ def scheduler_config_from_args(
         num_disk_pages=num_disk_pages,
         disk_config=disk_config,
         host_write_policy=server_args.kvstore_write_policy,
+        host_store_hold_max_plans=store_hold_max_plans,
+        host_store_hold_max_blocks=store_hold_max_blocks,
         decode_allocation_policy=server_args.disaggregation_decode_allocation_policy,
         debug_force_retraction_interval=server_args.debug_force_retraction_interval,
         debug_force_retraction_max_per_request=server_args.debug_force_retraction_max_per_request,
@@ -416,6 +431,8 @@ def scheduler_config_from_args(
         demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
         drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
         prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+        kv_cache_proactive_eviction_watermark=server_args.kv_cache_proactive_eviction_watermark,
+        kv_cache_proactive_eviction_fraction=server_args.kv_cache_proactive_eviction_fraction,
         evict_host_tail_checkpoints_first=server_args.kvstore_evict_tail_checkpoints_first,
         prefix_cache_gds_prefill_cost=server_args.prefix_cache_gds_prefill_cost,
         prefix_cache_gds_disk_block_costs=(
@@ -435,6 +452,9 @@ def scheduler_config_from_args(
     config.peer_config = peer_config
     if server_args.short_prefill_aging == "wait-rounds":
         config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitRounds
+    elif server_args.short_prefill_aging == "wait-time":
+        config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitTime
+        config.short_prefill_wait_seconds = server_args.short_prefill_wait_seconds
     elif server_args.short_prefill_aging == "none":
         config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.Disabled
     return config

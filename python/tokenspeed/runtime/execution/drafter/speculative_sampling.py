@@ -20,8 +20,7 @@
 
 """Sampled draft proposals for draft-prob rejection sampling.
 
-Under ``--enable-speculative-sampling`` a chain drafter no longer proposes the
-argmax of its logits: each step's token is drawn from the drafter's own
+Each chain step draws a token from the drafter's own
 distribution ``q = softmax(logits / T)`` at the request's temperature, and
 ``q`` is recorded per request and step so the next round's verify can run
 the standard accept test ``coin * q(x) < p(x)`` with residual
@@ -67,7 +66,9 @@ from tokenspeed_kernel.ops.sampling.triton import (
     DRAFT_SAMPLE_OFFSET_SALT,
 )
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
@@ -109,8 +110,10 @@ class DraftProposalSampler:
         if runtime_states.draft_probs is None:
             raise RuntimeError(
                 "DraftProposalSampler needs RuntimeStates.draft_probs; the executor "
-                "allocates it under enable_speculative_sampling"
+                "allocates it for a dense chain"
             )
+        self._runtime_states = runtime_states
+        self._vocab_map: torch.Tensor | None = None
         self._pools = pools
         self._draft_probs = runtime_states.draft_probs
         self._sentinel = runtime_states.draft_probs_sentinel
@@ -163,7 +166,15 @@ class DraftProposalSampler:
             # logits, which a hot-token head keeps narrower than the full vocab.
             draft_vocab_size = vocab_size if vocab_map is None else vocab_map.shape[0]
             self._sample_workspace = draft_sample_workspace(
-                max_bs, draft_vocab_size, device
+                max_bs * max(1, spec_num_tokens - 1),
+                draft_vocab_size,
+                device,
+                probability_order=(
+                    "canonical"
+                    if global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+                    else "tiled"
+                ),
+                pool_rows=pool_rows,
             )
             if vocab_map is not None:
                 if (
@@ -175,6 +186,7 @@ class DraftProposalSampler:
                         f"vector, got {tuple(vocab_map.shape)}"
                     )
                 mapped = vocab_map.to(device=device, dtype=torch.int64)
+                self._vocab_map = mapped
                 draft_columns = torch.arange(
                     draft_vocab_size, device=device, dtype=torch.int32
                 )
@@ -242,23 +254,30 @@ class DraftProposalSampler:
         step: int,
         bias: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        next_embedding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Sample this step's draft tokens and record their distribution.
 
         Args:
-            logits: ``[bs, V_draft]`` draft logits, one row per request in
+            logits: ``[bs, V_draft]`` logits or independent step-major
+                ``[S, bs, V_draft]`` block logits, one row per request in
                 batch order (padding rows included; ``bs`` is the padded
                 graph batch under replay).
             step: Draft step index; the token lands in verify candidate
                 column ``step + 1`` and ``q`` in ``draft_probs[:, step]``.
             bias: Optional Markov correction added in the sampling kernel.
-            out: Optional strided destination for the sampled token IDs.
+            out: Strided token destination; required as ``[bs, S]`` for a block.
+            next_embedding: Optional (table, destination) for the next Markov step.
 
         Returns:
             ``[bs]`` int32 draft-vocab token ids.
         """
         self._check_step(step)
-        bs = logits.shape[0]
+        bs = logits.shape[-2]
+        if logits.ndim == 3:
+            self._check_step(step + logits.shape[0] - 1)
+            if out is None:
+                raise ValueError("block proposals require an explicit [B, S] output")
         if self._shard_ranks is not None:
             # A forward without logits rows (a cache-only chunk) hands over no shard and proposes nothing.
             if bs == 0:
@@ -269,7 +288,7 @@ class DraftProposalSampler:
             )
         workspace = self._sample_workspace
         assert workspace is not None
-        return draft_sample_and_record(
+        tokens = draft_sample_and_record(
             logits,
             self._req_pool_indices_buf[:bs],
             self._state_write_req_pool_indices_buf[:bs],
@@ -286,7 +305,14 @@ class DraftProposalSampler:
             inverse_vocab_map=self._inverse_vocab_map,
             bias=bias,
             out=self._gumbel_out[:bs] if out is None else out,
+            next_embedding=next_embedding,
         )
+
+        target_ids = tokens if self._vocab_map is None else self._vocab_map[tokens]
+        self._runtime_states.record_draft_samples(
+            self._state_write_req_pool_indices_buf[:bs], target_ids, step=step
+        )
+        return tokens
 
     def propose_vocab_shard(
         self, shard: SampledVocabShard, *, step: int
@@ -352,5 +378,8 @@ class DraftProposalSampler:
             logit_scale=shard.logit_scale,
             softcap=shard.softcap,
             sentinel=self._sentinel,
+        )
+        self._runtime_states.record_draft_samples(
+            self._state_write_req_pool_indices_buf[:bs], tokens, step=step
         )
         return tokens

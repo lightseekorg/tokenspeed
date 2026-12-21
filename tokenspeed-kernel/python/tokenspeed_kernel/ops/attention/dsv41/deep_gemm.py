@@ -83,7 +83,67 @@ from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 
 platform = current_platform()
 
-if platform.is_ascend_950 and has_optional_package("deep_gemm"):
+if platform.is_ascend_950 and has_optional_package("tile_kernels"):
+    from tokenspeed_kernel.thirdparty.ascend.paged_history import (
+        ascend_tile_load_global_histories,
+    )
+    from tokenspeed_kernel.thirdparty.ascend.swa_prefill import (
+        ascend_swa_decode,
+        ascend_swa_prefill,
+    )
+    from tokenspeed_kernel.thirdparty.ascend.tile_kernels import (
+        ascend_tile_index_query_rope_quant,
+    )
+
+    register_kernel(
+        "attention",
+        "dsv41_swa_prefill_rows",
+        name="ascend_tile_swa_prefill_rows",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+        traits={"simd_input": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ascend_swa_prefill)
+
+    register_kernel(
+        "attention",
+        "dsv41_swa_decode_rows",
+        name="ascend_tile_swa_decode_rows",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+        traits={"simd_input": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ascend_swa_decode)
+
+    register_kernel(
+        "attention",
+        "dsv41_load_global_histories",
+        name="ascend_tile_load_global_histories",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.uint8))],
+        traits={"compact_page": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ascend_tile_load_global_histories)
+
+    register_kernel(
+        "attention",
+        "dsv41_index_query_rope_quant",
+        name="ascend_tile_index_query_rope_quant",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+        priority=Priority.SPECIALIZED,
+    )(ascend_tile_index_query_rope_quant)
+
+
+if (
+    platform.is_ascend_950
+    and has_optional_package("deep_gemm")
+    and has_optional_package("tile_kernels")
+):
     from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
         ascend_deep_gemm_dsv41_index_topk,
     )
@@ -97,6 +157,9 @@ if platform.is_ascend_950 and has_optional_package("deep_gemm"):
         signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
         priority=Priority.SPECIALIZED,
         traits={
+            "supports_selection_slots": frozenset({True}),
+            "writes_dense_prefill_slots": frozenset({True}),
+            "index_query_input_heads": frozenset(range(4, 65, 4)),
             "index_k_format": frozenset({"mxfp4"}),
             "index_shards": frozenset({1}),
             "index_heads": frozenset(range(4, 65, 4)),
@@ -551,8 +614,8 @@ def _dense_scores(
     traits={
         "native_indexer": frozenset({True}),
         "supports_selection_slots": frozenset({True}),
-        "supports_index_query_input": frozenset({True}),
-        "supports_prepared_index_query": frozenset({True}),
+        "index_query_input_heads": frozenset({32}),
+        "prepared_index_query_heads": frozenset({32}),
     },
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
@@ -912,7 +975,7 @@ def _warmup_hopper_indexer(heads: int, device: torch.device, enable_pdl: bool) -
     )
     # The selector compiles on first use, which cannot happen inside a capture:
     # compile every cluster variant of both selection capacities up front.
-    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device)
+    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device, enable_pdl=enable_pdl)
 
 
 def _hopper_api(queries):
@@ -1310,7 +1373,9 @@ def index_candidates(index_q, weights, index_cache, table, visible, candidates, 
         )
 
         requests = torch.arange(table.shape[0], device=table.device, dtype=torch.int64)
-        pages, positions, lengths = compact_index_pages(table, requests, visible, 64)
+        pages, positions, lengths = compact_index_pages(
+            table, requests, visible, 64, query_group_size=1
+        )
         scores = _hopper_paged_scores(
             (queries,),
             index_cache,

@@ -302,7 +302,9 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
             state, reads, writes = ssm_comp, state_in_blocks[:batch_size], None
         else:
             state = ssm_scratch
-            reads = self._verify_scratch_base_rows(batch_size, draft_token_num)
+            reads = self._verify_scratch_base_rows(
+                batch_size, self.speculative_num_draft_tokens
+            )
             writes = output_indices
         mamba2_verify_scan(
             state,
@@ -315,7 +317,7 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
             dt_bias,
             state_indices=reads,
             dst_state_indices=writes,
-            parent_indices=self._tree_parents(batch_size),
+            parent_indices=self._tree_parents(batch_size, draft_token_num),
             null_slot=self.pad_slot_id,
             out=out,
         )

@@ -1,22 +1,21 @@
 # CDNA4 MXFP4 MoE kernels
 
-Gluon MXFP4-weight MoE for AMD CDNA4/gfx950, covering BF16, FP8, and
-dynamically quantized MXFP4 activation paths. The package contains two kernel
-families that play the same roles (routing, GEMMs, decode) with different
-execution strategies:
+This package provides Gluon MoE kernels with MXFP4 weights for AMD
+CDNA4/gfx950. It supports BF16, FP8, and dynamically quantized MXFP4
+activation paths through two kernel families:
 
-* **Staged "package" pipeline** — files directly in this directory. Separate
-  kernel launches per stage with precomputed top-k
-  (`topk_ids`/`topk_weights`) as the interface between them.
-* **Fused single-launch family** — the `fused/` subpackage. Routing, GEMM,
-  activation, and quantization collapse into as few launches as possible,
-  communicating through `RaggedTensorMetadata` plus gather/scatter index
-  tensors.
+- **Staged package pipeline**: files directly in this directory. Separate
+  kernel launches implement each stage, with precomputed top-k
+  (`topk_ids` and `topk_weights`) as the interface between stages.
+- **Fused single-launch family**: the `fused/` subpackage. Routing, GEMM,
+  activation, and quantization are combined into as few launches as possible,
+  using `RaggedTensorMetadata` and gather/scatter index tensors for
+  communication.
 
-The fused dispatch policy (`fused/moe.py`) is the top of the funnel: it calls
-*into* the staged package for the shapes where that wins (package prefill for
-`M >= 9`, staged MFMA decode), so the kernel dependency arrow points from
-`fused/` to the staged files, never back.
+The fused dispatch policy in `fused/moe.py` is the entry point. It calls the
+staged package for shapes where that implementation performs better, including
+package prefill for `M >= 9` and staged MFMA decode. Dependencies therefore
+point from `fused/` to the staged files, never in the reverse direction.
 
 Both direct decode and E2M1 package prefill accept token-ordered, prequantized
 activations. Package prefill reuses their packed data and gathers the existing
@@ -76,7 +75,7 @@ owns only a sparse subset of the routed experts.
 | `situ_decode.py` / `situ_grouped.py` | A16W4 in-situ expert-parallel paths: route-direct warp decode reads linear or gdot128 weights, while the contiguous-EP grouped GEMM reads linear weights. |
 | `latent_shared_decode.py` | Latent shared-expert decode entry. |
 | `n16_weights.py` | N16 expert bank shared by the N16 pipelines (`mxfp4_gemm.py`, `prefill_mxfp8.py` / `mxfp8_gemm.py`, N16 `situ_decode.py`): lane-ordered 1 KiB blocks of 64-byte K chunks per 16-row group, word-packed scales, checkpoint-update loaders. |
-| `mxfp4_gemm.py` | Dynamic-MXFP4-activation (A4W4) SiLU experts on N16 weights, the E2M1 counterpart of `mxfp8_gemm.py`: quantization with a fused route grouping, gate/up GEMM with fused SiLU-and-mul and MXFP4 requantization, down GEMM, slot-order combine or deferred per-route outputs; decode stages read each expert's weights once into registers, block stages serve prefill (all batch sizes); optionally runs the layer's shared expert as one more expert, read in place from the dense MXFP4 weights. |
+| `mxfp4_gemm.py` | Dynamic-MXFP4-activation (A4W4) SiLU experts on N16 weights, the E2M1 counterpart of `mxfp8_gemm.py`: quantization with a fused route grouping (one program up to 8192 routes; above, per-chunk expert counts in the quantization launch and one sort launch), gate/up GEMM with fused SiLU-and-mul and MXFP4 requantization, down GEMM, slot-order combine (into a caller's destination, such as producer-direct all-reduce memory, when given) or deferred per-route outputs; decode stages read each expert's weights once into registers, block stages serve prefill (all batch sizes); optionally runs the layer's shared expert as one more expert, read in place from the dense MXFP4 weights. The decode or block schedule, and whether decode stage 1 keeps weights in registers or streams them, is picked per route set from the expert shapes, the route count and the GPU's compute units. |
 | `quantize_gluon.py` | Leaf Gluon helpers for MXFP4/MXFP8 tile quantization and CDNA4 scale stores shared by staged and fused kernels. |
 | `scale_layout.py` | Single source of truth for the CDNA4 MXFP4 scale swizzle (constants, swizzle/predicate/allocator helpers). Leaf module: torch only. |
 | `scale.py` | Activation-scale gather into sorted-route order for the package stages. |
@@ -93,13 +92,13 @@ Organized by approach; every module states which regime owns it:
 | `pipelined_program.py` | Pipelined ragged GEMM program aggregates: `MoEConfig`, async-copy descriptors, pipelined / slice-MN / slice-N shapes. |
 | `pipelined_kernel.py` | Pipelined ragged GEMM tile runners, tile compute body, kernel entry. |
 | `medium_decode.py` | M=8/16 single-buffer direct-load body (runs under the pipelined kernel's `IS_MEDIUM_DECODE` constexpr switch). |
-| `warp_decode.py` | M<=4 FP8×MXFP4 two-stage warp decode (in-kernel top-k, split-K stage 2). |
+| `warp_decode.py` | `M <= 4` FP8 × MXFP4 two-stage warp decode (in-kernel top-k, split-K stage 2). |
 | `routing.py` | Single-launch route kernels emitting full ragged metadata + gather/scatter + gate scales; torch references; capability predicates. |
 | `quantize.py` | FP8 and dynamic-MXFP4 activation quantization (optionally fused with routed gather). |
 | `launch.py` | Host launch marshaling for the pipelined kernel; AMDGCN static-profile / spill checks. |
 | `tuning.py` | Shape-based grouped MoE configurations, block autotuning and launch heuristics. |
 | `_common.py` / `_layouts.py` | Shared host floor (constants, ragged helpers, wrapped-tensor extraction) and shared constexpr layout factories / device helpers. |
 
-The same-named file at both levels is deliberate: each fills the
-routing role for its own family, and the import path says which family you are
-in.
+Files with the same name at both levels intentionally serve the same role for
+their respective kernel family. Use the import path to distinguish the staged
+and fused implementations.

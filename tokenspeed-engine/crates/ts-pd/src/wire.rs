@@ -249,6 +249,102 @@ pub fn announce_route(frames: &[Bytes]) -> Result<(u64, String), WireError> {
     cancellation_route(&request)
 }
 
+/// The most rooms one progress report carries; a peer with more sends
+/// several reports.
+pub const MAX_REPORT_ROOMS: usize = 512;
+
+/// The rooms after a progress report's header frames: each a canonical
+/// room number, at least one and at most [`MAX_REPORT_ROOMS`].
+fn report_rooms(frames: &[Bytes], name: &str) -> Result<Vec<u64>, WireError> {
+    if frames.is_empty() || frames.len() > MAX_REPORT_ROOMS {
+        return Err(WireError(format!(
+            "{name} must name between 1 and {MAX_REPORT_ROOMS} rooms"
+        )));
+    }
+    frames
+        .iter()
+        .map(|frame| {
+            parse_uint(frame, MAX_ROOM)
+                .ok_or_else(|| WireError(format!("{name} room must be canonical unsigned ASCII")))
+        })
+        .collect()
+}
+
+/// A Decode rank still holds `rooms`' requests and will allocate their
+/// destinations: they wait in its admission queue. A Prefill rank waiting
+/// for one of those destinations restarts its bootstrap clock at each
+/// report, so the wait fails only once its Decode rank stops reporting (it
+/// stopped, or forgot the request), not because the Decode node's queue is
+/// long. A room the Prefill rank already failed is answered `Failed`.
+pub fn decode_waiting_frames(cache_id: &str, rooms: &[u64]) -> Vec<Bytes> {
+    let mut frames = Vec::with_capacity(rooms.len() + 2);
+    frames.push(Bytes::from_static(b"DecodeWaiting"));
+    frames.push(ascii(cache_id));
+    frames.extend(rooms.iter().map(ascii));
+    frames
+}
+
+pub fn is_decode_waiting(frames: &[Bytes]) -> bool {
+    frames
+        .first()
+        .is_some_and(|frame| frame.as_ref() == b"DecodeWaiting")
+}
+
+/// A Decode waiting report's cache identity and rooms.
+pub fn decode_waiting(frames: &[Bytes]) -> Result<(String, Vec<u64>), WireError> {
+    if frames.len() < 3 || !is_decode_waiting(frames) {
+        return Err(error(
+            "a CachePD decode waiting report requires a cache identity and rooms",
+        ));
+    }
+    let cache_id = text(&frames[1], "CachePD cache identity")?;
+    if cache_id.is_empty() || cache_id.len() > 512 {
+        return Err(error(
+            "a CachePD decode waiting report requires a Decode cache identity",
+        ));
+    }
+    Ok((
+        cache_id,
+        report_rooms(&frames[2..], "a decode waiting report")?,
+    ))
+}
+
+/// A Prefill rank still holds `rooms`' requests and works toward their KV:
+/// each is queued or computing there and its transfer has not started. A
+/// Decode rank waiting for one of those rooms restarts its clock at each
+/// report, so the wait fails only once the Prefill rank stops reporting
+/// (its scheduling loop stopped, or it forgot the request), not because its
+/// queue is long or its prompt is.
+pub fn prefill_progress_frames(prefill_rank: i64, rooms: &[u64]) -> Vec<Bytes> {
+    let mut frames = Vec::with_capacity(rooms.len() + 2);
+    frames.push(Bytes::from_static(b"PrefillProgress"));
+    frames.push(ascii(prefill_rank));
+    frames.extend(rooms.iter().map(ascii));
+    frames
+}
+
+pub fn is_prefill_progress(frames: &[Bytes]) -> bool {
+    frames
+        .first()
+        .is_some_and(|frame| frame.as_ref() == b"PrefillProgress")
+}
+
+/// A Prefill progress report's rank (in Decode's completion-tracking rank
+/// space) and rooms.
+pub fn prefill_progress(frames: &[Bytes]) -> Result<(i64, Vec<u64>), WireError> {
+    if frames.len() < 3 || !is_prefill_progress(frames) {
+        return Err(error(
+            "a CachePD prefill progress report requires a rank and rooms",
+        ));
+    }
+    let rank = parse_uint(&frames[1], i64::MAX as u64)
+        .ok_or_else(|| error("a CachePD prefill progress report's rank is invalid"))?;
+    Ok((
+        rank as i64,
+        report_rooms(&frames[2..], "a prefill progress report")?,
+    ))
+}
+
 /// Explicit cancellation is distinct from a failure report: only its ACK
 /// proves that this Prefill rank can no longer write the room's pages.
 pub fn cancellation_frames(room: u64, cache_id: &str) -> Vec<Bytes> {
@@ -305,6 +401,54 @@ pub fn cancellation_ack(frames: &[Bytes]) -> Result<(u64, String, i64), WireErro
     Ok((room, cache_id, rank as i64))
 }
 
+const PROBABILITIES: u8 = 0;
+
+fn validate_draft_bootstrap(payload: &[u8], candidates: usize) -> Result<(), WireError> {
+    if payload.first() != Some(&PROBABILITIES)
+        || candidates <= 1
+        || payload.len() <= 1
+        || (payload.len() - 1) % (4 * (candidates - 1)) != 0
+    {
+        return Err(error(
+            "draft probabilities do not match the speculative candidates",
+        ));
+    }
+    Ok(())
+}
+
+impl crate::RemotePrefill {
+    /// Check the selected proposal against the Decode model after all Prefill
+    /// ranks have reported. The wire parser alone does not know this geometry.
+    pub fn has_dense_proposals(&self, width: usize, vocab: usize) -> bool {
+        let (Some(ids), Some(payload)) = (&self.spec_candidate_ids, &self.draft_bootstrap) else {
+            return false;
+        };
+        if width <= 1
+            || ids.len() != width
+            || ids[0] != self.bootstrap_token
+            || ids.iter().any(|&id| id < 0 || id as usize >= vocab)
+        {
+            return false;
+        }
+        let Some(rows) = payload.strip_prefix(&[PROBABILITIES]) else {
+            return false;
+        };
+        let Some(stride) = vocab.checked_mul(size_of::<f32>()) else {
+            return false;
+        };
+        if (width - 1).checked_mul(stride) != Some(rows.len()) {
+            return false;
+        }
+        // A full-sized sentinel row would silently force a target draw. Check
+        // just the sampled column of each row before scheduling first verify.
+        rows.chunks_exact(stride).zip(&ids[1..]).all(|(row, &id)| {
+            let start = id as usize * size_of::<f32>();
+            let q = f32::from_le_bytes(row[start..start + 4].try_into().unwrap());
+            q > 0.0 && q <= 1.0
+        })
+    }
+}
+
 /// A Prefill rank's report on one room.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusMessage {
@@ -324,6 +468,8 @@ pub struct StatusMessage {
     pub bootstrap_logprob: Option<f64>,
     /// The first token's packed full-vocabulary Top-K row, copied before reuse.
     pub bootstrap_topk_row: Option<Vec<u8>>,
+    /// Tagged FP32 proposal rows, one per speculative candidate after the anchor.
+    pub draft_bootstrap: Option<Bytes>,
 }
 
 impl StatusMessage {
@@ -338,6 +484,7 @@ impl StatusMessage {
             cached_tokens: 0,
             bootstrap_logprob: None,
             bootstrap_topk_row: None,
+            draft_bootstrap: None,
         }
     }
 
@@ -364,8 +511,15 @@ impl StatusMessage {
             ascii(self.cached_tokens),
             logprob,
         ];
-        if let Some(row) = &self.bootstrap_topk_row {
-            frames.push(Bytes::copy_from_slice(row));
+        if self.bootstrap_topk_row.is_some() || self.draft_bootstrap.is_some() {
+            frames.push(
+                self.bootstrap_topk_row
+                    .as_deref()
+                    .map_or_else(Bytes::new, Bytes::copy_from_slice),
+            );
+        }
+        if let Some(probs) = &self.draft_bootstrap {
+            frames.push(probs.clone());
         }
         frames
     }
@@ -391,7 +545,7 @@ impl StatusMessage {
             Some(frame) => int(frame, "bootstrap token")?,
             None => -1,
         };
-        let spec_candidate_ids = match frames.get(4) {
+        let spec_candidate_ids: Option<Vec<i32>> = match frames.get(4) {
             Some(frame) if !frame.is_empty() => {
                 if frame.len() % 4 != 0 {
                     return Err(error("candidate ids are not int32"));
@@ -430,6 +584,13 @@ impl StatusMessage {
             }
             _ => None,
         };
+        let draft_bootstrap = match frames.get(8).filter(|frame| !frame.is_empty()) {
+            Some(frame) => {
+                validate_draft_bootstrap(frame, spec_candidate_ids.as_ref().map_or(0, Vec::len))?;
+                Some(frame.clone())
+            }
+            None => None,
+        };
         Ok(Self {
             room,
             status,
@@ -439,6 +600,7 @@ impl StatusMessage {
             cached_tokens,
             bootstrap_logprob,
             bootstrap_topk_row,
+            draft_bootstrap,
         })
     }
 }
@@ -485,6 +647,7 @@ mod tests {
             cached_tokens: 64,
             bootstrap_logprob: Some(-0.25),
             bootstrap_topk_row: Some(vec![0; 16]),
+            draft_bootstrap: Some(Bytes::from_static(&[0; 17])),
         };
         assert_eq!(
             StatusMessage::from_frames(&message.to_frames()),
@@ -501,6 +664,56 @@ mod tests {
     }
 
     #[test]
+    fn progress_reports_round_trip_and_reject_malformed_frames() {
+        let frames = decode_waiting_frames("cache-a", &[7, 9]);
+        assert!(is_decode_waiting(&frames) && !is_prefill_progress(&frames));
+        assert_eq!(
+            decode_waiting(&frames),
+            Ok(("cache-a".to_owned(), vec![7, 9]))
+        );
+        let frames = prefill_progress_frames(3, &[MAX_ROOM]);
+        assert!(is_prefill_progress(&frames) && !is_decode_waiting(&frames));
+        assert_eq!(prefill_progress(&frames), Ok((3, vec![MAX_ROOM])));
+
+        // A report names at least one room, each canonical and in range.
+        assert!(decode_waiting(&decode_waiting_frames("cache-a", &[])).is_err());
+        assert!(prefill_progress(&prefill_progress_frames(0, &[])).is_err());
+        let mut bad = prefill_progress_frames(0, &[1]);
+        bad[2] = ascii("01");
+        assert!(prefill_progress(&bad).is_err());
+        bad[2] = ascii(MAX_ROOM + 1);
+        assert!(prefill_progress(&bad).is_err());
+        let rooms: Vec<u64> = (0..=MAX_REPORT_ROOMS as u64).collect();
+        assert!(decode_waiting(&decode_waiting_frames("cache-a", &rooms)).is_err());
+        assert!(decode_waiting(&decode_waiting_frames("", &[1])).is_err());
+        let mut bad = prefill_progress_frames(0, &[1]);
+        bad[1] = ascii(-1);
+        assert!(prefill_progress(&bad).is_err());
+    }
+
+    #[test]
+    fn draft_status_budget_includes_metadata_and_scores() {
+        use crate::validate_draft_status;
+
+        // Serialize all but the proposal frame. The last byte is its tag.
+        let mut status = StatusMessage::bare(MAX_ROOM, TransferPoll::Success, i64::MAX);
+        status.bootstrap_token = 16_000_000;
+        status.cached_tokens = i64::MAX;
+        status.spec_candidate_ids = Some(vec![16_000_000, 0]);
+        status.bootstrap_logprob = Some(-0.5);
+        status.bootstrap_topk_row = Some(vec![0; 1032]);
+        let overhead = status.to_frames().iter().map(Bytes::len).sum::<usize>() + 1;
+        let limit = 64 * 1024 * 1024;
+        let vocab = (limit - overhead) / 4;
+        assert!(validate_draft_status(2, vocab, true, 1032).is_ok());
+        assert!(validate_draft_status(2, vocab + 1, true, 1032).is_err());
+        assert!(validate_draft_status(2, vocab + 1, true, 0).is_ok());
+        assert!(validate_draft_status(65, 262_144, false, 0).is_err());
+        assert!(validate_draft_status(64, 262_144, false, 0).is_ok());
+        assert!(validate_draft_status(usize::MAX, usize::MAX, false, 0).is_err());
+    }
+
+    #[test]
     fn ordinary_status_keeps_the_original_seven_frames() {
         let mut message = StatusMessage::bare(9, TransferPoll::Success, 1);
         message.bootstrap_token = 7;
@@ -511,6 +724,73 @@ mod tests {
         assert_eq!(frames[3], ascii(7));
         assert_eq!(frames[6].as_ref(), (-0.25f64).to_le_bytes());
         assert_eq!(StatusMessage::from_frames(&frames), Ok(message));
+    }
+
+    #[test]
+    fn dense_proposals_must_match_the_anchor_and_decode_geometry() {
+        let mut done = crate::RemotePrefill {
+            rid: "r".into(),
+            bootstrap_token: 1,
+            cached_tokens: 0,
+            bootstrap_logprob: None,
+            bootstrap_topk_row: None,
+            spec_candidate_ids: Some(vec![1, 2, 3]),
+            draft_bootstrap: None,
+            request_pool_index: 1,
+            kv_ready_at: (std::time::SystemTime::now(), std::time::Instant::now()),
+        };
+        assert!(!done.has_dense_proposals(3, 4));
+        let mut payload = vec![PROBABILITIES];
+        for q in [0.0_f32, 0.25, 0.75, 0.0, 0.0, 0.0, 0.0, 1.0] {
+            payload.extend_from_slice(&q.to_le_bytes());
+        }
+        done.draft_bootstrap = Some(Bytes::copy_from_slice(&payload));
+        assert!(done.has_dense_proposals(3, 4));
+        assert!(!done.has_dense_proposals(3, 5));
+        assert!(!done.has_dense_proposals(2, 4));
+        assert!(!done.has_dense_proposals(3, usize::MAX));
+        for invalid in [0.0_f32, -0.1, 3.0, f32::NAN, f32::INFINITY] {
+            let mut bad = payload.clone();
+            let last = bad.len() - size_of::<f32>();
+            bad[last..].copy_from_slice(&invalid.to_le_bytes());
+            done.draft_bootstrap = Some(bad.into());
+            assert!(!done.has_dense_proposals(3, 4));
+        }
+        done.draft_bootstrap = Some(payload.into());
+        for ids in [
+            None,
+            Some(vec![0, 2, 3]),
+            Some(vec![1, 2, -1]),
+            Some(vec![1, 2, 4]),
+        ] {
+            done.spec_candidate_ids = ids;
+            assert!(!done.has_dense_proposals(3, 4));
+        }
+    }
+
+    #[test]
+    fn draft_probabilities_do_not_require_topk_and_must_fit_the_candidate_steps() {
+        let mut message = StatusMessage::bare(9, TransferPoll::Success, 1);
+        message.bootstrap_token = 7;
+        message.spec_candidate_ids = Some(vec![7, 1, 2]);
+        message.draft_bootstrap = Some(Bytes::from_static(&[0; 17]));
+        let mut frames = message.to_frames();
+        assert!(frames[7].is_empty());
+        assert_eq!(StatusMessage::from_frames(&frames), Ok(message));
+
+        let mut anchor_only = frames.clone();
+        anchor_only[4] = Bytes::copy_from_slice(&7i32.to_le_bytes());
+        assert!(StatusMessage::from_frames(&anchor_only).is_err());
+
+        frames[8] = Bytes::from_static(&[1; 17]);
+        assert!(StatusMessage::from_frames(&frames).is_err());
+        frames[8] = Bytes::from_static(&[0; 12]);
+        assert!(StatusMessage::from_frames(&frames).is_err());
+        frames.pop();
+        assert!(StatusMessage::from_frames(&frames)
+            .unwrap()
+            .draft_bootstrap
+            .is_none());
     }
 
     #[test]

@@ -199,7 +199,10 @@ if platform.is_nvidia:
         """Routed NVFP4 SiTU experts on precomputed top-k, finalized in the kernel.
 
         Args:
-            plan: The selected MoE plan.
+            plan: The selected MoE plan. ``plan["cutlass_fused_finalize"]``
+                picks GEMM2's atomic fused finalize (True), whose sum order and
+                output bits vary run to run, or the separate FP32 finalize in
+                slot order (False, forced by ``--numerics rl-bitwise``).
             x: BF16 ``[tokens, hidden]`` activations, or an NVFP4 pair of packed
                 ``[tokens, hidden / 2]`` codes and linear ``[tokens, hidden / 16]``
                 block scales quantized with ``w.w13_input_scale_quant``.
@@ -271,7 +274,7 @@ if platform.is_nvidia:
             top_k=topk_ids.shape[1],
             num_local_experts=num_local_experts,
             local_expert_offset=w._spec.ep_rank * num_local_experts,
-            use_fused_finalize=True,
+            use_fused_finalize=plan["cutlass_fused_finalize"],
             enable_pdl=enable_pdl,
             activation_type=ActivationType.Swiglu.value,
             situ_beta=w.cutedsl_situ_beta,
@@ -297,6 +300,17 @@ if platform.is_nvidia:
             w.w13_weight_scale.data,
             w.w2_weight.data,
             w.w2_weight_scale.data,
+        )
+
+    def _prepare_kimi_mega_moe_inputs(plan, w, x, topk_ids, topk_weights, max_tokens):
+        from tokenspeed_kernel.ops.moe.deep_gemm import current_mega_moe_live_requests
+        from tokenspeed_kernel.thirdparty.flashinfer.kimi_mega_moe import (
+            get_kimi_mega_moe_runner,
+        )
+
+        runner = get_kimi_mega_moe_runner(plan, w)
+        return runner.prepare_inputs(
+            x, topk_ids, topk_weights, max_tokens, current_mega_moe_live_requests()
         )
 
     @register_kernel(
@@ -337,6 +351,7 @@ if platform.is_nvidia:
         max_num_tokens_per_gpu: int,
         do_finalize: bool,
         enable_pdl: bool,
+        routing_prepared=None,
     ) -> torch.Tensor:
         """Run fused dispatch/MXFP4 SiTU experts and reduce the returned outputs.
 
@@ -356,29 +371,20 @@ if platform.is_nvidia:
                 this step, the same on every rank.
             do_finalize: Must be True.
             enable_pdl: Unused; the kernel sets its own launch attributes.
+            routing_prepared: Bucket with routes and activations already staged.
 
         Returns:
             BF16 ``[local_tokens, hidden]`` over every rank's experts, a view of
             the shared workspace valid until its next launch.
         """
-        from tokenspeed_kernel.thirdparty.flashinfer.kimi_mega_moe import (
-            get_kimi_mega_moe_runner,
-        )
-
         del router_logits, num_tokens_global, enable_pdl
         if not do_finalize:
             raise ValueError("MXFP4 MegaMoE requires complete finalization")
-        from tokenspeed_kernel.ops.moe.deep_gemm import current_mega_moe_live_requests
-
-        runner = get_kimi_mega_moe_runner(plan, w)
-        return runner.run(
-            x,
-            topk_ids,
-            topk_weights,
-            w._moe_backend_state,
-            max_num_tokens_per_gpu,
-            live_requests=current_mega_moe_live_requests(),
-        )
+        if routing_prepared is None:
+            routing_prepared = _prepare_kimi_mega_moe_inputs(
+                plan, w, x, topk_ids, topk_weights, max_num_tokens_per_gpu
+            )
+        return routing_prepared.compute(w._moe_backend_state)
 
     def _prepare_kimi_mega_moe_input_buffers(plan: dict, w: torch.nn.Module):
         from tokenspeed_kernel.thirdparty.flashinfer.kimi_mega_moe import (
@@ -390,6 +396,9 @@ if platform.is_nvidia:
 
     flashinfer_mxfp4_situ_mega_moe_apply._tokenspeed_prepare_input_buffers = (  # type: ignore[attr-defined]
         _prepare_kimi_mega_moe_input_buffers
+    )
+    flashinfer_mxfp4_situ_mega_moe_apply._tokenspeed_prepare_mega_moe_inputs = (  # type: ignore[attr-defined]
+        _prepare_kimi_mega_moe_inputs
     )
 
 

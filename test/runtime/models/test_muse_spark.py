@@ -23,9 +23,9 @@ from __future__ import annotations
 import json
 import math
 import os
-import socket
 import sys
 from dataclasses import dataclass
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -557,6 +557,8 @@ class _AddLayer(torch.nn.Module):
         self.comm_manager = SimpleNamespace(
             gather_residual=lambda rows, ctx: rows,
             needs_pre_attn_all_gather=lambda: False,
+            gather_final_residual=lambda rows, ctx: rows,
+            needs_final_all_gather=lambda: False,
         )
 
     def forward(
@@ -750,7 +752,12 @@ class _TwoRankGather:
     """Rank 0 of two; the peer's owned rows are this rank's plus 100."""
 
     def all_gather_owned_rows(
-        self, rows: torch.Tensor, global_rows: int, producer_writes_through: bool
+        self,
+        rows: torch.Tensor,
+        global_rows: int,
+        producer_writes_through: bool,
+        *,
+        exit_wait: bool,
     ) -> torch.Tensor:
         return torch.cat((rows, rows + 100))[:global_rows]
 
@@ -758,7 +765,9 @@ class _TwoRankGather:
         self, stream: torch.Tensor, global_rows: int
     ) -> torch.Tensor:
         assert stream.dtype == torch.float32
-        return self.all_gather_owned_rows(stream.bfloat16(), global_rows, False)
+        return self.all_gather_owned_rows(
+            stream.bfloat16(), global_rows, False, exit_wait=True
+        )
 
 
 def test_owned_row_taps_gather_full_rows() -> None:
@@ -847,6 +856,7 @@ def test_muse_spark_moe_matches_torch_reference(bf16_default_dtype) -> None:
         None,
         project=True,
         payload="bf16",
+        exit_wait=True,
     )
     assert sentinel is None
 
@@ -2072,6 +2082,7 @@ def test_experts_combined_prepares_routing_once_per_token_count(
             prepared,
             False,
             payload="bf16",
+            exit_wait=True,
         )
 
     combine(2, None)
@@ -2435,7 +2446,7 @@ def test_gathered_projection_reads_a_square_weight_as_out_by_in(
     torch.testing.assert_close(result, x @ linear.weight.t(), atol=2**-8, rtol=2**-7)
 
 
-def _lm_head_tp_under_attention_dp_worker(rank: int, port: int) -> None:
+def _lm_head_tp_under_attention_dp_worker(rank: int, rendezvous: str) -> None:
     """One of two ``mp.spawn`` ranks checking Muse's logits under attention DP.
 
     Attention DP 2 with ``--lm-head-tp-size 2`` on CPU over gloo: each rank's
@@ -2453,7 +2464,7 @@ def _lm_head_tp_under_attention_dp_worker(rank: int, port: int) -> None:
         rank=rank, world_size=2, attn_tp_size=1, attn_dp_size=2, lm_head_tp_size=2
     )
     process_group_manager.init_distributed(
-        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+        mapping, distributed_init_method=rendezvous, backend="gloo"
     )
     group = mapping.lm_head.tp_group
     process_group_manager.init_process_group(group, backend="gloo")
@@ -2508,14 +2519,14 @@ def _lm_head_tp_under_attention_dp_worker(rank: int, port: int) -> None:
 
 
 def test_lm_head_tp_under_attention_dp_returns_the_whole_vocabulary() -> None:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    mp.spawn(_lm_head_tp_under_attention_dp_worker, args=(port,), nprocs=2, join=True)
+    rendezvous = file_rendezvous()
+    mp.spawn(
+        _lm_head_tp_under_attention_dp_worker, args=(rendezvous,), nprocs=2, join=True
+    )
 
 
 def _gathered_mxfp4_workspace_worker(
-    rank: int, port: int, world_size: int, enable_lamport: bool
+    rank: int, rendezvous: str, world_size: int, enable_lamport: bool
 ) -> None:
     from tokenspeed_kernel.ops.communication._iris.muse_spark import (
         prepare_muse_communication,
@@ -2525,7 +2536,7 @@ def _gathered_mxfp4_workspace_worker(
     torch.cuda.set_device(rank)
     dist.init_process_group(
         backend="gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world_size,
     )
@@ -2611,12 +2622,10 @@ def test_gathered_mxfp4_preserves_rows_across_workspace_boundary(
 ) -> None:
     if not current_platform().is_cdna4 or torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} CDNA4 GPUs")
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    rendezvous = file_rendezvous()
     mp.spawn(
         _gathered_mxfp4_workspace_worker,
-        args=(port, world_size, enable_lamport),
+        args=(rendezvous, world_size, enable_lamport),
         nprocs=world_size,
         join=True,
     )

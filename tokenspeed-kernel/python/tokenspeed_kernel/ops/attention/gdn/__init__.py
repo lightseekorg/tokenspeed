@@ -26,42 +26,19 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import (
+    attention_format_signature,
+    mxfp8_attention_format_signature,
+)
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
-from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
-    dense_tensor_format,
-    format_signature,
-    tensor_format,
-)
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
-
-
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
-    )
 
 
 def _blockscaled_signature_and_scales(
@@ -81,11 +58,11 @@ def _blockscaled_signature_and_scales(
         assert (
             k_scale is not None and v_scale is not None
         ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
+        signature = mxfp8_attention_format_signature(
             q=q, k_cache=k_cache, v_cache=v_cache
         )
     else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
+        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
     return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
@@ -229,7 +206,7 @@ def gdn_chunk_prefill_capturable(
         kernel = select_kernel(
             "attention",
             "gdn_chunk_prefill",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits=_chunk_prefill_traits(
                 head_dim,
                 value_head_dim,
@@ -290,7 +267,7 @@ def gdn_chunk_prefill_stores_state_checkpoints(
         select_kernel(
             "attention",
             "gdn_chunk_prefill",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits=_chunk_prefill_traits(
                 head_dim,
                 value_head_dim,
@@ -333,7 +310,7 @@ def gdn_chunk_prefill_supports_state_pages(
         True when indexing the state pool preserves kernel selection.
     """
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = _chunk_prefill_traits(
         head_dim,
         value_head_dim,
@@ -428,7 +405,7 @@ def gdn_chunk_prefill(
             )
         features = frozenset({"state_pages"})
         traits = {**traits, "state_dtype": initial_state.pool.dtype}
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "gdn_chunk_prefill",
@@ -557,7 +534,7 @@ def gdn_decode_step(
         Decode output shaped ``[B, 1, num_v_heads, head_v_dim]`` (q.dtype).
     """
     head_dim = q.shape[-1]
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     traits = {
         "head_dim": head_dim,
         "value_head_dim": v.shape[-1],
@@ -606,20 +583,42 @@ def gdn_decode_step(
         )
 
 
-# ReplaySSM draft trees of these sizes verify in the chunked form, which keeps no node states.
-# Measured up to 16 nodes on Blackwell and up to 32 on gfx950, where the 17- to 32-node
-# chunked verify (one 32-row tile) is 3.6x faster than the step-by-step one.
-GDN_TREE_VERIFY_CHUNKED_MIN_NODES = 8
+# ReplaySSM draft trees of these sizes verify in the chunked form, which keeps no node states:
+# from GDN_TREE_VERIFY_CHUNKED_MIN_NODES nodes (GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16 with
+# bf16 q and state) to GDN_TREE_VERIFY_CHUNKED_MAX_NODES. On gfx950 the chunked verify costs
+# about the same for any tree in its 16-row tile while the step-by-step one writes every node's
+# state, so it takes trees from 6 nodes, and from 3 with bf16 q and state (raw-MMA products).
+# The maximum is measured up to 16 nodes on Blackwell and up to 32 on gfx950, where the 17- to
+# 32-node chunked verify (one 32-row tile) is 3.6x faster than the step-by-step one.
+GDN_TREE_VERIFY_CHUNKED_MIN_NODES = 6 if current_platform().is_cdna4 else 8
+GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16 = (
+    3 if current_platform().is_cdna4 else GDN_TREE_VERIFY_CHUNKED_MIN_NODES
+)
 GDN_TREE_VERIFY_CHUNKED_MAX_NODES = 32 if current_platform().is_cdna4 else 16
 
 
-def gdn_tree_verify_needs_node_states(num_nodes: int) -> bool:
-    """Whether a ReplaySSM draft-tree ``gdn_decode_mtp`` of ``num_nodes`` nodes takes
-    an ``intermediate_states_buffer``: trees outside
-    ``GDN_TREE_VERIFY_CHUNKED_MIN_NODES`` to ``GDN_TREE_VERIFY_CHUNKED_MAX_NODES``
-    nodes verify step by step and reload their branch points' states from it."""
+def gdn_tree_verify_chunked_min_nodes(
+    state_dtype: torch.dtype, q_dtype: torch.dtype
+) -> int:
+    """The fewest nodes of a ReplaySSM draft tree with ``q_dtype`` q/k over a
+    ``state_dtype`` state that ``gdn_decode_mtp`` verifies in the chunked form.
+    The bf16 minimum needs bf16 q and state: only they take the raw-MMA path."""
+    if state_dtype == q_dtype == torch.bfloat16:
+        return GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16
+    return GDN_TREE_VERIFY_CHUNKED_MIN_NODES
+
+
+def gdn_tree_verify_needs_node_states(
+    num_nodes: int, *, state_dtype: torch.dtype, q_dtype: torch.dtype
+) -> bool:
+    """Whether a ReplaySSM draft-tree ``gdn_decode_mtp`` of ``num_nodes`` nodes
+    with ``q_dtype`` q/k over a ``state_dtype`` state takes an
+    ``intermediate_states_buffer``: trees outside
+    ``gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype)`` to
+    ``GDN_TREE_VERIFY_CHUNKED_MAX_NODES`` nodes verify step by step and reload
+    their branch points' states from it."""
     return not (
-        GDN_TREE_VERIFY_CHUNKED_MIN_NODES
+        gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype)
         <= num_nodes
         <= GDN_TREE_VERIFY_CHUNKED_MAX_NODES
     )
@@ -747,6 +746,38 @@ class GdnRetainedReplay:
     previous_lengths: torch.Tensor
 
 
+@dataclass(frozen=True)
+class GdnFlashInferReplay:
+    """Private slot state, prepared cursors and caller-owned verify output.
+
+    Attributes:
+        state: One layer's private FP16 recurrent state ``[slots, HV, V, K]``,
+            indexed by execution slot. Verify folds flushed history into it.
+        keys: BF16 ring of normalized keys ``[slots, H, 32, K]``.
+        updates: FP16 ring of corrections ``[slots, HV, 32, V]``.
+        gates: FP32 ring of cumulative log decays ``[slots, HV, 32]``.
+        slots: INT32 ``[B]`` execution slot of each batch row, or -1 for a
+            row that verify skips.
+        lengths: INT32 ``[B]`` accepted history entries of each row's slot.
+        bases: INT32 ``[B]`` ring index of each row's first history entry.
+        output: Contiguous BF16 ``[B, T, HV, V]`` buffer that verify writes
+            and returns. The caller owns it until its last consumer and
+            clears the rows that verify skips.
+        flush_min: History length from which verify folds a row's history
+            into ``state`` before appending its candidates.
+    """
+
+    state: torch.Tensor
+    keys: torch.Tensor
+    updates: torch.Tensor
+    gates: torch.Tensor
+    slots: torch.Tensor
+    lengths: torch.Tensor
+    bases: torch.Tensor
+    output: torch.Tensor
+    flush_min: int
+
+
 def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
     batch, tokens, heads, key_dim = q.shape
     value_heads, value_dim = v.shape[2:]
@@ -807,7 +838,7 @@ def gdn_retained_replay_supported(
         select_kernel(
             "attention",
             "gdn_decode_mtp_retained",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits={"state_dtype": state_dtype, "verify_tokens": verify_width},
         )
     except NoKernelFoundError:
@@ -890,7 +921,7 @@ def gdn_pending_replay_supported(
         or vheads % 4
     ):
         return False
-    signature = _attention_format_signature(
+    signature = attention_format_signature(
         q=torch.empty((), dtype=dtype),
         k=torch.empty((), dtype=dtype),
         v=torch.empty((), dtype=dtype),
@@ -935,7 +966,7 @@ def gdn_decode_mtp(
     output_state_indices: torch.Tensor | None = None,
     output_state: torch.Tensor | None = None,
     tree_ancestors: torch.Tensor | None,
-    pending_replay: GdnPendingReplay | GdnRetainedReplay | None,
+    pending_replay: GdnPendingReplay | GdnRetainedReplay | GdnFlashInferReplay | None,
     replay_payload: torch.Tensor | None = None,
     output_norm: KdaOutputNorm | None = None,
     override: str | None = None,
@@ -998,13 +1029,18 @@ def gdn_decode_mtp(
             With ``output_state_indices`` every node's state goes to the pool;
             without it (ReplaySSM verify) the pool is left untouched, which
             needs ``disable_state_update``, and an ``intermediate_states_buffer``
-            is given exactly when ``gdn_tree_verify_needs_node_states(T)``.
+            is given exactly when ``gdn_tree_verify_needs_node_states(T,
+            state_dtype=initial_state.dtype, q_dtype=q.dtype)``.
             Kernel selection requires tree support; ``None`` is a chain.
-        pending_replay: Pass None for committed-state verify. Both replay descriptors
-            require an output-only chain verify with ``replay_payload=None``.
+        pending_replay: Pass None for committed-state verify. Every replay descriptor
+            requires an output-only chain verify with ``replay_payload=None``.
             ``GdnPendingReplay`` replays accepted prefixes from payload banks.
             ``GdnRetainedReplay`` reads accepted FP32 history records and writes
             candidate records into the same arena. It requires ``output_norm=None``.
+            ``GdnFlashInferReplay`` verifies against its private FP16 slot state
+            instead of the state pool and returns its caller-owned ``output``.
+            It requires ``output_norm=None``, ``use_qk_l2norm=True`` and no
+            ``override`` or ``solution``.
         replay_payload: Optional contiguous ``[B * T, num_q_heads * head_dim +
             num_v_heads * head_v_dim + 2 * num_v_heads]`` ReplaySSM payload, in
             the inputs' dtype, that a chunked ReplaySSM tree verify fills with
@@ -1073,9 +1109,9 @@ def gdn_decode_mtp(
                     "a draft tree without output_state_indices leaves the pool "
                     "untouched: disable_state_update must be True"
                 )
-            if gdn_tree_verify_needs_node_states(q.shape[1]) != (
-                intermediate_states_buffer is not None
-            ):
+            if gdn_tree_verify_needs_node_states(
+                q.shape[1], state_dtype=initial_state.dtype, q_dtype=q.dtype
+            ) != (intermediate_states_buffer is not None):
                 raise ValueError(
                     f"a ReplaySSM tree of {q.shape[1]} nodes takes an "
                     "intermediate_states_buffer exactly when "
@@ -1083,13 +1119,51 @@ def gdn_decode_mtp(
                 )
 
     head_dim = q.shape[-1]
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     output_only = (
         disable_state_update
         and intermediate_states_buffer is None
         and output_state_indices is None
         and output_state is None
     )
+    if isinstance(pending_replay, GdnFlashInferReplay):
+        if (
+            not output_only
+            or tree_ancestors is not None
+            or replay_payload is not None
+            or output_norm is not None
+            or not use_qk_l2norm
+            or override
+            or solution
+        ):
+            raise ValueError(
+                "FlashInfer retained replay requires the raw output-only normalized chain"
+            )
+        # The descriptor owns a kernel-specific state layout selected at allocation.
+        from tokenspeed_kernel.thirdparty.flashinfer.gdn_fp16_history import (
+            verify_fp16_history,
+        )
+
+        h = pending_replay
+        return verify_fp16_history(
+            q,
+            k,
+            v,
+            a=a,
+            b=b,
+            A_log=A_log.float(),
+            dt_bias=dt_bias.float(),
+            state=h.state,
+            keys=h.keys,
+            updates=h.updates,
+            gates=h.gates,
+            pages=h.slots,
+            lengths=h.lengths,
+            bases=h.bases,
+            output=h.output,
+            scale=head_dim**-0.5 if scale is None else scale,
+            flush_min=h.flush_min,
+        )
     traits = {
         "head_dim": head_dim,
         "value_head_dim": v.shape[-1],
@@ -1255,7 +1329,7 @@ def gdn_chain_verify(
         Verify output shaped ``[B, T, num_v_heads, head_v_dim]`` (q.dtype).
     """
     head_dim = q.shape[-1]
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "gdn_chain_verify",
@@ -1402,7 +1476,7 @@ def _gdn_decode_feature_kernel(
     """The kernel both the default selection and the one requiring ``trait``
     pick (see ``gdn_decode_supports``), or None when they differ."""
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = dict(traits)
     output_only = op == "gdn_decode_mtp" and traits["output_only"]
     traits.setdefault(
@@ -1548,7 +1622,6 @@ def gdn_pending_metadata(
     batch: int,
     requested: int,
     verify_width: int,
-    history_capacity: int | None,
 ) -> None:
     """Dispatch stream-ordered pending ownership metadata.
 
@@ -1573,12 +1646,11 @@ def gdn_pending_metadata(
         batch: Current padded request count for snapshot/accept.
         requested: Number of slots for select_slots or discard_slots.
         verify_width: Tokens in the current verify window.
-        history_capacity: Retained record capacity, or None for one-round replay.
 
     Returns:
         None. Updates the workspace metadata on the current stream.
     """
-    signature = _attention_format_signature(
+    signature = attention_format_signature(
         q=buffers["payload"], k=buffers["payload"], v=buffers["payload"]
     )
     kernel = select_kernel("attention", "gdn_pending_metadata", signature)
@@ -1594,7 +1666,184 @@ def gdn_pending_metadata(
         batch=batch,
         requested=requested,
         verify_width=verify_width,
-        history_capacity=history_capacity,
+    )
+
+
+def gdn_retained_conv_update(
+    qkv: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    conv_state: torch.Tensor,
+    ring: torch.Tensor,
+    heads: torch.Tensor,
+    slots: torch.Tensor,
+    read_indices: torch.Tensor,
+    write_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    verify_width: int,
+    activation: str | None,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Convolve the verify window and save its raw candidates in execution slots.
+
+    `heads` encodes each row's next ring position plus one, or zero to seed
+    from `read_indices` in the dense `conv_state`. `write_indices` and
+    `query_start_loc` select the live rows. Returns the convolved packed QKV.
+    """
+    kernel = select_kernel(
+        "attention",
+        "gdn_retained_conv_update",
+        attention_format_signature(q=qkv, k=qkv, v=qkv),
+    )
+    return kernel(
+        qkv,
+        weights,
+        conv_state=conv_state,
+        ring=ring,
+        heads=heads,
+        slots=slots,
+        read_indices=read_indices,
+        write_indices=write_indices,
+        query_start_loc=query_start_loc,
+        verify_width=verify_width,
+        activation=activation,
+        bias=bias,
+    )
+
+
+def gdn_retained_round(
+    records: torch.Tensor,
+    ring: torch.Tensor,
+    *,
+    slot_state: torch.Tensor,
+    slots: torch.Tensor,
+    read_pages: torch.Tensor,
+    write_pages: torch.Tensor,
+    request_slots: torch.Tensor,
+    stopped: torch.Tensor | None,
+    accepted: torch.Tensor | None,
+    prepared_lengths: torch.Tensor,
+    prepared_heads: torch.Tensor,
+    state_addresses: torch.Tensor,
+    state_strides: torch.Tensor,
+    conv_addresses: torch.Tensor,
+    conv_strides: torch.Tensor,
+    group_indices: torch.Tensor,
+    geometry: tuple[int, int, int, int],
+    state_dtype: torch.dtype,
+    verify_width: int,
+    taps: int,
+) -> None:
+    """Prepare or commit a retained round across layers.
+
+    The records and convolution ring are indexed by layer and execution slot.
+    Page tables are group-major, with `group_indices` mapping each layer to
+    its group. Pool addresses and strides describe the recurrent and convolution
+    pages. Geometry gives the key/value head counts and dimensions; the verify
+    width and number of convolution taps describe the current window.
+
+    With `accepted` and `stopped` absent, prepare the per-row lengths and heads
+    and copy or fold the dense bases into the live pages. Otherwise use the
+    prepared metadata to advance the slot state and write the recurrent state
+    and convolution windows for stopped requests. `request_slots` indexes the
+    stop flags. All updates are in place.
+    """
+    if (accepted is None) != (stopped is None):
+        raise ValueError("GDN acceptance requires both accepted lengths and stop flags")
+    signature = attention_format_signature(q=records, k=records, v=records)
+    kernel = select_kernel("attention", "gdn_retained_round", signature)
+    kernel(
+        records,
+        ring,
+        slot_state=slot_state,
+        slots=slots,
+        read_pages=read_pages,
+        write_pages=write_pages,
+        request_slots=request_slots,
+        stopped=stopped,
+        accepted=accepted,
+        prepared_lengths=prepared_lengths,
+        prepared_heads=prepared_heads,
+        state_addresses=state_addresses,
+        state_strides=state_strides,
+        conv_addresses=conv_addresses,
+        conv_strides=conv_strides,
+        group_indices=group_indices,
+        geometry=geometry,
+        state_dtype=state_dtype,
+        verify_width=verify_width,
+        taps=taps,
+    )
+
+
+def gdn_retained_prefill(
+    records: torch.Tensor,
+    ring: torch.Tensor,
+    *,
+    slot_state: torch.Tensor,
+    slots: torch.Tensor,
+    initial: torch.Tensor,
+    has_history: torch.Tensor,
+    conv: torch.Tensor,
+    live_pages: torch.Tensor,
+    geometry: tuple[int, int, int, int],
+) -> None:
+    """Restore one layer's prefill inputs in place.
+
+    `records` and `ring` are this layer's retained arenas. `slot_state` holds
+    accepted counts and encoded ring heads. `slots` maps prefill rows to
+    execution slots. Restore recurrent history into the gathered `initial`
+    tensor and accepted convolution taps into `conv` at `live_pages`.
+    Set `has_history` for restored rows. `geometry` gives the head counts and dimensions.
+    """
+    signature = attention_format_signature(q=records, k=records, v=records)
+    kernel = select_kernel("attention", "gdn_retained_prefill", signature)
+    kernel(
+        records,
+        ring,
+        slot_state=slot_state,
+        slots=slots,
+        initial=initial,
+        has_history=has_history,
+        conv=conv,
+        live_pages=live_pages,
+        geometry=geometry,
+    )
+
+
+def gdn_retained_conv_writeback(
+    ring: torch.Tensor,
+    *,
+    slots: torch.Tensor,
+    heads: torch.Tensor,
+    pages: torch.Tensor,
+    selected: torch.Tensor,
+    conv_addresses: torch.Tensor,
+    conv_strides: torch.Tensor,
+    group_indices: torch.Tensor,
+    taps: int,
+) -> None:
+    """Write accepted ring taps into group-major State pages.
+
+    `ring` stores [layers, slots, rows, channels]. Each row's `heads` entry
+    encodes its next position plus one or zero to skip it. `selected`
+    lists the selected rows followed by the count at the end. The destination
+    pools are described by their device addresses and three element strides.
+    `group_indices` maps each layer to its page table row.
+    The operation updates those pools in place and returns None.
+    """
+    signature = attention_format_signature(q=ring, k=ring, v=ring)
+    kernel = select_kernel("attention", "gdn_retained_conv_writeback", signature)
+    kernel(
+        ring,
+        slots=slots,
+        heads=heads,
+        pages=pages,
+        selected=selected,
+        conv_addresses=conv_addresses,
+        conv_strides=conv_strides,
+        group_indices=group_indices,
+        taps=taps,
     )
 
 
@@ -1611,23 +1860,25 @@ def gdn_retained_commit(
     request_workspace: torch.Tensor,
     geometry: tuple[int, int, int, int],
     state_dtype: torch.dtype,
+    group_indices: torch.Tensor | None = None,
 ) -> None:
     """Materialize accepted GDN records across layers and requests.
 
     Args:
         records: Contiguous FP32 [layers, slots, capacity, width] records in
             the format of GdnRetainedReplay.
-        slots: Per-request resident slot IDs.
+        slots: Per-request execution slot IDs.
         lengths: Per-request accepted record counts.
         state_addresses: One uint64 recurrent pool address per layer.
         state_row_strides: One int64 pool page stride per layer, in elements.
-        read_indices: [layers, requests] source pages.
-        write_indices: [layers, requests] destination pages, nonpositive to skip.
+        read_indices: [groups, requests] source pages.
+        write_indices: [groups, requests] destination pages, nonpositive to skip.
         request_mask: Device bool selection, or None for a precompacted selection.
         request_workspace: Device int32 [requests + 1] selection storage with
             the count at the end. When a mask is given it is compacted here.
         geometry: Number of key heads, value heads, key dim and value dim.
         state_dtype: Element dtype of the recurrent pools.
+        group_indices: Group row per layer, or None for one page table row per layer.
 
     Returns:
         None. Writes only the selected destination pages.
@@ -1641,8 +1892,13 @@ def gdn_retained_commit(
         or records.shape[-1] != width
         or slots.shape != (batch,)
         or lengths.shape != (batch,)
-        or read_indices.shape != (layers, batch)
-        or write_indices.shape != (layers, batch)
+        or read_indices.ndim != 2
+        or read_indices.shape[1] != batch
+        or read_indices.shape != write_indices.shape
+        or group_indices is None
+        and read_indices.shape[0] != layers
+        or group_indices is not None
+        and group_indices.shape != (layers,)
         or state_addresses.shape != (layers,)
         or state_row_strides.shape != (layers,)
         or request_workspace.shape != (batch + 1,)
@@ -1656,24 +1912,29 @@ def gdn_retained_commit(
         (lengths, torch.int32),
         (state_addresses, torch.uint64),
         (state_row_strides, torch.int64),
-        (read_indices, torch.int32),
-        (write_indices, torch.int32),
         (request_workspace, torch.int32),
     )
+    if group_indices is not None:
+        tensors += ((group_indices, torch.int64),)
     if request_mask is not None:
         tensors += ((request_mask, torch.bool),)
     if any(
+        table.dtype != torch.int32
+        or table.device != records.device
+        or table.stride(1) != 1
+        for table in (read_indices, write_indices)
+    ) or any(
         tensor.dtype != dtype
         or tensor.device != records.device
         or not tensor.is_contiguous()
         for tensor, dtype in tensors
     ):
         raise ValueError(
-            "GDN retained replay needs contiguous tables on the records device"
+            "GDN retained replay needs contiguous page rows and operands on the records device"
         )
     if batch == 0:
         return
-    signature = _attention_format_signature(q=records, k=records, v=records)
+    signature = attention_format_signature(q=records, k=records, v=records)
     kernel = select_kernel("attention", "gdn_retained_commit", signature)
     with kernel_scope(
         "attention",
@@ -1694,6 +1955,7 @@ def gdn_retained_commit(
             request_workspace=request_workspace,
             geometry=geometry,
             state_dtype=state_dtype,
+            group_indices=group_indices,
         )
 
 
@@ -1796,7 +2058,7 @@ def gdn_replay_commit(
     batch_size = accepted_length.numel()
     num_k_heads, num_v_heads, head_k_dim, head_v_dim = geometry
 
-    signature = _attention_format_signature(q=payload, k=payload, v=payload)
+    signature = attention_format_signature(q=payload, k=payload, v=payload)
     kernel = select_kernel(
         "attention",
         "gdn_replay_commit",
@@ -1854,7 +2116,7 @@ def gdn_replay_commit_supported(
         current platform.
     """
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    signature = attention_format_signature(q=probe, k=probe, v=probe)
     try:
         select_kernel(
             "attention",
@@ -1880,6 +2142,7 @@ import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 __all__ = [
     "GDN_CHAIN_VERIFY_MAX_TOKENS",
     "GDN_TREE_VERIFY_CHUNKED_MIN_NODES",
+    "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16",
     "GDN_TREE_VERIFY_CHUNKED_MAX_NODES",
     "GdnCheckpointLayout",
     "GdnChunkPrefillResult",
@@ -1903,9 +2166,14 @@ __all__ = [
     "gdn_pending_metadata",
     "gdn_pending_replay_supported",
     "gdn_retained_commit",
+    "gdn_retained_conv_update",
+    "gdn_retained_conv_writeback",
+    "gdn_retained_prefill",
+    "gdn_retained_round",
     "gdn_retained_replay_supported",
     "gdn_replay_commit",
     "gdn_replay_commit_supported",
+    "gdn_tree_verify_chunked_min_nodes",
     "gdn_tree_verify_needs_node_states",
     "gdn_verify_fuses_output_norm",
     "validate_replay_commit_args",

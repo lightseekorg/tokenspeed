@@ -165,6 +165,58 @@ fn render(directory: &Path) -> Option<String> {
 }
 
 #[test]
+fn serving_publishes_live_snapshots_and_drains_concurrent_updates_on_retirement() {
+    let directory = scratch_dir("serving-snapshots");
+    let exporter = Exporter::for_serving(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let counter = Metric::counter(&exporter, "ts_requests", "Requests", &[]);
+    let gauge = Metric::gauge(&exporter, "ts_live", "Live", &[]);
+    let histogram = Metric::histogram(&exporter, "ts_elapsed", "Elapsed", &[], &[1.0, 3.0]);
+    gauge.set(&[], 12.0);
+    gauge.set(&[], 3.0);
+    histogram.observe_batched(&[], 2.0, 4);
+    counter.inc(&[], 3.0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let Some(text) = render(&directory) else {
+            return;
+        };
+        if text.contains("ts_live 3.0\n")
+            && text.contains("ts_requests_total 3.0\n")
+            && text.contains("ts_elapsed_count 4.0\n")
+            && text.contains("ts_elapsed_sum 2.0\n")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "last scrape: {text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    counter.inc(&[], 1.0);
+                    histogram.observe(&[], 2.0);
+                }
+            });
+        }
+    });
+    drop((exporter, counter, histogram, gauge));
+    let text = render(&directory).unwrap();
+    assert!(!text.contains("ts_live"));
+    assert!(text.contains("ts_requests_total 403.0\n"));
+    assert!(text.contains("ts_elapsed_bucket{le=\"1.0\"} 4.0\n"));
+    assert!(text.contains("ts_elapsed_bucket{le=\"3.0\"} 404.0\n"));
+    assert!(text.contains("ts_elapsed_count 404.0\n"));
+    assert!(text.contains("ts_elapsed_sum 802.0\n"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn independent_exporters_aggregate_and_retire_without_losing_history() {
     let directory = scratch_dir("independent-exporters");
     let config = MetricsConfig {
@@ -211,6 +263,39 @@ fn independent_exporters_aggregate_and_retire_without_losing_history() {
     assert_eq!(sample(&text, "tokenspeed:test_live"), None);
     assert_eq!(sample(&text, "tokenspeed:test_count_total"), Some(23.0));
     assert_eq!(sample(&text, "tokenspeed:test_time_count"), Some(3.0));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn decode_kv_timeout_releases_count_rooms_by_protocol() {
+    let directory = scratch_dir("decode-kv-timeout-releases");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let transfer = KvTransferMetrics::new(&exporter, "m", "app");
+    transfer.record_timeout("waiting_for_input");
+    transfer.record_retirement_error("rdma", "pd_receive", 0);
+    transfer.record_decode_kv_timeout_release("rdma");
+    transfer.record_decode_kv_timeout_release("ascend_direct");
+    transfer.record_decode_kv_timeout_release("rdma");
+
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    assert!(text.contains("# TYPE tokenspeed:decode_kv_timeout_releases_total counter"));
+    let samples: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("tokenspeed:decode_kv_timeout_releases_total{"))
+        .collect();
+    assert_eq!(
+        samples,
+        [
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="ascend_direct"} 1.0"#,
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="rdma"} 2.0"#,
+        ]
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -685,6 +770,7 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
             &[("direction", "write")],
             163840.0,
         ),
+        ("tokenspeed:disk_actual_bounce_io_bytes_total", &[][..], 0.0),
         (
             "tokenspeed:disk_io_queued_bytes",
             &[("state", "queued_write")],
@@ -729,6 +815,106 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
     );
     // A job that issued nothing has no queued sample.
     assert_eq!(job_sample("count", &[write, queued]), None);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn disk_bounce_bytes_exports_zero_once_without_relay_spam_and_tracks_growth() {
+    use zeromq::{PullSocket, Socket, SocketRecv};
+
+    let directory = scratch_dir("disk-bounce-relay");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut receiver = PullSocket::new();
+    let endpoint = runtime
+        .block_on(receiver.bind("tcp://127.0.0.1:0"))
+        .unwrap()
+        .to_string();
+
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: Some(endpoint),
+    })
+    .unwrap();
+    let mut metrics = DiskMetrics::new(
+        &exporter,
+        &L3Labels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+            tp_rank: 1,
+            engine_role: "null".to_owned(),
+        },
+    );
+    let scheduler = DiskSchedulerStats::default();
+    let mut io = DiskExecutorStats::default();
+
+    // First sample exports `actual_bounce_io_bytes_total` at 0.0; repeated
+    // identical samples must emit zero additional relay events for it.
+    metrics.record(&scheduler, &io);
+    for _ in 0..4 {
+        metrics.record(&scheduler, &io);
+    }
+    if let Some(rendered) = render(&directory) {
+        let zero_line = "tokenspeed:disk_actual_bounce_io_bytes_total{app_key=\"\",dp_rank=\"0\",engine_role=\"null\",model_name=\"m\",tp_rank=\"1\"} 0.0";
+        assert!(
+            rendered.contains(zero_line),
+            "no {zero_line} in:\n{rendered}"
+        );
+    }
+
+    // Non-zero growth exports the delta once, and repeated identical samples
+    // remain silent on the relay.
+    io.actual_bounce_io_bytes_total = 4096.0;
+    metrics.record(&scheduler, &io);
+    metrics.record(&scheduler, &io);
+    io.actual_bounce_io_bytes_total = 12288.0;
+    metrics.record(&scheduler, &io);
+
+    // Emit a sentinel counter update after all samples so the pull loop knows
+    // when every preceding relay event has arrived.
+    io.failed_jobs = 1.0;
+    metrics.record(&scheduler, &io);
+
+    let mut bounce_events = Vec::new();
+    loop {
+        let msg = runtime.block_on(receiver.recv()).unwrap();
+        let frame: Vec<u8> = msg.try_into().unwrap();
+        let frames = [frame.into()];
+        let mut decoder = ts_wire::msgpack::Decoder::new(&frames);
+        assert_eq!(decoder.array_len().unwrap(), 6);
+        let _ts = decoder.integer().unwrap();
+        let metric = decoder.str().unwrap().to_owned();
+        let op = decoder.str().unwrap().to_owned();
+        let value = decoder.float().unwrap();
+        decoder.skip().unwrap();
+        let _weight = decoder.integer().unwrap();
+        if metric == "tokenspeed:disk_actual_bounce_io_bytes_total" {
+            bounce_events.push((op, value));
+        }
+        if metric == "tokenspeed:disk_io_failed_jobs_total" {
+            break;
+        }
+    }
+    assert_eq!(
+        bounce_events,
+        vec![
+            ("inc".to_owned(), 0.0),
+            ("inc".to_owned(), 4096.0),
+            ("inc".to_owned(), 8192.0),
+        ]
+    );
+    drop(metrics);
+    if let Some(rendered) = render(&directory) {
+        let grown_line = "tokenspeed:disk_actual_bounce_io_bytes_total{app_key=\"\",dp_rank=\"0\",engine_role=\"null\",model_name=\"m\",tp_rank=\"1\"} 12288.0";
+        assert!(
+            rendered.contains(grown_line),
+            "no {grown_line} in:\n{rendered}"
+        );
+    }
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -829,15 +1015,25 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
         },
     );
     engine.peer.increment("landed_tokens", 8);
-    engine.peer.holder_event("read_released");
     engine.peer.decision("lookup_miss");
+    engine
+        .peer
+        .unreused_tokens("landing_ready_hold_expired", 64);
     let completed = engine.peer.queue_read("a".into(), 0, 64);
+    let completed_rank1 = engine.peer.queue_read("a".into(), 1, 32);
     let cancelled = engine.peer.queue_read("a".into(), 0, 128);
     completed.finish(
         std::time::Instant::now(),
         std::time::Duration::from_millis(200),
         16,
         8,
+        true,
+    );
+    completed_rank1.finish(
+        std::time::Instant::now(),
+        std::time::Duration::from_millis(100),
+        0,
+        0,
         true,
     );
     drop(cancelled);
@@ -851,34 +1047,35 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
     );
     engine.peer.usage(Some(10), 14, "used");
     engine.peer.usage(None, 5, "used");
-    engine.peer.usage(Some(8), 0, "lookup_miss");
+    engine.peer.usage(Some(8), 0, "missed");
     let Some(text) = render(&directory) else {
         return;
     };
-    for (metric, label) in [
-        (
-            "tokenspeed:peer_holder_events_total{",
-            r#"outcome="read_released""#,
-        ),
-        (
-            "tokenspeed:peer_decisions_total{",
-            r#"reason="lookup_miss""#,
-        ),
-    ] {
-        assert!(text.lines().any(|line| line.starts_with(metric)
-            && line.contains(label)
-            && line.ends_with(" 1.0")));
-    }
-    for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 40.0)] {
-        let line = text
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_decisions_total{")
+            && line.contains(r#"reason="lookup_miss""#)
+            && line.ends_with(" 1.0")
+    }));
+    assert!(!text.contains("tokenspeed:peer_holder_events_total"));
+    assert!(!text.contains("tokenspeed:peer_read_bytes_total"));
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_unreused_tokens_total{")
+            && line.contains(r#"reason="landing_ready_hold_expired""#)
+            && line.ends_with(" 64.0")
+    }));
+    for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 72.0)] {
+        let lines: Vec<_> = text
             .lines()
-            .find(|line| {
+            .filter(|line| {
                 line.starts_with("tokenspeed:peer_read_source_bytes_total{")
                     && line.contains(&format!("source_tier=\"{tier}\""))
             })
-            .unwrap();
+            .collect();
+        assert_eq!(lines.len(), 1, "source_bytes must aggregate across members");
+        assert!(!lines[0].contains("member="));
         assert_eq!(
-            line.split_whitespace()
+            lines[0]
+                .split_whitespace()
                 .nth(1)
                 .unwrap()
                 .parse::<f64>()
@@ -886,13 +1083,27 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
             expected
         );
     }
+    let read_ok_lines: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("tokenspeed:peer_shard_seconds_count{")
+                && line.contains(r#"stage="read""#)
+                && line.contains(r#"outcome="ok""#)
+        })
+        .collect();
+    assert_eq!(
+        read_ok_lines.len(),
+        1,
+        "peer_shard_seconds must aggregate across members"
+    );
+    assert!(!read_ok_lines[0].contains("member="));
+    assert!(read_ok_lines[0].ends_with(" 2.0"));
     for (name, outcome, expected) in [
         ("peer_estimation_error_tokens_sum", "used", -4.0),
         ("peer_estimation_error_tokens_count", "used", 1.0),
-        ("peer_estimation_error_tokens_sum", "lookup_miss", 8.0),
+        ("peer_estimation_error_tokens_sum", "missed", 8.0),
         ("peer_consumed_tokens_sum", "", 19.0),
         ("peer_consumed_tokens_count", "", 3.0),
-        ("peer_read_bytes_total", "", 64.0),
         ("peer_outstanding_read_bytes", "", 0.0),
         ("peer_scheduler_events_total", "", 8.0),
     ] {

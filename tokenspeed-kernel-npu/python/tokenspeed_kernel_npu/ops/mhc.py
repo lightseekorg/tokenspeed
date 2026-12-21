@@ -39,6 +39,7 @@ def _launch(
     norm_weight,
     norm_eps,
     quantize_fp8,
+    routed_out,
 ):
     new_residual, y = torch.empty_like(residual), torch.empty_like(x)
     new_pre, new_post, new_comb = (
@@ -46,7 +47,10 @@ def _launch(
     )
     tokens, hidden = x.shape
     y_fp8 = y_sf = None
-    if quantize_fp8:
+    routed_sf = None
+    if routed_out is not None:
+        y_fp8, routed_sf = routed_out
+    elif quantize_fp8:
         # Packed group-32 scales, MN-major with the token count padded to four
         # as required by the Ascend output layout.
         y_fp8 = torch.empty_like(x, dtype=torch.float8_e4m3fn)
@@ -78,15 +82,24 @@ def _launch(
         y_bf16=y,
         y_fp8=y_fp8,
         y_gemm_sf=y_sf,
+        y_routed_sf=routed_sf,
     )
     if quantize_fp8:
-        return new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf
+        return (
+            new_residual,
+            y,
+            new_pre,
+            new_post,
+            new_comb,
+            y_fp8,
+            y_sf if routed_out is None else routed_sf,
+        )
     return new_residual, y, new_pre, new_post, new_comb
 
 
 def ascend_mhc_shifted_post_pre_norm(*args):
-    return _launch(*args, quantize_fp8=False)
+    return _launch(*args, quantize_fp8=False, routed_out=None)
 
 
-def ascend_mhc_shifted_post_pre_norm_quantize_fp8(*args):
-    return _launch(*args, quantize_fp8=True)
+def ascend_mhc_shifted_post_pre_norm_quantize_fp8(*args, routed_out=None):
+    return _launch(*args, quantize_fp8=True, routed_out=routed_out)

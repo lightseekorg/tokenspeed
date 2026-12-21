@@ -168,6 +168,7 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
         max_num_seqs=4,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=batch_sizes,
+        prefill_graph_ordinary_only=False,
     )
     owner.disable = False
     owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None

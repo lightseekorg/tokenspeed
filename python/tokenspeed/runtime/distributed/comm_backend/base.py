@@ -21,9 +21,13 @@
 """Abstract base class for communication backends."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import torch
+from tokenspeed_kernel.ops.communication import DeferredExpertRows
+from tokenspeed_kernel.ops.quantization import MXFP8Rows
 
 from tokenspeed.runtime.distributed.mapping import Group
 
@@ -33,6 +37,19 @@ if TYPE_CHECKING:
         ProjectionWorkspace,
     )
     from tokenspeed.runtime.execution.workspace import WorkspacePool
+
+
+@dataclass(frozen=True)
+class PeerScores:
+    """A region every rank of a group reads in place
+    (:meth:`CommBackend.owned_scores`): this rank's bytes and every rank's
+    region address (int64 ``[ranks]``), in rank order."""
+
+    local: torch.Tensor
+    peers: torch.Tensor
+
+
+ScoreGather = Callable[[], tuple[torch.Tensor, torch.Tensor | None]]
 
 
 class CommWork(Protocol):
@@ -108,15 +125,62 @@ class CommBackend(ABC):
         return False
 
     def prepare_small_exchange(
-        self, group: Group, cap_bytes: int, float_cap_bytes: int, timeout_ns: int
+        self,
+        group: Group,
+        cap_bytes: int,
+        float_cap_bytes: int,
+        score_cap_bytes: int,
+        timeout_ns: int,
     ) -> bool:
         """Collectively prepare a one-hop exchange for small payloads.
 
         It serves ``all_gather_single``, ``all_gather`` and equal-split
         ``all_to_all_single`` calls of up to ``cap_bytes`` per rank, and
         ``all_gather_float_words_single`` calls of up to ``float_cap_bytes``
-        (0 for none); False keeps the generic collectives.
+        (0 for none), and lends :meth:`owned_scores` regions of up to
+        ``score_cap_bytes`` (0 for none); False keeps the generic collectives.
         """
+        return False
+
+    def owned_scores(self, nbytes: int, group: Group) -> PeerScores | None:
+        """A region of ``nbytes`` per rank that every rank of ``group`` reads
+        in place, or None where the backend lends none.
+
+        Returns this rank's region and every rank's region address. Peers read
+        it in place: between their reads and this rank's next write to it, the
+        group must pass a collective every rank enters after its reads. Only
+        sizes and the group decide, the same on every rank.
+        """
+        return None
+
+    def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
+        """Reserve the memory :meth:`prepare_pull_exchange` takes for
+        ``group``, before the backend's shared buffers exist. Nothing where
+        the backend prepares none."""
+
+    def prepare_pull_exchange(self, group: Group, max_bytes: int) -> bool:
+        """Collectively prepare an exchange that pulls lent inputs in place.
+
+        Inputs of up to ``max_bytes`` per rank from
+        :meth:`acquire_exchange_input` are then storage the exchange lends,
+        which an ``all_gather_single`` or even ``all_to_all_single`` over
+        ``group`` pulls from every rank in one hop
+        (:meth:`lends_exchange_input`). A group that has one already keeps
+        it. Every rank of ``group`` calls this in the same order, before
+        graph capture, after :meth:`reserve_pull_exchange`.
+
+        Returns:
+            Whether the group's lent inputs hold ``max_bytes``; False keeps
+            the generic collectives for inputs past the lent capacity.
+        """
+        return False
+
+    def lends_exchange_input(self, nbytes: int, group: Group) -> bool:
+        """Whether :meth:`acquire_exchange_input` of ``nbytes`` lends storage
+        the group's exchanges pull in place, so that a producer that would
+        otherwise write elsewhere pays a copy into it only where the copy
+        buys the one-hop exchange. Host values only: every rank of ``group``
+        decides alike."""
         return False
 
     def all_gather_float_words_single(
@@ -128,6 +192,39 @@ class CommBackend(ABC):
         back with other NaN bits.
         """
         self.all_gather_single(output, input, group)
+
+    def prepare_score_gather(
+        self,
+        shape: tuple[int, int],
+        dtype: torch.dtype,
+        like: torch.Tensor,
+        group: Group,
+        query: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ScoreGather]:
+        """Return local score storage and a gather to run once both inputs are ready.
+
+        Scores are [tokens, candidates], optional query bytes [tokens, bytes].
+        Both results have a leading rank dimension, with arbitrary rank stride.
+        """
+        rows, width = shape
+        score_bytes = rows * width * dtype.itemsize
+        send = self.acquire_exchange_input(
+            score_bytes + (0 if query is None else query.nbytes), like, group
+        )
+        local = send[:score_bytes].view(dtype).view(shape)
+
+        def gather():
+            if query is not None:
+                send[score_bytes:].view_as(query).copy_(query)
+            received = send.new_empty((len(group), send.numel()))
+            self.all_gather_float_words_single(received.flatten(), send, group)
+            scores = received[:, :score_bytes].view(dtype).view(len(group), *shape)
+            heads = None
+            if query is not None:
+                heads = received[:, score_bytes:].view(len(group), *query.shape)
+            return scores, heads
+
+        return local, gather
 
     def try_shard_exchange(
         self, tensor: torch.Tensor, group: Group, inverse: bool
@@ -294,13 +391,28 @@ class CommBackend(ABC):
         return tuple(self.all_reduce(value, group, op=op) for value in tensors)
 
     def supports_all_reduce_mhc_norm(
-        self, x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+        self,
+        x: torch.Tensor,
+        norm_weight: torch.Tensor,
+        group: Group,
+        *,
+        routed_top_k: int | None = None,
     ) -> bool:
         """Whether the prepared group can fuse the anticipated output spec of x."""
         return False
 
     def all_reduce_mhc_norm(
-        self, x, residual, post, comb, pre, weight, eps, group: Group
+        self,
+        x: torch.Tensor | DeferredExpertRows,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        eps,
+        group: Group,
+        *,
+        fp8_out: MXFP8Rows | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Execute admitted fusion; return residual/norm outputs or raise."""
         raise NotImplementedError(
@@ -378,6 +490,27 @@ class CommBackend(ABC):
 
         return False
 
+    def defers_all_reduce_to_mhc_post(self) -> bool:
+        """Whether a deferred producer all-reduce completes in all_reduce_mhc_post.
+
+        Such a backend fuses the reduction with the mHC post alone, and the
+        consumer computes its own input; otherwise all_reduce_mhc_norm fuses
+        the post and the consumer's input norm.
+        """
+        return False
+
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Whether ``all_reduce_mhc_post`` fuses a producer output shaped like ``x``.
+
+        Selects fusion before the producer runs: ``x`` describes the
+        anticipated [T, H] BF16 output, in producer-direct or ordinary memory.
+        The answer depends on that spec, the group, the backend configuration
+        (platform, routing, deterministic and batch-invariant collectives) and
+        the prepared state. The configuration must stay fixed and alike on
+        every rank until the fused operation runs, so every rank agrees.
+        """
+        return False
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
@@ -385,6 +518,7 @@ class CommBackend(ABC):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Sum ``tensor`` over ``group`` and apply the hc=4 mHC post in one step.
 
@@ -395,6 +529,8 @@ class CommBackend(ABC):
             post: FP32 post coefficients [T, 4].
             comb: FP32 combination [T, 4 input, 4 output].
             group: Global ranks participating in the reduction.
+            addend: Optional BF16 [T, H] second term of this rank's partial
+                (tensor + addend, rounded as a BF16 add).
 
         Returns:
             The new BF16 residual streams [T, 4, H], or None when the backend
@@ -566,15 +702,34 @@ class CommBackend(ABC):
 
     # ---- Token-aware ops (uneven token distribution) ----
 
+    def acquire_token_reduce_scatter_input(
+        self, like: torch.Tensor, group: Group
+    ) -> torch.Tensor | None:
+        """Lend a projection destination until the next token reduce-scatter."""
+        return None
+
+    def token_add3_all_gather(
+        self,
+        tensor: torch.Tensor,
+        group: Group,
+        scattered_num_tokens: list[int],
+        addends: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """Add the three local contributions before gathering the rows."""
+        from tokenspeed_kernel.ops.activation import add3
+
+        return self.token_all_gather(
+            add3(tensor, *addends), group, scattered_num_tokens
+        )
+
     @abstractmethod
     def token_all_gather(
         self,
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
-    ) -> torch.Tensor: ...
+    ) -> torch.Tensor:
+        """Gather token rows in rank order into caller-owned storage."""
 
     @abstractmethod
     def token_reduce_scatter(

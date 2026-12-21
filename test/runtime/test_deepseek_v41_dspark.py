@@ -23,9 +23,11 @@
 DEEPSEEK_V41_REFERENCE_DIR enables JSON-only local checkpoint coverage.
 """
 
+import importlib.util
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from test.runtime.test_deepseek_v41_engram import _mapping
 from test.runtime.test_deepseek_v41_model import (
@@ -48,7 +50,7 @@ from torch import nn
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.execution.drafter import get_drafter_impl
+from tokenspeed.runtime.execution.drafter import get_drafter_impl, needs_pd_draft_probs
 from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
     DeepseekV41DSpark,
 )
@@ -63,6 +65,7 @@ from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention import registry as attention_registry
+from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     V41DecoderView,
     V41PrefillSpan,
@@ -84,6 +87,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark import (
     _write_window_rows,
 )
 from tokenspeed.runtime.moe.expert_location import build_expert_placement
+from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
@@ -173,6 +177,7 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
     )
     target.model.ced_decoder_start = 20
     target.model.decoder_uses_engram = True
+    target.model.random_prefill_gate = False
     target.model.monokernel = None
     target.model.layers = nn.ModuleList(Layer(i) for i in range(40))
     target.model.norm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-6)
@@ -266,6 +271,59 @@ def _draft_checkpoint(model):
         (1, h + config.dspark_markov_rank), dtype=torch.bfloat16
     )
     return weights
+
+
+@pytest.fixture
+def dspark_backend_aliases():
+    from tokenspeed.runtime.plugins.registry import recording, register_sampling_backend
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+
+    with recording() as registrations:
+        register_sampling_backend("ascend_alias", AscendFullSamplingBackend)
+        register_sampling_backend("sonic_alias", SonicSamplingBackend)
+    try:
+        yield
+    finally:
+        for undo in reversed(registrations.undo):
+            undo()
+
+
+@pytest.mark.usefixtures("dspark_backend_aliases")
+@pytest.mark.parametrize(
+    "backend,role,replicated",
+    [
+        ("greedy", "null", False),
+        ("ascend_alias", "null", False),
+        ("flashinfer", "prefill", True),
+        ("flashinfer", "decode", True),
+        ("flashinfer_full", "null", True),
+        ("sonic_alias", "decode", True),
+    ],
+)
+def test_tp_markov_projection_loading(monkeypatch, backend, role, replicated):
+    from test.runtime.test_deepseek_v41_model import _mock_loader_hardware
+
+    from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
+
+    config = _draft_config()
+    mapping = _mapping(2, 4, 4)
+    _mock_loader_hardware(monkeypatch, mapping)
+    monkeypatch.setitem(global_server_args_dict, "sampling_backend", backend)
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", role)
+    model = DeepseekV41ForCausalLMDSpark(
+        DeepseekV41Config(text_config=vars(config)), mapping, _quant()
+    )
+    weights = _draft_checkpoint(model.model)
+    projection = weights["mtp.2.markov_head.head.weight"]
+    projection[:, 0] = torch.arange(config.vocab_size)
+    model.load_weights(weights.items())
+    expected = projection if replicated else projection.chunk(4)[2]
+    torch.testing.assert_close(
+        model.model.markov_head.projection.weight, expected, rtol=0, atol=0
+    )
 
 
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
@@ -570,6 +628,28 @@ def test_window_attention_kernel_matches_reference():
     torch.testing.assert_close(
         backend.forward_v41(q, swa, **kwargs), actual, rtol=0, atol=0
     )
+    if not backend.pads_decode_query_heads:
+        # AMD skips rope_pad_query: the real heads arrive unpadded with the
+        # same -inf padded sink. The two launches may take different kernels
+        # (on gfx950 the compact sparse one for the padded heads, the dense
+        # one for the real heads), so they agree to BF16 rounding, with and
+        # without the output RoPE.
+        unpadded = q[:, :real_heads].contiguous()
+        narrow = backend.forward_v41(unpadded, swa, **kwargs)
+        assert narrow.shape == (batch * block, real_heads, dim)
+        torch.testing.assert_close(
+            narrow, actual[:, :real_heads], rtol=0.02, atol=0.004
+        )
+        torch.testing.assert_close(
+            narrow, expected[:, :real_heads], rtol=0.02, atol=0.004
+        )
+        out_rope = dict(kwargs, out_rope_cache=rotary.cos_sin_cache)
+        torch.testing.assert_close(
+            backend.forward_v41(unpadded, swa, **out_rope),
+            backend.forward_v41(q, swa, **out_rope)[:, :real_heads],
+            rtol=0.02,
+            atol=0.004,
+        )
     selected = select_kernel(
         "attention",
         "dsv41_selected_attention",
@@ -609,13 +689,14 @@ def test_window_attention_kernel_matches_reference():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    "sampled,hidden_size",
+    "sampled,hidden_size,proposal_count",
     [
-        pytest.param(False, 256, id="greedy"),
-        pytest.param(False, 5120, id="packed-mhc"),
+        pytest.param(False, 256, 3, id="greedy-three-proposals"),
+        pytest.param(False, 5120, 5, id="packed-mhc"),
         pytest.param(
             True,
             256,
+            5,
             id="sampled",
             marks=pytest.mark.skipif(
                 not (torch.cuda.is_available() and current_platform().is_hopper_plus),
@@ -624,7 +705,9 @@ def test_window_attention_kernel_matches_reference():
         ),
     ],
 )
-def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_size):
+def test_draft_forward_graph_and_context_seeding(
+    monkeypatch, sampled, hidden_size, proposal_count
+):
     if hidden_size == 5120:
         _require_packed_mhc()
         monkeypatch.setitem(global_server_args_dict, "layer_boundary_norm", "unfused")
@@ -704,12 +787,12 @@ def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_si
     starts = torch.tensor([4, 4], device="cuda:0")
     history = torch.empty(2, 128, dtype=torch.int32, device="cuda:0")
     history.copy_(_history_slots(starts, 128, 64))
-    ctx = _ctx(None, 10, ForwardMode.DECODE)
+    ctx = _ctx(None, 2 * proposal_count, ForwardMode.DECODE)
     ctx.bs, ctx.num_extends = 2, 0
-    ctx.output_layout = ForwardOutputLayout(0, 0, 2, 5)
+    ctx.output_layout = ForwardOutputLayout(0, 0, 2, proposal_count)
 
     confidence_features = torch.empty(
-        2, model.block_size, config.hidden_size, dtype=torch.bfloat16, device="cuda:0"
+        2, proposal_count, config.hidden_size, dtype=torch.bfloat16, device="cuda:0"
     )
 
     def forward():
@@ -762,6 +845,58 @@ def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_si
         _assert_drafts_follow_their_rows(adapter, windows, pool, sampled=sampled)
 
 
+def _make_forward_sampler(
+    backend: str,
+    *,
+    width: int,
+    vocab: int,
+    synthetic_acceptance_length: float | None,
+) -> SamplingBackend:
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    config = SamplingBackendConfig(
+        synthetic_acceptance_length=synthetic_acceptance_length,
+        sampling_stream="per-request" if backend == "flashinfer" else "batch",
+        logprob_order="torch",
+        enable_packed_verify=global_server_args_dict["enable_dsv41_adaptive_dspark"],
+        max_bs=3,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=8,
+        vocab_size=vocab,
+        device="cuda:0",
+    )
+    sampler = resolve_sampling_backend_class(backend)(config)
+    if backend != "greedy":
+        params = [
+            SamplingParams(temperature=0.8, top_p=0.9, seed=11),
+            SamplingParams(temperature=0.7, top_k=32, top_p=0.95, seed=22),
+            SamplingParams(temperature=0.0),
+        ]
+        for sp in params:
+            sp.verify(vocab)
+            sp.normalize(None)
+        slots = [1, 2, 3]
+        sampler.prepare_step(slots, slots, params, width)
+    return sampler
+
+
+def _make_forward_drafter(
+    adapter, backend: str, *, synthetic_acceptance_length: float | None
+) -> tuple[DeepseekV41DSpark, SamplingBackend]:
+    from test.runtime.block_draft_test_utils import make_v41_drafter
+
+    sampler = _make_forward_sampler(
+        backend,
+        width=adapter.model.block_size + 1,
+        vocab=adapter.model.config.vocab_size,
+        synthetic_acceptance_length=synthetic_acceptance_length,
+    )
+    saver = TorchMemorySaverAdapter.create(enable=False, device="cuda:0")
+    return make_v41_drafter(adapter, sampler, saver), sampler
+
+
 @torch.inference_mode()
 def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
     """Permuting a decode batch permutes its drafts: no row reads another's state.
@@ -772,73 +907,11 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
     drafter's strided bonus column as contiguous, which gave every row after
     the first another row's anchor -- a single-request batch never sees that.
     """
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-
-    width, block, n = 6, 5, 3
-    ib = InputBuffers(n, 1024, 8, device="cuda:0")
-    drafter = DeepseekV41DSpark(
-        spec_num_tokens=width,
-        spec_num_steps=block,
-        draft_model_runner=SimpleNamespace(
-            model=adapter,
-            mapping=adapter.mapping,
-            device="cuda:0",
-            server_args=ServerArgs(model="unused", disaggregation_mode="null"),
-        ),
-        attn_backend=None,
-        token_to_kv_pool=None,
-        runtime_states=RuntimeStates(
-            8,
-            adapter.model.config.vocab_size,
-            adapter.model.config.vocab_size,
-            width,
-            device="cuda:0",
-        ),
-        input_buffers=ib,
-        vocab_size=adapter.model.config.vocab_size,
+    drafter, _ = _make_forward_drafter(
+        adapter, "flashinfer" if sampled else "greedy", synthetic_acceptance_length=None
     )
-    drafter.wire_target(
-        SimpleNamespace(
-            set_dspark_layers_to_capture=Mock(),
-            logits_processor=SimpleNamespace(tp_group=adapter.mapping.attn.tp_group),
-        )
-    )
-    if sampled:
-        from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-        from tokenspeed.runtime.sampling.backends.flashinfer import (
-            FlashInferSamplingBackend,
-        )
-        from tokenspeed.runtime.sampling.sampling_params import SamplingParams
-
-        drafter.runtime_states.init_draft_probs(
-            spec_num_tokens=width, reject_threshold=2.0
-        )
-        sampler = FlashInferSamplingBackend(
-            SamplingBackendConfig(
-                synthetic_acceptance_length=None,
-                enable_speculative_sampling=True,
-                sampling_stream="per-request",
-                logprob_order="torch",
-                max_bs=n,
-                max_draft_tokens_per_req=width,
-                max_req_pool_size=8,
-                vocab_size=adapter.model.config.vocab_size,
-                device="cuda:0",
-                enable_packed_verify=False,
-            )
-        )
-        params = [
-            SamplingParams(temperature=0.8, top_k=-1, top_p=0.9, seed=i + 31)
-            for i in range(n)
-        ]
-        for i, param in enumerate(params):
-            param.resolve_seed(f"sampled-{i}")
-            param.normalize(None)
-        sampler.prepare_step(
-            [f"sampled-{i}" for i in range(n)], [1, 2, 3], params, width
-        )
-        drafter.bind_sampling_backend(sampler)
+    ib = drafter.input_buffers
+    width, block, n = drafter.spec_num_tokens, drafter.block_size, ib.max_bs
     torch.manual_seed(3)
     # The synthetic checkpoint's Markov weights are constants, which makes the
     # bigram bias the same for every anchor; random weights make the drafts
@@ -1040,72 +1113,37 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
     # A target head whose local vocabulary diverges from the Markov
     # projection's must fail instead of drafting with wrong shard offsets.
     drafter.lm_head = SimpleNamespace(weight=adapter.lm_head.weight[:-1])
-    with pytest.raises(ValueError, match="local vocabulary"):
+    with pytest.raises(ValueError, match="Markov projection.*vocabulary"):
         run([0, 1, 2])
 
 
 def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
-    """Drive run() through a fake V4.1 backend: extend rows seed, decode rows draft."""
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-
-    width, block = 6, 5
-    ib = InputBuffers(3, 1024, 8, device="cuda:0")
-    drafter = DeepseekV41DSpark(
-        spec_num_tokens=width,
-        spec_num_steps=block,
-        draft_model_runner=SimpleNamespace(
-            model=adapter,
-            mapping=adapter.mapping,
-            device="cuda:0",
-            server_args=ServerArgs(model="unused", disaggregation_mode="null"),
-        ),
-        attn_backend=None,
-        token_to_kv_pool=None,
-        runtime_states=None,
-        input_buffers=ib,
-        vocab_size=adapter.model.config.vocab_size,
+    """Draft the last prompt row and the accepted decode row in one batch."""
+    drafter, _ = _make_forward_drafter(
+        adapter, "greedy", synthetic_acceptance_length=None
     )
-    target = SimpleNamespace(
-        set_dspark_layers_to_capture=Mock(),
-        logits_processor=SimpleNamespace(tp_group=adapter.mapping.attn.tp_group),
-    )
-    drafter.wire_target(target)
-    # One extend request of 5 tokens at positions 198..202 whose CED decoder
-    # kept its last 3 rows (200..202), and one decode row whose verify window
-    # covers positions 300..305 with 4 accepted tokens. The taps -- and the
-    # rows the drafter writes -- follow the decoder view, not the raw extend.
-    extend_positions = torch.arange(200, 203, device="cuda:0")
+    ib = drafter.input_buffers
+    states = drafter.runtime_states
+    width = drafter.spec_num_tokens
+    ib.req_pool_indices_buf.copy_(torch.tensor([4, 3, 2], device="cuda:0"))
+    ib.state_write_req_pool_indices_buf.copy_(torch.tensor([7, 3, 5], device="cuda:0"))
+    # CED keeps the completing prompt's tail, one compute-only row of an
+    # unfinished prompt and the full verify block of the decode request.
+    extend_positions = torch.tensor([200, 201, 202, 7], device="cuda:0")
     decode_positions = torch.arange(300, 306, device="cuda:0")
-    metas = {
-        ForwardMode.EXTEND: SimpleNamespace(
-            positions=torch.arange(198, 203, device="cuda:0"),
-            swa_write_slots=_paged_slots(torch.arange(198, 203, device="cuda:0"), 64),
-            request_indices=torch.zeros(5, dtype=torch.int64, device="cuda:0"),
-        ),
-        ForwardMode.DECODE: SimpleNamespace(
-            positions=decode_positions,
-            swa_write_slots=_paged_slots(decode_positions, 64),
-            request_indices=torch.ones(6, dtype=torch.int64, device="cuda:0"),
-        ),
-    }
-    kept = SimpleNamespace(
-        positions=extend_positions,
-        swa_write_slots=_paged_slots(extend_positions, 64),
-        request_indices=torch.zeros(3, dtype=torch.int64, device="cuda:0"),
-    )
+    kept = SimpleNamespace(positions=extend_positions)
     view_positions = torch.cat((extend_positions, decode_positions))
     view = V41DecoderView(
         SimpleNamespace(
             positions=view_positions,
+            seq_lens=torch.tensor([203, 8, 306], dtype=torch.int32, device="cuda:0"),
             swa_write_slots=_paged_slots(view_positions, 64),
-            request_indices=torch.cat(
-                (kept.request_indices, metas[ForwardMode.DECODE].request_indices)
-            ),
+            request_indices=torch.tensor([0, 0, 0, 1] + [2] * width, device="cuda:0"),
         ),
         kept,
-        (V41PrefillSpan(0, 0, 200, 3, 200),),
-        torch.tensor([2, 3, 4, 5, 6, 7, 8, 9, 10], device="cuda:0"),
-        torch.tensor([2, 3, 4, 5, 6, 7, 8], device="cuda:0"),
+        (V41PrefillSpan(0, 0, 200, 3, 200), V41PrefillSpan(1, 3, 7, 1, 7)),
+        torch.tensor([2, 3, 4, 12, 13, 14, 15, 16, 17, 18], device="cuda:0"),
+        torch.tensor([2, 4, 5, 6, 7, 8, 9], device="cuda:0"),
     )
     seen = {"groups": set()}
 
@@ -1116,34 +1154,36 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
         return _history_slots(start_pos, 128, 64), None
 
     backend = SimpleNamespace(
-        query_metadata=lambda mode: metas[mode],
         decoder_view=lambda: view,
         window_slots=window_slots,
     )
-    ib.extend_seq_lens_cpu[:1] = 5
-    ctx = _ctx(None, 3 + width, ForwardMode.MIXED)
-    ctx.bs, ctx.num_extends = 2, 1
-    ctx.output_layout = ForwardOutputLayout(1, 1, 1, width)
-    ctx.attn_backend, ctx.token_to_kv_pool = backend, pool
+    ctx = _ctx(backend, 13 + width, ForwardMode.MIXED)
+    ctx.bs, ctx.num_extends = 3, 2
+    ctx.output_layout = ForwardOutputLayout(2, 1, 1, width)
+    ctx.token_to_kv_pool = pool
     hidden = torch.randn(
-        3 + width, drafter.hidden_width, dtype=torch.bfloat16, device="cuda:0"
+        4 + width, drafter.hidden_width, dtype=torch.bfloat16, device="cuda:0"
     )
     output_tokens = torch.arange(1, 2 + width, device="cuda:0", dtype=torch.int32)
-    accept_lengths = torch.tensor([1, 4], device="cuda:0", dtype=torch.int32)
+    accept_lengths = torch.tensor([1, 0, 4], device="cuda:0", dtype=torch.int32)
     windows.zero_()
+    drafter.next_tokens_buf.fill_(-1)
     next_tokens = drafter.run(
         base_ctx=ctx,
         logits_output=SimpleNamespace(hidden_states=hidden),
         output_tokens=output_tokens,
         accept_lengths=accept_lengths,
     )
-    assert next_tokens.shape == (2, width)
-    assert torch.isfinite(next_tokens.float()).all()
-    # The extend row proposes nothing beyond its bonus; the decode row does.
-    assert (next_tokens[0] == output_tokens[0]).all()
-    assert next_tokens[1, 0] == output_tokens[1 + 3]
-    assert seen["start_pos"].tolist() == [303]
-    assert seen["requests"].tolist() == [1]
+    assert next_tokens.shape == (3, width)
+    assert (next_tokens[1] == -1).all()
+    assert next_tokens[0, 0] == output_tokens[0]
+    assert next_tokens[2, 0] == output_tokens[1 + 3]
+    assert (states.draft_sample_ids[[4, 3, 2]] == -1).all()
+    assert not states.invalid_draft_rows(
+        torch.tensor([7, 5], device="cuda:0"), next_tokens[[0, 2], 1:]
+    ).any()
+    assert seen["start_pos"].tolist() == [202, 303]
+    assert seen["requests"].tolist() == [0, 2]
     assert seen["groups"] == {"v41.swa"}
     # Exactly the kept extend rows and the verify rows were written; the two
     # extend rows the decoder dropped (198, 199) were never captured.
@@ -1239,6 +1279,8 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
     args = ConfigArgs(
         tp_batch_invariant="none",
         mapping=_mapping(0, 4, 4),
+        gpu_memory_utilization=0.9,
+        gpu_memory_reserve_gib=0.0,
         speculative_algorithm="DSPARK",
         speculative_num_steps=None,
         speculative_num_draft_tokens=None,
@@ -1246,6 +1288,7 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
         attention_backend=None,
         drafter_attention_backend=None,
         dsa_index_k_format=None,
+        enable_prefill_throwaway=False,
         load_format="auto",
         download_dir=None,
         disaggregation_mode="null",
@@ -1305,7 +1348,6 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
         "profile_available_cache_memory_bytes",
         Mock(side_effect=RuntimeError("CPU test allocation boundary")),
     )
-    args.gpu_memory_utilization = 0.9
     with pytest.raises(RuntimeError, match="CPU test allocation boundary"):
         attention_registry.create_attn_components(
             server_args=args,
@@ -1351,6 +1393,40 @@ def test_reference_draft_architecture():
 
 
 class TestDSparkBaseLogits:
+    @pytest.mark.skipif(
+        not current_platform().is_ascend_950, reason="requires Ascend 950"
+    )
+    def test_ascend_draft_reads_shared_bf16_head_and_emits_fp32(self):
+        pytest.importorskip("deep_gemm")
+        model = object.__new__(DeepseekV41DSparkModel)
+        # n=8192 covers a vocabulary shard and makes a full FP32 head copy observable.
+        rows, width, vocab = 24, 5120, 8192
+        gen = torch.Generator().manual_seed(854)
+        x = torch.randn((rows, width), generator=gen).bfloat16()
+        w = torch.randn((vocab, width), generator=gen).bfloat16()
+        hidden, head = x.npu().reshape(8, 3, width), w.npu()
+        model.local_base_logits(hidden, head)
+        torch.npu.synchronize()
+        torch.npu.reset_peak_memory_stats()
+        before = torch.npu.memory_allocated()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            logits = model.local_base_logits(hidden, head)
+        assert torch.npu.max_memory_allocated() - before < head.numel() * 4
+        assert logits.dtype == torch.float32
+        assert logits.shape == (8, 3, vocab)
+        for sign in (1, -1):
+            if sign == -1:
+                head.neg_()
+            graph.replay()
+            expected = x.float() @ w[:32].float().T * sign
+            torch.testing.assert_close(
+                logits[:, :, :32].cpu().reshape_as(expected),
+                expected,
+                atol=5e-4,
+                rtol=2e-5,
+            )
+
     def test_dspark_base_logits_use_public_fp32_head_math(self):
         model = object.__new__(DeepseekV41DSparkModel)
         hidden = torch.tensor([[[1.0, -2.0]], [[0.5, 4.0]]], dtype=torch.bfloat16)
@@ -1472,7 +1548,14 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
     # The runner's GPU initialization is outside this CPU checkpoint test.
     runner = Mock(spec=ModelRunner)
     runner.model, runner.mapping, runner.device = adapter, mapping, "cpu"
-    runner.server_args = ServerArgs(model="unused", disaggregation_mode=mode)
+    runner.server_args = ServerArgs(
+        model="unused",
+        disaggregation_mode=mode,
+        sampling_backend="greedy",
+        speculative_algorithm="DSPARK",
+        speculative_num_steps=5,
+        speculative_num_draft_tokens=6,
+    )
     kwargs = dict(
         spec_num_tokens=6,
         spec_num_steps=5,
@@ -1484,22 +1567,20 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
         vocab_size=adapter.model.config.vocab_size,
     )
     drafter = DeepseekV41DSpark(**kwargs)
+    assert needs_pd_draft_probs(runner.server_args, type(drafter)) == (mode != "null")
     # Idle and active ranks must perform the same number of block forwards.
     assert drafter.idle_forward_global_num_tokens(
         [0, 18], [0, 3], global_num_decodes=[0, 3]
     ) == [[0, 15]]
     assert drafter.idle_forward_global_num_tokens(
         [128, 18], [1, 3], global_num_decodes=[0, 3]
-    ) == [[0, 15]]
+    ) == [[5, 15]]
     assert drafter.idle_forward_global_num_tokens(
         [140, 18], [3, 3], global_num_decodes=[2, 3]
-    ) == [[10, 15]]
-    assert (
-        drafter.idle_forward_global_num_tokens(
-            [128, 128], [1, 1], global_num_decodes=[0, 0]
-        )
-        == []
-    )
+    ) == [[15, 15]]
+    assert drafter.idle_forward_global_num_tokens(
+        [128, 0], [1, 0], global_num_decodes=[0, 0]
+    ) == [[5, 0]]
     assert (
         adapter.lm_head.weight.shape[0]
         == adapter.model.markov_projection.weight.shape[0]
@@ -1797,7 +1878,6 @@ def test_packed_grammar_mask_gather_uses_published_verify_rows():
         ("pipeline_parallel_size", 2),
         ("dp_sampling", True),
         ("enable_output_cumulative_probs", True),
-        ("enable_speculative_sampling", True),
         ("speculative_eagle_topk", 2),
         ("synthetic_acceptance_length", 2.5),
         ("synthetic_acceptance_length", 4),
@@ -1832,9 +1912,6 @@ def test_adaptive_v41_launch_contract(field, value):
     sonic_args.grammar_backend = "none"
     sonic_args.mapping = _mapping(0, 1, 1)
     sonic_args.validate_dsv41_adaptive_dspark()
-    sonic_args.enable_speculative_sampling = True
-    with pytest.raises(ValueError):
-        sonic_args.validate_dsv41_adaptive_dspark()
 
 
 def _adaptive_dp_local_cli(sampling_backend: str) -> list[str]:
@@ -1856,7 +1933,6 @@ def _adaptive_dp_local_cli(sampling_backend: str) -> list[str]:
     ]
     if sampling_backend == "flashinfer":
         argv += [
-            "--enable-speculative-sampling",
             "--sampling-stream",
             "per-request",
             "--speculative-rejection-sample-method",
@@ -1993,18 +2069,20 @@ def test_fine_verify_graph_capture_plan_and_keys():
     runner.sampling_backend = None
     runner.max_tokens_per_req = 6
     runner.drafter = drafter
-    plan = runner.capture_plan
+    runner.attn_backend = object.__new__(AttentionBackend)
+    plans = {bs: runner._cuda_graph_capture_plans(bs) for bs in runner.capture_bs}
     for bs in runner.capture_bs:
-        capacities = [
-            runner._split_query_variant(v, bs)[1]
-            for v, ladder in plan.items()
-            if bs in ladder
-        ]
+        capacities = [plan.query_tokens for plan in plans[bs]]
         assert sorted(capacities) == list(drafter.decode_graph_query_capacities(bs))
-    runner.graphs = {(v, bs): object() for v, ladder in plan.items() for bs in ladder}
+    runner.graphs = {
+        plan.graph_key: object() for bs, items in plans.items() for plan in items
+    }
     runner._decode_query_tokens = 152
     key = runner._cuda_graph_key(32)
-    assert runner._split_query_variant(key[0], key[1]) == ("default", 152)
+    assert key == ("default:query152", 32)
+    assert [
+        plan.query_tokens for plan in plans[32] if plan.graph_variant == key[0]
+    ] == [152]
     runner._decode_query_tokens = 192
     assert runner._cuda_graph_key(32) == ("default", 32)
 
@@ -2246,13 +2324,12 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
 
 def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
     for extra in (
-        ["--enable-speculative-sampling"],
+        [],
         [
             "--speculative-config",
-            '{"method": "dspark", "draft_sample_method": "probabilistic", "num_speculative_tokens": 4}',
+            '{"method": "dspark", "num_speculative_tokens": 4}',
         ],
         [
-            "--enable-speculative-sampling",
             "--moe-backend",
             "mega_moe",
             "--enable-dp-local-cuda-graph",
@@ -2278,7 +2355,6 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
                 *extra,
             ]
         )
-        assert args.enable_speculative_sampling is True
         assert args.enable_dsv41_adaptive_dspark is False
         assert args.sampling_backend == "sonic"
         assert args.mapping.attn.dp_size == 16
@@ -2286,6 +2362,140 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
         assert args.enable_dp_local_cuda_graph is (
             "--enable-dp-local-cuda-graph" in extra
         )
+
+
+def _dp_local_sampled_dspark_cli(*extra: str) -> list[str]:
+    """A DEP16 sampled DSpark decode launch with DP-local CUDA graphs."""
+    return [
+        "--model",
+        "x",
+        "--speculative-algorithm",
+        "DSPARK",
+        "--speculative-num-steps",
+        "4",
+        "--speculative-num-draft-tokens",
+        "5",
+        "--data-parallel-size",
+        "16",
+        "--enable-expert-parallel",
+        "--disaggregation-mode",
+        "decode",
+        "--moe-backend",
+        "mega_moe",
+        "--enable-dp-local-cuda-graph",
+        *extra,
+    ]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--speculative-rejection-sample-method", "block"],
+        [
+            "--speculative-rejection-sample-method",
+            "block",
+            "--sampling-stream",
+            "per-request",
+        ],
+    ],
+)
+def test_dp_local_graphs_accept_flashinfer_block_verification(extra):
+    """DP-local graphs admit block verification on the flashinfer sampler."""
+    args = prepare_server_args(
+        _dp_local_sampled_dspark_cli("--sampling-backend", "flashinfer", *extra)
+    )
+    assert args.enable_dp_local_cuda_graph
+    assert args.sampling_backend == "flashinfer"
+    assert args.speculative_rejection_sample_method == "block"
+    assert args.mapping.attn.dp_size == 16
+    assert args.mapping.attn.tp_size == 1
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--synthetic-acceptance-length", "3.51"],
+        [
+            "--speculative-rejection-sample-method",
+            "synthetic",
+            "--synthetic-acceptance-length",
+            "3.51",
+        ],
+        [
+            "--speculative-rejection-sample-method",
+            "synthetic",
+            "--synthetic-acceptance-length",
+            "3.51",
+            "--sampling-stream",
+            "per-request",
+        ],
+    ],
+)
+def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
+    """DP-local graphs admit synthetic verification on flashinfer."""
+    args = prepare_server_args(
+        _dp_local_sampled_dspark_cli("--sampling-backend", "flashinfer", *extra)
+    )
+    assert args.enable_dp_local_cuda_graph
+    assert args.sampling_backend == "flashinfer"
+    assert args.speculative_rejection_sample_method == "synthetic"
+    assert args.synthetic_acceptance_length == 3.51
+    assert args.mapping.attn.dp_size == 16
+    assert args.mapping.attn.tp_size == 1
+
+
+@pytest.mark.parametrize(
+    "extra,error",
+    [
+        # Fixed-width FlashInfer DP-local graphs require block or synthetic.
+        (
+            ["--sampling-backend", "flashinfer"],
+            "flashinfer with block or synthetic verification",
+        ),
+        # The native V4.1 drafter records no proposals for triton.
+        (
+            [
+                "--sampling-backend",
+                "triton",
+                "--speculative-rejection-sample-method",
+                "block",
+            ],
+            "flashinfer with block or synthetic verification",
+        ),
+        # The packed adaptive verifier has the token-wise rule only.
+        (
+            [
+                "--sampling-backend",
+                "flashinfer",
+                "--speculative-rejection-sample-method",
+                "block",
+                "--enable-dsv41-adaptive-dspark",
+                "--sampling-stream",
+                "per-request",
+                "--disable-prefill-graph",
+            ],
+            "standard rejection sampling",
+        ),
+        # Adaptive verification requires real acceptance, not synthetic.
+        (
+            [
+                "--sampling-backend",
+                "flashinfer",
+                "--synthetic-acceptance-length",
+                "3.51",
+                "--enable-dsv41-adaptive-dspark",
+                "--sampling-stream",
+                "per-request",
+                "--disable-prefill-graph",
+            ],
+            "adaptive DSpark requires real acceptance",
+        ),
+    ],
+)
+def test_dp_local_graphs_refuse_other_flashinfer_and_triton_verifiers(extra, error):
+    """DP-local graphs refuse sampled verifiers with no V4.1 DSpark path."""
+    with pytest.raises(ValueError, match=error):
+        prepare_server_args(_dp_local_sampled_dspark_cli(*extra))
 
 
 def test_bind_sampling_backend_contracts_for_sonic():
@@ -2302,13 +2512,13 @@ def test_bind_sampling_backend_contracts_for_sonic():
     states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
     states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
 
-    def _drafter(*, adaptive: bool, attn_tp: int = 1):
+    def _drafter(*, adaptive: bool, attn_tp: int = 1, runtime_states=states):
         drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
         drafter.device = torch.device("cpu")
         drafter.vocab_size = vocab
         drafter.spec_num_tokens = width
         drafter.spec_num_steps = width - 1
-        drafter.runtime_states = states
+        drafter.runtime_states = runtime_states
         drafter.input_buffers = InputBuffers(4, 4 * width, pool, device="cpu")
         drafter.draft_model = SimpleNamespace(
             mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=attn_tp))
@@ -2324,12 +2534,13 @@ def test_bind_sampling_backend_contracts_for_sonic():
             if adaptive
             else None
         )
+        drafter.candidates = None
+        drafter.partials = None
         drafter._sampled_workspace = None
         return drafter
 
     sonic_cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
         enable_packed_verify=False,
@@ -2344,27 +2555,11 @@ def test_bind_sampling_backend_contracts_for_sonic():
     bound.bind_sampling_backend(sonic)
     assert bound._sampled_workspace is not None
 
-    with pytest.raises(ValueError, match="attention TP1"):
-        _drafter(adaptive=False, attn_tp=2).bind_sampling_backend(sonic)
-    with pytest.raises(ValueError, match="fixed-width verification"):
-        _drafter(adaptive=True).bind_sampling_backend(sonic)
-
-    non_spec_sonic = SonicSamplingBackend(
-        SamplingBackendConfig(
-            synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
-            sampling_stream="batch",
-            logprob_order="torch",
-            enable_packed_verify=False,
-            max_bs=4,
-            max_draft_tokens_per_req=width,
-            max_req_pool_size=pool,
-            vocab_size=vocab,
-            device="cpu",
-        )
-    )
-    with pytest.raises(ValueError, match="enable_speculative_sampling"):
-        _drafter(adaptive=False).bind_sampling_backend(non_spec_sonic)
+    with pytest.raises(ValueError, match="adaptive.*attention TP1"):
+        _drafter(adaptive=True, attn_tp=2).bind_sampling_backend(sonic)
+    adaptive = _drafter(adaptive=True)
+    adaptive.bind_sampling_backend(sonic)
+    assert adaptive._sampled_workspace is not None
 
     with patch.object(
         torch.cuda,
@@ -2372,78 +2567,38 @@ def test_bind_sampling_backend_contracts_for_sonic():
         return_value=SimpleNamespace(multi_processor_count=4),
     ):
         triton_backend = TritonSamplingBackend(sonic_cfg)
-    with pytest.raises(ValueError, match="adaptive flashinfer or fixed-width sonic"):
+    with pytest.raises(ValueError, match="flashinfer, flashinfer_full or sonic"):
         _drafter(adaptive=False).bind_sampling_backend(triton_backend)
 
+    unallocated_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
+    with pytest.raises(ValueError, match="requires dense draft_probs"):
+        _drafter(
+            adaptive=False, runtime_states=unallocated_states
+        ).bind_sampling_backend(triton_backend)
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and current_platform().is_nvidia),
-    reason="FlashInferSamplingBackend requires NVIDIA CUDA",
-)
-def test_bind_sampling_backend_rejects_fixed_width_flashinfer():
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
+    local_mass_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
+    local_mass_states.local_draft_mass = lambda rows, tokens: torch.ones_like(
+        tokens, dtype=torch.float32
     )
-
-    vocab, pool, width = 512, 6, 5
-    device = torch.device("cuda:0")
-    states = RuntimeStates(pool, vocab, vocab, width, device=device)
-    states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
-
-    drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
-    drafter.device = device
-    drafter.vocab_size = vocab
-    drafter.spec_num_tokens = width
-    drafter.spec_num_steps = width - 1
-    drafter.runtime_states = states
-    drafter.input_buffers = InputBuffers(4, 4 * width, pool, device=device)
-    drafter.draft_model = SimpleNamespace(
-        mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=1))
-    )
-    drafter.model = SimpleNamespace(
-        markov_embedding=SimpleNamespace(
-            embedding_dim=8, weight=SimpleNamespace(dtype=torch.bfloat16)
-        )
-    )
-    drafter.adaptive_verify = None
-    drafter._sampled_workspace = None
-
-    flashinfer = FlashInferSamplingBackend(
-        SamplingBackendConfig(
-            synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
-            sampling_stream="per-request",
-            logprob_order="torch",
-            enable_packed_verify=False,
-            max_bs=4,
-            max_draft_tokens_per_req=width,
-            max_req_pool_size=pool,
-            vocab_size=vocab,
-            device=device,
-        )
-    )
-    with pytest.raises(
-        ValueError,
-        match="flashinfer sampled V4.1 DSpark requires adaptive verification",
-    ):
-        drafter.bind_sampling_backend(flashinfer)
+    local_mass_states.init_draft_sample_ids(width)
+    with pytest.raises(ValueError, match="local_draft_mass"):
+        _drafter(
+            adaptive=False, runtime_states=local_mass_states
+        ).bind_sampling_backend(sonic)
 
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and current_platform().is_nvidia),
-    reason="sonic sampled DSpark requires NVIDIA CUDA",
-)
-@torch.inference_mode()
-def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatch):
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
-    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+def _sampled_v41_draft_model(monkeypatch, rejection_method: str, *, adaptive: bool):
+    """A small native V4.1 DSpark draft model with random Markov weights.
 
+    Args:
+        monkeypatch: Pytest fixture scoping the server-args overrides.
+        rejection_method: The server's speculative rejection method.
+        adaptive: Whether the verifier packs variable-length queries.
+
+    Returns:
+        ``(config, adapter)``: the draft text config and the loaded model.
+    """
+    torch.manual_seed(19)
     config = _draft_config()
     config.vocab_size = 1024
     config.hidden_size = 256
@@ -2453,7 +2608,13 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
     config.q_lora_rank = 128
     config.num_attention_heads = config.o_groups = 2
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
+    monkeypatch.setitem(
+        global_server_args_dict, "enable_dsv41_adaptive_dspark", adaptive
+    )
+    monkeypatch.setitem(global_server_args_dict, "dsv41_dspark_min_batch_size", 1)
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", rejection_method
+    )
     with torch.device("cuda:0"):
         adapter = DeepseekV41ForCausalLMDSpark(
             SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()
@@ -2476,83 +2637,55 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
         model.markov_projection.weight,
     ):
         weight.copy_(torch.randn_like(weight, dtype=torch.float32).to(weight.dtype))
+    return config, adapter
 
-    width, block, n = 6, 5, 3
-    ib = InputBuffers(n, 1024, 8, device="cuda:0")
-    states = RuntimeStates(
-        8, config.vocab_size, config.vocab_size, width, device="cuda:0"
-    )
-    states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
-    drafter = DeepseekV41DSpark(
-        spec_num_tokens=width,
-        spec_num_steps=block,
-        draft_model_runner=SimpleNamespace(
-            model=adapter,
-            mapping=adapter.mapping,
-            device="cuda:0",
-            server_args=ServerArgs(model="unused", disaggregation_mode="null"),
-        ),
-        attn_backend=None,
-        token_to_kv_pool=None,
-        runtime_states=states,
-        input_buffers=ib,
-        vocab_size=config.vocab_size,
-    )
-    drafter.wire_target(
-        SimpleNamespace(
-            set_dspark_layers_to_capture=Mock(),
-            logits_processor=SimpleNamespace(tp_group=adapter.mapping.attn.tp_group),
-        )
-    )
-    sampler = SonicSamplingBackend(
-        SamplingBackendConfig(
-            synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
-            sampling_stream="batch",
-            logprob_order="torch",
-            enable_packed_verify=False,
-            max_bs=n,
-            max_draft_tokens_per_req=width,
-            max_req_pool_size=8,
-            vocab_size=config.vocab_size,
-            device="cuda:0",
-        )
-    )
-    params = [
-        SamplingParams(temperature=0.8, top_k=-1, top_p=0.9, seed=11),
-        SamplingParams(temperature=0.7, top_k=32, top_p=0.95, seed=22),
-        SamplingParams(temperature=0.0, top_k=-1, top_p=1.0, seed=33),
-    ]
-    for i, sp in enumerate(params):
-        sp.verify(config.vocab_size)
-        sp.resolve_seed(f"sonic-dspark-{i}")
-        sp.normalize(None)
-    sampler.prepare_step(
-        [f"sonic-dspark-{i}" for i in range(n)], [1, 2, 3], params, width
-    )
-    drafter.bind_sampling_backend(sampler)
-    assert drafter.adaptive_verify is None
-    assert drafter._sampled_workspace is not None
 
-    windows = torch.zeros(3, 8, 64, 512, dtype=torch.bfloat16, device="cuda:0")
-    pool = SimpleNamespace(dspark_kv=lambda stage: windows[stage])
-    starts = [300, 40, 380]
-    accepts = [4, 1, 6]
-    hidden = torch.randn(
-        n, width, drafter.hidden_width, dtype=torch.bfloat16, device="cuda:0"
-    )
-    tokens = torch.randint(0, config.vocab_size, (n, width), device="cuda:0").to(
-        torch.int32
-    )
+@dataclass(frozen=True)
+class _DraftRound:
+    """One decode round of sampled V4.1 drafting, replayable in any order.
 
-    def prepare_run(order, *, state_write_slots=None):
+    Attributes:
+        drafter: The drafter under test, bound to its verifier.
+        windows: ``[stages, pages, 64, 512]`` BF16 draft window cache.
+        hidden: ``[rows, width, hidden_width]`` BF16 target hidden captures.
+        tokens: ``[rows, width]`` int32 verified tokens per request.
+        starts: Each request's first verify position.
+        accepts: Each request's accepted length.
+    """
+
+    drafter: DeepseekV41DSpark
+    windows: torch.Tensor
+    hidden: torch.Tensor
+    tokens: torch.Tensor
+    starts: tuple[int, ...]
+    accepts: tuple[int, ...]
+
+    def prepare(self, order: list[int], *, state_write_slots=None) -> tuple:
+        """Stage the round's requests in ``order`` into the drafter buffers.
+
+        Args:
+            order: Request indices in batch order; request ``i`` owns slot
+                ``i + 1``.
+            state_write_slots: Optional destination slot per row; None writes
+                each request's own slot.
+
+        Returns:
+            ``drafter.run``'s ``(base_ctx, logits_output, output_tokens,
+            accept_lengths)`` arguments.
+        """
+        rows, width = self.tokens.shape
         positions = torch.cat(
-            [torch.arange(starts[i], starts[i] + width, device="cuda:0") for i in order]
+            [
+                torch.arange(self.starts[i], self.starts[i] + width, device="cuda:0")
+                for i in order
+            ]
         )
         meta = SimpleNamespace(
             positions=positions,
             swa_write_slots=_paged_slots(positions, 64),
-            request_indices=torch.arange(n, device="cuda:0").repeat_interleave(width),
+            request_indices=torch.arange(rows, device="cuda:0").repeat_interleave(
+                width
+            ),
         )
         backend = SimpleNamespace(
             query_metadata=lambda mode: meta,
@@ -2562,53 +2695,233 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
                 None,
             ),
         )
-        ctx = _ctx(None, n * width, ForwardMode.DECODE)
-        ctx.bs, ctx.num_extends = n, 0
-        ctx.output_layout = ForwardOutputLayout(0, 0, n, width)
-        ctx.attn_backend, ctx.token_to_kv_pool = backend, pool
+        ctx = _ctx(None, rows * width, ForwardMode.DECODE)
+        ctx.bs, ctx.num_extends = rows, 0
+        ctx.output_layout = ForwardOutputLayout(0, 0, rows, width)
+        ctx.attn_backend = backend
+        ctx.token_to_kv_pool = SimpleNamespace(
+            dspark_kv=lambda stage: self.windows[stage]
+        )
         slots = torch.tensor([i + 1 for i in order], device="cuda:0")
         write_slots = (
             slots
             if state_write_slots is None
             else torch.tensor(state_write_slots, device="cuda:0")
         )
-        ib.req_pool_indices_buf[:n].copy_(slots)
-        ib.state_write_req_pool_indices_buf[:n].copy_(write_slots)
+        buffers = self.drafter.input_buffers
+        buffers.req_pool_indices_buf[:rows].copy_(slots)
+        buffers.state_write_req_pool_indices_buf[:rows].copy_(write_slots)
         return (
             ctx,
             SimpleNamespace(
-                hidden_states=hidden[order].reshape(-1, drafter.hidden_width)
+                hidden_states=self.hidden[order].reshape(-1, self.hidden.shape[-1])
             ),
-            tokens[order].reshape(-1),
+            self.tokens[order].reshape(-1),
             torch.tensor(
-                [accepts[i] for i in order], device="cuda:0", dtype=torch.int32
+                [self.accepts[i] for i in order], device="cuda:0", dtype=torch.int32
             ),
         )
 
-    def run_prepared(prepared):
-        ctx, logits_out, out_tokens, accept_lens = prepared
-        windows.zero_()
-        return drafter.run(
+    def run_prepared(self, prepared: tuple) -> torch.Tensor:
+        """Draft from staged inputs over a cleared window cache.
+
+        Returns:
+            The drafter's ``[rows, width]`` int32 next-round tokens.
+        """
+        ctx, logits_output, output_tokens, accept_lengths = prepared
+        self.windows.zero_()
+        return self.drafter.run(
             base_ctx=ctx,
-            logits_output=logits_out,
-            output_tokens=out_tokens,
-            accept_lengths=accept_lens,
+            logits_output=logits_output,
+            output_tokens=output_tokens,
+            accept_lengths=accept_lengths,
         )
 
-    def run(order, *, state_write_slots=None):
-        return run_prepared(prepare_run(order, state_write_slots=state_write_slots))
+    def run(self, order: list[int], *, state_write_slots=None) -> torch.Tensor:
+        """Stage and draft the round's requests in ``order``.
 
-    forward = run([0, 1, 2]).clone()
+        Returns:
+            The drafter's ``[rows, width]`` int32 next-round tokens.
+        """
+        return self.run_prepared(
+            self.prepare(order, state_write_slots=state_write_slots)
+        )
+
+
+def _sampled_draft_round(
+    monkeypatch,
+    sampling_backend: str,
+    rejection_method: str,
+    synthetic_acceptance_length: float | None,
+    *,
+    adaptive: bool,
+) -> tuple[_DraftRound, SamplingBackend]:
+    config, adapter = _sampled_v41_draft_model(
+        monkeypatch, rejection_method, adaptive=adaptive
+    )
+    drafter, sampler = _make_forward_drafter(
+        adapter,
+        sampling_backend,
+        synthetic_acceptance_length=synthetic_acceptance_length,
+    )
+    rows, width = drafter.next_tokens_buf.shape
+    return (
+        _DraftRound(
+            drafter=drafter,
+            windows=torch.zeros(3, 8, 64, 512, dtype=torch.bfloat16, device="cuda:0"),
+            hidden=torch.randn(
+                rows, width, drafter.hidden_width, dtype=torch.bfloat16, device="cuda:0"
+            ),
+            tokens=torch.randint(
+                0, config.vocab_size, (rows, width), device="cuda:0"
+            ).to(torch.int32),
+            starts=(300, 40, 380),
+            accepts=(4, 1, 6),
+        ),
+        sampler,
+    )
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="sampled V4.1 DSpark verifiers require NVIDIA CUDA",
+)
+@torch.inference_mode()
+def test_prefill_first_block_survives_pd(monkeypatch):
+    from test.runtime.test_deepseek_v41_cache import _extend, _tables, _verify_backend
+    from test.runtime.test_deepseek_v41_inputs import _op, _state
+
+    from tokenspeed.runtime.engine.result_buffers import (
+        completed_result,
+        unpack_draft_probs,
+    )
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.execution.types import ModelExecutionResult
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+
+    draft, verifier = _sampled_draft_round(
+        monkeypatch, "flashinfer", "block", None, adaptive=False
+    )
+    drafter, buffers = draft.drafter, draft.drafter.input_buffers
+    source = drafter.runtime_states
+    vocab, width = source.vocab_size, drafter.spec_num_tokens
+    device = draft.tokens.device
+    prefill_sampler = _make_forward_sampler(
+        "flashinfer",
+        width=1,
+        vocab=vocab,
+        synthetic_acceptance_length=None,
+    )
+    drafter.bind_sampling_backend(prefill_sampler)
+    backend = _verify_backend("cuda:0", 2, width)
+    tables = _tables("cuda:0")
+    ctx = _ctx(backend, 137, ForwardMode.EXTEND)
+    ctx.bs = ctx.num_extends = 2
+    ctx.output_layout = ForwardOutputLayout(2, 1, 0, width)
+    ctx.token_to_kv_pool = SimpleNamespace(dspark_kv=lambda stage: draft.windows[stage])
+    slots = torch.tensor([1, 2], device=device)
+    buffers.req_pool_indices_buf[:2].copy_(slots)
+    buffers.state_write_req_pool_indices_buf[:2].copy_(slots)
+    # The first prompt completes after a prefix hit. Only its last 128 rows
+    # enter the draft window. The second prompt has no sampled token yet.
+    _extend(backend, tables, [130, 7], [64, 0], [0, 0], [194, 25])
+    view = backend.decoder_view()
+    hidden = torch.randn(
+        view.metadata.positions.numel(),
+        drafter.hidden_width,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    source.draft_probs[2].fill_(-7)
+    drafter.next_tokens_buf[1].fill_(-1)
+    tokens = drafter.run(
+        ctx,
+        LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden),
+        torch.tensor([17], dtype=torch.int32, device=device),
+        torch.tensor([1, 0], dtype=torch.int32, device=device),
+    )
+    assert tokens[0, 0] == 17
+    assert (tokens[1] == -1).all()
+    assert (source.draft_probs[2] == -7).all()
+    assert (source.draft_sample_ids[2] == -1).all()
+    source.publish_draft_window(
+        slots[:1], tokens[:1], proposed=drafter.proposes_on_prefill
+    )
+    q = source.bootstrap_draft_probs(slots[:1])
+    torch.testing.assert_close(q.sum(-1), torch.ones(1, width - 1, device=device))
+    exported = completed_result(
+        ModelExecutionResult(
+            output_tokens=tokens[:1, 0].cpu(),
+            output_lengths=torch.ones(1, dtype=torch.int32),
+            next_input_ids=tokens[:1].cpu(),
+            bootstrap_draft_probs=([0], q.cpu()),
+        ),
+        serving_compiles=None,
+        grammar_terminated_at=None,
+    )
+
+    dest = RuntimeStates(8, vocab, vocab, width, device=device)
+    dest.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+    dest.valid_cache_lengths[1] = 194
+    dest.write_remote_spec_candidate_ids(
+        1, exported[4][0], unpack_draft_probs(exported[10][0])
+    )
+    op = _op({"a": _state([1] * 194, [17])}, ["a"], [1], [width], [], [], [17])
+    invalid = buffers.load_round_inputs(op, dest, width, [17], ngram_inputs=None)
+    assert not invalid.any()
+    assert not buffers.force_single_token_verify_buf[0]
+    candidates = buffers.input_ids_buf[:width].view(1, width)
+    assert torch.equal(candidates, tokens[:1])
+    _check_markov_verification(verifier, dest, slots[:1], candidates, adaptive=False)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="sampled V4.1 DSpark verifiers require NVIDIA CUDA",
+)
+@pytest.mark.parametrize(
+    "sampling_backend,rejection_method,synthetic_acceptance_length,adaptive",
+    [
+        ("sonic", "standard", None, False),
+        ("sonic", "standard", None, True),
+        ("flashinfer", "standard", None, False),
+        ("flashinfer", "block", None, False),
+        ("flashinfer", "synthetic", 3.51, False),
+    ],
+)
+@torch.inference_mode()
+def test_dspark_markov_draws_and_verification_replay(
+    monkeypatch,
+    sampling_backend,
+    rejection_method,
+    synthetic_acceptance_length,
+    adaptive,
+):
+    """Check the Markov draws, their write slots and standard verification on replay."""
+    draft_round, sampler = _sampled_draft_round(
+        monkeypatch,
+        sampling_backend,
+        rejection_method,
+        synthetic_acceptance_length,
+        adaptive=adaptive,
+    )
+    drafter = draft_round.drafter
+    assert (drafter.adaptive_verify is not None) == adaptive
+    assert drafter._sampled_workspace is not None
+    states = drafter.runtime_states
+    rows, block = 3, drafter.block_size
+
+    forward = draft_round.run([0, 1, 2]).clone()
     proposal_laws = states.draft_probs[1:4, :block].clone()
     torch.testing.assert_close(
-        proposal_laws.sum(-1), torch.ones(n, block, device="cuda:0")
+        proposal_laws.sum(-1), torch.ones(rows, block, device="cuda:0")
     )
     assert (proposal_laws.gather(-1, forward[:, 1:, None].long()) > 0).all()
 
-    capture_inputs = prepare_run([0, 1, 2])
+    capture_inputs = draft_round.prepare([0, 1, 2])
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = run_prepared(capture_inputs)
+        captured = draft_round.run_prepared(capture_inputs)
     states.draft_probs[1:4, :block].zero_()
     graph.replay()
     torch.testing.assert_close(captured, forward, rtol=0, atol=0)
@@ -2617,15 +2930,65 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
     )
     graph.reset()
 
-    rotated = run([2, 0, 1])
+    slots = torch.tensor([1, 2, 3], device="cuda")
+    assert not states.invalid_draft_rows(slots, forward[:, 1:]).any()
+    if rejection_method == "standard":
+        _check_markov_verification(sampler, states, slots, forward, adaptive=adaptive)
+
+    rotated = draft_round.run([2, 0, 1])
     torch.testing.assert_close(rotated, forward[[2, 0, 1]], rtol=0, atol=0)
     states.draft_probs[1].fill_(-17)
-    masked = run([0, 1, 2], state_write_slots=[0, 2, 3])
+    masked = draft_round.run([0, 1, 2], state_write_slots=[0, 2, 3])
     torch.testing.assert_close(masked, forward, rtol=0, atol=0)
     assert (states.draft_probs[1] == -17).all()
     torch.testing.assert_close(
         states.draft_probs[0, :block], proposal_laws[0], rtol=0, atol=0
     )
+
+
+def _check_markov_verification(sampler, states, slots, forward, *, adaptive: bool):
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
+    n, width = forward.shape
+    info = SamplingBatchInfo(
+        req_pool_indices=slots,
+        valid_cache_lengths=states.valid_cache_lengths,
+        draft_probs=states.draft_probs,
+        vocab_size=states.vocab_size,
+        device="cuda",
+    )
+    # One-hot target rows put all mass on the actual Markov draws. Only
+    # computed rows can be accepted, including the terminal bonus row.
+    counts = [4, 1, width] if adaptive else [width] * n
+    boundaries = (
+        torch.tensor([0, 4, 5, 5 + width], device="cuda", dtype=torch.int64)
+        if adaptive
+        else None
+    )
+    expected = torch.cat([forward[:, 1:], torch.zeros_like(forward[:, :1])], dim=1)
+    ids = torch.cat([row[:count] for row, count in zip(expected, counts, strict=True)])
+    logits = torch.full((ids.numel(), states.vocab_size), -100.0, device="cuda")
+    logits.scatter_(1, ids.long()[:, None], 100.0)
+
+    def verify():
+        return sampler.verify(
+            LogitsProcessorOutput(next_token_logits=logits.clone()),
+            info,
+            forward,
+            tree=None,
+            query_start_loc=boundaries,
+        )
+
+    verify()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        emitted, lengths = verify()
+    graph.replay()
+    assert lengths.tolist() == counts
+    for row, count in enumerate(counts):
+        assert torch.equal(emitted.view(n, width)[row, :count], expected[row, :count])
+    graph.reset()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
@@ -2757,24 +3120,8 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     assert not drafter._verify_budget_buffers
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
-    """Warms every anchor and window-row variant launched by DSpark run().
-
-    A prefill-only role skips the decode warmup that reaches run(), so
-    warmup_extend must compile both anchor layouts and the context-KV write
-    at the runtime dtypes.
-    """
-    import importlib.util
-
-    from tokenspeed_kernel.ops.attention.dsv41.triton import (
-        _dspark_anchors_kernel,
-        _dspark_rows_kernel,
-    )
-    from tokenspeed_kernel.ops.tuning import kernel_warmup
-
-    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-
+def _load_kernel_test_utils():
+    """Load shared kernel compile-monitor helpers from tokenspeed-kernel."""
     helper_path = (
         Path(__file__).resolve().parents[2] / "tokenspeed-kernel" / "test" / "utils.py"
     )
@@ -2783,6 +3130,160 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     )
     helper = importlib.util.module_from_spec(helper_spec)
     helper_spec.loader.exec_module(helper)
+    return helper
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@torch.inference_mode()
+def test_dp_local_device_budget_warmup_avoids_finish_round_compile(monkeypatch):
+    """Verify capture_round_graphs warms select_verify_budget for serving."""
+    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+        _select_verify_budget_kernel,
+    )
+
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    helper = _load_kernel_test_utils()
+    vocab, pool_rows, width, steps, max_bs = 64, 64, 6, 5, 64
+    mapping = _mapping(0, 1, 1)
+    draft_model = SimpleNamespace(
+        mapping=mapping,
+        model=SimpleNamespace(
+            block_size=steps,
+            target_layer_ids=(0,),
+            hidden_size=128,
+            markov_projection=SimpleNamespace(num_embeddings_per_partition=vocab),
+            embed_tokens=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
+        ),
+    )
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(global_server_args_dict, "dsv41_dspark_min_batch_size", 2)
+    states = RuntimeStates(
+        req_pool_size=pool_rows,
+        input_vocab_size=vocab,
+        vocab_size=vocab,
+        output_length=width,
+        device="cuda",
+    )
+    ib = InputBuffers(
+        max_bs=max_bs,
+        max_num_tokens=max_bs * width,
+        state_write_padding_pool_index=pool_rows,
+        device="cuda",
+    )
+    assert ib.req_pool_indices_buf.dtype == torch.int64
+    assert ib.seq_lens_buf.dtype == torch.int32
+    drafter = DeepseekV41DSpark(
+        spec_num_tokens=width,
+        spec_num_steps=steps,
+        draft_model_runner=SimpleNamespace(model=draft_model, device="cuda"),
+        attn_backend=None,
+        token_to_kv_pool=None,
+        runtime_states=states,
+        input_buffers=ib,
+        vocab_size=vocab,
+    )
+    drafter.dp_local_graph = True
+    drafter._verify_cache_initialized = True
+    cached_caps = drafter.decode_graph_query_capacities(4)[:-1]
+    drafter._cached_verify_profiles = (
+        VerifyCalibration(
+            4,
+            1,
+            8192,
+            width,
+            100.0,
+            tuple((cap, 1.0 if cap == 12 else 99.0) for cap in cached_caps),
+            8,
+        ),
+    )
+    stream = torch.cuda.Stream()
+    pool = torch.cuda.graph_pool_handle()
+
+    def warm() -> None:
+        """Warm cached-table and cold-table capture_round_graphs buckets."""
+        for graph_bs in (4, 32, 48, 64):
+            drafter.capture_round_graphs(graph_bs, stream=stream, pool=pool)
+        assert drafter._verify_budget_buffers[4].device_cal is not None
+        assert drafter._verify_budget_buffers[32].device_cal is None
+        drafter.install_verify_calibration(
+            (
+                *drafter.adaptive_verify.costs.profiles("default"),
+                VerifyCalibration(32, 1, 8192, width, 100.0, ((64, 1.0),), 8),
+                VerifyCalibration(48, 1, 8192, width, 100.0, ((96, 1.0),), 8),
+                VerifyCalibration(64, 1, 8192, width, 100.0, ((128, 1.0),), 8),
+            ),
+            policy_ms=0.0,
+        )
+
+    def run_serving_step(case: tuple[int, int, int]) -> None:
+        """Run finish_round with real InputBuffers dtypes and check budget."""
+        graph_bs, bs, expected_cap = case
+        ids = list(range(1, bs + 1))
+        slots = list(range(bs))
+        ib.req_pool_indices_buf[:bs].copy_(
+            torch.tensor(slots, dtype=ib.req_pool_indices_buf.dtype, device="cuda")
+        )
+        ib.seq_lens_buf[:bs].fill_(128)
+        drafter.prepare_request_state(ids, slots, num_extends=0)
+        drafter.confidence_scores[:bs].fill_(0.0)
+        ctx = ForwardContext(
+            attn_backend=None,
+            token_to_kv_pool=None,
+            bs=bs,
+            num_extends=0,
+            input_num_tokens=bs * width,
+            forward_mode=ForwardMode.DECODE,
+            output_layout=ForwardOutputLayout(0, 0, bs, width),
+        )
+        drafter.finish_round(ctx, graph_bs=graph_bs)
+        torch.cuda.synchronize()
+        drafter.prepare_request_state(ids, slots, num_extends=0)
+        assert (
+            drafter.prepare_decode_graph_token_layout(
+                ctx, actual_bs=bs, padded_bs=graph_bs
+            )
+            == expected_cap
+        )
+
+    sweep = (
+        (4, 2, 12),
+        (4, 3, 12),
+        (4, 4, 12),
+        (32, 16, 64),
+        (32, 17, 64),
+        (32, 32, 64),
+        (48, 32, 96),
+        (48, 48, 96),
+        (64, 16, 128),
+        (64, 33, 128),
+        (64, 64, 128),
+    )
+    try:
+        helper.assert_warmup_covers(
+            (_select_verify_budget_kernel,), warm, run_serving_step, sweep
+        )
+    finally:
+        drafter.release_round_graphs()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
+    """Warms every anchor and window-row variant launched by DSpark run().
+
+    A prefill-only role skips the decode warmup that reaches run(), so
+    warmup_extend must compile both anchor layouts and the context-KV write
+    at the runtime dtypes.
+    """
+    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+        _dspark_anchors_kernel,
+        _dspark_rows_kernel,
+    )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    helper = _load_kernel_test_utils()
 
     config = _draft_config()
     config.hidden_size = 256
@@ -2812,17 +3313,28 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
 
     # As in serving: the windows live in the target's pool, and the drafter
     # owns neither a draft pool nor a draft attention backend.
+    states = RuntimeStates(4, 128, 128, 6, device=device)
+    states.init_draft_probs(spec_num_tokens=6, reject_threshold=2.0)
     drafter = DeepseekV41DSpark(
         spec_num_tokens=6,
         spec_num_steps=5,
         draft_model_runner=SimpleNamespace(
-            model=adapter, mapping=adapter.mapping, device=device
+            model=adapter,
+            mapping=adapter.mapping,
+            device=device,
+            server_args=ServerArgs(model="unused", disaggregation_mode="prefill"),
         ),
         attn_backend=None,
         token_to_kv_pool=None,
-        runtime_states=RuntimeStates(4, 128, 128, 6, device=device),
+        runtime_states=states,
         input_buffers=InputBuffers(2, 1024, 4, device=device),
         vocab_size=128,
+    )
+    drafter.wire_target(adapter)
+    drafter.bind_sampling_backend(
+        _make_forward_sampler(
+            "greedy", width=1, vocab=128, synthetic_acceptance_length=None
+        )
     )
     torch.cuda.synchronize()
     _dspark_anchors_kernel.device_caches.clear()

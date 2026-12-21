@@ -1050,9 +1050,12 @@ _bf16_splitk = None
 if platform.is_nvidia and platform.arch_version == ArchVersion(10, 7):
     try:
         from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as _bf16_splitk
-    except ImportError:
+    except ImportError as error:
         # Older optional FlashInfer builds keep the existing registered GEMM.
-        pass
+        logger.warning(
+            f"FlashInfer's BF16 split-K GEMM is unavailable ({error}); small-N "
+            "BF16 GEMMs keep the registered one"
+        )
 
 
 def prefer_bf16_small_n_splitk(m: int, n: int, k: int, *, enable_pdl: bool) -> bool:

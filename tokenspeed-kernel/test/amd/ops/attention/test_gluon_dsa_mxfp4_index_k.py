@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack, cache_unpack
 from tokenspeed_kernel.ops.kvcache.triton import index_k_layernorm_fp8_scatter
@@ -155,24 +156,26 @@ def test_decode_scores(captured_logits, heads, q_len):
     ).to(torch.int32)
     q, q_scales, values = _mxfp4_query(4 * q_len, heads)
     weights = torch.rand(4 * q_len, heads, device="cuda")
-    common = dict(
+    geometry = dict(
         page_size=_PAGE,
         topk=2048,
-        softmax_scale=_SCALE,
         batch_invariant=False,
         q_len_per_req=q_len,
-        index_k_cache=plane,
-        q_scales=q_scales,
         slot_order="selection",
+        logits_dtype=torch.float32,
+    )
+    plan = make_dsa_decode_plan(
+        q, weights, seq_lens, plane, index_k_format="mxfp4", **geometry
     )
     dsa_ops.dsa_decode_topk(
         q,
         weights,
         seq_lens,
         table,
-        index_k_format="mxfp4",
-        **common,
-        logits_dtype=torch.float32,
+        plan=plan,
+        softmax_scale=_SCALE,
+        index_k_cache=plane,
+        q_scales=q_scales,
     )
     (logits,) = captured_logits
     offsets = torch.arange(_PAGE, device="cuda")
@@ -184,9 +187,7 @@ def test_decode_scores(captured_logits, heads, q_len):
         _assert_scores(logits[row, :visible], want[0])
     # The same bytes read as fp8_scaled select no scorer.
     with pytest.raises(NoKernelFoundError):
-        dsa_ops.dsa_decode_topk(
-            q, weights, seq_lens, table, **common, logits_dtype=torch.float32
-        )
+        make_dsa_decode_plan(q, weights, seq_lens, plane, **geometry)
 
 
 def _check_prefill_scores(captured_logits, heads, **launch) -> None:
@@ -252,13 +253,15 @@ def test_prefill_warmup_covers_every_tile():
     weights = torch.rand(1024, 32, device="cuda")
 
     def score(shape, warm_variants=False):
-        tokens, rows = shape
+        tokens, rows, row_relative = shape
         ends = torch.randint(1, rows + 1, (tokens,), device="cuda", dtype=torch.int32)
+        # Row-relative: every row at most half the workspace, given host lengths.
+        starts = ends - ends // 2 if row_relative else ends // 3
         sparse_mla.launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
             q[:tokens],
             weights[:tokens],
             torch.randperm(width, device="cuda")[:rows],
-            (ends // 3).to(torch.int32),
+            starts.to(torch.int32),
             ends,
             topk=2048,
             softmax_scale=_SCALE,
@@ -268,15 +271,101 @@ def test_prefill_warmup_covers_every_tile():
             index_k_format="mxfp4",
             warm_variants=warm_variants,
             slot_order="selection",
+            candidate_lens_cpu=(ends - starts).cpu().long() if row_relative else None,
         )
 
-    # Each tile in turn: the widest, the narrower chunk, the 8-row tile.
+    # Each tile in turn: the widest, the narrower chunk, the 8-row tile; then
+    # the row-relative scorer at two of them.
     assert_warmup_covers(
         (sparse_mla.gluon_dsa_prefill_topk_fp8_rows_gfx950,),
-        lambda: score((64, 4608), warm_variants=True),
+        lambda: score((64, 4608, False), warm_variants=True),
         score,
-        ((1024, width), (1024, width // 2), (64, 4608)),
+        (
+            (1024, width, False),
+            (1024, width // 2, False),
+            (64, 4608, False),
+            (1024, width, True),
+            (64, 4608, True),
+        ),
     )
+
+
+@pytest.mark.parametrize("slot_order", ["selection", "sorted"])
+@pytest.mark.parametrize("budget_rows", [None, 40])
+def test_prefill_row_relative_logits_select_alike(
+    captured_logits, monkeypatch, slot_order, budget_rows
+):
+    """Rows of three sequences, each over its own history in one workspace,
+    given host row lengths: logits as wide as the longest row hold each row's
+    workspace-wide scores from its first row on and select the same scores,
+    with sequences meeting inside a program's rows and, under a logits
+    budget, over fewer launches than the workspace-wide logits."""
+    # One tile at both widths, so the scores agree bit for bit.
+    tiles = sparse_mla._MXFP4_PREFILL_TILES
+    monkeypatch.setattr(sparse_mla, "_MXFP4_PREFILL_TILES", {32: tiles[32][:1]})
+    torch.manual_seed(6)
+    histories, extends = (3000, 1100, 2500), (37, 51, 24)
+    columns = sum(histories)
+    pages = -(-columns // _PAGE) + 4
+    plane, _ = _mxfp4_plane(
+        torch.randn(pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    workspace = torch.randperm(pages * _PAGE, device="cuda")[:columns]
+    starts, ends, first = [], [], 0
+    for history, extend in zip(histories, extends):
+        starts += [first] * extend
+        ends += range(first + history - extend + 1, first + history + 1)
+        first += history
+    starts = torch.tensor(starts, device="cuda", dtype=torch.int32)
+    ends = torch.tensor(ends, device="cuda", dtype=torch.int32)
+    q, q_scales, _ = _mxfp4_query(starts.numel(), 32)
+    weights = torch.rand(starts.numel(), 32, device="cuda")
+
+    def select(lens_cpu):
+        captured_logits.clear()
+        out, lens = sparse_mla.launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
+            q,
+            weights,
+            workspace,
+            starts,
+            ends,
+            topk=2048,
+            softmax_scale=_SCALE,
+            index_k_cache=plane,
+            page_size=_PAGE,
+            q_scales=q_scales,
+            max_logits_bytes=budget_rows and budget_rows * columns * 4,
+            index_k_format="mxfp4",
+            slot_order=slot_order,
+            candidate_lens_cpu=lens_cpu,
+        )
+        return out, lens, list(captured_logits)
+
+    wide_out, wide_lens, wide = select(None)
+    out, lens, narrow = select((ends - starts).cpu().long())
+    if budget_rows:
+        assert 1 < len(narrow) < len(wide)
+    wide, narrow = torch.cat(wide), torch.cat(narrow)
+    assert narrow.shape[1] == max(histories)
+    offsets = torch.arange(narrow.shape[1], device="cuda")[None]
+    live = offsets < (ends - starts)[:, None]
+    from_start = wide.gather(1, (starts[:, None] + offsets).clamp(max=columns - 1))
+    assert torch.equal(narrow[live], from_start[live])
+
+    selected = out >= 0
+    assert torch.equal(lens, wide_lens)
+    assert torch.equal(selected.sum(1).to(torch.int32), lens)
+    assert bool((out < (ends - starts)[:, None])[selected].all())
+    assert (out[~selected] == -1).all()
+
+    def selected_scores(ids):
+        scores = wide.gather(1, starts[:, None] + ids.clamp(min=0).long())
+        return torch.where(ids >= 0, scores, -float("inf")).sort(dim=1).values
+
+    assert torch.equal(selected_scores(out), selected_scores(wide_out))
+    if slot_order == "sorted":
+        last = torch.where(selected, out, torch.iinfo(torch.int32).max)
+        assert torch.equal(last, last.sort(dim=1).values)
 
 
 @pytest.mark.parametrize("rows,requests", [(8, None), (512, 2)])

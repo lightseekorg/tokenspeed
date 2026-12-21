@@ -80,32 +80,33 @@ def source_digest(workspace: Path) -> str:
     return digest.hexdigest()
 
 
-def environment_digest(requirements: list[str]) -> str:
+def environment_digest(workspace: Path, requirements: list[str]) -> str:
     """Compute the build-environment portion of the engine wheel cache key.
 
     The digest covers platform, Python, resolved build-requirement versions,
     toolchain, and build-variable state, so a CI image or toolchain update
     invalidates published wheels.
     """
+    engine_dir = workspace / "tokenspeed-engine"
 
-    def output(command: list[str]) -> str:
-        return subprocess.check_output(command, text=True).strip()
+    def output(command: list[str], cwd: Path | None) -> str:
+        return subprocess.check_output(command, cwd=cwd, text=True).strip()
 
     # Native wheels link the system's libpython, OpenSSL and C++ runtime. The
     # installed native package versions distinguish CI image updates as well
     # as architectures. These CI images are Debian/Ubuntu based.
     tools = [
-        [*shlex.split(os.environ.get("RUSTC", "rustc")), "-vV"],
-        [*shlex.split(os.environ.get("CC", "cc")), "--version"],
-        [*shlex.split(os.environ.get("CXX", "c++")), "--version"],
-        ["dpkg-query", "-W", "-f=${Package}=${Version}\n"],
+        ([*shlex.split(os.environ.get("RUSTC", "rustc")), "-vV"], engine_dir),
+        ([*shlex.split(os.environ.get("CC", "cc")), "--version"], None),
+        ([*shlex.split(os.environ.get("CXX", "c++")), "--version"], None),
+        (["dpkg-query", "-W", "-f=${Package}=${Version}\n"], None),
     ]
     packages = [re.split(r"[<>=!~\[;\s]", req, maxsplit=1)[0] for req in requirements]
     environment = {
         "platform": [platform.system(), platform.machine(), platform.libc_ver()],
         "python": [sys.version, sys.base_prefix, sysconfig.get_config_vars()],
         "packages": {name: importlib.metadata.version(name) for name in packages},
-        "tools": [output(command) for command in tools],
+        "tools": [output(command, cwd) for command, cwd in tools],
         "env": {
             key: value
             for key, value in os.environ.items()
@@ -216,7 +217,7 @@ def install_build_requirements(workspace: Path, requirements: list[str]) -> None
 
 
 def cache_key(workspace: Path, requirements: list[str]) -> str:
-    return f"{environment_digest(requirements)}-{source_digest(workspace)}"
+    return f"{environment_digest(workspace, requirements)}-{source_digest(workspace)}"
 
 
 def install_engine(workspace: Path, requirements: list[str]) -> None:
@@ -281,7 +282,7 @@ def main() -> None:
     if args.build_requirements:
         print("\n".join(requirements))
     elif args.environment_key:
-        print(environment_digest(requirements))
+        print(environment_digest(args.workspace, requirements))
     else:
         install_engine(args.workspace.resolve(), requirements)
 

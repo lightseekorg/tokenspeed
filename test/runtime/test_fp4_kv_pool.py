@@ -224,6 +224,7 @@ def test_prologue_norm_and_rope_keep_the_logical_head_dim(inline_scales):
         weight_offset=1.0,
         eps=1e-6,
         round_before_rope=False,
+        batch_invariant=False,
     )
     rotary = Rotary(
         cos_sin_cache=cos_sin, positions=positions, style=RopeStyle.NEOX, mrope=None

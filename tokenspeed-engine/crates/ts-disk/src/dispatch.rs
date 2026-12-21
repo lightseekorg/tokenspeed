@@ -22,23 +22,23 @@
 //! issued, and the pacing of writes.
 //!
 //! One lock covers it all. A chunk is one request to the kernel; a job
-//! reports once its last chunk retired. Reads are issued ahead of writes;
-//! writes first wait in a backlog until the byte budget lets them through,
-//! then take at most `write_depth` of the `depth` requests in flight.
+//! reports once its last chunk retired. Writes first pass the byte-rate
+//! pacer. While reads are active, dispatch favors reads 16:1 by bytes and
+//! admits at most one 1 MiB write slice to the kernel at a time.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
     panic::{self, AssertUnwindSafe},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{fence, AtomicBool, AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 use parking_lot::{Condvar, Mutex};
 
-use crate::executor::{Direction, IoError, JobReport, Pressure, RowOutcome, Stats};
+use crate::executor::{Direction, Io, IoError, JobReport, Pressure, RowOutcome, Stats};
 
 /// What a job runs once it ended: its report.
 pub(crate) type Done = Box<dyn FnOnce(JobReport) + Send>;
@@ -134,10 +134,45 @@ pub(crate) struct Chunk {
 struct RowProgress {
     remaining: usize,
     failed: bool,
+    /// Single-row retry spawned from a failed coalesced read; preserved across
+    /// sibling row faults (unless cancelled/closing) so healthy rows finish.
+    fault_isolation: bool,
 }
 
 /// Device-fault jobs in one direction without an intervening success.
 const DEVICE_FAULT_LIMIT: u8 = 4;
+
+/// Next work item selected for `io_uring`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingWork {
+    /// Issue directly to the kernel SQ (reads, direct writes, or inline fallback).
+    Issue {
+        chunk: Chunk,
+        done: usize,
+        retries: u8,
+        credit_epoch: Option<u64>,
+    },
+    /// Copy caller write payload into a bounce slot first; kernel SQ admission
+    /// and `issued_at` are deferred until `admit_prepared_write`.
+    PrepareBounceWrite {
+        chunk: Chunk,
+        done: usize,
+        retries: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedWrite {
+    chunk: Chunk,
+    done: usize,
+    retries: u8,
+}
+
+impl QueuedWrite {
+    fn remaining(&self) -> usize {
+        self.chunk.len - self.done
+    }
+}
 
 struct JobEntry {
     direction: Direction,
@@ -146,23 +181,76 @@ struct JobEntry {
     /// When its first chunk went to the kernel.
     issued_at: Option<Instant>,
     queued: usize,
+    /// Bounced write chunks currently copying in user space or waiting in
+    /// `ready` prior to kernel SQE submission.
+    preparing: usize,
     inflight: usize,
     unretired: bool,
     error: Option<IoError>,
     rows: Vec<RowProgress>,
+    /// Original `Job::ios` retained for coalesced jobs to split failed
+    /// coalesced reads back into per-row requests and attribute sliced
+    /// coalesced write outcomes to the exact overlapped rows.
+    coalesced_ios: Vec<Io>,
+    /// Starting `io_index -> io_count` (`> 1`) for chunks coalesced across
+    /// consecutive `Job::ios` rows. Empty (zero-alloc) for uncoalesced jobs.
+    coalesced_spans: BTreeMap<usize, usize>,
     has_device_fault: bool,
     cancelled: bool,
     done: Option<Done>,
 }
 
 impl JobEntry {
-    /// The job's outcome once nothing of it is queued or in flight.
+    /// The job's outcome once nothing of it is queued, preparing, or in flight.
     fn outcome(&mut self) -> Result<(), IoError> {
         match self.error.take() {
             Some(error) => Err(error),
             None if self.cancelled => Err(IoError::Cancelled),
             None => Ok(()),
         }
+    }
+}
+
+/// Half-open row index range within `span_start..span_start + io_count` whose
+/// original `Io` file offsets overlap `[range_start, range_end)`.
+fn overlapping_rows(
+    coalesced_ios: &[Io],
+    span_start: usize,
+    io_count: usize,
+    range_start: u64,
+    range_end: u64,
+) -> std::ops::Range<usize> {
+    if range_start >= range_end {
+        return span_start..span_start;
+    }
+    if io_count == 1 || coalesced_ios.is_empty() {
+        return span_start..span_start + io_count;
+    }
+    let span = &coalesced_ios[span_start..span_start + io_count];
+    let rel_lo = span.partition_point(|io| io.file_offset + io.len as u64 <= range_start);
+    let rel_hi = span.partition_point(|io| io.file_offset < range_end);
+    (span_start + rel_lo)..(span_start + rel_hi)
+}
+
+/// Half-open row index range within `span_start..span_start + io_count` whose
+/// original `Io` overlaps `range_start..` and ends at or before `range_end`.
+fn completed_rows_in_prefix(
+    coalesced_ios: &[Io],
+    span_start: usize,
+    io_count: usize,
+    range_start: u64,
+    range_end: u64,
+) -> std::ops::Range<usize> {
+    if range_start >= range_end || io_count == 1 || coalesced_ios.is_empty() {
+        return span_start..span_start;
+    }
+    let span = &coalesced_ios[span_start..span_start + io_count];
+    let rel_lo = span.partition_point(|io| io.file_offset + io.len as u64 <= range_start);
+    let rel_hi = span.partition_point(|io| io.file_offset + io.len as u64 <= range_end);
+    if rel_lo >= rel_hi {
+        span_start..span_start
+    } else {
+        (span_start + rel_lo)..(span_start + rel_hi)
     }
 }
 
@@ -173,14 +261,26 @@ pub(crate) struct Limits {
     pub write_depth: usize,
 }
 
+/// Target foreground-read to background-write byte dispatch ratio under contention.
+pub(crate) const READ_WRITE_RATIO: usize = 16;
+/// Maximum write request size issued at once while reads are active.
+pub(crate) const WRITE_CHUNK_MAX_BYTES: usize = 1 << 20;
+/// Cap banked read credit while writes wait in `backlog` so long read-only
+/// intervals pre-credit at most one contended `1 MiB` write slice.
+const MAX_READ_CREDIT_BYTES: usize = READ_WRITE_RATIO * WRITE_CHUNK_MAX_BYTES;
+
 #[derive(Default)]
 pub(crate) struct Queues {
     jobs: BTreeMap<u64, JobEntry>,
     reads: VecDeque<Chunk>,
-    writes: VecDeque<Chunk>,
+    writes: VecDeque<QueuedWrite>,
     backlog: VecDeque<Chunk>,
     inflight_reads: usize,
     inflight_writes: usize,
+    preparing_writes: usize,
+    preparing_write_bytes: u64,
+    read_bytes_since_write: usize,
+    read_epoch: u64,
     inflight_bytes: u64,
     next_job: u64,
     closing: bool,
@@ -193,11 +293,60 @@ pub(crate) struct Queues {
 }
 
 impl Queues {
+    pub(crate) fn reads_active(&self) -> bool {
+        !self.reads.is_empty() || self.inflight_reads != 0
+    }
+
+    fn has_pending_writes(&self) -> bool {
+        !self.writes.is_empty() || !self.backlog.is_empty() || self.preparing_writes != 0
+    }
+
+    fn check_reads_drained(&mut self) {
+        if !self.reads_active() {
+            self.read_bytes_since_write = 0;
+            self.read_epoch = self.read_epoch.wrapping_add(1);
+        }
+    }
+
+    fn add_read_credit(&mut self, bytes: usize) {
+        if self.has_pending_writes() {
+            self.read_bytes_since_write = self
+                .read_bytes_since_write
+                .saturating_add(bytes)
+                .min(MAX_READ_CREDIT_BYTES);
+        }
+    }
+
+    fn refund_read_credit(&mut self, unwritten_bytes: usize, credit_epoch: Option<u64>) {
+        if credit_epoch == Some(self.read_epoch) && self.reads_active() && self.has_pending_writes()
+        {
+            let refund = READ_WRITE_RATIO.saturating_mul(unwritten_bytes);
+            self.read_bytes_since_write = self
+                .read_bytes_since_write
+                .saturating_add(refund)
+                .min(MAX_READ_CREDIT_BYTES);
+        }
+    }
+
     /// Queue a job's chunks; returns its id.
+    #[cfg(test)]
     pub(crate) fn admit(
         &mut self,
         direction: Direction,
         chunks: impl IntoIterator<Item = Chunk>,
+        done: Done,
+        now: Instant,
+    ) -> u64 {
+        self.admit_with_coalescing(direction, chunks, Vec::new(), BTreeMap::new(), done, now)
+    }
+
+    /// Queue a job's chunks along with any cross-`Io` coalescing metadata.
+    pub(crate) fn admit_with_coalescing(
+        &mut self,
+        direction: Direction,
+        chunks: impl IntoIterator<Item = Chunk>,
+        coalesced_ios: Vec<Io>,
+        coalesced_spans: BTreeMap<usize, usize>,
         done: Done,
         now: Instant,
     ) -> u64 {
@@ -208,10 +357,14 @@ impl Queues {
         let mut rows = Vec::<RowProgress>::new();
         for chunk in chunks {
             let chunk = Chunk { job, ..chunk };
-            if chunk.io_index >= rows.len() {
-                rows.resize_with(chunk.io_index + 1, RowProgress::default);
+            let io_count = coalesced_spans.get(&chunk.io_index).copied().unwrap_or(1);
+            let row_end = chunk.io_index + io_count;
+            if row_end > rows.len() {
+                rows.resize_with(row_end, RowProgress::default);
             }
-            rows[chunk.io_index].remaining += 1;
+            for row in &mut rows[chunk.io_index..row_end] {
+                row.remaining += 1;
+            }
             queued += 1;
             bytes += chunk.len as u64;
             match direction {
@@ -227,10 +380,13 @@ impl Queues {
                 submitted_at: now,
                 issued_at: None,
                 queued,
+                preparing: 0,
                 inflight: 0,
                 unretired: false,
                 error: None,
                 rows,
+                coalesced_ios,
+                coalesced_spans,
                 has_device_fault: false,
                 cancelled: false,
                 done: Some(done),
@@ -239,26 +395,390 @@ impl Queues {
         job
     }
 
-    /// The next chunk to issue within `limits`, now counted in flight.
+    /// The next chunk to issue immediately to the kernel within `limits`
+    /// (`psync` backend and standalone dispatch tests).
     pub(crate) fn next(&mut self, limits: Limits) -> Option<Chunk> {
+        match self.next_for_ring(limits, 0, |_| false)? {
+            // Contended write slices carry `Some(read_epoch)`, which `psync`
+            // ignores because synchronous `pwrite` never calls `requeue_write`.
+            RingWork::Issue {
+                chunk,
+                done,
+                retries,
+                credit_epoch: _,
+            } => {
+                debug_assert_eq!(done, 0);
+                debug_assert_eq!(retries, 0);
+                Some(chunk)
+            }
+            RingWork::PrepareBounceWrite { .. } => unreachable!("bounce preparation disabled"),
+        }
+    }
+
+    /// Pop the next read chunk only, if kernel queue depth permits. Used by
+    /// `io_uring` to prioritize newly arrived reads ahead of prepared bounce
+    /// writes waiting in `ready`.
+    pub(crate) fn next_read(&mut self, limits: Limits) -> Option<Chunk> {
         if self.closing || self.inflight_reads + self.inflight_writes >= limits.depth {
             return None;
         }
-        let chunk = match self.reads.pop_front() {
-            Some(chunk) => chunk,
-            None if self.inflight_writes < limits.write_depth => self.writes.pop_front()?,
-            None => return None,
-        };
-        match chunk.direction {
-            Direction::Read => self.inflight_reads += 1,
-            Direction::Write => self.inflight_writes += 1,
+        let chunk = self.reads.pop_front()?;
+        if !self.has_pending_writes() {
+            self.read_bytes_since_write = 0;
+        } else {
+            self.add_read_credit(chunk.len);
         }
+        self.inflight_reads += 1;
         self.inflight_bytes += chunk.len as u64;
         let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
         entry.queued -= 1;
         entry.inflight += 1;
         entry.issued_at.get_or_insert_with(Instant::now);
         Some(chunk)
+    }
+
+    fn write_gate(&self, rem: usize) -> (usize, usize) {
+        if self.reads_active() {
+            let len = rem.min(WRITE_CHUNK_MAX_BYTES);
+            (len, READ_WRITE_RATIO.saturating_mul(len))
+        } else {
+            (rem, 0)
+        }
+    }
+
+    fn consume_write_credit(&mut self, contended: bool, cost: usize) -> Option<u64> {
+        contended.then(|| {
+            self.read_bytes_since_write -= cost;
+            self.read_epoch
+        })
+    }
+
+    fn pop_write_slice(&mut self, write_len: usize) -> (Chunk, usize, u8) {
+        let qw = self.writes.pop_front().expect("write_len > 0");
+        let rem = qw.remaining();
+        let split = rem > write_len;
+        let old_start = qw.chunk.file_offset;
+        let old_end = old_start + qw.chunk.len as u64;
+        let base_off = old_start + qw.done as u64;
+        let split_off = base_off + write_len as u64;
+        let (chunk, done) = if split {
+            let base_addr = qw.chunk.address + qw.done;
+            // The pacer already accounted for the whole original chunk.
+            self.writes.push_front(QueuedWrite {
+                chunk: Chunk {
+                    file_offset: split_off,
+                    address: base_addr + write_len,
+                    len: rem - write_len,
+                    ..qw.chunk
+                },
+                done: 0,
+                retries: 0,
+            });
+            (
+                Chunk {
+                    file_offset: base_off,
+                    address: base_addr,
+                    len: write_len,
+                    ..qw.chunk
+                },
+                0,
+            )
+        } else {
+            (qw.chunk, qw.done)
+        };
+        let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
+        if split {
+            let io_count = entry
+                .coalesced_spans
+                .get(&chunk.io_index)
+                .copied()
+                .unwrap_or(1);
+            // Replace the single active reference for `[old_start, old_end)`
+            // with references for `[base_off, split_off)` and `[split_off, old_end)`:
+            // rows straddling `split_off` gain +1, already-written prefix rows
+            // before `base_off` lose -1, and non-straddling rows stay unchanged.
+            let slice1 = overlapping_rows(
+                &entry.coalesced_ios,
+                chunk.io_index,
+                io_count,
+                base_off,
+                split_off,
+            );
+            let slice2 = overlapping_rows(
+                &entry.coalesced_ios,
+                chunk.io_index,
+                io_count,
+                split_off,
+                old_end,
+            );
+            let old = overlapping_rows(
+                &entry.coalesced_ios,
+                chunk.io_index,
+                io_count,
+                old_start,
+                old_end,
+            );
+            for row in &mut entry.rows[slice1] {
+                row.remaining += 1;
+            }
+            for row in &mut entry.rows[slice2] {
+                row.remaining += 1;
+            }
+            for row in &mut entry.rows[old] {
+                debug_assert!(row.remaining > 0);
+                row.remaining -= 1;
+            }
+        } else {
+            debug_assert!(entry.queued > 0);
+            entry.queued -= 1;
+        }
+        (chunk, done, qw.retries)
+    }
+
+    fn release_inflight_write(&mut self, job: u64, bytes: usize) -> bool {
+        debug_assert!(self.inflight_writes > 0);
+        debug_assert!(self.inflight_bytes >= bytes as u64);
+        self.inflight_writes -= 1;
+        self.inflight_bytes -= bytes as u64;
+        let entry = self.jobs.get_mut(&job).expect("an issued write's job");
+        debug_assert!(entry.inflight > 0);
+        entry.inflight -= 1;
+        self.closing || entry.cancelled || entry.error.is_some()
+    }
+
+    /// Select the next `io_uring` item. Bounced writes handled by `CopyPool`
+    /// enter the `preparing` state (capped independently to `prepare_cap` slots
+    /// so reads retain free slots while uncontended kernel writes can still
+    /// reach `limits.write_depth`) and pass the contention gate when entering
+    /// the SQ via [`Self::admit_prepared_write`].
+    pub(crate) fn next_for_ring(
+        &mut self,
+        limits: Limits,
+        prepare_cap: usize,
+        mut bounce_write_async: impl FnMut(u16) -> bool,
+    ) -> Option<RingWork> {
+        if self.closing {
+            return None;
+        }
+        let contended = self.reads_active();
+        if !contended || !self.has_pending_writes() {
+            self.read_bytes_since_write = 0;
+        }
+        let write_depth = if contended { 1 } else { limits.write_depth };
+        if let Some(qw) = self.writes.front() {
+            let (write_len, write_cost) = self.write_gate(qw.remaining());
+            let credit_ok = !contended || self.read_bytes_since_write >= write_cost;
+            if prepare_cap > 0 && bounce_write_async(qw.chunk.piece) {
+                if self.preparing_writes < prepare_cap
+                    && self.inflight_writes + self.preparing_writes < write_depth
+                    && credit_ok
+                {
+                    let (chunk, done, retries) = self.pop_write_slice(write_len);
+                    // Credit is spent at actual SQE admission (`admit_prepared_write`)
+                    // so newly arriving reads still gate kernel submission.
+                    self.grow_preparing_write(chunk.job, 0, write_len);
+                    return Some(RingWork::PrepareBounceWrite {
+                        chunk,
+                        done,
+                        retries,
+                    });
+                }
+            } else if self.inflight_reads + self.inflight_writes < limits.depth
+                && self.inflight_writes < write_depth
+                && credit_ok
+            {
+                let (chunk, done, retries) = self.pop_write_slice(write_len);
+                let credit_epoch = self.consume_write_credit(contended, write_cost);
+                self.inflight_writes += 1;
+                self.inflight_bytes += write_len as u64;
+                let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
+                entry.inflight += 1;
+                entry.issued_at.get_or_insert_with(Instant::now);
+                return Some(RingWork::Issue {
+                    chunk,
+                    done,
+                    retries,
+                    credit_epoch,
+                });
+            }
+        }
+        self.next_read(limits).map(|chunk| RingWork::Issue {
+            chunk,
+            done: 0,
+            retries: 0,
+            credit_epoch: None,
+        })
+    }
+
+    /// Gate a bounce-copied write at kernel SQE admission, enforcing active
+    /// read contention (`16:1` byte ratio, `1 MiB` slice cap, `write_depth = 1`).
+    /// Records `issued_at`, moves the admitted slice from `preparing` to kernel
+    /// `inflight`, and returns `(issue_len, credit_epoch)` so retries only
+    /// refund read credit that was actually spent in the active read epoch.
+    pub(crate) fn admit_prepared_write(
+        &mut self,
+        job: u64,
+        prepared_rem: usize,
+        limits: Limits,
+    ) -> Option<(usize, Option<u64>)> {
+        debug_assert!(prepared_rem > 0);
+        if self.aborted(job) || self.inflight_reads + self.inflight_writes >= limits.depth {
+            return None;
+        }
+        let contended = self.reads_active();
+        let write_depth = if contended { 1 } else { limits.write_depth };
+        if self.inflight_writes >= write_depth {
+            return None;
+        }
+        let (issue_len, write_cost) = self.write_gate(prepared_rem);
+        if contended && self.read_bytes_since_write < write_cost {
+            return None;
+        }
+        let credit_epoch = self.consume_write_credit(contended, write_cost);
+        self.shrink_preparing_write(job, prepared_rem, issue_len);
+        self.inflight_bytes += issue_len as u64;
+        self.inflight_writes += 1;
+        let entry = self.jobs.get_mut(&job).expect("a prepared write's job");
+        entry.inflight += 1;
+        entry.issued_at.get_or_insert_with(Instant::now);
+        Some((issue_len, credit_epoch))
+    }
+
+    pub(crate) fn can_keep_prepared_slot(&self, prepare_cap: usize) -> bool {
+        self.preparing_writes < prepare_cap
+    }
+
+    /// Account for `added` bytes entering (or returning to) a bounce-write slot
+    /// that already held `prior_rem` unissued bytes for `job`.
+    fn grow_preparing_write(&mut self, job: u64, prior_rem: usize, added: usize) {
+        debug_assert!(added > 0);
+        let entry = self
+            .jobs
+            .get_mut(&job)
+            .expect("a preparing bounce write's job");
+        if prior_rem == 0 {
+            self.preparing_writes += 1;
+            entry.preparing += 1;
+        } else {
+            debug_assert!(self.preparing_writes > 0);
+            debug_assert!(entry.preparing > 0);
+            debug_assert!(self.preparing_write_bytes >= prior_rem as u64);
+        }
+        self.preparing_write_bytes += added as u64;
+    }
+
+    /// Account for `taken` bytes leaving a bounce-write slot that held
+    /// `prior_rem` unissued bytes for `job`.
+    fn shrink_preparing_write(&mut self, job: u64, prior_rem: usize, taken: usize) {
+        debug_assert!(taken > 0 && taken <= prior_rem);
+        debug_assert!(self.preparing_writes > 0);
+        debug_assert!(self.preparing_write_bytes >= prior_rem as u64);
+        let entry = self
+            .jobs
+            .get_mut(&job)
+            .expect("a preparing bounce write's job");
+        debug_assert!(entry.preparing > 0);
+        self.preparing_write_bytes -= taken as u64;
+        if taken == prior_rem {
+            self.preparing_writes -= 1;
+            entry.preparing -= 1;
+        }
+        debug_assert_eq!(self.preparing_writes == 0, self.preparing_write_bytes == 0);
+    }
+
+    /// Requeue the unwritten suffix of a retried write back to the front of
+    /// `writes` so it re-enters read contention gating (`write_depth = 1`,
+    /// `1 MiB` slicing, `16:1` byte quota) and refunds only read credit that
+    /// was actually spent in the current read epoch.
+    pub(crate) fn requeue_write(
+        &mut self,
+        chunk: Chunk,
+        issued_bytes: usize,
+        done: usize,
+        retries: u8,
+        credit_epoch: Option<u64>,
+        finished: &mut Finished,
+    ) {
+        debug_assert!(done < chunk.len);
+        if self.release_inflight_write(chunk.job, issued_bytes) {
+            self.record_outcome_and_retire(
+                chunk,
+                done,
+                chunk.len - done,
+                Err(IoError::Cancelled),
+                finished,
+            );
+            return;
+        }
+        let remaining = chunk.len - done;
+        self.jobs
+            .get_mut(&chunk.job)
+            .expect("an active write's job")
+            .queued += 1;
+        self.writes.push_front(QueuedWrite {
+            chunk,
+            done,
+            retries,
+        });
+        self.refund_read_credit(remaining, credit_epoch);
+    }
+
+    /// Complete or requeue a non-terminal slice of a bounce-prepared write,
+    /// keeping any unwritten bytes in `preparing` inside the reserved bounce
+    /// slot and refunding only read credit spent in the active read epoch.
+    pub(crate) fn complete_partial_write_slice(
+        &mut self,
+        job: u64,
+        issued_len: usize,
+        unwritten_len: usize,
+        prior_prepared_rem: usize,
+        credit_epoch: Option<u64>,
+    ) {
+        let aborted = self.release_inflight_write(job, issued_len);
+        if unwritten_len > 0 {
+            self.grow_preparing_write(job, prior_prepared_rem, unwritten_len);
+            if !aborted {
+                self.refund_read_credit(unwritten_len, credit_epoch);
+            }
+        }
+    }
+
+    /// Retire the final issued slice of a bounce-prepared write chunk.
+    /// `done` is the cumulative number of leading bytes of `chunk` written
+    /// (including any partial progress made by this final slice), `issued_len`
+    /// is the slice length accounted in `inflight_bytes`, and `failed_len` is
+    /// the unwritten suffix of the attempted slice starting at `done`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_write_slice_final(
+        &mut self,
+        chunk: Chunk,
+        done: usize,
+        issued_len: usize,
+        failed_len: usize,
+        result: Result<(), IoError>,
+        prior_prepared_rem: usize,
+        finished: &mut Finished,
+    ) {
+        let _ = self.release_inflight_write(chunk.job, issued_len);
+        if prior_prepared_rem > 0 {
+            self.shrink_preparing_write(chunk.job, prior_prepared_rem, prior_prepared_rem);
+        }
+        self.record_outcome_and_retire(chunk, done, failed_len, result, finished);
+    }
+
+    /// Cancel or fail a bounce write that is still in `preparing` (not in the
+    /// kernel SQ). If no earlier chunk of the job entered the kernel,
+    /// `issued_at` remains `None`.
+    pub(crate) fn retire_prepared_write(
+        &mut self,
+        chunk: Chunk,
+        prepared_rem: usize,
+        result: Result<(), IoError>,
+        finished: &mut Finished,
+    ) {
+        self.shrink_preparing_write(chunk.job, prepared_rem, prepared_rem);
+        let done = chunk.len.saturating_sub(prepared_rem);
+        self.record_outcome_and_retire(chunk, done, prepared_rem, result, finished);
     }
 
     /// Retire a chunk, reporting its job and any jobs cancelled by the breaker.
@@ -268,33 +788,143 @@ impl Queues {
         result: Result<(), IoError>,
         finished: &mut Finished,
     ) {
+        self.finish_accounted(chunk, chunk.len, 0, result, finished);
+    }
+
+    /// Retire a chunk whose `inflight_bytes` accounting was `accounted_bytes`
+    /// and whose leading `done` bytes already succeeded on an earlier attempt.
+    pub(crate) fn finish_accounted(
+        &mut self,
+        chunk: Chunk,
+        accounted_bytes: usize,
+        done: usize,
+        result: Result<(), IoError>,
+        finished: &mut Finished,
+    ) {
         match chunk.direction {
             Direction::Read => self.inflight_reads -= 1,
             Direction::Write => self.inflight_writes -= 1,
         }
-        self.inflight_bytes -= chunk.len as u64;
+        self.inflight_bytes -= accounted_bytes as u64;
         let entry = self
             .jobs
             .get_mut(&chunk.job)
             .expect("an issued chunk's job");
         entry.inflight -= 1;
-        let row = &mut entry.rows[chunk.io_index];
+        let failed_len = chunk.len.saturating_sub(done);
+        self.record_outcome_and_retire(chunk, done, failed_len, result, finished);
+        if chunk.direction == Direction::Read {
+            self.check_reads_drained();
+        }
+    }
+
+    fn record_outcome_and_retire(
+        &mut self,
+        chunk: Chunk,
+        done: usize,
+        failed_len: usize,
+        result: Result<(), IoError>,
+        finished: &mut Finished,
+    ) {
+        let entry = self
+            .jobs
+            .get_mut(&chunk.job)
+            .expect("an active chunk's job");
+        let io_count = match chunk.direction {
+            Direction::Read => entry.coalesced_spans.remove(&chunk.io_index),
+            Direction::Write => entry.coalesced_spans.get(&chunk.io_index).copied(),
+        }
+        .unwrap_or(1);
         if let Err(error) = result {
+            if chunk.direction == Direction::Read
+                && io_count > 1
+                && !matches!(error, IoError::Cancelled)
+                && !self.closing
+                && !entry.cancelled
+            {
+                // Split a failed coalesced read back into single-row requests
+                // so only the faulty row(s) fail while healthy siblings finish.
+                let start = chunk.io_index;
+                let end = start + io_count;
+                debug_assert_eq!(entry.coalesced_ios.len(), entry.rows.len());
+                for io_index in (start..end).rev() {
+                    let io = entry.coalesced_ios[io_index];
+                    entry.rows[io_index].fault_isolation = true;
+                    self.reads.push_front(Chunk {
+                        job: chunk.job,
+                        io_index,
+                        direction: Direction::Read,
+                        file_offset: io.file_offset,
+                        address: io.address,
+                        len: io.len,
+                        piece: chunk.piece,
+                    });
+                }
+                entry.queued += io_count;
+                return;
+            }
+            if chunk.direction == Direction::Write && done > 0 {
+                let done_rows = completed_rows_in_prefix(
+                    &entry.coalesced_ios,
+                    chunk.io_index,
+                    io_count,
+                    chunk.file_offset,
+                    chunk.file_offset + done as u64,
+                );
+                for row in &mut entry.rows[done_rows] {
+                    debug_assert!(row.remaining > 0);
+                    row.remaining -= 1;
+                }
+            }
             match error {
-                IoError::Cancelled => entry.cancelled = true,
+                IoError::Cancelled => {
+                    if entry.error.is_none() {
+                        entry.cancelled = true;
+                    }
+                }
                 error => {
-                    row.failed |= error.confirms_row_failure(chunk.direction);
+                    if chunk.direction == Direction::Write || io_count == 1 {
+                        let confirms = error.confirms_row_failure(chunk.direction);
+                        let fail_start = chunk.file_offset + done as u64;
+                        let fail_end = fail_start + failed_len as u64;
+                        let failed_rows = overlapping_rows(
+                            &entry.coalesced_ios,
+                            chunk.io_index,
+                            io_count,
+                            fail_start,
+                            fail_end,
+                        );
+                        for row in &mut entry.rows[failed_rows] {
+                            row.failed |= confirms;
+                        }
+                    }
                     entry.has_device_fault |= error.is_device_fault();
                     entry.error.get_or_insert(error);
                 }
             }
-            // Stop issuing the rest of the failed or cancelled job.
+            // Stop issuing the rest of the failed or cancelled job, keeping
+            // active fault-isolation rows of an already-issued coalesced read
+            // unless cancelled or closing.
             if entry.queued > 0 {
-                entry.queued = 0;
-                self.drop_queued(chunk.job);
+                let keep_isolation = !self.closing && !entry.cancelled;
+                let kept = self.drop_queued_chunks(chunk.job, keep_isolation);
+                self.jobs
+                    .get_mut(&chunk.job)
+                    .expect("an active chunk's job")
+                    .queued = kept;
             }
         } else {
-            row.remaining -= 1;
+            let done_rows = overlapping_rows(
+                &entry.coalesced_ios,
+                chunk.io_index,
+                io_count,
+                chunk.file_offset,
+                chunk.file_offset + chunk.len as u64,
+            );
+            for row in &mut entry.rows[done_rows] {
+                debug_assert!(row.remaining > 0);
+                row.remaining -= 1;
+            }
         }
         if let Some(job) = self.end_if_retired(chunk.job) {
             finished.push(job);
@@ -308,13 +938,19 @@ impl Queues {
     }
 
     /// A completed short or transient request only needs another SQE while
-    /// its job is still active.
+    /// its job is still active (or while isolating rows of a failed coalesced
+    /// read, unless the job was cancelled or the executor is closing).
     pub(crate) fn can_retry(&self, chunk: Chunk) -> bool {
-        let entry = &self.jobs[&chunk.job];
-        !self.closing && !entry.cancelled && entry.error.is_none()
+        let entry = self.jobs.get(&chunk.job).expect("an active chunk's job");
+        if self.closing || entry.cancelled {
+            return false;
+        }
+        entry.error.is_none()
+            || (chunk.direction == Direction::Read && entry.rows[chunk.io_index].fault_isolation)
     }
 
-    /// Stop issuing `job`'s chunks; returns it if nothing of it is in flight.
+    /// Stop issuing `job`'s chunks; returns it if nothing of it is preparing or
+    /// in flight.
     pub(crate) fn cancel(&mut self, job: u64) -> Option<(Done, JobReport)> {
         let entry = self.jobs.get_mut(&job)?;
         entry.cancelled = true;
@@ -325,24 +961,37 @@ impl Queues {
         self.end_if_retired(job)
     }
 
-    /// Refuse new jobs and cancel every queued chunk; what is in flight
-    /// still retires.
+    /// Returns true once admission is closing or `job` was cancelled or
+    /// recorded a chunk failure, so sibling prepared bounce writes and pending
+    /// retries stop before entering the kernel while preserving the first error.
+    pub(crate) fn aborted(&self, job: u64) -> bool {
+        let entry = self.jobs.get(&job).expect("an active chunk's job");
+        self.closing || entry.cancelled || entry.error.is_some()
+    }
+
+    pub(crate) fn has_queued_chunks(&self, job: u64) -> bool {
+        self.jobs.get(&job).is_some_and(|entry| entry.queued > 0)
+    }
+
+    /// Refuse new jobs and cancel every queued chunk; what is preparing or in
+    /// flight still retires once workers finish touching its memory.
     pub(crate) fn close(&mut self) -> Finished {
         self.closing = true;
         self.cancel_queued()
     }
 
-    /// Cancel chunks still waiting for issuance. Jobs with issued chunks
-    /// report once those chunks retire.
+    /// Cancel chunks still waiting for issuance. Jobs with preparing or issued
+    /// chunks report once those chunks retire.
     pub(crate) fn cancel_queued(&mut self) -> Finished {
         self.reads.clear();
         self.writes.clear();
         self.backlog.clear();
+        self.check_reads_drained();
         let mut retired = Vec::new();
         for (&job, entry) in &mut self.jobs {
             entry.cancelled = true;
             entry.queued = 0;
-            if entry.inflight == 0 {
+            if entry.preparing == 0 && entry.inflight == 0 {
                 retired.push(job);
             }
         }
@@ -396,7 +1045,7 @@ impl Queues {
     }
 
     pub(crate) fn has_inflight(&self) -> bool {
-        self.inflight_reads != 0 || self.inflight_writes != 0
+        self.inflight_reads != 0 || self.inflight_writes != 0 || self.preparing_writes != 0
     }
 
     pub(crate) fn closing(&self) -> bool {
@@ -420,15 +1069,21 @@ impl Queues {
     /// Let the next write through the budget.
     pub(crate) fn release_write(&mut self) {
         if let Some(chunk) = self.backlog.pop_front() {
-            self.writes.push_back(chunk);
+            self.writes.push_back(QueuedWrite {
+                chunk,
+                done: 0,
+                retries: 0,
+            });
         }
     }
 
     pub(crate) fn pressure(&self, now: Instant) -> Pressure {
-        let bytes = |queue: &VecDeque<Chunk>| queue.iter().map(|chunk| chunk.len as u64).sum();
+        let read_bytes: u64 = self.reads.iter().map(|chunk| chunk.len as u64).sum();
+        let write_bytes: u64 = self.writes.iter().map(|qw| qw.remaining() as u64).sum();
+        let backlog_bytes: u64 = self.backlog.iter().map(|chunk| chunk.len as u64).sum();
         Pressure {
-            queued_read_bytes: bytes(&self.reads),
-            queued_write_bytes: bytes(&self.writes) + bytes(&self.backlog),
+            queued_read_bytes: read_bytes,
+            queued_write_bytes: write_bytes + backlog_bytes + self.preparing_write_bytes,
             inflight_bytes: self.inflight_bytes,
             jobs: self.jobs.len(),
             oldest_job: self
@@ -444,14 +1099,31 @@ impl Queues {
     }
 
     fn drop_queued(&mut self, job: u64) {
-        for queue in [&mut self.reads, &mut self.writes, &mut self.backlog] {
-            queue.retain(|chunk| chunk.job != job);
-        }
+        self.drop_queued_chunks(job, false);
+    }
+
+    fn drop_queued_chunks(&mut self, job: u64, keep_fault_isolation: bool) -> usize {
+        let mut kept = 0;
+        let rows = &self.jobs.get(&job).expect("an active chunk's job").rows;
+        self.reads.retain(|chunk| {
+            if chunk.job != job {
+                true
+            } else if keep_fault_isolation && rows[chunk.io_index].fault_isolation {
+                kept += 1;
+                true
+            } else {
+                false
+            }
+        });
+        self.writes.retain(|qw| qw.chunk.job != job);
+        self.backlog.retain(|chunk| chunk.job != job);
+        self.check_reads_drained();
+        kept
     }
 
     fn end_if_retired(&mut self, job: u64) -> Option<(Done, JobReport)> {
         let entry = self.jobs.get(&job)?;
-        if entry.queued > 0 || entry.inflight > 0 {
+        if entry.queued > 0 || entry.preparing > 0 || entry.inflight > 0 {
             return None;
         }
         let mut entry = self.jobs.remove(&job).expect("the job just found");
@@ -505,6 +1177,16 @@ impl Queues {
     }
 }
 
+const WAKE_TAG_MASK: u64 = 0b11;
+const WAKE_EPOCH_SHIFT: u32 = 2;
+const WAKE_IDLE: u64 = 0;
+const WAKE_NOTIFYING: u64 = 1;
+const WAKE_CONTENDED: u64 = 2;
+const WAKE_SIGNALLED: u64 = 3;
+
+#[cfg(test)]
+type WakeHook = Box<dyn Fn(RawFd) -> io::Result<()> + Send + Sync>;
+
 /// What the executor, the pacer and the backend threads share.
 pub(crate) struct Shared {
     pub(crate) queues: Mutex<Queues>,
@@ -513,8 +1195,15 @@ pub(crate) struct Shared {
     pub(crate) limits: Limits,
     /// The io_uring thread's wake-up: it waits in the kernel, not on `work`.
     pub(crate) eventfd: Option<OwnedFd>,
+    pub(crate) bounce_bytes: AtomicU64,
+    /// Epoch-tagged state machine (`(epoch << 2) | tag`) coalescing redundant
+    /// `eventfd` writes before the io_uring worker checks its producer queues
+    /// again without dropping wakeups on transient `eventfd` write errors.
+    wake_state: AtomicU64,
     /// Set once the executor can no longer prove kernel I/O retired.
     unretired: AtomicBool,
+    #[cfg(test)]
+    notify_hook: Option<WakeHook>,
 }
 
 impl Shared {
@@ -524,8 +1213,35 @@ impl Shared {
             work: Condvar::new(),
             limits,
             eventfd,
+            bounce_bytes: AtomicU64::new(0),
+            wake_state: AtomicU64::new(WAKE_IDLE),
             unretired: AtomicBool::new(false),
+            #[cfg(test)]
+            notify_hook: None,
         }
+    }
+
+    fn update_wake_state(&self, mut next: impl FnMut(u64) -> Option<u64>) {
+        let mut state = self.wake_state.load(Ordering::SeqCst);
+        while let Some(updated) = next(state) {
+            match self.wake_state.compare_exchange_weak(
+                state,
+                updated,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
+    pub(crate) fn clear_wake_pending(&self) {
+        self.update_wake_state(|state| {
+            let next_epoch = (state >> WAKE_EPOCH_SHIFT).wrapping_add(1);
+            Some((next_epoch << WAKE_EPOCH_SHIFT) | WAKE_IDLE)
+        });
+        fence(Ordering::SeqCst);
     }
 
     pub(crate) fn break_down(
@@ -556,13 +1272,113 @@ impl Shared {
         self.unretired.load(Ordering::Acquire)
     }
 
-    /// Tell every thread the queues changed, returning any fatal eventfd error.
+    /// Tell every thread the queues changed, coalescing duplicate `eventfd`
+    /// writes while a wake-up is already pending.
     pub(crate) fn try_wake(&self) -> io::Result<()> {
         self.work.notify_all();
+        let Some(eventfd) = &self.eventfd else {
+            return Ok(());
+        };
+        let fd = eventfd.as_raw_fd();
+        fence(Ordering::SeqCst);
+        let mut state = self.wake_state.load(Ordering::SeqCst);
+        loop {
+            let epoch = state >> WAKE_EPOCH_SHIFT;
+            match state & WAKE_TAG_MASK {
+                WAKE_SIGNALLED | WAKE_CONTENDED => return Ok(()),
+                WAKE_NOTIFYING => {
+                    match self.wake_state.compare_exchange_weak(
+                        state,
+                        (epoch << WAKE_EPOCH_SHIFT) | WAKE_CONTENDED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => state = actual,
+                    }
+                }
+                WAKE_IDLE => {
+                    match self.wake_state.compare_exchange_weak(
+                        state,
+                        (epoch << WAKE_EPOCH_SHIFT) | WAKE_NOTIFYING,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return self.finish_wake(fd, epoch),
+                        Err(actual) => state = actual,
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn finish_wake(&self, fd: RawFd, epoch: u64) -> io::Result<()> {
+        let mut retried_contended = false;
+        loop {
+            match self.notify_eventfd(fd) {
+                Ok(()) => {
+                    self.update_wake_state(|state| {
+                        ((state >> WAKE_EPOCH_SHIFT) == epoch
+                            && matches!(state & WAKE_TAG_MASK, WAKE_NOTIFYING | WAKE_CONTENDED))
+                        .then_some((epoch << WAKE_EPOCH_SHIFT) | WAKE_SIGNALLED)
+                    });
+                    return Ok(());
+                }
+                Err(error) => {
+                    let mut retry = false;
+                    self.update_wake_state(|state| {
+                        if (state >> WAKE_EPOCH_SHIFT) != epoch {
+                            retry = false;
+                            return None;
+                        }
+                        match state & WAKE_TAG_MASK {
+                            WAKE_CONTENDED if !retried_contended => {
+                                retry = true;
+                                Some((epoch << WAKE_EPOCH_SHIFT) | WAKE_NOTIFYING)
+                            }
+                            WAKE_NOTIFYING | WAKE_CONTENDED => {
+                                retry = false;
+                                Some((epoch << WAKE_EPOCH_SHIFT) | WAKE_IDLE)
+                            }
+                            _ => {
+                                retry = false;
+                                None
+                            }
+                        }
+                    });
+                    if retry {
+                        retried_contended = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Unconditionally signal the `eventfd` (used to retire an armed `PollAdd`
+    /// during ring teardown even if a wake-up was already signalled).
+    pub(crate) fn try_wake_force(&self) -> io::Result<()> {
+        self.work.notify_all();
         if let Some(eventfd) = &self.eventfd {
-            notify_eventfd(eventfd.as_raw_fd())?;
+            fence(Ordering::SeqCst);
+            let epoch = self.wake_state.load(Ordering::SeqCst) >> WAKE_EPOCH_SHIFT;
+            self.notify_eventfd(eventfd.as_raw_fd())?;
+            self.update_wake_state(|state| {
+                ((state >> WAKE_EPOCH_SHIFT) == epoch)
+                    .then_some((epoch << WAKE_EPOCH_SHIFT) | WAKE_SIGNALLED)
+            });
         }
         Ok(())
+    }
+
+    fn notify_eventfd(&self, fd: RawFd) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.notify_hook {
+            return hook(fd);
+        }
+        notify_eventfd(fd)
     }
 
     /// Tell every thread the queues changed.
@@ -573,11 +1389,8 @@ impl Shared {
     }
 }
 
-const MAX_EVENTFD_EINTR_RETRIES: usize = 64;
-
 fn notify_eventfd(fd: RawFd) -> io::Result<()> {
     let one = 1u64.to_ne_bytes();
-    let mut eintr_retries = 0usize;
     loop {
         // SAFETY: the fd is owned by Shared and the stack array holds eight bytes.
         let written = unsafe { libc::write(fd, one.as_ptr().cast(), one.len()) };
@@ -590,10 +1403,7 @@ fn notify_eventfd(fd: RawFd) -> io::Result<()> {
             io::Error::new(io::ErrorKind::InvalidData, "short eventfd transfer")
         };
         match error.kind() {
-            io::ErrorKind::Interrupted if eintr_retries < MAX_EVENTFD_EINTR_RETRIES => {
-                eintr_retries += 1;
-                continue;
-            }
+            io::ErrorKind::Interrupted => continue,
             // A saturated counter already has a wake-up pending.
             io::ErrorKind::WouldBlock => return Ok(()),
             _ => return Err(error),
@@ -705,32 +1515,437 @@ mod tests {
         write_depth: 1,
     };
 
+    fn finish_and_report(queues: &mut Queues, chunk: Chunk, result: Result<(), IoError>) {
+        let mut finished = Vec::new();
+        queues.finish(chunk, result, &mut finished);
+        report(finished);
+    }
+
+    fn capture_report() -> (Done, std::sync::Arc<Mutex<Option<JobReport>>>) {
+        let slot = std::sync::Arc::new(Mutex::new(None));
+        let sink = slot.clone();
+        (Box::new(move |rep| *sink.lock() = Some(rep)), slot)
+    }
+
+    fn new_test_eventfd() -> OwnedFd {
+        use std::os::fd::FromRawFd;
+        // SAFETY: valid flags creating an owned non-blocking eventfd.
+        unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK)) }
+    }
+
+    fn read_eventfd(fd: RawFd) -> Option<u64> {
+        let mut count = 0u64;
+        // SAFETY: `fd` is a valid non-blocking eventfd and `count` is 8 stack bytes.
+        let bytes = unsafe {
+            libc::read(
+                fd,
+                (&mut count as *mut u64).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if bytes == 8 {
+            Some(count)
+        } else {
+            assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+            None
+        }
+    }
+
     #[test]
     fn reads_go_first_and_writes_keep_to_their_share() {
+        const MIB: usize = 1 << 20;
+        let limits = Limits {
+            depth: 4,
+            write_depth: 3,
+        };
         let mut queues = Queues::default();
         let now = Instant::now();
-        let (done, _) = recorder();
+        let (write_done, write_rep) = capture_report();
         admit_chunks(
             &mut queues,
             Direction::Write,
-            [chunk(Direction::Write, 1), chunk(Direction::Write, 1)],
-            done,
+            [0, 1, 2, 3].map(|io_index| Chunk {
+                io_index,
+                ..chunk(Direction::Write, 4 * MIB)
+            }),
+            write_done,
             now,
         );
-        queues.release_write();
-        queues.release_write();
-        let (done, _) = recorder();
+        // Banked read credit while writes sit in `backlog` resets once reads drain.
         admit_chunks(
             &mut queues,
             Direction::Read,
-            [chunk(Direction::Read, 1)],
+            [chunk(Direction::Read, 16 * MIB); 4],
+            recorder().0,
+            now,
+        );
+        for _ in 0..4 {
+            let read = queues.next(limits).unwrap();
+            assert_eq!(read.direction, Direction::Read);
+            finish_and_report(&mut queues, read, Ok(()));
+        }
+        for _ in 0..4 {
+            queues.release_write();
+        }
+
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 2 * MIB); 17],
+            recorder().0,
+            now,
+        );
+        // 8 * 2 MiB = 16 MiB of new contended reads must run before a 1 MiB write.
+        let run_reads = |queues: &mut Queues, n: usize| {
+            for _ in 0..n {
+                let read = queues.next(limits).unwrap();
+                assert_eq!(read.direction, Direction::Read);
+                finish_and_report(queues, read, Ok(()));
+            }
+        };
+        run_reads(&mut queues, 8);
+        let write = queues.next(limits).unwrap();
+        assert_eq!((write.direction, write.len), (Direction::Write, MIB));
+        // A second write cannot issue while the first is in flight under read contention.
+        run_reads(&mut queues, 8);
+        let read = queues.next(limits).unwrap();
+        assert_eq!(read.direction, Direction::Read);
+        assert_eq!(queues.next(limits), None);
+        finish_and_report(&mut queues, write, Ok(()));
+        let write = queues.next(limits).unwrap();
+        assert_eq!(
+            (write.direction, write.len, write.file_offset, write.address),
+            (Direction::Write, MIB, MIB as u64, MIB)
+        );
+        assert_eq!(queues.next(limits), None);
+        finish_and_report(&mut queues, read, Ok(()));
+        finish_and_report(&mut queues, write, Ok(()));
+        // Once reads drain completely, writes resume full uncontended slices up to `write_depth`.
+        let writes: Vec<_> = (0..3).map(|_| queues.next(limits).unwrap()).collect();
+        assert_eq!(
+            writes.iter().map(|c| c.len).collect::<Vec<_>>(),
+            [2 * MIB, 4 * MIB, 4 * MIB]
+        );
+        assert_eq!(queues.next(limits), None);
+        assert!(write_rep.lock().is_none());
+        for write in writes {
+            finish_and_report(&mut queues, write, Ok(()));
+        }
+        let last = queues.next(limits).unwrap();
+        finish_and_report(&mut queues, last, Ok(()));
+        let rep = write_rep.lock().take().unwrap();
+        assert_eq!(rep.outcome, Ok(()));
+        assert_eq!(rep.rows, [RowOutcome::Ok; 4]);
+        assert_eq!(queues.stats().write_bytes, (16 * MIB) as u64);
+    }
+
+    #[test]
+    fn prepared_bounce_writes_respect_read_priority_and_defer_issued_at() {
+        const MIB: usize = 1 << 20;
+        let limits = Limits {
+            depth: 4,
+            write_depth: 4,
+        };
+        let mut queues = Queues::default();
+        let now = Instant::now();
+        let next_prep = |queues: &mut Queues| match queues.next_for_ring(limits, 2, |_| true) {
+            Some(RingWork::PrepareBounceWrite { chunk, .. }) => chunk,
+            other => panic!("expected PrepareBounceWrite, got {other:?}"),
+        };
+
+        // 1. Uncontended bounce prep defers kernel inflight bytes and `issued_at`;
+        // arriving reads gate SQE admission at 16:1 and slice to 1 MiB.
+        let (done, last_report) = capture_report();
+        let write_job = admit_chunks(
+            &mut queues,
+            Direction::Write,
+            [chunk(Direction::Write, 4 * MIB)],
             done,
             now,
         );
-        assert_eq!(queues.next(LIMITS).unwrap().direction, Direction::Read);
-        assert_eq!(queues.next(LIMITS).unwrap().direction, Direction::Write);
-        // One write in flight is the share, though a slot is free.
-        assert_eq!(queues.next(LIMITS), None);
+        queues.release_write();
+        let prepared = next_prep(&mut queues);
+        assert_eq!(prepared.len, 4 * MIB);
+        assert_eq!(queues.pressure(now).inflight_bytes, 0);
+        assert_eq!(queues.pressure(now).queued_write_bytes, (4 * MIB) as u64);
+
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 8 * MIB); 3],
+            recorder().0,
+            now,
+        );
+        assert_eq!(
+            queues.admit_prepared_write(write_job, 4 * MIB, limits),
+            None
+        );
+        let (r1, r2) = (
+            queues.next_read(limits).unwrap(),
+            queues.next_read(limits).unwrap(),
+        );
+        let (admitted_len, epoch) = queues
+            .admit_prepared_write(write_job, 4 * MIB, limits)
+            .unwrap();
+        assert_eq!(admitted_len, MIB);
+        assert!(epoch.is_some());
+        assert_eq!(queues.pressure(now).inflight_bytes, (17 * MIB) as u64);
+        assert_eq!(queues.pressure(now).queued_write_bytes, (3 * MIB) as u64);
+        let r3 = queues.next_read(limits).unwrap();
+        assert_eq!(
+            queues.admit_prepared_write(write_job, 3 * MIB, limits),
+            None
+        );
+        queues.complete_partial_write_slice(write_job, MIB, 0, 3 * MIB, epoch);
+        for r in [r1, r2, r3] {
+            finish_and_report(&mut queues, r, Ok(()));
+        }
+
+        // Reads drained: remaining 3 MiB admits in full (`credit_epoch == None`).
+        // A short write retry after new reads arrive must not fabricate read credit.
+        assert_eq!(
+            queues.admit_prepared_write(write_job, 3 * MIB, limits),
+            Some((3 * MIB, None))
+        );
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 8 * MIB)],
+            recorder().0,
+            now,
+        );
+        queues.complete_partial_write_slice(write_job, 3 * MIB, 2 * MIB, 0, None);
+        assert_eq!(
+            queues.admit_prepared_write(write_job, 2 * MIB, limits),
+            None
+        );
+        let r4 = queues.next_read(limits).unwrap();
+        finish_and_report(&mut queues, r4, Ok(()));
+        assert_eq!(
+            queues.admit_prepared_write(write_job, 2 * MIB, limits),
+            Some((2 * MIB, None))
+        );
+        let mut finished = Vec::new();
+        queues.finish_write_slice_final(prepared, 2 * MIB, 2 * MIB, 0, Ok(()), 0, &mut finished);
+        report(finished);
+        let rep = last_report.lock().take().unwrap();
+        assert_eq!(rep.outcome, Ok(()));
+        assert_eq!(rep.rows, [RowOutcome::Ok]);
+        assert!(rep.queued.is_some());
+
+        // 2. Cancelling a preparing bounce write before SQE admission keeps `queued == None`.
+        let (done2, cancelled_report) = capture_report();
+        let w2 = admit_chunks(
+            &mut queues,
+            Direction::Write,
+            [chunk(Direction::Write, MIB)],
+            done2,
+            now,
+        );
+        queues.release_write();
+        let prep2 = next_prep(&mut queues);
+        assert!(queues.cancel(w2).is_none());
+        let mut finished = Vec::new();
+        queues.retire_prepared_write(prep2, MIB, Err(IoError::Cancelled), &mut finished);
+        report(finished);
+        let rep2 = cancelled_report.lock().take().unwrap();
+        assert_eq!(rep2.outcome, Err(IoError::Cancelled));
+        assert_eq!(rep2.rows, [RowOutcome::Skipped]);
+        assert_eq!(rep2.queued, None);
+
+        // 3. Uncontended bounce writes reach full `write_depth` (4) in two waves with `prepare_cap = 2`.
+        admit_chunks(
+            &mut queues,
+            Direction::Write,
+            [chunk(Direction::Write, MIB); 4],
+            recorder().0,
+            now,
+        );
+        for _ in 0..4 {
+            queues.release_write();
+        }
+        let mut active = Vec::new();
+        for wave in 0..2 {
+            let start = active.len();
+            for _ in 0..2 {
+                active.push(next_prep(&mut queues));
+            }
+            if wave == 0 {
+                assert_eq!(queues.next_for_ring(limits, 2, |_| true), None);
+            }
+            for c in &active[start..] {
+                assert_eq!(
+                    queues.admit_prepared_write(c.job, c.len, limits),
+                    Some((MIB, None))
+                );
+            }
+        }
+        assert_eq!(queues.pressure(now).inflight_bytes, (4 * MIB) as u64);
+        let mut finished = Vec::new();
+        for c in active {
+            queues.finish_write_slice_final(c, 0, MIB, 0, Ok(()), 0, &mut finished);
+        }
+        report(finished);
+
+        // 4. Sole contended direct write retains its 16:1 credit refund across `requeue_write`.
+        admit_chunks(
+            &mut queues,
+            Direction::Write,
+            [chunk(Direction::Write, MIB)],
+            recorder().0,
+            now,
+        );
+        queues.release_write();
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [
+                chunk(Direction::Read, 16 * MIB),
+                chunk(Direction::Read, MIB),
+            ],
+            recorder().0,
+            now,
+        );
+        let r_credit = queues.next_read(limits).unwrap();
+        let RingWork::Issue {
+            chunk: sole_write,
+            credit_epoch: sole_epoch,
+            ..
+        } = queues.next_for_ring(limits, 0, |_| false).unwrap()
+        else {
+            panic!("expected contended direct write Issue");
+        };
+        assert_eq!(sole_write.direction, Direction::Write);
+        assert!(sole_epoch.is_some());
+        let mut finished = Vec::new();
+        queues.requeue_write(sole_write, MIB, 0, 1, sole_epoch, &mut finished);
+        assert!(finished.is_empty());
+        let RingWork::Issue {
+            chunk: reissued_write,
+            retries: reissued_retries,
+            ..
+        } = queues.next_for_ring(limits, 0, |_| false).unwrap()
+        else {
+            panic!("expected refunded sole write to reissue without extra read credit");
+        };
+        assert_eq!(
+            (reissued_write.direction, reissued_retries),
+            (Direction::Write, 1)
+        );
+        let r_tail = queues.next_read(limits).unwrap();
+        for c in [r_credit, r_tail, reissued_write] {
+            queues.finish(c, Ok(()), &mut finished);
+        }
+        report(finished);
+    }
+
+    #[test]
+    fn concurrent_wakes_coalesce_for_each_queue_check() {
+        use std::sync::Barrier;
+        let shared = Shared::new(LIMITS, Some(new_test_eventfd()));
+        let raw_fd = shared.eventfd.as_ref().unwrap().as_raw_fd();
+        let barrier = Barrier::new(17);
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    for _ in 0..32 {
+                        barrier.wait();
+                        shared.queues.lock().admit(
+                            Direction::Read,
+                            [chunk(Direction::Read, 1)],
+                            recorder().0,
+                            Instant::now(),
+                        );
+                        shared.wake();
+                        barrier.wait();
+                    }
+                });
+            }
+            for _ in 0..32 {
+                shared.clear_wake_pending();
+                barrier.wait();
+                barrier.wait();
+                assert_eq!(read_eventfd(raw_fd), Some(1));
+                let mut queues = shared.queues.lock();
+                let mut finished = Vec::new();
+                for _ in 0..16 {
+                    let read = queues.next(LIMITS).unwrap();
+                    queues.finish(read, Ok(()), &mut finished);
+                }
+                assert_eq!(queues.next(LIMITS), None);
+                drop(queues);
+                report(finished);
+            }
+        });
+    }
+
+    #[test]
+    fn try_wake_recovers_from_uncontended_and_contended_eventfd_failures() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc,
+        };
+        let fd = new_test_eventfd();
+        let raw_fd = fd.as_raw_fd();
+        let mut shared = Shared::new(LIMITS, Some(fd));
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let hook_step = step.clone();
+        shared.notify_hook = Some(Box::new(move |fd| {
+            match hook_step.fetch_add(1, Ordering::SeqCst) {
+                // 0: uncontended failure; 1: subsequent uncontended wake succeeds.
+                0 => Err(io::Error::from_raw_os_error(libc::EBADF)),
+                1 | 3 => super::notify_eventfd(fd),
+                // 2: contended transient failure (retry 3 succeeds);
+                // 4..=5: contended persistent failure (initial + retry both fail).
+                2 | 4 => {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                }
+                5 => Err(io::Error::from_raw_os_error(libc::EIO)),
+                _ => super::notify_eventfd(fd),
+            }
+        }));
+
+        // 1. Uncontended failure resets to WAKE_IDLE without bricking future wakes.
+        assert_eq!(
+            shared.try_wake().unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_eq!(read_eventfd(raw_fd), None);
+        shared.try_wake().unwrap();
+        assert_eq!(read_eventfd(raw_fd), Some(1));
+        shared.try_wake().unwrap();
+        assert_eq!(read_eventfd(raw_fd), None);
+
+        // 2. Contended transient failure retries for the coalesced producer;
+        // 3. Contended double failure resets to WAKE_IDLE so later wakes still fire.
+        for (expect_err, expected_step) in [(false, 4usize), (true, 6)] {
+            shared.clear_wake_pending();
+            thread::scope(|scope| {
+                let winner = scope.spawn(|| shared.try_wake());
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                shared.try_wake().unwrap();
+                release_tx.send(()).unwrap();
+                let res = winner.join().unwrap();
+                if expect_err {
+                    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EIO));
+                } else {
+                    res.unwrap();
+                }
+            });
+            assert_eq!(step.load(Ordering::SeqCst), expected_step);
+            assert_eq!(read_eventfd(raw_fd), (!expect_err).then_some(1));
+            shared.try_wake().unwrap();
+            assert_eq!(read_eventfd(raw_fd), expect_err.then_some(1));
+        }
     }
 
     #[test]
@@ -1212,5 +2427,423 @@ mod tests {
         let wait = bucket.take(100, start).unwrap_err();
         assert!((wait.as_secs_f64() - 0.1).abs() < 1e-9);
         assert_eq!(bucket.take(100, start + Duration::from_millis(100)), Ok(()));
+    }
+
+    #[test]
+    fn coalesced_write_slicing_and_faults_account_rows_accurately() {
+        const MIB: usize = WRITE_CHUNK_MAX_BYTES;
+        let limits = Limits {
+            depth: 4,
+            write_depth: 2,
+        };
+        let now = Instant::now();
+
+        // 1. Contended 4 MiB coalesced write (256 x 16 KiB rows) sliced to 1 MiB under active reads.
+        let block = 16 * 1024;
+        let coalesced_256 = || -> Vec<Io> {
+            (0..256)
+                .map(|i| Io {
+                    file_offset: (i * block) as u64,
+                    address: i * block,
+                    len: block,
+                })
+                .collect()
+        };
+        let mut queues = Queues::default();
+        let (done, rep) = capture_report();
+        queues.admit_with_coalescing(
+            Direction::Write,
+            [chunk(Direction::Write, 4 * MIB)],
+            coalesced_256(),
+            BTreeMap::from([(0, 256)]),
+            done,
+            now,
+        );
+        queues.release_write();
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 16 * MIB); 2],
+            recorder().0,
+            now,
+        );
+        let r1 = queues.next(limits).unwrap();
+        assert_eq!(r1.direction, Direction::Read);
+        let w1 = queues.next(limits).unwrap();
+        assert_eq!((w1.direction, w1.len), (Direction::Write, MIB));
+        let r2 = queues.next(limits).unwrap();
+        assert_eq!(r2.direction, Direction::Read);
+        finish_and_report(&mut queues, w1, Ok(()));
+        assert!(rep.lock().is_none());
+        finish_and_report(&mut queues, r1, Ok(()));
+        finish_and_report(&mut queues, r2, Ok(()));
+        let w_rest = queues.next(limits).unwrap();
+        assert_eq!((w_rest.direction, w_rest.len), (Direction::Write, 3 * MIB));
+        finish_and_report(&mut queues, w_rest, Ok(()));
+        let finished = rep.lock().take().unwrap();
+        assert_eq!(finished.outcome, Ok(()));
+        assert_eq!(finished.rows, vec![RowOutcome::Ok; 256]);
+        assert_eq!(queues.stats().write_bytes, (4 * MIB) as u64);
+
+        // 2. Failing the first 1 MiB slice marks only the 64 overlapped rows Failed
+        //    and leaves the 192 rows covered only by the unissued 3 MiB remainder Skipped.
+        let (done_err, rep_err) = capture_report();
+        queues.admit_with_coalescing(
+            Direction::Write,
+            [chunk(Direction::Write, 4 * MIB)],
+            coalesced_256(),
+            BTreeMap::from([(0, 256)]),
+            done_err,
+            now,
+        );
+        queues.release_write();
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 16 * MIB)],
+            recorder().0,
+            now,
+        );
+        let r = queues.next(limits).unwrap();
+        let w = queues.next(limits).unwrap();
+        assert_eq!(w.len, MIB);
+        finish_and_report(&mut queues, w, Err(IoError::Os(libc::EIO)));
+        let failed = rep_err.lock().take().unwrap();
+        assert_eq!(failed.outcome, Err(IoError::Os(libc::EIO)));
+        let mut want = vec![RowOutcome::Failed; 64];
+        want.extend(vec![RowOutcome::Skipped; 192]);
+        assert_eq!(failed.rows, want);
+        finish_and_report(&mut queues, r, Ok(()));
+        assert!(queues.drained());
+
+        // 3. First 1 MiB slice succeeds, second 1 MiB slice fails with EIO, and the
+        //    unissued 2 MiB tail is dropped -> [0..64 Ok, 64..128 Failed, 128..256 Skipped].
+        let (done_mid, rep_mid) = capture_report();
+        queues.admit_with_coalescing(
+            Direction::Write,
+            [chunk(Direction::Write, 4 * MIB)],
+            coalesced_256(),
+            BTreeMap::from([(0, 256)]),
+            done_mid,
+            now,
+        );
+        queues.release_write();
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 16 * MIB); 2],
+            recorder().0,
+            now,
+        );
+        let r1 = queues.next(limits).unwrap();
+        let w1 = queues.next(limits).unwrap();
+        assert_eq!((w1.file_offset, w1.len), (0, MIB));
+        finish_and_report(&mut queues, w1, Ok(()));
+        let r2 = queues.next(limits).unwrap();
+        let w2 = queues.next(limits).unwrap();
+        assert_eq!((w2.file_offset, w2.len), (MIB as u64, MIB));
+        finish_and_report(&mut queues, w2, Err(IoError::Os(libc::EIO)));
+        let mid_failed = rep_mid.lock().take().unwrap();
+        assert_eq!(mid_failed.outcome, Err(IoError::Os(libc::EIO)));
+        let mut want_mid = vec![RowOutcome::Ok; 64];
+        want_mid.extend(vec![RowOutcome::Failed; 64]);
+        want_mid.extend(vec![RowOutcome::Skipped; 128]);
+        assert_eq!(mid_failed.rows, want_mid);
+        finish_and_report(&mut queues, r1, Ok(()));
+        finish_and_report(&mut queues, r2, Ok(()));
+        assert!(queues.drained());
+
+        // 4. Row straddling the 1 MiB slice boundary: [0..768 KiB), [768 KiB..1536 KiB),
+        //    [1536 KiB..2 MiB). Failing slice 1 marks rows 0 and 1 Failed and row 2 Skipped.
+        let straddle_ios = vec![
+            Io {
+                file_offset: 0,
+                address: 0,
+                len: 768 * 1024,
+            },
+            Io {
+                file_offset: (768 * 1024) as u64,
+                address: 768 * 1024,
+                len: 768 * 1024,
+            },
+            Io {
+                file_offset: (1536 * 1024) as u64,
+                address: 1536 * 1024,
+                len: 512 * 1024,
+            },
+        ];
+        let (done_straddle, rep_straddle) = capture_report();
+        queues.admit_with_coalescing(
+            Direction::Write,
+            [chunk(Direction::Write, 2 * MIB)],
+            straddle_ios,
+            BTreeMap::from([(0, 3)]),
+            done_straddle,
+            now,
+        );
+        queues.release_write();
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 16 * MIB)],
+            recorder().0,
+            now,
+        );
+        let r = queues.next(limits).unwrap();
+        let w = queues.next(limits).unwrap();
+        assert_eq!(w.len, MIB);
+        finish_and_report(&mut queues, w, Err(IoError::Os(libc::EIO)));
+        let straddle_rep = rep_straddle.lock().take().unwrap();
+        assert_eq!(
+            straddle_rep.rows,
+            vec![RowOutcome::Failed, RowOutcome::Failed, RowOutcome::Skipped]
+        );
+        finish_and_report(&mut queues, r, Ok(()));
+        assert!(queues.drained());
+
+        // 5. Bounce-prepared coalesced 4 MiB write failing on slice 2 (`done = 1 MiB`,
+        //    `issued_len = 1 MiB`, `prior_prepared_rem = 2 MiB`): prefix rows are Ok,
+        //    failed slice rows are Failed, and unissued remainder rows are Skipped.
+        let mut queues = Queues::default();
+        let (done_bounce, rep_bounce) = capture_report();
+        let bounce_job = queues.admit_with_coalescing(
+            Direction::Write,
+            [chunk(Direction::Write, 4 * MIB)],
+            coalesced_256(),
+            BTreeMap::from([(0, 256)]),
+            done_bounce,
+            now,
+        );
+        queues.release_write();
+        let RingWork::PrepareBounceWrite {
+            chunk: prepared, ..
+        } = queues.next_for_ring(limits, 2, |_| true).unwrap()
+        else {
+            panic!("expected PrepareBounceWrite");
+        };
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 16 * MIB); 2],
+            recorder().0,
+            now,
+        );
+        let r1 = queues.next_read(limits).unwrap();
+        let (len1, ep1) = queues
+            .admit_prepared_write(bounce_job, 4 * MIB, limits)
+            .unwrap();
+        assert_eq!(len1, MIB);
+        queues.complete_partial_write_slice(bounce_job, MIB, 0, 3 * MIB, ep1);
+        let r2 = queues.next_read(limits).unwrap();
+        let (len2, _ep2) = queues
+            .admit_prepared_write(bounce_job, 3 * MIB, limits)
+            .unwrap();
+        assert_eq!(len2, MIB);
+        let mut finished = Vec::new();
+        queues.finish_write_slice_final(
+            prepared,
+            MIB,
+            MIB,
+            MIB,
+            Err(IoError::Os(libc::EIO)),
+            2 * MIB,
+            &mut finished,
+        );
+        report(finished);
+        let bounce_rep = rep_bounce.lock().take().unwrap();
+        assert_eq!(bounce_rep.outcome, Err(IoError::Os(libc::EIO)));
+        assert_eq!(bounce_rep.rows, want_mid);
+        finish_and_report(&mut queues, r1, Ok(()));
+        finish_and_report(&mut queues, r2, Ok(()));
+        assert!(queues.drained());
+    }
+
+    #[test]
+    fn completed_rows_in_prefix_credits_straddling_row_after_split() {
+        const MIB: usize = 1 << 20;
+        let limits = Limits {
+            depth: 4,
+            write_depth: 2,
+        };
+        let now = Instant::now();
+        let mut queues = Queues::default();
+        // Row 0: [0, 1536 KiB) straddles the 1 MiB dynamic split boundary;
+        // Row 1: [1536 KiB, 3584 KiB).
+        let ios = vec![
+            Io {
+                file_offset: 0,
+                address: 0,
+                len: 1536 * 1024,
+            },
+            Io {
+                file_offset: (1536 * 1024) as u64,
+                address: 1536 * 1024,
+                len: 2048 * 1024,
+            },
+        ];
+        let (done_cb, rep) = capture_report();
+        let job = queues.admit_with_coalescing(
+            Direction::Write,
+            [chunk(Direction::Write, 3584 * 1024)],
+            ios,
+            BTreeMap::from([(0, 2)]),
+            done_cb,
+            now,
+        );
+        queues.release_write();
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 16 * MIB)],
+            recorder().0,
+            now,
+        );
+        let r = queues.next(limits).unwrap();
+        let w1 = queues.next(limits).unwrap();
+        assert_eq!(w1.file_offset, 0);
+        assert_eq!(w1.len, MIB);
+        finish_and_report(&mut queues, w1, Ok(()));
+        // Reads drain so w2 ([1 MiB, 3584 KiB)) enters PrepareBounceWrite whole.
+        finish_and_report(&mut queues, r, Ok(()));
+        let RingWork::PrepareBounceWrite { chunk: w2, .. } =
+            queues.next_for_ring(limits, 2, |_| true).unwrap()
+        else {
+            panic!("expected PrepareBounceWrite for w2");
+        };
+        assert_eq!(w2.file_offset, MIB as u64);
+        assert_eq!(w2.len, 2560 * 1024);
+        // Reads resume, slicing w2: slice 1 [1 MiB, 2 MiB) succeeds (completing
+        // straddling Row 0 at 1536 KiB), then slice 2 [2 MiB, 3 MiB) fails EIO.
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 16 * MIB); 2],
+            recorder().0,
+            now,
+        );
+        let r1 = queues.next_read(limits).unwrap();
+        let (len1, ep1) = queues.admit_prepared_write(job, w2.len, limits).unwrap();
+        assert_eq!(len1, MIB);
+        queues.complete_partial_write_slice(job, MIB, 0, w2.len - MIB, ep1);
+        let r2 = queues.next_read(limits).unwrap();
+        let (len2, _ep2) = queues
+            .admit_prepared_write(job, w2.len - MIB, limits)
+            .unwrap();
+        assert_eq!(len2, MIB);
+        let mut finished = Vec::new();
+        queues.finish_write_slice_final(
+            w2,
+            MIB,
+            MIB,
+            MIB,
+            Err(IoError::Os(libc::EIO)),
+            w2.len - 2 * MIB,
+            &mut finished,
+        );
+        report(finished);
+        let report = rep.lock().take().unwrap();
+        assert_eq!(report.outcome, Err(IoError::Os(libc::EIO)));
+        assert_eq!(report.rows, vec![RowOutcome::Ok, RowOutcome::Failed]);
+        finish_and_report(&mut queues, r1, Ok(()));
+        finish_and_report(&mut queues, r2, Ok(()));
+        assert!(queues.drained());
+    }
+
+    #[test]
+    fn cancelled_write_after_partial_progress_credits_completed_prefix_rows() {
+        const MIB: usize = 1 << 20;
+        let limits = Limits {
+            depth: 4,
+            write_depth: 2,
+        };
+        let now = Instant::now();
+        let ios = |rows: usize, row_len: usize| -> Vec<Io> {
+            (0..rows)
+                .map(|i| Io {
+                    file_offset: (i * row_len) as u64,
+                    address: i * row_len,
+                    len: row_len,
+                })
+                .collect()
+        };
+
+        // 1. Prepared bounce write cancelled after slice 1 completes.
+        let mut queues = Queues::default();
+        let (done_cb, rep) = capture_report();
+        let job = queues.admit_with_coalescing(
+            Direction::Write,
+            [chunk(Direction::Write, 2 * MIB)],
+            ios(4, MIB / 2),
+            BTreeMap::from([(0, 4)]),
+            done_cb,
+            now,
+        );
+        queues.release_write();
+        let RingWork::PrepareBounceWrite {
+            chunk: prepared, ..
+        } = queues.next_for_ring(limits, 2, |_| true).unwrap()
+        else {
+            panic!("expected PrepareBounceWrite");
+        };
+        admit_chunks(
+            &mut queues,
+            Direction::Read,
+            [chunk(Direction::Read, 16 * MIB)],
+            recorder().0,
+            now,
+        );
+        let r = queues.next_read(limits).unwrap();
+        let (len1, ep1) = queues.admit_prepared_write(job, 2 * MIB, limits).unwrap();
+        assert_eq!(len1, MIB);
+        queues.complete_partial_write_slice(job, MIB, 0, MIB, ep1);
+        assert!(queues.cancel(job).is_none());
+        let mut finished = Vec::new();
+        queues.retire_prepared_write(prepared, MIB, Err(IoError::Cancelled), &mut finished);
+        report(finished);
+        let report_val = rep.lock().take().unwrap();
+        assert_eq!(report_val.outcome, Err(IoError::Cancelled));
+        assert_eq!(
+            report_val.rows,
+            vec![
+                RowOutcome::Ok,
+                RowOutcome::Ok,
+                RowOutcome::Skipped,
+                RowOutcome::Skipped,
+            ]
+        );
+        finish_and_report(&mut queues, r, Ok(()));
+        assert!(queues.drained());
+
+        // 2. Direct write requeued after aligned partial progress when cancelled.
+        let mut queues = Queues::default();
+        let (done_cb, rep) = capture_report();
+        let job = queues.admit_with_coalescing(
+            Direction::Write,
+            [chunk(Direction::Write, 3 * crate::ALIGNMENT)],
+            ios(3, crate::ALIGNMENT),
+            BTreeMap::from([(0, 3)]),
+            done_cb,
+            now,
+        );
+        queues.release_write();
+        let w = queues.next(limits).unwrap();
+        assert!(queues.cancel(job).is_none());
+        let mut finished = Vec::new();
+        queues.requeue_write(
+            w,
+            3 * crate::ALIGNMENT,
+            crate::ALIGNMENT,
+            0,
+            None,
+            &mut finished,
+        );
+        report(finished);
+        let report_val = rep.lock().take().unwrap();
+        assert_eq!(report_val.outcome, Err(IoError::Cancelled));
+        assert_eq!(
+            report_val.rows,
+            vec![RowOutcome::Ok, RowOutcome::Skipped, RowOutcome::Skipped]
+        );
+        assert!(queues.drained());
     }
 }

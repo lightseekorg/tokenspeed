@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,16 @@
 #include "cache/core/cache_types.h"
 
 namespace tokenspeed {
+
+// Saturating `now_us + lifetime_us` without signed-overflow UB, including when
+// `now_us` is negative.
+inline std::int64_t PeerDeadline(std::int64_t now_us, std::int64_t lifetime_us) noexcept {
+    std::int64_t deadline_us{};
+    if (__builtin_add_overflow(now_us, lifetime_us, &deadline_us)) {
+        return lifetime_us > 0 ? std::numeric_limits<std::int64_t>::max() : std::numeric_limits<std::int64_t>::min();
+    }
+    return deadline_us;
+}
 
 // Canonicalize DP0's non-canonical "<host>:<port>/0", "/00", "/+0", etc.
 // aliases to "<host>:<port>", matching Rust `u32::parse() == Ok(0)`.
@@ -59,7 +70,9 @@ inline std::string_view CanonicalPeerEndpoint(std::string_view endpoint) {
 // may select kDevice to serve its resident history.
 enum class PeerLandingTier { kDevice, kHost };
 
-// Explicit at the runtime/scheduler boundary; nothing here has a default.
+// Explicit at the runtime/scheduler boundary; required limits, lifetimes,
+// timeouts, and incarnation are zero-initialized and rejected by Validate()
+// when left at zero.
 struct PeerConfig {
     // The name other replicas address this one by, as the router's holder
     // hint carries it. A lease names its reader by it.
@@ -68,26 +81,26 @@ struct PeerConfig {
     // ids count from it, so no lease of a restarted reader meets a holder's
     // lease of the reader it replaced. Nonzero and 32-bit: the ids count up
     // from incarnation << 32.
-    std::uint64_t incarnation;
+    std::uint64_t incarnation{0};
     // Holder: leases held at once. A lookup past it is answered with a miss.
-    std::int32_t max_leases;
+    std::int32_t max_leases{0};
     // Holder: how long a soft pin (a lookup's) and a hard pin last.
-    std::int64_t soft_pin_us;
-    std::int64_t hard_pin_us;
+    std::int64_t soft_pin_us{0};
+    std::int64_t hard_pin_us{0};
     // Reader: how long a request waits for a lookup's answer.
-    std::int64_t lookup_timeout_us;
+    std::int64_t lookup_timeout_us{0};
     // Reader: the smallest extension of the local hit worth a fetch.
-    std::int32_t min_fetch_tokens;
+    std::int32_t min_fetch_tokens{0};
     // Reader: where landings go.
-    PeerLandingTier landing_tier;
+    PeerLandingTier landing_tier{PeerLandingTier::kDevice};
     // Reader, Host landings: the bytes landings hold per rank, and how
     // long a landed prefix is held for its request's admission. Zero with
     // a Device-only exporter.
-    std::int64_t max_host_landing_bytes;
-    std::int64_t host_ready_timeout_us;
+    std::int64_t max_host_landing_bytes{0};
+    std::int64_t host_ready_timeout_us{0};
     bool versioned_shards{false};
     std::vector<std::int64_t> host_block_bytes;
-    std::int32_t host_rank_count;
+    std::int32_t host_rank_count{0};
     void Validate() const;
 };
 
@@ -115,11 +128,10 @@ struct PeerPage {
     std::int32_t slot{0};
     CacheTier tier{CacheTier::kDevice};
     std::int32_t block_id{0};
+    std::uint64_t slot_gen{0};  // Disk allocation identity.
 
     bool operator==(const PeerPage&) const = default;
 };
-
-inline constexpr std::int32_t kPeerStateSlot = 1;
 
 // Reader -> holder: a waiting prompt's question, sent once.
 struct PeerLookupRequest {

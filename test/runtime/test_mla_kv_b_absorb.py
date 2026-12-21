@@ -34,6 +34,8 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
+from tokenspeed.runtime.layers.attention.dcp import comm  # noqa: E402
 from tokenspeed.runtime.layers.linear import ReplicatedLinear  # noqa: E402
 from tokenspeed.runtime.layers.quantization.fp8 import (  # noqa: E402
     Fp8Config,
@@ -43,6 +45,12 @@ from tokenspeed.runtime.models.deepseek_v3 import (  # noqa: E402
     DeepseekV3ForCausalLM,
     absorb_mla_kv_b_proj,
 )
+from tokenspeed.runtime.models.glm5 import (  # noqa: E402
+    GlmMoeDsaAttention,
+    GlmMoeDsaForCausalLM,
+)
+from tokenspeed.runtime.models.glm53_flash import Glm53FlashAttention  # noqa: E402
+from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention  # noqa: E402
 
 HEADS, NOPE, VDIM, LATENT, BLOCK = 2, 128, 128, 256, 128
 
@@ -64,6 +72,7 @@ class _Attention(nn.Module):
         self.v_head_dim = VDIM
         self.w_kc: torch.Tensor | None = None
         self.w_vc: torch.Tensor | None = None
+        self.group_value_weight: torch.Tensor | None = None
 
 
 def _fp8_config(block: list[int] | None) -> Fp8Config:
@@ -139,6 +148,76 @@ def test_deepseek_v3_post_load_refuses_a_per_tensor_fp8_kv_b():
 
     with pytest.raises(NotImplementedError, match="block-FP8 kv_b_proj"):
         lm.post_load_weights()
+
+
+def _dsa_attention(attention_cls: type) -> nn.Module:
+    """A GLM DSA attention of ``attention_cls`` with only what absorption and
+    the KVP group's W_UV replica read, absorbed k-major (Kimi K3.1 owns a
+    value weight only so), at KVP2."""
+    attn = object.__new__(attention_cls)
+    nn.Module.__init__(attn)
+    attn.kv_b_proj = _Attention(None).kv_b_proj
+    attn.qk_nope_head_dim = NOPE
+    attn.v_head_dim = VDIM
+    attn.w_kc = attn.w_vc = None
+    attn.absorbed_weights_k_major = True
+    attn.mapping = Mapping(
+        rank=0, world_size=2, attn_tp_size=2, attn_dp_size=1, attn_kvp_size=2
+    )
+    return attn
+
+
+def _glm5_post_load(attn: nn.Module) -> None:
+    """GLM-5's post-load over one layer of ``attn``, which a live weight
+    update re-runs."""
+    lm = object.__new__(GlmMoeDsaForCausalLM)
+    nn.Module.__init__(lm)
+    lm.config = PretrainedConfig(num_hidden_layers=1)
+    layer = nn.Module()
+    layer.self_attn = attn
+    lm.model = nn.Module()
+    lm.model.layers = nn.ModuleList([layer])
+    lm.post_load_weights()
+
+
+@pytest.mark.parametrize(
+    ("attention_cls", "rederive"),
+    [
+        (GlmMoeDsaAttention, _glm5_post_load),
+        (Glm53FlashAttention, Glm53FlashAttention._prepare_absorbed_mla_weights),
+        (KimiK31SparseMLAAttention, absorb_mla_kv_b_proj),
+    ],
+    ids=["glm5", "glm53_flash", "kimi_k31"],
+)
+def test_a_weight_update_refreshes_the_group_value_weight_in_place(
+    monkeypatch, attention_cls, rederive
+):
+    """Re-deriving ``w_vc`` after a live weight update re-gathers the KVP
+    group's W_UV replica into the storage captured graphs read, on every GLM
+    DSA attention; the first derivation, before the replica exists, gathers
+    nothing."""
+    gathers = []
+
+    def all_gather_single(output, payload, ranks):
+        # Rank 1 holds rank 0's heads negated.
+        gathers.append(ranks)
+        output.view(2, -1).copy_(torch.stack((payload, -payload)))
+
+    monkeypatch.setattr(comm, "all_gather_single", all_gather_single)
+    attn = _dsa_attention(attention_cls)
+    attn.kv_b_proj.weight.data.normal_()
+    rederive(attn)
+    assert not gathers
+    replica = torch.zeros((2 * HEADS, VDIM, LATENT), dtype=torch.bfloat16)
+    attn.group_value_weight = replica
+
+    attn.kv_b_proj.weight.data.normal_()
+    rederive(attn)
+
+    assert gathers == [(0, 1)]
+    assert attn.group_value_weight is replica
+    local = attn.w_vc.transpose(1, 2)
+    torch.testing.assert_close(replica, torch.cat((local, -local)), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

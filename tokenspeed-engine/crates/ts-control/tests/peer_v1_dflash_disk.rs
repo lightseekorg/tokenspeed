@@ -1,3 +1,23 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 //! End-to-end multi-rank PyO3 integration tests for combining Disk-tier peer
 //! prefix sharing with DFLASH head-sharded sliding-window draft caches:
 //! 3-group layout (`draft` SWA with sink + window, `full` FullSuffix
@@ -553,13 +573,17 @@ impl DflashReplica {
                     None,
                 )
                 .unwrap();
-                let (executor, disk_layout, ring, slot_bytes) = tier.push_source().unwrap();
+                let (executor, disk_layout, ring, slot_bytes, pack_slots) =
+                    tier.push_source().unwrap();
                 let bounds: Vec<i64> = disk_layout
                     .groups
                     .iter()
                     .map(|g| (1 + disk_layout.num_lcm_blocks * g.packing * g.shard_count) as i64)
                     .collect();
                 push.serve(PushSource {
+                    pack_slots,
+                    read_ahead: 24,
+                    verifier: None,
                     executor,
                     disk_layout,
                     writer: Arc::new(ArenaWriter {

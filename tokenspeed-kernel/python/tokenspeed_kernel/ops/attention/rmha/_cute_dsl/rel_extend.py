@@ -73,8 +73,9 @@ def _compile_fwd_varlen(
     assert not blockscaled or paged, "blockscaled varlen requires the paged path"
     import cutlass.cute as cute
     from flash_attn.cute.cute_dsl_utils import to_cute_tensor
-
-    from .flash_fwd_sm100_bias import FlashAttentionForwardSm100
+    from tokenspeed_kernel.ops.attention.rmha._cute_dsl.flash_fwd_sm100_bias import (
+        FlashAttentionForwardSm100,
+    )
 
     kernel = FlashAttentionForwardSm100(
         head_dim=head_dim,
@@ -200,8 +201,9 @@ def _compile_fwd_varlen(
 def _compile_shear(extent, is_local, dtype, paged):
     import cutlass.cute as cute
     from flash_attn.cute.cute_dsl_utils import to_cute_tensor
-
-    from .shearing_bias import ShearingBias
+    from tokenspeed_kernel.ops.attention.rmha._cute_dsl.shearing_bias import (
+        ShearingBias,
+    )
 
     shear = ShearingBias(
         rel_extent=extent,
@@ -252,8 +254,7 @@ def _compile_shear(extent, is_local, dtype, paged):
 def _compile_prep():
     import cutlass.cute as cute
     from flash_attn.cute.cute_dsl_utils import to_cute_tensor
-
-    from .cu_blocks_kernels import (
+    from tokenspeed_kernel.ops.attention.rmha._cute_dsl.cu_blocks_kernels import (
         CuBlocksToBatchKernel,
         CuSeqlensToBlocksKernel,
     )

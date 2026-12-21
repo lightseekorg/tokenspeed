@@ -231,7 +231,7 @@ protected:
 };
 
 TEST(GdsAdmission, NoEvictionStillPublishesAndAllocates) {
-    for (const auto config : {PrefixCacheEvictionConfig::Lru(), PrefixCacheEvictionConfig::Gds({0.25, 0})}) {
+    for (const auto& config : {PrefixCacheEvictionConfig::Lru(), PrefixCacheEvictionConfig::Gds({0.25, 0})}) {
         SCOPED_TRACE(config.policy == PrefixCacheEvictionConfig::Policy::kGds ? "gds" : "lru");
         BlockPool device{16, {1, 1}};
         auto cache = MakeCoordinator(Specs(), kPage, device, false, nullptr, nullptr, nullptr, false, false, 0);
@@ -282,6 +282,21 @@ TEST_F(GdsEviction, AdmissionCommitsGdsMetadataWithoutPhysicalVictims) {
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0.8);
     EXPECT_EQ(cache.GdsStats().committed_plans, 1u);
     cache.Free(tables);
+}
+
+TEST_F(GdsEviction, EvictionWatermarkUsesCheckpointPolicyWithoutARequest) {
+    Point r4{16}, r8{32};
+    Publish(r4);
+    Publish(r8);
+    Use(r4);
+    Use(r8);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{1, 1}, 0.98, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 1u);
+    EXPECT_GE(device.NumEmptyLcmBlocks(), 2);
+    EXPECT_GT(cache.DeviceEvictions().watermark.blocks, 0u);
+    EXPECT_EQ(cache.DeviceEvictions().admission.blocks, 0u);
 }
 
 TEST_F(GdsEviction, SharedPrefixChangesTheSizeWithoutRefreshingTheStamp) {
@@ -787,10 +802,22 @@ protected:
                   reject_incoming ? resident_tokens : 0);
         EXPECT_EQ(cache.GdsStats().logical_evictions, fresh ? 0u : 1u);
         EXPECT_EQ(cache.GdsStats().logical_rejections, fresh ? 1u : 0u);
-        if (fresh) EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 0);
+        if (fresh) {
+            EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 0);
+        }
         EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
     }
 };
+
+TEST_F(GdsWriteBack, ZeroWatermarkDemandDoesNotCommitAnEmptyPlan) {
+    const Point point{16};
+    Publish(point);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{0, 0}, 0.95, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 0u);
+    EXPECT_TRUE(Holds(point));
+}
 
 TEST_F(GdsWriteBack, FreshLossChargesPublishedProductionOnlyAtCommit) {
     CompareHostLoss(16, 32, true, true);
@@ -920,6 +947,26 @@ TEST_F(GdsEviction, CancelledImportDropsItsMetadataWithoutChangingResidency) {
     }
     EXPECT_EQ(tree.Size(), 0u);
     EXPECT_EQ(tree.PrefixSegments(), 0u);
+}
+
+TEST_F(GdsWriteBack, EvictionCountsOnlyCopiesStillOnTheOtherTier) {
+    const Point point{8};
+    Publish(point);
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+    const CacheKey last{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    for (const auto& key : {first, last}) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, first));
+    const auto location = CacheCoordinatorTestAccess::DeviceLocationOf(cache, 0, last);
+    ASSERT_TRUE(location);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *location));
+    EXPECT_EQ(cache.DeviceEvictions().admission.host_resident, 1u);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, last));
+    EXPECT_EQ(cache.Evictor().HostEvictions().lru.blocks, 2u);
+    EXPECT_EQ(cache.Evictor().HostEvictions().lru.device_resident, 1u);
 }
 
 TEST_F(GdsWriteBack, HostSuffixChangesInvalidateAndRepairIndexedRoutes) {
@@ -1300,10 +1347,11 @@ TEST(GdsCapacityCompleteness, EveryFeasibleLegacyAdmissionAlsoFitsGds) {
                     while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
                     std::vector<BlockTable> tables(2);
                     const auto admission = AdmitForTest(cache, tables, tokens);
-                    if (!gds)
+                    if (!gds) {
                         lru_fits = admission.has_value();
-                    else if (lru_fits)
+                    } else if (lru_fits) {
                         EXPECT_TRUE(admission);
+                    }
                     cache.Free(tables);
                 }
             }

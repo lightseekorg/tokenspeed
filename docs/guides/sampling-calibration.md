@@ -15,8 +15,8 @@ top-p 1, min-p 0, and no penalties. The runner supplies no sampling seed or
 request ID; `generate_request` creates a fresh ID for each request.
 
 The native Engine's common `sample_with_diagnostics` boundary computes the
-cumulative diagnostic for all sampling backends, including the FlashInfer and
-Triton families. After the common NaN audit and grammar-bitmask wait, it copies
+cumulative diagnostic for every sampling backend that supports it, including
+the FlashInfer and Triton families. After the common NaN audit and grammar-bitmask wait, it copies
 target score logits and applies the grammar mask in packed output order.
 It then calls the backend's existing sampling path and scores its final,
 TP-agreed tokens, after a drafter's rewrite of its verify outputs. Backends
@@ -25,7 +25,7 @@ logprob algorithms remain unchanged. A backend only declares
 `_SUPPORTS_OUTPUT_CUMULATIVE_PROBS` once `sample()` and `verify()` return one
 token per score row and write aligned `next_token_logprobs` on every route;
 the engine refuses the diagnostic at startup for a backend that does not
-(every in-tree backend does). Direct backend calls and HTTP frontend
+(of the in-tree backends, only Sonic does not). Direct backend calls and HTTP frontend
 transport are outside this Engine-only boundary.
 
 Chain speculative verification is supported. Every
@@ -229,9 +229,8 @@ To exercise multi-token verification without draft weights:
    engine configuration.
 2. Run `gsm8k` with more than one output token per request.
 
-`DUMMY` proposes deterministic candidates and uses real target-only rejection;
-it does not support `--enable-speculative-sampling` with recorded draft
-probabilities. Keep both acceptance overrides disabled. One-token `prefill`
+`DUMMY` records a one-hot proposal for each deterministic candidate.
+Keep both acceptance overrides disabled. One-token `prefill`
 runs do not exercise speculative verification. Large-vocabulary `DUMMY`
 proposals usually reject, so inspect `spec_verify_ct` and `accept_draft_tokens` in the raw
 completions and use controlled verifier tests for acceptance and bonus coverage.
@@ -262,6 +261,8 @@ configuration (`--engine-config`, `--num-engines`, `--routing`, and
 
 ## Results and limits
 
+The following sections describe the output of a run and how to interpret it.
+
 ### Output artifacts
 
 The runner writes the following files to the output directory, which must
@@ -270,6 +271,9 @@ already exist and be empty:
 - `run.json`, `engine-args.json`, `engines.json`, and `plan.json` for the declared
   experiment and engine registration.
 - `raw/` records with request IDs, input IDs, parameters, and native completions.
+  Binary fields use a tagged object such as `{"encoding":"hex","data":"00ff"}`.
+  An empty byte payload has an empty `data` string. Request timing retains
+  its nested clock and event fields.
 - `observations.jsonl` with every counted token, score, cumulative mass, client
   random number, quantile, and bin.
 - `report.json` with bin counts, inclusive tails, the familywise p-value,

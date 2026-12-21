@@ -13,6 +13,12 @@ section on this page). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
 
+On Blackwell, V4.1 fused decode can write the sliding-window KV rows
+during Q-latent normalization and FP8 quantization. When an index source
+can run its indexer on an auxiliary stream, the main stream writes those
+rows after Q projection so the write overlaps the indexer. Both paths
+hand FlashMLA an unrotated query and reuse the completed cache write.
+
 For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
 can write the query prefix directly from FP32 accumulation to FP8. The same
 MLA prologue entry completes its activation-dtype tail and writes latent KV
@@ -22,6 +28,11 @@ write/query-packing launch, leaving the prepared FP8 prefix untouched.
 When the decode top-k `StreamFork` has an auxiliary stream, DSA decode instead
 keeps the MLA prologue on the main stream to overlap with the forked top-k
 rather than folding it into the index-K write.
+
+Kimi-K3.1 DSA projects the index key and head weights together with BF16
+QKV-a and the gate in prefill and decode. With projection TP, each shard
+computes its share of the combined projection and the existing all-to-all
+restores local token rows. The cache writes read views of that result.
 
 ## One entry per attention shape
 
@@ -181,6 +192,10 @@ per activation).
 In the fused solutions the steps compute in fp32. Outputs normally round once.
 For FP4 caches the Triton prologue preserves activation rounding after Q/K
 normalization and RoPE before packing the cache or casting the query.
+On gfx950, native FP16 cache and query outputs use direct FP16 rounding for
+rotation and, when requested, pre-rotation normalization, matching the standalone
+RoPE and `qk_rmsnorm` kernels at halfway cases. This correction is verified on
+gfx950; the standalone rounding behavior on gfx12 has not been verified.
 Relative head steps are `rel_mha_head_norms`'
 numerics: each clipped or normalized head rounds once, the relative logits are
 the matmul of the stored clipped heads, and the cache rows are the rounded
@@ -211,6 +226,10 @@ head's statistic in the per-head norm kernel's order and rounds the normalized
 heads before rotating, so the two produce the same bytes. An override naming
 another fails rather than drop that rounding point. Norm-module pairs keep their current
 selection, and models still never normalize heads themselves.
+
+With bitwise numerics, the regular Triton kernel keeps its decode tile for
+fused QK norm that rounds after rotation. Materialized and FP4 norms already
+use a fixed reduction order.
 
 Solutions that round once produce the same bytes wherever two serve a request.
 Tests compare them byte for byte. The CUDA and Triton `embedding.rope`
@@ -280,6 +299,11 @@ slots and an ownership mask. Rows another rank owns, and padding rows, resolve
 to slot 0 with a False mask, and every latent store skips them. Head caches
 are never sharded, so their pools take no mask. Without a placement the slots
 pass through and the mask is None.
+
+Index-K and latent KV writes at the same versioned slots and placement
+share one translation per forward on CUDA and ROCm. Resolve it on the main
+stream before the writers fork. Each draft window invalidates the previous
+translation, and graph replay recomputes it from the refreshed slots.
 
 Under query context parallelism a rank computes only its shard of the extend
 rows but may own pages of rows another rank computed, so the write gathers

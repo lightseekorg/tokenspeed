@@ -33,7 +33,6 @@
 #include <spdlog/spdlog.h>
 
 #include "cache/prefix/prefix_hasher.h"
-#include "core/profile_span.h"
 #include "fsm/peer_events.h"
 #include "fsm/storage_events.h"
 #include "scheduler/scheduler.h"
@@ -78,11 +77,7 @@ bool Scheduler::awaitsStateCommit(std::uint32_t group, std::int32_t page) const 
 
 namespace {
 
-constexpr std::int32_t kMaxPeerDiskWaitPlans = 4;
-
-std::int64_t Deadline(std::int64_t now_us, std::int64_t lifetime_us) {
-    return now_us + std::min(lifetime_us, std::numeric_limits<std::int64_t>::max() - now_us);
-}
+constexpr std::int64_t kMaxPeerDiskWaitUs = 50'000;
 
 }  // namespace
 
@@ -140,6 +135,9 @@ void Scheduler::handleEvent(const cache::PeerTick& event) {
             spdlog::debug("[Peer] rid={} Host landing's ready hold expired before admission", request->Id());
             admission->storage_hold.reset();
             admission->storage_base_hold.reset();
+            if (admission->peer_landing) {
+                admission->peer_landing->ready_hold_expired = true;
+            }
         }
     }
 }
@@ -212,8 +210,9 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                 active->admission.storage_hold,
                 fsm::StorageReadyHold{.lease = std::move(active->host_grant->landing), .deadline_us = peer_now_us_});
         }
+        PeerHostLandings::Finished finished;
         if (const std::optional<std::int32_t> landed =
-                peer_host_landings_->Finish(event.request_id, event.num_tokens)) {
+                peer_host_landings_->Finish(event.request_id, event.num_tokens, &finished)) {
             const auto* owner = request ? request->GetIf<fsm::PeerLooking>() : nullptr;
             const bool owns_landing = owner && owner->admission.storage_hold &&
                                       owner->admission.storage_hold->lease.IssuedBy(*peer_host_landings_);
@@ -230,7 +229,12 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                 looking->admission.storage_hold->lease.IssuedBy(*peer_host_landings_)) {
                 if (*landed > 0) {
                     looking->admission.storage_hold->deadline_us =
-                        Deadline(peer_now_us_, config_.peer_config->host_ready_timeout_us);
+                        PeerDeadline(peer_now_us_, config_.peer_config->host_ready_timeout_us);
+                    looking->admission.peer_landing = fsm::PeerLandingOutcome{
+                        .begin_tokens = finished.begin_tokens,
+                        .end_tokens = finished.end_tokens,
+                        .has_tail = finished.has_tail,
+                    };
                     if (saved_base) {
                         looking->admission.storage_base_hold = std::move(saved_base);
                     }
@@ -246,8 +250,15 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                 std::optional<fsm::StorageReadyHold> base;
                 if (*landed > 0) base = std::exchange(request->AdmissionResourcesPtr()->storage_hold, std::nullopt);
                 request->Apply(fsm::FinishPrefetchEvent{
-                    *landed > 0 ? std::optional{Deadline(peer_now_us_, config_.peer_config->host_ready_timeout_us)}
+                    *landed > 0 ? std::optional{PeerDeadline(peer_now_us_, config_.peer_config->host_ready_timeout_us)}
                                 : std::nullopt});
+                if (*landed > 0) {
+                    request->AdmissionResourcesPtr()->peer_landing = fsm::PeerLandingOutcome{
+                        .begin_tokens = finished.begin_tokens,
+                        .end_tokens = finished.end_tokens,
+                        .has_tail = finished.has_tail,
+                    };
+                }
                 if (base) request->AdmissionResourcesPtr()->storage_base_hold = std::move(base);
             }
             return;
@@ -306,8 +317,17 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
         peer_host_landings_->ContainsRequest(grant->lookup.request_id))
         return std::nullopt;
     const auto grain = config_.prefix_granularity;
-    const auto hashes = std::span(grant->lookup.prefix_hashes).first(num_tokens / grain);
-    const auto tokens = std::span(grant->lookup.tokens).first(num_tokens);
+    const auto num_prefix_pages = static_cast<std::size_t>(num_tokens / grain);
+    const auto token_count = static_cast<std::size_t>(num_tokens);
+    if (num_prefix_pages > grant->lookup.prefix_hashes.size() || token_count > grant->lookup.tokens.size()) {
+        spdlog::warn(
+            "ReservePeerHost: declining out-of-range peer offer (lease={}, num_tokens={}, prefix_pages={}, "
+            "lookup_hashes={}, lookup_tokens={})",
+            lease.id, num_tokens, num_prefix_pages, grant->lookup.prefix_hashes.size(), grant->lookup.tokens.size());
+        return std::nullopt;
+    }
+    const auto hashes = std::span(grant->lookup.prefix_hashes).first(num_prefix_pages);
+    const auto tokens = std::span(grant->lookup.tokens).first(token_count);
     std::optional<TailPublication> tail;
     if (auto count = num_tokens % grain) {
         const ContentHash prior = hashes.empty() ? ContentHash{} : ContentHash{hashes.back()};
@@ -353,11 +373,11 @@ std::optional<PeerHostLandings::Started> Scheduler::reservePeerHost(Request& req
     const PrefixProbe probe = coordinator_.Prober().ProbePromptPrefix(prompt);
     const std::int32_t local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (local >= hit.num_tokens) {
-        request.peer_local_reason = "local_caught_up";
+        request.peer_local_reason = "local_sufficient";
         return std::nullopt;
     }
     auto landing = peer_host_landings_->Start(prompt, request.Id(), hit.lease, request.PeerHolder(), local);
-    if (!landing) request.peer_local_reason = "host_reservation";
+    if (!landing) request.peer_local_reason = "local_blocked";
     return landing;
 }
 
@@ -397,7 +417,7 @@ void Scheduler::startPeerHostLanding(Request& request) {
                                           std::move(tail)});
 }
 
-void Scheduler::preparePeer(Request& request) {
+void Scheduler::preparePeer(Request& request, bool planning_forward) {
     auto* submitted = request.GetIf<fsm::Submitted>();
     if (submitted == nullptr) {
         return;
@@ -409,7 +429,7 @@ void Scheduler::preparePeer(Request& request) {
         // admission can use the remaining cache capacity (cache-concepts.md).
         submitted->admission.peer_hit.reset();
         submitted->admission.peer_prepared = true;
-        request.peer_local_reason = "reader_retirement_pending";
+        request.peer_local_reason = "local_blocked";
         return;
     }
     // A prompt its holder answered lands into Host before its admission; not
@@ -427,21 +447,26 @@ void Scheduler::preparePeer(Request& request) {
     // so it never reads from a holder, whatever the request names.
     const bool self_holder = !holder.empty() && CanonicalPeerEndpoint(holder) == CanonicalPeerEndpoint(limits.name);
     if (holder.empty() || self_holder || config_.role == Role::kD) {
-        if (self_holder) request.peer_local_reason = "self_holder";
+        if (self_holder) request.peer_local_reason = "local_sufficient";
         submitted->admission.peer_prepared = true;
         return;
     }
-    // When a request is still queued behind resident capacity and local Disk
-    // genuinely has resumable blocks beyond `local` waiting on transient in-flight
-    // Disk I/O credits, wait briefly for `prepareDisk` before querying the peer
-    // holder; never defer when forward admission has free slots right now (which
-    // would admit the request locally without querying the peer) or indefinitely.
+    // When a request is not being admitted locally right now (either resident
+    // slots are full, forwards are frozen, or this is a prefetch-only round
+    // while in_flight is saturated) and local Disk is transiently busy with
+    // in-flight reads, wait briefly (on the peer clock, independent of round
+    // cadence) for `prepareDisk` to claim freed Disk credits before querying
+    // the peer holder.
     if (disk_transfers_ && storage_allowed_ && coordinator_.Disk().NumDiskCachedBlocks() > 0 &&
         !submitted->admission.storage_prepared && disk_transfers_->HasProgressPending() &&
-        (!forward_allowed_ || req_pool_allocator_.AvailableSlots() == 0) &&
-        submitted->admission.disk_wait_plans < kMaxPeerDiskWaitPlans) {
-        ++submitted->admission.disk_wait_plans;
-        return;
+        (!forward_allowed_ || !planning_forward || req_pool_allocator_.AvailableSlots() == 0)) {
+        const std::int64_t wait_us = std::min(kMaxPeerDiskWaitUs, config_.disk_config->wait_timeout_us);
+        if (!submitted->admission.peer_disk_wait_deadline_us) {
+            submitted->admission.peer_disk_wait_deadline_us = PeerDeadline(peer_now_us_, wait_us);
+        }
+        if (peer_now_us_ < *submitted->admission.peer_disk_wait_deadline_us) {
+            return;
+        }
     }
     submitted->admission.peer_prepared = true;
     const std::int32_t grain = config_.prefix_granularity;
@@ -455,16 +480,16 @@ void Scheduler::preparePeer(Request& request) {
                                                  .shared_prefix_tokens = request.SharedPrefixTokens()});
     const std::int32_t local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (max_tokens - local < limits.min_fetch_tokens) {
-        request.peer_local_reason = "lookup_below_min";
+        request.peer_local_reason = "local_sufficient";
         return;
     }
     if (static_cast<std::uint32_t>(next_peer_lease_) == std::numeric_limits<std::uint32_t>::max()) {
-        request.peer_local_reason = "lease_id_exhausted";
+        request.peer_local_reason = "local_blocked";
         return;
     }
     PeerLeaseId lease{.reader = limits.name, .id = ++next_peer_lease_};
     peer_lookups_.push_back(PeerLookupRequest{.request_id = request.Id(),
-                                              .deadline_us = Deadline(peer_now_us_, limits.lookup_timeout_us),
+                                              .deadline_us = PeerDeadline(peer_now_us_, limits.lookup_timeout_us),
                                               .lease = lease,
                                               .holder = holder,
                                               .prefix_hashes = {hashes.begin(), hashes.end()},
@@ -474,7 +499,7 @@ void Scheduler::preparePeer(Request& request) {
     spdlog::debug("[Peer] rid={} lookup {} to {} local_tokens={} bound_tokens={}", request.Id(), lease.id, holder,
                   local, max_tokens);
     const bool grant_host = async_host_peer_;
-    request.Apply(fsm::StartPeerLookupEvent{lease, Deadline(peer_now_us_, limits.lookup_timeout_us)});
+    request.Apply(fsm::StartPeerLookupEvent{lease, PeerDeadline(peer_now_us_, limits.lookup_timeout_us)});
     if (grant_host) {
         const auto shared = request.SharedPrefixTokens();
         auto grant = std::make_shared<fsm::PeerHostGrant>();
