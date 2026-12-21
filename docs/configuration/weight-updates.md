@@ -57,6 +57,20 @@ the engine warns when it joins. For RL weight sync on a single-GPU engine, set
 `NCCL_BUFFSIZE` in the server environment (for example `4194304`, NCCL's
 default); an explicit setting is never overridden.
 
+### Sharing GPUs with a trainer
+
+Size the cache for the largest increase in colocated memory use between
+cache profiling and any rollout, including resume. If the trainer uses
+6 GiB per GPU at startup and keeps 9 GiB after training, set
+`--gpu-memory-reserve-gib 3`. The initial 6 GiB is already unavailable.
+Use the largest increase across GPUs and add a margin for variation.
+
+TokenSpeed subtracts this reserve once when sizing the cache. It adds to
+the headroom from `--gpu-memory-utilization` and still applies with
+`--disable-cudagraph-memory-reserve`. Resume restores the original pool
+size. The reserve does not enforce a process memory limit or cover
+unexpected runtime peaks.
+
 <a id="releasing-gpu-memory---enable-memory-saver"></a>
 ### GPU memory release with the `--enable-memory-saver` flag
 
