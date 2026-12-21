@@ -36,6 +36,9 @@ if ! command -v cargo > /dev/null 2>&1; then
     fi
     export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
+# The wheel only needs minimal Rust. Without an explicit toolchain, rustup
+# tries to fetch rustfmt and clippy from rust-toolchain.toml during the build.
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 cargo --version
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

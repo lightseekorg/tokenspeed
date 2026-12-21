@@ -18,10 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Tests for Hugging Face Hub rate-limit and transient server-error retries."""
+"""Tests for Hugging Face Hub rate limits and transient failures."""
 
 import os
 import sys
+from collections.abc import Iterable
 
 import httpx
 import pytest
@@ -43,7 +44,7 @@ def _hf_error(status: int, retry_after: str | None = None) -> HfHubHTTPError:
     return HfHubHTTPError(f"{status} error", response=response)
 
 
-def _flaky(errors: list[HfHubHTTPError], result: str = "ok"):
+def _flaky(errors: Iterable[Exception], result: str = "ok"):
     queue = list(errors)
 
     def call() -> str:
@@ -80,6 +81,14 @@ def test_transient_server_errors_are_retried(recorded_sleeps) -> None:
 
     assert call_with_hf_rate_limit_retry("testing", _flaky(errors)) == "ok"
     assert len(recorded_sleeps) == 4
+
+
+def test_connect_timeout_retries_without_a_response(recorded_sleeps) -> None:
+    call = _flaky([httpx.ConnectTimeout("TLS handshake timed out")])
+
+    assert call_with_hf_rate_limit_retry("listing weights", call) == "ok"
+    assert len(recorded_sleeps) == 1
+    assert 5.0 <= recorded_sleeps[0] <= 5.0 * 1.25
 
 
 def test_non_retryable_error_propagates_immediately(recorded_sleeps) -> None:
