@@ -1641,6 +1641,24 @@ def _rotate_interleaved(value, partner, cosine, sine, odd):
     return tl.where(odd, first + second, first - second)
 
 
+@triton.jit
+def _rotate_pairs(x, cos_sin, position, row_stride, rope_dim: tl.constexpr, valid):
+    # Rotate the trailing rope_dim dims in adjacent (even, odd) pairs in
+    # registers so callers share one bit-exact sequence without tl.gather.
+    even, odd = tl.split(tl.reshape(x, (256, 2)))
+    pair = tl.arange(0, 256) - (256 - rope_dim // 2)
+    rope_pair = pair >= 0
+    cosine = tl.load(cos_sin + position * row_stride + pair, rope_pair & valid, 1.0)
+    sine = tl.load(
+        cos_sin + position * row_stride + rope_dim // 2 + pair,
+        rope_pair & valid,
+        0.0,
+    )
+    rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
+    rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
+    return tl.reshape(tl.join(rot_even, rot_odd), (512,))
+
+
 @triton.jit(do_not_specialize=["NP"], do_not_specialize_on_alignment=["POS", "SLOTS"])
 def _swa_rope_insert(
     X,
@@ -1786,14 +1804,9 @@ def _swa_rope_insert_row(
         )
         rotated = tl.where(rope, rotation.to(tl.bfloat16), normalized.to(tl.bfloat16))
     else:
-        even, odd = tl.split(tl.reshape(normalized, (256, 2)))
-        pair = tl.arange(0, 256) - 224
-        rope_pair = pair >= 0
-        cosine = tl.load(CS + position * CS0 + pair, rope_pair & position_valid, 1.0)
-        sine = tl.load(CS + position * CS0 + 32 + pair, rope_pair & position_valid, 0.0)
-        rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
-        rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
-        rotated = tl.reshape(tl.join(rot_even, rot_odd), (512,)).to(tl.bfloat16)
+        rotated = _rotate_pairs(normalized, CS, position, CS0, 64, position_valid).to(
+            tl.bfloat16
+        )
     # The V4 row stores only the 448 NoPE dims as E4M3; its RoPE tail -- exactly
     # the dims rotated above -- travels as raw BF16 in a plane of its own. The
     # reduction still covers all 512 so one divide serves both layouts; the
@@ -2983,15 +2996,8 @@ def _dspark_row_value(
                 tl.float32
             )
         else:
-            even, odd = tl.split(tl.reshape(x, (256, 2)))
-            pair = tl.arange(0, 256) - (256 - R // 2)
-            rope_pair = pair >= 0
-            cosine = tl.load(CS + position * CS0 + pair, rope_pair & valid, 1.0)
-            sine = tl.load(CS + position * CS0 + R // 2 + pair, rope_pair & valid, 0.0)
-            rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
-            rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
             x = (
-                tl.reshape(tl.join(rot_even, rot_odd), (512,))
+                _rotate_pairs(x, CS, position, CS0, R, valid)
                 .to(tl.bfloat16)
                 .to(tl.float32)
             )
