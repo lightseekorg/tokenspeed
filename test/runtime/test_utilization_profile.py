@@ -35,15 +35,14 @@ from pathlib import Path
 
 import pytest
 import torch
-from tokenspeed_kernel.op_profile import profiled
-from tokenspeed_kernel.profile_nsys import finalize_graph_nsight, finalize_nsight
-from tokenspeed_kernel.profile_nvtx import GraphReplayCollector, ProfileStep
-
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 from tokenspeed.runtime.execution.utilization_profile import (
     RuntimeUtilizationProfile,
     UtilizationProfileConfig,
 )
+from tokenspeed_kernel.op_profile import profiled
+from tokenspeed_kernel.profile_nsys import finalize_graph_nsight, finalize_nsight
+from tokenspeed_kernel.profile_nvtx import GraphReplayCollector, ProfileStep
 
 
 def _from_env(model, model_id, device, *, eager):
@@ -756,7 +755,7 @@ def test_torch_backend_validation_rejects_graph_mode_and_unknown_backend(
     tmp_path, monkeypatch
 ):
     hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
-    with pytest.raises(ValueError, match="backend must be 'torch' or 'nvtx'"):
+    with pytest.raises(ValueError, match="backend must be 'torch', 'nvtx', or 'cupti'"):
         UtilizationProfileConfig(
             **_profile_config(
                 tmp_path / "bad-backend",
@@ -1040,3 +1039,125 @@ def test_non_layer_submodules_are_not_labeled_as_model(tmp_path):
         "model.layers.0"
     ]
     profile.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_cupti_backend_profiles_multibatch_cuda_graph_and_eager_perfetto(tmp_path):
+    # Run in a fresh process because earlier torch.profiler tests retain Kineto's
+    # single process-wide CUPTI subscriber.
+    hardware = _hardware(
+        tmp_path, compute={"bf16_tensor": 989.5e12, "fp32_simt": 67e12}, hbm=4.8e12
+    )
+    out_dir = tmp_path / "cupti-e2e"
+    cfg = _profile_config(
+        out_dir,
+        hardware,
+        run_id="cupti-e2e",
+        window=(1, 3, 256),
+        policy="logical_io_once",
+        backend="cupti",
+    )
+    cfg_path = tmp_path / "cupti-config.json"
+    cfg_path.write_text(json.dumps(cfg))
+    script = f"""
+import gzip, json, torch
+from pathlib import Path
+from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed.runtime.execution.utilization_profile import (
+    RuntimeUtilizationProfile,
+    UtilizationProfileConfig,
+)
+
+class ToyLayer(torch.nn.Module):
+    def __init__(self, width=512):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.randn(width, width, device="cuda", dtype=torch.bfloat16) * 0.02
+        )
+    def forward(self, x):
+        return mm(x, self.weight, out_dtype=torch.bfloat16)
+
+class ToyModel(torch.nn.Module):
+    def __init__(self, n_layers=2, width=512):
+        super().__init__()
+        self.layers = torch.nn.ModuleList([ToyLayer(width) for _ in range(n_layers)])
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+model = ToyModel().eval()
+x_decode = torch.randn(16, 512, device="cuda", dtype=torch.bfloat16)
+x_prefill = torch.randn(64, 512, device="cuda", dtype=torch.bfloat16)
+
+s = torch.cuda.Stream()
+s.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(s):
+    for _ in range(3):
+        _ = model(x_decode)
+torch.cuda.current_stream().wait_stream(s)
+torch.cuda.synchronize()
+
+config = UtilizationProfileConfig(**json.loads(Path({str(cfg_path)!r}).read_text()))
+profile = RuntimeUtilizationProfile(
+    config, model=model, model_id="toy-cupti", rank=0, graph_enabled=True
+)
+try:
+    graph = torch.cuda.CUDAGraph()
+    with profile.capture(graph_key=("default", 16), batch_size=16, query_width=1):
+        with torch.cuda.graph(graph):
+            _ = model(x_decode)
+    assert ("default", 16) in profile._captures
+    graph.replay()
+    torch.cuda.synchronize()
+
+    profile.start_window()
+    step1 = profile.begin_step(step=1, request_ids=("prefill-0",), pool_indices=(0,))
+    with profile.iteration(step=1, identity=step1):
+        with profile.eager(
+            batch_size=1, input_tokens=64, decode_query_width=None, query_sharded=False
+        ):
+            _ = model(x_prefill)
+
+    for s_idx in (2, 3):
+        step = profile.begin_step(
+            step=s_idx,
+            request_ids=tuple(f"r{{i}}" for i in range(16)),
+            pool_indices=tuple(range(16)),
+        )
+        with profile.iteration(step=s_idx, identity=step):
+            with profile.replay(
+                graph_key=("default", 16),
+                batch_size=16,
+                padded_batch_size=16,
+                query_width=1,
+                query_shard=None,
+            ):
+                graph.replay()
+
+    window_report = profile.stop_window()
+    trace_path = Path(window_report["cupti_trace_path"])
+    assert trace_path.is_file()
+    summary = json.loads((Path({str(out_dir)!r}) / "rank-0.cupti-utilization.json").read_text())
+    assert summary["replays"] == 2
+    assert summary["gpu_events"] >= 6
+    modes = {{r["execution_mode"] for r in summary["scopes"]}}
+    assert modes == {{"eager", "cuda_graph_replay"}}
+    for row in summary["scopes"]:
+        assert row["gpu_duration_ns"] > 0
+        assert row["mfu_total"] is not None and row["mfu_total"] > 0
+        assert row["estimated_mbu"] is not None and row["estimated_mbu"] > 0
+    with gzip.open(trace_path, "rt") as f:
+        trace = json.load(f)
+    ts_evs = [e for e in trace["traceEvents"] if e.get("cat") == "tokenspeed"]
+    assert len(ts_evs) == len(summary["scopes"])
+finally:
+    profile.close()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

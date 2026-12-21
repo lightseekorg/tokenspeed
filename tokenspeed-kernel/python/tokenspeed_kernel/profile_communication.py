@@ -34,6 +34,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
 from tokenspeed_kernel.op_profile import (
     OpProfile,
     current_op_metadata,
@@ -691,11 +692,9 @@ def record_communication_route(
             metadata.pop(k, None)
         else:
             metadata[k] = v
-    if (backend, workspace, protocol, metadata.get("comm_topology")) == (
-        "trtllm",
-        "ipc",
-        "lamport",
-        "single_node_nvswitch",
+    if (backend, workspace, protocol, metadata.get("comm_topology")) in (
+        ("trtllm", "ipc", "lamport", "single_node_nvswitch"),
+        ("triton", "symm_mem", "multimem", "single_node_nvswitch"),
     ):
         metadata.update(
             comm_transport="nvlink",

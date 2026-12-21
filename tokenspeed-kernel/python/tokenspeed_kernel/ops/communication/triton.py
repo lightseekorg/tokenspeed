@@ -26,7 +26,9 @@ from typing import Any, List, Tuple
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
+
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 logger = logging.getLogger(__file__)
@@ -1422,6 +1424,15 @@ def nvidia_multimem_all_reduce(
     )
 
 
+@profile_function(
+    "communication",
+    "rsag_reduce_scatter",
+    implementation="nvidia_rsag_reduce_scatter",
+    profile=OpProfile(
+        "rsag_reduce_scatter.v1",
+        scalar_args=("state.world_size", "state.rank_in_group"),
+    ),
+)
 def nvidia_rsag_reduce_scatter(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
@@ -1448,6 +1459,17 @@ def nvidia_rsag_reduce_scatter(
     num_blocks = nvidia_rsag_reduce_scatter_num_blocks(
         token_list_in_group, state.hidden_dim
     )
+    if state.group is not None and state.world_size > 1:
+        from tokenspeed_kernel.profile_communication import record_communication_route
+
+        record_communication_route(
+            ranks=tuple(dist.get_process_group_ranks(state.group)),
+            group_name=state.group.group_name,
+            backend="triton",
+            workspace="symm_mem",
+            algorithm="rsag",
+            protocol="multimem",
+        )
     output = torch.empty(
         (local_num_tokens, state.hidden_dim),
         dtype=hidden_states.dtype,
@@ -1459,6 +1481,15 @@ def nvidia_rsag_reduce_scatter(
     return output
 
 
+@profile_function(
+    "communication",
+    "rsag_all_gather",
+    implementation="nvidia_rsag_all_gather",
+    profile=OpProfile(
+        "rsag_all_gather.v1",
+        scalar_args=("state.world_size", "state.rank_in_group"),
+    ),
+)
 def nvidia_rsag_all_gather(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
@@ -1479,6 +1510,17 @@ def nvidia_rsag_all_gather(
     assert (hidden_states.shape[0] == local_num_tokens) and (
         hidden_states.shape[-1] <= state.hidden_dim
     ), f"{hidden_states.shape=}|{local_num_tokens=}|{hidden_states.device=} Mismatched shape"
+    if state.group is not None and state.world_size > 1:
+        from tokenspeed_kernel.profile_communication import record_communication_route
+
+        record_communication_route(
+            ranks=tuple(dist.get_process_group_ranks(state.group)),
+            group_name=state.group.group_name,
+            backend="triton",
+            workspace="symm_mem",
+            algorithm="rsag",
+            protocol="multimem",
+        )
     output = hidden_states.new_empty((total_num_tokens, hidden_states.shape[-1]))
     nvidia_rsag_multimem_all_gather(
         state, hidden_states, output, local_num_tokens, local_token_offset, addends

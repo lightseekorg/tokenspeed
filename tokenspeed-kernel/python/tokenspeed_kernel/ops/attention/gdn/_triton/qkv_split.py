@@ -21,7 +21,9 @@
 from __future__ import annotations
 
 import torch
+
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.platform import pdl_enabled
 
 
@@ -270,6 +272,12 @@ def _fused_qkv_split_l2norm_kernel(  # noqa: E501
         )
 
 
+@profile_function(
+    "attention",
+    "qkv_split",
+    implementation="triton_fused_qkv_split_gdn_prefill",
+    profile=OpProfile("qkv_split.v1", scalar_args=("fuse_l2norm",)),
+)
 def fused_qkv_split_gdn_prefill(
     mixed_qkv: torch.Tensor,
     num_q_heads: int,

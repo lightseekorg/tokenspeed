@@ -34,8 +34,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.op_profile import OpProfile, profile_function
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    profile_function,
+    record_integer_selection,
+)
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     index_k_scale_dtype,
@@ -1971,7 +1976,22 @@ def _launch_set_mla_kv_buffer(
     kernel[grid](*args, **kwargs, **options)
 
 
-@profile_function("kvcache", "mla_scatter", profile=OpProfile("mla_cache_scatter.v1"))
+def _prepare_mla_scatter_profile(arguments: dict) -> None:
+    write_mask = arguments.get("write_mask")
+    if isinstance(write_mask, torch.Tensor):
+        record_integer_selection(
+            "write_mask_count",
+            lambda: write_mask.sum(dtype=torch.int64).view(1),
+        )
+
+
+@profile_function(
+    "kvcache",
+    "mla_scatter",
+    profile=OpProfile(
+        "mla_cache_scatter.v1", metadata_preparer=_prepare_mla_scatter_profile
+    ),
+)
 def set_mla_kv_buffer_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,

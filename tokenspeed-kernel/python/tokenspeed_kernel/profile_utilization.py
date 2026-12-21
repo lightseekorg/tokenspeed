@@ -1360,11 +1360,21 @@ def analyze_utilization(
         if invalid_reason is not None:
             invalidate_metrics(metrics, invalid_reason, partial=False)
 
-        prefix = (
-            record["op_name"]
-            if kind == "op"
-            else ("Model" if record["layer_id"] is None else f"L{record['layer_id']}")
-        )
+        if kind == "op":
+            prefix = record["op_name"]
+        else:
+            parts = record["trace_label"].split(" | ")
+            mod_name = parts[1] if len(parts) > 1 else ""
+            if record["layer_id"] is None:
+                prefix = (
+                    mod_name
+                    if record.get("occurrence", 0) > 0 and mod_name
+                    else "Model"
+                )
+            elif mod_name.startswith("draft.layers."):
+                prefix = f"Draft.L{mod_name.split('.')[-1]}"
+            else:
+                prefix = f"L{record['layer_id']}"
         collective_only = (
             metrics["collective_count"] > 0
             and metrics["collective_count"] == metrics["op_count"]

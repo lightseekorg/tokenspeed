@@ -929,6 +929,100 @@ def prepare_half_tensor_metadata(
         metadata["compute_type_source"] = "flash_cuda_tensor_contract.v1"
 
 
+def _prepare_vocab_shard_embedding_metadata(arguments: dict[str, Any]) -> None:
+    """Record exact unique local row count for large embedding lookups without host sync."""
+    weight = arguments.get("weight")
+    indices = arguments.get("indices")
+    org_range = arguments.get("org_range")
+    added_range = arguments.get("added_range")
+    num_org_padding = arguments.get("num_org_padding")
+    if (
+        not isinstance(weight, torch.Tensor)
+        or not isinstance(indices, torch.Tensor)
+        or indices.ndim != 1
+        or indices.dtype not in (torch.int32, torch.int64)
+        or not indices.is_contiguous()
+        or indices.numel() <= 4096
+        or org_range is None
+        or added_range is None
+        or type(num_org_padding) is not int
+    ):
+        return
+    org_start, org_end = org_range
+    added_start, added_end = added_range
+    offset = added_start - (org_end - org_start) - num_org_padding
+    rows = weight.shape[0]
+
+    def _count_unique_local_rows() -> torch.Tensor:
+        ids = indices.to(torch.int64)
+        is_org = (ids >= org_start) & (ids < org_end)
+        is_added = (ids >= added_start) & (ids < added_end)
+        local = torch.where(is_org, ids - org_start, ids - offset)
+        valid = (is_org | is_added) & (local >= 0) & (local < rows)
+        safe = torch.where(valid, local, rows)
+        seen = torch.zeros(rows + 1, dtype=torch.uint8, device=ids.device)
+        seen.scatter_(0, safe, 1)
+        return seen[:rows].sum(dtype=torch.int64).view(1)
+
+    record_integer_selection("unique_local_rows", _count_unique_local_rows)
+
+
+def _prepare_dsa_prefill_metadata(arguments: dict[str, Any]) -> None:
+    """Record valid KV count and unique KV rows for sparse DSA prefill without host sync."""
+    topk_slots = arguments.get("topk_slots")
+    topk_lens = arguments.get("topk_lens")
+    kv_cache = arguments.get("kv_cache")
+    sparse_kv_cache = arguments.get("sparse_kv_cache")
+    cache = sparse_kv_cache if sparse_kv_cache is not None else kv_cache
+    if not isinstance(topk_slots, torch.Tensor) or not topk_slots.is_cuda:
+        return
+    num_kv_rows = 1
+    if isinstance(cache, torch.Tensor) and cache.ndim >= 2:
+        for d in cache.shape[:-2]:
+            num_kv_rows *= d
+    else:
+        num_kv_rows = 0
+
+    def _summarize_dsa_kv() -> torch.Tensor:
+        if isinstance(topk_lens, torch.Tensor) and topk_lens.is_cuda:
+            valid_kv = topk_lens.clamp(min=0).sum(dtype=torch.int64)
+        else:
+            valid_kv = (topk_slots >= 0).sum(dtype=torch.int64)
+        if 0 < num_kv_rows <= 1_048_576:
+            slots = topk_slots.to(torch.int64).view(-1)
+            valid = (slots >= 0) & (slots < num_kv_rows)
+            safe = torch.where(valid, slots, num_kv_rows)
+            seen = torch.zeros(num_kv_rows + 1, dtype=torch.uint8, device=slots.device)
+            seen.scatter_(0, safe, 1)
+            unique_rows = seen[:num_kv_rows].sum(dtype=torch.int64)
+        else:
+            unique_rows = valid_kv.new_full((), -1)
+        return torch.stack((valid_kv, unique_rows))
+
+    record_integer_selection("dsa_kv_summary", _summarize_dsa_kv)
+
+
+def _prepare_mha_decode_metadata(arguments: dict[str, Any]) -> None:
+    """Record effective attended KV tokens for MHA decode without host sync."""
+    cache_seqlens = arguments.get("cache_seqlens")
+    if not isinstance(cache_seqlens, torch.Tensor) or not cache_seqlens.is_cuda:
+        return
+    window_left = arguments.get("window_left", -1)
+    window_sink = arguments.get("window_sink", 0)
+    max_seqlen_q = arguments.get("max_seqlen_q", 1)
+    wl = int(window_left) if window_left is not None else -1
+    ws = int(window_sink) if window_sink is not None else 0
+    mq = int(max_seqlen_q) if max_seqlen_q is not None else 1
+
+    def _summarize_mha_kv() -> torch.Tensor:
+        lens = cache_seqlens.clamp(min=0).to(torch.int64)
+        if wl >= 0:
+            lens = lens.clamp(max=wl + max(ws, 0) + max(mq, 1))
+        return lens.sum().view(1)
+
+    record_integer_selection("mha_decode_kv_sum", _summarize_mha_kv)
+
+
 _FP8_BLOCK_MM_V2 = OpProfile(cost_rule="fp8_block_mm.v2")
 _FP8_SCALED_MM_V1 = OpProfile(cost_rule="fp8_scaled_mm.v1")
 _NVFP4_MM_V1 = OpProfile(cost_rule="nvfp4_mm.v1")
@@ -945,6 +1039,7 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
     ),
     ("gemm", "mm", "flashinfer_mm_bf16_small_n_splitk"): OpProfile("torch_mm.v1"),
     ("gemm", "mm", "deepgemm_mm_fp8_blockscale"): OpProfile("fp8_block_mm.v1"),
+    ("gemm", "mm", "hopper_mm_fp8_blockscale"): OpProfile("fp8_block_mm.v1"),
     **{
         ("gemm", mode, name): _FP8_BLOCK_MM_V2
         for mode, name in (
@@ -1020,6 +1115,42 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
     ("attention", "mla_prologue", "triton_mla_prologue"): OpProfile(
         "mla_nope_prologue.v1"
     ),
+    ("attention", "dsa_prefill", "triton_dsa_prefill"): OpProfile(
+        "dsa_prefill.v1",
+        scalar_args=(
+            "max_seqlen_k",
+            "qk_nope_head_dim",
+            "kv_lora_rank",
+            "qk_rope_head_dim",
+            "page_size",
+            "return_lse",
+        ),
+        metadata_preparer=_prepare_dsa_prefill_metadata,
+    ),
+    ("attention", "dsa_decode", "triton_dsa_decode"): OpProfile(
+        "dsa_decode.v1",
+        scalar_args=(
+            "max_seqlen_k",
+            "qk_nope_head_dim",
+            "kv_lora_rank",
+            "qk_rope_head_dim",
+            "page_size",
+            "q_len_per_req",
+            "return_lse",
+        ),
+        metadata_preparer=_prepare_dsa_prefill_metadata,
+    ),
+    ("attention", "mha_decode_with_kvcache", "triton_mha_decode_with_kvcache"): OpProfile(
+        "mha_decode_with_kvcache.v1",
+        scalar_args=(
+            "max_seqlen_k",
+            "max_seqlen_q",
+            "window_left",
+            "window_sink",
+            "return_lse",
+        ),
+        metadata_preparer=_prepare_mha_decode_metadata,
+    ),
     ("quantization", "fp8_with_scale", "trtllm_quantize_fp8_with_scale"): OpProfile(
         "fp8_token_group_128.v1"
     ),
@@ -1030,6 +1161,7 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         "vocab_shard_embedding.v1",
         scalar_args=("org_range", "num_org_padding", "added_range"),
         integer_tensor_args=("indices",),
+        metadata_preparer=_prepare_vocab_shard_embedding_metadata,
     ),
 }
 
@@ -1038,10 +1170,31 @@ _BUILTIN_ENGINE_CONTRACTS: dict[tuple[str, str, str], tuple[str, str]] = {
         "fp32_simt",
         "mla.triton_decode.fp32_simt.v1",
     ),
+    ("attention", "mla_project_value", "aok_mla_project_value"): (
+        "bf16_tensor",
+        "mla.aok_project_value.bf16_tensor.v1",
+    ),
+    ("attention", "dsa_prefill", "triton_dsa_prefill"): (
+        "bf16_tensor",
+        "dsa.triton_dsa_prefill.bf16_tensor.v1",
+    ),
+    ("attention", "dsa_decode", "triton_dsa_decode"): (
+        "bf16_tensor",
+        "dsa.triton_dsa_decode.bf16_tensor.v1",
+    ),
+    ("attention", "mha_decode_with_kvcache", "triton_mha_decode_with_kvcache"): (
+        "bf16_tensor",
+        "mha.triton_mha_decode.bf16_tensor.v1",
+    ),
+    ("moe", "apply", "flashinfer_cutlass_fp8_moe_apply"): (
+        "fp8_e4m3_tensor",
+        "moe.flashinfer_cutlass_fp8.fp8_e4m3_tensor.v1",
+    ),
     **{
         ("gemm", mode, name): ("fp8_e4m3_tensor", f"gemm.{name}.fp8_e4m3_tensor.v1")
         for mode, name in (
             ("mm", "deepgemm_mm_fp8_blockscale"),
+            ("mm", "hopper_mm_fp8_blockscale"),
             ("mm", "deepgemm_mm_fp8_blockscale_packed"),
             ("mm", "triton_mm_fp8_blockscale"),
             ("bmm", "triton_bmm_fp8_blockscale"),

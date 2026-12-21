@@ -702,8 +702,17 @@ def _mla_nope_prologue(op: OpRecord, *, hbm_policy: str) -> OpCost:
 
 
 def _mla_cache_copy(op: OpRecord, *, hbm_policy: str, scatter: bool) -> OpCost:
+    written_rows: int | None = None
     if scatter and "write_mask" in op.inputs:
-        raise ValueError("MLA cache masked write count is unavailable")
+        counts = op.tensor_values.get("write_mask_count")
+        if (
+            counts is None
+            or len(counts) != 1
+            or type(counts[0]) is not int
+            or counts[0] < 0
+        ):
+            raise ValueError("MLA cache masked write count is unavailable")
+        written_rows = counts[0]
     cache, slots, nope, rope = _tensors(
         op,
         "MLA cache copy tensor",
@@ -724,6 +733,8 @@ def _mla_cache_copy(op: OpRecord, *, hbm_policy: str, scatter: bool) -> OpCost:
     ):
         raise ValueError("MLA copy requires slot indices and native cache rows")
     rows = slots.shape[0]
+    if written_rows is not None and written_rows > rows:
+        raise ValueError("MLA cache masked write count exceeds slot count")
     if (
         any(
             len(t.shape) not in (2, 3)
@@ -737,10 +748,13 @@ def _mla_cache_copy(op: OpRecord, *, hbm_policy: str, scatter: bool) -> OpCost:
         raise ValueError("MLA cache copy input/output row geometry disagrees")
     if not _same_device(cache, slots, nope, rope):
         raise ValueError("MLA cache copy requires colocated tensors")
-    cache_bytes = rows * (cache.logical_bytes // prod(cache.shape[:-2]))
+    active_rows = rows if written_rows is None else written_rows
+    cache_bytes = active_rows * (cache.logical_bytes // prod(cache.shape[:-2]))
     split_bytes = nope.logical_bytes + rope.logical_bytes
     reads, writes = (
-        (split_bytes, cache_bytes) if scatter else (cache_bytes, split_bytes)
+        (split_bytes + _read_bytes(op, "write_mask"), cache_bytes)
+        if scatter
+        else (cache_bytes, split_bytes)
     )
     return _logical_cost(
         hbm_policy,
@@ -1018,6 +1032,244 @@ def _attention_state_merge(op: OpRecord, *, hbm_policy: str) -> OpCost:
             "logical IO estimate excludes physical reloads and cache effects",
         ),
         compute_type=_fp32_simt(op, out_a),
+    )
+
+
+def _fused_add_rmsnorm(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    x, residual, weight = _tensors(
+        op, "fused add RMSNorm tensor", "input", "residual", "weight", outputs=()
+    )
+    if (
+        len(x.shape) not in (2, 3)
+        or not all(d > 0 for d in x.shape)
+        or residual.shape != x.shape
+        or weight.shape != (x.shape[-1],)
+        or not _native_group(x, residual, weight)
+    ):
+        raise ValueError(
+            "Fused add RMSNorm requires colocated matching FP16/BF16 tensors"
+        )
+    return _logical_cost(
+        hbm_policy,
+        5 * prod(x.shape),
+        x.logical_bytes + residual.logical_bytes + weight.logical_bytes,
+        x.logical_bytes + residual.logical_bytes,
+        rule="fused_add_rmsnorm.v1",
+        assumptions=(
+            "5*N nominal fused residual-add + RMSNorm FLOPs",
+            "per-row scalars, rsqrt, dtype conversions and reduction padding excluded",
+            "FP32 arithmetic selects the FP32 SIMT reference peak",
+            "in-place input and residual read once and written once",
+        ),
+        compute_type=_fp32_simt(op, x),
+    )
+
+
+def _dsa_prefill(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    q, topk_slots = _tensors(op, "DSA prefill tensor", "q", "topk_slots", outputs=())
+    cache = op.inputs.get("sparse_kv_cache") or op.inputs.get("kv_cache")
+    out = op.outputs.get("return", op.outputs.get("return[0]"))
+    if cache is None or out is None:
+        raise ValueError("DSA prefill requires KV cache and output tensors")
+    summary = op.tensor_values.get("dsa_kv_summary")
+    if (
+        summary is None
+        or len(summary) != 2
+        or any(type(v) is not int for v in summary)
+        or summary[0] < 0
+    ):
+        raise ValueError("DSA prefill valid KV count unavailable")
+    valid_kv, unique_rows = summary
+    latent = op.scalar_args.get("kv_lora_rank")
+    rope = op.scalar_args.get("qk_rope_head_dim")
+    if (
+        len(q.shape) != 3
+        or type(latent) is not int
+        or type(rope) is not int
+        or latent < 1
+        or rope < 0
+        or q.shape[2] != latent + rope
+        or out.shape != (q.shape[0], q.shape[1], latent)
+    ):
+        raise ValueError("DSA prefill query/output geometry mismatch")
+    heads, kdim = q.shape[1], latent + rope
+    flops = 2 * valid_kv * heads * (kdim + latent)
+    num_cache_rows = prod(cache.shape[:-2])
+    row_bytes = cache.logical_bytes // num_cache_rows
+    if unique_rows >= 0:
+        kv_rows = unique_rows
+    else:
+        max_k = op.scalar_args.get("max_seqlen_k")
+        kv_rows = min(valid_kv, max_k) if type(max_k) is int and max_k > 0 else valid_kv
+    reads = (
+        q.logical_bytes
+        + topk_slots.logical_bytes
+        + _read_bytes(op, "topk_lens")
+        + kv_rows * row_bytes
+    )
+    writes = out.logical_bytes + (
+        op.outputs["return[1]"].logical_bytes if "return[1]" in op.outputs else 0
+    )
+    return _logical_cost(
+        hbm_policy,
+        flops,
+        reads,
+        writes,
+        rule="dsa_prefill.v1",
+        assumptions=(
+            "useful sparse QK^T and PV matmuls over actual valid selected KV tokens",
+            "softmax, scaling and masked padding slots excluded from useful FLOPs",
+            "unique referenced KV rows read once under logical_io_once; tile reloads excluded",
+        ),
+        compute_type=_matmul_compute_type(op, q, cache),
+    )
+
+
+def _dsa_decode(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    q, topk_slots = _tensors(op, "DSA decode tensor", "q", "topk_slots", outputs=())
+    cache = op.inputs.get("sparse_kv_cache") or op.inputs.get("kv_cache")
+    out = op.outputs.get("return", op.outputs.get("return[0]"))
+    if cache is None or out is None:
+        raise ValueError("DSA decode requires KV cache and output tensors")
+    summary = op.tensor_values.get("dsa_kv_summary")
+    if (
+        summary is None
+        or len(summary) != 2
+        or any(type(v) is not int for v in summary)
+        or summary[0] < 0
+    ):
+        raise ValueError("DSA decode valid KV count unavailable")
+    valid_kv, unique_rows = summary
+    latent = op.scalar_args.get("kv_lora_rank")
+    rope = op.scalar_args.get("qk_rope_head_dim")
+    if type(latent) is not int or type(rope) is not int or latent < 1 or rope < 0:
+        raise ValueError("DSA decode latent/rope dimensions unavailable")
+    if len(q.shape) == 4:
+        tokens, heads, kdim = q.shape[0] * q.shape[1], q.shape[2], q.shape[3]
+        expected_out = (q.shape[0], q.shape[1], heads, latent)
+    elif len(q.shape) == 3:
+        tokens, heads, kdim = q.shape
+        expected_out = (tokens, heads, latent)
+    else:
+        raise ValueError("DSA decode query rank must be 3 or 4")
+    if kdim != latent + rope or out.shape not in (expected_out, (tokens, heads, latent)):
+        raise ValueError("DSA decode query/output geometry mismatch")
+    flops = 2 * valid_kv * heads * (kdim + latent)
+    elem_bytes = cache.logical_bytes // prod(cache.shape)
+    row_bytes = cache.shape[-1] * elem_bytes
+    kv_rows = unique_rows if unique_rows >= 0 else valid_kv
+    reads = (
+        q.logical_bytes
+        + topk_slots.logical_bytes
+        + _read_bytes(op, "topk_lens")
+        + kv_rows * row_bytes
+    )
+    writes = out.logical_bytes + (
+        op.outputs["return[1]"].logical_bytes if "return[1]" in op.outputs else 0
+    )
+    return _logical_cost(
+        hbm_policy,
+        flops,
+        reads,
+        writes,
+        rule="dsa_decode.v1",
+        assumptions=(
+            "useful sparse QK^T and PV matmuls over actual valid selected KV tokens",
+            "softmax, scaling and masked padding slots excluded from useful FLOPs",
+            "selected KV rows read once under logical_io_once; tile reloads excluded",
+        ),
+        compute_type=_matmul_compute_type(op, q, cache),
+    )
+
+
+def _mha_decode_with_kvcache(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    q, k_cache, v_cache = _tensors(
+        op, "MHA decode tensor", "q", "k_cache", "v_cache", outputs=()
+    )
+    out = op.outputs.get("return", op.outputs.get("return[0]"))
+    if out is None:
+        raise ValueError("MHA decode requires output tensor")
+    kv_sum_vals = op.tensor_values.get("mha_decode_kv_sum")
+    if (
+        kv_sum_vals is None
+        or len(kv_sum_vals) != 1
+        or type(kv_sum_vals[0]) is not int
+        or kv_sum_vals[0] < 0
+    ):
+        raise ValueError("MHA decode attended KV length summary unavailable")
+    total_kv = kv_sum_vals[0]
+    max_seqlen_q = op.scalar_args.get("max_seqlen_q", 1)
+    if type(max_seqlen_q) is not int or max_seqlen_q < 1:
+        max_seqlen_q = 1
+    if len(q.shape) != 3 or len(k_cache.shape) < 3 or len(v_cache.shape) < 3:
+        raise ValueError("MHA decode expects 3D q and >=3D KV cache tensors")
+    _, hq, lk = q.shape
+    hkv, lv = k_cache.shape[-2], v_cache.shape[-1]
+    if k_cache.shape[-1] != lk or v_cache.shape[-2] != hkv:
+        raise ValueError("MHA decode KV head/dim geometry mismatch")
+    flops = 2 * total_kv * max_seqlen_q * hq * (lk + lv)
+    k_elem = k_cache.logical_bytes // prod(k_cache.shape)
+    v_elem = v_cache.logical_bytes // prod(v_cache.shape)
+    # When block-draft expands query_width rows per request into cache_seqlens,
+    # each request's rows share the same KV window under logical_io_once.
+    kv_read_rows = total_kv
+    cache_seqlens = op.inputs.get("cache_seqlens")
+    lbatch = op.scalar_args.get("logical_batch")
+    qwidth = op.scalar_args.get("query_width")
+    if (
+        max_seqlen_q == 1
+        and cache_seqlens is not None
+        and len(cache_seqlens.shape) == 1
+        and type(lbatch) is int
+        and type(qwidth) is int
+        and lbatch > 0
+        and qwidth > 1
+        and cache_seqlens.shape[0] == lbatch * qwidth
+    ):
+        kv_read_rows = total_kv // qwidth
+    reads = (
+        q.logical_bytes
+        + kv_read_rows * hkv * (lk * k_elem + lv * v_elem)
+        + _read_bytes(op, "page_table", "cache_seqlens", "sinks")
+    )
+    writes = out.logical_bytes + (
+        op.outputs["return[1]"].logical_bytes if "return[1]" in op.outputs else 0
+    )
+    return _logical_cost(
+        hbm_policy,
+        flops,
+        reads,
+        writes,
+        rule="mha_decode_with_kvcache.v1",
+        assumptions=(
+            "useful GQA QK^T and PV matmuls over attended window+sink KV tokens per request",
+            "softmax, scaling, split-KV reduction and sink logits excluded from useful FLOPs",
+            "attended KV cache rows read once per request under logical_io_once",
+        ),
+        compute_type=_matmul_compute_type(op, q, k_cache),
+    )
+
+
+def _qkv_split(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    if op.scalar_args.get("fuse_l2norm") is True:
+        raise ValueError("Fused L2Norm QKV split is not modeled")
+    mixed = op.inputs.get("mixed_qkv")
+    if mixed is None or not op.outputs:
+        raise ValueError("QKV split input/output metadata unavailable")
+    reads = mixed.logical_bytes + _read_bytes(op, "replay[1]", "replay[2]", "valid_tokens")
+    writes = sum(t.logical_bytes for t in op.outputs.values()) + _read_bytes(
+        op, "replay[0]"
+    )
+    return _logical_cost(
+        hbm_policy,
+        0,
+        reads,
+        writes,
+        rule="qkv_split.v1",
+        assumptions=(
+            "pure QKV split/pack copy; zero model FLOPs",
+            "logical boundary input read once and split outputs written once",
+        ),
     )
 
 
@@ -1426,6 +1678,7 @@ def _small_op(op: OpRecord, *, hbm_policy: str) -> OpCost:
         elif rule == "vocab_shard_embedding.v1":
             weight, ids, y = _tensors(op, "embedding tensor", "weight", "indices")
             values = op.tensor_values.get("indices")
+            unique_summary = op.tensor_values.get("unique_local_rows")
             (begin, end), (ab, ae), pad = (
                 a["org_range"],
                 a["added_range"],
@@ -1434,8 +1687,6 @@ def _small_op(op: OpRecord, *, hbm_policy: str) -> OpCost:
             if (
                 len(weight.shape) != 2
                 or len(ids.shape) != 1
-                or values is None
-                or len(values) != prod(ids.shape)
                 or y.shape != (*ids.shape, weight.shape[1])
                 or weight.dtype != y.dtype
                 or not weight.device.startswith("cuda:")
@@ -1446,15 +1697,26 @@ def _small_op(op: OpRecord, *, hbm_policy: str) -> OpCost:
                 or ae < ab
             ):
                 raise ValueError("Actual vocabulary shard indices/layout unavailable")
-            offset = ab - (end - begin) - pad
-            rows = {
-                v - begin if begin <= v < end else v - offset
-                for v in values
-                if begin <= v < end or ab <= v < ae
-            }
-            if any(not 0 <= r < weight.shape[0] for r in rows):
-                raise ValueError("Vocabulary row outside recorded table")
-            reads = ids.logical_bytes + len(rows) * weight.shape[1] * (
+            if values is not None and len(values) == prod(ids.shape):
+                offset = ab - (end - begin) - pad
+                rows = {
+                    v - begin if begin <= v < end else v - offset
+                    for v in values
+                    if begin <= v < end or ab <= v < ae
+                }
+                if any(not 0 <= r < weight.shape[0] for r in rows):
+                    raise ValueError("Vocabulary row outside recorded table")
+                unique_count = len(rows)
+            elif (
+                unique_summary is not None
+                and len(unique_summary) == 1
+                and type(unique_summary[0]) is int
+                and 0 <= unique_summary[0] <= weight.shape[0]
+            ):
+                unique_count = unique_summary[0]
+            else:
+                raise ValueError("Actual vocabulary shard indices/layout unavailable")
+            reads = ids.logical_bytes + unique_count * weight.shape[1] * (
                 weight.logical_bytes // prod(weight.shape)
             )
             writes = y.logical_bytes
@@ -1672,8 +1934,13 @@ def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
         ("flashmla_decode.v1", _flash_mla),
         ("attention_varlen.v1", _varlen_attention),
         ("attention_merge_state.v1", _attention_state_merge),
+        ("dsa_prefill.v1", _dsa_prefill),
+        ("dsa_decode.v1", _dsa_decode),
+        ("mha_decode_with_kvcache.v1", _mha_decode_with_kvcache),
+        ("qkv_split.v1", _qkv_split),
         ("rmsnorm.v1", partial(_rmsnorm, parallel=False)),
         ("rmsnorm_fused_parallel.v1", partial(_rmsnorm, parallel=True)),
+        ("fused_add_rmsnorm.v1", _fused_add_rmsnorm),
         ("causal_conv1d_prefill.v1", _causal_conv1d_prefill),
         ("gated_delta_prefill.v1", _gated_delta_prefill),
     ):
@@ -1879,10 +2146,69 @@ class AllReduceRMSNormCost:
         )
 
 
+def _nccl_all_gather(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    ranks, group = _collective_group(op)
+    x, out = _tensors(op, "AllGather tensor", "tensor")
+    total = out.logical_bytes if len(ranks) > 1 else 0
+    return _logical_cost(
+        hbm_policy,
+        0,
+        x.logical_bytes,
+        out.logical_bytes,
+        rule="nccl_all_gather.v1",
+        assumptions=(
+            "NCCL-tests per-rank normalized bus bytes for AllGather",
+            "logical boundary input shard read once and gathered output written once",
+        ),
+        communication=CollectiveTraffic("all_gather", total, len(ranks), group),
+    )
+
+
+def _rsag_collective(op: OpRecord, *, hbm_policy: str, mode: str) -> OpCost:
+    x, out = _tensors(op, "RSAG collective tensor", "hidden_states")
+    ws = op.scalar_args.get("state.world_size")
+    if type(ws) is not int or ws < 1:
+        raise ValueError("RSAG collective requires positive state.world_size")
+    if mode == "reduce_scatter_sum":
+        total = x.logical_bytes if ws > 1 else 0
+        reads, writes = x.logical_bytes, out.logical_bytes
+        rule = "rsag_reduce_scatter.v1"
+    else:
+        total = out.logical_bytes if ws > 1 else 0
+        reads = x.logical_bytes + _read_bytes(op, "addends[0]", "addends[1]")
+        writes = out.logical_bytes
+        rule = "rsag_all_gather.v1"
+    return _logical_cost(
+        hbm_policy,
+        0,
+        reads,
+        writes,
+        rule=rule,
+        assumptions=(
+            "Triton multimem RSAG collective normalized bus bytes",
+            "logical boundary input read once and output written once; staging buffer copies excluded",
+        ),
+        communication=CollectiveTraffic(
+            mode, total, ws, op.scalar_args.get("comm_group") or f"rsag:ws={ws}"
+        ),
+    )
+
+
 def register_collective_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
     _check_hbm_policy(hbm_policy)
     registry.register(
         "nccl_all_reduce_sum.v1", partial(_nccl_all_reduce, hbm_policy=hbm_policy)
+    )
+    registry.register(
+        "nccl_all_gather.v1", partial(_nccl_all_gather, hbm_policy=hbm_policy)
+    )
+    registry.register(
+        "rsag_reduce_scatter.v1",
+        partial(_rsag_collective, hbm_policy=hbm_policy, mode="reduce_scatter_sum"),
+    )
+    registry.register(
+        "rsag_all_gather.v1",
+        partial(_rsag_collective, hbm_policy=hbm_policy, mode="all_gather"),
     )
     registry.register(
         "all_reduce_residual_rmsnorm.v1", AllReduceRMSNormCost(hbm_policy)
@@ -2024,6 +2350,7 @@ def mla_project_value_cost_v2(op):
             "boundary input/weight/gate read and returned output write once",
             "torch.bmm or unproven selected leaf has unknown engine; storage dtype is not instruction evidence",
         ),
+        compute_type=_matmul_compute_type(op, attn, weight),
     )
 
 
@@ -2236,14 +2563,15 @@ def grouped_experts_cost_v2(op):
         op, fields, ("hidden_states", "routes", "weights", "w13", "w2")
     )
     a, routes = op.scalar_args, op.tensor_values.get("routes")
-    if routes is None:
+    route_summary = op.tensor_values.get("local_route_summary")
+    if routes is None and route_summary is None:
         raise ValueError("Actual per-call routing IDs unavailable")
     if a["route_policy"] != "global_expert_id" or a["expert_placement"] != "trivial":
         raise ValueError("Require trivial placement with global expert IDs")
     if a["enable_eplb"] or a["redundant_experts"] != 0:
         raise ValueError("Expert redundancy and EPLB are unsupported")
-    if (a["zero_experts"], a["tp_size"], a["dcp_size"]) != (0, 1, 1):
-        raise ValueError("Expected Z0 TP1 DCP1 expert geometry")
+    if (a["zero_experts"], a["tp_size"]) != (0, 1) or a["dcp_size"] < 1:
+        raise ValueError("Expected Z0 TP1 expert geometry")
     if a["all_to_all"] or a["shared_projection"] or not a["do_finalize"]:
         raise ValueError("Require local finalized experts without shared fusion")
     hidden, useful, allocated = (
@@ -2267,20 +2595,34 @@ def grouped_experts_cost_v2(op):
     groups, tokens = a["group_count"], a["logical_tokens"]
     if not _positive_ints(groups) or rows != groups * tokens or x.shape[0] != rows:
         raise ValueError("Invalid group-major row geometry")
-    if ids.shape != (rows * topk,) or len(routes) != rows * topk:
+    if ids.shape != (rows * topk,):
         raise ValueError("Route count disagrees with live row geometry")
     if w13.shape != (experts, 2 * allocated, hidden):
         raise ValueError("Expert gate/up weight geometry mismatch")
     if w2.shape != (experts, hidden, allocated):
         raise ValueError("Expert down weight geometry mismatch")
-    if any(type(e) is not int or not 0 <= e < total for e in routes):
-        raise ValueError("Expected real global expert IDs without placeholders")
-    per_group, rem = divmod(total, groups)
-    if rem or any(e // per_group != i // (topk * tokens) for i, e in enumerate(routes)):
-        raise ValueError("Expert IDs violate group-major row mapping")
-    first = a["ep_rank"] * experts
-    local = [e for e in routes if first <= e < first + experts]
-    unique = len(set(local))
+    if routes is not None:
+        if len(routes) != rows * topk:
+            raise ValueError("Route count disagrees with live row geometry")
+        if any(type(e) is not int or not 0 <= e < total for e in routes):
+            raise ValueError("Expected real global expert IDs without placeholders")
+        per_group, rem = divmod(total, groups)
+        if rem or any(
+            e // per_group != i // (topk * tokens) for i, e in enumerate(routes)
+        ):
+            raise ValueError("Expert IDs violate group-major row mapping")
+        first = a["ep_rank"] * experts
+        local = [e for e in routes if first <= e < first + experts]
+        local_count, unique = len(local), len(set(local))
+    else:
+        if (
+            len(route_summary) != 2
+            or any(type(v) is not int for v in route_summary)
+            or not 0 <= route_summary[0] <= rows * topk
+            or not 0 <= route_summary[1] <= experts
+        ):
+            raise ValueError("Actual per-call routing IDs unavailable")
+        local_count, unique = route_summary
     scales, complete_io = _scale_bytes(op, experts, hidden, allocated, unique)
     reads = (
         x.logical_bytes
@@ -2293,7 +2635,7 @@ def grouped_experts_cost_v2(op):
     if out is None or out.shape != x.shape:
         raise ValueError("Expected finalized expert output matching input")
     return OpCost(
-        6 * len(local) * hidden * useful,
+        6 * local_count * hidden * useful,
         None,
         reads,
         out.logical_bytes,
@@ -2302,7 +2644,7 @@ def grouped_experts_cost_v2(op):
         (
             "gate/up/down useful matmul FLOPs count local route instances; selected weights/scales count unique local experts",
             "useful intermediate is saved from constructor before padding; allocated intermediate comes from actual weight geometry",
-            "global-ID contiguous EP ownership, Z0, expert TP1, DCP1, no all-to-all, group-major live rows, finalized output",
+            "global-ID contiguous EP ownership, Z0, expert TP1, no all-to-all, group-major live rows, finalized output",
             "logical boundary input/route metadata/output once; allocated selected weights and actual scale descriptions once",
             "activation quantization, permutation, nonlinearities, internal buffers and communication excluded; not full MoE Layer cost",
             "actual planned apply leaf recorded; private AOT/weight dtype does not prove an execution engine",
@@ -2312,6 +2654,7 @@ def grouped_experts_cost_v2(op):
                 else "scale descriptions unavailable; logical byte subtotal incomplete and Estimated MBU unavailable"
             ),
         ),
+        compute_type=_matmul_compute_type(op, w13, w2),
     )
 
 
@@ -2360,6 +2703,15 @@ def grouped_expert_cost(op, *, hbm_policy):
         if tokens is not None and tokens != batch * width:
             raise ValueError("Token count differs from logical batch/query width")
         tokens = batch * width
+    groups = a.get("group_count")
+    num_global = a.get("profile_argument_num_global_tokens")
+    if (
+        _positive_ints(groups, num_global)
+        and num_global == op.inputs["hidden_states"].shape[0]
+        and num_global % groups == 0
+        and (num_global // groups) % tokens == 0
+    ):
+        tokens = num_global // groups
     if type(a["ep_rank"]) is not int or not _positive_ints(
         batch,
         tokens,
@@ -2387,7 +2739,10 @@ def grouped_expert_cost(op, *, hbm_policy):
         op,
         inputs=inputs,
         scalar_args=a,
-        tensor_values={"routes": op.tensor_values.get(_EXPERT_INPUTS["routes"])},
+        tensor_values={
+            "routes": op.tensor_values.get(_EXPERT_INPUTS["routes"]),
+            "local_route_summary": op.tensor_values.get("local_route_summary"),
+        },
     )
     return _with_hbm_policy(
         grouped_experts_cost_v2(record), "grouped_experts.v2", hbm_policy

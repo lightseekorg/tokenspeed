@@ -471,9 +471,12 @@ class Profiler:
             "CPU": torch.profiler.ProfilerActivity.CPU,
             "GPU": torch.profiler.ProfilerActivity.CUDA,
         }
-        torchprof_activities = [
-            activity_map[a] for a in activities if a in activity_map
-        ]
+        if self._configured_utilization_backend() == "cupti":
+            torchprof_activities = []
+        else:
+            torchprof_activities = [
+                activity_map[a] for a in activities if a in activity_map
+            ]
 
         if torchprof_activities:
             try:

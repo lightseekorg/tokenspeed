@@ -2292,7 +2292,7 @@ def test_h200_sxm_hardware_profile_validates_peaks_and_nvlink():
         }
     )
     assert validated.selection["status"] == "explicit_selection_checked"
-    assert len(profile.communication_capacities) == 3
+    assert len(profile.communication_capacities) == 4
     assert all(
         cap["bytes_per_second"] == 450_000_000_000 and cap["active_link_count"] == 18
         for cap in profile.communication_capacities

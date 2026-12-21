@@ -26,11 +26,12 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 from tokenspeed_kernel.op_profile import CostRegistry, ProfileSession
@@ -90,8 +91,8 @@ class UtilizationProfileConfig:
             or self.hbm_policy not in {"logical_io_once", "unavailable"}
         ):
             raise ValueError("Explicit run/output/HBM policy required")
-        if self.backend not in {"torch", "nvtx"}:
-            raise ValueError("backend must be 'torch' or 'nvtx'")
+        if self.backend not in {"torch", "nvtx", "cupti"}:
+            raise ValueError("backend must be 'torch', 'nvtx', or 'cupti'")
         if self.ranks is not None and (
             not self.ranks
             or any(type(r) is not int or r < 0 for r in self.ranks)
@@ -133,6 +134,8 @@ class RuntimeUtilizationProfile:
                 for idx, layer in enumerate(layers)
             ),
         ]
+        self._next_layer_id = len(layers)
+        self._attached_draft_ids: set[int] = set()
         self._validated_hardware: dict[int, HardwareProfile] = {}
         payload = asdict(config)
         contents = json.dumps(
@@ -154,7 +157,20 @@ class RuntimeUtilizationProfile:
             )
         self._captures: dict[tuple, GraphCapture] = {}
         self._capture_sequence = 0
-        self._nodes: GraphNodes | None = None
+        self._nodes: GraphNodes | Any | None = None
+        self._cupti: Any | None = None
+        self._cupti_summary: dict | None = None
+        self._cupti_trace_path: Path | None = None
+        if config.backend == "cupti":
+            from tokenspeed_kernel.profile_cupti import CuptiTimelineSession
+
+            self._cupti = CuptiTimelineSession(
+                run_id=config.run_id,
+                rank=rank,
+                hardware=self.hardware,
+                costs=self.costs,
+            )
+            self._nodes = self._cupti.nodes
         self._replays: GraphReplayCollector | None = None
         self.current_step: ProfileStep | None = None
         self._window = ProfileWindow(
@@ -193,7 +209,11 @@ class RuntimeUtilizationProfile:
             ),
             model_id=self.model_id,
             rank=self.rank,
-            backend="none" if self.graph_enabled else self.config.backend,
+            backend=(
+                "none"
+                if self.graph_enabled or self.config.backend == "cupti"
+                else self.config.backend
+            ),
             max_metadata_bytes=self.config.max_metadata_bytes,
         )
 
@@ -218,6 +238,30 @@ class RuntimeUtilizationProfile:
                 profile_config_sha256=self.profile_config_sha256,
             )
         return self._replays
+
+    def attach_draft_model(
+        self, draft_model: torch.nn.Module, *, layers_attr: str = "layers"
+    ) -> None:
+        """Also observe a speculative draft model and its decoder layers."""
+        if id(draft_model) in self._attached_draft_ids:
+            return
+        self._attached_draft_ids.add(id(draft_model))
+        if isinstance(draft_model, _CostProvider):
+            self.static_metadata.update(
+                draft_model.configure_utilization_profile(
+                    self.costs, hbm_policy=self.config.hbm_policy
+                )
+            )
+        self.modules.append((draft_model, None, type(draft_model).__name__))
+        try:
+            draft_layers = draft_model.get_submodule(layers_attr)
+        except AttributeError:
+            draft_layers = None
+        if isinstance(draft_layers, torch.nn.ModuleList) and len(draft_layers):
+            base = self._next_layer_id
+            for idx, layer in enumerate(draft_layers):
+                self.modules.append((layer, base + idx, f"draft.layers.{idx}"))
+            self._next_layer_id = base + len(draft_layers)
 
     def _watch_modules(self, stack: ExitStack, session: ProfileSession) -> None:
         for module, layer_id, name in self.modules:
@@ -305,6 +349,7 @@ class RuntimeUtilizationProfile:
     def start_capture_collection(self, *, batch_size):
         if (
             not self.graph_enabled
+            or self.config.backend == "cupti"
             or batch_size != 1
             or self._capture_collection_started
         ):
@@ -319,6 +364,13 @@ class RuntimeUtilizationProfile:
             and torch.cuda.is_initialized()
         ):
             self._validated_hardware_for(torch.cuda.current_device())
+        if self._cupti is not None:
+            self._cupti.start()
+        if self._window.selected >= self.config.num_steps:
+            self._window = ProfileWindow(
+                start_step=self.config.start_step, num_steps=self.config.num_steps
+            )
+            self._finished = False
         collector = self._collector()
         self._window.start()
         try:
@@ -336,9 +388,19 @@ class RuntimeUtilizationProfile:
             raise
         return self._capture_collection_started
 
-    def stop_window(self):
+    def stop_window(self, *, suffix: str | None = None):
         self._window.stop()
         self._finish_eager(None)
+        tag = f"rank-{self.rank}.{suffix}" if suffix else f"rank-{self.rank}"
+        if self._cupti is not None:
+            out_dir = Path(self.config.output_dir)
+            trace_path = out_dir / f"{tag}.cupti.trace.json.gz"
+            summary_path = out_dir / f"{tag}.cupti-utilization.json"
+            with allow_host_sync("flush CUPTI activity and export Perfetto trace"):
+                self._cupti_summary = self._cupti.stop_and_export(
+                    trace_path=trace_path, summary_path=summary_path
+                )
+            self._cupti_trace_path = trace_path
         report = {
             "schema": "tokenspeed.profile_window/v1",
             "run_id": self.config.run_id,
@@ -348,7 +410,9 @@ class RuntimeUtilizationProfile:
             "observed_serving_steps": self._window.observed,
             **self._collector().flush_ready(),
         }
-        with (Path(self.config.output_dir) / f"rank-{self.rank}.window.json").open(
+        if self._cupti_trace_path is not None:
+            report["cupti_trace_path"] = str(self._cupti_trace_path)
+        with (Path(self.config.output_dir) / f"{tag}.window.json").open(
             "x"
         ) as stream:
             json.dump(report, stream, allow_nan=False)
@@ -368,7 +432,9 @@ class RuntimeUtilizationProfile:
 
     @contextmanager
     def capture(self, *, graph_key, batch_size, query_width, storage_region=None):
-        if not self.graph_enabled or batch_size != 1:
+        if not self.graph_enabled or (
+            self.config.backend != "cupti" and batch_size != 1
+        ):
             yield
             return
         if self._nodes is None:
@@ -409,15 +475,29 @@ class RuntimeUtilizationProfile:
     ):
         if self.current_step is None:
             return nullcontext()
+        geometry = {
+            "batch_size": batch_size,
+            "padded_batch_size": padded_batch_size,
+            "query_width": query_width,
+            "query_shard": query_shard is not None,
+        }
+        if self._cupti is not None:
+            capture = self._captures.get(graph_key)
+            self.current_step.capture = capture
+            self.current_step.geometry = geometry
+            if capture is None:
+                self.current_step.unavailable("no_graph_metadata_for_step")
+                return nullcontext()
+            return self._cupti.replay_scope(
+                step_id=self.current_step.step_id,
+                iter_id=self.current_step.serving_step,
+                capture=capture,
+                geometry=geometry,
+            )
         return self._collector().replay(
             self.current_step,
             self._captures.get(graph_key),
-            geometry={
-                "batch_size": batch_size,
-                "padded_batch_size": padded_batch_size,
-                "query_width": query_width,
-                "query_shard": query_shard is not None,
-            },
+            geometry=geometry,
         )
 
     def release_graphs(self):
@@ -453,8 +533,8 @@ class RuntimeUtilizationProfile:
             yield
             return
         metadata = {**self.static_metadata, "logical_batch": batch_size}
+        metadata["logical_tokens"] = input_tokens
         if not query_sharded:
-            metadata["logical_tokens"] = input_tokens
             if batch_size == 1:
                 metadata["query_width"] = input_tokens
             elif (
@@ -462,6 +542,22 @@ class RuntimeUtilizationProfile:
                 and input_tokens == batch_size * decode_query_width
             ):
                 metadata["query_width"] = decode_query_width
+        elif batch_size == 1:
+            metadata["query_width"] = input_tokens
+        if self._cupti is not None:
+            session = self._session(f"eager:{step.serving_step}")
+            observer = self._cupti.make_eager_observer(
+                max_metadata_bytes=self.config.max_metadata_bytes
+            )
+            with ExitStack() as stack:
+                self._watch_modules(stack, session)
+                stack.enter_context(session.observe(observer))
+                with session.iteration(iter_id=step.serving_step, metadata=metadata):
+                    yield
+            self._cupti.register_pending_eager(session, observer)
+            if step.unavailable_reason is None:
+                step.bind_shared_eager("cupti")
+            return
         if not self.graph_enabled:
             with self.session.batch_metadata(metadata):
                 yield
@@ -565,9 +661,21 @@ class RuntimeUtilizationProfile:
         path = Path(trace_path)
         opener = gzip.open if path.suffix == ".gz" else open
         with opener(path, "rt", encoding="utf-8") as source:
-            annotated = annotate_torch_trace(
-                self._torch_report, json.load(source), self.hardware
+            raw_text = source.read()
+        try:
+            trace_payload = json.loads(raw_text)
+        except json.JSONDecodeError:
+            # PyTorch Kineto does not escape '"' inside record_function names
+            # such as tokenspeed.forward.v1:{"mode":"EXTEND",...}.
+            repaired = re.sub(
+                r'"name": "(tokenspeed\.forward\.v1:\{.*?\})", "pid":',
+                lambda m: '"name": ' + json.dumps(m.group(1)) + ', "pid":',
+                raw_text,
             )
+            trace_payload = json.loads(repaired)
+        annotated = annotate_torch_trace(
+            self._torch_report, trace_payload, self.hardware
+        )
         summary_path = (
             Path(self.config.output_dir) / f"rank-{self.rank}.torch-utilization.json"
         )
@@ -604,7 +712,7 @@ class RuntimeUtilizationProfile:
     def iteration(self, *, step: int, identity: ProfileStep | None = None):
         previous, self.current_step = self.current_step, identity
         try:
-            if identity is None or self.graph_enabled or self._finished:
+            if identity is None or self.graph_enabled or self._cupti is not None or self._finished:
                 yield
                 return
             if self._eager_stack is None:

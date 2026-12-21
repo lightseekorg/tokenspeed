@@ -862,6 +862,12 @@ class ModelExecutor:
                 )
                 self.drafter.bind_memory_saver_adapter(self.memory_saver_adapter)
             self.drafter.wire_target(self.model_runner.model)
+            if (
+                self.utilization_profile is not None
+                and draft_model_runner is not None
+                and getattr(draft_model_runner, "model", None) is not None
+            ):
+                self.utilization_profile.attach_draft_model(draft_model_runner.model)
             MultimodalRuntime.wire_drafter(
                 self.input_buffers, self.model_runner.model_config
             )

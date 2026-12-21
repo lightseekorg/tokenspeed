@@ -30,6 +30,7 @@ from tokenspeed_kernel.op_profile import (
     OpProfile,
     current_op_metadata,
     profile_function,
+    record_integer_selection,
 )
 from tokenspeed_kernel.ops.communication.peer_weights import (
     ExpertWeightStorage,
@@ -125,8 +126,33 @@ def _prepare_moe_profile_metadata(arguments: dict[str, Any]) -> None:
     layer = arguments["self"]
     topk_output = arguments["topk_output"]
     enable_eplb = bool(global_server_args_dict["enable_eplb"])
-    metadata.setdefault("moe_group_count", 1)
+    moe_group_size = int(layer.routing_config.get("moe_group_size", 1))
+    metadata.setdefault("moe_group_count", moe_group_size)
     metadata.setdefault("moe_enable_eplb", enable_eplb)
+    topk_ids = getattr(topk_output, "topk_ids", None)
+    if (
+        isinstance(topk_ids, torch.Tensor)
+        and topk_ids.ndim == 2
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and topk_ids.is_contiguous()
+        and topk_ids.numel() > 8192
+    ):
+        first_local = layer.ep_rank * layer.num_local_experts
+        num_local = layer.num_local_experts
+
+        def _summarize_local_routes() -> torch.Tensor:
+            local_idx = topk_ids - first_local
+            local_mask = (local_idx >= 0) & (local_idx < num_local)
+            local_count = local_mask.sum(dtype=torch.int64)
+            seen = torch.zeros(num_local + 1, dtype=torch.uint8, device=topk_ids.device)
+            safe_idx = (
+                torch.where(local_mask, local_idx, num_local).to(torch.int64).view(-1)
+            )
+            seen.scatter_(0, safe_idx, 1)
+            unique_local = seen[:num_local].sum(dtype=torch.int64)
+            return torch.stack((local_count, unique_local))
+
+        record_integer_selection("local_route_summary", _summarize_local_routes)
     if "moe_expert_placement" not in metadata:
         if enable_eplb or layer.ep_num_redundant_experts != 0:
             placement_kind = "non_trivial"
