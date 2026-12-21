@@ -2893,17 +2893,29 @@ def test_eval_fails_when_the_accept_rate_is_too_low(
         assert error in result["error"]
 
 
-@pytest.mark.parametrize("threshold", ["0.4", 0, 1.5])
-def test_accept_rate_threshold_must_be_a_rate(tmp_path, threshold):
+def _eval_task_with_accept_rate_threshold(threshold):
     import yaml as _yaml
 
-    path = tmp_path / "eval-a.yaml"
     task = _yaml.safe_load(_default_body("eval-a", ["slurm-gb200-4gpu"]))
     task["type"] = "eval"
+    task["workflow_stage"] = "model-test"
     task["accept_rate_threshold"] = threshold
+    return task
 
-    with pytest.raises(ValueError, match="accept_rate_threshold"):
-        pipeline.validate_task(task, path)
+
+@pytest.mark.parametrize("threshold", ["0.4", True, 0, 1.5])
+def test_accept_rate_threshold_must_be_a_rate(threshold):
+    task = _eval_task_with_accept_rate_threshold(threshold)
+
+    with pytest.raises(ValueError, match=r"must be a number in \(0, 1\]"):
+        pipeline.validate_task(task, Path("eval-a.yaml"))
+
+
+@pytest.mark.parametrize("threshold", [0.4, 1])
+def test_accept_rate_threshold_accepts_a_rate(threshold):
+    task = _eval_task_with_accept_rate_threshold(threshold)
+
+    pipeline.validate_task(task, Path("eval-a.yaml"))
 
 
 def test_disaggregated_server_reads_announced_role_logs(monkeypatch, tmp_path):
