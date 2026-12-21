@@ -300,3 +300,10 @@ Decode derives packed query owners, SWA read slots and compressor addresses from
 the same live row spans. Full index layers gather selection pages and lengths on
 device. The Ascend host page-table upload transfers only the live segments when
 the device reconstructs the complete graph input.
+
+For 4-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
+(including LCM pools with strided page offsets), `cache_gather` uses tiled
+32-bit vectorized Triton kernels (`_gather_fp4_u32_kernel` and
+`_gather_swa_u32_kernel`) into contiguous BF16 outputs with exact bitwise E2M1
+decoding, falling back to the general byte-strided `_gather_kernel` for FP32,
+V4, unpack (`slots=None`), or unaligned views.

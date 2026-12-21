@@ -387,6 +387,167 @@ def _gather_kernel(
     tl.store(O + row * OS0 + d * OS1, tl.where(valid, value, 0.0))
 
 
+@triton.jit(
+    do_not_specialize=["cp_u32", "capacity", "nrows"],
+    do_not_specialize_on_alignment=["c_ptr", "slots_ptr", "o_ptr"],
+)
+def _gather_fp4_u32_kernel(
+    c_ptr,
+    slots_ptr,
+    o_ptr,
+    cp_u32,
+    capacity,
+    nrows,
+    words: tl.constexpr,
+    scale_words: tl.constexpr,
+    words_per_group: tl.constexpr,
+    is_global: tl.constexpr,
+    row_tile: tl.constexpr,
+):
+    # Vectorized 2D gather for 4-byte-aligned page-planar FP4 caches ("global"
+    # and "index") into contiguous BF16 outputs. Casting pointers to uint32
+    # keeps 64-row pages strided across LCM pools on the fast path while
+    # coalescing loads/stores into 128-bit transactions.
+    c_u32 = c_ptr.to(tl.pointer_type(tl.uint32))
+    o_u32 = o_ptr.to(tl.pointer_type(tl.uint32))
+    zero64 = tl.zeros((), dtype=tl.int64)
+    rows = tl.program_id(0).to(tl.int64) * row_tile + tl.arange(0, row_tile)
+    rmask = rows < nrows
+    slot = tl.load(slots_ptr + rows, mask=rmask, other=-1).to(tl.int64)
+    valid = rmask & (slot >= 0) & (slot < capacity)
+    slot = tl.where(valid, slot, 0)
+    page = slot // 64
+    prow = slot % 64
+    pbase = c_u32 + page[:, None] * (zero64 + cp_u32)
+
+    w = tl.arange(0, words)[None, :]
+    word = tl.load(pbase + prow[:, None] * words + w, mask=valid[:, None], other=0)
+    grp = w // words_per_group
+    sw_word = tl.load(
+        pbase + 64 * words + prow[:, None] * scale_words + (grp // 4),
+        mask=valid[:, None],
+        other=0,
+    )
+    s_byte = ((sw_word >> ((grp & 3) * 8)) & 0xFF).to(tl.uint8)
+    if is_global:
+        scale = s_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    else:
+        scale = tl.where(
+            s_byte == 0,
+            2.0**-127,
+            (s_byte.to(tl.int32) << 23).to(tl.float32, bitcast=True),
+        )
+    v0 = tl.where(valid[:, None], _e2m1_decode(word & 15) * scale, 0.0).to(tl.bfloat16)
+    v1 = tl.where(valid[:, None], _e2m1_decode((word >> 4) & 15) * scale, 0.0).to(
+        tl.bfloat16
+    )
+    p0 = (v1.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v0.to(
+        tl.uint16, bitcast=True
+    ).to(tl.uint32)
+    v2 = tl.where(valid[:, None], _e2m1_decode((word >> 8) & 15) * scale, 0.0).to(
+        tl.bfloat16
+    )
+    v3 = tl.where(valid[:, None], _e2m1_decode((word >> 12) & 15) * scale, 0.0).to(
+        tl.bfloat16
+    )
+    p1 = (v3.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v2.to(
+        tl.uint16, bitcast=True
+    ).to(tl.uint32)
+    v4 = tl.where(valid[:, None], _e2m1_decode((word >> 16) & 15) * scale, 0.0).to(
+        tl.bfloat16
+    )
+    v5 = tl.where(valid[:, None], _e2m1_decode((word >> 20) & 15) * scale, 0.0).to(
+        tl.bfloat16
+    )
+    p2 = (v5.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v4.to(
+        tl.uint16, bitcast=True
+    ).to(tl.uint32)
+    v6 = tl.where(valid[:, None], _e2m1_decode((word >> 24) & 15) * scale, 0.0).to(
+        tl.bfloat16
+    )
+    v7 = tl.where(valid[:, None], _e2m1_decode((word >> 28) & 15) * scale, 0.0).to(
+        tl.bfloat16
+    )
+    p3 = (v7.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v6.to(
+        tl.uint16, bitcast=True
+    ).to(tl.uint32)
+    p0123 = tl.reshape(tl.join(tl.join(p0, p2), tl.join(p1, p3)), (row_tile, words * 4))
+    b = tl.arange(0, words * 4)[None, :]
+    tl.store(o_u32 + rows[:, None] * (words * 4) + b, p0123, mask=rmask[:, None])
+
+
+@triton.jit(
+    do_not_specialize=["cp_u32", "capacity", "nrows"],
+    do_not_specialize_on_alignment=["c_ptr", "slots_ptr", "o_ptr"],
+)
+def _gather_swa_u32_kernel(
+    c_ptr,
+    slots_ptr,
+    o_ptr,
+    cp_u32,
+    capacity,
+    nrows,
+    row_tile: tl.constexpr,
+):
+    # Vectorized 2D gather for 4-byte-aligned page-planar FP8 SWA caches
+    # (512 FP8 bytes = 128 u32 data words + 16 UE8M0 bytes = 4 u32 scale words).
+    c_u32 = c_ptr.to(tl.pointer_type(tl.uint32))
+    o_u32 = o_ptr.to(tl.pointer_type(tl.uint32))
+    zero64 = tl.zeros((), dtype=tl.int64)
+    rows = tl.program_id(0).to(tl.int64) * row_tile + tl.arange(0, row_tile)
+    rmask = rows < nrows
+    slot = tl.load(slots_ptr + rows, mask=rmask, other=-1).to(tl.int64)
+    valid = rmask & (slot >= 0) & (slot < capacity)
+    slot = tl.where(valid, slot, 0)
+    page = slot // 64
+    prow = slot % 64
+    pbase = c_u32 + page[:, None] * (zero64 + cp_u32)
+
+    w = tl.arange(0, 128)[None, :]
+    word = tl.load(pbase + prow[:, None] * 128 + w, mask=valid[:, None], other=0)
+    grp = w // 8
+    sw_word = tl.load(
+        pbase + 64 * 128 + prow[:, None] * 4 + (grp // 4),
+        mask=valid[:, None],
+        other=0,
+    )
+    s_byte = ((sw_word >> ((grp & 3) * 8)) & 0xFF).to(tl.int32)
+    scale = tl.where(
+        s_byte == 0,
+        2.0**-127,
+        (s_byte << 23).to(tl.float32, bitcast=True),
+    )
+    b0 = (word & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    b1 = (
+        ((word >> 8) & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    )
+    b2 = (
+        ((word >> 16) & 0xFF)
+        .to(tl.uint8)
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+    )
+    b3 = (
+        ((word >> 24) & 0xFF)
+        .to(tl.uint8)
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+    )
+    v0 = tl.where(valid[:, None], b0 * scale, 0.0).to(tl.bfloat16)
+    v1 = tl.where(valid[:, None], b1 * scale, 0.0).to(tl.bfloat16)
+    p0 = (v1.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v0.to(
+        tl.uint16, bitcast=True
+    ).to(tl.uint32)
+    v2 = tl.where(valid[:, None], b2 * scale, 0.0).to(tl.bfloat16)
+    v3 = tl.where(valid[:, None], b3 * scale, 0.0).to(tl.bfloat16)
+    p1 = (v3.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v2.to(
+        tl.uint16, bitcast=True
+    ).to(tl.uint32)
+    p01 = tl.reshape(tl.join(p0, p1), (row_tile, 256))
+    o_col = tl.arange(0, 256)[None, :]
+    tl.store(o_u32 + rows[:, None] * 256 + o_col, p01, mask=rmask[:, None])
+
+
 def _layout(cache_format):
     if cache_format not in _LAYOUTS:
         raise ValueError(f"cache_format must be one of {sorted(_LAYOUTS)}")
@@ -474,6 +635,25 @@ def _pack(rows, cache, slots, cache_format):
         )
 
 
+def _can_use_vectorized_gather(cache, slots, cache_format, out):
+    if (
+        cache.device.type != "cuda"
+        or slots is None
+        or out.dtype != torch.bfloat16
+        or cache.shape[1] != 64
+        or cache_format not in ("global", "index", "swa")
+    ):
+        return False
+    row_bytes = _layout(cache_format)[3]
+    return (
+        cache.stride(1) == row_bytes
+        and cache.stride(2) == 1
+        and cache.stride(0) % 4 == 0
+        and cache.data_ptr() % 4 == 0
+        and out.data_ptr() % 4 == 0
+    )
+
+
 def _gather(cache, slots, cache_format, out):
     dim, group, values, _, quantized = _layout(cache_format)
     _same_device(cache, (slots, out))
@@ -487,24 +667,59 @@ def _gather(cache, slots, cache_format, out):
         slots = slots.contiguous()
     rows = out.numel() // dim
     if rows:
-        _gather_kernel[(rows,)](
-            cache,
-            slots,
-            out,
-            *cache.stride(),
-            dim,
-            1,
-            PAGE_ROWS=cache.shape[1],
-            CAPACITY=cache.shape[0] * cache.shape[1],
-            D=dim,
-            GROUP=group,
-            VALUES=values,
-            QUANTIZED=quantized,
-            SCALE_BYTES=_scale_bytes(cache_format),
-            FORMAT=cache_format,
-            GATHER=slots is not None,
-            num_warps=4,
-        )
+        capacity = cache.shape[0] * cache.shape[1]
+        if _can_use_vectorized_gather(cache, slots, cache_format, out):
+            row_tile = 8
+            grid = (triton.cdiv(rows, row_tile),)
+            cp_u32 = cache.stride(0) // 4
+            if cache_format == "swa":
+                _gather_swa_u32_kernel[grid](
+                    cache,
+                    slots,
+                    out,
+                    cp_u32,
+                    capacity,
+                    rows,
+                    row_tile=row_tile,
+                    num_warps=4,
+                )
+            else:
+                words, scale_words, words_per_group, is_global = (
+                    (64, 8, 2, True) if cache_format == "global" else (16, 1, 4, False)
+                )
+                _gather_fp4_u32_kernel[grid](
+                    cache,
+                    slots,
+                    out,
+                    cp_u32,
+                    capacity,
+                    rows,
+                    words=words,
+                    scale_words=scale_words,
+                    words_per_group=words_per_group,
+                    is_global=is_global,
+                    row_tile=row_tile,
+                    num_warps=2,
+                )
+        else:
+            _gather_kernel[(rows,)](
+                cache,
+                slots,
+                out,
+                *cache.stride(),
+                dim,
+                1,
+                PAGE_ROWS=cache.shape[1],
+                CAPACITY=capacity,
+                D=dim,
+                GROUP=group,
+                VALUES=values,
+                QUANTIZED=quantized,
+                SCALE_BYTES=_scale_bytes(cache_format),
+                FORMAT=cache_format,
+                GATHER=slots is not None,
+                num_warps=4,
+            )
     return out
 
 
