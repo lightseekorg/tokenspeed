@@ -246,7 +246,7 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
         capture_output=True,
         text=True,
         env={
-            **os.environ,
+            **{key: value for key, value in os.environ.items() if key != "USER"},
             "PATH": f"{commands}:{os.environ['PATH']}",
             "TOKENSPEED_B200_RUNNER_LABEL": "b200v2",
             "SLURM_JOB_ID": "123",

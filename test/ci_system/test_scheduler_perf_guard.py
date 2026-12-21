@@ -85,6 +85,10 @@ def _results(
     waiting_1024_admit: float = 100.0,
     waiting_1024_api: float = 1200.0,
     aged_512_admit: float = 105.0,
+    hit_reacquire_64k_admit: float = 105.0,
+    hit_reacquire_64k_step: float = 205.0,
+    all_pinned_reject_4k_admit: float = 102.0,
+    all_pinned_wt_16k_admit: float = 102.0,
 ) -> dict[str, dict[str, float]]:
     results = {}
     for case in guard.INSTRUCTION_CASES:
@@ -92,7 +96,7 @@ def _results(
             metric: (
                 1000.0
                 if metric in ("api", "mutate")
-                else (200.0 if metric == "query" else 100.0)
+                else (200.0 if metric in ("query", "step") else 100.0)
             )
             for metric, _ in case.metrics
         }
@@ -105,6 +109,10 @@ def _results(
     results["waiting_full_slots_1024"]["admit"] = waiting_1024_admit
     results["waiting_full_slots_1024"]["api"] = waiting_1024_api
     results["aged_cache_512_dspark"]["admit"] = aged_512_admit
+    results["hit_reacquire_64k"]["admit"] = hit_reacquire_64k_admit
+    results["hit_reacquire_64k"]["step"] = hit_reacquire_64k_step
+    results["all_pinned_reject_4k"]["admit"] = all_pinned_reject_4k_admit
+    results["all_pinned_wt_16k"]["admit"] = all_pinned_wt_16k_admit
     return results
 
 
@@ -208,6 +216,47 @@ def test_waiting_queue_and_aged_cache_scaling_checks_block_on_bootstrap():
     )
     assert aged_scan["status"] == "regression"
     assert _status(aged_scan, "aged_cache_admit_vs_parents") == "regression"
+
+
+def test_hit_and_pinned_scaling_checks_block_on_bootstrap():
+    base = _results(1.0, 100.0)
+    for case in guard.INSTRUCTION_CASES:
+        if case.binary == guard.HIT_AND_PINNED:
+            del base[case.name]
+
+    ok = guard.instruction_report(base, _results(1.0, 100.0))
+    assert ok["status"] == "bootstrap"
+    assert _status(ok, "hit_reacquire_vs_cache_size") == "passed"
+    assert _status(ok, "hit_reacquire_step_vs_cache_size") == "passed"
+    assert _status(ok, "all_pinned_reject_vs_entries") == "passed"
+    assert _status(ok, "all_pinned_wt_reject_vs_entries") == "passed"
+
+    hit_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, hit_reacquire_64k_admit=300.0)
+    )
+    assert hit_scan["status"] == "regression"
+    assert _status(hit_scan, "hit_reacquire_vs_cache_size") == "regression"
+
+    hit_step_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, hit_reacquire_64k_step=400.0)
+    )
+    assert hit_step_scan["status"] == "regression"
+    assert _status(hit_step_scan, "hit_reacquire_step_vs_cache_size") == "regression"
+    assert _status(hit_step_scan, "hit_reacquire_vs_cache_size") == "passed"
+
+    pinned_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, all_pinned_reject_4k_admit=390.0)
+    )
+    assert pinned_scan["status"] == "regression"
+    assert _status(pinned_scan, "all_pinned_reject_vs_entries") == "regression"
+    assert _status(pinned_scan, "all_pinned_wt_reject_vs_entries") == "passed"
+
+    wt_pinned_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, all_pinned_wt_16k_admit=390.0)
+    )
+    assert wt_pinned_scan["status"] == "regression"
+    assert _status(wt_pinned_scan, "all_pinned_wt_reject_vs_entries") == "regression"
+    assert _status(wt_pinned_scan, "all_pinned_reject_vs_entries") == "passed"
 
 
 def test_timing_uses_the_median_round():
@@ -318,6 +367,11 @@ fi
 if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
 fi
+if [ "$name" = "tokenspeed_scheduler_hit_and_pinned_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000004000 W tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(unsigned long)"
+  echo "0000000000004010 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep()"
+  echo "0000000000004020 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep()"
+fi
 """,
     )
 
@@ -401,9 +455,23 @@ printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\
     ]
     assert {item["classification"] for item in full_comparisons} == {"within_budget"}
     assert _status(report, "aged_cache_admit_vs_parents") == "passed"
+    hit_and_pinned_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith(("hit_reacquire_", "all_pinned_"))
+    ]
+    assert {item["classification"] for item in hit_and_pinned_comparisons} == {
+        "bootstrap"
+    }
+    assert _status(report, "hit_reacquire_vs_cache_size") == "passed"
+    assert _status(report, "hit_reacquire_step_vs_cache_size") == "passed"
+    assert _status(report, "all_pinned_reject_vs_entries") == "passed"
+    assert _status(report, "all_pinned_wt_reject_vs_entries") == "passed"
     assert not (out_dir / "base" / "aged_cache_128_dspark-1.callgrind").exists()
     assert not (out_dir / "base" / "host_stats_query_4k-1.callgrind").exists()
+    assert not (out_dir / "base" / "all_pinned_wt_4k-2.callgrind").exists()
     assert (out_dir / "candidate" / "aged_cache_128_dspark-1.callgrind").exists()
+    assert (out_dir / "candidate" / "all_pinned_wt_16k-6.callgrind").exists()
 
     # Candidate missing a required toggle or metric symbol must fail immediately.
     bad_nm = tmp_path / "fake-nm-missing-candidate"
@@ -433,6 +501,124 @@ echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
         ]
     )
     assert bad_exit == 2
+
+
+def test_run_instructions_bootstraps_write_through_when_base_has_write_back_only(
+    tmp_path,
+):
+    candidate_dir = tmp_path / "candidate"
+    base_dir = tmp_path / "base"
+    candidate_dir.mkdir()
+    base_dir.mkdir()
+
+    all_binaries = {case.binary for case in guard.INSTRUCTION_CASES}
+    for binary in all_binaries:
+        (candidate_dir / binary).write_text("candidate\n", encoding="utf-8")
+        (base_dir / binary).write_text("base\n", encoding="utf-8")
+
+    nm_script = tmp_path / "fake-nm"
+    _write_executable(
+        nm_script,
+        """#!/bin/sh
+set -eu
+for arg do bin="$arg"; done
+name="${bin##*/}"
+dir="${bin%/*}"
+side="${dir##*/}"
+echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
+echo "0000000000001010 T tokenspeed::Scheduler::NextExecutionPlan(int)"
+echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
+echo "0000000000001030 T tokenspeed::CacheCoordinator::Admit(int)"
+if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
+  echo "0000000000002000 W tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(int)"
+  echo "0000000000002010 W tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(int)"
+  echo "0000000000002020 T tokenspeed::HostCache::CacheHostBlock(int)"
+  echo "0000000000002030 T tokenspeed::HostCache::NumPinnedHostCachedBlocks() const"
+fi
+if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ]; then
+  echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_hit_and_pinned_benchmark" ]; then
+  echo "0000000000004000 W tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(unsigned long)"
+  echo "0000000000004010 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep()"
+  if [ "$side" = "candidate" ]; then
+    echo "0000000000004020 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep()"
+  fi
+fi
+""",
+    )
+
+    valgrind_script = tmp_path / "fake-valgrind"
+    _write_executable(
+        valgrind_script,
+        """#!/bin/sh
+set -eu
+out=""
+for arg do
+  case "$arg" in
+    --callgrind-out-file=*) out="${arg#--callgrind-out-file=}" ;;
+  esac
+done
+stem="${out##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+total=$((1000 + samples * 100))
+printf 'events: Ir\\nsummary: %d\\ntotals: %d\\n' "$total" "$total" > "$out"
+""",
+    )
+
+    annotate_script = tmp_path / "fake-annotate"
+    _write_executable(
+        annotate_script,
+        """#!/bin/sh
+set -eu
+for arg do callgrind_file="$arg"; done
+stem="${callgrind_file##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+cost=$((500 + samples * 50))
+printf '  %d (50.00%%)  ???:tokenspeed::CacheCoordinator::Admit(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::NumPinnedHostCachedBlocks() [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\\n' "$cost"
+""",
+    )
+
+    out_dir = tmp_path / "out"
+    exit_code = guard.main(
+        [
+            "instructions",
+            "--candidate",
+            str(candidate_dir),
+            "--base",
+            str(base_dir),
+            "--output",
+            str(out_dir),
+            "--valgrind",
+            str(valgrind_script),
+            "--callgrind-annotate",
+            str(annotate_script),
+            "--nm",
+            str(nm_script),
+        ]
+    )
+    assert exit_code == 0
+    report = json.loads((out_dir / "instructions.json").read_text(encoding="utf-8"))
+    assert report["status"] == "bootstrap"
+    wb_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith(("hit_reacquire_", "all_pinned_reject_"))
+    ]
+    assert {item["classification"] for item in wb_comparisons} == {"within_budget"}
+    wt_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("all_pinned_wt_")
+    ]
+    assert {item["classification"] for item in wt_comparisons} == {"bootstrap"}
+    assert (out_dir / "base" / "all_pinned_reject_1k-2.callgrind").exists()
+    assert not (out_dir / "base" / "all_pinned_wt_4k-2.callgrind").exists()
+    assert (out_dir / "candidate" / "all_pinned_wt_4k-2.callgrind").exists()
 
 
 def test_a_candidate_without_benchmarks_is_an_error(tmp_path):

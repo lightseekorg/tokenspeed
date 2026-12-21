@@ -994,13 +994,17 @@ def test_native_tp_shared_tail_survives_repeated_memory_release():
     _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
 
 
-def _check_retained_gdn_on_cuda():
+def _check_retained_gdn_on_cuda(backend="triton"):
     from test.runtime.test_gdn_deferred_state import case, conv, fold, refresh, run
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     reference = case(False, enable_memory_saver=True)
     retained = case(
-        False, history_capacity=9, enable_memory_saver=True, preallocate_workspace=False
+        False,
+        history_capacity=9,
+        gdn_verify_backend=backend,
+        enable_memory_saver=True,
+        preallocate_workspace=False,
     )
     with saver.named_region("attention_state"):
         slots = torch.tensor([1, 8], device="cuda", dtype=torch.int32)
@@ -1021,13 +1025,27 @@ def _check_retained_gdn_on_cuda():
         # two records per slot and the whole seeded convolution ring are live.
         history = retained.backend._retained_history
         tensors = (
-            history.records[:, 1:3, :2],
+            *(
+                (
+                    history.state,
+                    history.keys,
+                    history.updates,
+                    history.gates,
+                    history.output,
+                    history.bases,
+                )
+                if backend == "flashinfer"
+                else (history.records[:, 1:3, :2],)
+            ),
             history.ring[:, 1:3],
             history.slot_state[1:3],
             history.decode_slots,
             *retained.backend._verify_base_cache.values(),
             *retained.backend._verify_grid_cache.values(),
         )
+        # Unused record and output lanes may contain arbitrary floating-point bits.
+        # Preserve their bit patterns across unmap/remap, including NaNs.
+        tensors = [tensor.view(torch.uint8) for tensor in tensors]
         _check_weights_release_and_resume(
             saver, [(tensor, tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
         )
@@ -1052,6 +1070,16 @@ def test_retained_gdn_workspace_survives_weights_release():
         pytest.skip("requires NVIDIA SM90+ with CUDA VMM memory-saver hooks")
     pytest.importorskip("cutlass")
     _run_with_cuda_memory_saver(_check_retained_gdn_on_cuda, timeout=300)
+
+
+def _check_fi_gdn_on_cuda():
+    _check_retained_gdn_on_cuda("flashinfer")
+
+
+def test_flashinfer_retained_gdn_survives_weights_release():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires NVIDIA SM107")
+    _run_with_cuda_memory_saver(_check_fi_gdn_on_cuda, timeout=300)
 
 
 def _check_qwen_flat_kv_on_cuda():
@@ -2927,7 +2955,9 @@ def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_ki
         )
 
 
-def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
+def _bind_sampled_dspark_drafter(
+    saver, make_sampler, *, sampling_stream: str, prefill_only: bool
+):
     """Bind a sampled V4.1 DSpark drafter to a fixed-width verifier.
 
     The runtime state, input buffers, verifier and drafter workspace are all
@@ -2937,6 +2967,7 @@ def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
         saver: The enabled memory-saver adapter.
         make_sampler: Builds the verifier from its ``SamplingBackendConfig``.
         sampling_stream: The verifier's random stream.
+        prefill_only: Use a one-token target sampler with a full-width draft.
 
     Returns:
         ``(states, sampler, workspace)``: the runtime state owning
@@ -2946,6 +2977,7 @@ def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
         DeepseekV41DSpark,
     )
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 
@@ -2958,7 +2990,6 @@ def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
             output_length=width,
             device="cuda",
         )
-        states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
         buffers = InputBuffers(
             max_bs=max_bs,
             max_num_tokens=max_bs * width,
@@ -2972,7 +3003,7 @@ def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
                 logprob_order="torch",
                 enable_packed_verify=False,
                 max_bs=max_bs,
-                max_draft_tokens_per_req=width,
+                max_draft_tokens_per_req=1 if prefill_only else width,
                 max_req_pool_size=pool,
                 vocab_size=vocab,
                 device="cuda",
@@ -2995,7 +3026,15 @@ def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
                 embedding_dim=rank, weight=SimpleNamespace(dtype=torch.bfloat16)
             )
         )
-        drafter.bind_sampling_backend(sampler)
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.runtime_states = states
+    executor.drafter = drafter
+    executor.sampling_backend = sampler
+    executor.memory_saver_adapter = saver
+    executor._samples_from_vocab_shard = False
+    executor._init_sampled_drafting(
+        SimpleNamespace(prefill_only=prefill_only, spec_draft_tree=False), width
+    )
     assert drafter._sampled_workspace is not None
     return states, sampler, drafter._sampled_workspace
 
@@ -3024,13 +3063,13 @@ def _assert_weights_release_keeps(saver, retained: list[torch.Tensor]) -> None:
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 
 
-def _check_sonic_dspark_sampled_drafting_on_cuda():
+def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     """Check Sonic + DSpark sampled workspace and pools survive release."""
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     states, sampler, ws = _bind_sampled_dspark_drafter(
-        saver, SonicSamplingBackend, sampling_stream="batch"
+        saver, SonicSamplingBackend, sampling_stream="batch", prefill_only=prefill_only
     )
     vocab = states.draft_probs.shape[-1]
     assert sampler._proposal_top_k is not None
@@ -3052,7 +3091,7 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
     )
 
 
-def _check_flashinfer_block_dspark_sampled_drafting_on_cuda():
+def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     """Check flashinfer block verification + DSpark workspace release/resume."""
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         FlashInferSamplingBackend,
@@ -3062,7 +3101,10 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda():
     global_server_args_dict.update(speculative_rejection_sample_method="block")
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     states, sampler, ws = _bind_sampled_dspark_drafter(
-        saver, FlashInferSamplingBackend, sampling_stream="per-request"
+        saver,
+        FlashInferSamplingBackend,
+        sampling_stream="per-request",
+        prefill_only=prefill_only,
     )
     vocab = states.draft_probs.shape[-1]
     pools = sampler.speculative_sampling_pools()
@@ -3097,8 +3139,10 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda():
         "_check_flashinfer_block_dspark_sampled_drafting_on_cuda",
     ],
 )
+@pytest.mark.parametrize("prefill_only", [False, True])
 def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes(
     check,
+    prefill_only,
 ):
     """A fixed-width verifier's bound DSpark workspace survives weight sleep.
 
@@ -3108,7 +3152,8 @@ def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_b
     """
     memory_saver = pytest.importorskip("torch_memory_saver")
     command = (
-        f"from test.runtime.test_torch_memory_saver_adapter import {check}; {check}()"
+        f"from test.runtime.test_torch_memory_saver_adapter import {check}; "
+        f"{check}(prefill_only={prefill_only})"
     )
     with memory_saver.configure_subprocess():
         subprocess.run(

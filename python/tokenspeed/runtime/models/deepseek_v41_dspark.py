@@ -65,9 +65,14 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     v41_mxfp8_config,
     v41_quantize_fp8,
 )
-from tokenspeed.runtime.models.deepseek_v41_dspark_heads import DSparkVanillaMarkov
+from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+    DSparkVanillaMarkov,
+    uses_sampled_dspark_proposals,
+)
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
+from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 def _quantized_kv(x: torch.Tensor) -> torch.Tensor:
@@ -218,7 +223,10 @@ class _WindowAttention:
         fp8_out=None,
         prefill_query_rope_cache=None,
         query_rope_cache=None,
+        grouped_decode=None,
     ):
+        if grouped_decode is not None:
+            raise ValueError("DSpark window attention cannot use a paged decode plan")
         if prefill_query_rope_cache is not None:
             raise ValueError("DSpark window attention only serves decode")
         if query_rope_cache is not None:
@@ -396,8 +404,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             v41_mxfp8_config(quant_config),
             add_prefix("context_wkv", prefix),
         )
-        # The bigram table is replicated so the block sampler gathers rows
-        # locally; the projection shares the LM head's vocabulary shards.
+        # Every rank looks up the previous token locally.
         self.markov_embedding = VocabParallelEmbedding(
             num_embeddings=config.vocab_size,
             embedding_dim=config.dspark_markov_rank,
@@ -406,6 +413,11 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             padding_size=64,
             quant_config=None,
             prefix=add_prefix("markov_embedding", prefix),
+        )
+        # Sampled drafts apply the Markov correction over the full vocabulary.
+        backend_name = global_server_args_dict["sampling_backend"]
+        replicated = mapping.attn.tp_size > 1 and uses_sampled_dspark_proposals(
+            resolve_sampling_backend_class(backend_name)
         )
         self.markov_projection = ParallelLMHead(
             num_embeddings=config.vocab_size,
@@ -416,9 +428,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             padding_size=64,
             quant_config=None,
             prefix=add_prefix("markov_projection", prefix),
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=None if replicated else mapping.attn.tp_rank,
+            tp_size=None if replicated else mapping.attn.tp_size,
+            tp_group=None if replicated else mapping.attn.tp_group,
             use_presharded_weights=False,
         )
         self.markov_head = DSparkVanillaMarkov(

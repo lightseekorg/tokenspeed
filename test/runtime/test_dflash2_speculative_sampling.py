@@ -793,7 +793,23 @@ def _executor_config(spec_algo: str | None) -> ModelExecutorConfig:
 def test_v41_greedy_keeps_raw_proposals_without_dense_q():
     states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cpu")
     drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
-    BaseDrafter.__init__(drafter, N, runtime_states=states, vocab_size=VOCAB)
+    BaseDrafter.__init__(
+        drafter,
+        N,
+        runtime_states=states,
+        input_buffers=InputBuffers(MAX_BS, MAX_BS * N, POOL, device="cpu"),
+        vocab_size=VOCAB,
+    )
+    drafter.device = torch.device("cpu")
+    drafter.draft_model = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=1))
+    )
+    drafter.model = SimpleNamespace(
+        markov_projection=SimpleNamespace(num_embeddings_per_partition=VOCAB)
+    )
+    drafter.candidates = None
+    drafter.partials = None
+    drafter._sampled_workspace = None
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.drafter = drafter
     executor.runtime_states = states
@@ -801,6 +817,10 @@ def test_v41_greedy_keeps_raw_proposals_without_dense_q():
     executor.sampling_backend = GreedySamplingBackend(_sampling_config("cpu"))
     executor._init_draft_probs(_executor_config("DSPARK"), N)
     assert states.draft_probs is None
+    assert states.point_proposals
+    drafter.bind_sampling_backend(executor.sampling_backend)
+    assert drafter.candidates is not None
+    assert drafter._sampled_workspace is None
 
     window = torch.tensor([[VOCAB, 4, -1, VOCAB]], dtype=torch.int32)
     drafter._clamp_output_ids(window)

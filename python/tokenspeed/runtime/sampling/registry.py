@@ -65,7 +65,9 @@ if current_platform().is_npu:
     )
 
 
-def _get_default_backend_name() -> str:
+def _resolve_backend_name(name: str | None) -> str:
+    if name is not None:
+        return name
     if current_platform().is_nvidia:
         return "flashinfer"
     if current_platform().is_npu:
@@ -117,10 +119,6 @@ def _is_sampling_backend_available(backend_name: str) -> bool:
     return False
 
 
-def _resolve_backend_name(server_args: ServerArgs) -> str:
-    return server_args.sampling_backend or _get_default_backend_name()
-
-
 def validate_sampling_backend_name(name: str | None) -> None:
     """Reject unknown selections using declarations before ranks start."""
     choices = BUILTIN_SAMPLING_BACKENDS | _BACKEND_REGISTRY.keys()
@@ -136,7 +134,12 @@ def register_backend(name: str, cls: type[SamplingBackend]) -> None:
 
 def get_sampling_backend_class(server_args: ServerArgs) -> type[SamplingBackend]:
     """Resolve the selected implementation and its admission capabilities."""
-    name = _resolve_backend_name(server_args)
+    return resolve_sampling_backend_class(server_args.sampling_backend)
+
+
+def resolve_sampling_backend_class(name: str | None) -> type[SamplingBackend]:
+    """Resolve a registered backend name, using the platform default for None."""
+    name = _resolve_backend_name(name)
     if name not in _BACKEND_REGISTRY:
         raise ValueError(
             f"Unknown sampling backend: {name!r}. Available: {list(_BACKEND_REGISTRY)}"

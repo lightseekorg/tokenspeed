@@ -1,3 +1,23 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 // Launch configurations for the model recipe command builder.
 //
 // The builder on each recipe page is the only place a launch command is
@@ -989,6 +1009,36 @@ const dsv41FlashAgg: Variant = {
   verify: readiness
 };
 
+// One TP4 engine on MI355X, tuned on InferenceX AgentX at 64 concurrent sessions.
+const dsv41FlashMi355x: Variant = {
+  id: "mi355x-agentic",
+  platforms: ["mi355x"],
+  topology: "4 GPUs",
+  weights: "DSpark, decode monokernel",
+  bin: "ts serve",
+  model: dsv41FlashModel,
+  modelFlag: true,
+  args: [
+    "--served-model-name deepseek-v41-flash",
+    "--trust-remote-code",
+    "--tensor-parallel-size 4",
+    "--disable-kvstore",
+    "--max-num-seqs 64",
+    `--cudagraph-capture-sizes ${[...upTo(32), 48, 64].join(" ")}`,
+    "--chunked-prefill-size 16384",
+    "--chunk-prefill-kv-size 1310720",
+    "--prefill-decode-interval 48",
+    "--decode-monokernel",
+    "--deepseek-v41-indexer-query-parallel-size 4",
+    "--speculative-algorithm DSPARK",
+    ...draftSteps(5)
+  ],
+  verify: readiness,
+  notes: [
+    "This command samples greedily, the AMD default: requests' temperature, top_p, and top_k are ignored."
+  ]
+};
+
 // Decode graphs cover up to the extra slots, not the whole running cap.
 const dsv41FlashPdDecode = (maxNumSeqs: number, graphs: number) => [
   `--max-num-seqs ${maxNumSeqs}`,
@@ -1423,7 +1473,8 @@ export const recipes: Recipe[] = [
         verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness"
       },
       dsv41FlashAgg,
-      dsv41FlashPd
+      dsv41FlashPd,
+      dsv41FlashMi355x
     ]
   },
   {

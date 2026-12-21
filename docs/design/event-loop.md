@@ -15,7 +15,7 @@ thread's role and ownership:
 
 | Thread | Runs | Holds |
 | --- | --- | --- |
-| control (`ts-host` main) | `ts_control::event_loop::EventLoop` handles the frontend wire, rank collectives, scheduling, commits, control operations, cache events and the blocking shared L2 admission lookup | the scheduler, every request's state and the collective mesh. It rarely takes the GIL during steady-state rounds: on CUDA/NPU with cache observations off, cache acknowledgments, replay retirements and EPD releases are polled via pinned host signal words. |
+| control (`ts-host` main) | `ts_control::event_loop::EventLoop` handles the frontend wire, rank collectives, scheduling, commits, control operations, cache events and the blocking shared L2 admission lookup | the scheduler, every request's state and the collective mesh. On CUDA/NPU, replay retirements and EPD releases use pinned host signal words. Cache acknowledgments do too unless Python must collect cache observations or report Host overflow slots. |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
 | completion (`ts-complete`) | `HostDataPlane.complete` (`results.sync()` and result extraction) for launched forwards in FIFO order | binds the rank's CUDA device, takes the GIL only while syncing/extracting completed results, and signals `ts-host` when a forward is ready to commit |
 
@@ -514,7 +514,11 @@ Consequences:
   work, one slot exported or imported, one ACK. The control plane counts the
   plan's Device ops from the same plan (`CacheOps::dispatched`) and
   `DeviceHandle.execute` consumes the same Device-op tuple, so what is
-  counted is what is submitted; the plan's per-request snapshot store count,
+  counted is what is submitted. The scheduler may hold a pinned Host store
+  between plans (the Host store hold, `scheduler.md` §2): no plan names it,
+  so nothing counts it, and `has_unplanned_write_backs` keeps the loop from
+  treating the engine as idle or drained until a plan emits it. The plan's
+  per-request snapshot store count,
   one per retraction victim, is the round's preemption count, exported as
   `tokenspeed:num_preemptions_total`.
   The `EXPERT_LOAD` profile activity adds two more named operations,
@@ -1186,6 +1190,11 @@ scheduler's other counts (`sizes()`) are a pass over its requests per state:
 a round takes them for the load report, and as it planned only when the
 metrics or a batch line read them (they share that read); the idle check takes
 them only when the loop holds no request, in-flight forward or open cache op.
+A pinned Host store the scheduler still holds (`has_unplanned_write_backs`)
+also keeps the loop from idling, or from waiting for embeddings: the next
+plan, having no forward, emits it. A memory release's drain waits for it the
+same way; a Reload's clearability check already refuses it, since a held
+store's ticket is in flight.
 
 ## Subsystems in detail
 
@@ -1200,7 +1209,8 @@ weights are unmapped; idle forwards count toward the expert rebalance like
 real ones, so the ranks' rebalances stay in step). It plans like any round,
 but the scheduler, which learns the forward permission from the round's
 storage tick, plans only cache and storage work: write-backs and storage
-cancels still drain. With L3 every round carries a tick; without, the loop
+cancels still drain, and a frozen plan emits every pinned Host store the
+scheduler held back. With L3 every round carries a tick; without, the loop
 sends one when a freeze starts and when it ends. A memory release drains like
 `wait`, then frees its regions — one release/resume pair per tag, whose
 data-plane half (quiescing copies, the transfer engine's registration, the KV

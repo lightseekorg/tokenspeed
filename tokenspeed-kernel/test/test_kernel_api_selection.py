@@ -99,6 +99,7 @@ import tokenspeed_kernel.ops.quantization.triton as _quantization_triton
 import tokenspeed_kernel.ops.quantization.trtllm as _quantization_trtllm
 import tokenspeed_kernel.ops.residual as _residual_pkg
 import tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill as _residual_gated_prefill
+import tokenspeed_kernel.ops.residual._triton.wide_residual as _residual_triton_wide_residual
 import tokenspeed_kernel.ops.residual.cuda as _residual_cuda
 import tokenspeed_kernel.ops.residual.cute_fused as _residual_cute_fused
 import tokenspeed_kernel.ops.residual.deep_gemm as _residual_deep_gemm
@@ -208,6 +209,7 @@ _RELOAD_MODULES = [
     _gemm_pkg,
     # Residual registration modules.
     _residual_gated_prefill,
+    _residual_triton_wide_residual,
     _residual_cuda,
     _residual_cute_fused,
     _residual_deep_gemm,
@@ -318,6 +320,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd_available",
         "boundary_gathers_mailbox",
         "gated_residual_combine",
+        "gated_residual_finalize_combine_norm",
         "gated_residual_mix",
         "gated_residual_prefill_packed_rows",
         "mhc_apply_pre",
@@ -340,6 +343,11 @@ def test_residual_family_exports_and_modes():
         "try_mhc_pre_quantize_fp8",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
+        "wide_residual_init",
+        "wide_residual_read",
+        "wide_residual_readout",
+        "wide_residual_write",
+        "wide_residual_write_read",
     }
     assert set(_residual_pkg.__all__) == expected_exports
     residual_modes = {
@@ -351,6 +359,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd",
         "gated_residual_prefill",
         "hyperconnection_combine",
+        "hyperconnection_finalize_combine_norm",
         "hyperconnection_mix",
         "mhc_apply_pre",
         *({"mhc_apply_pre_fp8_group32"} if Platform.get().is_amd else set()),
@@ -363,6 +372,11 @@ def test_residual_family_exports_and_modes():
         "mhc_shifted_post_pre_norm_quantize_fp8",
         *({"mhc_shifted_weight"} if Platform.get().is_amd else set()),
         "normalized_dot_gate",
+        "wide_residual_init",
+        "wide_residual_read",
+        "wide_residual_readout",
+        "wide_residual_write",
+        "wide_residual_write_read",
     }
 
 

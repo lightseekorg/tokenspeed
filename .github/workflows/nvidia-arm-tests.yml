@@ -80,7 +80,7 @@ jobs:
       install_tokenspeed_mla_from_source: ${{ steps.changes.outputs.install_tokenspeed_mla_from_source }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install scan dependency
         # pypi.org occasionally returns "Content-Type: Unknown" for the simple
@@ -140,7 +140,11 @@ jobs:
         if: steps.changes.outputs.should_run == 'true'
         env:
           TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+          FULL_TESTS: ${{ steps.changes.outputs.full_tests }}
+          CI_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.trigger || github.event_name == 'push' && 'post-submit' || 'per-commit' }}
         run: |
+          scan_args=()
+          if [ "$FULL_TESTS" = true ]; then scan_args+=(--full-tests); fi
           for stage in \
             unit:unit-test \
             model:model-test; do
@@ -149,8 +153,8 @@ jobs:
             matrix=$(python3 test/ci_system/pipeline.py scan \
               --root test/ci \
               --changed-files "$RUNNER_TEMP/tokenspeed-changed-files.txt" \
-              ${{ steps.changes.outputs.full_tests == 'true' && '--full-tests' || '' }} \
-              --trigger "${{ github.event_name == 'workflow_dispatch' && github.event.inputs.trigger || github.event_name == 'push' && 'post-submit' || 'per-commit' }}" \
+              "${scan_args[@]}" \
+              --trigger "$CI_TRIGGER" \
               --runner-group "nvidia-arm" \
               --workflow-stage "$workflow_stage" \
               --multi-node exclude)
@@ -184,7 +188,7 @@ jobs:
     continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Checkout CI actions
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/actions
           persist-credentials: false
@@ -224,7 +228,7 @@ jobs:
     continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Checkout CI actions
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/actions
           persist-credentials: false

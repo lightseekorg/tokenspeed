@@ -284,6 +284,10 @@ bytes per cached token at an assumed State checkpoint density
 The scheduler receives their virtual packing explicitly, including each group's
 shard count. Enabling either Host pool requires `host_group_packing` with one
 value per group, in `cache_groups` order; Device packing is never a fallback.
+When prefix blocks use a different representation, supply the raw
+`snapshot_group_packing` separately. An empty vector means both pools
+share the same packing. Validate each tier's block IDs against its own
+parent count and packing before constructing the pools.
 A block reference's owner pool determines its exported block ID;
 the same location can encode different IDs on Device and Host. Placement,
 eviction's shadow fit and snapshot sizing all use the destination pool's
@@ -316,10 +320,13 @@ By default, Host allocations follow PyTorch's existing allocator configuration, 
 never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
 parallel registration because it page-locks a large Host L2 faster than serial
-`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. With kernel
-NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
-registered pages, and every migration suspends the process's GPU queues (see
-the server configuration's "Scheduler and memory" section).
+`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. Every
+migration of a registered page suspends the process's GPU queues while the
+driver revalidates the registration, so the registered buffers get transparent
+huge pages, which compaction does not move, and ROCm keeps `hipHostMalloc`
+where they cannot, where kernel NUMA balancing migrates them anyway, and where
+`HSA_USERPTR_FOR_PAGED_MEM=0` gives it GTT memory that never moves (see the
+server configuration's "Scheduler and memory" section).
 
 With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
 the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the
@@ -1116,6 +1123,56 @@ A load-back's source is a published Host entry. L3 may return partial or
 missing objects before admission; publication requires complete rows and proven
 native retirement. The existing group matcher chooses the reusable boundary.
 
+### Lossless Host KV compression
+
+`HostCachePlan` derives raw packing and field offsets from the merged target
+and draft layout. The executor selects a `PrefixTransfer` once at startup.
+The executor takes an explicit compression configuration or `None` for raw
+prefixes. Both formats share the same streams, consumer tracking and ACK
+queue. Ordinary fields in a mixed batch use the same transfer backend policy
+as raw prefixes. The codec itself requires mapped Host access.
+
+`HuffmanPrefix` exposes two views of the same Host allocation. The scheduler
+binds each LCM parent to one group at a time, including a Host-only group
+for overflow slots. This group has no prefix keys and no Device counterpart.
+Allocation and eviction use the same calculation of required parents, with
+live or simulated holes respectively. Removing one KV block can free its
+primary parent and up to one parent per retained spill. The eviction planner
+uses this upper bound to decide when to recheck capacity.
+Placement updates the indexes for the primary blocks before placing the
+reserved slots in the same pool. Only the transfer layer interprets codec
+headers. The allocator sees slot references and the subset retained by each
+block.
+Flat overflow rows that straddle a parent boundary are left unused.
+The selected full-history group uses denser slots. Other groups and
+retraction snapshots keep raw packing. The [scheduler](scheduler.md)
+owns the spill slots through the references to each KV block.
+The executor reports actual spills after the write fence and before the
+first ACK in that batch. The rank keeps cache acknowledgments on the Python
+completion queue so the report runs before the scheduler receives the ACK.
+The forward stall check uses its own signal lane when async completion is enabled.
+A failed submission drains without acknowledging
+a partial copy.
+
+`HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
+in the memory saver's `cache_transfer` region. Each load copies ordinary
+fields first, using the transfer lane for its tracker index. This keeps
+in-flight block IDs separate while the codec reuses scratch in stream order.
+The load publishes each consumer after its last scatter, including consumers
+without KV fields. Image restores use separate lanes and wait for both tiers
+without publishing layer events.
+
+The pool loads a saved codebook or samples the first configured number of
+pages, excluding warmup. A worker waits for the histogram copy and builds
+the table while writes continue in raw format. A later write uploads the
+table on the writer stream before encoding. Its fence orders subsequent
+reads. Raw pages remain readable without a table.
+
+See [configuration and calibration](../configuration/cache-tiers.md#lossless-host-kv-compression)
+for setup. The
+[kernel README](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/README.md#huffman-coding-for-byte-pages)
+describes the page format.
+
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
 Retraction suspends a resident request instead of recomputing it: the
@@ -1844,8 +1901,11 @@ Its responsibilities:
   request published (pages, tail, state slot 1) is queued before request
   ownership is released. Under write-through, ordinary sliding-window
   entries stream whenever published. The queue is drained by
-  `TierTransferManager::StartPendingStores(guard, cause)`, and every store it
-  issues pins its Device sources until the ACK. A retraction does not use the
+  `TierTransferManager::StartPendingStores(guard, cause)` in every plan, and
+  every store it issues pins its Device sources until the ACK; the scheduler
+  may emit such a pinned store some plans later (the Host store hold,
+  `scheduler.md` §2), but its ticket and pins start at the drain. A
+  retraction does not use the
   queue: the scheduler publishes the victim's computed prefix the same way,
   `CacheCoordinator::PublishedDataSlots` names the data slots that are
   published entries (with the key, logical index, and boundary kind each was
@@ -1894,10 +1954,12 @@ Its responsibilities:
   the group and page offset. Transfer batches check for duplicate rows
   before moving content hashes into columns. Only snapshot operations may
   have no page rows because they also transfer a slot-state blob.
-  Settlement consumes the segment and releases its Host and preservation
-  references before the next segment, including when placement fails or
-  every block is already on the Host. At each ACK the transfer manager
-  settles ready segments in drain order and compacts pending waits once.
+  Settlement takes the segment by value and clears its members before
+  returning, releasing every member's Host and preservation references
+  before the call returns (and before the next segment settles), including
+  when placement fails or every block is already on the Host. At each ACK
+  the transfer manager settles ready segments in drain order and compacts
+  pending waits once.
   A superseded input (above) an admission or a restore evicts is dropped, as
   the reclaim of the request that superseded it.
   Write-through's publication and finish stores and L3 prefetches take Host

@@ -1,6 +1,6 @@
 [build-system]
 requires = [
-    "setuptools>=70",
+    "setuptools>=77.0.0",
     "wheel",
     "nanobind>=3.1.0",
     "tokenspeed-spdlog==1.17.0",
@@ -17,6 +17,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["numpy", "setproctitle"]
 license = "MIT"
+license-files = ["LICENSE"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }

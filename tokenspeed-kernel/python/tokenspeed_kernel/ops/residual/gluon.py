@@ -358,11 +358,9 @@ if current_platform().is_amd:
 if current_platform().is_amd:
     from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.hyperconnection import (
-        MAX_ROWS as _HC_MIX_MAX_ROWS,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.hyperconnection import (
         launch_gluon_hyperconnection_mix_gfx950,
         launch_gluon_hyperconnection_mix_up_prefill_gfx950,
+        supports_gluon_hyperconnection_mix_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
         SHIFTED_DECODE_MAX_TOKENS,
@@ -761,7 +759,9 @@ if current_platform().is_amd:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Mix through the split-K decode launches or the prefill up projection.
 
-        Up to ``MAX_ROWS`` rows run the split-K down projection and the gated
+        Batches the split-K pair serves (``supports_gluon_hyperconnection_mix_gfx950``:
+        up to 192 rows, and up to 256 rows while the down launch stays within
+        its workgroup bound) run the split-K down projection and the gated
         up projection. Larger batches, where the weights are no longer the
         dominant traffic, keep the down projection a GEMM with its scale/SiLU
         epilogue and fuse the up projection with the gated branch sum, so the
@@ -772,7 +772,9 @@ if current_platform().is_amd:
         """
         del weights_independent
         rows = normalized.shape[0]
-        if rows <= _HC_MIX_MAX_ROWS:
+        if supports_gluon_hyperconnection_mix_gfx950(
+            rows, hc_count, hidden_size, lowrank
+        ):
             return launch_gluon_hyperconnection_mix_gfx950(
                 normalized,
                 projection_weight,

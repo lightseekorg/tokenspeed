@@ -87,3 +87,137 @@ def cvt_f16x2_f32(
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
     )
+
+
+@dsl_user_op
+def cvt_fp4x8_e2m1_f16x8(
+    src: cutlass.Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32]:
+    """Convert four packed E2M1 bytes into four packed f16x2 registers."""
+
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [cutlass.Int32(src).ir_value(loc=loc, ip=ip)],
+        "{\n\t"
+        ".reg .b8 byte0, byte1, byte2, byte3;\n\t"
+        "mov.b32 {byte0, byte1, byte2, byte3}, $4;\n\t"
+        "cvt.rn.f16x2.e2m1x2 $0, byte0;\n\t"
+        "cvt.rn.f16x2.e2m1x2 $1, byte1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 $2, byte2;\n\t"
+        "cvt.rn.f16x2.e2m1x2 $3, byte3;\n\t"
+        "}\n",
+        "=r,=r,=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    out0 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [0], loc=loc, ip=ip))
+    out1 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [1], loc=loc, ip=ip))
+    out2 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [2], loc=loc, ip=ip))
+    out3 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [3], loc=loc, ip=ip))
+    return out0, out1, out2, out3
+
+
+@dsl_user_op
+def cvt_f16x2_to_bf16x2(
+    src: cutlass.Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Int32:
+    """Convert a packed f16x2 register into a packed bf16x2 register."""
+
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [cutlass.Int32(src).ir_value(loc=loc, ip=ip)],
+            "{\n\t"
+            ".reg .b16 h0, h1;\n\t"
+            ".reg .f32 f0, f1;\n\t"
+            "mov.b32 {h0, h1}, $1;\n\t"
+            "cvt.f32.f16 f0, h0;\n\t"
+            "cvt.f32.f16 f1, h1;\n\t"
+            "cvt.rn.bf16x2.f32 $0, f1, f0;\n\t"
+            "}\n",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
+def cvt_fp4x8_e2m1_bf16x8(
+    src: cutlass.Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32]:
+    """Convert four packed E2M1 bytes into four packed bf16x2 registers."""
+
+    from cutlass import CUDA_VERSION
+
+    if CUDA_VERSION.major > 13 or (
+        CUDA_VERSION.major == 13 and CUDA_VERSION.minor >= 2
+    ):
+        out = llvm.inline_asm(
+            llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+            [cutlass.Int32(src).ir_value(loc=loc, ip=ip)],
+            "{\n\t"
+            ".reg .b8 byte0, byte1, byte2, byte3;\n\t"
+            "mov.b32 {byte0, byte1, byte2, byte3}, $4;\n\t"
+            "cvt.rn.bf16x2.e2m1x2 $0, byte0;\n\t"
+            "cvt.rn.bf16x2.e2m1x2 $1, byte1;\n\t"
+            "cvt.rn.bf16x2.e2m1x2 $2, byte2;\n\t"
+            "cvt.rn.bf16x2.e2m1x2 $3, byte3;\n\t"
+            "}\n",
+            "=r,=r,=r,=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+        out0 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [0], loc=loc, ip=ip))
+        out1 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [1], loc=loc, ip=ip))
+        out2 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [2], loc=loc, ip=ip))
+        out3 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [3], loc=loc, ip=ip))
+        return out0, out1, out2, out3
+
+    f16_pair0, f16_pair1, f16_pair2, f16_pair3 = cvt_fp4x8_e2m1_f16x8(
+        src, loc=loc, ip=ip
+    )
+    return (
+        cvt_f16x2_to_bf16x2(f16_pair0, loc=loc, ip=ip),
+        cvt_f16x2_to_bf16x2(f16_pair1, loc=loc, ip=ip),
+        cvt_f16x2_to_bf16x2(f16_pair2, loc=loc, ip=ip),
+        cvt_f16x2_to_bf16x2(f16_pair3, loc=loc, ip=ip),
+    )
+
+
+@dsl_user_op
+def mul_bf16x2(
+    a: cutlass.Int32,
+    b: cutlass.Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Int32:
+    """Multiply two packed bf16x2 registers."""
+
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                cutlass.Int32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "mul.rn.bf16x2 $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )

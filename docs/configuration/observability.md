@@ -108,7 +108,9 @@ Where the endpoint lives depends on the launch mode:
   `/metrics` on `--metrics-port` (an allocated free port if unset). `ts serve` pins this
   port itself and prints `engine metrics available at http://...` once ready.
   The gateway's own router metrics are separate: smg serves them on its
-  `--prometheus-port`, which `ts serve` also allocates per launch.
+  `--prometheus-host` and `--prometheus-port`. The host defaults to the gateway
+  `--host`, and `ts serve` allocates the port per launch. Set both explicitly
+  when a scrape target needs a stable address.
 - **Multi-node**: every node's launcher serves its own node's `/metrics` the
   same way. Scrape every node — the multiprocess directory is node-local, so
   no single endpoint covers the whole cluster.
