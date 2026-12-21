@@ -897,6 +897,7 @@ class ServerArgs:
         "standard"
     )
     enable_replay_ssm: bool = True
+    gdn_verify_backend: str = "triton"
     enable_deferred_gdn_state: bool = False
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
@@ -4038,6 +4039,21 @@ class ServerArgs:
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
         capacity = self.linear_attn_history_capacity
+        if self.gdn_verify_backend == "flashinfer":
+            if backend != "gdn" or self.disaggregation_mode == "prefill":
+                raise ValueError(
+                    "FlashInfer retained verify requires a GDN decode target"
+                )
+            if self.enable_deferred_gdn_state or not self.speculative_algorithm:
+                raise ValueError(
+                    "FlashInfer retained verify requires speculative chain verification"
+                )
+            capacity = 16 if capacity is None else capacity
+            width = self.speculative_num_draft_tokens or 1
+            if not 2 <= width <= 8 or not width <= capacity <= 16:
+                raise ValueError(
+                    "FlashInfer verify requires 2..8 tokens and at most 16 retained positions"
+                )
         legacy_capacity = self.kda_history_capacity
         if legacy_capacity is not None:
             if backend != "kda":
@@ -4089,6 +4105,14 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if (
+            self.gdn_verify_backend == "flashinfer"
+            and self.mamba_ssm_dtype != "bfloat16"
+        ):
+            raise ValueError(
+                "--gdn-verify-backend flashinfer requires --mamba-ssm-dtype bfloat16 "
+                f"(got {self.mamba_ssm_dtype})"
+            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -6157,6 +6181,13 @@ class ServerArgs:
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
             "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
+        )
+        parser.add_argument(
+            "--gdn-verify-backend",
+            choices=("triton", "flashinfer"),
+            default=ServerArgs.gdn_verify_backend,
+            help="Retained GDN chain verify implementation. FlashInfer on Rubin "
+            "requires BF16 activations and --mamba-ssm-dtype bfloat16.",
         )
         parser.add_argument(
             "--enable-deferred-gdn-state",
