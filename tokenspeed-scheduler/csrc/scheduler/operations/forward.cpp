@@ -38,6 +38,7 @@
 #include <spdlog/spdlog.h>
 
 #include "cache/core/cache_types.h"
+#include "cache/prefix/prefix_hasher.h"
 #include "cache/tier/transfer.h"
 #include "core/profile_span.h"
 #include "fsm/forward_events.h"
@@ -776,9 +777,19 @@ bool Scheduler::repairLostDeviceCoverage(Request& request, const AdmissionMatch&
         hit_tokens >= landed->end_tokens || landed->end_tokens - hit_tokens < config_.peer_config->min_fetch_tokens) {
         return false;
     }
-    if (landed->has_tail && landed->end_tokens % coordinator_.PrefixGranularity() != 0 &&
-        coordinator_.Prober().CoversHistoryPages(match.probe, landed->end_tokens)) {
-        return false;
+    const auto grain = coordinator_.PrefixGranularity();
+    const auto tail = landed->end_tokens % grain;
+    if (landed->has_tail && tail != 0) {
+        // Reservation can skip a Device KV tail or State checkpoint. While
+        // this exact boundary is still published, losing either part needs
+        // repair even when every full history page is present.
+        const auto pages = static_cast<std::size_t>(landed->end_tokens / grain);
+        const ContentHash prior = pages == 0 ? ContentHash{} : ContentHash{match.candidate_prefix_hashes[pages - 1]};
+        const auto hash = HashPrefixPage(request.TokenSlice(landed->end_tokens - tail, tail), prior);
+        if (coordinator_.Store().Boundaries().Tails().TailTokensOf(hash) != tail &&
+            coordinator_.Prober().CoversHistoryPages(match.probe, landed->end_tokens)) {
+            return false;
+        }
     }
 
     // Keep both holds until a lookup actually starts. A local hit or an

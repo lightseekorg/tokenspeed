@@ -2444,6 +2444,60 @@ TEST(AsyncWarmLanding, ReopensForAnEvictedStateEvenWithCompleteHistory) {
     EXPECT_EQ(PrefillRows(Plan(reader)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", 4 * kP}}));
 }
 
+TEST(AsyncWarmLanding, RepairsSkippedDeviceTailWhileTheBoundaryIsPublished) {
+    for (const int missing : {2, 0}) {
+        SCOPED_TRACE(missing);
+        auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
+        cfg.peer_config->min_fetch_tokens = 1;
+        Scheduler reader{cfg};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        const auto prompt = MakeAlignedTokens(5, kP);
+        constexpr int end = 4 * kP + 1;
+        WarmOnHolder(reader, {prompt.begin(), prompt.begin() + end});
+        auto& coord = SchedulerTestAccess::Coordinator(reader);
+        const auto hashes = reader.PrefixHashesForTokens(prompt);
+        const auto hash = HashPrefixPage(std::span{prompt}.subspan(4 * kP, 1), ContentHash{hashes[3]});
+        const auto key = [&](int group) { return coord.Store().TailKeysForGroup(group, hash, 1).at(0); };
+        // Leave either the State checkpoint or all KV on Device. The
+        // opposite part of the tail must arrive via the first Host read.
+        const int other = missing == 2 ? 0 : 2;
+        for (const int group : {0, 1, 2}) {
+            if (coord.Store().LocationOf(*coord.Store().HostPool(), group, key(group))) {
+                ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key(group)));
+            }
+        }
+        const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coord, other, key(other));
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(coord, other, *loc,
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+        reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt}});
+        Plan(reader);
+        const auto first = reader.TakePeerLookups();
+        ASSERT_EQ(first.size(), 1u);
+        bool retry = false;
+        const auto fetch = reader.ReservePeerHost(first[0].lease, end, retry);
+        ASSERT_TRUE(fetch);
+        ASSERT_EQ(fetch->end_tokens, end);
+        ASSERT_TRUE(
+            std::ranges::none_of(fetch->destinations, [&](const PeerPage& p) { return p.group_id == missing; }));
+        const auto skipped = CacheCoordinatorTestAccess::DeviceLocationOf(coord, missing, key(missing));
+        ASSERT_TRUE(skipped);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coord, missing, *skipped));
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = end});
+        ASSERT_EQ(coord.Store().Boundaries().Tails().TailTokensOf(hash), 1);
+        ASSERT_TRUE(PrefillRows(Plan(reader)).empty());
+        const auto repair = reader.TakePeerLookups();
+        ASSERT_EQ(repair.size(), 1u);
+        const auto second = reader.ReservePeerHost(repair[0].lease, end, retry);
+        ASSERT_TRUE(second);
+        EXPECT_TRUE(
+            std::ranges::any_of(second->destinations, [&](const PeerPage& p) { return p.group_id == missing; }));
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = end});
+        EXPECT_EQ(PrefillRows(Plan(reader)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", end}}));
+        EXPECT_TRUE(reader.TakePeerLookups().empty());
+    }
+}
+
 TEST(AsyncWarmLanding, ReopensOnceForALostDeviceDependencyOnlyWhileReady) {
     enum class Outcome { Repair, Miss, SecondGap, Expired, Exhausted, Frozen };
     for (const auto outcome :
@@ -2779,7 +2833,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryWarmBaseCacheClearAndTailDisplacem
             SchedulerConfig cfg = PeerConfigFor(name, /*hybrid=*/false);
             cfg.prefix_granularity = kTailP;
             cfg.cache_groups.front().block_granularity = kTailP;
-            cfg.peer_config->min_fetch_tokens = kTailP;
+            cfg.peer_config->min_fetch_tokens = 1;  // A single missing token qualifies for repair.
             if (is_reader) {
                 cfg.peer_config->host_ready_timeout_us = 50;
                 cfg.max_batch_size = 1;
@@ -2830,6 +2884,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryWarmBaseCacheClearAndTailDisplacem
 
         release_blocker(reader);
         const ExecutionPlan admitted = Plan(reader);
+        EXPECT_TRUE(reader.TakePeerLookups().empty());
         ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{
                                              {"r-tail", static_cast<std::int32_t>(tail_prefix.size())}}));
         ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
