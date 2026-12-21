@@ -67,12 +67,13 @@ def _order_keys(logits: torch.Tensor) -> torch.Tensor:
     return torch.where(negative, (~bits) & 0xFFFFFFFF, bits | 0x80000000)
 
 
-def _bound_candidates(keys: torch.Tensor) -> int:
-    """Keys at or above the select's bound on a row of at least 2 * top-k vectors:
-    the top 22 bits of the k-th largest 8-key maximum."""
+def _bound_counts(keys: torch.Tensor) -> tuple[int, int]:
+    """(hot vectors, candidates) of a row of at least 2 * top-k vectors: the 8-key
+    vectors and the keys that reach the select's bound, the top 22 bits of the
+    k-th largest vector maximum."""
     maxima = keys.view(-1, 8).max(1).values
     low = (torch.topk(maxima, TOPK).values[-1] >> 10) << 10
-    return int((keys >= low).sum())
+    return int((maxima >= low).sum()), int((keys >= low).sum())
 
 
 def _exact(logits: torch.Tensor, start: int, length: int, columns: torch.Tensor):
@@ -166,11 +167,12 @@ def test_long_correlated_rows_select_the_exact_top_k(kind, listed):
     positions, scores = _select(select, logits, tops, row_ends, causal, columns, GROUP)
     for j in range(GROUP):
         start, length = j * tiles * 128, int(row_ends[j])
-        candidates = _bound_candidates(_order_keys(logits[start : start + length]))
+        hot, candidates = _bound_counts(_order_keys(logits[start : start + length]))
         # The case's regime: about 4x (or 8x) the top-k listed, within (or past)
-        # the shared lists.
+        # the shared lists, which hold HOT vectors and CANDIDATES keys.
         assert candidates > 3 * TOPK, (j, candidates)
-        assert (candidates <= indexer.CANDIDATES) == listed, (j, candidates)
+        fits = hot <= indexer.HOT and candidates <= indexer.CANDIDATES
+        assert fits == listed, (j, hot, candidates)
         want_positions, want_scores = _exact(logits, start, length, columns[0])
         assert torch.equal(positions[j], want_positions), j
         assert torch.equal(
@@ -204,9 +206,16 @@ def test_rows_past_two_gib_of_logits_select_the_exact_top_k():
     logits[last : last + far].normal_(generator=g)
     logits[start:].normal_(generator=g)
     tops = torch.zeros(logits.numel() // 8, dtype=torch.int32, device="cuda")
-    for lo, hi in ((last, last + far), (start, logits.numel())):
-        maxima = _order_keys(logits[lo:hi]).view(-1, 8).max(1).values
-        tops[lo // 8 : hi // 8] = maxima.to(torch.int32)
+    rows_read = [(last, far, far)] + [
+        (start + j * span[1] * 128, span[1] * 128, int(row_ends[GROUP + j]))
+        for j in range(GROUP)
+    ]
+    for row_start, slots, end in rows_read:
+        # As the scorer writes them: keys past the row's end count as order key 0.
+        keys = _order_keys(logits[row_start : row_start + slots])
+        keys[end:] = 0
+        maxima = keys.view(-1, 8).max(1).values
+        tops[row_start // 8 : (row_start + slots) // 8] = maxima.to(torch.int32)
     assert start * 4 >= 1 << 31
     _, select = indexer.compile_candidates(
         GROUP, TOPK, platform.current_platform().sm_count, False
