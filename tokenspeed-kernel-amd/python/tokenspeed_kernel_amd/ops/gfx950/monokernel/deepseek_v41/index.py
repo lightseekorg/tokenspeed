@@ -62,7 +62,6 @@ BLOCK_N = gl.constexpr(512)  # keys of a score step: 64 a warp
 CHUNK = gl.constexpr(512)  # keys of a score task's chunk
 PAGE_TILES = gl.constexpr(128)  # tiles of an isc task whose pages load at once
 PAGE = gl.constexpr(64)  # rows of an index cache page
-ROW_BYTES = gl.constexpr(68)
 BLOCK_ROWS = gl.constexpr(8)  # rows of a candidate block
 # The query's tasks: iqb's 128, then iqw's 32 (``front.py``).
 QUERY_TASKS = gl.constexpr(160)

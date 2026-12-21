@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -102,8 +103,8 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
       decode_slots_{config_.role == Role::kD ? config_.max_batch_size : 0},
       snapshot_slots_{config_.max_retracted_requests},
       block_pool_{config_.device_allocator.NumUsableBlocks(), slotsPerParentByGroup(config_)},
-      host_pool_{hostPoolBlocks(config_), config_.host_group_packing},
-      snapshot_pool_{snapshotPoolBlocks(config_), config_.host_group_packing},
+      host_pool_{hostPoolBlocks(config_), config_.host_group_packing, config_.host_tails},
+      snapshot_pool_{snapshotPoolBlocks(config_), config_.SnapshotGroupPacking()},
       disk_pool_{diskPoolBlocks(config_), config_.host_group_packing},
       coordinator_{MakeCoordinator(
           MakeSpecsFromConfig(config_), config_.prefix_granularity, block_pool_, config_.enable_l3_storage,
@@ -1082,7 +1083,12 @@ bool Scheduler::belowPrefillWatermark() const {
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
     const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
-    std::vector<WriteBackOperation> write_back_operations = std::exchange(pending_write_back_operations_, {});
+    // The stream-ordered stores this plan makes (retraction images, eviction
+    // write-backs) go out in it; the pinned ones wait in held_write_backs_
+    // until a plan emits them (below).
+    std::vector<WriteBackOperation> write_back_operations;
+    // Held before this plan: the finishes' stores, and what earlier plans held.
+    const std::size_t held_before_plan = held_write_backs_.size();
     // Dropping a finished request drops what it still holds elsewhere -- its
     // session's registration under its access epoch -- with it.
     std::erase_if(requests_, [this](const auto& request) {
@@ -1128,10 +1134,18 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.pages_to_copy[group_id];
     }
     BuiltOperations built;
+    // has_forward: the plan runs a forward of its own. builds_work also counts
+    // the PD transfers (remote_decode, remote_prefill) that ride beside it.
+    bool has_forward = false;
     bool builds_work = false;
+    bool builds_extends = false;
     if (forward_allowed_) {
         built = buildForwardOperations(plan, std::move(candidates), write_back_operations, options);
-        builds_work = !built.forward.empty() || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
+        has_forward = !built.forward.empty();
+        builds_work = has_forward || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
+        builds_extends = std::ranges::any_of(built.forward, [](const ForwardOperation& operation) {
+            return std::holds_alternative<PrefillOperation>(operation);
+        });
         plan.With(ForwardBatch{std::move(built.forward)});
     }
     for (auto& [request, grant] : local_candidates) {
@@ -1172,6 +1186,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         for (SharedL2WriteOperation& write : TakeEarlySharedL2Writes()) {
             shared_l2_operations.emplace_back(std::move(write));
         }
+        // The writes the finishes started pin their sources already: every
+        // plan carries them, so a round without forwards does not hold them
+        // back. (The local Host L2's pinned stores may wait instead: below.)
         for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
             shared_l2_operations.emplace_back(std::move(write));
         }
@@ -1188,7 +1205,46 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // forward's critical path.
         if (auto store =
                 tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication)) {
-            write_back_operations.push_back(std::move(*store));
+            holdWriteBack(std::move(*store));
+        }
+    }
+    // The pinned stores go out with this plan, or wait for a later one
+    // (SchedulerConfig::host_store_hold_max_plans). Launching a copy costs a
+    // decode step a fixed amount whatever its size, so a decode-only plan
+    // holds them back, and the next plan that pays for cache work anyway --
+    // an extend, a stream-ordered store, an image, a load-back, a restore or
+    // a state commit -- emits them all in one batch. So does a plan with no
+    // forward (an idle, paused or frozen round), a plan whose build left an admission or a
+    // restore waiting for capacity (BuiltOperations::emit_held_write_backs:
+    // it waits for their ACK), and either cap. A lone request whose
+    // compaction a pinned store refused is such an admission. The decision
+    // reads plan counts and transfer counts only, so every mirrored rank
+    // agrees.
+    // Their tickets were taken when they started: the Device sources stay
+    // pinned and later stores skip their keys, so no transfer repeats in the
+    // plan that emits them.
+    if (!held_write_backs_.empty()) {
+        const bool holds = config_.HoldsPinnedHostStores() && *config_.host_store_hold_max_plans > 0;
+        const bool emit = !holds || !has_forward || builds_extends || built.emit_held_write_backs ||
+                          !write_back_operations.empty() || !built.snapshot_stores.empty() ||
+                          !built.load_backs.empty() || !built.snapshot_restores.empty() ||
+                          !uncommitted_state_pages_.empty() ||
+                          plan_calls_ - *held_since_plan_ >= *config_.host_store_hold_max_plans ||
+                          held_blocks_ >= static_cast<std::size_t>(*config_.host_store_hold_max_blocks);
+        if (emit) {
+            // Those held before the plan go ahead of its stream-ordered stores
+            // and those it started after them, the order every plan used when
+            // nothing was held. Every held store is pinned, so the order adds
+            // no constraint on the copies.
+            const auto started_in_plan = held_write_backs_.begin() + static_cast<std::ptrdiff_t>(held_before_plan);
+            write_back_operations.insert(write_back_operations.begin(),
+                                         std::make_move_iterator(held_write_backs_.begin()),
+                                         std::make_move_iterator(started_in_plan));
+            write_back_operations.insert(write_back_operations.end(), std::make_move_iterator(started_in_plan),
+                                         std::make_move_iterator(held_write_backs_.end()));
+            held_write_backs_.clear();
+            held_since_plan_.reset();
+            held_blocks_ = 0;
         }
     }
 

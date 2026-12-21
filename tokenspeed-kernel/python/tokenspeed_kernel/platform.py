@@ -235,6 +235,17 @@ class PlatformInfo:
         return self.is_amd and self.arch_version >= ArchVersion(12, 5)
 
     @property
+    def registered_host_pages_movable(self) -> bool:
+        """Whether host memory registered with the GPU stays movable by the kernel.
+
+        ROCm's KFD tracks registered host memory through HMM without pinning
+        it, so the kernel still migrates its pages (compaction, NUMA
+        balancing); each migration suspends the process's GPU queues while
+        the driver revalidates the whole registration. CUDA pins them.
+        """
+        return self.is_amd
+
+    @property
     def arch(self) -> str:
         """Short architecture string for cache keys."""
         return str(self.arch_version)

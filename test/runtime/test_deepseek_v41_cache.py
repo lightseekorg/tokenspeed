@@ -2113,6 +2113,8 @@ def _build_v41_scheduler_cache_ops(
     cfg.num_snapshot_pages = 1
     cfg.disable_l2_cache = False
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.enable_l3_storage = False
     cfg.max_scheduled_tokens = 2048
     cfg.max_batch_size = 2
@@ -2268,6 +2270,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         ),
         slot_state_exporters=None,
         io_backend="kernel",
+        huffman_config=None,
         attn_tp_rank=0,
         kvp_rank=0,
         nprocs_per_node=1,

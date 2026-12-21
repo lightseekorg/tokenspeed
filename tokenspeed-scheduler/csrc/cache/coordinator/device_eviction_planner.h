@@ -24,7 +24,6 @@
 // placement demands and the constraints that apply to its operation.
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory_resource>
@@ -65,8 +64,8 @@ struct DeviceEvictionSelection {
     // buffer (left uninitialized: only the arena writes it), so a small
     // admission calls no allocator for its tables.
     static constexpr std::size_t kInlineScratchBytes = 16 * 1024;
-    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buffer;
-    std::pmr::monotonic_buffer_resource scratch{scratch_buffer.data(), scratch_buffer.size()};
+    alignas(std::max_align_t) std::byte scratch_buffer[kInlineScratchBytes];
+    std::pmr::monotonic_buffer_resource scratch{scratch_buffer, sizeof(scratch_buffer)};
     // The pool as the tentative victims would leave it.
     CacheEvictionPlan eviction_plan;
     // Borrowed until the caller applies these, before committing any victims.

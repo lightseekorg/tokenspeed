@@ -10,7 +10,7 @@ model are in the
 kernels, their stages, and their placement are in
 [`gfx950/monokernel/muse_spark/README.md`](../../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/monokernel/muse_spark/README.md).
 
-## The ops
+## Operations
 
 Every launch runs on all 8 ranks of the TP8 group at once, and the ranks
 exchange values through the Iris symmetric heap (`peer_bases`). A prepare

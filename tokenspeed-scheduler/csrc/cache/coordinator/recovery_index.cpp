@@ -121,7 +121,11 @@ struct RecoveryIndex::Impl {
     std::uint64_t route_updates{0};
     std::uint64_t range_visits{0};
     std::uint64_t disk_route_losses{0};
-    std::size_t ready{0}, device_ready{0}, pending{0}, disk_recoverable{0}, broken{0};
+    std::size_t ready{0};
+    std::size_t device_ready{0};
+    std::size_t pending{0};
+    std::size_t disk_recoverable{0};
+    std::size_t broken{0};
     explicit Impl(const CacheStore& store) : store{store} {}
 
     CacheKey KeyAt(const Record& record, std::size_t group, std::int32_t block) const {
@@ -298,6 +302,7 @@ struct RecoveryIndex::Impl {
         std::array<std::vector<Node*>, 32> levels;
         std::vector<std::pair<Record*, bool>> dirty;
         std::unordered_map<Record*, std::size_t> dirty_pos;
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): Refresh reads own record; sums are commutative
         for (const auto& [leaf, disk_loss] : batch) {
             if (leaf->visited != epoch) {
                 leaf->visited = epoch;
@@ -308,6 +313,7 @@ struct RecoveryIndex::Impl {
         }
         // Propagate counts bottom-up once for the whole batch.
         std::unordered_set<Node*> disk_loss_nodes;
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): order-independent set insertion
         for (const auto& [leaf, disk_loss] : batch) {
             if (disk_loss) disk_loss_nodes.insert(leaf);
         }
@@ -410,6 +416,7 @@ void RecoveryIndex::View::Apply(std::span<const Change> changes) {
         levels[0].insert(node.get());
     }
     for (auto& level : levels) {
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): commutative per-node count propagation
         for (const auto* node : level) {
             affected.insert(node->watchers.begin(), node->watchers.end());
             if (node->left) {
@@ -420,6 +427,7 @@ void RecoveryIndex::View::Apply(std::span<const Change> changes) {
             for (const auto* parent : node->parents) levels[parent->key.level].insert(parent);
         }
     }
+    // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): independent route recomputation per record hash
     for (const auto* record : affected) {
         state_->routes[record->hash] = state_->index->Resolve(
             *record, false,
@@ -574,7 +582,8 @@ RecoveryIndex::Registration RecoveryIndex::Register(const ContentHash& hash, std
                                 base + impl.store.TailBlocksFor(static_cast<std::int32_t>(i), tail)});
         }
         std::ranges::sort(required, {}, &CacheStore::BlockRange::first);
-        std::int32_t first = 0, end = 0;
+        std::int32_t first = 0;
+        std::int32_t end = 0;
         for (auto range : required) {
             if (range.first >= range.past_end) continue;
             if (range.first > end) {

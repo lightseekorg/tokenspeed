@@ -929,6 +929,7 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
         "silu",
         conv_state_indices=indices,
         parent_indices=None,
+        ready_history_row_step=None,
     )
     strided = causal_conv1d_update(
         view,
@@ -938,6 +939,7 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
         "silu",
         conv_state_indices=indices,
         parent_indices=None,
+        ready_history_row_step=None,
     )
     assert strided.data_ptr() == view.data_ptr()
     assert torch.equal(strided, compact)

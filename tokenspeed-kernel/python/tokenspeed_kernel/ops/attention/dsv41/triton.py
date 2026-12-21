@@ -3433,7 +3433,10 @@ def triton_dsv41_dspark_workspace(
     return out
 
 
-@triton.jit(do_not_specialize=["EXTENDS", "PREFILL_OUTPUTS"])
+@triton.jit(
+    do_not_specialize=["EXTENDS", "PREFILL_OUTPUTS"],
+    do_not_specialize_on_alignment=["POSITIONS", "START"],
+)
 def _dspark_anchors_kernel(
     TOKENS,
     ACCEPT,
@@ -4874,12 +4877,15 @@ def _reduce_blocks(
     FULL_WIDTH: tl.constexpr,
     ALIGNMENT: tl.constexpr,
     B: tl.constexpr,
+    contiguous_pow2: tl.constexpr,
+    aligned_16b: tl.constexpr,
+    vec_align: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row, tile = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-    lane = tl.arange(0, GROUP)
+    num_tiles = tl.num_programs(1).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(L + row * L0), 0), W)
     count = tl.cdiv(end, BLOCK_SIZE)
     if FULL_WIDTH:
@@ -4887,26 +4893,73 @@ def _reduce_blocks(
     else:
         # Native selection may prefetch the final aligned segment before masking.
         stop = tl.cdiv(count, ALIGNMENT) * ALIGNMENT
-    for start in range(tile * B, stop, tl.num_programs(1) * B):
-        block = start + tl.arange(0, B)
-        position = block[:, None] * BLOCK_SIZE + lane[None, :]
-        value = tl.load(
-            X + row * X0 + position * X1,
-            (position < end) & (lane[None, :] < BLOCK_SIZE),
-            other=-float("inf"),
+    x_stride = tl.multiple_of(X0, vec_align) if aligned_16b else X0
+    s_stride = tl.multiple_of(S0, vec_align) if aligned_16b else S0
+    x_row = X + row * x_stride
+    s_row = S + row * s_stride
+    newest_block = (end - 1) // BLOCK_SIZE
+    step = num_tiles * B
+    if contiguous_pow2:
+        raw_flat = tl.arange(0, B * BLOCK_SIZE)
+        flat_offs = (
+            tl.max_contiguous(tl.multiple_of(raw_flat, vec_align), B * BLOCK_SIZE)
+            if aligned_16b
+            else raw_flat
         )
-        # torch.amax propagates NaNs, including in the pinned newest block.
-        has_nan = tl.sum((value != value).to(tl.int32), axis=1) != 0
-        scores = tl.where(has_nan, float("nan"), tl.max(value, axis=1))
-        if PIN_NEWEST:
-            scores = tl.where(
-                (end > 0)
-                & (block == (end - 1) // BLOCK_SIZE)
-                & (scores > -float("inf")),
-                float("inf"),
-                scores,
+        blk_offs = tl.arange(0, B)
+        full_blocks = end // BLOCK_SIZE
+        for start in range(tile * B, stop, step):
+            block = start + blk_offs
+            base_pos = (
+                tl.multiple_of(start * BLOCK_SIZE, vec_align)
+                if aligned_16b
+                else start * BLOCK_SIZE
             )
-        tl.store(S + row * S0 + block, scores, block < stop)
+            position = base_pos + flat_offs
+            if start + B <= full_blocks:
+                value = tl.load(x_row + position, eviction_policy="evict_first")
+            else:
+                value = tl.load(
+                    x_row + position,
+                    position < end,
+                    other=-float("inf"),
+                    eviction_policy="evict_first",
+                )
+            # torch.amax propagates NaNs, including in the pinned newest block.
+            if BLOCK_SIZE == 1:
+                scores = value
+            else:
+                scores = tl.max(
+                    tl.reshape(value, (B, BLOCK_SIZE)),
+                    axis=1,
+                    propagate_nan=tl.PropagateNan.ALL,
+                )
+            if PIN_NEWEST:
+                scores = tl.where(
+                    (end > 0) & (block == newest_block) & (scores > -float("inf")),
+                    float("inf"),
+                    scores,
+                )
+            tl.store(s_row + block, scores, block < stop)
+    else:
+        lane = tl.arange(0, GROUP)
+        for start in range(tile * B, stop, step):
+            block = start + tl.arange(0, B)
+            position = block[:, None] * BLOCK_SIZE + lane[None, :]
+            value = tl.load(
+                x_row + position * X1,
+                (position < end) & (lane[None, :] < BLOCK_SIZE),
+                other=-float("inf"),
+            )
+            # torch.amax propagates NaNs, including in the pinned newest block.
+            scores = tl.max(value, axis=1, propagate_nan=tl.PropagateNan.ALL)
+            if PIN_NEWEST:
+                scores = tl.where(
+                    (end > 0) & (block == newest_block) & (scores > -float("inf")),
+                    float("inf"),
+                    scores,
+                )
+            tl.store(s_row + block, scores, block < stop)
     if tile == 0:
         tl.store(E + row, count)
     if enable_pdl:
@@ -5066,22 +5119,71 @@ def prepare_native_dense_scores(logits, lengths, alignment):
     return prepare_scores(logits, lengths, 1, alignment, False)
 
 
-def prepare_native_block_scores(logits, lengths, block_size, alignment):
-    """Return FP32 block maxima/newest pin and clamped native exclusive ends.
+def _reduce_blocks_vec_params(
+    logits: torch.Tensor,
+    scores: torch.Tensor,
+    block_size: int,
+    group: int,
+    tile_blocks: int,
+) -> tuple[bool, bool, int]:
+    """Compute vectorization flags for ``_reduce_blocks``.
 
-    Rows have ``alignment``-element padding. Only live blocks and their final
-    aligned segment are initialized; native consumers must honor the ends.
+    Args:
+        logits: 2D input score tensor ``[rows, width]``.
+        scores: 2D output block-score tensor ``[rows, stride]``.
+        block_size: Logical number of tokens per candidate block.
+        group: Power-of-two lane count covering ``block_size``.
+        tile_blocks: Number of blocks processed per tile iteration.
+
+    Returns:
+        Tuple ``(contiguous_pow2, aligned_16b, vec_align)`` controlling the 1D
+        vectorized load path and its 16-byte alignment hints.
+    """
+    contiguous_pow2 = logits.stride(1) == 1 and block_size == group
+    elem_bytes = logits.element_size()
+    vec_align = max(1, 16 // elem_bytes)
+    aligned_16b = (
+        contiguous_pow2
+        and (logits.stride(0) * elem_bytes) % 16 == 0
+        and logits.data_ptr() % 16 == 0
+        and (scores.stride(0) * scores.element_size()) % 16 == 0
+        and scores.data_ptr() % 16 == 0
+        and (tile_blocks * block_size) % vec_align == 0
+        and scores.stride(0) % vec_align == 0
+    )
+    return contiguous_pow2, aligned_16b, vec_align
+
+
+def prepare_native_block_scores(logits, lengths, block_size, alignment):
+    """Return block maxima/newest pin and clamped native exclusive ends.
+
+    Preserves ``logits.dtype`` for BF16/FP32 inputs (max and ``+inf``/``-inf``
+    pinning are exact in BF16, avoiding FP32 widening and letting native
+    selection run its BF16 Top-K). Rows have ``alignment``-element padding.
+    Only live blocks and their final aligned segment are initialized; native
+    consumers must honor the ends. Using 32 programs per row shortens the
+    longest per-program loops when a batch mixes short and long contexts.
     """
     width = logits.shape[1]
     logical_width = (width + block_size - 1) // block_size
     stride = (logical_width + alignment - 1) // alignment * alignment
+    out_dtype = (
+        logits.dtype
+        if logits.dtype in (torch.float32, torch.bfloat16)
+        else torch.float32
+    )
     scores = torch.empty(
-        (logits.shape[0], stride), dtype=torch.float32, device=logits.device
+        (logits.shape[0], stride), dtype=out_dtype, device=logits.device
     )
     ends = torch.empty(logits.shape[0], dtype=torch.int32, device=logits.device)
     if logits.shape[0]:
         enable_pdl = pdl_enabled()
-        _reduce_blocks[(logits.shape[0], 32)](
+        group = triton.next_power_of_2(block_size)
+        tile_blocks = max(16, min(512, 2048 // group))
+        contiguous_pow2, aligned_16b, vec_align = _reduce_blocks_vec_params(
+            logits, scores, block_size, group, tile_blocks
+        )
+        kernel_launcher(_reduce_blocks, (logits.shape[0], 32))(
             logits,
             lengths,
             scores,
@@ -5093,12 +5195,17 @@ def prepare_native_block_scores(logits, lengths, block_size, alignment):
             width,
             stride,
             block_size,
-            triton.next_power_of_2(block_size),
+            group,
             True,
             False,
             alignment,
-            128,
+            tile_blocks,
+            contiguous_pow2,
+            aligned_16b,
+            vec_align,
             enable_pdl=enable_pdl,
+            num_warps=4,
+            num_stages=2,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return scores, ends
@@ -5130,7 +5237,14 @@ def prepare_scores(logits, lengths, block_size, alignment, pin_newest):
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     else:
-        _reduce_blocks[(logits.shape[0], triton.cdiv(stride, 128))](
+        group = triton.next_power_of_2(block_size)
+        tile_blocks = 128
+        contiguous_pow2, aligned_16b, vec_align = _reduce_blocks_vec_params(
+            logits, scores, block_size, group, tile_blocks
+        )
+        kernel_launcher(
+            _reduce_blocks, (logits.shape[0], triton.cdiv(stride, tile_blocks))
+        )(
             logits,
             lengths,
             scores,
@@ -5142,11 +5256,14 @@ def prepare_scores(logits, lengths, block_size, alignment, pin_newest):
             width,
             stride,
             block_size,
-            triton.next_power_of_2(block_size),
+            group,
             pin_newest,
             True,
             alignment,
-            128,
+            tile_blocks,
+            contiguous_pow2,
+            aligned_16b,
+            vec_align,
             enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -7799,8 +7916,8 @@ def _finish_write_selection_variants(args):
     )
     if args["S"].dtype == torch.bfloat16:
         if args["POOL"]:
-            # Blackwell Full scoring passes BF16 row logits alongside an FP32
-            # candidate pool (T.dtype == float32). Warm every candidate-pool
+            # Blackwell Full scoring passes BF16 row logits alongside a BF16
+            # candidate pool (T.dtype == bfloat16). Warm every candidate-pool
             # block width so runtime pools never JIT-compile.
             base = (
                 {
@@ -7862,6 +7979,12 @@ def _finish_write_selection_variants(args):
 register_triton_warmup(
     _finish_write_selection,
     variants=_finish_write_selection_variants,
+)
+register_triton_warmup(
+    _reduce_blocks,
+    variants=lambda args: (
+        ({"aligned_16b": (False, True)},) if args["contiguous_pow2"] else ({},)
+    ),
 )
 # Canonical windows pass a row slice, reordered subsets an index tensor.
 register_triton_warmup(_prefill_indices_kernel, variants=({"HAS_ROWS": (False, True)},))

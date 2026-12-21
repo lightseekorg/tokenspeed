@@ -19,20 +19,20 @@ honors the process PDL setting.
 ## Blackwell block-FP8 automatic selection
 
 For standard FP32-scaled 128x128 block-FP8 GEMM on SM10x, automatic selection
-prefers TRT-LLM CuTe-DSL when the activation matrix has `M > 16` rows. At
-`M <= 16`, FlashInfer keeps precedence. Its existing `17 <= M <= 32` exclusion
-still applies; if CuTe-DSL is ineligible in that interval, selection falls back
+prefers TRT-LLM CuTe DSL when the activation matrix has `M > 16` rows. At
+`M <= 16`, FlashInfer keeps precedence. Its `17 <= M <= 32` exclusion
+still applies; if CuTe DSL is ineligible in that interval, selection falls back
 to the next compatible backend.
 
-The CuTe-DSL route requires contiguous E4M3 operands, 16-byte-aligned operand
+The CuTe DSL route requires contiguous E4M3 operands, 16-byte-aligned operand
 and scale pointers, BF16 output, a contiguous 16-byte-aligned output buffer when supplied,
 `alpha=None`, and N/K divisible by 128. Other
-requests retain compatible fallback selection. Both CuTe-DSL registrations
+requests retain compatible fallback selection. Both CuTe DSL registrations
 call the same implementation; the low-priority registration keeps explicit
 `solution="trtllm_cutedsl"` available for small M. Plugin priorities remain above
 both built-in backends.
 
-Backend selection and tile tuning are separate. Once CuTe-DSL is selected,
+Backend selection and tile tuning are separate. Once CuTe DSL is selected,
 startup autotuning searches its tile, cluster and 2-CTA configurations and
 persists the winning choice per shape bucket in the shared autotune cache.
 See the [adapter contract](../../thirdparty/trtllm_blockwise/README.md) for
@@ -44,7 +44,7 @@ the first samples above those cutovers remain C=32 and C=8.
 
 ## Block-FP8 layout compatibility
 
-The CuTe-DSL, FlashInfer CUTLASS, Triton, and Hopper DeepGEMM block-FP8 paths
+The CuTe DSL, FlashInfer CUTLASS, Triton, and Hopper DeepGEMM block-FP8 paths
 require contiguous A and B. Their registrations declare these constraints so
 automatic selection excludes incompatible layouts before launching a kernel.
 For the standard FP32-scaled block format, non-contiguous operands can use the
@@ -60,22 +60,23 @@ FP8 values. A kernel with the `a16_activations` feature takes the 16-bit rows
 instead and `mm` skips the quantizer: on gfx950 the FP32-scaled block GEMM
 (`gluon_mm_fp8_blockscale_gfx950`) quantizes them itself, bitwise as the
 token-group quantizer does, in its decode kernel at the shapes where that
-measured faster (AMD ops README).
+measured faster. For more information, see the
+[AMD operations documentation](../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
-Output and scale constraints differ by backend. CuTe-DSL and DeepGEMM require
-a contiguous output; CuTe-DSL also requires 16-byte alignment. Triton writes
+Output and scale constraints differ by backend. CuTe DSL and DeepGEMM require
+a contiguous output; CuTe DSL also requires 16-byte alignment. Triton writes
 using output strides; FlashInfer can copy a temporary result into a strided or
 unaligned output. The common `mm` API still requires
 the output's innermost stride to be one. DeepGEMM also requires contiguous
 weight scales; FlashInfer normalizes its scale layouts internally.
-For 128x128 block FP8, both CuTe-DSL and FlashInfer require 16-byte-aligned A/B
+For 128x128 block FP8, both CuTe DSL and FlashInfer require 16-byte-aligned A/B
 pointers. A contiguous offset view that breaks this alignment falls back to
-Triton. CuTe-DSL selection also requires aligned scale pointers; an unaligned
+Triton. CuTe DSL selection also requires aligned scale pointers; an unaligned
 scale view falls back to FlashInfer where its M range permits, or Triton.
 This scale check is conservative even when a layout copy would align the view.
 Online quantization supplies freshly allocated, aligned activations and scales.
 
-Activation-scale storage is part of selection. CuTe-DSL reads MN-major scales
+Activation-scale storage is part of selection. CuTe DSL reads MN-major scales
 (`stride(0) == 1`) in place and FlashInfer reads K-major ones; each registration
 declares this as `a_scales_layout`, and `mm` derives the trait from `A_scales`.
 A one-row or one-column tensor fits both. Callers that quantize first ask
@@ -90,8 +91,9 @@ For BF16 or FP16 inputs, `mm(..., out_dtype=torch.float32)` stores the FP32
 accumulator directly. It must not widen a result already rounded to the input
 dtype. Scaling and bias operate on that FP32 result, including when the caller
 supplies a strided output buffer. On gfx950, `gluon_mm_bf16_fp32_gfx950` serves
-measured BF16 projections; the AMD ops README records its shapes and reductions,
-which need not match a vendor GEMM bit for bit.
+measured BF16 projections. For its shapes and reductions, see the
+[AMD operations documentation](../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md);
+they need not match a vendor GEMM bit for bit.
 
 ## Small dense projections
 
@@ -101,7 +103,7 @@ declares its minimum N and K through the shared shape traits, and takes more
 than one row only for measured shapes, through its `mnk_problem_filter`.
 
 On CDNA4, ordinary GEMM dispatch admits the measured single-row
-`[1,8192] @ [4608,8192].T` projection alongside the existing multirow cases.
+`[1,8192] @ [4608,8192].T` projection alongside the multirow cases.
 The gfx950 skinny GEMM, `gluon_mm_a16w16_skinny_gfx950`, is an `mv` kernel
 too: its `mnk_problem_filter` admits only the weight shapes and row counts it
 was measured on, and a row's bits there do not depend on the other rows of the
@@ -126,7 +128,8 @@ its selection filter admits for the weight. These hooks
 fire on `mm`'s plain BF16 path only: a startup that reaches the weight no
 other way than through a direct `mv`, a `plan`, `solution`, or `override`, or
 a GEMM outside `mm` compiles the missed binaries at their first launch,
-unless it runs a row count that selects them. The AMD ops README records the kernel's contract.
+unless it runs a row count that selects them. For the kernel's contract, see the
+[AMD operations documentation](../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 Callers that publish directly into a collective buffer pass that buffer as
 `out` to the same `mv` operation.
 
@@ -167,9 +170,10 @@ tile instead of cuBLASLt when all of these hold:
 - `TGV_DECODE_MIN_M < M <= TGV_DECODE_MAX_M` (32 < M <= 512). Up to 32 rows
   (`BF16_GEMM_MAX_M`), `mm` takes FlashInfer's joint BF16
   GEMM (`flashinfer_bf16_gemm`) instead, in which FlashInfer's tuner chooses
-  among its TGV and CuTe DSL tactics (CuTe DSL only on SM107; above).
+  among its TGV and CuTe DSL tactics (CuTe DSL only on SM107, as described
+  earlier).
 - `K >= TGV_DECODE_MIN_K` (2048), and this rank's weight fits in L2.
-- `select_tgv_decode_tile` finds a tile for the GEMM (below).
+- `select_tgv_decode_tile` finds a tile for the GEMM under the following rules.
 - PDL is enabled (`pdl_enabled()`, which the server's `--disable-pdl` turns
   off).
 - The operands meet the joint BF16 contract (`flashinfer_joint_bf16_supported`):
@@ -278,7 +282,7 @@ and 30 ms per candidate. After warmup, Torch only looks up exact GEMM keys.
 Other shapes keep the default implementation. The tuner stores its choices in
 CPU memory. They apply to matching GEMMs in this rank regardless of caller.
 There is no tuning file. An externally configured PyTorch TunableOp takes
-precedence, including disabled tuning and an existing default results file.
+precedence, including disabled tuning and a default results file.
 
 ### Read-only 288-row GDN projection profile (SM107)
 
@@ -337,7 +341,7 @@ Serving loads its GPU's architecture file (`find_hipblaslt_tuned_file`)
 automatically, through `hipblaslt.py`, once per process and before graph
 capture, and replays the section of the running stack read-only through
 PyTorch TunableOp. GEMMs the section does not list keep the default solution. Serving never rewrites the file, and
-tunes only with the opt-in switch below. An architecture without a file logs a
+tunes only with the following opt-in switch. An architecture without a file logs a
 warning that its GEMMs run untuned and keeps the defaults.
 
 A section is valid only for the PyTorch, HIP, hipBLASLt and rocBLAS versions
@@ -376,7 +380,7 @@ tuned. Tuning stops
 before capture; the picks stay in the process and nothing is written, the
 committed file included. The cost is startup time on every start and every
 rank, and picks may differ between starts and ranks within BF16 rounding;
-commit the file with the tool above to fix them.
+commit the file with the tuning tool described earlier to fix them.
 
 ## Per-token/per-channel FP8
 
@@ -407,7 +411,7 @@ During `ops.tuning.autotune`, FlashInfer MXFP8, per-tensor FP8, CUTLASS NVFP4,
 SM100/103 W4A16, and fused NVFP4 GEMMs cover the shared token budget, including
 larger observed inputs and the enclosing native bucket. Native mappers,
 constraints, and caches are preserved. Explicit buckets and disabled profiling
-retain their semantics; small-M BF16 keeps its existing bound.
+retain their semantics; small-M BF16 keeps its bound.
 
 ## Decode-size BF16 projections
 
@@ -469,7 +473,7 @@ by MegaAttn. The two projections share the scale layout through
 `prepare_fp8_projection(..., upstream_scales=...)`. This path exercises the
 one-token and maximum-token shapes at warmup. Standalone V4.1 dense
 projections use the same registered operation. A BF16 input is quantized
-in 32-channel groups, while a prequantized input passes its existing scale
+in 32-channel groups, while a prequantized input passes its scale
 bytes. Main and index Q can share one GEMM when both consume the same
 normalized query rows. The main Q linear prepares its own MN-major scale
 buffer under head TP 1, including on layers without an indexer. Its weight
@@ -502,7 +506,7 @@ launcher with tile `(64, 8)`, four K splits and six pipeline stages. Automatic
 SM107 dispatch admits the measured `(M,N,K) = (4,640,2560)` projection with
 PDL, contiguous BF16 operands/output and 32-byte pointer alignment. This is a
 measured performance policy, not the implementation's shape contract. Other
-shapes and unaligned views keep the existing GEMM selection; explicit overrides
+shapes and unaligned views keep the GEMM selection; explicit overrides
 remain authoritative. FlashInfer validates the callable's wider tile support.
 The small-N policy takes precedence over the startup BF16 shortcuts so CUDA
 graphs capture the registered projection. The registry still checks layout
@@ -511,7 +515,7 @@ and alignment before selecting the kernel.
 The ordinary `mm` wrapper applies bias. The kernel preserves a supplied output
 and rejects unsupported scale arguments. Its cached callable uses runtime row
 counts, so changing M does not add specializations. The provider is optional;
-builds without this FlashInfer module retain the existing registered kernels.
+builds without this FlashInfer module retain the registered kernels.
 
 ## Cluster split-K projection
 
@@ -600,7 +604,7 @@ decoder keeps accepting unaligned weight views.
 
 Providers declare hardware, alignment and batch-invariance requirements in
 the registry. When no fused leaf supports the layer, the planner retains
-the existing block decoder plus planned BF16 GEMM, including partial blocks.
+the block decoder plus planned BF16 GEMM, including partial blocks.
 This compatibility choice does not depend on the serving batch size; an
 explicit unavailable kernel override still fails. Both paths read canonical
 codes and scales on every forward, including after in-place weight updates.

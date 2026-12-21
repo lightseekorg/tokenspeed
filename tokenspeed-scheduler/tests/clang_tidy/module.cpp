@@ -30,6 +30,7 @@ public:
         tokenspeed::registerCeilDivCheck(factories);
         tokenspeed::registerWidenBeforeMultiplyCheck(factories);
         tokenspeed::registerImplicitNarrowingCheck(factories);
+        tokenspeed::registerPointerUnorderedIterationCheck(factories);
     }
 };
 

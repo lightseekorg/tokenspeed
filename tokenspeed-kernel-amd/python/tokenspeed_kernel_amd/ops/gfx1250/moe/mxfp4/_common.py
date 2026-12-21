@@ -82,7 +82,6 @@ def ragged_metadata_fields(metadata: RaggedTensorMetadata, block_size: int):
         metadata.slice_offs,
         metadata.block_offs(block_size),
         metadata.block_schedule(block_size),
-        metadata.expected_slice_size,
         metadata.slice_sizes_divisibility or 1,
     )
 
@@ -155,7 +154,6 @@ def compute_offsets(
     XSliceOffs,
     XBlockOffs,
     X_SLICE_SIZE_DIVISIBILITY: gl.constexpr,
-    WBlockSchedule,
     WSliceOffs,
     W_SLICE_SIZE_DIVISIBILITY: gl.constexpr,
     RAGGED_DIMENSION: gl.constexpr,
@@ -616,7 +614,6 @@ def create_descriptor(
     x_scale_ptr,
     w_scale_ptr,
     off_m,
-    off_k_x,
     w_offs,
     w_scale_offs,
     M,

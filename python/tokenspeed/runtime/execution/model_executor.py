@@ -40,7 +40,8 @@ from tokenspeed_kernel.ops.gemm.hipblaslt import (
 from tokenspeed_kernel.ops.metadata import (
     advance_accepted_frontier,
     expand_block_table_rows,
-    uses_packed_prefill_metadata,
+    fuses_admission_rows,
+    stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramNextInputs, commit_ngram_inputs
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
@@ -1098,12 +1099,9 @@ class ModelExecutor:
         if self.tree_spec is not None:
             # The last step's trees would make every warmup compact shift the positions again.
             self.tree_spec.reset_to_chain()
-        slots = torch.arange(
-            self.config.max_req_pool_size + 1, dtype=torch.int64, device=self.device
-        )
-        self.runtime_states.reset_states(
-            slots, torch.zeros_like(slots, dtype=torch.int32)
-        )
+        self.runtime_states.reset_all_slots()
+        if self.drafter is not None:
+            self.drafter.on_slots_reset(None)
         # Reset execution slots after the last fill so capture dummy forwards
         # never read served slots.
         self.device_module.current_stream(self.device).wait_stream(
@@ -1610,6 +1608,12 @@ class ModelExecutor:
 
         ib = self.input_buffers
         device = torch.device(self.device)
+        self.runtime_states.warmup_admission_kernels(ib.state_write_padding_pool_index)
+        if not self.config.decode_only_attention and stages_packed_prefill_inputs(
+            self.device
+        ):
+            # Before warmup_kernels, whose padding scrub clears the staged row.
+            ib.warmup_packed_prefill(self.runtime_states)
         ib.warmup_kernels(self.runtime_states.valid_cache_lengths)
         expand_block_table_rows(
             torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int32, device=device),
@@ -2398,6 +2402,7 @@ class ModelExecutor:
         else:
             with self.drafter.target_forward_context(ctx):
                 logits_output = self._run_target_forward(ctx)
+            logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not
@@ -3061,10 +3066,12 @@ class ModelExecutor:
         num_extends = forward_op.num_extends()
         if num_extends <= 0:
             return
+        slots = forward_op.request_pool_indices[:num_extends]
         rows = self._write_valid_cache_lengths(
-            forward_op.request_pool_indices[:num_extends],
-            forward_op.prefill_lengths[:num_extends],
+            slots, forward_op.prefill_lengths[:num_extends]
         )
+        if self.drafter is not None:
+            self.drafter.on_slots_reset(slots)
         self.attn_backend.reset_request_workspace(rows, stream=self.execution_stream)
 
     def _write_valid_cache_lengths(self, pool_indices, lengths) -> torch.Tensor:
@@ -3075,7 +3082,7 @@ class ModelExecutor:
         """
         self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
-            if uses_packed_prefill_metadata(self.device):
+            if fuses_admission_rows(self.device):
                 # The reset and any downstream workspace invalidation share
                 # the same contiguous slot vector from this step's packet.
                 rows, values = (
@@ -3139,7 +3146,9 @@ class ModelExecutor:
                 ),
             )
         num_extends = forward_op.num_extends()
-        packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
+        if num_extends > 0 and self.drafter is not None:
+            self.drafter.on_slots_reset(forward_op.request_pool_indices[:num_extends])
+        packed_extend = num_extends > 0 and stages_packed_prefill_inputs(self.device)
         if not packed_extend:
             self._reset_valid_cache_length(forward_op)
         self.log_step += 1

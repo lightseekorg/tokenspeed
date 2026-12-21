@@ -33,12 +33,12 @@ from typing import NamedTuple, Optional
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._scratch import device_constant
 from tokenspeed_kernel_amd._triton import triton
 from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     FnSpecs,
     FusedActivation,
     RaggedTensorMetadata,
-    swiglu_fn,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _extract_gluon_raw_s,
@@ -133,7 +133,7 @@ _DEFAULT_SWIGLU_BETA = 1.0
 
 
 _DEFAULT_SWIGLU_ACT = FusedActivation(
-    FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+    FnSpecs("swiglu"),
     (_DEFAULT_SWIGLU_ALPHA, _DEFAULT_SWIGLU_LIMIT, _DEFAULT_SWIGLU_BETA),
 )
 
@@ -172,7 +172,7 @@ def _swiglu_activation(alpha: float, limit: float, beta: float) -> FusedActivati
     ):
         return _DEFAULT_SWIGLU_ACT
     return FusedActivation(
-        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+        FnSpecs("swiglu"),
         (float(alpha), float(limit), float(beta)),
     )
 
@@ -347,7 +347,6 @@ def _select_direct_stage2_tiles(
     return block_n, block_k
 
 
-_SITU_INTERMEDIATE_SCALES: dict[tuple[torch.device, float], torch.Tensor] = {}
 _A8W4_STAGE1_NUM_BUFFERS = 2
 _A8W4_STAGE2_NUM_WARPS = 1
 # 2..16-row route-direct batches run repeated experts once (verify routes overlap ~28%).
@@ -395,12 +394,12 @@ def _use_a8w4_combined_topk(num_tokens: int, fuse_shared_down: bool) -> bool:
 
 
 def _situ_intermediate_scale(device: torch.device, max_abs: float) -> torch.Tensor:
-    key = (device, max_abs)
-    scale = _SITU_INTERMEDIATE_SCALES.get(key)
-    if scale is None:
-        scale = torch.tensor([max_abs / 448.0], dtype=torch.float32, device=device)
-        _SITU_INTERMEDIATE_SCALES[key] = scale
-    return scale
+    """The FP8 scale ``[1]`` that maps ``max_abs`` to E4M3's largest value."""
+    return device_constant(
+        ("situ_intermediate_scale", max_abs),
+        device,
+        lambda: torch.full((1,), max_abs / 448.0, dtype=torch.float32, device=device),
+    )
 
 
 def _situ_package_prefill(
@@ -2728,7 +2727,6 @@ def _package_prefill_gate_up(
     invoke_gluon_mxfp4_moe_stage1(
         q_hidden,
         package_w13.view(torch.uint8),
-        None,
         sorted_ids,
         sorted_expert_ids,
         num_valid_ids,
@@ -2810,7 +2808,6 @@ def _package_prefill_down(
     # does not require a second sort or any metadata conversion.
     return invoke_gluon_mxfp4_moe_stage2_1x2(
         intermediate[:, : stage2_logical_k // inter_div],
-        None,
         package_w2.view(torch.uint8),
         routes.sorted_ids,
         routes.sorted_expert_ids,
@@ -3489,7 +3486,7 @@ def _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
     n_tokens = hidden_states.shape[0]
 
     act = FusedActivation(
-        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+        FnSpecs("swiglu"),
         (swiglu_alpha, swiglu_limit, swiglu_beta),
     )
 

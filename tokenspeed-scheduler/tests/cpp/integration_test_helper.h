@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -52,6 +53,9 @@ struct SchedulerTestAccess {
     }
     static void FreezePeerTarget(Scheduler& scheduler, const PeerLeaseId& lease) {
         scheduler.peer_frozen_targets_.insert(lease);
+    }
+    static void BackdateSubmission(Scheduler& scheduler, const std::string& id, std::int32_t seconds) {
+        scheduler.findRequest(id)->submitted_at_ -= std::chrono::seconds(seconds);
     }
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
     static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }

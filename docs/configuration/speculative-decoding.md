@@ -258,9 +258,9 @@ verifier reads the recorded dense distribution for every position.
 Match the model, draft, output vocabulary, numerical mode, sampling parameters
 and backend on both roles. Dense chains include base DFlash, Eagle, multi-depth MTP and
 Markov DSpark. DFlash2 expands its sparse representation at the wire boundary.
-DeepSeek V4.1 DSpark only writes context during prefill. Its first decode
-uses one target draw before proposing locally. A later missing proposal
-fails the request. Trees require topology and remain outside this protocol.
+DeepSeek V4.1 DSpark sends its first block with the final prompt chunk.
+Decode verifies it immediately using the transferred SWA context and
+proposal distributions. Trees require topology and remain outside this protocol.
 
 Prefill samples one target token, the anchor. Each autoregressive draft step
 feeds its sampled token into the next step. The final prompt chunk sends the
@@ -410,16 +410,15 @@ supports DP sampling. Prefill-only workers perform no verification.
 allocates draft probabilities for handoff. Pipeline parallelism is not
 supported.
 
-The native DeepSeek V4.1 `DSPARK` drafter runs block or synthetic verification
-on the fixed-width FlashInfer verifier (`--sampling-backend flashinfer`), with
-shared or DP-local CUDA graphs (`--enable-dp-local-cuda-graph`). Adaptive
-verification (`--enable-dsv41-adaptive-dspark`) keeps the token-wise rule, and
-this drafter does not record proposals for the Triton backend. Compare throughput at the same
-filter settings. Unfiltered verification on both backends normalizes full
-target rows.
+For native DeepSeek V4.1 `DSPARK`, block verification requires fixed-width
+drafts and `--sampling-backend flashinfer`. It supports shared and DP-local
+CUDA graphs. Adaptive DSpark uses token-wise verification. This drafter
+does not support `triton` or `triton_full`.
 
-Sampled drafts follow the request temperature. Greedy drafts and fixed-width
-DeepSeek V4.1 DSpark drafts with attention TP greater than one record one-hot
+Compare throughput at the same filter settings. Unfiltered block verification
+on both FlashInfer and Triton normalizes full target rows.
+
+Sampled drafts follow the request temperature. Greedy drafts record one-hot
 proposals. Target filtering and grammar masks still apply before
 verification. The verifier uses clipped prefix likelihood ratios, selects the
 longest accepted prefix, and samples a prefix-scaled positive residual (or a

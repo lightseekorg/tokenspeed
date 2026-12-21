@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import fnmatch
 import json
 import os
@@ -432,8 +452,6 @@ def run_deepswe_resolve_script(tmp_path: Path, *, pr: str, pr_files: str) -> str
         if step.get("name") == "Resolve trusted source"
     )
     script = step["run"].replace("${{ github.repository }}", "lightseekorg/tokenspeed")
-    for placeholder in ("task_count", "sample_seed", "concurrency"):
-        script = script.replace(f"${{{{ inputs.{placeholder!s} }}}}", "1")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
@@ -474,6 +492,9 @@ esac
             "GITHUB_OUTPUT": str(output),
             "GITHUB_STEP_SUMMARY": str(tmp_path / "step-summary"),
             "PR": pr,
+            "TASK_COUNT": "1",
+            "SAMPLE_SEED": "1",
+            "CONCURRENCY": "1",
         },
         capture_output=True,
         text=True,
@@ -1536,6 +1557,9 @@ def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
         check=True,
     )
     job_env = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+    assert job_env["TOKENSPEED_CI_FORK_PR"] == step_env["FORK_PR"]
+    assert job_env["BASE_REF"] == step_env["BASE_REF"]
+    assert job_env["CANDIDATE_REF"] == step_env["CANDIDATE_REF"]
     if job_local_triton_cache:
         assert Path(job_env["TRITON_CACHE_DIR"]).is_relative_to(
             Path(job_env["WORK_DIR"])

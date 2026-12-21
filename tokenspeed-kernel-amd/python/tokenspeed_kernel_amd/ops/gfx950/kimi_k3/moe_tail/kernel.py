@@ -510,7 +510,6 @@ def gluon_kimi_k3_moe_tail_gfx950(
             w2,
             w2s,
             integers,
-            red,
             route_rows,
             route_expert,
             route_kof,

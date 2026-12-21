@@ -134,6 +134,43 @@ INSTANTIATE_TEST_SUITE_P(LocalRoles, PrefillOrderTest, ::testing::Values(Role::k
 INSTANTIATE_TEST_SUITE_P(LocalRoles, ShortPrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
 INSTANTIATE_TEST_SUITE_P(LocalRoles, WaitRoundPrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
 
+class WaitTimePrefillOrderTest : public ShortPrefillOrderTest {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto config = ShortPrefillOrderTest::MakeConfig();
+        config.short_prefill_aging = ShortPrefillAging::kWaitTime;
+        config.short_prefill_wait_seconds = 60;
+        return config;
+    }
+};
+INSTANTIATE_TEST_SUITE_P(LocalRoles, WaitTimePrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
+
+TEST_P(WaitTimePrefillOrderTest, KeepsShortestFirstBeforeThreshold) {
+    Start({RequestSpec{.request_id = "long", .tokens = MakeTokens(512, 1000), .max_new_tokens = 1},
+           RequestSpec{.request_id = "short", .tokens = MakeTokens(64, 2000), .max_new_tokens = 1}});
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "long", 30);
+    EXPECT_EQ(RunPrefill(), (std::vector<std::string>{"short"}));
+}
+
+TEST_P(WaitTimePrefillOrderTest, OldestOverdueFirstEvenWhenMoreWorkRemains) {
+    Start({RequestSpec{.request_id = "long", .tokens = MakeTokens(512, 1000), .max_new_tokens = 1},
+           RequestSpec{.request_id = "mid", .tokens = MakeTokens(160, 2000), .max_new_tokens = 1},
+           RequestSpec{.request_id = "fresh", .tokens = MakeTokens(64, 3000), .max_new_tokens = 1}});
+    const auto wait_seconds = Config().short_prefill_wait_seconds;
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "long", wait_seconds);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "mid", wait_seconds);
+    EXPECT_EQ(RunPrefill(), (std::vector<std::string>{"long"}));
+}
+
+TEST_P(WaitTimePrefillOrderTest, RequiresPositiveWait) {
+    auto config = MakeConfig();
+    config.short_prefill_wait_seconds = 0;
+    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    config.short_prefill_wait_seconds = Config().short_prefill_wait_seconds;
+    config.short_prefill_aging = ShortPrefillAging::kDisabled;
+    EXPECT_THROW(config.Validate(), std::invalid_argument);
+}
+
 TEST_P(PrefillOrderTest, DefaultKeepsSubmissionOrderDespiteCachedWork) {
     Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(64), .max_new_tokens = 1});
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
