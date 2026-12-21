@@ -28,7 +28,8 @@
 
 For each sampled batch size the driver writes ``config/measure_config.json``,
 serves that many identical greedy requests on an exec-mode-2 engine (whose
-rounds record the draft and verify stage samples, see :mod:`measurement`),
+rounds record the draft and verify stage samples, see :mod:`measurement`;
+under ``--sampling-backend`` triton or flashinfer, serving's sampler path),
 then times one attention layer of the target's verify and of the draft's
 lanes over the context range with the kernels serving runs
 (:func:`attention_samples`), at the rows the engine's verifies forwarded
@@ -538,7 +539,8 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     return all(rates)
 
 
-def main(argv: list[str] | None = None) -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """measure_run's command line, checked against the measured shapes."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft-model", required=True)
@@ -594,6 +596,15 @@ def main(argv: list[str] | None = None) -> None:
         help="largest batch run in a CUDA graph, as serving runs it (the "
         "server default otherwise; larger batches measure eager rounds)",
     )
+    parser.add_argument(
+        "--sampling-backend",
+        default="triton",
+        choices=["triton", "flashinfer", "greedy"],
+        help="the engine's sampling backend, as serving runs it: under triton "
+        "or flashinfer the measured rounds draw their children and verify by "
+        "tree rejection sampling, as serving's do (greedy requests included); "
+        "greedy times argmax drafts and verifies",
+    )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
     parser.add_argument(
@@ -612,6 +623,37 @@ def main(argv: list[str] | None = None) -> None:
             check_chain_measure_shape(args.num_steps, args.num_draft_tokens)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    return args
+
+
+def engine_argv(args: argparse.Namespace, max_model_len: int) -> list[str]:
+    """The exec-mode-2 engine's command line: serving's draft shape, TP size,
+    attention backend, sampling backend, KV-cache and state dtypes, and
+    capture size."""
+    return [
+        "--model", args.model, "--attn-tp-size", str(args.tp_size),
+        "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
+        "--max-num-seqs", str(args.max_bs), "--attention-backend", args.attention_backend,
+        "--kv-cache-dtype", args.kv_cache_dtype,
+        "--sampling-backend", args.sampling_backend, "--disable-kvstore",
+        "--speculative-algorithm", "EAGLE4",
+        "--speculative-draft-model-path", args.draft_model,
+        "--speculative-eagle-topk", str(args.topk),
+        "--speculative-num-steps", str(args.num_steps),
+        "--speculative-num-draft-tokens", str(args.num_draft_tokens),
+        "--speculative-exec-mode", "2", "--speculative-data-path", args.run_dir,
+        "--speculative-compute-intensity", args.compute_intensity,
+        "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
+        "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+    ] + (
+        []
+        if args.max_cudagraph_capture_size is None
+        else ["--max-cudagraph-capture-size", str(args.max_cudagraph_capture_size)]
+    )  # fmt: skip
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
 
     from transformers import AutoConfig, AutoTokenizer
 
@@ -628,30 +670,11 @@ def main(argv: list[str] | None = None) -> None:
         4096, len(input_ids) + _MAX_NEW_TOKENS + 2 * args.num_draft_tokens
     )
     engine = WireDriver(
-        [
-            "--model", args.model, "--attn-tp-size", str(args.tp_size),
-            "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
-            "--max-num-seqs", str(args.max_bs), "--attention-backend", args.attention_backend,
-            "--kv-cache-dtype", args.kv_cache_dtype,
-            "--sampling-backend", "greedy", "--disable-kvstore",
-            "--speculative-algorithm", "EAGLE4",
-            "--speculative-draft-model-path", args.draft_model,
-            "--speculative-eagle-topk", str(args.topk),
-            "--speculative-num-steps", str(args.num_steps),
-            "--speculative-num-draft-tokens", str(args.num_draft_tokens),
-            "--speculative-exec-mode", "2", "--speculative-data-path", args.run_dir,
-            "--speculative-compute-intensity", args.compute_intensity,
-            "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
-            "--gpu-memory-utilization", str(args.gpu_memory_utilization),
-        ] + (
-            []
-            if args.max_cudagraph_capture_size is None
-            else ["--max-cudagraph-capture-size", str(args.max_cudagraph_capture_size)]
-        ),
+        engine_argv(args, max_model_len),
         num_engines=1,
         routing="round_robin",
         startup_timeout_s=3600,
-    )  # fmt: skip
+    )
     try:
         for batch_size in COST_BATCH_SIZES:
             if not args.start_bs <= batch_size <= args.max_bs:

@@ -425,6 +425,34 @@ def test_a_full_window_batch_measures_full_window_verifies() -> None:
     assert rows == {32: widths}
 
 
+def test_measure_run_engine_samples_as_serving() -> None:
+    """measure_run's engine runs serving's tree rejection sampler (triton by
+    default), so its rounds sample and its verifies time that sampler;
+    --sampling-backend greedy keeps argmax rounds."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+        samples_trees,
+    )
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+    argv = [
+        "--model", "test/model", "--draft-model", "test/draft", "--run-dir", "/run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "4", "--num-steps", "12",
+        "--num-draft-tokens", "16", "--max-bs", "32", "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    for extra, backend in (
+        ([], "triton"),
+        (["--sampling-backend", "greedy"], "greedy"),
+    ):
+        args = measure_run.parse_args(argv + extra)
+        assert args.sampling_backend == backend
+        server_args = prepare_server_args(measure_run.engine_argv(args, 4096))
+        assert server_args.sampling_backend == backend
+        assert server_args.speculative_exec_mode == 2
+        assert samples_trees(server_args) is (backend != "greedy")
+
+
 @pytest.mark.parametrize(
     ("gpu_memory_mib", "capture_size"),
     [(192_000, DEFAULT_SPECULATIVE_CAPTURE_SIZE), (16_000, 8)],

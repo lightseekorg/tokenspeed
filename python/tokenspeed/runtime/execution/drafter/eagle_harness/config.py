@@ -54,6 +54,7 @@ __all__ = [
     "default_tree_verify_window",
     "first_rank_value",
     "load_run_config",
+    "samples_trees",
     "validate_server_args",
 ]
 
@@ -171,7 +172,8 @@ def check_cost_tp_size(data_path: str, tp_size: int) -> None:
 class EagleHarnessConfig:
     """``--speculative-exec-mode``, ``--speculative-data-path``,
     ``--speculative-compute-intensity`` and ``--speculative-chain-width-table``;
-    ``sampled_trees`` is active outside cost measurement."""
+    ``sampled_trees`` is active outside cost measurement, and in it under a
+    tree rejection sampling backend (:func:`samples_trees`)."""
 
     exec_mode: int
     data_path: str
@@ -207,7 +209,7 @@ class EagleHarnessConfig:
             data_path=server_args.speculative_data_path,
             compute_intensity=server_args.speculative_compute_intensity,
             is_moe_target=_routes_experts(model_config.hf_text_config),
-            sampled_trees=server_args.speculative_exec_mode != 2,
+            sampled_trees=samples_trees(server_args),
             seed=server_args.seed,
             eos_token_id=min(eos_token_ids) if eos_token_ids else None,
             chain_width_table=chain_width_table(server_args),
@@ -272,6 +274,17 @@ _T = TypeVar("_T")
 # The sampling backends that verify a sampled draft tree by tree rejection
 # sampling (TreeRejectionSampler) against their own target p'.
 TREE_REJECTION_SAMPLING_BACKENDS = ("flashinfer", "triton")
+
+
+def samples_trees(server_args: ServerArgs) -> bool:
+    """Whether rounds draw sampled children and verify against a draft q:
+    serving (exec modes 0 and 1) always; exec mode 2 when it runs a tree
+    rejection sampling backend, so the draft and verify costs it measures
+    are those of serving's sampler path (greedy times argmax verifies)."""
+    return (
+        server_args.speculative_exec_mode != 2
+        or server_args.sampling_backend in TREE_REJECTION_SAMPLING_BACKENDS
+    )
 
 
 def first_rank_value(load: Callable[[], _T], group: dist.ProcessGroup | None) -> _T:
@@ -447,14 +460,15 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
-    if mode != 2 and not chain:
+    if samples_trees(server_args) and not chain:
         # Imported here: the kernel package needs a device at import; ServerArgs does not.
         from tokenspeed_kernel.ops.sampling.eagle_harness import (
             eagle_harness_sampled_max_rows,
         )
 
-        # Serving rounds sample: each depth draws children for requests * topk
-        # rows (a chain's 512 requests always fit).
+        # Sampled rounds (serving's, and a measurement's under a tree
+        # rejection sampling backend): each depth draws children for
+        # requests * topk rows (a chain's 512 requests always fit).
         sampled_rows = eagle_harness_sampled_max_rows()
         if server_args.max_num_seqs * topk > sampled_rows:
             raise ValueError(
@@ -462,6 +476,11 @@ def validate_server_args(server_args: ServerArgs) -> None:
                 "depth (the draft noise key's row bits): --max-num-seqs * "
                 f"--speculative-eagle-topk must be <= {sampled_rows}, got "
                 f"{server_args.max_num_seqs} * {topk}"
+                + (
+                    " (exec mode 2 measures more under --sampling-backend greedy)"
+                    if mode == 2
+                    else ""
+                )
             )
     if chain and mode != 2:
         _validate_chain_rule_domain(server_args)

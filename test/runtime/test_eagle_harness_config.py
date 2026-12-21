@@ -50,6 +50,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     cost_data_verify_width,
     decode_graph_floors,
     first_rank_value,
+    samples_trees,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import max_batch_size
 from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -175,10 +176,33 @@ class TestEagleHarnessConfig:
                     self._resolve_tree(
                         "EAGLE4", topk, steps, nodes, **harness, max_num_seqs=seqs + 1
                     )
-        # Cost measurement (exec mode 2) draws no noise.
+        # Cost measurement (exec mode 2) samples as serving does under a tree
+        # rejection sampling backend, within the same bound; greedy draws no noise.
         measure = {**harness, "speculative_exec_mode": 2}
-        sa = self._resolve_tree("EAGLE4", 8, 13, 64, **measure, max_num_seqs=256)
+        with pytest.raises(
+            ValueError, match=r"got 256 \* 8 \(exec mode 2 measures more under"
+        ):
+            self._resolve_tree("EAGLE4", 8, 13, 64, **measure, max_num_seqs=256)
+        sa = self._resolve_tree("EAGLE4", 4, 12, 16, **measure, max_num_seqs=256)
         assert sa.max_num_seqs == 256
+        sa = self._resolve_tree(
+            "EAGLE4", 8, 13, 64, **measure, max_num_seqs=256, sampling_backend="greedy"
+        )
+        assert sa.max_num_seqs == 256
+
+    def test_measurement_samples_trees_as_serving(self):
+        """Serving rounds always sample; a measurement's do under a tree
+        rejection sampling backend, so it times serving's sampler path."""
+        harness = {"speculative_data_path": "/cost/data", "max_num_seqs": 64}
+        assert samples_trees(
+            self._resolve_tree("EAGLE4", 4, 12, 16, **harness, speculative_exec_mode=0)
+        )
+        for backend, sampled in (("triton", True), ("greedy", False)):
+            sa = self._resolve_tree(
+                "EAGLE4", 4, 12, 16, **harness, speculative_exec_mode=2,
+                sampling_backend=backend,
+            )  # fmt: skip
+            assert samples_trees(sa) is sampled
 
     def test_eagle_harness_chain_width_table(self, subtests):
         chain = {

@@ -162,7 +162,10 @@ run on the draft-tree path and share its requirements, with these limits:
   `--max-num-seqs * --speculative-eagle-topk` rows (128 requests at top-k 8).
   The harness samples siblings without replacement from the parent's
   conditional distribution and records the probabilities for recursive tree
-  rejection sampling. Mode 2 measures execution costs.
+  rejection sampling. Mode 2 measures execution costs; under `triton` or
+  `flashinfer` its rounds sample and verify as serving's do (`measure_run`
+  runs `--sampling-backend triton` by default, within the same row limit;
+  `greedy` times argmax rounds).
 
 ### Verify width table (Verify CAP matrix)
 
