@@ -2207,13 +2207,18 @@ def _launch_rope_inplace(values, positions, cache, weights, weight_scale):
     return values
 
 
+_QUERY_HEADS_PER_CTA_COARSE = 8
+_QUERY_HEADS_PER_CTA_BUCKETS = (1, _QUERY_HEADS_PER_CTA_COARSE)
+
+
 def _query_heads_per_cta(tokens: int, heads_to_write: int) -> int:
     """Choose heads per CTA from SM count and batch width."""
     if (
-        heads_to_write >= 8
-        and tokens * triton.cdiv(heads_to_write, 8) >= current_platform().sm_count
+        heads_to_write >= _QUERY_HEADS_PER_CTA_COARSE
+        and tokens * triton.cdiv(heads_to_write, _QUERY_HEADS_PER_CTA_COARSE)
+        >= current_platform().sm_count
     ):
-        return 8
+        return _QUERY_HEADS_PER_CTA_COARSE
     return 1
 
 
@@ -2279,37 +2284,47 @@ def _rope_pad_query_heads(
     heads_per_cta: tl.constexpr,
 ):
     """Rotate and zero-pad up to ``heads_per_cta`` heads of ``token``."""
-    position = tl.maximum(tl.load(pos_ptr + token * p0).to(tl.int64), 0)
-    valid_position = position < max_pos
-    tl.device_assert(valid_position, "RoPE position is outside the cosine/sine table")
-    # Load cos/sin once per CTA and reuse across all coarsened heads.
-    pair = tl.arange(0, 256) - (256 - rope_dim // 2)
-    rope_pair = pair >= 0
-    cosine = tl.load(cs_ptr + position * cs0 + pair, rope_pair & valid_position, 1.0)
-    sine = tl.load(
-        cs_ptr + position * cs0 + rope_dim // 2 + pair,
-        rope_pair & valid_position,
-        0.0,
-    )
     d = tl.arange(0, 512)
     zeros = tl.zeros((512,), dtype=out_ptr.dtype.element_ty)
-    for offset in tl.static_range(heads_per_cta):
-        head = head_base + offset
-        if head < heads_to_write:
-            if head < heads:
-                x = tl.load(x_ptr + token * x0 + head * x1 + d)
-                even, odd = tl.split(tl.reshape(x.to(tl.float32), (256, 2)))
-                rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
-                rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
-                value = tl.reshape(tl.join(rot_even, rot_odd), (512,)).to(x.dtype)
-            else:
-                value = zeros
-            tl.store(out_ptr + (token * heads_padded + head) * 512 + d, value)
+    if head_base < heads:
+        position = tl.maximum(tl.load(pos_ptr + token * p0).to(tl.int64), 0)
+        valid_position = position < max_pos
+        tl.device_assert(
+            valid_position, "RoPE position is outside the cosine/sine table"
+        )
+        # Load cos/sin once per CTA and reuse across all coarsened heads.
+        pair = tl.arange(0, 256) - (256 - rope_dim // 2)
+        rope_pair = pair >= 0
+        cosine = tl.load(
+            cs_ptr + position * cs0 + pair, rope_pair & valid_position, 1.0
+        )
+        sine = tl.load(
+            cs_ptr + position * cs0 + rope_dim // 2 + pair,
+            rope_pair & valid_position,
+            0.0,
+        )
+        for offset in tl.static_range(heads_per_cta):
+            head = head_base + offset
+            if head < heads_to_write:
+                if head < heads:
+                    x = tl.load(x_ptr + token * x0 + head * x1 + d)
+                    even, odd = tl.split(tl.reshape(x.to(tl.float32), (256, 2)))
+                    rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
+                    rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
+                    value = tl.reshape(tl.join(rot_even, rot_odd), (512,)).to(x.dtype)
+                else:
+                    value = zeros
+                tl.store(out_ptr + (token * heads_padded + head) * 512 + d, value)
+    else:
+        for offset in tl.static_range(heads_per_cta):
+            head = head_base + offset
+            if head < heads_to_write:
+                tl.store(out_ptr + (token * heads_padded + head) * 512 + d, zeros)
 
 
 register_triton_warmup(
     _rope_pad_query,
-    variants=({"heads_per_cta": (1, 8)},),
+    variants=({"heads_per_cta": _QUERY_HEADS_PER_CTA_BUCKETS},),
 )
 
 
@@ -2591,7 +2606,7 @@ def rope_pad_query_swa_scatter(
 
 register_triton_warmup(
     _rope_pad_query_swa_insert,
-    variants=({"heads_per_cta": (1, 8)},),
+    variants=({"heads_per_cta": _QUERY_HEADS_PER_CTA_BUCKETS},),
 )
 
 
