@@ -4105,6 +4105,14 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if (
+            self.gdn_verify_backend == "flashinfer"
+            and self.mamba_ssm_dtype != "bfloat16"
+        ):
+            raise ValueError(
+                "--gdn-verify-backend flashinfer requires --mamba-ssm-dtype bfloat16 "
+                f"(got {self.mamba_ssm_dtype})"
+            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -6178,8 +6186,8 @@ class ServerArgs:
             "--gdn-verify-backend",
             choices=("triton", "flashinfer"),
             default=ServerArgs.gdn_verify_backend,
-            help="Retained GDN chain verify implementation. FlashInfer uses private FP16 "
-            "state on Rubin and publishes BF16 checkpoints.",
+            help="Retained GDN chain verify implementation. FlashInfer on Rubin "
+            "requires BF16 activations and --mamba-ssm-dtype bfloat16.",
         )
         parser.add_argument(
             "--enable-deferred-gdn-state",

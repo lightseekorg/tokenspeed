@@ -221,21 +221,51 @@ def test_history_capacity_prefill_worker_skips_retained_history(
         _create_attn_config(args, model)
 
 
-def test_flashinfer_verify_uses_private_history_only_on_the_target(model_and_args):
+@pytest.fixture
+def gdn_verify_options(model_and_args):
     model, base = model_and_args
     model.model_profile = _profile(_custom_attention, linear_attention="gdn")
+    return model, [
+        base.model,
+        "--speculative-algorithm",
+        "MTP",
+        "--speculative-num-steps",
+        "3",
+        "--speculative-num-draft-tokens",
+        "4",
+    ]
+
+
+def test_flashinfer_verify_requires_bf16_ssm(gdn_verify_options):
+    _, argv = gdn_verify_options
+    with pytest.raises(ValueError, match="--mamba-ssm-dtype bfloat16"):
+        prepare_server_args([*argv, "--gdn-verify-backend", "flashinfer"])
+
+
+def test_flashinfer_verify_rejects_fp16_activations(gdn_verify_options):
+    model, argv = gdn_verify_options
+    model.dtype = torch.float16
     args = prepare_server_args(
-        [
-            base.model,
-            "--gdn-verify-backend",
-            "flashinfer",
-            "--speculative-algorithm",
-            "MTP",
-            "--speculative-num-steps",
-            "3",
-            "--speculative-num-draft-tokens",
-            "4",
-        ]
+        [*argv, "--gdn-verify-backend", "flashinfer", "--mamba-ssm-dtype", "bfloat16"]
+    )
+    args.mapping.rank = 0
+    with pytest.raises(ValueError, match="--dtype bfloat16"):
+        _create_attn_config(args, model)
+
+
+def test_triton_verify_accepts_fp16_activations_and_fp32_ssm(gdn_verify_options):
+    model, argv = gdn_verify_options
+    model.dtype = torch.float16
+    args = prepare_server_args([*argv, "--linear-attn-history-capacity", "16"])
+    args.mapping.rank = 0
+    target = _create_attn_config(args, model).component(LinearAttnConfig)
+    assert (target.gdn_verify_backend, target.history_capacity) == ("triton", 16)
+
+
+def test_flashinfer_verify_uses_private_history_only_on_the_target(gdn_verify_options):
+    model, argv = gdn_verify_options
+    args = prepare_server_args(
+        [*argv, "--gdn-verify-backend", "flashinfer", "--mamba-ssm-dtype", "bfloat16"]
     )
     args.mapping.rank = 0
     target = _create_attn_config(args, model).component(LinearAttnConfig)

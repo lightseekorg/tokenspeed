@@ -25,6 +25,7 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING
 
+import torch
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
@@ -105,8 +106,6 @@ logger = logging.getLogger(__name__)
 _ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
 
 if TYPE_CHECKING:
-    import torch
-
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -794,6 +793,14 @@ def _create_attn_config(
         )
         if history_capacity is not None:
             assert linear_attn is not None
+            if (
+                server_args.gdn_verify_backend == "flashinfer"
+                and config.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    "--gdn-verify-backend flashinfer requires BF16 activations "
+                    f"(got {config.dtype}). Set --dtype bfloat16."
+                )
             linear_attn = dataclasses.replace(
                 linear_attn,
                 history_capacity=history_capacity,
