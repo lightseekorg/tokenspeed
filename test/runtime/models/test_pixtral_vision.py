@@ -36,6 +36,8 @@ from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.models.pixtral_vision import (
+    PixtralEncoderBatch,
+    PixtralEncoderCudaGraphAdapter,
     PixtralVisionPath,
     is_pixtral_vision_weight,
     precompute_freqs_cis_2d,
@@ -607,6 +609,54 @@ def test_pixtral_smg_padded_image_sizes_and_cudagraph_replay() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pixtral_cudagraph_adapter_shares_real_image_metadata() -> None:
+    """The CUDA graph adapter builds real-image metadata through
+    PixtralVisionPath.prepare_metadata, so eager encoding and graph replay
+    see identical rope frequencies, offsets and merge indices."""
+    device = torch.device("cuda")
+    module = _build_vision_path(
+        hidden_size=512,
+        num_channels=3,
+        image_size=448,
+        patch_size=14,
+        intermediate_size=1024,
+        num_hidden_layers=1,
+        num_attention_heads=8,
+        rope_theta=10000.0,
+        vision_norm_eps=1e-5,
+        text_hidden_size=768,
+        spatial_merge_size=2,
+        add_pre_mm_projector_layer_norm=True,
+        pre_mm_projector_norm_eps=1e-5,
+        adapter_bias=False,
+        projector_gelu_tanh_approximate=True,
+        mm_attention_backend=None,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    grid_sizes = [(8, 4), (12, 16), (2, 6)]
+    adapter = PixtralEncoderCudaGraphAdapter(
+        vision_path=module, capture_tp_size=1, capture_tp_group=None
+    )
+    batch = PixtralEncoderBatch(
+        patches=torch.empty(
+            (sum(r * c for r, c in grid_sizes), 3 * 14 * 14),
+            device=device,
+            dtype=torch.bfloat16,
+        ),
+        grid_sizes=grid_sizes,
+        spatial_merge_size=2,
+    )
+    graph = adapter.prepare_metadata(
+        batch, encoder_output_token_budget=None, metadata_sequence_budget=8
+    )
+    eager = module.prepare_metadata(grid_sizes)
+    assert graph.keys() == eager.keys()
+    assert graph["max_seqlen"] == eager["max_seqlen"] == 12 * 16
+    for key in ("freqs_cis", "cu_seqlens", "merge_indices"):
+        assert torch.equal(graph[key], eager[key])
+
+
 def test_pixtral_no_jit_recompile_across_shapes() -> None:
     from tokenspeed_kernel.compile_monitor import (
         compile_stats,

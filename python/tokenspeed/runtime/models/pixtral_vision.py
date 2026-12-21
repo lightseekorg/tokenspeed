@@ -920,18 +920,17 @@ class PixtralEncoderCudaGraphAdapter:
         m = self.vision_path.spatial_merge_size
         lengths = batch._lengths
         real_patches = sum(lengths)
-        cu_seqlens = host_to_device(
-            [0, *accumulate(lengths)], dtype=torch.int32, device=self.device
-        )
 
         if batch.grid_sizes:
-            freqs_cis = self.vision_path.vision_encoder.rotary_pos_emb(batch.grid_sizes)
-            merge_indices = (
-                make_merge_indices(batch.grid_sizes, m, device=self.device)
-                if m > 1
-                else None
-            )
+            # Real images: the same metadata eager encoding builds.
+            real = self.vision_path.prepare_metadata(batch.grid_sizes)
+            cu_seqlens = real["cu_seqlens"]
+            freqs_cis = real["freqs_cis"]
+            merge_indices = real.get("merge_indices")
         else:
+            cu_seqlens = host_to_device(
+                [0, *accumulate(lengths)], dtype=torch.int32, device=self.device
+            )
             # Synthetic capture batch: unit complex frequencies and contiguous indices.
             half_dim = self.vision_path.vision_encoder.head_dim // 2
             freqs_cis = torch.ones(
@@ -1126,6 +1125,28 @@ class PixtralVisionPath(nn.Module):
             features = self.patch_merger.forward_packed(features, merge_indices)
         return self.vision_language_adapter(features)
 
+    def prepare_metadata(self, grid_sizes: Sequence[tuple[int, int]]) -> dict[str, Any]:
+        """:meth:`forward_packed` metadata for real images of ``grid_sizes``.
+
+        Returns ``freqs_cis``, ``cu_seqlens``, ``max_seqlen`` (a Python int, so
+        replay never syncs) and, when patches merge, ``merge_indices``. Eager
+        encoding and the CUDA graph adapter both build real-image metadata
+        here.
+        """
+        patch_lengths = [rows * cols for rows, cols in grid_sizes]
+        metadata: dict[str, Any] = {
+            "freqs_cis": self.vision_encoder.rotary_pos_emb(grid_sizes),
+            "cu_seqlens": host_to_device(
+                [0, *accumulate(patch_lengths)], dtype=torch.int32, device=self.device
+            ),
+            "max_seqlen": max(patch_lengths),
+        }
+        if self.patch_merger is not None:
+            metadata["merge_indices"] = make_merge_indices(
+                grid_sizes, self.spatial_merge_size, device=self.device
+            )
+        return metadata
+
     def _encode_images(
         self, images: Sequence[torch.Tensor]
     ) -> tuple[torch.Tensor, list[int]]:
@@ -1138,27 +1159,16 @@ class PixtralVisionPath(nn.Module):
             spatial_merge_size=self.spatial_merge_size,
             dtype=self.dtype,
         )
-        patch_lengths = [rows * cols for rows, cols in grid_sizes]
-        cu_seqlens = host_to_device(
-            [0, *accumulate(patch_lengths)], dtype=torch.int32, device=patches.device
-        )
-        freqs_cis = self.vision_encoder.rotary_pos_emb(grid_sizes)
-        merge_indices = (
-            make_merge_indices(
-                grid_sizes, self.spatial_merge_size, device=patches.device
-            )
-            if self.patch_merger is not None
-            else None
-        )
+        metadata = self.prepare_metadata(grid_sizes)
         embeds = self.forward_packed(
             patches,
-            freqs_cis=freqs_cis,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max(patch_lengths),
-            merge_indices=merge_indices,
+            freqs_cis=metadata["freqs_cis"],
+            cu_seqlens=metadata["cu_seqlens"],
+            max_seqlen=metadata["max_seqlen"],
+            merge_indices=metadata.get("merge_indices"),
         )
         merge_area = self.spatial_merge_size**2
-        return embeds, [length // merge_area for length in patch_lengths]
+        return embeds, [rows * cols // merge_area for rows, cols in grid_sizes]
 
     def forward(self, images: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         """Encode variable-size CHW images to per-image ``[rows * cols, text_dim]`` embeddings."""
