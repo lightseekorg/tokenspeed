@@ -110,6 +110,7 @@ from tokenspeed.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.multimodal.embedder import EncoderSpec
@@ -423,8 +424,12 @@ class PixtralRotaryEmbedding2D(nn.Module):
         return torch.cat(chunks, dim=0).contiguous()
 
 
-class PixtralFeedForward(nn.Module):
-    """SwiGLU feed-forward block for Pixtral vision transformer layers."""
+class PixtralFeedForward(GatedMLP):
+    """SwiGLU feed-forward block for Pixtral vision transformer layers.
+
+    A :class:`GatedMLP` over the vision mapping's tensor-parallel group, with
+    the checkpoint's optional projection biases and no fused kernels.
+    """
 
     def __init__(
         self,
@@ -436,36 +441,32 @@ class PixtralFeedForward(nn.Module):
         quant_config: QuantizationConfig | None,
         prefix: str = "",
     ) -> None:
-        super().__init__()
         vision = mapping.vision
-        self.gate_up_proj = MergedColumnParallelLinear(
-            input_size=hidden_size,
-            output_sizes=[intermediate_size, intermediate_size],
-            bias=bias,
-            quant_config=quant_config,
-            tp_size=vision.tp_size,
-            tp_rank=vision.tp_rank,
-            tp_group=vision.tp_group,
-            prefix=add_prefix("gate_up_proj", prefix),
+        super().__init__(
+            gate_up_proj=MergedColumnParallelLinear(
+                input_size=hidden_size,
+                output_sizes=[intermediate_size, intermediate_size],
+                bias=bias,
+                quant_config=quant_config,
+                tp_size=vision.tp_size,
+                tp_rank=vision.tp_rank,
+                tp_group=vision.tp_group,
+                prefix=add_prefix("gate_up_proj", prefix),
+            ),
+            down_proj=RowParallelLinear(
+                input_size=intermediate_size,
+                output_size=hidden_size,
+                bias=bias,
+                reduce_results=True,
+                quant_config=quant_config,
+                tp_size=vision.tp_size,
+                tp_rank=vision.tp_rank,
+                tp_group=vision.tp_group,
+                prefix=add_prefix("down_proj", prefix),
+            ),
+            activation=SiluAndMul(),
+            fusions=(),
         )
-        self.act_fn = SiluAndMul()
-        self.down_proj = RowParallelLinear(
-            input_size=intermediate_size,
-            output_size=hidden_size,
-            bias=bias,
-            reduce_results=True,
-            quant_config=quant_config,
-            tp_size=vision.tp_size,
-            tp_rank=vision.tp_rank,
-            tp_group=vision.tp_group,
-            prefix=add_prefix("down_proj", prefix),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        hidden = self.act_fn(gate_up)
-        out, _ = self.down_proj(hidden)
-        return out
 
 
 class PixtralTransformerBlock(nn.Module):
