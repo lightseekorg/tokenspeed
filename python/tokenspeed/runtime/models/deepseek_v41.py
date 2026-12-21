@@ -3038,6 +3038,13 @@ class DeepseekV41Attention(nn.Module):
             if canonical_attention
             else self._q_scale_layout(rows.keep_rows, fused_decode)
         )
+        can_overlap_index = (
+            self.is_index_source
+            and hidden_states.is_cuda
+            and hidden_states.numel() > 0
+            and self.stream_fork.aux_stream is not None
+            and self.stream_fork.aux_stream.device == hidden_states.device
+        )
         need_normalized = (
             (rows.keep_rows is not None)
             or (partition is not None and scale_layout != "canonical")
@@ -3069,16 +3076,19 @@ class DeepseekV41Attention(nn.Module):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
             q_norm_result = None
+            # CDNA5 keeps query RoPE inside the stream fork.
+            rotates_decode_query = fused_decode or (
+                not canonical_attention and current_platform().is_cdna4
+            )
             if (
                 mode.is_decode()
-                and not fused_decode
-                and not canonical_attention
+                and rotates_decode_query
+                # With the indexer on the auxiliary stream, keep the SWA
+                # write after the Q projection so the two can overlap.
+                and not (fused_decode and can_overlap_index)
                 and rows.keep_rows is None
                 and query_gather is None
             ):
-                # Where the backend fuses them (gfx950), this step's SWA rows
-                # are written in the q latent's norm launch, and the attention
-                # rotates the query itself.
                 self.rotary_emb._prepare_cache(swa.device)
                 q_norm_result = backend.write_decode_swa_with_q_norm(
                     self.layer_id,
@@ -3095,8 +3105,11 @@ class DeepseekV41Attention(nn.Module):
                     swa_norm_weight=self.kv_norm.weight,
                     swa_norm_eps=self.kv_norm.variance_epsilon,
                 )
-            decode_query_rope = q_norm_result is not None
-            if decode_query_rope:
+            swa_written_with_q_norm = q_norm_result is not None
+            # FlashMLA already rotates Q in fused decode. Only the other
+            # path needs a separate query RoPE table in forward_v41.
+            decode_query_rope = swa_written_with_q_norm and not fused_decode
+            if swa_written_with_q_norm:
                 qr, q_input, q_scale = q_norm_result
             else:
                 qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
@@ -3110,6 +3123,7 @@ class DeepseekV41Attention(nn.Module):
                     plan=self._q_norm_quant_plan,
                 )
         else:
+            swa_written_with_q_norm = False
             decode_query_rope = False
             qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
             q_scale = None
@@ -3136,14 +3150,7 @@ class DeepseekV41Attention(nn.Module):
             and rows.keep_rows is None
             and partition is None
         )
-        overlap = (
-            (mode.is_decode() or prefill_overlap)
-            and self.is_index_source
-            and hidden_states.is_cuda
-            and hidden_states.numel() > 0
-            and self.stream_fork.aux_stream is not None
-            and self.stream_fork.aux_stream.device == hidden_states.device
-        )
+        overlap = (mode.is_decode() or prefill_overlap) and can_overlap_index
         consumer = torch.cuda.current_stream() if overlap else None
         if overlap:
             for tensor in (hidden_states, qr, positions, requests):
@@ -3408,9 +3415,9 @@ class DeepseekV41Attention(nn.Module):
                     self.n_local_groups,
                     self.rotary_emb.inverse_cos_sin_cache,
                 )
-            swa_written = decode_query_rope
+            swa_written = swa_written_with_q_norm
             if (
-                not decode_query_rope
+                not swa_written
                 and not fused_decode
                 and q.is_cuda
                 and mode.is_decode()

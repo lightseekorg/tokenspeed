@@ -67,9 +67,11 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     dspark_rows,
     dspark_workspace,
     global_rope_scatter,
+    has_rmsnorm_quantize_fp8_group32_swa_scatter,
     index_key_norm_rope,
     index_key_norm_rope_scatter,
     index_query_rope_quant,
+    rmsnorm_quantize_fp8_group32_swa_scatter,
     rope_pad_query,
     rope_quantize_fp8_grouped,
     swa_rope_scatter,
@@ -442,6 +444,42 @@ def _case_dsv41_swa_rope_scatter():
             values, positions, cache, field, slots, "swa", out, norm_weight, 1e-6
         )
         return (out, field[1].contiguous())
+
+    return real, run
+
+
+def _case_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter():
+    torch.manual_seed(115)
+    tokens = 64
+    real = torch.randn(tokens, 1280 + 512, dtype=torch.bfloat16, device=DEVICE)
+    if not has_rmsnorm_quantize_fp8_group32_swa_scatter(real[:, :1280]):
+        pytest.skip("fused q-norm + SWA scatter kernel is not registered here")
+    q_weight = torch.randn(1280, dtype=torch.bfloat16, device=DEVICE)
+    swa_weight = torch.randn(512, dtype=torch.bfloat16, device=DEVICE)
+    positions = torch.arange(tokens, device=DEVICE)
+    slots = torch.arange(64, 128, dtype=torch.int32, device=DEVICE)
+    cache = _dsv41_cos_sin_cache()
+
+    def run(qkv):
+        qr, swa = qkv.split((1280, 512), dim=-1)
+        field = torch.empty(2, 64, 528, dtype=torch.uint8, device=DEVICE)
+        norm, codes, scales = rmsnorm_quantize_fp8_group32_swa_scatter(
+            qr,
+            q_weight,
+            1e-6,
+            "packed",
+            True,
+            swa,
+            positions,
+            cache,
+            field,
+            slots,
+            "swa",
+            swa_weight,
+            1e-6,
+            None,
+        )
+        return (norm, codes, scales.contiguous(), field[1].contiguous())
 
     return real, run
 
@@ -1531,6 +1569,9 @@ _CASES = {
     "dsv41_index_query_rope_quant": _case_dsv41_index_query_rope_quant,
     "dsv41_global_rope_scatter": _case_dsv41_global_rope_scatter,
     "dsv41_swa_rope_scatter": _case_dsv41_swa_rope_scatter,
+    "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter": (
+        _case_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter
+    ),
     "dsv41_compressor_pool": _case_dsv41_compressor_pool,
     "dsv41_dspark_rows": _case_dsv41_dspark_rows,
     "dsv41_dspark_workspace": _case_dsv41_dspark_workspace,
