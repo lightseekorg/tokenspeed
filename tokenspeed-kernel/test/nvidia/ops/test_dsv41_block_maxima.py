@@ -494,7 +494,8 @@ def test_native_block_scores_width_changes_do_not_recompile():
 
     run_bf16_aligned(1024)
     with assert_no_triton_compile(_reduce_blocks):
-        for width in (2048, 32768, 65536):
+        # Cross the first grid stride with two more eight-token blocks.
+        for width in (2048, 32768, 65536, 65536 + 16):
             run_bf16_aligned(width)
 
 

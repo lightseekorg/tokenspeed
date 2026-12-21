@@ -5161,7 +5161,8 @@ def prepare_native_block_scores(logits, lengths, block_size, alignment):
     pinning are exact in BF16, avoiding FP32 widening and letting native
     selection run its BF16 Top-K). Rows have ``alignment``-element padding.
     Only live blocks and their final aligned segment are initialized; native
-    consumers must honor the ends.
+    consumers must honor the ends. Using 32 programs per row shortens the
+    longest per-program loops when a batch mixes short and long contexts.
     """
     width = logits.shape[1]
     logical_width = (width + block_size - 1) // block_size
@@ -5182,7 +5183,7 @@ def prepare_native_block_scores(logits, lengths, block_size, alignment):
         contiguous_pow2, aligned_16b, vec_align = _reduce_blocks_vec_params(
             logits, scores, block_size, group, tile_blocks
         )
-        kernel_launcher(_reduce_blocks, (logits.shape[0], 16))(
+        kernel_launcher(_reduce_blocks, (logits.shape[0], 32))(
             logits,
             lengths,
             scores,
