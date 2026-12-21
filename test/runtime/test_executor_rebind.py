@@ -44,11 +44,10 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
 
 
 def _pool(tag, *, attn_kind="full_history"):
+    group = SimpleNamespace(attn_kind=attn_kind, group_id=f"{tag} group", page_size=16)
     return SimpleNamespace(
         arena=SimpleNamespace(
-            runtime_contract=SimpleNamespace(
-                tag=tag, group_specs=(SimpleNamespace(attn_kind=attn_kind),)
-            ),
+            runtime_contract=SimpleNamespace(tag=tag, group_specs=(group,)),
             cache_group_specs=(f"{tag} spec",),
             cache_group_page_counts={f"{tag} group": 3},
         )
@@ -60,6 +59,8 @@ class _Holder:
 
     cache_consumer_attn_kinds = ("full_history", "sliding_window")
     decode_step_runner_type = BaseDrafter.decode_step_runner_type
+    # As a drafter: whether it reads the host context estimate.
+    reads_mean_context_len = False
 
     def __init__(self, name, log, pool=None):
         self.name, self.log, self.token_to_kv_pool = name, log, pool
@@ -95,7 +96,7 @@ def _executor(monkeypatch, log, *, with_draft: bool):
     executor.attn_backend = _Holder("target", log)
     executor.token_to_kv_pool = _pool("probe")
     executor._cache_runtime_contract = "probe contract"
-    executor.input_buffers = "input buffers"
+    executor.input_buffers = SimpleNamespace(context_group=("probe group", 16))
     executor.sampling_backend = "sampling"
     executor.runtime_states = "runtime states"
     executor.grammar_runtime = None
@@ -166,6 +167,8 @@ def test_a_rebind_republishes_every_holder_onto_the_new_pools(monkeypatch, with_
     assert executor.forward_step.token_to_kv_pool is target
     assert executor.forward_step.draft_token_to_kv_pool is draft
     assert executor.prefill_graph.token_to_kv_pool is target
+    # No drafter here reads the context estimate: no forward scans for it.
+    assert executor.input_buffers.context_group is None
 
     # No holder of a pool is left on the replaced arena.
     for name, value in vars(executor).items():
@@ -175,6 +178,35 @@ def test_a_rebind_republishes_every_holder_onto_the_new_pools(monkeypatch, with_
         ):
             if getattr(held, "arena", None) is not None:
                 assert held is target or held is draft, name
+
+
+@pytest.mark.parametrize("reads", [True, False])
+def test_a_rebind_estimates_the_context_on_the_new_pool_for_a_drafter_reading_it(
+    monkeypatch, reads
+):
+    executor = _executor(monkeypatch, [], with_draft=True)
+    executor.drafter.reads_mean_context_len = reads
+
+    executor.set_cache_pool(_pool("real"), _pool("real draft"))
+
+    expected = ("real group", 16) if reads else None
+    assert executor.input_buffers.context_group == expected
+
+
+def test_the_context_estimate_reads_the_first_token_group_for_a_reader_alone():
+    state, window, full = (
+        SimpleNamespace(attn_kind=kind, group_id=kind, page_size=size)
+        for kind, size in (("state", 1), ("sliding_window", 64), ("full_history", 16))
+    )
+    contract = SimpleNamespace(group_specs=(state, window, full))
+    reader = SimpleNamespace(reads_mean_context_len=True)
+
+    assert module._context_group(contract, reader) == ("sliding_window", 64)
+    assert module._context_group(contract, _Holder("drafter", [])) is None
+    assert module._context_group(contract, None) is None
+    # State groups alone: their cost does not grow with the context.
+    states = SimpleNamespace(group_specs=(state,))
+    assert module._context_group(states, reader) is None
 
 
 def test_a_rebind_to_an_unconsumable_pool_fails_where_it_happens(monkeypatch):

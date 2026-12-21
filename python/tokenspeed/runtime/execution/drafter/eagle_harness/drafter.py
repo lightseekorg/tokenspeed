@@ -679,6 +679,13 @@ class EagleHarness(Eagle4):
         writes what its commit would."""
         return self._w0_from > 0
 
+    @property
+    @override
+    def reads_mean_context_len(self) -> bool:
+        """W=0 rounds read the table's entry for the batch's mean context
+        length (``_skip_round``); nothing else reads the host estimate."""
+        return self._w0_from > 0
+
     def _allocate(
         self, max_bs: int, topk: int, depth: int, nodes: int, verify: int
     ) -> None:

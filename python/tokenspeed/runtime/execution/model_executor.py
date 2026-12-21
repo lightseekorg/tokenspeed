@@ -83,6 +83,7 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
 )
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.base import (
+    BaseDrafter,
     DrafterExtendCapture,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
@@ -229,11 +230,17 @@ def target_forward_positions(
     return input_buffers.positions_buf[rows]
 
 
-def _context_group(contract: CacheRuntimeContract) -> tuple[str, int] | None:
+def _context_group(
+    contract: CacheRuntimeContract, drafter: BaseDrafter | None
+) -> tuple[str, int] | None:
     """The cache group whose block table spans estimate a batch's context
     (``InputBuffers.context_group``): the first with a token span (its pages
     are absolute, even a sliding window's), and its tokens per page. None:
-    state groups alone, whose cost does not grow with the context."""
+    no drafter reads the estimate (``reads_mean_context_len``), so no
+    forward scans the block tables for it, or state groups alone, whose cost
+    does not grow with the context."""
+    if drafter is None or not drafter.reads_mean_context_len:
+        return None
     for spec in contract.group_specs:
         if spec.attn_kind != "state":
             return spec.group_id, spec.page_size
@@ -796,7 +803,6 @@ class ModelExecutor:
                 state_write_padding_pool_index=config.max_req_pool_size,
                 device=self.device,
                 reads_state_checkpoints=config.state_checkpoint_in_forward,
-                context_group=_context_group(self._cache_runtime_contract),
             )
             # Group-keyed zeroing requests carry scheduler (virtual) block IDs; this
             # rank's position in the KVP group selects the pages it owns.
@@ -1092,6 +1098,9 @@ class ModelExecutor:
         self.drafter.bind_tree(self.tree_spec)
         if self.drafter.root_verify_decodes:
             self.attn_backend.set_root_verify_decode(True)
+        self.input_buffers.context_group = _context_group(
+            self._cache_runtime_contract, self.drafter
+        )
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
@@ -1202,7 +1211,9 @@ class ModelExecutor:
                 attn_backend=self.attn_backend, kv_pool=token_to_kv_pool
             )
         self._cache_runtime_contract = token_to_kv_pool.arena.runtime_contract
-        self.input_buffers.context_group = _context_group(self._cache_runtime_contract)
+        self.input_buffers.context_group = _context_group(
+            self._cache_runtime_contract, self.drafter
+        )
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         if self.drafter is not None:
             self.drafter.set_cache_pool(draft_token_to_kv_pool)
