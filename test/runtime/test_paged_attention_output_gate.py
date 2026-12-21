@@ -34,6 +34,8 @@ from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     active_forward,
+    current_valid_rows,
+    slice_to_real_tokens,
     weak_ref_tensor,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -99,10 +101,19 @@ def test_attend_gates_once_where_the_backend_cannot(mode, gates):
 
 
 class _QueryBackend:
-    """An extend backend whose attention output is its query rows."""
+    """An extend backend whose attention output is its query rows.
+
+    Like the paged MHA backend, it runs on the real tokens only: a padded
+    prefill-graph replay hands it the whole bucket of query rows, and it
+    returns just the leading real ones.
+    """
 
     def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx):
-        return q.reshape(q.shape[0], -1)
+        rows = current_valid_rows()
+        (out,) = slice_to_real_tokens(
+            q.shape[0] if rows is None else rows, q.reshape(q.shape[0], -1)
+        )
+        return out
 
 
 def _pool_mib() -> float:
@@ -187,15 +198,6 @@ def test_captured_extend_gates_without_pinning_the_gate():
             torch.testing.assert_close(outputs[:rows], reference(inputs[:rows]))
 
 
-class _RealRowsBackend:
-    """An extend backend that, like the paged MHA backend, runs its kernel on the
-    real tokens only: a padded prefill-graph replay hands attention the whole
-    bucket of query rows, and the output covers just the leading ``ctx.real_rows``."""
-
-    def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx):
-        return q.reshape(q.shape[0], -1)[: ctx.real_rows]
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_padded_replay_gates_only_the_real_rows():
     """A padded replay gates the rows the backend returned.
@@ -221,10 +223,9 @@ def test_padded_replay_gates_only_the_real_rows():
     layer = PagedAttention(heads, head_dim, 0.125, 1, 0, rotary_emb=None, qk_norm=None)
     ctx = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
-        attn_backend=_RealRowsBackend(),
+        attn_backend=_QueryBackend(),
         token_to_kv_pool=None,
         bs=1,
-        real_rows=bucket,
     )
 
     def forward(rows):
@@ -255,6 +256,5 @@ def test_padded_replay_gates_only_the_real_rows():
             forward(bucket)
         torch.cuda.synchronize()
         inputs.normal_(generator=generator)
-        ctx.real_rows = real
         capture.replay(valid_rows=real)
         torch.testing.assert_close(outputs[:real], reference(inputs[:real]))
