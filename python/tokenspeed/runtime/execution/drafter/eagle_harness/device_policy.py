@@ -358,16 +358,22 @@ def _chain_terms(
     """A chain's stop test at an even depth without the work deltas: gain
     denominator, step cost, threshold, and when a verify cost cliff makes it
     look two depths ahead, that gain denominator and cost (0.0 else); refuses
-    terms EAGLE-4's stop test divides by zero on or turns into a complex
-    threshold."""
+    a model cost ratio not finite and positive, as EAGLE-4 does for chains
+    (its tree bounds do not apply), and terms EAGLE-4's stop test divides by
+    zero on or turns into a complex threshold."""
     verify_ratio = cost.intervals[interval][0].ratio
     model_cost_ratio = cost.model_ratio[interval]
+    if not (math.isfinite(model_cost_ratio) and model_cost_ratio > 0):
+        raise ValueError(
+            f"{where}: model cost ratio {model_cost_ratio} not finite and "
+            "positive (no draft cost, or a broken measurement)"
+        )
     cost_llm = verify_ratio[1:]
     terms = [0.0] * _CHAIN_F64
     zero_division = ValueError(
         f"{where}: the chain stop test at depth {depth} divides by zero"
     )
-    if verify_ratio[0] == 0 or model_cost_ratio == 0:
+    if verify_ratio[0] == 0:
         raise zero_division
     threshold, depth_loss, cost_power = _CHAIN_COEFS[
         _chain_tier(small_batch, verify_ratio)
