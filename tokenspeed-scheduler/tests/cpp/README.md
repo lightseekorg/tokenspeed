@@ -302,9 +302,16 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   `HostCache::CacheHostBlock`, for Host L2 summaries and writes. On multi-group
   packed aged caches, it counts instructions in
   `AgedCacheWorkload::RunAdmitStep` while checking `CacheCoordinator::Admit`.
-  Each case runs twice with different sample counts and takes the difference
-  to cancel setup. The counts are exact, so a change of more than 2% fails the
-  job.
+  It further covers GDS eviction planning (`PlanGdsEviction` on single-chain
+  recovery, `RunGdsIntervalsStep` / `PlanTieredDeviceEviction` on 12-group
+  tiered write-back and write-through caches, and `RunHybridPolicyStep` /
+  `PlanGdsEviction` on hybrid caches with partial Host mirroring), compact
+  `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
+  allocation and release (`RunBlockPoolAcquireStep` and
+  `RunBlockPoolReleaseStep`), and sparse `GroupAllocator` steady-state appends
+  (`RunGroupAllocatorStep`). Each case runs twice with different sample counts
+  and takes the difference to cancel setup. The counts are exact, so a change
+  of more than 2% fails the job.
 
   As part of the `instructions` suite, scaling checks also fail the job when
   the candidate regresses and the base does not, including on a new
@@ -315,7 +322,13 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   mutations must not regress to scanning the Host index. Queued prompts must
   not trigger `Admit` or superlinear planning when request slots are full.
   Multi-group packed eviction in an aged cache must stay bounded as parent
-  count grows 4x.
+  count grows 4x. Single-chain GDS eviction planning must scale at most
+  linearly with chain depth, while 12-group tiered GDS planning (write-back
+  and write-through) and hybrid GDS admission planning with partial Host
+  mirroring must stay bounded across 4x more checkpoints. `ForwardBatch`
+  construction and steady-state sparse `GroupAllocator` appends must not scale
+  with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
+  must stay logarithmic across 4x more parents.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
