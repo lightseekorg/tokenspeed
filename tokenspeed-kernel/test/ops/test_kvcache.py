@@ -548,10 +548,12 @@ def test_zero_page_groups_vectorized_aligned_and_unaligned_paths(
 
 
 def test_zero_page_groups_large_offset(device: str) -> None:
-    """Verify 64-bit byte offsets above 2**31 on aligned and unaligned paths."""
-    if torch.cuda.mem_get_info()[0] < 3 * 1024**3:
-        pytest.skip("large-offset test requires 3 GiB free")
-    base = 2**31 + 64
+    """Verify 64-bit offsets past 2**31 int32 words (8 GiB) on both paths."""
+    if torch.cuda.mem_get_info()[0] < 9 * 1024**3:
+        pytest.skip("large-offset test requires 9 GiB free")
+    # Exceed 2**31 in int32-word units (> 2**33 bytes) so both the vectorized
+    # int32 word offset and the unaligned byte offset require 64-bit math.
+    base = 2**33 + 64
     stride = 16_384
     aligned_size = 4608
     unaligned_offset = base + 8192 + 3
