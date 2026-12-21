@@ -8898,6 +8898,7 @@ def test_mha_plan_keeps_b300_prefill_prewrite(b300_platform):
     "arch_version,mixed_decode",
     [
         (ArchVersion(9, 5), False),
+        (ArchVersion(11, 0), True),
         (ArchVersion(12, 0), True),
         (ArchVersion(12, 5), False),
     ],

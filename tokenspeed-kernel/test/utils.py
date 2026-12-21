@@ -82,6 +82,11 @@ def is_rdna4() -> bool:
     return platform is not None and platform.is_rdna4
 
 
+def is_rdna() -> bool:
+    platform = detected_platform()
+    return platform is not None and platform.is_rdna
+
+
 def kernel_supported(name: str) -> bool:
     """Whether the registered kernel ``name`` can run on the detected device."""
     platform = detected_platform()

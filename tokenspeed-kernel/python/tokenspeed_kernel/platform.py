@@ -215,6 +215,14 @@ class PlatformInfo:
         return self.is_amd and self.arch_version == ArchVersion(12, 0)
 
     @property
+    def is_rdna(self) -> bool:
+        """RDNA3 (gfx1100) or RDNA4 (gfx1201)."""
+        return self.is_amd and self.arch_version in (
+            ArchVersion(11, 0),
+            ArchVersion(12, 0),
+        )
+
+    @property
     def is_ampere_plus(self) -> bool:
         return self.is_nvidia and self.arch_version >= ArchVersion(8, 0)
 

@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_rdna4
+from utils import assert_no_triton_compile, is_rdna
 
-if not is_rdna4():
-    pytest.skip("AMD RDNA4 is required", allow_module_level=True)
+if not is_rdna():
+    pytest.skip("AMD RDNA3 or RDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx120x.gemm.bf16_decode import (  # noqa: E402

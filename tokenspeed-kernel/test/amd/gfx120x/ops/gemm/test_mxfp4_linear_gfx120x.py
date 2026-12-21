@@ -22,24 +22,21 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_rdna4
+from utils import assert_no_triton_compile, is_rdna
 
-if not is_rdna4():
-    pytest.skip("AMD RDNA4 is required", allow_module_level=True)
+if not is_rdna():
+    pytest.skip("AMD RDNA3 or RDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel.numerics.torch.quantization import (  # noqa: E402
     dequantize_mxfp4,
 )
+from tokenspeed_kernel.ops.activation.triton import silu_and_mul  # noqa: E402
 from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     mxfp4_linear,
     mxfp4_swiglu_linear,
     prepare_mxfp4_linear,
 )
 from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4  # noqa: E402
-from tokenspeed_kernel.ops.gemm.triton import (  # noqa: E402
-    triton_mxfp4_linear,
-    triton_mxfp4_swiglu_linear,
-)
 from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (  # noqa: E402
     gluon_mm_mxfp4_decode_gfx120x,
@@ -52,17 +49,18 @@ from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (  # noqa: E402
 
 @pytest.mark.parametrize("m", [1, 2, 3])
 @pytest.mark.parametrize("n,k", [(5120, 6144), (16480, 5120), (5120, 17408)])
-def test_mxfp4_decode_matches_tiled_gemm(m: int, n: int, k: int) -> None:
+def test_mxfp4_decode_matches_reference(m: int, n: int, k: int) -> None:
     torch.manual_seed(m + n + k)
     x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 3
     weight = torch.randint(0, 256, (n, k // 2), device="cuda", dtype=torch.uint8)
     scale = torch.randint(118, 124, (n, k // 32), device="cuda", dtype=torch.uint8)
     out = mxfp4_decode(x, weight, scale)
-    # The tiled kernel quantizes with mxfp4_quantize; four rows take it.
+    # The decode GEMM quantizes the rows as mxfp4_quantize does. Compare with the
+    # exact product of those operands rather than with the tiled kernel: its FP32
+    # summation order differs, so the two can round an exact BF16 tie apart.
     a, a_scale = mxfp4_quantize(x)
-    rows = torch.arange(4, device="cuda") % m
-    expected = triton_mm_mxfp4(a[rows], weight, a_scale[rows], scale, torch.bfloat16)
-    torch.testing.assert_close(out.float(), expected[:m].float(), atol=1e-3, rtol=2**-8)
+    expected = dequantize_mxfp4(a, a_scale) @ dequantize_mxfp4(weight, scale).T
+    torch.testing.assert_close(out.float(), expected, atol=1e-3, rtol=2**-8)
 
 
 @pytest.mark.parametrize("m", [4, 77, 512])
@@ -78,22 +76,32 @@ def test_tiled_mxfp4_gemm_matches_reference(m: int, n: int, k: int) -> None:
     torch.testing.assert_close(out.float(), expected, atol=1e-3, rtol=2**-8)
 
 
-@pytest.mark.parametrize("m", [1, 2, 3, 77])
-@pytest.mark.parametrize("swiglu", [False, True])
-def test_mxfp4_linear_matches_portable_kernel(m: int, swiglu: bool) -> None:
+def _linear_operands(m: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     torch.manual_seed(m)
     x = torch.randn((m, 5120), device="cuda", dtype=torch.bfloat16) * 3
     weight = torch.randint(0, 256, (2048, 2560), device="cuda", dtype=torch.uint8)
     scale = torch.randint(118, 124, (2048, 160), device="cuda", dtype=torch.uint8)
-    prepared = prepare_mxfp4_linear(weight, scale, swiglu=swiglu)
-    op, portable = (
-        (mxfp4_swiglu_linear, triton_mxfp4_swiglu_linear)
-        if swiglu
-        else (mxfp4_linear, triton_mxfp4_linear)
-    )
-    out = op(x, prepared)
-    expected = portable(x, weight, scale, out=None)
-    torch.testing.assert_close(out.float(), expected.float(), atol=1e-3, rtol=2**-8)
+    return x, weight, scale
+
+
+@pytest.mark.parametrize("m", [1, 2, 3, 77])
+def test_mxfp4_linear_matches_reference(m: int) -> None:
+    x, weight, scale = _linear_operands(m)
+    out = mxfp4_linear(x, prepare_mxfp4_linear(weight, scale, swiglu=False))
+    # The decode GEMM (1-3 rows) and the tiled GEMM sum in different FP32
+    # orders, so compare each with the exact product of the quantized operands.
+    a, a_scale = mxfp4_quantize(x)
+    expected = dequantize_mxfp4(a, a_scale) @ dequantize_mxfp4(weight, scale).T
+    torch.testing.assert_close(out.float(), expected, atol=1e-3, rtol=2**-8)
+
+
+@pytest.mark.parametrize("m", [1, 2, 3, 77])
+def test_mxfp4_swiglu_linear_matches_unfused(m: int) -> None:
+    x, weight, scale = _linear_operands(m)
+    out = mxfp4_swiglu_linear(x, prepare_mxfp4_linear(weight, scale, swiglu=True))
+    gate_up = mxfp4_linear(x, prepare_mxfp4_linear(weight, scale, swiglu=False))
+    expected = silu_and_mul(gate_up, torch.empty_like(out))
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 def test_mxfp4_decode_row_count_does_not_recompile() -> None:

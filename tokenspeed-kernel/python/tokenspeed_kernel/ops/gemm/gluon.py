@@ -1714,8 +1714,11 @@ if platform.is_amd:
         MAX_ROWS as _BF16_DECODE_MAX_ROWS,
     )
 
+    # The gfx120x kernels use only wave32 blocked layouts and instructions that
+    # RDNA3 also has (v_dot4_i32_iu8, v_perm_b32, v_ldexp_f32), so they serve
+    # gfx1100 as well as gfx1201.
     _GFX120X_CAPABILITY = CapabilityRequirement(
-        min_arch_version=ArchVersion(12, 0),
+        min_arch_version=ArchVersion(11, 0),
         max_arch_version=ArchVersion(12, 0),
         vendors=frozenset({"amd"}),
     )
@@ -1748,7 +1751,7 @@ if platform.is_amd:
         *,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
-        """``mxfp4(x) @ W.T``; 1-3 rows run the RDNA4 decode GEMM."""
+        """``mxfp4(x) @ W.T``; 1-3 rows run the RDNA decode GEMM."""
         return _mxfp4_linear_gfx120x(x, weight, weight_scale, out)
 
     @register_kernel(
@@ -1768,7 +1771,7 @@ if platform.is_amd:
         *,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
-        """``silu(gate) * up`` of ``mxfp4(x) @ W.T``; 1-3 rows run the RDNA4 decode GEMM."""
+        """``silu(gate) * up`` of ``mxfp4(x) @ W.T``; 1-3 rows run the RDNA decode GEMM."""
         gate_up = _mxfp4_linear_gfx120x(x, weight, weight_scale, None)
         if out is None:
             out = torch.empty(

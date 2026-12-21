@@ -173,9 +173,9 @@ def triton_mm_mxfp4(
     N = B.shape[0]
     if K % 32 != 0:
         raise ValueError("MXFP4 GEMM requires K divisible by 32")
-    rdna4 = current_platform().is_rdna4
-    block_m, block_n, block_k = (128, 128, 64) if rdna4 else (16, 32, 32)
-    if rdna4:
+    rdna = current_platform().is_rdna
+    block_m, block_n, block_k = (128, 128, 64) if rdna else (16, 32, 32)
+    if rdna:
         # Expanding the activations to BF16 once measured faster than
         # upcasting them in every tile.
         A_bf16 = torch.empty(M, K, device=A.device, dtype=torch.bfloat16)
@@ -215,7 +215,7 @@ def triton_mm_mxfp4(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        A_BF16=rdna4,
+        A_BF16=rdna,
         num_warps=4,
     )
     return C

@@ -1373,7 +1373,7 @@ count is a runtime argument.
 ### RDNA4 dense MXFP4 linear (dynamic MXFP4 activations)
 
 `gluon_mxfp4_linear_gfx120x` and `gluon_mxfp4_swiglu_linear_gfx120x` run the dense
-MXFP4 projections on gfx1201 from decode to prefill batch sizes.
+MXFP4 projections on gfx1100 and gfx1201 from decode to prefill batch sizes.
 
 #### Contract
 
@@ -1404,11 +1404,11 @@ value is a BF16 value) and runs the portable scaled-dot Triton GEMM with
 
 ### RDNA4 BF16 decode GEMM
 
-`gluon_mm_bf16_decode_gfx120x` serves `mm` for 1-4 BF16 rows on gfx1201 (the
-decode LM head) with contiguous `A [M, K]`, `B [N, K]` and `K % 256 == 0`,
-returning BF16. Each program sums 16 output columns of every row in FP32
-over 256-wide K steps, issuing the next step's weight loads before the
-current step's math, so the weight streams once near peak read bandwidth.
+`gluon_mm_bf16_decode_gfx120x` serves `mm` for 1-4 BF16 rows on gfx1100 and
+gfx1201 (the decode LM head) with contiguous `A [M, K]`, `B [N, K]` and
+`K % 256 == 0`, returning BF16. Each program sums 16 output columns of every
+row in FP32 over 256-wide K steps, issuing the next step's weight loads before
+the current step's math, so the weight streams once near peak read bandwidth.
 `M` is a runtime argument; one row and two to four rows are two binaries.
 
 ## Attention
