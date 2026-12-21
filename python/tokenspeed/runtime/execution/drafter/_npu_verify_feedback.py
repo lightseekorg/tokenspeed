@@ -24,14 +24,16 @@ import torch
 
 
 class NpuVerifyFeedback:
-    def __init__(self, online, *, max_bs, width, device):
+    def __init__(self, online, *, runner, max_bs, width, device):
         with torch.inference_mode(False), torch.no_grad():
-            self.accepted = torch.ones(max_bs, dtype=torch.int32, device=device)
-            self.ended = torch.ones(max_bs, dtype=torch.bool, device=device)
             self.width = int(width)
-            self.lengths = torch.full(
-                (max_bs,), width, dtype=torch.int64, device=device
-            )
+            saver = runner.memory_saver_adapter
+            with saver.named_region("runtime_states"):
+                self.accepted = torch.ones(max_bs, dtype=torch.int32, device=device)
+                self.ended = torch.ones(max_bs, dtype=torch.bool, device=device)
+                self.lengths = torch.full(
+                    (max_bs,), width, dtype=torch.int64, device=device
+                )
             self._lengths_full_width = True
             self.graphs = {}
             # Keep every Tensor, including optional telemetry counters. Capture
@@ -53,7 +55,20 @@ class NpuVerifyFeedback:
                         action()
                     torch.npu.synchronize(device)
                     graph = torch.npu.NPUGraph()
-                    with torch.npu.graph(graph):
+                    capture = (
+                        saver.npu_graph(
+                            graph,
+                            pool=None,
+                            stream=runner.stream,
+                            tag="acl_graph",
+                            policy=runner.config.acl_graph_memory_policy,
+                            pool_scope="verify_feedback",
+                            auto_dispatch_capture=False,
+                        )
+                        if runner.config.enable_memory_saver
+                        else torch.npu.graph(graph)
+                    )
+                    with capture:
                         action()
                     self.graphs[bs] = graph
             finally:

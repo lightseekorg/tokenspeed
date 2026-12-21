@@ -505,6 +505,10 @@ class DFlash(BaseDrafter):
             self._adaptive_verify.costs.clear()
 
     def release_round_graphs(self):
+        if self._adaptive_npu is not None:
+            provider = self._adaptive_npu.provider
+            if isinstance(provider, DefaultDFlashVerifyProvider):
+                provider.release_feedback_graphs()
         self._invalidate_verify_calibration()
         self._adaptive_layout = None
 
@@ -526,12 +530,13 @@ class DFlash(BaseDrafter):
 
     def import_slot_state(self, slot, src, stream, *, admission_id: int) -> None:
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
-        if (
-            self._adaptive_npu is not None
-            and self._adaptive_npu.provider.cache_force_mask
-        ):
-            self._adaptive_npu.provider.reset_force_mask()
-        if self._adaptive_verify is not None:
+        if self._adaptive_npu is not None:
+            if self._adaptive_npu.provider.cache_force_mask:
+                self._adaptive_npu.provider.reset_force_mask()
+            # Restores are rank-local. Keep the shared timing window until
+            # all ranks reset calibration together.
+            self._adaptive_npu.controller.feedback.invalidate()
+        elif self._adaptive_verify is not None:
             self._adaptive_verify.invalidate()
 
     def decode_verify_layout(self, *, batch_size, query_capacity):

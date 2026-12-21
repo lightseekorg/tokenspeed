@@ -47,6 +47,16 @@ unknown request and selects a common capacity with measured replay costs.
 Use `TOKENSPEED_VERIFY_PARTIAL_FEEDBACK=1` for that reservation on DP32/TP1.
 The opt-in two-node transport requires contiguous local ranks, matching
 session, addresses, port and a single Gloo interface on each node.
+A slot restore discards stale feedback on the restoring rank. All ranks retain
+the same policy timing history until a coordinated calibration reset. Replay
+publishes the live request mask even without request-token history, so padding
+neither reserves query rows nor contributes observations.
+
+Startup replay updates registered ACLGraph KV lengths after staging each
+context, just as serving does. With memory saving enabled, feedback inputs
+belong to `runtime_states` and the feedback graphs follow the `acl_graph`
+policy. Graph release drops them before recapture.
+
 The existing DSpark controller and native sampling graph remain separate.
 
 ## Host extension hooks

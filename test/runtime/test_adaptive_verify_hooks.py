@@ -819,3 +819,36 @@ def test_npu_reset_verify_step_inputs_and_eager_target_forward_gate():
     with d.target_forward_context(ctx):
         assert ctx.adaptive_verify_layout is packed_full_layout
     assert prepared_layouts[-1] == (2, packed_full_layout)
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_replay_commits_recurrent_state_once(owned):
+    from test.runtime.test_qsa_verify_lifecycle import _run, _runner
+
+    runner, events, commits = _runner(
+        use_graph=True, has_drafter=False, consumers=("recurrent",), fail_forward=False
+    )
+    layout = AdaptiveVerifyLayout(
+        query_capacity=8,
+        candidate_width=4,
+        query_start_loc=torch.tensor([0, 4, 8, 8, 8]),
+        source_rows=torch.arange(8),
+        owns_recurrent_state_commit=owned,
+    )
+    runner.drafter = SimpleNamespace(
+        select_layout_before_metadata=True,
+        overlap_decode_graph_token_layout=lambda *a, **kw: nullcontext(None),
+        prepare_decode_graph_token_layout=lambda *a, **kw: 8,
+        decode_verify_layout=lambda **kw: layout,
+        decode_graph_query_capacities=lambda bs: (8,),
+        replay_decode_graph=lambda graph, **kw: graph.replay(),
+    )
+    runner.runtime_states = SimpleNamespace(
+        stopped=torch.zeros(4), valid_cache_lengths=torch.zeros(4)
+    )
+    runner.attn_backend.prepare_recurrent_state_acceptance = (
+        lambda *a, **kw: events.append("prepare")
+    )
+    _run(runner, ForwardMode.DECODE)
+    assert commits["recurrent"] == ([] if owned else [[3, 1]])
+    assert events.count("prepare") == int(not owned)

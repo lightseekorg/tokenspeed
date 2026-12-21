@@ -39,6 +39,9 @@ from tokenspeed.runtime.execution._draft_overlap import (
     draft_overlap_ineligibility,
     resolve_draft_overlap,
 )
+from tokenspeed.runtime.execution.adaptive_verify_layout import (
+    layout_owns_recurrent_state_commit,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
@@ -934,6 +937,12 @@ class ForwardStepRunner:
         if self.runtime_states is None or not (
             self.runtime_states.has_request_token_history
         ):
+            # Ascend verification consumes the same mask even without a
+            # request-token history. Refresh it outside the captured graph.
+            if self.device == "npu" and self.config.enable_adaptive_verify:
+                self.input_buffers.prepare_active_request_mask(
+                    active_bs=active_bs, padded_bs=padded_bs
+                )
             return
         self.input_buffers.prepare_request_token_history_graph_inputs(
             active_bs=active_bs,
@@ -1352,6 +1361,11 @@ class ForwardStepRunner:
         allocation — address-stable across captures and replays.
         """
         return {gid: table[:bs] for gid, table in self._placeholder_tables.items()}
+
+    def update_npu_graph_lengths(self, graph: object, seq_lens: torch.Tensor) -> None:
+        """Publish this bucket's KV lengths for serving and timed profile replays."""
+        if getattr(self.attn_backend, "requires_npu_graph_update", True):
+            _update_npu_graph_lengths(graph, seq_lens)
 
     def decode_graph_for_profile(
         self, *, bs: int, query_tokens: int, variant: str
@@ -1856,10 +1870,8 @@ class ForwardStepRunner:
                 )
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
-            if self.device == "npu" and getattr(
-                self.attn_backend, "requires_npu_graph_update", True
-            ):
-                _update_npu_graph_lengths(graph, seq_lens)
+            if self.device == "npu":
+                self.update_npu_graph_lengths(graph, seq_lens)
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
             )
@@ -1932,10 +1944,15 @@ class ForwardStepRunner:
         else:
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
-        # A graph that recorded its own commit has already joined it. A
-        # failed replay propagates above and must never retry a state write.
-        if (captured is None or captured.state_commit is None) and (
-            ctx.forward_mode.is_decode() or ctx.forward_mode.is_mixed()
+        # Adaptive graphs can commit through their layout even without a
+        # graph state writer. Ordinary forwards still publish acceptance here.
+        if (
+            (captured is None or captured.state_commit is None)
+            and (
+                verify_layout is None
+                or not layout_owns_recurrent_state_commit(verify_layout)
+            )
+            and (ctx.forward_mode.is_decode() or ctx.forward_mode.is_mixed())
         ):
             if self.runtime_states is not None:
                 self.attn_backend.prepare_recurrent_state_acceptance(

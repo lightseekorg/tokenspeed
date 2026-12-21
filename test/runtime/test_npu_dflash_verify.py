@@ -21,9 +21,12 @@
 """Host contracts and Ascend sampling checks for adaptive DFlash verification."""
 
 import inspect
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from test.ci_system.ci_register import register_cuda_ci
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -33,15 +36,26 @@ from tokenspeed.runtime.execution.adaptive_verify_layout import (
 )
 from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
     DefaultDFlashVerifyProvider,
+    DFlashAdaptiveVerify,
     ascend_prefix_lengths,
 )
+from tokenspeed.runtime.execution.drafter.dflash_controller import (
+    AdaptiveVerifyController,
+)
 from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
+from tokenspeed.runtime.execution.drafter.verify_calibration import VerifyCostTable
+from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
 from tokenspeed.runtime.execution.drafter.verify_online import (
     prefix_lengths,
     write_prefix_layout,
 )
 from tokenspeed.runtime.execution.drafter.verify_sync import global_graph_batch
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.sampling.ascend_packed_verify import packed_acceptance
+from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -122,8 +136,6 @@ def test_layout_scatter_rows_and_accepted_verify_rows(provider, bs, capacity):
 
 
 def test_choose_24_and_reserve_unknown():
-    import numpy as np
-
     policy = VerifyBudgetPolicy(True, 1, 8, 0.02, reserve_padding_anchors=False)
     scores = np.ones((32, 4, 7), dtype=np.float32)
     common = dict(
@@ -439,8 +451,6 @@ def test_sink_positions_uses_cloned_adaptive_verify_positions_surviving_context_
     before deferred target verification runs; binding a view of positions_buf would
     silently compute RoPE with restored unpacked positions.
     """
-    from types import SimpleNamespace
-
     from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
 
@@ -520,14 +530,6 @@ def test_ascend_admission_accepts_builtin_chain_verifier():
 
 
 def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
-    from tokenspeed.runtime.execution.drafter.dflash_controller import (
-        AdaptiveVerifyController,
-    )
-    from tokenspeed.runtime.execution.drafter.verify_calibration import VerifyCostTable
-    from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
     from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
 
     states = RuntimeStates(3, 2, 2, 8, "cpu")
@@ -583,3 +585,278 @@ def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
     assert not controller.feedback.slots[1].completed
     torch.testing.assert_close(scores[0], provider.online.logits[0])
     assert controller.feedback.slots[3].completed[0] == tuple(scores[0].tolist())
+
+
+def _adaptive_drafter(provider):
+    from test.runtime.test_dflash2 import cpu_dflash
+
+    controller = AdaptiveVerifyController(
+        policy=VerifyBudgetPolicy(True, 1, 8, 0.02, reserve_padding_anchors=False),
+        feedback=VerifyFeedback(draft_width=7),
+        costs=VerifyCostTable(),
+        provider=provider,
+    )
+    drafter = cpu_dflash()
+    drafter._adaptive_npu = DFlashAdaptiveVerify(
+        controller=controller, provider=provider
+    )
+    drafter._adaptive_verify = controller
+    return drafter
+
+
+def test_slot_restore_preserves_shared_policy_cost(provider):
+    from tokenspeed.runtime.execution.drafter.dflash_controller import VerifyBudgetBatch
+    from tokenspeed.runtime.execution.drafter.verify_calibration import (
+        VerifyCalibration,
+    )
+
+    drafter = _adaptive_drafter(provider)
+    restored = drafter._adaptive_verify
+    peer = _adaptive_drafter(provider)._adaptive_verify
+    packets = VerifyBudgetBatch(
+        sizes=np.array([4, 4]),
+        bounds=np.array([[64, 64], [64, 64]]),
+        scores=np.zeros((2, 4, 7)),
+        costs=np.array([4.0, 1.0]),
+        ready=True,
+    )
+
+    def choose(controller):
+        return controller.select(
+            packets,
+            graph_bs=4,
+            rank_sizes=(4, 4),
+            reward_indices=(0, 1),
+            replay_variant="default",
+        ).query_capacity
+
+    for controller in (restored, peer):
+        controller.costs.install(
+            "default",
+            (VerifyCalibration(4, 1, 128, 8, 10.0, ((16, 7.0),), 8),),
+            policy_ms=0.1,
+        )
+        assert [choose(controller) for _ in range(3)] == [16, 16, 32]
+    restored.prepare_requests(["request"], [0], num_extends=0)
+    stale = restored.feedback.snapshot()
+    drafter.import_slot_state(
+        0, torch.empty(0, dtype=torch.uint8), None, admission_id=1
+    )
+    restored.prepare_requests(["request"], [0], num_extends=0)
+    restored.feedback.publish(stale, [[0.0] * 7], context_lengths=[64])
+    assert not restored.feedback.slots[0].completed
+    assert choose(restored) == choose(peer) == 32
+    drafter.release_round_graphs()
+    assert not restored.policy_samples
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("live", [0, 2, 4])
+def test_adaptive_replay_without_history_masks_padding(provider, live, overlap):
+    from test.runtime.test_qsa_verify_lifecycle import _run, _runner
+
+    runner, _, _ = _runner(
+        use_graph=True, has_drafter=False, consumers=(), fail_forward=False
+    )
+    del runner._prepare_request_token_history_graph_inputs
+    del runner._prepare_decode_metadata
+    runner.draft_attn_backend = None
+    runner._placeholder_tables = {}
+    runner.device = "npu"
+    runner.max_tokens_per_req = runner.config.spec_num_tokens = 8
+    runner.config.enable_adaptive_verify = True
+    runner.config.spec_algo = "DFLASH"
+    runner.input_buffers = ib = InputBuffers(4, 32, 8, "cpu")
+    runner.runtime_states = states = RuntimeStates(8, 2, 2, 8, "cpu")
+    states.init_draft_probs(spec_num_tokens=8, reject_threshold=2.0)
+    states.draft_probs.fill_(0.5)
+    ib.active_request_mask_buf.fill_(live != 4)
+    pools = SpeculativeSamplingPools(
+        torch.ones(9), torch.full((9,), 2), torch.ones(9), torch.zeros(9)
+    )
+    provider.force_full_width = torch.tensor([True, True, False, False])
+    layout = provider.allocate(graph_bs=4, query_capacity=16)
+    runner.drafter = SimpleNamespace(
+        select_layout_before_metadata=True,
+        overlap_decode_graph_token_layout=lambda *a, **kw: nullcontext(
+            (lambda: 16) if overlap else None
+        ),
+        prepare_decode_graph_token_layout=lambda *a, **kw: 16,
+        decode_verify_layout=lambda **kw: layout,
+        decode_graph_query_capacities=lambda bs: (16,),
+        replay_decode_graph=lambda graph, **kw: graph.replay(),
+    )
+    runner.attn_backend = SimpleNamespace(
+        requires_npu_graph_update=False,
+        refresh_decode_metadata=lambda *a, **kw: None,
+        prepare_recurrent_state_acceptance=lambda *a, **kw: None,
+        commit_state_after_acceptance=lambda *a, **kw: None,
+    )
+    graph = next(iter(runner.graphs.values())).graph
+    graph.replay = lambda: provider.prepare_step(states, ib, pools, bs=4, layout=layout)
+    _run(runner, ForwardMode.DECODE, bs=live)
+    assert provider.online.has_q[:4].tolist() == [i < live for i in range(4)]
+    lengths = layout.query_start_loc.diff()
+    assert not lengths[live:].any()
+    if live == 2:
+        assert lengths.tolist() == [8, 8, 0, 0]
+
+
+@pytest.mark.parametrize("updates,callbacks", [(True, [1]), (False, [1]), (True, [])])
+def test_profile_replays_current_npu_lengths(provider, monkeypatch, updates, callbacks):
+    from tokenspeed.runtime.execution.drafter import verify_startup
+
+    drafter = _adaptive_drafter(provider)
+    runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.device = "npu"
+    runner.disable = False
+    runner.vocab_size = 2
+    runner.overlap_schedule_depth = 1
+    runner.capturable_grammar = None
+    runner.input_buffers = InputBuffers(4, 32, 4, "cpu")
+    states = RuntimeStates(4, 2, 2, 8, "cpu")
+    states.init_draft_probs(spec_num_tokens=8, reject_threshold=2.0)
+    runner.token_to_kv_pool = SimpleNamespace(
+        arena=SimpleNamespace(
+            cache_group_specs=(),
+            cache_group_page_counts={},
+            runtime_contract=SimpleNamespace(virtual_packing={}),
+            zero_blocks=lambda blocks: None,
+        )
+    )
+    runner.attn_backend = SimpleNamespace(
+        requires_npu_graph_update=updates,
+        adjust_profile_context=lambda context, **kw: context,
+        prepare_profile_blocks=lambda *a, **kw: None,
+    )
+    pools = SpeculativeSamplingPools(
+        torch.ones(5), torch.ones(5, dtype=torch.int32), torch.ones(5), torch.zeros(5)
+    )
+    runner.sampling_backend = SimpleNamespace(
+        speculative_sampling_pools=lambda: pools,
+        packed_profile_sampling_parameters=lambda variant: (2, 1.0),
+    )
+    lengths = []
+
+    def replay_graph():
+        assert lengths == ([[56, 56]] if updates and callbacks else [])
+
+    graph = SimpleNamespace(
+        auto_dispatch_capture=True,
+        graph_dispatch_mode=SimpleNamespace(graph_dispatch_records=callbacks),
+        update=lambda cpu_update_input: lengths.append(
+            cpu_update_input[0]["actual_seq_lengths_kv"]
+        ),
+        replay=replay_graph,
+    )
+    runner.graphs = {("default", 2): graph}
+    runner.decode_graph_for_profile = lambda **kw: graph
+    runner.decode_profile_metadata = lambda **kw: nullcontext(
+        lambda capacity: lengths.clear()
+    )
+    executor = SimpleNamespace(
+        forward_step=runner,
+        runtime_states=states,
+        config=SimpleNamespace(context_len=64),
+        slot_state_exporters=lambda: (),
+        nan_guard=SimpleNamespace(flags_cpu=None, reset=lambda bs: None),
+    )
+
+    def measure(replay, prepare, *, samples, **kw):
+        prepare()
+        replay()
+        return (1.0,) * samples
+
+    monkeypatch.setattr(verify_startup, "plan_profile_cache", lambda *a, **kw: ())
+    monkeypatch.setattr(verify_startup, "measure_startup_graph", measure)
+    provider._profile_variant(drafter, executor, "default")
+    assert drafter._adaptive_verify.costs.profiles("default")
+    assert not runner.input_buffers.active_request_mask_buf.any()
+
+
+def test_release_round_graphs_drops_feedback_graph(provider):
+    drafter = _adaptive_drafter(provider)
+    provider._feedback_graph = object()
+    drafter.release_round_graphs()
+    assert provider._feedback_graph is None
+
+
+@pytest.mark.parametrize("policy", [None, "discard", "cpu_backup"])
+def test_feedback_recapture_uses_runtime_and_graph_regions(
+    provider, monkeypatch, policy
+):
+
+    drafter = _adaptive_drafter(provider)
+    runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.device = "npu"
+    runner.stream = object()
+    runner.disable = runner.dp_local_graph = False
+    runner.dp_size = 1
+    runner.capture_bs = (1, 2, 4, 8)
+    runner.config = SimpleNamespace(
+        enable_memory_saver=policy is not None, acl_graph_memory_policy=policy
+    )
+    runner.sampling_backend = SimpleNamespace(packed_profile_variants=lambda width: ())
+    allocations = []
+    captured = []
+    region = None
+
+    @contextmanager
+    def named_region(name):
+        nonlocal region
+        region = name
+        try:
+            yield
+        finally:
+            region = None
+
+    def capture(graph, **kwargs):
+        assert region is None
+        captured.append((graph, kwargs))
+        return nullcontext()
+
+    runner.memory_saver_adapter = SimpleNamespace(
+        named_region=named_region, npu_graph=capture
+    )
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            graph=capture,
+            NPUGraph=object,
+            synchronize=lambda device: None,
+        ),
+        raising=False,
+    )
+    monkeypatch.setenv("TOKENSPEED_VERIFY_FEEDBACK_GRAPH", "1")
+    for name in ("ones", "full"):
+        factory = getattr(torch, name)
+
+        def allocate(*args, factory=factory, **kwargs):
+            result = factory(*args, **kwargs)
+            if region:
+                allocations.append((region, result.data_ptr()))
+            return result
+
+        monkeypatch.setattr(torch, name, allocate)
+    executor = SimpleNamespace(forward_step=runner)
+    for _ in range(2):
+        captured.clear()
+        allocations.clear()
+        drafter.profile_startup(executor)
+        graph = provider._feedback_graph
+        assert graph is not None
+        for tensor in (graph.accepted, graph.ended, graph.lengths):
+            assert ("runtime_states", tensor.data_ptr()) in allocations
+        assert captured
+        assert [g for g, _ in captured] == list(graph.graphs.values())
+        assert provider.online.steps_since_refit.item() == 0
+        for _, options in captured:
+            if policy is not None:
+                assert options["tag"] == "acl_graph"
+                assert options["policy"] == policy
+                assert options["stream"] is runner.stream
+            else:
+                assert "tag" not in options
+        drafter.release_round_graphs()
+        assert provider._feedback_graph is None

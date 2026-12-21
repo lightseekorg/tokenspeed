@@ -477,11 +477,8 @@ class DefaultDFlashVerifyProvider:
         maxima, selected, excluded, valid = proposal_statistics(
             states, slots, tokens, width=self.width
         )
-        eligible = (
-            ~greedy
-            & buffers.active_request_mask_buf[:bs]
-            & ~buffers.force_single_token_verify_buf[:bs]
-        )
+        active = buffers.active_request_mask_buf[:bs]
+        eligible = ~greedy & active & ~buffers.force_single_token_verify_buf[:bs]
         can_observe = eligible[:, None] & valid.int().cumprod(1).bool()
         feature, surprise = proposal_features(maxima, selected, excluded, can_observe)
         # Replicated TP observations and features must fit the same model.
@@ -492,7 +489,7 @@ class DefaultDFlashVerifyProvider:
         if layout is not None:
             qlens = ascend_prefix_lengths(
                 pred,
-                buffers.active_request_mask_buf[:bs],
+                active,
                 layout.query_capacity,
                 force_full_width=(
                     None
@@ -898,6 +895,10 @@ class DefaultDFlashVerifyProvider:
         )
         self.feedback_cursor = (self.feedback_cursor + 1) % len(self.feedback_ring)
 
+    def release_feedback_graphs(self) -> None:
+        """Drop captured online updates and the inputs whose addresses they retain."""
+        self._feedback_graph = None
+
     @torch.inference_mode()
     def profile_startup(self, drafter, executor):
         """Measure captured decode tiers against disjoint synthetic cache pages."""
@@ -916,7 +917,7 @@ class DefaultDFlashVerifyProvider:
 
         configure_early_native(self, drafter._adaptive_npu.controller, runner)
         if (
-            torch.device(self.device).type == "npu"
+            runner.device == "npu"
             and os.environ.get("TOKENSPEED_VERIFY_FEEDBACK_GRAPH") == "1"
         ):
             from tokenspeed.runtime.execution.drafter._npu_verify_feedback import (
@@ -925,6 +926,7 @@ class DefaultDFlashVerifyProvider:
 
             self._feedback_graph = NpuVerifyFeedback(
                 self.online,
+                runner=runner,
                 max_bs=self.online.has_q.numel(),
                 width=self.width,
                 device=self.device,
@@ -1032,6 +1034,7 @@ class DefaultDFlashVerifyProvider:
                     ib.state_write_req_pool_indices_buf[:bs],
                     ib.invalid_drafts_buf[:bs],
                     ib.force_single_token_verify_buf[:bs],
+                    ib.active_request_mask_buf[:bs],
                     ib.seq_lens_buf[:bs],
                     ib.input_start_offsets_buf[: bs + 1],
                 ]
@@ -1135,7 +1138,7 @@ class DefaultDFlashVerifyProvider:
                                     torch.iinfo(torch.int32).max
                                 )
 
-                            def replay():
+                            def replay(bs=bs, capacity=capacity, graph=graph):
                                 # Measure layout publication and the actual replay, not an aliased page-0 graph.
                                 drafter._adaptive_layout = (
                                     None
@@ -1146,6 +1149,10 @@ class DefaultDFlashVerifyProvider:
                                     )
                                 )
                                 prepare_metadata(capacity)
+                                if runner.device == "npu":
+                                    runner.update_npu_graph_lengths(
+                                        graph, ib.seq_lens_buf[:bs]
+                                    )
                                 graph.replay()
 
                             measurements[capacity], valid = measure_dflash_profile(
