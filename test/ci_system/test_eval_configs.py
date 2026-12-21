@@ -343,7 +343,7 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         "eval-deepseek-v4.1-flash-dspark-gsm8k",
         "eval-deepseek-v4.1-flash-dspark-gsm8k-amd",
     )
-    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    model = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 
     for filename, label, name in zip(filenames, labels, names, strict=True):
         task = yaml.safe_load((EVAL_CONFIG_DIR / filename).read_text(encoding="utf-8"))

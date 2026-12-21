@@ -3,7 +3,7 @@ name: eval-deepseek-v4.1-flash-pd-1p1d-dspark-gsm8k-gb300-slurm
 type: eval
 workflow_stage: model-test
 triggers:
-  - per-commit
+  - slurm
 # The model modules this task serves; pull requests changing only other models skip it.
 model_sources:
   - python/tokenspeed/runtime/models/deepseek_v41.py
@@ -18,7 +18,7 @@ slurm:
   gpus_per_node: 4
 env:
   CI: "true"
-  MODEL: deepseek-ai/DeepSeek-V4.1-Flash-1017
+  MODEL: deepseek-ai/DeepSeek-V4.1-Flash-1214
   PD_SLURM: "1"
   WORLD_SIZE: "4"
   PREFILL_GPUS: "0,1,2,3"
@@ -49,7 +49,7 @@ eval:
   command: >-
     HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
     /tmp/evalscope-perf/bin/evalscope eval
-    --model deepseek-ai/DeepSeek-V4.1-Flash-1017
+    --model deepseek-ai/DeepSeek-V4.1-Flash-1214
     --api-url http://127.0.0.1:8000/v1
     --api-key EMPTY_TOKEN
     --datasets gsm8k
