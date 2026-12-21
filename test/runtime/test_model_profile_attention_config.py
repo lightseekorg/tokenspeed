@@ -386,15 +386,19 @@ def _support_bf16_retained_history(monkeypatch, width):
 
     # Exercise a supported retained-history kernel on hosts without one.
     if not gdn.gdn_retained_replay_supported(
-        torch.bfloat16, state_dtype=torch.bfloat16, verify_width=width
+        torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        verify_width=width,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
-        monkeypatch.setattr(
-            gdn,
-            "gdn_retained_replay_supported",
-            lambda dtype, *, state_dtype, verify_width: dtype
-            == state_dtype
-            == torch.bfloat16,
-        )
+
+        def supports_bf16(
+            dtype, *, state_dtype, verify_width, num_householder, decay_lower_bound
+        ):
+            return dtype == state_dtype == torch.bfloat16
+
+        monkeypatch.setattr(gdn, "gdn_retained_replay_supported", supports_bf16)
 
 
 @pytest.mark.parametrize(
