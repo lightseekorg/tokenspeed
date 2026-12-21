@@ -746,6 +746,38 @@ class GdnRetainedReplay:
     previous_lengths: torch.Tensor
 
 
+@dataclass(frozen=True)
+class GdnFlashInferReplay:
+    """Private slot state, prepared cursors and caller-owned verify output.
+
+    Attributes:
+        state: One layer's private FP16 recurrent state ``[slots, HV, V, K]``,
+            indexed by execution slot. Verify folds flushed history into it.
+        keys: BF16 ring of normalized keys ``[slots, H, 32, K]``.
+        updates: FP16 ring of corrections ``[slots, HV, 32, V]``.
+        gates: FP32 ring of cumulative log decays ``[slots, HV, 32]``.
+        slots: INT32 ``[B]`` execution slot of each batch row, or -1 for a
+            row that verify skips.
+        lengths: INT32 ``[B]`` accepted history entries of each row's slot.
+        bases: INT32 ``[B]`` ring index of each row's first history entry.
+        output: Contiguous BF16 ``[B, T, HV, V]`` buffer that verify writes
+            and returns. The caller owns it until its last consumer and
+            clears the rows that verify skips.
+        flush_min: History length from which verify folds a row's history
+            into ``state`` before appending its candidates.
+    """
+
+    state: torch.Tensor
+    keys: torch.Tensor
+    updates: torch.Tensor
+    gates: torch.Tensor
+    slots: torch.Tensor
+    lengths: torch.Tensor
+    bases: torch.Tensor
+    output: torch.Tensor
+    flush_min: int
+
+
 def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
     batch, tokens, heads, key_dim = q.shape
     value_heads, value_dim = v.shape[2:]
@@ -934,7 +966,7 @@ def gdn_decode_mtp(
     output_state_indices: torch.Tensor | None = None,
     output_state: torch.Tensor | None = None,
     tree_ancestors: torch.Tensor | None,
-    pending_replay: GdnPendingReplay | GdnRetainedReplay | None,
+    pending_replay: GdnPendingReplay | GdnRetainedReplay | GdnFlashInferReplay | None,
     replay_payload: torch.Tensor | None = None,
     output_norm: KdaOutputNorm | None = None,
     override: str | None = None,
@@ -1000,11 +1032,15 @@ def gdn_decode_mtp(
             is given exactly when ``gdn_tree_verify_needs_node_states(T,
             state_dtype=initial_state.dtype, q_dtype=q.dtype)``.
             Kernel selection requires tree support; ``None`` is a chain.
-        pending_replay: Pass None for committed-state verify. Both replay descriptors
-            require an output-only chain verify with ``replay_payload=None``.
+        pending_replay: Pass None for committed-state verify. Every replay descriptor
+            requires an output-only chain verify with ``replay_payload=None``.
             ``GdnPendingReplay`` replays accepted prefixes from payload banks.
             ``GdnRetainedReplay`` reads accepted FP32 history records and writes
             candidate records into the same arena. It requires ``output_norm=None``.
+            ``GdnFlashInferReplay`` verifies against its private FP16 slot state
+            instead of the state pool and returns its caller-owned ``output``.
+            It requires ``output_norm=None``, ``use_qk_l2norm=True`` and no
+            ``override`` or ``solution``.
         replay_payload: Optional contiguous ``[B * T, num_q_heads * head_dim +
             num_v_heads * head_v_dim + 2 * num_v_heads]`` ReplaySSM payload, in
             the inputs' dtype, that a chunked ReplaySSM tree verify fills with
@@ -1090,6 +1126,44 @@ def gdn_decode_mtp(
         and output_state_indices is None
         and output_state is None
     )
+    if isinstance(pending_replay, GdnFlashInferReplay):
+        if (
+            not output_only
+            or tree_ancestors is not None
+            or replay_payload is not None
+            or output_norm is not None
+            or not use_qk_l2norm
+            or override
+            or solution
+        ):
+            raise ValueError(
+                "FlashInfer retained replay requires the raw output-only normalized chain"
+            )
+        # The descriptor owns a kernel-specific state layout selected at allocation.
+        from tokenspeed_kernel.thirdparty.flashinfer.gdn_fp16_history import (
+            verify_fp16_history,
+        )
+
+        h = pending_replay
+        return verify_fp16_history(
+            q,
+            k,
+            v,
+            a=a,
+            b=b,
+            A_log=A_log.float(),
+            dt_bias=dt_bias.float(),
+            state=h.state,
+            keys=h.keys,
+            updates=h.updates,
+            gates=h.gates,
+            pages=h.slots,
+            lengths=h.lengths,
+            bases=h.bases,
+            output=h.output,
+            scale=head_dim**-0.5 if scale is None else scale,
+            flush_min=h.flush_min,
+        )
     traits = {
         "head_dim": head_dim,
         "value_head_dim": v.shape[-1],
