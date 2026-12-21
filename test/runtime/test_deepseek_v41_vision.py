@@ -190,6 +190,30 @@ def test_packed_matches_independent_images_and_isolation(backend, num_images):
         offset += len(types)
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="torch reports synchronizing operations only on CUDA",
+)
+@pytest.mark.parametrize("backend", ["triton_attn", "flashinfer_cudnn"])
+@torch.inference_mode()
+def test_new_image_sizes_do_not_wait_for_the_device(backend):
+    model = _model(backend).to(device="cuda", dtype=torch.bfloat16)
+    items = [_item(h, w) for h, w in [(4, 4), (3, 5)]]
+    for item in items:
+        # The embedder moves the pixels before it calls the encoder.
+        item.feature = item.feature.to("cuda")
+    expected = model.embed_media(items)  # Compiles the kernels.
+
+    vision.get_vision_cos_sin.cache_clear()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        actual = model.embed_media(items)
+    finally:
+        torch.cuda.set_sync_debug_mode(0)
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def test_cudnn_uses_singleton_batches():
     model = _model("triton_attn")
     model.vision.mm_attention_backend = "flashinfer_cudnn"

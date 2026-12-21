@@ -38,6 +38,7 @@ from tokenspeed.runtime.layers.attention.mm_encoder_attention import (
 from tokenspeed.runtime.multimodal.encoder_batching import pack_encoder_batches
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.host_sync import host_to_device
 
 
 @lru_cache(maxsize=16)
@@ -53,7 +54,10 @@ def get_vision_cos_sin(
     wpos = torch.arange(n_w).unsqueeze(0).expand(n_h, n_w)
     freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
     freqs = freqs.flatten(1)
-    return freqs.cos().unsqueeze(1).to(device), freqs.sin().unsqueeze(1).to(device)
+    return (
+        host_to_device(freqs.cos().unsqueeze(1), dtype=torch.float32, device=device),
+        host_to_device(freqs.sin().unsqueeze(1), dtype=torch.float32, device=device),
+    )
 
 
 def apply_vision_rotary(
@@ -228,7 +232,7 @@ class DeepseekV41VisionTower(nn.Module):
         ]
         cos = torch.cat([position[0] for position in positions])
         sin = torch.cat([position[1] for position in positions])
-        cu_seqlens = torch.tensor(
+        cu_seqlens = host_to_device(
             [0, *accumulate(sizes)], dtype=torch.int32, device=x.device
         )
         sequence_lengths = None
@@ -322,11 +326,15 @@ class DeepseekV41Vision(nn.Module):
         ):
             # Padding and sentinel insertion are local to each image.
             embeds = self.aligner(feature, h, w)
-            types = (
-                item.model_specific_data["types"]
-                .reshape(-1)
-                .to(device=embeds.device, dtype=torch.int64)
+            types = item.model_specific_data["types"].reshape(-1)
+            # Find the image rows on the host: a boolean mask on the device
+            # would wait for its row count.
+            image_rows = host_to_device(
+                torch.nonzero(types == 1).reshape(-1),
+                dtype=torch.int64,
+                device=embeds.device,
             )
+            types = host_to_device(types, dtype=torch.int64, device=embeds.device)
             block = torch.stack(
                 [
                     self.image_start,
@@ -335,7 +343,7 @@ class DeepseekV41Vision(nn.Module):
                     self.image_end,
                 ]
             )[types]
-            block[types == 1] = embeds
+            block[image_rows] = embeds
             outputs.append(block)
         return outputs
 
