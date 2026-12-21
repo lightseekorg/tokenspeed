@@ -61,9 +61,13 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (  
 )
 
 
-def _cost(ms_per_width: list[dict[int, float]], step: int = 1024) -> BatchCost:
+def _cost(
+    ms_per_width: list[dict[int, float]],
+    step: int = 1024,
+    root_decode: list[float] | None = None,
+) -> BatchCost:
     """Cost data with one interval per ``ms_per_width`` entry (its target
-    verify ms per width)."""
+    verify ms per width) and, if given, its one-row ``root_decode`` (us)."""
     intervals = []
     for ms in ms_per_width:
         widths = sorted(ms)
@@ -77,6 +81,7 @@ def _cost(ms_per_width: list[dict[int, float]], step: int = 1024) -> BatchCost:
         intervals=intervals,
         cache_length_step=step,
         model_ratio=[1.0] * len(intervals),
+        root_decode=root_decode,
     )
 
 
@@ -337,6 +342,27 @@ def test_build_prices_w0_at_every_batch_size_graphed_or_eager() -> None:
     # bucket W=0 from no batch size: no entry is W=0.
     accept[256] = _w0_logs(256, 10.5)
     assert build_w_table(data, accept, **kw)[0].w0_from == 0
+
+
+def test_build_prices_w0_context_from_the_one_row_root_decode() -> None:
+    # The width-1 verify (the 4-row graph's tree decode) is 1 ms dearer in
+    # the second interval; the one-row root decode a W=0 round serves, 0.2
+    # ms. Width 8 scores 3.0 per 30 ms (31 ms in interval 1).
+    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
+    accept = {bs: _w0_logs(bs, ms) for bs, ms in ((8, 9.5), (64, 8.5), (96, 9.4))}
+    kw = {"verify_num": 16, "max_context": 4096, "full_window": ()}
+    # Priced on width 1, bs96's W=0 round costs 10.4 ms in interval 1 and
+    # loses it to width 8 (10.33 ms per accepted token): buckets 2-4 draft.
+    data = {bs: _cost(costs) for bs in accept}
+    table, report = build_w_table(data, accept, **kw)
+    assert table.rows[-1] == (96, (0, 0, 8, 8, 8))
+    assert report[96][2][0] == (1.0, 10.4, round(1000 * 96 / 10.4, 1))
+    # Priced on the root decode, it costs 9.6 ms and wins every bucket.
+    data = {bs: _cost(costs, root_decode=[2000.0, 2200.0]) for bs in accept}
+    table, report = build_w_table(data, accept, **kw)
+    assert table.rows[-1] == (96, (0,) * 5)
+    assert report[96][2][0] == (1.0, 9.6, round(1000 * 96 / 9.6, 1))
+    assert report[96][0][0] == (1.0, 9.4, round(1000 * 96 / 9.4, 1))
 
 
 def test_build_leaves_full_window_rows_out_of_w0() -> None:

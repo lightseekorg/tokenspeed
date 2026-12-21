@@ -246,13 +246,14 @@ run directory that serving reads (`--speculative-data-path RUN`):
    accepted tokens per round millisecond and prints the table: the
    acceptance curves and the round times come from the logs, and
    measure_run's costs only add the verify cost differences between widths
-   and contexts (W=0 accepts the root alone in its logged round time). Each
-   context bucket is W=0 from the smallest batch size from which W=0 wins
-   it in every row whose cost data times a root verify, graphed or eager;
-   no other batch size bounds it. Batch sizes the cost
-   data records as verifying the full window cap nothing and are never W=0
-   (in cost data from before the record: those past 80, which its engine ran
-   eagerly):
+   and contexts (W=0 accepts the root alone in its logged round time; its
+   context cost is the one-row root decode that measure_run times under
+   `--attention-backend mha`). Each context bucket is W=0 from the smallest
+   batch size from which W=0 wins it in every row whose cost data times a
+   root verify, graphed or eager; no other batch size bounds it. Batch
+   sizes the cost data records as verifying the full window cap nothing
+   and are never W=0 (in cost data from before the record: those past 80,
+   which its engine ran eagerly):
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \

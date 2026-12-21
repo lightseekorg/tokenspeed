@@ -40,10 +40,12 @@ round time: ``AL(W) / t(W, L)``, where
 ``W = 0`` is a width too: the round drafts nothing and verifies each
 request's root alone, so ``AL(0) = 1``, and ``t(0, L)`` is a W=0 round's
 host time (logged at width 1 by a calibration with every round W=0) plus the
-root verify's cost difference to ``L`` (the cost data's width 1, timed on
-the batch's narrowest verify). Every logged batch size is priced so,
-whether the server runs it on a decode graph (a one-row graph for W=0) or
-eagerly past its capture sizes: the logged times are the served ones. A
+root verify's cost difference to ``L``: the one-row root decode measure_run
+times under the ``mha`` attention backend (``root_llm``), else, on cost data
+without it, the cost data's width 1 (timed on the batch's narrowest verify).
+Every logged batch size is priced so, whether the server runs it on a decode
+graph (a one-row graph for W=0) or eagerly past its capture sizes: the
+logged times are the served ones. A
 context bucket is W=0 (entry 0) from the smallest batch size from which
 W=0 wins that bucket at every logged batch size whose cost data times a
 root verify (a full-window batch, below, keeps its widths); no other batch
@@ -170,6 +172,16 @@ def _verify_ms(cost: BatchCost, interval: int) -> dict[int, float]:
     return {i + 1: v / 1000.0 for i, v in zip(target.index, target.value)}
 
 
+def _root_verify_ms(cost: BatchCost, interval: int) -> float | None:
+    """A W=0 round's root verify cost in ms at ``interval``, for its context
+    differences: the one-row root decode measure_run timed
+    (``BatchCost.root_decode``), else the cost data's width 1 (timed on the
+    batch's narrowest verify graph)."""
+    if cost.root_decode:
+        return cost.root_decode[min(interval, len(cost.root_decode) - 1)] / 1000.0
+    return _interp(_verify_ms(cost, interval), 1)
+
+
 def _interp(points: dict[int, float], w: int) -> float | None:
     """``points`` at ``w``, linear between measured widths (None outside)."""
     if w in points:
@@ -218,9 +230,10 @@ def build_w_table(
     window alone (its curve must reach ``verify_num``), and its row caps
     nothing.
     A W=0 round (logged at width 1, well measured) accepts the root alone in
-    its logged time plus ``cost(1, L) - cost(1, 0)``; each bucket is W=0 (0)
-    from the smallest batch size from which W=0 wins it in every row not in
-    ``full_window`` (whose cost data times no root verify: they keep their
+    its logged time plus ``root(L) - root(0)``, the one-row root decode's
+    cost (``BatchCost.root_decode``; ``cost(1, L) - cost(1, 0)`` on cost
+    data without it); each bucket is W=0 (0) from the smallest batch size
+    from which W=0 wins it in every row not in ``full_window`` (whose cost data times no root verify: they keep their
     widths).
 
     Returns:
@@ -303,7 +316,7 @@ def build_w_table(
                     best, best_score = w, a / ms
             if best is None:
                 break
-            v0, v1 = _interp(at, 1), _interp(base, 1)
+            v0, v1 = _root_verify_ms(cost, interval), _root_verify_ms(cost, 0)
             ms0 = w0["ms"] + v0 - v1 if w0 and None not in (v0, v1) else 0.0
             if ms0 > 0:
                 entry[0] = (1.0, round(ms0, 2), round(1000 * bs / ms0, 1))

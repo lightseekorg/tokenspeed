@@ -36,12 +36,21 @@ with sliding-window layers frozen at the window's interval. Every average is
 a robust mean (iterated z-score outlier removal); a run whose averages do
 not converge is unstable and should be repeated.
 
+Where the target's attention decodes a one-row verify's root over its
+committed prefix (an EAGLE-Harness W=0 round), the measurement also times
+that decode (``cache_root``, one attention layer, one row per request) over
+the context range; ``root_llm`` holds it per verify forward (every
+full-attention layer), which ``offline_w`` prices W=0 rounds' context cost
+from.
+
 Layout under the run directory (serving's ``--speculative-data-path``)::
 
     test/bs_<n>/{model,cache}_{slm,llm}/{model,cache}_qo_len_<q>.jsonl  raw samples
-    cost/bs_<n>/cache_{slm,llm}/cache_interval_<i>.json
+    test/bs_<n>/cache_root/cache_qo_len_1.jsonl
+    cost/bs_<n>/cache_{slm,llm,root}/cache_interval_<i>.json
     cost/bs_<n>/query_{slm,llm}/query_<q>.json
     cost/bs_<n>/model_{slm,llm}/model_interval_<i>.json                 serving input
+    cost/bs_<n>/root_llm/root_interval_<i>.json                         offline_w input
 
 Interval ``i`` covers contexts ``[step * (i + 1), step * (i + 2))``, with
 ``step = cache_length_step``. A ``model_interval`` file holds its stage's cost
@@ -77,6 +86,7 @@ __all__ = [
     "process_cache",
     "process_model",
     "process_query",
+    "process_root_decode",
     "robust_mean",
     "save_records",
 ]
@@ -120,6 +130,9 @@ class BatchCost:
     cache_length_step: int
     # Target over draft cost at width one, per interval (-1.0 without draft cost).
     model_ratio: list[float]
+    # The target's one-row root decode (a W=0 round's verify attention) in
+    # microseconds per forward, per interval; None where none was timed.
+    root_decode: list[float] | None = None
 
 
 def _interval_cost(data: dict) -> IntervalCost:
@@ -162,7 +175,7 @@ def load_cost_data(cost_dir: str) -> dict[int, BatchCost]:
 
     Raises:
         ValueError: A batch directory misses its target or draft cost, or an
-            interval the other model has.
+            interval the other model (or the root decode, where timed) has.
     """
     batches = {}
     for entry in sorted(os.listdir(cost_dir)):
@@ -182,10 +195,17 @@ def load_cost_data(cost_dir: str) -> dict[int, BatchCost]:
             target_v0 = target_cost.value[0] if target_cost.value else 0
             draft_v0 = draft_cost.value[0] if draft_cost.value else 0
             model_ratio.append(round(target_v0 / draft_v0, 4) if draft_v0 > 0 else -1.0)
+        root_decode = None
+        if os.path.isdir(os.path.join(path, "root_llm")):
+            root = _load_intervals(os.path.join(path, "root_llm"), "root")
+            if len(root) != len(target):
+                raise ValueError(f"{path}: target and root decode differ in intervals")
+            root_decode = [row["value"][0] for row in root]
         batches[batch_size] = BatchCost(
             intervals=intervals,
             cache_length_step=target[0]["cache_length_step"],
             model_ratio=model_ratio,
+            root_decode=root_decode,
         )
     return batches
 
@@ -199,7 +219,7 @@ class MeasureRecord:
     measure_count: int
     query_length: int
     cache_length: int
-    task_category: str  # model_slm, model_llm, cache_slm or cache_llm
+    task_category: str  # model_{slm,llm} or cache_{slm,llm,root}
     batch_size: int
 
 
@@ -443,6 +463,33 @@ def process_model(
                 "max_query_length_cache": max_query_length,
                 "cache_length_start": cache_length_step,
                 "cache_length_step": cache_length_step,
+                "cache_layers_num": attention_layers,
+                "instability_rate": row["instability_rate"],
+            },
+        )
+
+
+def process_root_decode(
+    cache_dir: str,
+    target_dir: str,
+    *,
+    attention_layers: int,
+    batch_size: int,
+) -> None:
+    """Each interval's one-row root decode per verify forward,
+    ``root_interval_<i>.json`` in ``target_dir``, from the root decode's
+    ``cache_interval_<i>.json`` (one layer, width 1) in ``cache_dir`` times
+    the target's ``attention_layers``."""
+    for interval_id, row in enumerate(_load_intervals(cache_dir, "cache")):
+        _dump(
+            os.path.join(target_dir, f"root_interval_{interval_id}.json"),
+            {
+                "notes": "One-row root decode per verify forward",
+                "value": [round(row["array"][0] * attention_layers, 4)],
+                "index": [0],
+                "batch_size": batch_size,
+                "cache_length_start": row["cache_length_start"],
+                "cache_length_step": row["cache_length_step"],
                 "cache_layers_num": attention_layers,
                 "instability_rate": row["instability_rate"],
             },

@@ -36,8 +36,11 @@ lanes over the context range with the kernels serving runs
 without decode graphs verify the full window; batches past the decode graph
 sizes verify eagerly at the graphs' widths), and processes everything
 into ``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`), keeping the record
-there for ``offline_w``. A batch whose averages do not converge is measured
-again (three retries).
+there for ``offline_w``. Under the ``mha`` attention backend it also times
+the one-row root decode an EAGLE-Harness W=0 round verifies with
+(:func:`root_decode_samples`) into ``cost/bs_<n>/root_llm``, which
+``offline_w`` prices W=0 rounds' context cost from. A batch whose averages
+do not converge is measured again (three retries).
 
 Serving reads the run directory as its ``--speculative-data-path``, with the
 same draft shape, TP size, attention backends, KV-cache dtype and state dtype.
@@ -73,6 +76,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     process_cache,
     process_model,
     process_query,
+    process_root_decode,
     save_records,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
@@ -316,6 +320,79 @@ def attention_samples(
     return samples
 
 
+def root_decode_samples(
+    *,
+    kv_cache_dtype: torch.dtype,
+    batch_size: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    context_step: int,
+    context_stop: int,
+    fast: bool,
+    repeat: int,
+) -> list[MeasureRecord]:
+    """One attention layer of a one-row verify over the context range: each
+    request's root alone against its ``kv_len``-key committed prefix and
+    itself, the plain decode an EAGLE-Harness W=0 round's verify serves with
+    (``MHAAttnBackend.forward_decode`` over ``_tree_root_seq_lens``), on the
+    contexts :func:`attention_samples` times.
+
+    Returns:
+        A ``cache_root`` sample per context at width 1: microseconds over
+        ``repeat`` layers.
+    """
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    page = TRTLLM_MHA_PAGE_SIZE
+    interval = context_step // (16 if fast else 32)
+    lengths = [
+        kv for kv in range(context_step // 2, context_stop + 1, interval)
+        if kv >= context_step
+    ]  # fmt: skip
+    pages_per_req = math.ceil((context_stop + 1) / page)
+    num_pages = batch_size * pages_per_req
+    shape = (num_pages, page, num_kv_heads, head_dim)
+    k_cache = torch.randn(shape, device=device, dtype=dtype).to(kv_cache_dtype)
+    v_cache = torch.randn(shape, device=device, dtype=dtype).to(kv_cache_dtype)
+    page_table = torch.arange(num_pages, device=device, dtype=torch.int32).view(
+        batch_size, pages_per_req
+    )
+    # Serving casts an FP8 cache's decode query to the cache dtype.
+    q = torch.randn((batch_size, num_q_heads, head_dim), device=device, dtype=dtype)
+    q = q.to(kv_cache_dtype)
+    samples = []
+    for kv_len in lengths:
+        seq_lens = torch.full(
+            (batch_size,), kv_len + 1, dtype=torch.int32, device=device
+        )
+
+        def layer() -> torch.Tensor:
+            return mha_decode_with_kvcache(
+                q=q, k_cache=k_cache, v_cache=v_cache, page_table=page_table,
+                cache_seqlens=seq_lens, max_seqlen_k=context_stop + 1,
+                max_seqlen_q=1, window_left=-1, softmax_scale=head_dim**-0.5,
+                block_draft=False, batch_invariant=False,
+            )  # fmt: skip
+
+        layer()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(repeat):
+                layer()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        graph.replay()
+        end.record()
+        end.synchronize()
+        elapsed = max(int(start.elapsed_time(end) * 1000), 1)
+        samples.append(
+            MeasureRecord(elapsed, repeat, 1, kv_len, "cache_root", batch_size)
+        )
+    return samples
+
+
 def _attention_config(config) -> tuple[int, int, int, int]:
     """(query heads, key/value heads, head dim, sliding window) of a model's
     full-attention layers."""
@@ -411,6 +488,17 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
             context_stop=args.context_stop, fast=args.fast, repeat=repeat,
             widths=widths, category=f"cache_{kind}",
         )  # fmt: skip
+    # A W=0 round verifies each root alone with the plain decode, on the
+    # backends whose decode serves it (MHA: root_verify_decode_supported).
+    root = args.attention_backend == "mha"
+    if root:
+        records += root_decode_samples(
+            kv_cache_dtype=_KV_CACHE_DTYPES[args.kv_cache_dtype],
+            batch_size=batch_size, num_q_heads=heads // tp,
+            num_kv_heads=max(1, kv_heads // tp), head_dim=head_dim,
+            context_step=args.context_step, context_stop=args.context_stop,
+            fast=args.fast, repeat=repeat,
+        )  # fmt: skip
     save_records(test, records)
     rates = []
     for kind, widths, max_q, layers, window_layers, sliding in (
@@ -435,6 +523,17 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
             max_query_length=max_q, cache_length_step=args.context_step,
             attention_layers=layers, batch_size=batch_size,
             window_layers=window_layers, window=sliding,
+        )  # fmt: skip
+    if root:
+        root_cache = os.path.join(cost, "cache_root")
+        rates.append(process_cache(
+            os.path.join(test, "cache_root"), root_cache, widths=[1],
+            max_query_length=1, cache_length_step=args.context_step,
+            cache_length_stop=args.context_stop, batch_size=batch_size, fast=args.fast,
+        ) < (0.20 if args.fast else 0.25))  # fmt: skip
+        process_root_decode(
+            root_cache, os.path.join(cost, "root_llm"),
+            attention_layers=_full_attention_layers(target_cfg), batch_size=batch_size,
         )  # fmt: skip
     return all(rates)
 

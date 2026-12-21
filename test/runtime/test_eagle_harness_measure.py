@@ -41,6 +41,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     process_cache,
     process_model,
     process_query,
+    process_root_decode,
     robust_mean,
     save_records,
 )
@@ -129,6 +130,27 @@ def test_pipeline_estimates_stage_cost_per_interval(tmp_path) -> None:
     target, draft = loaded.intervals[0]
     assert target.value == [1008.0, 8064.0] and draft.value == [102.0]
     assert loaded.model_ratio[0] == round(1008.0 / 102.0, 4)
+
+    # Without a root decode timing the cost data has none; with one (2 us per
+    # layer below 128 tokens, 4 us from there), each interval's one-row root
+    # decode per verify forward: its 4 attention layers.
+    assert loaded.root_decode is None
+    save_records(str(test), [
+        _record((2 if kv < 128 else 4) * 8 + (-1) ** (kv // 4), 8, 1, kv, "cache_root")
+        for kv in range(STEP, STOP, 4)
+    ])  # fmt: skip
+    root_cache = str(cost / "cache_root")
+    assert process_cache(
+        str(test / "cache_root"), root_cache, widths=[1], max_query_length=1,
+        cache_length_step=STEP, cache_length_stop=STOP, batch_size=BS, fast=True,
+    ) == 0.0  # fmt: skip
+    process_root_decode(
+        root_cache, str(cost / "root_llm"), attention_layers=4, batch_size=BS
+    )
+    assert load_cost_data(str(tmp_path / "cost"))[BS].root_decode == [8.0, 16.0, 16.0]
+    os.remove(cost / "root_llm" / "root_interval_2.json")
+    with pytest.raises(ValueError, match="root decode"):
+        load_cost_data(str(tmp_path / "cost"))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -237,6 +259,76 @@ def test_measure_run_keeps_the_engines_full_window_record_with_the_cost(
         assert read_full_window(cost_dir) is full_window
 
 
+@pytest.mark.parametrize("attention_backend", ["mha", "trtllm"])
+def test_measure_batch_times_the_root_decode_where_w0_serves_it(
+    tmp_path, monkeypatch, attention_backend
+) -> None:
+    """Under mha, whose decode serves a W=0 round's one-row verify, a measured
+    batch also times the root decode at the target's shape and keeps its
+    per-forward cost (``root_llm``) for offline_w; under trtllm it times none."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    def grid(per_layer, widths, category):
+        # Per-layer attention microseconds (over 8 repeats), +-1 us jitter.
+        return [
+            _record(per_layer(kv) * q * 8 + (-1) ** (kv // 4), 8, q, kv, category)
+            for q in widths
+            for kv in range(STEP, STOP, 4)
+        ]
+
+    monkeypatch.setattr(
+        measure_run, "attention_samples",
+        lambda *, widths, category, **_: grid(lambda kv: 2, widths, category),
+    )  # fmt: skip
+    roots = []
+
+    def root_decode_samples(**kwargs):
+        roots.append(kwargs)
+        return grid(lambda kv: 2 if kv < 128 else 4, [1], "cache_root")
+
+    monkeypatch.setattr(measure_run, "root_decode_samples", root_decode_samples)
+    test = tmp_path / "test" / f"bs_{BS}"
+
+    class Engine:
+        def generate(self, requests) -> None:
+            # The measurement's stage samples and full-window record.
+            assert len(requests) == BS
+            write_full_window(str(test), False)
+            save_records(str(test), [
+                _record(base * q * 4 + (-1) ** kv, 4, q, kv, kind)
+                for kind, widths, base in (
+                    ("model_slm", [1], 100), ("model_llm", [1, 8], 1000)
+                )
+                for q in widths
+                for kv in range(STEP, 2 * STEP)
+            ])  # fmt: skip
+
+    args = SimpleNamespace(
+        compute_intensity="low_intensity", run_dir=str(tmp_path), tp_size=2,
+        topk=1, num_draft_tokens=8, num_steps=2, attention_backend=attention_backend,
+        kv_cache_dtype="auto", context_step=STEP, context_stop=STOP, fast=True,
+    )  # fmt: skip
+    target = SimpleNamespace(
+        num_attention_heads=16, num_key_value_heads=4, head_dim=128,
+        num_hidden_layers=4,
+    )  # fmt: skip
+    draft = SimpleNamespace(
+        num_attention_heads=16, num_key_value_heads=4, head_dim=128,
+        num_hidden_layers=1,
+    )  # fmt: skip
+    assert measure_run.measure_batch(args, Engine(), [1, 2, 3], BS, target, draft)
+    loaded = load_cost_data(str(tmp_path / "cost"))[BS]
+    if attention_backend != "mha":
+        assert roots == [] and loaded.root_decode is None
+        return
+    # The target's per-rank heads, every full-attention layer.
+    assert [(r["num_q_heads"], r["num_kv_heads"], r["head_dim"]) for r in roots] == [
+        (8, 2, 128)
+    ]
+    assert roots[0]["kv_cache_dtype"] == torch.bfloat16
+    assert loaded.root_decode == [8.0, 16.0, 16.0]
+
+
 @pytest.mark.parametrize(
     "attention_backend",
     [
@@ -297,6 +389,26 @@ def test_attention_samples_cover_the_context_grid(
         # From one step to the stop by a sixteenth of a step, once per width.
         assert len(records) == 2 * len(range(64, 1025, 4))
         assert all(r.time_intervals > 0 and r.measure_count == 2 for r in records)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("kv_cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_root_decode_samples_cover_the_context_grid(kv_cache_dtype) -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness.measure_run import (
+        root_decode_samples,
+    )
+
+    records = root_decode_samples(
+        kv_cache_dtype=kv_cache_dtype, batch_size=2, num_q_heads=8, num_kv_heads=2,
+        head_dim=128, context_step=64, context_stop=1024, fast=True, repeat=2,
+    )  # fmt: skip
+    # attention_samples' grid, at width 1 as the W=0 cost category.
+    assert [r.cache_length for r in records] == list(range(64, 1025, 4))
+    assert all(
+        r.time_intervals > 0 and r.measure_count == 2 and r.query_length == 1
+        and r.task_category == "cache_root" and r.batch_size == 2
+        for r in records
+    )  # fmt: skip
 
 
 def test_a_full_window_batch_measures_full_window_verifies() -> None:
