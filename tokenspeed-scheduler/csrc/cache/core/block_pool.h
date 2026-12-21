@@ -631,7 +631,8 @@ private:
         const std::int64_t holes[] = {NumFreeSlots(group_id)};
         const auto spill_holes = NumFreeSlots(tails_->SpillGroupId());
         constexpr std::int64_t no_fixed_blocks[] = {0};
-        std::int64_t low = 0, high = static_cast<std::int64_t>(slots);
+        std::int64_t low = 0;
+        std::int64_t high = static_cast<std::int64_t>(slots);
         while (low < high) {
             const auto count = low + (high - low + 1) / 2;
             if (ParentsNeeded(group_id, no_fixed_blocks, holes, count, spill_holes) <= NumEmptyLcmBlocks())
