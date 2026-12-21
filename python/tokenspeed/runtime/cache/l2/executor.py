@@ -703,7 +703,7 @@ class HostCacheExecutor:
                     host_l2_allocator=host_l2_allocator,
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
-                    numa_node=host_node,
+                    numa_node=host_node if host_l2_allocator is None else None,
                     sleep_buffers=(
                         self.sleep_buffers if release_host_cache_on_sleep else None
                     ),

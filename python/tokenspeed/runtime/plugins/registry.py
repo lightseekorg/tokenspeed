@@ -308,7 +308,11 @@ _HOST_L2_ALLOCATORS: dict[str, HostL2AllocatorFactory] = {}
 def register_host_l2_allocator(
     device: str, factory: HostL2AllocatorFactory, *, override: bool = False
 ) -> None:
-    """Register a launch-specific allocator factory for local Host L2."""
+    """Register a local Host L2 factory that runs before device initialization.
+
+    Select the same allocator type or None on every rank from launch arguments
+    alone. Report a missing local pool from available_bytes via OSError.
+    """
     _put(
         _HOST_L2_ALLOCATORS,
         device,

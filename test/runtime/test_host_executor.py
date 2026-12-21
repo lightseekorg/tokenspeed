@@ -115,6 +115,8 @@ def _external_l2_rank(rank, rendezvous):
 
         def available_bytes(self, ranks):
             assert ranks == 2
+            if unavailable and rank == 1:
+                raise OSError("pool unavailable")
             return 384
 
     dist.init_process_group(
@@ -127,9 +129,10 @@ def _external_l2_rank(rank, rendezvous):
     try:
         # 320 bytes requests 10 and 5 blocks respectively, while the tighter
         # rank fits 6. Neither rank may exit before agreeing on the counts.
-        for gb, error, message in (
-            (320 / 1e9, ValueError, "5 to 10 Host L2 LCM blocks"),
-            (0, MemoryError, "need 10 blocks per rank, tightest rank fits 6"),
+        for gb, unavailable, error, message in (
+            (320 / 1e9, False, ValueError, "5 to 10 Host L2 LCM blocks"),
+            (0, False, MemoryError, "need 10 blocks per rank, tightest rank fits 6"),
+            (0, True, MemoryError, "capacity unavailable on at least one rank"),
         ):
             with pytest.raises(error, match=message):
                 HostCacheExecutor(

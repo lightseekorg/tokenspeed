@@ -453,11 +453,7 @@ def test_qwen35_mha_plugin_keeps_plane_layout(tmp_path, monkeypatch, isolated):
 
 
 def test_external_host_l2_storage_and_views(isolated, monkeypatch):
-    import gc
-    import weakref
     from types import SimpleNamespace
-
-    from tokenspeed_kernel.host_memory import is_pinned_host_buffer
 
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.layout import (
@@ -467,15 +463,17 @@ def test_external_host_l2_storage_and_views(isolated, monkeypatch):
     )
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
+    class PinnedTensor(torch.Tensor):
+        def is_pinned(self):
+            return True
+
     class Allocator:
         numa_node = None
-        active = True
 
         def allocate(self, nbytes):
-            return torch.arange(nbytes, dtype=torch.uint8, device="cpu")
-
-        def is_pinned(self, tensor):
-            return self.active
+            return torch.arange(nbytes, dtype=torch.uint8, device="cpu").as_subclass(
+                PinnedTensor
+            )
 
     monkeypatch.setattr(registry, "_HOST_L2_ALLOCATORS", {})
     args = SimpleNamespace(device="fixture")
@@ -486,8 +484,7 @@ def test_external_host_l2_storage_and_views(isolated, monkeypatch):
     layout = CacheTransferLayout(
         2, (CacheGroupLayout("kv", 1, (field,)),), (object(),), (("k",),)
     )
-    storage = HostCacheStorage(
-        layout,
+    options = dict(
         group_specs=(
             CacheGroupSpec(
                 "kv",
@@ -505,18 +502,19 @@ def test_external_host_l2_storage_and_views(isolated, monkeypatch):
         numa_node=None,
         host_l2_allocator=allocator,
     )
+    for conflict in (
+        {"register_chunk_bytes": 4096},
+        {"register_serialize": True},
+        {"numa_node": 0},
+        {"sleep_buffers": object()},
+    ):
+        with pytest.raises(ValueError, match="external Host L2 allocator"):
+            HostCacheStorage(layout, **(options | conflict))
+    storage = HostCacheStorage(layout, **options)
     tail = storage.host_buffer[32:]
-    ref = weakref.ref(allocator)
     del storage, allocator
-    gc.collect()
     assert tail.tolist() == list(range(32, 64))
-    assert is_pinned_host_buffer(tail)
-    assert not is_pinned_host_buffer(tail.clone())
-    ref().active = False
-    assert not is_pinned_host_buffer(tail)
-    del tail
-    gc.collect()
-    assert ref() is None
+    assert tail.is_pinned()
 
 
 def test_cache_recipe_and_pool_registration(isolated) -> None:

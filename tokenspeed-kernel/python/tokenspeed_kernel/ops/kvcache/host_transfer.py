@@ -31,7 +31,6 @@ from typing import Literal
 
 import numpy as np
 import torch
-from tokenspeed_kernel.host_memory import is_pinned_host_buffer
 from tokenspeed_kernel.ops.kvcache.triton import (
     HOST_CACHE_TRANSFER_CHUNK_BYTES,
     STAGED_TRANSFER_BYTE_CHUNK_BYTES,
@@ -1473,7 +1472,7 @@ def _transfer_staged_dma(
         host_buffer.device.type != "cpu"
         or host_buffer.dtype != torch.uint8
         or not host_buffer.is_contiguous()
-        or (device.type != "cpu" and not is_pinned_host_buffer(host_buffer))
+        or (device.type != "cpu" and not host_buffer.is_pinned())
     ):
         raise ValueError("host_buffer must be contiguous pinned CPU uint8")
     group_slices = geometry.staged_group_slices(geometry_offset, num_geometry_rows)
@@ -1619,7 +1618,7 @@ def _validate_ranges(
         host_buffer.device.type != "cpu"
         or host_buffer.dtype != torch.uint8
         or not host_buffer.is_contiguous()
-        or not is_pinned_host_buffer(host_buffer)
+        or not host_buffer.is_pinned()
     ):
         raise ValueError("host_buffer must be contiguous pinned CPU uint8")
     for buffer in device_buffers:
@@ -1654,7 +1653,7 @@ def _transfer_dma(
     stream=None,
 ) -> None:
     if device_buffers and device_buffers[0].device.type == "npu":
-        if not is_pinned_host_buffer(host_buffer):
+        if not host_buffer.is_pinned():
             raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
         from tokenspeed_kernel.thirdparty.ascend.memcpy import (
             ascend_memcpy_batch_async,

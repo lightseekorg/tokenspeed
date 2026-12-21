@@ -242,15 +242,15 @@ class HostL2Allocator(Protocol):
     numa_node: int | None
 
     def available_bytes(self, ranks: int) -> int:
-        """Per-rank payload capacity, accounting for allocation granularity."""
+        """Per-rank payload capacity, accounting for allocation granularity.
+
+        Raise OSError for a missing or unreadable pool so all ranks can
+        finish capacity agreement before refusing the allocation.
+        """
         ...
 
     def allocate(self, nbytes: int) -> torch.Tensor:
         """Return an aligned pinned CPU uint8 vector whose storage owns the pin."""
-        ...
-
-    def is_pinned(self, tensor: torch.Tensor) -> bool:
-        """Check a live registration, including for views of its storage."""
         ...
 
 
@@ -319,6 +319,16 @@ class HostCacheStorage:
         import math
         import mmap
 
+        if host_l2_allocator is not None and (
+            register_chunk_bytes
+            or register_serialize
+            or numa_node is not None
+            or sleep_buffers is not None
+        ):
+            raise ValueError(
+                "An external Host L2 allocator cannot use built-in registration, "
+                "NUMA placement or sleep buffers"
+            )
         self.register_chunk_bytes = register_chunk_bytes
         unit = mmap.PAGESIZE
         if register_chunk_bytes:
@@ -343,10 +353,8 @@ class HostCacheStorage:
                 chunk_alignment_bytes=unit,
                 sleep_buffers=sleep_buffers,
             )
-            pinned = self.host_buffer.is_pinned()
         else:
             import torch
-            from tokenspeed_kernel.host_memory import track_host_registration
 
             buffer = host_l2_allocator.allocate(self.host_buffer_bytes)
             if (
@@ -361,10 +369,7 @@ class HostCacheStorage:
             ):
                 raise ValueError("Invalid external Host L2 buffer layout or alignment")
             self.host_buffer = buffer
-            pinned = host_l2_allocator.is_pinned(buffer)
-            if pinned:
-                track_host_registration(buffer, host_l2_allocator.is_pinned)
-        if self.host_buffer.data_ptr() == 0 or not pinned:
+        if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
             raise RuntimeError(
                 f"Failed to allocate {self.host_buffer_bytes} pinned CPU bytes "
                 f"for Host cache (address={self.host_buffer.data_ptr()})"
