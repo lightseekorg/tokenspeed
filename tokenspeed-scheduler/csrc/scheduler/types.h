@@ -32,12 +32,13 @@
 #include "cache/tier/storage.h"
 #include <vector>
 
+#include "cache/core/host_tail_pool.h"
 #include "cache/core/cache_config.h"
 #include "utils.h"
 
 namespace tokenspeed {
 
-enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled };
+enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled, kWaitTime };
 
 // Resolved once after startup validation. Legacy binding fields below remain
 // input adapters; production, publication and retention consume these contracts.
@@ -99,9 +100,17 @@ struct SchedulerConfig {
     std::optional<std::int32_t> debug_force_retraction_max_per_request;
 
     std::vector<CacheGroupConfig> cache_groups{};
-    // Virtual children per compact Host parent, shared by L2 and snapshots.
+    std::optional<HostTailConfig> host_tails;
+    // Virtual children per compact Host parent for L2 and Disk.
     // Required when either Host pool exists; no capacity is reserved by group.
     std::vector<std::int32_t> host_group_packing{};
+    // An empty override means the snapshot pool shares the compact layout.
+    // Encoded prefix blocks and raw snapshot blocks can have different sizes.
+    std::vector<std::int32_t> snapshot_group_packing{};
+
+    const std::vector<std::int32_t>& SnapshotGroupPacking() const {
+        return snapshot_group_packing.empty() ? host_group_packing : snapshot_group_packing;
+    }
 
     bool HasHostCache() const { return !disable_l2_cache && host_allocator.total_pages > 1; }
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
@@ -225,6 +234,7 @@ struct SchedulerConfig {
     // See docs/design/scheduler.md section 1.1.
     bool enable_short_prefill_first{false};
     ShortPrefillAging short_prefill_aging{ShortPrefillAging::kBypass};
+    std::int32_t short_prefill_wait_seconds{0};
 
     // The P and D roles ARE the cache-transfer PD protocol: there is no
     // disaggregated deployment without it, so everything PD-specific

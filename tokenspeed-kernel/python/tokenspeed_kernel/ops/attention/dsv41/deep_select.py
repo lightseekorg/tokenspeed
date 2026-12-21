@@ -133,7 +133,7 @@ def _candidate_picks(logits, valid_lengths, topk_blocks, block_size):
     input_alignment, _ = deep_select_alignment()
     # block_size=1 still needs newest pin, unlike ordinary token preparation.
     scores, ends = prepare_native_block_scores(
-        logits, valid_lengths, block_size, input_alignment // 4
+        logits, valid_lengths, block_size, input_alignment // logits.element_size()
     )
     return _native_indices(scores, ends, topk_blocks), scores, ends
 

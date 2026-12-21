@@ -31,7 +31,6 @@
 // With Disk, Host placement first reclaims dead entries and usable Device
 // duplicates, then safe Disk-clean copies, before ordinary dirty candidates.
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -196,8 +195,8 @@ protected:
     // Virtual so that tests can compare the parent-fit shortcut against the
     // full candidate walk on identical tier state.
     virtual ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand> block_demands) const {
-        std::array<std::byte, 64> empty_buf;
-        std::pmr::monotonic_buffer_resource empty_arena{empty_buf.data(), empty_buf.size()};
+        alignas(std::max_align_t) std::byte empty_buf[64];
+        std::pmr::monotonic_buffer_resource empty_arena{empty_buf, sizeof(empty_buf)};
         const CacheEvictionCandidates::LocationSet empty_locations{&empty_arena};
         return PlanParentFitEviction(store_, pool_, block_demands, aging_, empty_locations,
                                      std::span<const CacheEvictionCandidates::Candidate>{}, empty_locations,
@@ -249,8 +248,8 @@ private:
     // raw buffer (left uninitialized: only the arena writes it), so a small
     // placement calls no allocator for it.
     static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
-    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buffer_;
-    std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_.data(), scratch_buffer_.size()};
+    alignas(std::max_align_t) std::byte scratch_buffer_[kInlineScratchBytes];
+    std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_, sizeof(scratch_buffer_)};
     CacheEvictionCandidates::LocationSet taken_{&scratch_};
     std::vector<VictimSet> victims_;
 };

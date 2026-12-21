@@ -98,6 +98,9 @@ inline ParentFitOutcome PlanParentFitEviction(
     _assert(request_reclaim_locations.size() == request_reclaim_candidates.size(),
             "every request reclaim location has its candidate");
 
+    // Spill slots have no prefix keys to enumerate by parent.
+    if (pool.HostTails()) return {.status = ParentFitStatus::kIneligible};
+
     ShadowOccupancy shadow{pool, groups};
     ParentFitEviction result;
     if (shadow.Fits(block_demands)) {
@@ -158,8 +161,8 @@ inline ParentFitOutcome PlanParentFitEviction(
     }
 
     constexpr std::size_t kInlineScratchBytes = 4 * 1024;
-    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buffer;
-    std::pmr::monotonic_buffer_resource arena{scratch_buffer.data(), scratch_buffer.size()};
+    alignas(std::max_align_t) std::byte scratch_buffer[kInlineScratchBytes];
+    std::pmr::monotonic_buffer_resource arena{scratch_buffer, sizeof(scratch_buffer)};
     CacheEvictionCandidates::LocationSet selected_locations{&arena};
     CacheEvictionCandidates::LocationSet emptied_parents{&arena};
 
