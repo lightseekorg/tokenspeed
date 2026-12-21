@@ -22,7 +22,7 @@
 (``docs/design/monokernel.md``).
 
 With ``--decode-monokernel``, every decoder layer of a decode step of at most
-48 token rows (32 at TP2) runs its FFN half as one persistent launch a TP rank
+48 token rows (32 at TP2, 12 at TP4) runs its FFN half as one persistent launch a TP rank
 (``tokenspeed_kernel.ops.model.deepseek_v41.monokernel``). The attention
 sublayer keeps the regular code and hands the launch its unreduced ``wo_b``
 output. The launch returns the regular layer boundary (the residual after the
@@ -103,8 +103,9 @@ class DeepseekV41Monokernel:
         self.index_topk = int(model.config.index_topk)
         # Up to 8 requests' DSpark verify blocks. At TP2 the output
         # projection's woa runs one round of 128 tasks a 16-row tile: up to
-        # 32 rows.
-        max_rows = 32 if self.world == 2 else 48
+        # 32 rows. At TP4 the regular decode path is faster from 3 requests'
+        # verify blocks (18 rows) on.
+        max_rows = {2: 32, 4: 12}.get(self.world, 48)
         self.rows = tuple(range(tokens_per_request, max_rows + 1, tokens_per_request))
         if not self.rows:
             raise RuntimeError(

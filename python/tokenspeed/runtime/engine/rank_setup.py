@@ -386,6 +386,7 @@ def scheduler_config_from_args(
     prefill_kv_rows = min(prefill_limits) if prefill_limits else 0
     geometry = specs.cache_geometry
     has_l3 = server_args.kvstore_storage_backend is not None
+    store_hold_max_plans, store_hold_max_blocks = server_args.store_hold_caps()
     config = make_config(
         num_device_pages=geometry.num_device_pages,
         max_scheduled_tokens=max_scheduled_tokens,
@@ -408,6 +409,8 @@ def scheduler_config_from_args(
         num_disk_pages=num_disk_pages,
         disk_config=disk_config,
         host_write_policy=server_args.kvstore_write_policy,
+        host_store_hold_max_plans=store_hold_max_plans,
+        host_store_hold_max_blocks=store_hold_max_blocks,
         decode_allocation_policy=server_args.disaggregation_decode_allocation_policy,
         debug_force_retraction_interval=server_args.debug_force_retraction_interval,
         debug_force_retraction_max_per_request=server_args.debug_force_retraction_max_per_request,
