@@ -104,6 +104,13 @@ _TOP_K_TOP_P_PAD = 128
 _TOP_K_TOP_P_SMALL_PAD = 64
 _TOP_P_PARALLEL_SAMPLE_BLOCK_SIZE = 1024
 _TOP_P_PARALLEL_SAMPLE_ATTEMPTS = 3
+# Rows per torch.sort call of a whole-row ranking. On ROCm, torch.sort over
+# [rows, V] runs rocPRIM's segmented radix sort, which from 3000 segments on
+# partitions them by length and reads the partition counts back on the host
+# (a stream synchronization): a CUDA graph capture of such a sort fails with
+# hipErrorStreamCaptureUnsupported. Rows sort independently, so sorting the
+# rows in chunks below that threshold gives the same ranking and captures.
+_SORT_ROWS_PER_CALL = 2048
 
 _SAMPLE_ROUTE_GUMBEL_GENERIC = 0
 _SAMPLE_ROUTE_GUMBEL_NO_FILTER = 1
@@ -131,6 +138,24 @@ _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES = {
 }
 
 
+def _sort_rows_descending(probs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``torch.sort(probs, dim=-1, descending=True, stable=True)`` in chunks
+    of at most ``_SORT_ROWS_PER_CALL`` rows, so it captures in a graph on ROCm."""
+    rows = probs.shape[0]
+    ranked = torch.empty_like(probs)
+    ids = torch.empty(probs.shape, dtype=torch.int64, device=probs.device)
+    for start in range(0, rows, _SORT_ROWS_PER_CALL):
+        stop = min(start + _SORT_ROWS_PER_CALL, rows)
+        torch.sort(
+            probs[start:stop],
+            dim=-1,
+            descending=True,
+            stable=True,
+            out=(ranked[start:stop], ids[start:stop]),
+        )
+    return ranked, ids
+
+
 def block_target_probs(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -149,8 +174,9 @@ def block_target_probs(
     lowest-index argmax, the token whose one-hot q a greedy draft records,
     so their verify stays exactly greedy. On the top-k routes every row's
     top_k is finite and at most ``top_k_pad``, so only that many candidates are
-    ranked; the other filtering routes sort whole rows. Tensor-only, so it
-    captures in a graph.
+    ranked; the other filtering routes sort whole rows (in row chunks,
+    ``_sort_rows_descending``, so the sort captures on ROCm). Tensor-only, so
+    it captures in a graph.
 
     Args:
         logits: ``[rows, V]`` target logits, vocabulary mask applied.
@@ -169,7 +195,7 @@ def block_target_probs(
     if sample_route in (_SAMPLE_ROUTE_GUMBEL_TOP_K, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P):
         ranked, ids = torch.topk(probs, min(top_k_pad, probs.shape[1]), dim=-1)
     else:
-        ranked, ids = torch.sort(probs, dim=-1, descending=True, stable=True)
+        ranked, ids = _sort_rows_descending(probs)
     ranks = torch.arange(ranked.shape[1], device=probs.device)
     keep = ranks.view(1, -1) < top_k.view(-1, 1)
     ranked = ranked.masked_fill(~keep, 0.0)
