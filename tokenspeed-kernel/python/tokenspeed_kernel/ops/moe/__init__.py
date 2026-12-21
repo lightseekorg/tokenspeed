@@ -1160,8 +1160,10 @@ def _moe_sigmoid_bias_topk(
             kernel must support these buffers.
         num_token_non_padded: Optional [1] INT32 device count of leading rows
             to route; later rows (a padded graph's filler) get ids -1 and
-            weights 0. Only kernels declaring the ``num_token_non_padded``
-            feature are selected, and they must also apply any dispatch map.
+            weights 0. A kernel declaring the ``num_token_non_padded``
+            feature is preferred, and must also apply any dispatch map; where
+            none serves the call, the unpadded route runs and the padded rows
+            are masked after it.
         bias_space: Whether ``correction_bias`` is added in ``"score"`` space
             (``sigmoid(logits) + bias``) or ``"logit"`` space
             (``logits + bias``). Weights are always unbiased sigmoid scores.
@@ -1294,25 +1296,34 @@ def _moe_sigmoid_bias_topk(
                 topk_weights, topk_ids = mapped_kernel(**kwargs)
             return topk_weights, topk_ids
 
-    # Select as an unpadded call would, so padding never changes a live row's
-    # route; the count goes to a kernel that declares it, and is applied by
-    # masking after the call otherwise.
-    unbounded_features = feature_set - {"num_token_non_padded"}
-    kernel = select_kernel(
-        "moe",
-        "sigmoid_bias_topk",
-        signature,
-        features=frozenset(unbounded_features) if unbounded_features else None,
-        traits=traits,
-        override=override,
-        solution=solution,
-    )
+    try:
+        kernel = select_kernel(
+            "moe",
+            "sigmoid_bias_topk",
+            signature,
+            features=features,
+            traits=traits,
+            override=override,
+            solution=solution,
+        )
+        bounded = num_token_non_padded is not None
+    except NoKernelFoundError:
+        if num_token_non_padded is None:
+            raise
+        # No kernel applies the row bound here (AMD's Gluon routes): take the
+        # route an unpadded call takes and mask the padded rows after it.
+        unbounded_features = feature_set - {"num_token_non_padded"}
+        kernel = select_kernel(
+            "moe",
+            "sigmoid_bias_topk",
+            signature,
+            features=frozenset(unbounded_features) if unbounded_features else None,
+            traits=traits,
+            override=override,
+            solution=solution,
+        )
+        bounded = False
     spec = KernelRegistry.get().get_by_name(kernel.name)
-    bounded = (
-        num_token_non_padded is not None
-        and spec is not None
-        and "num_token_non_padded" in spec.features
-    )
     supports_output_buffers = spec is not None and True in spec.traits.get(
         "supports_output_buffers", frozenset({False})
     )
