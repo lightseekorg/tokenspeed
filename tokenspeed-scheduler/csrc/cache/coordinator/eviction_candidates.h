@@ -182,27 +182,66 @@ public:
         return best;
     }
 
-    static bool Before(const Candidate& lhs, const Candidate& rhs) { return evictionKey(lhs) < evictionKey(rhs); }
+    // Total strict order over every Candidate field: rank_epoch, aged_distance
+    // (larger first), last_access_epoch, boundary_tier, position_rank,
+    // group_id, and physical location. Written directly without std::tuple so
+    // compilers inline the short-circuiting rank_epoch check into sort loops.
+    static bool Before(const Candidate& lhs, const Candidate& rhs) noexcept {
+        if (lhs.rank_epoch != rhs.rank_epoch) {
+            return lhs.rank_epoch < rhs.rank_epoch;
+        }
+        if (lhs.aged_distance != rhs.aged_distance) {
+            return lhs.aged_distance > rhs.aged_distance;
+        }
+        if (lhs.last_access_epoch != rhs.last_access_epoch) {
+            return lhs.last_access_epoch < rhs.last_access_epoch;
+        }
+        if (lhs.boundary_tier != rhs.boundary_tier) {
+            return lhs.boundary_tier < rhs.boundary_tier;
+        }
+        if (lhs.position_rank != rhs.position_rank) {
+            return lhs.position_rank < rhs.position_rank;
+        }
+        if (lhs.group_id != rhs.group_id) {
+            return lhs.group_id < rhs.group_id;
+        }
+        if (lhs.location.lcm_block_id != rhs.location.lcm_block_id) {
+            return lhs.location.lcm_block_id < rhs.location.lcm_block_id;
+        }
+        return lhs.location.slot_index < rhs.location.slot_index;
+    }
 
-    // Every Candidate field is part of evictionKey, so candidates with equal
-    // keys are identical and the sorted sequence is unique: each way below
-    // reaches the same one. An epoch loaded in physical order is often
-    // already in policy order, or reversed (a prefix written into ascending
-    // pages leaves from the suffix).
+    // Every Candidate field is part of Before, so candidates with equal keys
+    // are identical and the sorted sequence is unique: each way below reaches
+    // the same one. An epoch loaded in physical order is often already in
+    // policy order, or reversed (a prefix written into ascending pages leaves
+    // from the suffix).
     static void Sort(std::vector<Candidate>& candidates) {
         std::vector<Candidate> scratch;
         Sort(candidates, scratch);
     }
     static void Sort(std::vector<Candidate>& candidates, std::vector<Candidate>& scratch) {
-        if (std::ranges::is_sorted(candidates, Before)) {
+        if (std::ranges::is_sorted(candidates, BeforeOrder{})) {
             return;
         }
-        if (std::ranges::is_sorted(candidates, after)) {
+        if (std::ranges::is_sorted(candidates, AfterOrder{})) {
             std::ranges::reverse(candidates);
             return;
         }
         if (!radixSortLoadedEpoch(candidates, scratch)) {
-            std::ranges::sort(candidates, {}, [](const Candidate& candidate) { return evictionKey(candidate); });
+            std::ranges::sort(candidates, BeforeOrder{});
+        }
+    }
+    static void Sort(std::span<Candidate> candidates, std::vector<Candidate>& scratch) {
+        if (std::ranges::is_sorted(candidates, BeforeOrder{})) {
+            return;
+        }
+        if (std::ranges::is_sorted(candidates, AfterOrder{})) {
+            std::ranges::reverse(candidates);
+            return;
+        }
+        if (!radixSortLoadedEpoch(candidates, scratch)) {
+            std::ranges::sort(candidates, BeforeOrder{});
         }
     }
 
@@ -557,24 +596,27 @@ public:
                 return;
             }
             const GroupRanking ranking = groupRanking(cache_group);
+            const bool has_protected = !protected_locations_.empty();
+            children_pool_.reserve(children_pool_.size() + parent_candidates_scratch_.size());
             for (const PrefixCacheIndex::ParentCandidateSlice& slice : parent_slices_scratch_) {
-                bool offered = true;
-                for (std::size_t k = 0; k < slice.count; ++k) {
-                    if (protected_locations_.contains(parent_candidates_scratch_[slice.first + k].location)) {
-                        offered = false;
-                        break;
+                if (has_protected) {
+                    bool offered = true;
+                    for (std::size_t k = 0; k < slice.count; ++k) {
+                        if (protected_locations_.contains(parent_candidates_scratch_[slice.first + k].location)) {
+                            offered = false;
+                            break;
+                        }
                     }
-                }
-                if (!offered) {
-                    continue;
+                    if (!offered) {
+                        continue;
+                    }
                 }
                 const std::size_t first = children_pool_.size();
                 for (std::size_t k = 0; k < slice.count; ++k) {
                     const auto& entry = parent_candidates_scratch_[slice.first + k];
                     children_pool_.push_back(makeCandidate(group.group_id, ranking, entry.location, &entry.metadata));
                 }
-                std::ranges::sort(children_pool_.begin() + static_cast<std::ptrdiff_t>(first), children_pool_.end(),
-                                  Before);
+                Sort(std::span<Candidate>{children_pool_.data() + first, slice.count}, sort_scratch_);
                 _assert(children_pool_.back().rank_epoch == *loaded_epoch,
                         "a parent's newest child ranks at the parent's newest epoch");
                 scanned_candidates_ += slice.count;
@@ -656,7 +698,7 @@ private:
                 case Source::kGroup:
                     return best_group->candidates[best_group->next_candidate++];
                 case Source::kRequeued: {
-                    std::ranges::pop_heap(requeued_, after);
+                    std::ranges::pop_heap(requeued_, AfterOrder{});
                     const Candidate candidate = requeued_.back();
                     requeued_.pop_back();
                     return candidate;
@@ -673,7 +715,7 @@ private:
                     own_rank.rank_epoch = own_rank.last_access_epoch;
                     own_rank.aged_distance = 0;
                     requeued_.push_back(own_rank);
-                    std::ranges::push_heap(requeued_, after);
+                    std::ranges::push_heap(requeued_, AfterOrder{});
                     continue;
                 }
             }
@@ -694,32 +736,28 @@ private:
         return false;
     }
 
-    // The evictionKey fields before (boundary_tier, position_rank): the
+    // Stateless comparator functors so std::ranges algorithms inline Before()
+    // instead of dispatching through a function pointer.
+    struct BeforeOrder {
+        bool operator()(const Candidate& lhs, const Candidate& rhs) const noexcept { return Before(lhs, rhs); }
+    };
+    struct AfterOrder {
+        bool operator()(const Candidate& lhs, const Candidate& rhs) const noexcept { return Before(rhs, lhs); }
+    };
+
+    // The Before() fields before (boundary_tier, position_rank): the
     // radix path of Sort requires every candidate to share them.
-    static std::tuple<std::uint64_t, std::int32_t, std::uint64_t> rankPrefix(const Candidate& candidate) {
-        return std::tuple{candidate.rank_epoch, -candidate.aged_distance, candidate.last_access_epoch};
+    static std::tuple<std::uint64_t, std::int32_t, std::uint64_t> rankPrefix(const Candidate& candidate) noexcept {
+        return std::tuple{candidate.rank_epoch, candidate.aged_distance, candidate.last_access_epoch};
     }
-    static std::tuple<std::uint64_t, std::int32_t, std::uint64_t, BoundaryTier, std::int64_t, std::uint32_t,
-                      std::int32_t, std::int32_t>
-    evictionKey(const Candidate& candidate) {
-        const auto [rank_epoch, aged_order, last_access_epoch] = rankPrefix(candidate);
-        return std::tuple{rank_epoch,
-                          aged_order,
-                          last_access_epoch,
-                          candidate.boundary_tier,
-                          candidate.position_rank,
-                          candidate.group_id,
-                          candidate.location.lcm_block_id,
-                          candidate.location.slot_index};
-    }
-    static bool after(const Candidate& lhs, const Candidate& rhs) { return Before(rhs, lhs); }
 
     // A stable LSD radix sort by (boundary_tier, position_rank) for
-    // candidates that share every evictionKey field before those (rankPrefix)
+    // candidates that share every Before() field before those (rankPrefix)
     // and the group, and arrive in strictly increasing location order, as an
     // epoch read from one index does: the location tie-break then holds
     // without comparing it. False, leaving the candidates untouched, otherwise.
-    static bool radixSortLoadedEpoch(std::vector<Candidate>& candidates, std::vector<Candidate>& scratch) {
+    template <typename Container>
+    static bool radixSortLoadedEpoch(Container& candidates, std::vector<Candidate>& scratch) {
         // Smaller sets sort faster by comparison than by clearing the digit counts.
         constexpr std::size_t kMinRadixSortSize = 256;
         constexpr int kDigitBits = 11;
@@ -754,20 +792,45 @@ private:
         scratch.resize(candidates.size());
         const int width = std::bit_width(highest - lowest);
         std::array<std::size_t, (1U << kDigitBits) + 1> starts;
-        for (int shift = 0; shift < width; shift += kDigitBits) {
-            const std::uint64_t mask = (std::uint64_t{1} << std::min(kDigitBits, width - shift)) - 1;
-            const auto digit = [&](const Candidate& candidate) {
-                return static_cast<std::size_t>((rank_key(candidate) - lowest) >> shift & mask);
-            };
-            std::fill_n(starts.begin(), mask + 2, 0);
-            for (const Candidate& candidate : candidates) {
-                ++starts[digit(candidate) + 1];
+        if constexpr (std::is_same_v<Container, std::vector<Candidate>>) {
+            for (int shift = 0; shift < width; shift += kDigitBits) {
+                const std::uint64_t mask = (std::uint64_t{1} << std::min(kDigitBits, width - shift)) - 1;
+                const auto digit = [&](const Candidate& candidate) {
+                    return static_cast<std::size_t>((rank_key(candidate) - lowest) >> shift & mask);
+                };
+                std::fill_n(starts.begin(), mask + 2, 0);
+                for (const Candidate& candidate : candidates) {
+                    ++starts[digit(candidate) + 1];
+                }
+                std::partial_sum(starts.begin(), starts.begin() + static_cast<std::ptrdiff_t>(mask + 2),
+                                 starts.begin());
+                for (const Candidate& candidate : candidates) {
+                    scratch[starts[digit(candidate)]++] = candidate;
+                }
+                candidates.swap(scratch);
             }
-            std::partial_sum(starts.begin(), starts.begin() + static_cast<std::ptrdiff_t>(mask + 2), starts.begin());
-            for (const Candidate& candidate : candidates) {
-                scratch[starts[digit(candidate)]++] = candidate;
+        } else {
+            std::span<Candidate> src = candidates;
+            std::span<Candidate> dst = scratch;
+            for (int shift = 0; shift < width; shift += kDigitBits) {
+                const std::uint64_t mask = (std::uint64_t{1} << std::min(kDigitBits, width - shift)) - 1;
+                const auto digit = [&](const Candidate& candidate) {
+                    return static_cast<std::size_t>((rank_key(candidate) - lowest) >> shift & mask);
+                };
+                std::fill_n(starts.begin(), mask + 2, 0);
+                for (const Candidate& candidate : src) {
+                    ++starts[digit(candidate) + 1];
+                }
+                std::partial_sum(starts.begin(), starts.begin() + static_cast<std::ptrdiff_t>(mask + 2),
+                                 starts.begin());
+                for (const Candidate& candidate : src) {
+                    dst[starts[digit(candidate)]++] = candidate;
+                }
+                std::swap(src, dst);
             }
-            candidates.swap(scratch);
+            if (src.data() != candidates.data()) {
+                std::ranges::copy(src, candidates.begin());
+            }
         }
         return true;
     }
@@ -910,7 +973,8 @@ private:
             }
         });
         scanned_candidates_ += aged_.size();
-        std::ranges::sort(aged_, {}, [](const auto& entry) { return evictionKey(entry.first); });
+        std::ranges::sort(aged_,
+                          [](const auto& lhs, const auto& rhs) noexcept { return Before(lhs.first, rhs.first); });
     }
 
     const std::vector<CacheGroup>& groups_;

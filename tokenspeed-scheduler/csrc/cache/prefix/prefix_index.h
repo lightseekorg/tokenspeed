@@ -1519,7 +1519,7 @@ public:
         entry_it->unique_observer.Reset();
         entry_it->use_observer.Reset();
         entry_it->pin_binding.Reset();
-        if (!cache_index->parent_links.empty()) {
+        if (!cache_index->suspended_parents.empty()) [[unlikely]] {
             const SuspendedParent* suspended =
                 cache_index->parent_links[static_cast<std::size_t>(from.lcm_block_id)].suspended;
             if (suspended != nullptr && suspended->watched_slot == from.slot_index) {
@@ -1979,7 +1979,8 @@ private:
         link.order_it = cache_index.parent_order.Insert(node);
     }
 
-    static void eraseParentFromOrder(CacheEntries& cache_index, std::int32_t parent_id) noexcept {
+    [[gnu::cold, gnu::noinline]] static void eraseParentFromOrder(CacheEntries& cache_index,
+                                                                  std::int32_t parent_id) noexcept {
         if (cache_index.parent_links.empty()) {
             return;
         }
@@ -2011,7 +2012,7 @@ private:
 
     static void resumeParentOnRelease(void* context, std::int32_t parent_id, std::int32_t remaining_occupied) noexcept {
         auto& cache_index = *static_cast<CacheEntries*>(context);
-        if (cache_index.parent_links.empty() || parent_id <= 0 ||
+        if (cache_index.suspended_parents.empty() || parent_id <= 0 ||
             static_cast<std::size_t>(parent_id) >= cache_index.parent_links.size()) {
             return;
         }
@@ -2090,9 +2091,13 @@ private:
             if (parent.newest_access_epoch != prior_newest) {
                 rekeyParentOrder(cache_index, parent_id, parent.newest_access_epoch);
             }
-            const SuspendedParent* suspended = cache_index.parent_links[static_cast<std::size_t>(parent_id)].suspended;
-            if (suspended != nullptr && suspended->watched_slot < 0 && parent.count == pool.OccupiedCount(parent_id)) {
-                resumeParent(cache_index, parent_id);
+            if (!cache_index.suspended_parents.empty()) [[unlikely]] {
+                const SuspendedParent* suspended =
+                    cache_index.parent_links[static_cast<std::size_t>(parent_id)].suspended;
+                if (suspended != nullptr && suspended->watched_slot < 0 &&
+                    parent.count == pool.OccupiedCount(parent_id)) {
+                    resumeParent(cache_index, parent_id);
+                }
             }
         }
     }
@@ -2121,33 +2126,47 @@ private:
         }
     }
 
+    [[gnu::cold, gnu::noinline]] static void rescanAndRekeyParent(CacheEntries& cache_index, std::int32_t parent_id,
+                                                                  ParentEntries& parent) noexcept {
+        const std::uint64_t prior_newest = parent.newest_access_epoch;
+        rescanParentNewest(cache_index, parent_id, parent);
+        if (parent.newest_access_epoch != prior_newest) {
+            rekeyParentOrder(cache_index, parent_id, parent.newest_access_epoch);
+        }
+    }
+
+    [[gnu::cold, gnu::noinline]] static void resumeWatchedSlotOnUncount(CacheEntries& cache_index,
+                                                                        std::int32_t parent_id,
+                                                                        std::int32_t slot_index) noexcept {
+        if (cache_index.parent_links.empty()) {
+            return;
+        }
+        const SuspendedParent* suspended = cache_index.parent_links[static_cast<std::size_t>(parent_id)].suspended;
+        if (suspended != nullptr && suspended->watched_slot == slot_index) {
+            resumeParent(cache_index, parent_id);
+        }
+    }
+
     // An entry left `location`'s parent; the location index no longer shows it
     // there. When the last entry at the newest epoch leaves, the parent's
-    // children are rescanned.
+    // children are rescanned. Kept small so compilers inline the common
+    // decrement-only path into eraseEntry().
     static void uncountInParent(CacheEntries& cache_index, CacheBlockLocation location, std::uint64_t epoch) noexcept {
         if (cache_index.parent_entries.empty()) {
             return;
         }
         const std::int32_t parent_id = location.lcm_block_id;
         ParentEntries& parent = cache_index.parent_entries[static_cast<std::size_t>(parent_id)];
-        if (--parent.count == 0) {
+        if (--parent.count == 0) [[unlikely]] {
             parent = ParentEntries{};
             eraseParentFromOrder(cache_index, parent_id);
             return;
         }
-        const std::uint64_t prior_newest = parent.newest_access_epoch;
-        if (epoch == parent.newest_access_epoch && --parent.count_at_newest == 0) {
-            rescanParentNewest(cache_index, parent_id, parent);
+        if (epoch == parent.newest_access_epoch && --parent.count_at_newest == 0) [[unlikely]] {
+            rescanAndRekeyParent(cache_index, parent_id, parent);
         }
-        if (cache_index.parent_links.empty()) {
-            return;
-        }
-        if (parent.newest_access_epoch != prior_newest) {
-            rekeyParentOrder(cache_index, parent_id, parent.newest_access_epoch);
-        }
-        const SuspendedParent* suspended = cache_index.parent_links[static_cast<std::size_t>(parent_id)].suspended;
-        if (suspended != nullptr && suspended->watched_slot == location.slot_index) {
-            resumeParent(cache_index, parent_id);
+        if (!cache_index.suspended_parents.empty()) [[unlikely]] {
+            resumeWatchedSlotOnUncount(cache_index, parent_id, location.slot_index);
         }
     }
 
