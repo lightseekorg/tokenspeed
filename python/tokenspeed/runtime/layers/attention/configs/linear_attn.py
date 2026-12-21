@@ -89,6 +89,15 @@ class LinearAttnConfig(AttnComponentSpec):
             raise ValueError(
                 f"num_householder must be positive, got {self.num_householder}"
             )
+        if self.gdn_verify_backend == "flashinfer" and (
+            self.num_householder != 1 or self.decay_lower_bound is not None
+        ):
+            # The FlashInfer verify kernel implements the GDN recurrence only.
+            raise ValueError(
+                "--gdn-verify-backend flashinfer requires a GDN model "
+                f"(num_householder={self.num_householder}, "
+                f"decay_lower_bound={self.decay_lower_bound})"
+            )
         if self.num_k_heads % self.tp_size or self.num_v_heads % self.tp_size:
             raise ValueError(
                 f"linear-attention heads (k={self.num_k_heads}, "

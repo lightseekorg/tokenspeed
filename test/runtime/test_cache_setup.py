@@ -538,6 +538,27 @@ def _tiny_linear_attn(num_householder: int = 1):
     )
 
 
+@pytest.mark.parametrize(
+    "num_householder, decay_lower_bound", [(3, None), (1, -20.0), (3, -20.0)]
+)
+def test_flashinfer_verify_refuses_gdp_linear_attention(
+    num_householder, decay_lower_bound
+) -> None:
+    """The FlashInfer retained verify implements the GDN recurrence only, so a
+    GDP component (Householder products or a decay floor) refuses it at
+    startup instead of at its first verify."""
+    import dataclasses
+
+    gdn = dataclasses.replace(_tiny_linear_attn(), gdn_verify_backend="flashinfer")
+    assert gdn.gdn_verify_backend == "flashinfer"
+    with pytest.raises(ValueError, match="flashinfer requires a GDN model"):
+        dataclasses.replace(
+            gdn,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
+        )
+
+
 def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(text_config=SimpleNamespace()),
