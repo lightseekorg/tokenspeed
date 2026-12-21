@@ -125,7 +125,9 @@ def _reference(hidden, weights, ids):
     )
 
 
-@pytest.mark.parametrize("tokens", [1, 37, 63, 64, 65, 255, 1023, 1024, 1500])
+@pytest.mark.parametrize(
+    "tokens", [1, 37, 63, 64, 65, 255, 511, 512, 744, 1023, 1024, 1500]
+)
 @pytest.mark.parametrize("size", [512, 5120])
 def test_stage_matches_reference(tokens, size):
     torch.manual_seed(tokens * size)
@@ -212,10 +214,10 @@ def test_stage_token_count_does_not_recompile(eplb):
             hidden[:tokens], weights[:tokens], logical_ids, routing_prepared=routing
         )
 
-    for tokens in (1, 64, 1024):
+    for tokens in (1, 64, 512):
         stage(tokens)
     with assert_no_triton_compile(_stage_mxfp4_mega_moe_inputs_kernel):
-        for tokens in (2, 17, 63, 65, 200, 1023, 1025, 2048):
+        for tokens in (2, 17, 63, 65, 200, 511, 513, 744, 1023, 1025, 2048):
             stage(tokens)
 
 
@@ -301,11 +303,17 @@ def test_shared_block_m_does_not_recompile():
             None,
         )
 
-    # At block_m 16, more than 128 tokens would write past the buffer's 1024 rows.
-    for tokens in (1, 64, 128):
-        stage(tokens, 16)
+    # Warm one launch per staging tile size within the 1024-row scale buffer.
+    for tokens, block_m in ((1, 16), (64, 16), (512, 64)):
+        stage(tokens, block_m)
     with assert_no_triton_compile(_stage_mxfp4_mega_moe_inputs_kernel):
-        for tokens, block_m in ((2, 32), (65, 48), (300, 192), (512, 128)):
+        for tokens, block_m in (
+            (2, 32),
+            (65, 48),
+            (300, 192),
+            (512, 128),
+            (744, 192),
+        ):
             stage(tokens, block_m)
 
 
@@ -363,7 +371,7 @@ def _stage_routing(weights, ids, *, live_requests, routing_prepared):
     return topk_idx, topk_weights
 
 
-@pytest.mark.parametrize("tokens", [1, 37, 64, 1500])
+@pytest.mark.parametrize("tokens", [1, 37, 64, 512, 1500])
 @pytest.mark.parametrize("eplb", [False, True])
 def test_routing_only_staging_matches_full_staging(tokens, eplb):
     """Verify routing-only staging matches full staging with EPLB and masking.
@@ -425,8 +433,8 @@ def test_routing_only_staging_does_not_recompile():
         )
 
     # One launch per staging tile size compiles every variant.
-    for tokens in (1, 64, 1024):
+    for tokens in (1, 64, 512):
         stage(tokens)
     with assert_no_triton_compile(_stage_mxfp4_mega_moe_inputs_kernel):
-        for tokens in (2, 63, 65, 1023, 1025, 1500):
+        for tokens in (2, 63, 65, 511, 513, 1023, 1025, 1500):
             stage(tokens)
