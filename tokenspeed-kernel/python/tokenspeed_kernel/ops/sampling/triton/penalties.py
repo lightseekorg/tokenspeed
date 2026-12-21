@@ -49,6 +49,7 @@ def _apply_penalties_logit_bias_inplace_kernel(
     counts_row_stride: tl.constexpr,
     bias_row_stride: tl.constexpr,
     prompt_mask_row_stride: tl.constexpr,
+    prompt_mask_col_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_TOKENS_PER_REQ: tl.constexpr,
 ):
@@ -86,7 +87,9 @@ def _apply_penalties_logit_bias_inplace_kernel(
     if prompt_mask_ptr is not None:  # noqa: SIM102
         if rep != 1.0:
             words = tl.load(
-                prompt_mask_ptr + pool_idx * prompt_mask_row_stride + cols // 32,
+                prompt_mask_ptr
+                + pool_idx * prompt_mask_row_stride
+                + (cols // 32) * prompt_mask_col_stride,
                 mask=mask,
                 other=0,
             )
@@ -193,6 +196,7 @@ def apply_penalties_logit_bias_inplace(
         counts_row_stride=counts.stride(0),
         bias_row_stride=logit_bias.stride(0),
         prompt_mask_row_stride=prompt_mask.stride(0) if prompt_mask is not None else 0,
+        prompt_mask_col_stride=prompt_mask.stride(1) if prompt_mask is not None else 0,
         BLOCK_SIZE=1024,
         NUM_TOKENS_PER_REQ=num_tokens_per_req,
         num_warps=4,
@@ -289,20 +293,26 @@ def _set_prompt_mask_bits_kernel(
     slots_ptr,
     tokens_ptr,
     total,
+    slots_stride,
+    tokens_stride,
     mask_row_stride: tl.constexpr,
+    mask_col_stride: tl.constexpr,
     vocab_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     valid = offs < total
-    slots = tl.load(slots_ptr + offs, mask=valid, other=0).to(tl.int64)
-    tokens = tl.load(tokens_ptr + offs, mask=valid, other=-1).to(tl.int64)
+    offs = offs.to(tl.int64)
+    slots = tl.load(slots_ptr + offs * slots_stride, mask=valid, other=0).to(tl.int64)
+    tokens = tl.load(tokens_ptr + offs * tokens_stride, mask=valid, other=-1).to(
+        tl.int64
+    )
     valid = valid & (tokens >= 0) & (tokens < vocab_size)
     bits = (tl.full(tokens.shape, 1, tl.int32) << (tokens % 32).to(tl.int32)).to(
         tl.int32
     )
     tl.atomic_or(
-        mask_ptr + slots * mask_row_stride + tokens // 32,
+        mask_ptr + slots * mask_row_stride + (tokens // 32) * mask_col_stride,
         bits,
         sem="relaxed",
         mask=valid,
@@ -320,8 +330,15 @@ def set_prompt_mask_bits(
     ``prompt_mask`` is int32 ``[pool, ceil(vocab_size / 32)]``, one bit per
     token id. Ids outside ``[0, vocab_size)`` are skipped.
     """
-    if prompt_mask.dtype != torch.int32 or prompt_mask.ndim != 2:
-        raise ValueError("prompt_mask must be a 2D int32 tensor")
+    if (
+        prompt_mask.dtype != torch.int32
+        or prompt_mask.ndim != 2
+        or prompt_mask.shape[1] < triton.cdiv(vocab_size, 32)
+    ):
+        raise ValueError(
+            "prompt_mask must be int32 [pool, ceil(vocab_size / 32)], "
+            f"got {prompt_mask.dtype} {tuple(prompt_mask.shape)}"
+        )
     if slots.shape != tokens.shape or slots.ndim != 1:
         raise ValueError("slots and tokens must be 1D and the same length")
     total = int(tokens.numel())
@@ -332,7 +349,10 @@ def set_prompt_mask_bits(
         slots,
         tokens,
         total,
+        slots.stride(0),
+        tokens.stride(0),
         mask_row_stride=prompt_mask.stride(0),
+        mask_col_stride=prompt_mask.stride(1),
         vocab_size=vocab_size,
         BLOCK_SIZE=1024,
         num_warps=4,

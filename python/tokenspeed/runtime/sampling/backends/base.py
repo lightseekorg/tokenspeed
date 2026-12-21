@@ -903,6 +903,27 @@ class SamplingBackend(ABC):
             self.config.vocab_size,
         )
 
+    def warmup_prompt_mask(self) -> None:
+        """Compile the prompt-mask writer before the first penalized request.
+
+        Warm-up and the startup requests never record prompt tokens, so
+        without this the first request with ``repetition_penalty != 1``
+        compiles ``set_prompt_mask_bits`` on the forward thread. The launch
+        matches record_prompt_tokens' (int32 vectors) and writes no bit: its
+        one token id is outside the vocabulary. No-op without a prompt mask.
+        """
+        if self._prompt_mask is None:
+            return
+        from tokenspeed_kernel.ops.sampling.triton import set_prompt_mask_bits
+
+        device = self._prompt_mask.device
+        set_prompt_mask_bits(
+            self._prompt_mask,
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.full((1,), self.config.vocab_size, dtype=torch.int32, device=device),
+            self.config.vocab_size,
+        )
+
     def reset_capture_state(self) -> None:
         """Clear any per-pool state that warm-up iterations may have dirtied
         before CUDA graph capture. Warm-up runs sample()/verify() against

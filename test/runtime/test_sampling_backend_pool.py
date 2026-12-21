@@ -996,6 +996,63 @@ class TestRepetitionPenaltyCoversPrompt:
 
         assert [prompt(1), prompt(2), prompt(3)] == [[5, 6], [], [8, 10, 11]]
 
+    def test_logprobs_read_pre_penalty_logits(self, backend_cls):
+        # With output logprobs on, the sampled token's logprob and the top
+        # logprobs (read from next_token_logits after sampling; fp32 logits
+        # are not copied by .float()) both see the logits before penalties.
+        backend = backend_cls(
+            dataclasses.replace(_make_config(), enable_output_logprobs=True)
+        )
+        backend.prepare_step(
+            admission_ids=[1],
+            request_pool_indices=[1],
+            sampling_params_list=[_sp("rep", top_k=1, repetition_penalty=1.5)],
+        )
+        backend.record_prompt_tokens([1], [[5]])
+        logits = torch.zeros((1, VOCAB), device="cuda")
+        logits[:, 5], logits[:, 9] = 2.0, 1.8
+        before = logits.clone()
+        info = SamplingBatchInfo(
+            req_pool_indices=torch.tensor([1], dtype=torch.int32, device="cuda"),
+            valid_cache_lengths=torch.zeros(
+                (POOL + 1,), dtype=torch.int32, device="cuda"
+            ),
+            vocab_size=VOCAB,
+            device="cuda",
+        )
+        output = LogitsProcessorOutput(next_token_logits=logits)
+        sampled, _ = backend.sample(output, info)
+        assert sampled.tolist() == [9]
+        torch.testing.assert_close(logits, before, rtol=0, atol=0)
+        torch.testing.assert_close(
+            output.next_token_logprobs,
+            torch.log_softmax(before, dim=-1)[:, 9],
+            rtol=0,
+            atol=1e-6,
+        )
+
+    def test_warmup_compiles_the_mask_writer_without_writing(self, backend_cls):
+        from unittest import mock
+
+        from tokenspeed_kernel.ops.sampling.triton import penalties
+
+        backend = backend_cls(_make_config())
+        kernel = penalties._set_prompt_mask_bits_kernel
+        kernel.device_caches.clear()
+        backend.warmup_prompt_mask()
+        assert torch.count_nonzero(backend._prompt_mask).item() == 0
+        backend.prepare_step(
+            admission_ids=[1],
+            request_pool_indices=[1],
+            sampling_params_list=[_sp("rep", repetition_penalty=1.5)],
+        )
+        with mock.patch.object(
+            kernel, "_do_compile", wraps=kernel._do_compile
+        ) as compiles:
+            backend.record_prompt_tokens([1], [[5, 7, 5]])
+        assert compiles.call_count == 0
+        assert backend._prompt_mask[1, 0].item() == (1 << 5) | (1 << 7)
+
 
 class TestPrepareStepGuardRails:
     """Cheap boundary asserts in base.prepare_step. Cost is negligible and

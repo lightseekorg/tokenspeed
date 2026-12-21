@@ -309,6 +309,49 @@ def test_prompt_mask_bits_reuse_compile_across_batch_sizes(device: str) -> None:
     assert words[0].eq(0).all() and words[2, 1:].eq(0).all()
 
 
+def test_prompt_mask_bits_follow_strides(device: str) -> None:
+    vocab = 100
+    words = (vocab + 31) // 32
+    # Every other word of a wider buffer: the mask view's columns have stride 2.
+    storage = torch.zeros((3, 2 * words), dtype=torch.int32, device=device)
+    mask = storage[:, ::2]
+    tokens = torch.tensor([5, 6, 7, 40], dtype=torch.int32, device=device)[::2]
+    slots = torch.tensor([2], dtype=torch.int32, device=device).expand(2)
+    assert tokens.stride(0) == 2 and slots.stride(0) == 0
+    set_prompt_mask_bits(mask, slots, tokens, vocab)
+    words_cpu = mask.cpu()
+    assert words_cpu[2, 0] == (1 << 5) | (1 << 7)
+    assert words_cpu[2, 1:].eq(0).all() and words_cpu[:2].eq(0).all()
+    assert torch.count_nonzero(storage[:, 1::2]).item() == 0
+
+
+def test_penalty_kernel_reads_strided_prompt_mask(device: str) -> None:
+    vocab = 70
+    words = (vocab + 31) // 32
+    pool = torch.tensor([1], dtype=torch.int32, device=device)
+    counts = torch.zeros((2, vocab), dtype=torch.int32, device=device)
+    bias = torch.zeros_like(counts, dtype=torch.bfloat16)
+    rep = torch.tensor([1.0, 2.0], dtype=torch.bfloat16, device=device)
+    zero = torch.zeros_like(rep)
+    # Mask words interleaved with words of all ones that must not be read.
+    storage = torch.full((2, 2 * words), -1, dtype=torch.int32, device=device)
+    mask = storage[:, ::2]
+    mask.zero_()
+    set_prompt_mask_bits(
+        mask,
+        torch.ones(2, dtype=torch.int32, device=device),
+        torch.tensor([3, 69], dtype=torch.int32, device=device),
+        vocab,
+    )
+    logits = torch.ones((1, vocab), device=device)
+    apply_penalties_logit_bias_inplace(
+        logits, pool, counts, bias, zero, zero, rep, prompt_mask=mask
+    )
+    expected = torch.ones((1, vocab), device=device)
+    expected[0, [3, 69]] = 0.5
+    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+
+
 def test_accumulate_counts_inplace_matches_index_put_reference(device: str) -> None:
     counts = torch.zeros((4, 64), dtype=torch.int32, device=device)
     counts[1, 10] = 5

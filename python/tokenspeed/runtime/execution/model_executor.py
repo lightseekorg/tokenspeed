@@ -1665,6 +1665,8 @@ class ModelExecutor:
         self.sampling_backend.warmup_sampling_offsets(
             self.runtime_states.valid_cache_lengths
         )
+        if self._records_prompt_tokens:
+            self.sampling_backend.warmup_prompt_mask()
 
         # The accepted-input commit of _update_runtime_state.
         tail = self.runtime_states.ngram_accepted_tokens
