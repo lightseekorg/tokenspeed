@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     index_k_scale_dtype,
@@ -1970,6 +1971,7 @@ def _launch_set_mla_kv_buffer(
     kernel[grid](*args, **kwargs, **options)
 
 
+@profile_function("kvcache", "mla_scatter", profile=OpProfile("mla_cache_scatter.v1"))
 def set_mla_kv_buffer_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
@@ -2538,6 +2540,7 @@ def _get_mla_kv_buffer_per_loc_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@profile_function("kvcache", "mla_gather", profile=OpProfile("mla_cache_gather.v1"))
 def get_mla_kv_buffer_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,

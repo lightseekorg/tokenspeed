@@ -1079,6 +1079,7 @@ class HostDataPlane:
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
         history: tuple[list[int], list[int], list[list[int]]] | None,
         retirement_id: int | None = None,
+        forward_id: int | None = None,
     ) -> _Dispatched | None:
         """Run one round's plan; the forward to complete later, if one ran.
 
@@ -1100,6 +1101,8 @@ class HostDataPlane:
                 slots, prefix lengths and tokens); None when no row needs
                 one.
             retirement_id: The host's fence for snapshots and scheduler aborts.
+            forward_id: The Rust pending forward's exact identity, None when
+                called without the host bridge. Observation metadata only.
         """
         dp_metadata = None
         idle_forward = False
@@ -1218,6 +1221,8 @@ class HostDataPlane:
         self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
         if results is None:
             return None
+        if results.profile_identity is not None and forward_id is not None:
+            results.profile_identity.bind_forward_id(forward_id)
         if self._signal_emitter is not None:
             self._signal_emitter.emit_forward_done(results.copy_event)
         return _Dispatched(

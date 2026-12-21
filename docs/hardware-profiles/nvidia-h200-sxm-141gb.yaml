@@ -1,0 +1,79 @@
+schema_version: 2
+name: NVIDIA H200 SXM 141GB
+device: {
+  vendor: NVIDIA, sku: H200, compute_capability: "9.0", form_factor: SXM,
+  memory_gb: 141, power_watts: 700, partition: full_device,
+  match_names: ["NVIDIA H200", "NVIDIA H200 141GB HBM3e"]}
+units: {compute: FLOP/s, hbm: byte/s}
+hbm_bytes_per_second: 4800000000000
+bandwidth_source_id: nvidia-spec
+
+compute_flops_per_second:
+  bf16_tensor: 989500000000000
+  fp16_tensor: 989500000000000
+  fp8_e4m3_tensor: 1979000000000000
+  fp32_simt: 67000000000000
+  bf16_simt: 134000000000000
+  tf32_tensor: 494500000000000
+compute_metadata:
+  bf16_tensor: &tensor {
+    precision: bf16, engine: tensor, sparsity: dense, source_id: nvidia-spec,
+    published_value: 1979, published_unit: TFLOP/s,
+    published_sparsity: sparse, dense_conversion_factor: 0.5}
+  fp16_tensor: {<<: *tensor, precision: fp16}
+  fp8_e4m3_tensor: {<<: *tensor, precision: fp8_e4m3, published_value: 3958}
+  tf32_tensor: {<<: *tensor, precision: tf32, published_value: 989}
+  fp32_simt: {<<: *tensor, precision: fp32, engine: simt, published_value: 67,
+              published_sparsity: dense, dense_conversion_factor: 1}
+  bf16_simt: {
+    kind: derived, precision: bf16, engine: simt, sparsity: dense, source_id: nvidia-cuda-throughput,
+    derivation: {base_compute_type: fp32_simt, throughput_ratio: 2, compute_capability: "9.0",
+      source_id: nvidia-cuda-throughput, reference: cc9_scalar_fma_throughput_ratio,
+      explanation: "CC 9.0 scalar FMA throughput is twice the FP32 rate at the same clock."}}
+
+communication_capacities:
+  - &ipc {
+      id: nvlink4-eighteen-link-trtllm-ipc-oneshot, bytes_per_second: 450000000000,
+      scope: per_rank, direction: one_direction, normalization: nccl_tests_bus_bytes,
+      placement: single_node, topology: single_node_nvswitch, transport: nvlink,
+      backend: trtllm, algorithm: oneshot, protocol: lamport, world_size: 8,
+      source_id: nvidia-hopper-nvlink4, conversion_source_id: nvidia-hopper-nvlink4,
+      normalization_source_id: nvidia-nccl-tests,
+      published_value: 25, published_unit: GB/s, published_direction: one_direction,
+      published_scope: per_link, conversion_factor: 1, active_link_count: 18,
+      link_version: 6, link_generation: "4.0", link_version_source_id: nvidia-nvml-version,
+      required_link_rate_bytes_per_second: 26562000000,
+      conversion_reason: "Eighteen verified NVLink 4.0 links at 25 GB/s each per direction (450 GB/s uni / 900 GB/s bi).",
+      normalization_reason: "NCCL-tests equivalent bytes per rank over the full op span."}
+  - {<<: *ipc, id: nvlink4-eighteen-link-trtllm-ipc-twoshot, algorithm: twoshot}
+  - {<<: *ipc, id: nvlink4-eighteen-link-trtllm-mnnvl-oneshot, protocol: mnnvl,
+     normalization: trtllm_mnnvl_oneshot_remote_payload,
+     normalization_source_id: nvidia-cuda-multicast, addressing_source_id: nvidia-cuda-multicast,
+     normalization_reason: "Each rank sends S multicast bytes and receives (P-1)S. Use the larger directional ratio."}
+
+source: NVIDIA H200 Tensor Core GPU datasheet (H200 SXM 141GB HBM3e). Dense tensor rates use half the published sparse peak.
+sources:
+  - {id: nvidia-cuda-throughput, accessed: "2026-12-21",
+     title: "CUDA C++ Programming Guide 12.8.2 arithmetic throughput Table 4",
+     url: "https://docs.nvidia.com/cuda/archive/12.8.2/cuda-c-programming-guide/index.html#arithmetic-instructions",
+     document_version: "CC 9.0 scalar native 16-bit 256 and FP32 128 results/SM/cycle; BF16 packed intrinsic guidance 5.4.1.1"}
+  - {id: nvidia-spec, accessed: "2026-12-21",
+     title: "NVIDIA H200 Tensor Core GPU",
+     url: "https://www.nvidia.com/en-us/data-center/h200/",
+     document_version: "H200 SXM: 141GB HBM3e, 4.8 TB/s, 700W, FP8 3958/1979, BF16/FP16 1979/989.5, TF32 989/494.5, FP32 67 TFLOP/s, 900 GB/s NVLink"}
+  - {id: nvidia-hopper-nvlink4, accessed: "2026-12-21",
+     title: "NVIDIA Hopper Architecture In-Depth, fourth-generation NVLink",
+     url: "https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/",
+     document_version: "NVLink 4.0: 18 links per Hopper SXM GPU at 25 GB/s unidirectional (50 GB/s bidirectional) per link"}
+  - {id: nvidia-nvml-version, accessed: "2026-12-21",
+     title: "NVIDIA CUDA Python NVML NvlinkVersion enum",
+     url: "https://nvidia.github.io/cuda-python/cuda-bindings/13.4.4/module/generated/cuda.bindings.nvml.NvlinkVersion.html",
+     document_version: "cuda-bindings 13.4.4; raw enum 6 is NVLink 4.0"}
+  - {id: nvidia-nccl-tests, accessed: "2026-12-21",
+     title: "NVIDIA NCCL-tests performance and bus bandwidth convention",
+     url: "https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md",
+     document_version: "AllReduce/AllGather/ReduceScatter equivalent per-rank traffic convention"}
+  - {id: nvidia-cuda-multicast, accessed: "2026-12-21",
+     title: "NVIDIA CUDA C++ Programming Guide 12.6, multicast support",
+     url: "https://docs.nvidia.com/cuda/archive/12.6.3/cuda-c-programming-guide/index.html#multicast-support",
+     document_version: "CUDA 12.6.3; cuMulticastCreate/AddDevice/BindMem mappings use NVLink SHARP with NVSwitch"}

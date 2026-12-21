@@ -31,6 +31,11 @@ from typing import Any, Literal
 
 import torch
 from tokenspeed_kernel.compile_monitor import is_serving
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    profile_session_active,
+    wrap_op_for_profiling,
+)
 from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu_layout import (
     interleave_linear_and_gate,
     swizzle_blockscale_2d,
@@ -59,7 +64,7 @@ from tokenspeed_kernel.platform import (
     pdl_enabled,
 )
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
-from tokenspeed_kernel.registry import KernelRegistry, Priority
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, Priority
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
@@ -2768,6 +2773,18 @@ def _use_mv(
     )
 
 
+_profiled_triton_bf16x3_gemm_fp32 = wrap_op_for_profiling(
+    triton_bf16x3_gemm_fp32,
+    spec=KernelSpec(
+        name="triton_bf16x3_gemm_fp32",
+        family="gemm",
+        mode="mv",
+        solution="triton",
+    ),
+    profile=OpProfile("dense_mv.v1"),
+)
+
+
 def mv(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -2829,6 +2846,8 @@ def mv(
         *_mv_alignment(x, weight, out),
     )
     if impl is triton_bf16x3_gemm_fp32:
+        if profile_session_active():
+            return _profiled_triton_bf16x3_gemm_fp32(x, weight_split, out)
         return impl(x, weight_split, out)
     return impl(x, weight, out)
 

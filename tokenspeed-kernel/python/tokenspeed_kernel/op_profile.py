@@ -1,0 +1,1376 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Host metadata collection and offline costs for registered ops and layers."""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import re
+import sys
+import time
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
+from functools import lru_cache, partial, wraps
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Protocol
+from urllib.parse import quote
+
+import torch
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.profile_costs import CollectiveTraffic
+    from tokenspeed_kernel.registry import KernelSpec
+
+PROFILE_METADATA_COPY_LABEL = "Profiler integer metadata D2H"
+_SCALAR_TYPES = (type(None), bool, int, float, str)
+
+
+@dataclass
+class _IntegerSnapshot:
+    target: dict[str, tuple[int, ...] | None]
+    name: str
+    host: torch.Tensor
+
+    def resolve(self) -> None:
+        self.target[self.name] = tuple(self.host.tolist())
+
+
+class ProfileObserver(Protocol):
+    def record_func(
+        self, label: str, *, display_name: str
+    ) -> AbstractContextManager: ...
+    def snapshot_integer_values(
+        self, source: torch.Tensor, target: dict, name: str
+    ) -> None: ...
+    def snapshot_integer_selection(
+        self, producer: Callable, target: dict, inputs: dict, name: str
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class TensorDescription:
+    shape: tuple[int, ...]
+    dtype: str
+    stride: tuple[int, ...]
+    device: str
+    logical_bytes: int
+    storage_offset: int | None = None
+    pointer_mod256: int | None = None
+
+
+def _describe(
+    value: Any, path: str, result: dict[str, TensorDescription], storage=None
+) -> None:
+    if isinstance(value, torch.Tensor):
+        if storage is not None and value.numel():
+            storage[path] = (value.device, value.untyped_storage().data_ptr())
+        result[path] = TensorDescription(
+            tuple(value.shape),
+            str(value.dtype),
+            tuple(value.stride()),
+            str(value.device),
+            value.numel() * value.element_size(),
+            value.storage_offset(),
+            value.data_ptr() % 256,
+        )
+    elif isinstance(value, (tuple, list)):
+        for idx, item in enumerate(value):
+            _describe(item, f"{path}[{idx}]", result, storage)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _describe(item, f"{path}[{key!r}]", result)
+    elif is_dataclass(value) and not isinstance(value, type):
+        for item in fields(value):
+            _describe(getattr(value, item.name), f"{path}.{item.name}", result)
+
+
+def _snapshot_selection(
+    observer: ProfileObserver | ProfileSession, producer, target, inputs, name
+):
+    source = producer()
+    if (
+        source.dtype not in (torch.int32, torch.int64)
+        or not source.is_contiguous()
+        or not 0 < source.numel() <= 4096
+    ):
+        raise ValueError("Integer selection must be bounded and contiguous")
+    _describe(source, name, inputs)
+    observer.snapshot_integer_values(source.view(-1), target, name)
+
+
+def _record_torch_execution_context(arguments: dict[str, Any], metadata: dict) -> None:
+    """Read host-owned math settings during profiling; never query a device."""
+    matmul = torch.backends.cuda.matmul
+    for name in (
+        "allow_tf32",
+        "allow_fp16_reduced_precision_reduction",
+        "allow_bf16_reduced_precision_reduction",
+        "allow_fp16_accumulation",
+    ):
+        metadata[f"torch_matmul_{name}"] = getattr(matmul, name, None)
+    metadata.update(
+        torch_version=str(torch.__version__),
+        torch_cuda_version=torch.version.cuda,
+        torch_git_version=torch.version.git_version,
+        torch_float32_matmul_precision=torch.get_float32_matmul_precision(),
+        torch_preferred_blas_library=str(torch.backends.cuda.preferred_blas_library()),
+        profile_argument_names=tuple(arguments),
+        profile_none_arguments=tuple(k for k, v in arguments.items() if v is None),
+        profile_tensor_arguments=tuple(
+            k for k, v in arguments.items() if isinstance(v, torch.Tensor)
+        ),
+    )
+    for name, value in arguments.items():
+        if type(value) in (bool, int, float, str) or isinstance(value, torch.dtype):
+            metadata[f"profile_argument_{name}"] = (
+                str(value) if isinstance(value, torch.dtype) else value
+            )
+
+
+@dataclass(frozen=True)
+class OpProfile:
+    """Opt in a function for host metadata collection and offline cost analysis."""
+
+    cost_rule: str | None
+    scalar_args: tuple[str, ...] = ()
+    integer_tensor_args: tuple[str, ...] = ()
+    tensor_args: tuple[str, ...] = ()
+    metadata_preparer: Callable[[dict[str, Any]], None] | None = None
+    integer_tensor_max_elements: int = 4096
+
+    def __post_init__(self):
+        if (
+            type(self.integer_tensor_max_elements) is not int
+            or self.integer_tensor_max_elements < 1
+        ):
+            raise ValueError("integer_tensor_max_elements must be a positive integer")
+
+
+@dataclass(frozen=True)
+class OpRecord:
+    iter_id: int
+    layer_id: int | None
+    occurrence: int | None
+    inner_id: int
+    op_name: str
+    implementation: str
+    cost_rule: str | None
+    inputs: dict[str, TensorDescription]
+    outputs: dict[str, TensorDescription]
+    cpu_start_ns: int
+    cpu_duration_ns: int
+    error: str | None
+    trace_label: str
+    autocast_enabled: bool = False
+    scalar_args: dict[str, Any] = field(default_factory=dict)
+    tensor_values: dict[str, tuple[int, ...] | None] = field(default_factory=dict)
+    static_traits: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class LayerRecord:
+    iter_id: int
+    layer_id: int | None
+    occurrence: int
+    cpu_start_ns: int
+    cpu_duration_ns: int
+    error: str | None
+    trace_label: str
+
+
+@dataclass(frozen=True)
+class _Context:
+    session: ProfileSession
+    iter_id: int
+    layer_id: int | None
+    occurrence: int | None
+    metadata: dict[str, Any] | None = None
+
+
+_current: ContextVar[_Context | None] = ContextVar("op_profile_context", default=None)
+_recording_inputs: ContextVar[dict | None] = ContextVar("profile_inputs", default=None)
+_recording_values: ContextVar[dict | None] = ContextVar("profile_values", default=None)
+_recording_op: ContextVar[dict[str, Any] | None] = ContextVar(
+    "op_profile_recording_op", default=None
+)
+
+
+def current_op_metadata() -> dict[str, Any] | None:
+    return _recording_op.get()
+
+
+def profile_session_active() -> bool:
+    return _current.get() is not None
+
+
+@lru_cache(maxsize=128)
+def _profile_source_digest(path: str, modified_ns: int, size: int) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _unwrap_partial(implementation: Callable) -> Callable:
+    while isinstance(implementation, partial):
+        implementation = implementation.func
+    return implementation
+
+
+def _profile_source(implementation: Callable) -> tuple[str | None, str | None]:
+    try:
+        path = inspect.getsourcefile(_unwrap_partial(implementation))
+        if path is not None:
+            st = Path(path).stat()
+            return path, _profile_source_digest(path, st.st_mtime_ns, st.st_size)
+    except (OSError, TypeError):
+        pass
+    return None, None
+
+
+@dataclass(frozen=True)
+class _ImplementationEngineContract:
+    implementation: Callable
+    compute_type: str
+    contract_id: str
+
+
+def profile_engine_contract(*, compute_type: str, contract_id: str) -> Callable:
+    """Declare an implementation-owned compute contract without wrapping it."""
+    if (
+        not isinstance(compute_type, str)
+        or not compute_type.endswith(("_simt", "_tensor"))
+        or not isinstance(contract_id, str)
+        or not contract_id
+    ):
+        raise ValueError("Invalid implementation engine contract")
+
+    def declare(implementation: Callable) -> Callable:
+        implementation._tokenspeed_profile_engine_contract = (
+            _ImplementationEngineContract(implementation, compute_type, contract_id)
+        )
+        return implementation
+
+    return declare
+
+
+def _implementation_engine_contract(implementation: Callable) -> tuple[str, str] | None:
+    contract = getattr(implementation, "_tokenspeed_profile_engine_contract", None)
+    if (
+        not isinstance(contract, _ImplementationEngineContract)
+        or contract.implementation is not implementation
+        or not isinstance(contract.compute_type, str)
+        or not contract.compute_type.endswith(("_simt", "_tensor"))
+        or not isinstance(contract.contract_id, str)
+        or not contract.contract_id
+    ):
+        return None
+    return contract.compute_type, contract.contract_id
+
+
+def record_selected_kernel(
+    name: str, solution: str, *, implementation: Callable
+) -> None:
+    """Attach the actual leaf and its implementation-owned proof to this op."""
+    metadata = current_op_metadata()
+    if metadata is None:
+        return
+    if (
+        not isinstance(name, str)
+        or not name
+        or not isinstance(solution, str)
+        or not solution
+    ):
+        raise ValueError("Selected kernel identity requires name and solution")
+    contract = _implementation_engine_contract(implementation)
+    compute_type, engine_contract_id = (
+        contract if contract is not None else (None, None)
+    )
+    source_path, source_sha256 = _profile_source(implementation)
+    for key, value in (
+        ("selected_kernel_names", name),
+        ("selected_solutions", solution),
+        ("selected_compute_types", compute_type),
+        ("selected_engine_contract_ids", engine_contract_id),
+        ("selected_source_paths", source_path),
+        ("selected_source_sha256s", source_sha256),
+    ):
+        metadata[key] = (*metadata.get(key, ()), value)
+    single = len(metadata["selected_kernel_names"]) == 1
+    metadata.update(
+        selected_kernel_name=name if single else None,
+        selected_solution=solution if single else None,
+        selected_compute_type=compute_type if single else None,
+        selected_engine_contract_id=engine_contract_id if single else None,
+    )
+
+
+class ProfileSession:
+    """Collect host metadata within explicit, synchronous iteration windows."""
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        model_id: str,
+        rank: int,
+        backend: str,
+        max_metadata_bytes: int | None = None,
+    ) -> None:
+        if backend not in {"none", "nvtx", "torch"}:
+            raise ValueError(f"Unsupported recording backend: {backend}")
+        if max_metadata_bytes is not None and (
+            type(max_metadata_bytes) is not int or max_metadata_bytes < 1
+        ):
+            raise ValueError("max_metadata_bytes must be a positive integer")
+        self.backend, self.run_id, self.model_id, self.rank = (
+            backend,
+            run_id,
+            model_id,
+            rank,
+        )
+        self.max_metadata_bytes = max_metadata_bytes
+        self.ops: list[OpRecord] = []
+        self.layers: list[LayerRecord] = []
+        self._identities: dict[int, tuple[object, int | None]] = {}
+        self._iterations: set[int] = set()
+        self._active = False
+        self._counts: dict[tuple[int, int | None], int] = {}
+        self._occurrences: dict[tuple[int, int | None], int] = {}
+        self._timeline: ProfileObserver | None = None
+        self._pending: list[_IntegerSnapshot] = []
+        self._pending_metadata_bytes = 0
+        self._unavailable_snapshots: list[tuple[int, str, str]] = []
+        self._copy_streams: set[torch.cuda.Stream] = set()
+
+    @staticmethod
+    def current() -> ProfileSession | None:
+        ctx = _current.get()
+        return ctx.session if ctx is not None else None
+
+    def record_func(self, label: str, *, display_name: str | None = None):
+        if self._timeline is not None:
+            return self._timeline.record_func(
+                label, display_name=label if display_name is None else display_name
+            )
+        if self.backend == "nvtx":
+            return torch.cuda.nvtx.range(label)
+        if self.backend == "torch":
+            return torch.profiler.record_function(label)
+        return nullcontext()
+
+    def trace_label(
+        self,
+        *,
+        level: str,
+        name: str,
+        iter_id: int,
+        layer_id: int | None,
+        occurrence: int | None,
+        inner_id: int | None,
+    ) -> str:
+        identity = "ts.profile/" + "/".join(
+            quote(str(v), safe="")
+            for v in (
+                self.run_id,
+                self.model_id,
+                self.rank,
+                level,
+                iter_id,
+                layer_id,
+                occurrence,
+                inner_id,
+            )
+        )
+        readable = quote(name, safe="._")
+        scope = f"layer={layer_id} | {'op=' if level == 'op' else ''}{readable}"
+        call = inner_id if level == "op" else occurrence
+        return f"{scope} | rank={self.rank} iter={iter_id} call={call} | {identity}"
+
+    def bind_layer(self, instance: object, *, layer_id: int | None) -> None:
+        if self._active:
+            raise RuntimeError("Bind layer identities before recording")
+        if layer_id is not None and layer_id < 0:
+            raise ValueError("layer_id must be nonnegative")
+        self._identities[id(instance)] = (instance, layer_id)
+
+    def is_bound(self, instance: object) -> bool:
+        return id(instance) in self._identities
+
+    @contextmanager
+    def observe(self, observer: ProfileObserver) -> Iterator[None]:
+        if self._timeline is not None or self._active:
+            raise RuntimeError(
+                "Nested observers or attachment during an iteration are unsupported"
+            )
+        self._timeline = observer
+        try:
+            yield
+        finally:
+            if self._active:
+                raise RuntimeError("Exit iteration before detaching its observer")
+            self._timeline = None
+
+    def observed_by(self, observer: ProfileObserver) -> bool:
+        return self._timeline is observer
+
+    def snapshot_integer_values(
+        self, source: torch.Tensor, target: dict, name: str
+    ) -> None:
+        if self._timeline is not None:
+            self._timeline.snapshot_integer_values(source, target, name)
+        elif source.device.type == "cpu":
+            target[name] = tuple(source.tolist())
+        elif self.backend == "torch" and source.is_cuda:
+            nbytes = source.numel() * source.element_size()
+            if (
+                self.max_metadata_bytes is not None
+                and self._pending_metadata_bytes + nbytes > self.max_metadata_bytes
+            ):
+                target[name] = None
+                self._unavailable_snapshots.append(
+                    (id(target), name, "torch_metadata_byte_capacity")
+                )
+                return
+            stream = torch.cuda.current_stream(source.device)
+            with torch.profiler.record_function(PROFILE_METADATA_COPY_LABEL):
+                host = torch.empty_like(source, device="cpu", pin_memory=True)
+                host.copy_(source, non_blocking=True)
+                source.record_stream(stream)
+            self._pending_metadata_bytes += nbytes
+            self._pending.append(_IntegerSnapshot(target, name, host))
+            self._copy_streams.add(stream)
+
+    @contextmanager
+    def batch_metadata(self, metadata: dict[str, Any]) -> Iterator[None]:
+        ctx = _current.get()
+        if ctx is None or ctx.session is not self:
+            raise RuntimeError("Batch metadata requires an active iteration")
+        token = _current.set(replace(ctx, metadata=metadata))
+        try:
+            yield
+        finally:
+            _current.reset(token)
+
+    @contextmanager
+    def layer(
+        self, instance: object, *, name: str, display_name: str
+    ) -> Iterator[None]:
+        ctx = _current.get()
+        if ctx is None or ctx.session is not self:
+            yield
+            return
+        identity = self._identities.get(id(instance))
+        if identity is None:
+            raise ValueError("Bind the layer instance before recording")
+        layer_id = identity[1]
+        key = (ctx.iter_id, layer_id)
+        occ = self._occurrences.get(key, 0)
+        self._occurrences[key] = occ + 1
+        token = _current.set(_Context(self, ctx.iter_id, layer_id, occ, ctx.metadata))
+        label = self.trace_label(
+            level="layer",
+            name=name,
+            iter_id=ctx.iter_id,
+            layer_id=layer_id,
+            occurrence=occ,
+            inner_id=None,
+        )
+        start, error = time.perf_counter_ns(), None
+        try:
+            with self.record_func(label, display_name=display_name):
+                yield
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            _current.reset(token)
+            self.layers.append(
+                LayerRecord(
+                    ctx.iter_id,
+                    layer_id,
+                    occ,
+                    start,
+                    time.perf_counter_ns() - start,
+                    error,
+                    label,
+                )
+            )
+
+    @contextmanager
+    def watch_module(
+        self, module: torch.nn.Module, *, layer_id: int | None, name: str
+    ) -> Iterator[None]:
+        self.bind_layer(module, layer_id=layer_id)
+        if getattr(module.forward, "_tokenspeed_profiled_layer", False):
+            yield
+            return
+        stack: list = []
+
+        def before(instance, args):
+            ctx = _current.get()
+            if ctx is not None and ctx.session is self:
+                scope = self.layer(instance, name=name, display_name=name)
+                scope.__enter__()
+                stack.append(scope)
+
+        def after(instance, args, output):
+            if stack:
+                stack.pop().__exit__(*sys.exc_info())
+
+        first = module.register_forward_pre_hook(before)
+        try:
+            last = module.register_forward_hook(after, always_call=True)
+            try:
+                yield
+            finally:
+                last.remove()
+        finally:
+            first.remove()
+            if stack:
+                err = sys.exc_info()
+                while stack:
+                    stack.pop().__exit__(*err)
+                if err[0] is None:
+                    raise RuntimeError("Unclosed module profiling scopes")
+
+    @contextmanager
+    def iteration(
+        self, *, iter_id: int, metadata: dict[str, Any] | None = None
+    ) -> Iterator[None]:
+        if self._active or _current.get() is not None:
+            raise RuntimeError("Nested or concurrent session windows are unsupported")
+        if iter_id in self._iterations:
+            raise ValueError(f"Iteration {iter_id} was already recorded")
+        self._iterations.add(iter_id)
+        self._active = True
+        token = _current.set(_Context(self, iter_id, None, None, metadata))
+        try:
+            yield
+        finally:
+            _current.reset(token)
+            self._active = False
+
+    def report(self, *, costs: CostRegistry) -> dict[str, Any]:
+        for stream in self._copy_streams:
+            stream.synchronize()
+        for snap in self._pending:
+            snap.resolve()
+        self._pending.clear()
+        self._pending_metadata_bytes = 0
+        self._copy_streams.clear()
+        result: dict[str, Any] = {
+            "schema_version": 1,
+            "run_id": self.run_id,
+            "model_id": self.model_id,
+            "rank": self.rank,
+            "timing_kind": "cpu_scope",
+            "backend": self.backend,
+            "execution_mode": "eager",
+            "ops": [asdict(r) for r in self.ops],
+            "layers": [asdict(r) for r in self.layers],
+            "analysis": costs.analyze(self),
+        }
+        if self._unavailable_snapshots:
+            targets = {id(op.tensor_values): op.trace_label for op in self.ops}
+            result["unavailable_integer_metadata"] = [
+                {"trace_label": targets[key], "name": name, "reason": reason}
+                for key, name, reason in self._unavailable_snapshots
+                if key in targets
+            ]
+        return result
+
+    def export(self, path: str | Path, *, costs: CostRegistry) -> None:
+        output = Path(path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(self.report(costs=costs), indent=2) + "\n")
+
+
+def profiled(*, level: str) -> Callable:
+    if level != "layer":
+        raise ValueError("Only layer profiling is implemented")
+
+    def decorate(fn: Callable) -> Callable:
+        if inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn):
+            raise TypeError("Profiling requires a synchronous function")
+
+        @wraps(fn)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            ctx = _current.get()
+            if ctx is None:
+                return fn(*args, **kwargs)
+            session = ctx.session
+            instance = args[0] if args else kwargs.get("self")
+            with session.layer(
+                instance,
+                name=f"{type(instance).__name__}.{fn.__name__}",
+                display_name=f"L{session._identities.get(id(instance), (None, None))[1]}",
+            ):
+                return fn(*args, **kwargs)
+
+        wrapped._tokenspeed_profiled_layer = True
+        return wrapped
+
+    return decorate
+
+
+def _profile_argument(arguments: dict[str, Any], path: str) -> Any:
+    """Resolve declared storage fields; never execute a property for metadata."""
+    pieces = path.split(".")
+    value = arguments.get(pieces[0])
+    for piece in pieces[1:]:
+        if value is None or not piece or piece.startswith("__"):
+            return None
+        if isinstance(value, dict):
+            value = value.get(piece)
+        elif isinstance(value, tuple) and piece in getattr(type(value), "_fields", ()):
+            value = value[type(value)._fields.index(piece)]
+        elif isinstance(value, torch.nn.Module):
+            fields_map = vars(value)
+            value = (
+                fields_map[piece]
+                if piece in fields_map
+                else next(
+                    (
+                        fields_map[reg][piece]
+                        for reg in ("_parameters", "_buffers", "_modules")
+                        if piece in fields_map.get(reg, {})
+                    ),
+                    None,
+                )
+            )
+        else:
+            try:
+                value = vars(value).get(piece)
+            except TypeError:
+                return None
+    return value
+
+
+def wrap_op_for_profiling(
+    fn: Callable, *, spec: KernelSpec, profile: OpProfile
+) -> Callable:
+    """Collect an existing synchronous function without changing its dispatch."""
+    target = _unwrap_partial(fn)
+    if (
+        not inspect.isfunction(target)
+        or inspect.iscoroutinefunction(target)
+        or inspect.isgeneratorfunction(target)
+    ):
+        raise TypeError(
+            "OpProfile currently supports synchronous registered functions only"
+        )
+    signature = inspect.signature(fn)
+    scalar_names = profile.scalar_args + tuple(
+        name
+        for name, values in spec.traits.items()
+        if len(values) > 1
+        and name in signature.parameters
+        and name not in profile.scalar_args + profile.integer_tensor_args
+    )
+    metadata_args = scalar_names + profile.integer_tensor_args + profile.tensor_args
+    if any(n.split(".", 1)[0] not in signature.parameters for n in metadata_args):
+        raise ValueError("Profile metadata arguments must name function parameters")
+    if len(metadata_args) != len(set(metadata_args)):
+        raise ValueError("Profile metadata arguments must be distinct")
+    op_name = f"{spec.family}.{spec.mode}"
+    static_traits = {
+        name: next(iter(values))
+        for name, values in spec.traits.items()
+        if len(values) == 1 and type(next(iter(values))) in _SCALAR_TYPES
+    }
+
+    @wraps(target)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        ctx = _current.get()
+        if ctx is None or _recording_op.get() is not None:
+            return fn(*args, **kwargs)
+        session = ctx.session
+        inputs: dict[str, TensorDescription] = {}
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        input_storage: dict = {}
+        for k, v in bound.arguments.items():
+            _describe(v, k, inputs, input_storage)
+        for name in profile.tensor_args:
+            _describe(_profile_argument(bound.arguments, name), name, inputs)
+        src_path, src_sha = _profile_source(fn)
+        scalar_args = {
+            **(ctx.metadata or {}),
+            "profile_source_path": src_path,
+            "profile_source_sha256": src_sha,
+            "profile_rank": session.rank,
+        }
+        _record_torch_execution_context(bound.arguments, scalar_args)
+        tensor_values: dict[str, tuple[int, ...] | None] = {}
+        for name in scalar_names:
+            val = _profile_argument(bound.arguments, name)
+            vals = val if isinstance(val, tuple) else (val,)
+            if any(type(item) not in _SCALAR_TYPES for item in vals):
+                if name in profile.scalar_args:
+                    raise TypeError(
+                        f"Profile argument {name} must contain host scalars"
+                    )
+                continue
+            scalar_args[name] = val
+        ckey = (ctx.iter_id, ctx.layer_id)
+        inner_id = session._counts.get(ckey, 0)
+        session._counts[ckey] = inner_id + 1
+        outputs: dict[str, TensorDescription] = {}
+        autocast = torch.is_autocast_enabled("cuda") or torch.is_autocast_enabled("cpu")
+        error, start = None, time.perf_counter_ns()
+        label = session.trace_label(
+            level="op",
+            name=op_name,
+            iter_id=ctx.iter_id,
+            layer_id=ctx.layer_id,
+            occurrence=ctx.occurrence,
+            inner_id=inner_id,
+        )
+        t_op, t_in, t_val = (
+            _recording_op.set(scalar_args),
+            _recording_inputs.set(inputs),
+            _recording_values.set(tensor_values),
+        )
+        try:
+            if spec.solution:
+                record_selected_kernel(spec.name, spec.solution, implementation=fn)
+            for name in profile.integer_tensor_args:
+                val = _profile_argument(bound.arguments, name)
+                _describe(val, name, inputs)
+                tensor_values[name] = None
+                if (
+                    isinstance(val, torch.Tensor)
+                    and 1 <= val.ndim <= 2
+                    and val.dtype in (torch.int32, torch.int64)
+                    and val.is_contiguous()
+                    and val.numel() <= profile.integer_tensor_max_elements
+                ):
+                    session.snapshot_integer_values(val.view(-1), tensor_values, name)
+            if profile.metadata_preparer is not None:
+                profile.metadata_preparer(bound.arguments)
+            start = time.perf_counter_ns()
+            with session.record_func(label, display_name=op_name):
+                result = fn(*args, **kwargs)
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        else:
+            output_storage: dict = {}
+            _describe(result, "return", outputs, output_storage)
+            scalar_args["output_aliases"] = tuple(
+                f"{o}={i}"
+                for o, ov in output_storage.items()
+                for i, iv in input_storage.items()
+                if ov == iv
+            )
+            return result
+        finally:
+            _recording_op.reset(t_op)
+            _recording_inputs.reset(t_in)
+            _recording_values.reset(t_val)
+            session.ops.append(
+                OpRecord(
+                    ctx.iter_id,
+                    ctx.layer_id,
+                    ctx.occurrence,
+                    inner_id,
+                    op_name,
+                    spec.name,
+                    profile.cost_rule,
+                    inputs,
+                    outputs,
+                    start,
+                    time.perf_counter_ns() - start,
+                    error,
+                    label,
+                    autocast,
+                    scalar_args,
+                    tensor_values,
+                    static_traits,
+                )
+            )
+
+    return wrapped
+
+
+@dataclass(frozen=True)
+class ComputeComponent:
+    useful_flops: int
+    compute_type: str | None
+    contract_id: str | None = None
+    missing_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.useful_flops) is not int or self.useful_flops < 0:
+            raise ValueError("Component FLOPs must be nonnegative integers")
+        if self.compute_type is not None and (
+            not isinstance(self.compute_type, str)
+            or not self.compute_type.endswith(("_simt", "_tensor"))
+        ):
+            raise ValueError("Component type must identify precision and engine")
+
+
+def record_integer_selection(name: str, producer: Callable[[], torch.Tensor]) -> None:
+    ctx, values, inputs = (
+        _current.get(),
+        _recording_values.get(),
+        _recording_inputs.get(),
+    )
+    if ctx is None or values is None or inputs is None:
+        return
+    values[name] = None
+    if ctx.session._timeline is not None:
+        ctx.session._timeline.snapshot_integer_selection(producer, values, inputs, name)
+    elif ctx.session.backend == "torch":
+        _snapshot_selection(ctx.session, producer, values, inputs, name)
+
+
+def profile_function(
+    family: str, name: str, *, profile: OpProfile, implementation: str | None = None
+) -> Callable:
+    from tokenspeed_kernel.registry import KernelSpec
+
+    def decorate(fn: Callable) -> Callable:
+        return wrap_op_for_profiling(
+            fn,
+            spec=KernelSpec(
+                name=fn.__name__ if implementation is None else implementation,
+                family=family,
+                mode=name,
+            ),
+            profile=profile,
+        )
+
+    return decorate
+
+
+def prepare_torch_dense_gemm_metadata(
+    arguments: dict[str, Any],
+    *,
+    lhs_name: str = "A",
+    rhs_name: str = "B",
+    allow_bf16_fp32: bool = False,
+) -> None:
+    """Record explicit CUDA BLAS compute_type for dense PyTorch GEMMs."""
+    metadata = current_op_metadata()
+    if (
+        metadata is None
+        or torch.version.hip is not None
+        or torch.is_autocast_enabled("cuda")
+    ):
+        return
+    lhs, rhs = arguments.get(lhs_name), arguments.get(rhs_name)
+    if not (
+        isinstance(lhs, torch.Tensor)
+        and isinstance(rhs, torch.Tensor)
+        and lhs.is_cuda
+        and rhs.is_cuda
+    ):
+        return
+    if lhs.dtype == rhs.dtype:
+        dtype = lhs.dtype
+    elif allow_bf16_fp32 and lhs.dtype == torch.bfloat16 and rhs.dtype == torch.float32:
+        dtype = torch.float32
+    else:
+        return
+    compute_type = {torch.bfloat16: "bf16_tensor", torch.float16: "fp16_tensor"}.get(
+        dtype
+    )
+    if dtype == torch.float32:
+        allow_tf32 = getattr(torch.backends.cuda.matmul, "allow_tf32", None)
+        prec = torch.get_float32_matmul_precision()
+        compute_type = (
+            "tf32_tensor"
+            if allow_tf32 is True or prec in {"high", "medium"}
+            else "fp32_simt" if allow_tf32 is False and prec == "highest" else None
+        )
+    if compute_type is not None:
+        metadata["compute_type"] = compute_type
+        metadata["compute_type_source"] = "torch_cuda_blas_contract.v1"
+
+
+def prepare_half_tensor_metadata(
+    arguments: dict[str, Any], *, operand: str = "q"
+) -> None:
+    """Record BF16/FP16 Tensor Core compute_type for CUDA FlashAttention/FlashMLA."""
+    metadata = current_op_metadata()
+    if (
+        metadata is None
+        or torch.version.hip is not None
+        or torch.is_autocast_enabled("cuda")
+        or arguments.get("is_fp8_kvcache") is True
+    ):
+        return
+    tensor = arguments.get(operand)
+    if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
+        return
+    ct = {torch.bfloat16: "bf16_tensor", torch.float16: "fp16_tensor"}.get(tensor.dtype)
+    if ct is not None:
+        metadata["compute_type"] = ct
+        metadata["compute_type_source"] = "flash_cuda_tensor_contract.v1"
+
+
+_FP8_BLOCK_MM_V2 = OpProfile(cost_rule="fp8_block_mm.v2")
+_FP8_SCALED_MM_V1 = OpProfile(cost_rule="fp8_scaled_mm.v1")
+_NVFP4_MM_V1 = OpProfile(cost_rule="nvfp4_mm.v1")
+_DENSE_MV_V1 = OpProfile(cost_rule="dense_mv.v1")
+_DENSE_ROUTER_V1 = OpProfile(cost_rule="dense_router.v1")
+_GROUPED_BF16_V1 = OpProfile(cost_rule="grouped_bf16_projection.v1")
+
+_BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
+    ("gemm", "mm", "torch_mm"): OpProfile(
+        "torch_mm.v1", metadata_preparer=prepare_torch_dense_gemm_metadata
+    ),
+    ("gemm", "bmm", "torch_bmm"): OpProfile(
+        "torch_bmm.v1", metadata_preparer=prepare_torch_dense_gemm_metadata
+    ),
+    ("gemm", "mm", "flashinfer_mm_bf16_small_n_splitk"): OpProfile("torch_mm.v1"),
+    ("gemm", "mm", "deepgemm_mm_fp8_blockscale"): OpProfile("fp8_block_mm.v1"),
+    **{
+        ("gemm", mode, name): _FP8_BLOCK_MM_V2
+        for mode, name in (
+            ("mm", "deepgemm_mm_fp8_blockscale_packed"),
+            ("mm", "triton_mm_fp8_blockscale"),
+            ("bmm", "triton_bmm_fp8_blockscale"),
+            ("mm", "flashinfer_mm_fp8_blockscale"),
+            ("mm", "flashinfer_mm_mxfp8"),
+            ("mm", "trtllm_cutedsl_mm_fp8_blockscale"),
+            ("mm", "trtllm_cutedsl_mm_fp8_blockscale_large_m"),
+            ("mm", "torch_mm_fp8_blockscale"),
+            ("bmm", "torch_bmm_fp8_blockscale"),
+        )
+    },
+    **{
+        ("gemm", mode, name): _FP8_SCALED_MM_V1
+        for mode, name in (
+            ("mm", "torch_mm_fp8_scaled"),
+            ("mm", "torch_mm_fp8_scaled_mnk"),
+            ("mm", "torch_mm_fp8_scaled_nkm"),
+            ("bmm", "torch_bmm_fp8_scaled"),
+            ("mm", "triton_mm_fp8_scaled"),
+            ("mm", "triton_mm_fp8_channel_small_m"),
+            ("mm", "flashinfer_mm_fp8_tensor_scaled"),
+            ("mm", "cute_dsl_mm_fp8_tensor_scaled_m1"),
+        )
+    },
+    **{
+        ("gemm", "mm", name): _NVFP4_MM_V1
+        for name in (
+            "cublaslt_mm_nvfp4",
+            "flashinfer_mm_nvfp4",
+            "flashinfer_cute_dsl_mm_nvfp4",
+            "flashinfer_cute_dsl_mm_nvfp4_a16",
+        )
+    },
+    ("gemm", "mv", "torch_decode_gemv"): OpProfile(
+        "dense_mv.v1",
+        metadata_preparer=partial(
+            prepare_torch_dense_gemm_metadata,
+            lhs_name="x",
+            rhs_name="weight",
+            allow_bf16_fp32=True,
+        ),
+    ),
+    **{
+        ("gemm", "mv", name): _DENSE_MV_V1
+        for name in (
+            "triton_rowcta_gemv",
+            "triton_rowcta_gemm_fp32",
+            "torch_simt_gemm_fp32",
+        )
+    },
+    ("gemm", "router_projection", "cute_dsl_ll_bf16_router"): _DENSE_ROUTER_V1,
+    ("gemm", "dsv4_linear_fp32", "cuda_dsv3_dsv4_linear_fp32"): _DENSE_ROUTER_V1,
+    ("gemm", "dsv4_linear_fp32", "cute_dsl_dsv4_linear_fp32"): _DENSE_ROUTER_V1,
+    (
+        "gemm",
+        "grouped_bf16_projection",
+        "torch_grouped_bf16_projection",
+    ): _GROUPED_BF16_V1,
+    (
+        "gemm",
+        "grouped_bf16_projection",
+        "grouped_bf16_projection_rowcta",
+    ): _GROUPED_BF16_V1,
+    ("attention", "attn_merge_state", "cuda_attn_merge_state"): OpProfile(
+        "attention_merge_state.v1"
+    ),
+    ("attention", "attn_merge_state", "triton_attn_merge_state"): OpProfile(
+        "attention_merge_state.v1"
+    ),
+    ("attention", "mla_prologue", "triton_mla_prologue"): OpProfile(
+        "mla_nope_prologue.v1"
+    ),
+    ("quantization", "fp8_with_scale", "trtllm_quantize_fp8_with_scale"): OpProfile(
+        "fp8_token_group_128.v1"
+    ),
+    ("quantization", "fp8_with_scale", "trtllm_quantize_fp8_mn_major"): OpProfile(
+        "fp8_token_group_128.v1"
+    ),
+    ("embedding", "vocab_shard_embedding", "triton_vocab_shard_embedding"): OpProfile(
+        "vocab_shard_embedding.v1",
+        scalar_args=("org_range", "num_org_padding", "added_range"),
+        integer_tensor_args=("indices",),
+    ),
+}
+
+_BUILTIN_ENGINE_CONTRACTS: dict[tuple[str, str, str], tuple[str, str]] = {
+    ("attention", "mla_decode_with_kvcache", "triton_mla_decode_with_kvcache"): (
+        "fp32_simt",
+        "mla.triton_decode.fp32_simt.v1",
+    ),
+    **{
+        ("gemm", mode, name): ("fp8_e4m3_tensor", f"gemm.{name}.fp8_e4m3_tensor.v1")
+        for mode, name in (
+            ("mm", "deepgemm_mm_fp8_blockscale"),
+            ("mm", "deepgemm_mm_fp8_blockscale_packed"),
+            ("mm", "triton_mm_fp8_blockscale"),
+            ("bmm", "triton_bmm_fp8_blockscale"),
+            ("mm", "flashinfer_mm_fp8_blockscale"),
+            ("mm", "flashinfer_mm_mxfp8"),
+            ("mm", "trtllm_cutedsl_mm_fp8_blockscale"),
+            ("mm", "trtllm_cutedsl_mm_fp8_blockscale_large_m"),
+            ("mm", "torch_mm_fp8_scaled"),
+            ("mm", "triton_mm_fp8_scaled"),
+            ("mm", "triton_mm_fp8_channel_small_m"),
+            ("mm", "flashinfer_mm_fp8_tensor_scaled"),
+        )
+    },
+    **{
+        ("gemm", "mm", name): ("nvfp4_tensor", f"gemm.{name}.nvfp4_tensor.v1")
+        for name in (
+            "cublaslt_mm_nvfp4",
+            "flashinfer_mm_nvfp4",
+            "flashinfer_cute_dsl_mm_nvfp4",
+        )
+    },
+    ("gemm", "mm", "flashinfer_cute_dsl_mm_nvfp4_a16"): (
+        "bf16_tensor",
+        "gemm.flashinfer_cute_dsl_mm_nvfp4_a16.bf16_tensor.v1",
+    ),
+    ("gemm", "mm", "flashinfer_mm_bf16_small_n_splitk"): (
+        "bf16_tensor",
+        "gemm.flashinfer_mm_bf16_small_n_splitk.bf16_tensor.v1",
+    ),
+    **{
+        ("gemm", mode, name): ("fp32_simt", f"gemm.{name}.fp32_simt.v1")
+        for mode, name in (
+            ("mm", "cute_dsl_mm_fp8_tensor_scaled_m1"),
+            ("mv", "triton_rowcta_gemv"),
+            ("mv", "triton_rowcta_gemm_fp32"),
+            ("dsv4_linear_fp32", "cuda_dsv3_dsv4_linear_fp32"),
+            ("grouped_bf16_projection", "grouped_bf16_projection_rowcta"),
+        )
+    },
+}
+
+
+def default_op_profile(spec: KernelSpec) -> OpProfile | None:
+    return _BUILTIN_OP_PROFILES.get((spec.family, spec.mode, spec.name))
+
+
+def default_engine_contract(spec: KernelSpec) -> tuple[str, str] | None:
+    return _BUILTIN_ENGINE_CONTRACTS.get((spec.family, spec.mode, spec.name))
+
+
+def record_compiled_kernel(compiled: Any, *, contract_id: str) -> None:
+    """Retain the actual launch-returned Triton artifact during collection only."""
+    metadata = current_op_metadata()
+    if metadata is None or compiled is None:
+        return
+    asm = getattr(compiled, "asm", {})
+    ptx, ttir = asm.get("ptx", ""), asm.get("ttir", "")
+    if not isinstance(ptx, str) or not isinstance(ttir, str):
+        return
+    metadata["compiled_contract_id"] = contract_id
+    metadata["compiled_kernel_hash"] = str(getattr(compiled, "hash", ""))
+    for k, v in (("ptx", ptx), ("ttir", ttir)):
+        metadata[f"compiled_{k}_sha256"] = hashlib.sha256(v.encode()).hexdigest()
+    if isinstance(cubin := asm.get("cubin"), bytes):
+        metadata["compiled_cubin_sha256"] = hashlib.sha256(cubin).hexdigest()
+    source = getattr(getattr(getattr(compiled, "src", None), "fn", None), "src", None)
+    if isinstance(source, str):
+        metadata["compiled_source_sha256"] = hashlib.sha256(source.encode()).hexdigest()
+    target = re.search(r"\.target\s+sm_([0-9]+[a-z]?)", ptx)
+    metadata["compiled_target"] = target.group(1) if target else None
+    metadata["compiled_dot_tf32"] = bool(
+        re.search(r"mma\.sync\.aligned\.[^;\n]*\.f32\.tf32\.tf32\.f32", ptx)
+        and re.search(r"inputPrecision\s*=\s*tf32(?:[>,\s]|$)", ttir)
+        and not re.search(r"tf32x[36]|bf16x[369]", ttir)
+    )
+    metadata["compiled_bf16_mul_fp32_add"] = (
+        "mul.bf16x2" in ptx
+        and "add.f32" in ptx
+        and "fma.rn.bf16" not in ptx
+        and "fma.rn.f32" not in ptx
+    )
+
+
+def record_torch_bf16_add(
+    output: torch.Tensor, shared: torch.Tensor, result: torch.Tensor
+) -> None:
+    if (metadata := current_op_metadata()) is not None:
+        metadata["pytorch_add_source_branch"] = "torch.Tensor.__add__:alpha1"
+
+
+@dataclass(frozen=True)
+class OpCost:
+    useful_flops: int
+    executed_flops: int | None
+    logical_read_bytes: int
+    logical_write_bytes: int
+    estimated_hbm_bytes: int | None
+    rule: str
+    assumptions: tuple[str, ...]
+    compute_type: str | None = None
+    communication: CollectiveTraffic | None = None
+    compute_components: tuple[ComputeComponent, ...] | None = None
+    host_mapped_read_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.compute_components is not None:
+            if any(
+                not isinstance(i, ComputeComponent) for i in self.compute_components
+            ):
+                raise ValueError("Expected ComputeComponent entries")
+            if (
+                sum(i.useful_flops for i in self.compute_components)
+                != self.useful_flops
+            ):
+                raise ValueError(
+                    "Compute components must exactly partition useful FLOPs"
+                )
+
+
+class CostRegistry:
+    """Explicit offline rule registry; missing costs remain unavailable."""
+
+    def __init__(self) -> None:
+        self._rules: dict[str, Callable[[OpRecord], OpCost]] = {}
+        self._engine_resolver: (
+            Callable[[OpRecord, OpCost, dict], dict | None] | None
+        ) = None
+
+    def register(self, name: str, rule: Callable[[OpRecord], OpCost]) -> None:
+        if name in self._rules:
+            raise ValueError(f"Duplicate cost rule: {name}")
+        self._rules[name] = rule
+
+    def register_engine_resolver(
+        self, resolver: Callable[[OpRecord, OpCost, dict], dict | None]
+    ) -> None:
+        if self._engine_resolver is not None:
+            raise ValueError("Selected-engine resolver already registered")
+        self._engine_resolver = resolver
+
+    def analyze_recorded(
+        self, report: dict, *, engine_context: dict[str, dict] | None = None
+    ) -> dict:
+        session = ProfileSession(
+            run_id=report["run_id"],
+            model_id=report["model_id"],
+            rank=report["rank"],
+            backend="none",
+        )
+        for item in report["ops"]:
+            op = dict(item)
+            for key in ("inputs", "outputs"):
+                op[key] = {
+                    name: TensorDescription(
+                        **{
+                            **v,
+                            "shape": tuple(v["shape"]),
+                            "stride": tuple(v["stride"]),
+                        }
+                    )
+                    for name, v in op[key].items()
+                }
+            if isinstance(op.get("scalar_args", {}).get("ranks"), list):
+                op["scalar_args"] = {
+                    **op["scalar_args"],
+                    "ranks": tuple(op["scalar_args"]["ranks"]),
+                }
+            session.ops.append(OpRecord(**op))
+        session.layers = [LayerRecord(**item) for item in report["layers"]]
+        return self.analyze(session, engine_context=engine_context)
+
+    def _resolve_engine_proof(
+        self, op: OpRecord, cost: OpCost, context: dict | None
+    ) -> dict | None:
+        eager = (
+            context is not None
+            and context.get("attribution_mode") == "eager_nvtx_gpu_projection"
+        )
+        proof = (
+            self._engine_resolver(op, cost, context)
+            if self._engine_resolver and context is not None
+            else None
+        )
+        if (
+            eager
+            and cost.useful_flops
+            and (
+                proof is None
+                or (
+                    "unavailable_reason" not in proof
+                    and (
+                        not context.get("complete_join")
+                        or proof.get("status") != "bound"
+                    )
+                )
+            )
+        ):
+            return {
+                "status": "unavailable",
+                "attribution_mode": context["attribution_mode"],
+                "scope_identity": context["scope_identity"],
+                "unavailable_reason": context.get("incomplete_join_reason")
+                or "eager native compute engine proof unavailable",
+            }
+        return proof
+
+    def _apply_engine_proof(self, cost: OpCost, proof: dict, *, eager: bool) -> OpCost:
+        if "unavailable_reason" in proof:
+            return replace(
+                cost,
+                compute_type=None,
+                compute_components=(
+                    ComputeComponent(
+                        cost.useful_flops,
+                        None,
+                        missing_reason=proof["unavailable_reason"],
+                    ),
+                ),
+            )
+        components = tuple(ComputeComponent(**item) for item in proof["components"])
+        if eager and any(
+            i.useful_flops and i.compute_type is not None and not i.contract_id
+            for i in components
+        ):
+            raise ValueError(
+                "Eager engine proof needs a reviewed component contract ID"
+            )
+        known: dict[str, int] = {}
+        for i in cost.compute_components or ():
+            if i.compute_type is not None:
+                known[i.compute_type] = known.get(i.compute_type, 0) + i.useful_flops
+        if cost.compute_components is None and cost.compute_type is not None:
+            known[cost.compute_type] = (
+                known.get(cost.compute_type, 0) + cost.useful_flops
+            )
+        proposed: dict[str | None, int] = {}
+        for i in components:
+            proposed[i.compute_type] = proposed.get(i.compute_type, 0) + i.useful_flops
+        if any(proposed.get(k, 0) < amt for k, amt in known.items()):
+            raise ValueError(
+                "Selected-engine evidence conflicts with the existing source contract"
+            )
+        return replace(cost, compute_type=None, compute_components=components)
+
+    def analyze(
+        self, session: ProfileSession, *, engine_context: dict[str, dict] | None = None
+    ) -> dict[str, Any]:
+        rows: list[dict[str, Any]] = []
+        groups: dict[tuple[int, int | None], list[dict[str, Any]]] = {}
+        for op in session.ops:
+            rule = self._rules.get(op.cost_rule) if op.cost_rule is not None else None
+            cost = reason = engine_proof = None
+            if op.error is not None:
+                reason = f"op failed: {op.error}"
+            elif rule is None:
+                reason = "cost rule unavailable"
+            else:
+                try:
+                    cost = rule(op)
+                    ctx = (engine_context or {}).get(op.trace_label)
+                    engine_proof = self._resolve_engine_proof(op, cost, ctx)
+                    if engine_proof is not None:
+                        eager = (
+                            ctx is not None
+                            and ctx.get("attribution_mode")
+                            == "eager_nvtx_gpu_projection"
+                        )
+                        cost = self._apply_engine_proof(cost, engine_proof, eager=eager)
+                except ValueError as exc:
+                    reason = str(exc)
+                    if engine_proof is not None:
+                        engine_proof = {
+                            "status": "rejected",
+                            "unavailable_reason": reason,
+                            "rejected_candidate": engine_proof,
+                        }
+                    if cost is not None:
+                        cost = replace(
+                            cost,
+                            compute_type=None,
+                            compute_components=(
+                                ComputeComponent(
+                                    cost.useful_flops,
+                                    None,
+                                    missing_reason=f"rejected engine proof: {exc}",
+                                ),
+                            ),
+                        )
+            row = {
+                "iter_id": op.iter_id,
+                "layer_id": op.layer_id,
+                "inner_id": op.inner_id,
+                "cost": asdict(cost) if cost is not None else None,
+                "missing_reason": reason,
+                "engine_proof": engine_proof,
+            }
+            rows.append(row)
+            groups.setdefault((op.iter_id, op.layer_id), []).append(row)
+        layers = []
+        for (iter_id, layer_id), entries in groups.items():
+            covered = [e["cost"] for e in entries if e["cost"] is not None]
+            sums = {
+                f: (
+                    sum(c[f] for c in covered)
+                    if all(c[f] is not None for c in covered)
+                    else None
+                )
+                for f in (
+                    "useful_flops",
+                    "executed_flops",
+                    "logical_read_bytes",
+                    "logical_write_bytes",
+                )
+            }
+            layers.append(
+                {
+                    "iter_id": iter_id,
+                    "layer_id": layer_id,
+                    "op_count": len(entries),
+                    "covered_op_count": len(covered),
+                    "covered_cost": sums,
+                    "complete_cost": sums if len(covered) == len(entries) else None,
+                    "mfu": None,
+                    "estimated_mbu": None,
+                    "utilization_missing_reason": "device timing and matched hardware peaks unavailable",
+                }
+            )
+        return {
+            "coverage_scope": "opted_in_registered_calls",
+            "ops": rows,
+            "layers": layers,
+        }

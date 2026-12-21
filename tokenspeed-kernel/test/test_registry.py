@@ -605,3 +605,33 @@ def test_load_builtin_kernels_reregisters_every_reference_after_a_reset():
         [sys.executable, "-c", script], capture_output=True, text=True, timeout=600
     )
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def _sample_deferred_mm(a, b, *, bias=None):
+    return a @ b.T if bias is None else a @ b.T + bias
+
+
+def test_register_kernel_defers_profiling_for_import_ref_and_partial():
+    from functools import partial
+
+    from tokenspeed_kernel.import_ref import ImportRef
+    from tokenspeed_kernel.op_profile import OpProfile, ProfileSession
+
+    ref = ImportRef(__name__, "_sample_deferred_mm")
+    registered = register_kernel(
+        "gemm",
+        "mm",
+        name="test_deferred_partial_mm",
+        solution="triton",
+        signatures=frozenset(),
+        profile=OpProfile("torch_mm.v1"),
+    )(partial(ref, bias=None))
+    assert isinstance(registered, partial)
+    resolved = KernelRegistry.get().get_impl("test_deferred_partial_mm")
+    assert resolved is not None
+    session = ProfileSession(run_id="deferred", model_id="m", rank=0, backend="none")
+    with session.iteration(iter_id=0):
+        out = resolved(torch.ones(2, 4), torch.ones(3, 4))
+    assert out.shape == (2, 3)
+    assert len(session.ops) == 1
+    assert session.ops[0].implementation == "test_deferred_partial_mm"

@@ -1023,6 +1023,13 @@ class DeviceHandle:
                     finally:
                         unregister_comm_lifecycle_owner(owner)
 
+        if self._executor.utilization_profile is not None:
+            with allow_host_sync("close utilization profile"):
+                _collect_lifecycle_error(self.synchronize, close_errors)
+                _collect_lifecycle_error(
+                    self._executor.utilization_profile.close, close_errors
+                )
+
         model = self._executor.model_runner.model
         if isinstance(model, PeerWeightOwner):
             try:
@@ -1394,6 +1401,34 @@ class DeviceHandle:
             executor.write_remote_spec_candidate_ids(*candidate_info)
         if remote_cache_slot is not None:
             executor.mark_remote_cache_ready(remote_cache_slot)
+
+    def utilization_backend(self) -> str | None:
+        """Return the configured utilization profiling backend ('torch' or 'nvtx'), if any."""
+        profile = self._executor.utilization_profile
+        if profile is not None:
+            return profile.config.backend
+        return None
+
+    def start_utilization_window(self) -> bool:
+        """Start the profiling window and report whether CUDA collection is running."""
+        profile = self._executor.utilization_profile
+        if profile is not None:
+            return profile.start_window()
+        return False
+
+    def stop_utilization_window(self) -> None:
+        """Flush CPU-ready profile records only, without querying GPU events."""
+        profile = self._executor.utilization_profile
+        if profile is not None:
+            profile.stop_window()
+
+    def annotate_utilization_torch_trace(self, trace_path: str) -> str | None:
+        """Annotate an exported torch.profiler Chrome trace with Op/Layer MFU and MBU."""
+        profile = self._executor.utilization_profile
+        if profile is not None:
+            summary = profile.annotate_torch_trace_file(trace_path)
+            return str(summary) if summary is not None else None
+        return None
 
     def reset_expert_load(self) -> None:
         """Zero the router's expert load counters, ordered against forwards.
