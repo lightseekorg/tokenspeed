@@ -210,7 +210,9 @@ def _biased_grouped_topk_reference(
         topk_ids = logical_to_physical_map[topk_ids]
     if num_token_non_padded is not None:
         indices = torch.arange(0, topk_ids.shape[0], device=topk_ids.device)
-        topk_ids[indices >= num_token_non_padded, :] = -1
+        padded = indices >= num_token_non_padded
+        topk_ids[padded, :] = -1
+        topk_weights[padded, :] = 0
     return topk_weights, topk_ids
 
 

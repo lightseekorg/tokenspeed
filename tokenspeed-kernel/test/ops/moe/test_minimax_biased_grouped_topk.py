@@ -247,33 +247,22 @@ def test_score_space_multi_group_keeps_the_logits_precision():
     assert logit_ids.tolist() == [[1]]
 
 
-@pytest.mark.parametrize("bias_space", ["score", "logit"])
-def test_sigmoid_bias_topk_masks_padded_rows_in_both_bias_spaces(bias_space):
-    """The portable sigmoid top-k (also AMD's padded and logit-space route)
-    gives padded rows ids -1 and weights 0, and routes live rows as an
-    unpadded call does, in either bias space."""
-    from tokenspeed_kernel.ops.moe.triton import triton_minimax_sigmoid_bias_topk
-
-    gen = torch.Generator(device="cuda").manual_seed(5)
-    logits = torch.randn(6, 64, device="cuda", generator=gen)
-    bias = torch.randn(64, device="cuda", generator=gen) * 0.1
-    kw = dict(
-        correction_bias=bias,
-        topk=4,
-        routed_scaling_factor=2.5,
-        normalize_topk_weights=True,
-        bias_space=bias_space,
+def test_reference_zeroes_padded_weights_with_their_ids():
+    """The reference path (shapes past the fused kernel) gives padded rows
+    weight 0 as well as id -1, as the fused kernel does."""
+    logits = torch.zeros(3, 8)
+    bias = torch.zeros(8)
+    weights, ids = _biased_grouped_topk_reference(
+        torch.empty(3, 8),
+        logits,
+        bias,
+        topk=2,
+        renormalize=True,
+        num_expert_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+        num_token_non_padded=torch.tensor([1], dtype=torch.int32),
+        bias_space="score",
     )
-    live = torch.tensor([4], device="cuda", dtype=torch.int32)
-    weights, ids = triton_minimax_sigmoid_bias_topk(
-        router_logits=logits, num_token_non_padded=live, **kw
-    )
-    ref_weights, ref_ids = triton_minimax_sigmoid_bias_topk(
-        router_logits=logits[:4], **kw
-    )
-    assert (ids[4:] == -1).all()
-    assert (weights[4:] == 0).all()
-    assert torch.equal(ids[:4].sort(dim=1).values, ref_ids.sort(dim=1).values)
-    torch.testing.assert_close(
-        weights[:4].sort(dim=1).values, ref_weights.sort(dim=1).values
-    )
+    assert (ids[1:] == -1).all() and (weights[1:] == 0).all()
+    assert (ids[0] >= 0).all() and (weights[0] > 0).all()

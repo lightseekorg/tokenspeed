@@ -194,7 +194,16 @@ def _e8m0_power_of_two(e8m0: torch.Tensor, *, inverse: bool = False) -> torch.Te
     Byte 0 is ``2**-127`` (a subnormal), not zero, so an all-zero block stays
     finite. ``inverse`` returns the exact reciprocal ``2**(127 - e)``, which is
     finite for every byte below 255 and avoids dividing by a subnormal.
+    Byte 255 is NaN in the OCP MX spec, so it fails the load (a ``ValueError``
+    on CPU, an asynchronous device assert elsewhere) instead of decoding to an
+    infinity.
     """
+    not_nan = torch.all(e8m0 != 255)
+    if e8m0.device.type == "cpu":
+        if not bool(not_nan.item()):
+            raise ValueError("MXFP8 E8M0 scale byte 255 is NaN")
+    else:
+        torch._assert_async(not_nan, "MXFP8 E8M0 scale byte 255 is NaN")
     biased = e8m0.to(torch.int32)
     if inverse:
         # 2**(127 - e) has biased exponent 254 - e; e = 254 gives 2**-127.
