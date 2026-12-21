@@ -306,6 +306,8 @@ def _history_recipe(
     capacity,
     layer_types,
     speculative=None,
+    speculative_algorithm="MTP",
+    enable_adaptive_verify=False,
     **overrides,
 ):
     model, base = model_and_args
@@ -316,7 +318,8 @@ def _history_recipe(
         device="cuda",
         mamba_ssm_dtype="bfloat16",
         linear_attn_history_capacity=capacity,
-        speculative_algorithm="MTP" if speculative else None,
+        speculative_algorithm=speculative_algorithm if speculative else None,
+        enable_adaptive_verify=enable_adaptive_verify,
         speculative_num_steps=width - 1,
         speculative_num_draft_tokens=width,
         **overrides,
@@ -347,6 +350,33 @@ def _history_recipe(
         decode_input_tokens=width,
         overlap_schedule_depth=1,
     )
+
+
+@pytest.mark.parametrize(("adaptive", "capacity"), [(True, None), (False, 16)])
+def test_qwen35_dflash_history_default(model_and_args, monkeypatch, adaptive, capacity):
+    from tokenspeed_kernel.ops.attention import gdn
+
+    model, base = model_and_args
+    base = dataclasses.replace(base, enforce_eager=False, sampling_backend="triton")
+    if not gdn.gdn_retained_replay_supported(
+        torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        verify_width=4,
+        num_householder=1,
+        decay_lower_bound=None,
+    ):
+        # Exercise the default on hosts without a retained-history kernel.
+        monkeypatch.setattr(gdn, "gdn_retained_replay_supported", lambda *a, **kw: True)
+    recipe = _history_recipe(
+        (model, base),
+        QwenGDNRecipe,
+        width=4,
+        capacity=None,
+        layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
+        speculative_algorithm="DFLASH",
+        enable_adaptive_verify=adaptive,
+    )
+    assert recipe.attn_config.component(LinearAttnConfig).history_capacity == capacity
 
 
 @pytest.mark.parametrize("capacity", [None, 24])
