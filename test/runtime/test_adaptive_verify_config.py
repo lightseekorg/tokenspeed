@@ -21,6 +21,7 @@
 """CPU startup regressions use the real executor factory and runner constructor."""
 
 from dataclasses import dataclass, field
+from test.ci_system.ci_register import register_cuda_ci
 from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
 
 import pytest
@@ -32,6 +33,8 @@ from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
 from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.utils.server_args import ServerArgs
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 @dataclass

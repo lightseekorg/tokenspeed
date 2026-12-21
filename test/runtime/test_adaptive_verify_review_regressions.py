@@ -21,6 +21,7 @@
 """CPU regressions for packed admission, restored feedback and graph layouts."""
 
 from dataclasses import dataclass
+from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
 import torch
@@ -31,6 +32,8 @@ from tokenspeed.runtime.layers.attention.packed_verify import (
     packed_verify_layer_supported,
 )
 from tokenspeed.runtime.sampling.packed_verify import packed_verify_logits
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float8_e4m3fn])

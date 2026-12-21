@@ -21,6 +21,7 @@
 """Exact probability and CPU host contracts; no accelerator impersonation."""
 
 from dataclasses import dataclass
+from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
 import torch
@@ -46,6 +47,8 @@ from tokenspeed.runtime.sampling.packed_verify import (
     packed_row_coordinates,
     packed_verify_kind,
 )
+
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 def layout(counts, capacity=None):

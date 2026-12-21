@@ -20,10 +20,13 @@
 
 """Behavioral contracts of packed row geometry and proposal laws."""
 
+from test.ci_system.ci_register import register_cuda_ci
 from test.runtime.test_dflash_adaptive_verify import Info, layout
 
 import pytest
 import torch
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 @pytest.mark.parametrize("counts", [(1, 7), (3, 8), (0, 3, 0)])

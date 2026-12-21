@@ -21,6 +21,7 @@
 """Causal calibration, exact allocation, and device replay regressions."""
 
 import math
+from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
 import torch
@@ -35,6 +36,8 @@ from tokenspeed.runtime.execution.drafter.verify_online import (
     proposal_features,
     write_prefix_layout,
 )
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 
 def test_causal_features_and_greedy_fallback():
