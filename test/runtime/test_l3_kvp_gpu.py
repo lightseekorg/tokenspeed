@@ -125,6 +125,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         ),
         slot_state_exporters=None,
         io_backend="kernel",
+        huffman_config=None,
         attn_tp_rank=rank,
         kvp_rank=rank,
         # These owner processes run sequentially without a process group.
@@ -147,7 +148,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         rank=rank,
         deployment_id=namespace,
         mooncake=MooncakeStoreSettings.resolve(
-            config, library=store_library(), tp_size=2, pp_size=1
+            config, library=store_library(), tp_size=2, pp_size=1, gpu_id=rank
         ),
     )
     expected = torch.arange(size, dtype=torch.int32).remainder(251).to(torch.uint8)

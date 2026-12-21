@@ -251,7 +251,7 @@ def prepare_sm90_fp8_moe(
         returning its output list. Private modes additionally accept a positive
         uint32 ``expected_m`` or None. Callers compute that hint from their own
         routing layout. Initialize before warmup and CUDA graph capture;
-        private modes require FlashInfer 0.7.7, Hopper, and a working JIT compiler.
+        private modes require FlashInfer 0.7.8, Hopper, and a working JIT compiler.
     """
     from tokenspeed_kernel.thirdparty.flashinfer.sm90_moe import make_cutlass_fused_moe
 
@@ -2698,9 +2698,9 @@ def moe_plan(
     the selected apply kernel, then pinned by callable in the returned plan so load
     time does not rerun selection or conflict resolution. The plan carries
     ``combine_order`` and ``process_group`` for the apply kernel to read.
-    Unquantized CUTLASS plans use fused expert reduction by default.
-    Set ``plan["cutlass_fused_finalize"] = False`` before warmup to use
-    a separate reduction instead of floating-point atomics.
+    Unquantized CUTLASS and CuTe DSL NVFP4 SiTU plans use fused expert
+    reduction by default. Set ``plan["cutlass_fused_finalize"] = False`` before
+    warmup to use a separate reduction instead of floating-point atomics.
     """
     weight_dtype = _normalize_weight_dtype(weight_dtype)
     _validate_a2a_backend(a2a_backend)
@@ -2809,6 +2809,9 @@ def moe_plan(
         "supports_deferred_out", frozenset({False})
     )
     supports_out = True in apply_spec.traits.get("supports_out", frozenset({False}))
+    supports_out_addend = True in apply_spec.traits.get(
+        "supports_out_addend", frozenset({False})
+    )
     supports_defer_topk_reduce = True in apply_spec.traits.get(
         "supports_defer_topk_reduce", frozenset({False})
     )
@@ -2908,6 +2911,7 @@ def moe_plan(
         "deferred_finalize_is_slot_sum": deferred_finalize_is_slot_sum,
         "supports_deferred_out": supports_deferred_out,
         "supports_out": supports_out,
+        "supports_out_addend": supports_out_addend,
         "supports_defer_topk_reduce": supports_defer_topk_reduce,
         "overlaps_shared_experts": overlaps_shared_experts,
         "topk_weights_dtype": topk_weights_dtype,
@@ -3139,6 +3143,7 @@ def moe_apply(
     valid_token_mask: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     defer_topk_reduce: bool = False,
+    out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
     *,
     routing_staged: bool,
 ):
@@ -3202,6 +3207,11 @@ def moe_apply(
         defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k slot
             rows for the caller to reduce instead of the finalized rows;
             requires ``supports_defer_topk_reduce``.
+        out_addend: Optional producer of rows added to the finalized output;
+            requires ``out`` and ``supports_out_addend``. The kernel calls
+            it once, launching its work on the current stream: with ``out``
+            it must leave the addend in ``out`` before the kernel adds onto
+            it; with None it returns the addend.
 
     Solutions may use precomputed top-k tensors or route from logits directly.
     """
@@ -3211,6 +3221,8 @@ def moe_apply(
         raise ValueError("selected MoE plan cannot write the supplied output")
     if defer_topk_reduce and not plan["supports_defer_topk_reduce"]:
         raise ValueError("selected MoE plan cannot leave top-k slot rows")
+    if out_addend is not None and (out is None or not plan["supports_out_addend"]):
+        raise ValueError("selected MoE plan cannot add the supplied addend")
     data = x[0] if isinstance(x, tuple) else x
     if valid_token_mask is not None:
         if not plan["supports_valid_token_mask"]:
@@ -3264,6 +3276,8 @@ def moe_apply(
         output_kwargs["valid_token_mask"] = valid_token_mask
     if out is not None:
         output_kwargs["out"] = out
+    if out_addend is not None:
+        output_kwargs["out_addend"] = out_addend
     if defer_topk_reduce:
         output_kwargs["defer_topk_reduce"] = True
     return kernel(

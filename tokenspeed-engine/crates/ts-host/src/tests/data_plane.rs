@@ -577,6 +577,9 @@ class Plane:
         self.failing = False
         self.completion_failing = False
         self.cumulative_probs = None
+        self.cache_signals = True
+        self.signal_handle = None
+        self.signals_forwards = False
 
     def note(self, name):
         self.calls.append((name, threading.get_ident()))
@@ -584,8 +587,11 @@ class Plane:
     def control_thread_guard(self):
         return Guard(self)
 
+    def supports_cache_signals(self):
+        return self.cache_signals
+
     def set_signal_poller(self, handle):
-        pass
+        self.signal_handle = handle
 
     def check_device_health(self):
         if self.async_fault:
@@ -612,6 +618,13 @@ class Plane:
             raise TimeoutError("test did not release the held launch")
         if self.failing:
             raise RuntimeError("the launch failed")
+        if self.signals_forwards:
+            # As HostSignalEmitter.emit_forward_done would, with a copy that
+            # never lands.
+            try:
+                self.signal_handle.record_forward_signal(1)
+            except ValueError:
+                self.note("forward signal refused")
         return token
 
     def complete(self, launched):
@@ -622,7 +635,7 @@ class Plane:
             raise RuntimeError("the completion failed")
         from array import array
         cumulative = None if self.cumulative_probs is None else array('d', self.cumulative_probs)
-        return ([launched], [1], None, None, None, None, None, None, cumulative, [0])
+        return ([launched], [1], None, None, None, None, None, None, cumulative, [0], None)
 
     def note_committed(self, launched):
         self.note("note_committed")
@@ -679,13 +692,18 @@ fn plane() -> (Py<PyAny>, Scheduler) {
     })
 }
 
-/// The data plane of a rank that joined no shared L2 pool.
+/// The data plane of a rank that joined no shared L2 pool, with the forward
+/// results lane on.
 fn start(plane: &Py<PyAny>) -> PythonDataPlane {
+    start_with_forward_lane(plane, true)
+}
+
+fn start_with_forward_lane(plane: &Py<PyAny>, forward_lane: bool) -> PythonDataPlane {
     let (plane, shared_l2_handle) = Python::attach(|py| {
         let shared_l2_handle = Py::new(py, crate::shared_l2::Handle::new()).unwrap();
         (plane.clone_ref(py), shared_l2_handle)
     });
-    PythonDataPlane::start(plane, None, None, false, shared_l2_handle).unwrap()
+    PythonDataPlane::start(plane, None, None, false, shared_l2_handle, forward_lane).unwrap()
 }
 
 /// A one-row batch: the stand-in launches whatever it is handed.
@@ -809,6 +827,31 @@ fn admission_identity_and_stop_criteria_reach_python_together() {
         assert_eq!(row.get_item(3).unwrap().extract::<Vec<i32>>().unwrap(), [9]);
         assert_eq!(row.get_item(4).unwrap().extract::<i64>().unwrap(), 11);
     });
+}
+
+#[test]
+fn python_cache_acknowledgments_keep_forward_signals_active() {
+    use std::sync::atomic::AtomicU32;
+
+    for cache_signals in [true, false] {
+        let (plane, _scheduler) = plane();
+        Python::attach(|py| plane.setattr(py, "cache_signals", cache_signals).unwrap());
+        let words: [AtomicU32; 6] = std::array::from_fn(|_| AtomicU32::new(0));
+        let mut data_plane = start(&plane);
+        data_plane
+            .signal_poller
+            .register_host_buffer(words.as_ptr() as usize, words.len())
+            .unwrap();
+        Python::attach(|py| {
+            plane
+                .getattr(py, "signal_handle")
+                .unwrap()
+                .call_method1(py, "record_forward_signal", (1,))
+                .unwrap();
+        });
+        let events = data_plane.poll_cache_events().unwrap();
+        assert_eq!(events.len(), usize::from(!cache_signals));
+    }
 }
 
 #[test]
@@ -1491,7 +1534,7 @@ fn a_pool_ranks_loads_run_and_are_acknowledged_in_the_host() {
     });
     let mut data_plane = {
         let (plane, handle) = Python::attach(|py| (plane.clone_ref(py), handle.clone_ref(py)));
-        PythonDataPlane::start(plane, None, None, false, handle).unwrap()
+        PythonDataPlane::start(plane, None, None, false, handle, true).unwrap()
     };
     let call = |function: &str| {
         Python::attach(|py| {
@@ -1649,6 +1692,71 @@ fn a_pool_ranks_loads_run_and_are_acknowledged_in_the_host() {
         .extract::<bool>(py)
         .unwrap()));
     assert!(call("load").unwrap_err().contains("have stopped"));
+}
+
+/// Runs one forward whose launch records its completion signal through the
+/// handle, as the Python emitter does, with a copy that never lands; then
+/// raises a device fault and waits past the stall interval. Returns the
+/// wait's result and whether the handle refused the signal.
+fn wait_on_a_stalled_signal(forward_lane: bool) -> (Result<bool, DataPlaneError>, bool) {
+    use std::sync::atomic::AtomicU32;
+
+    let (plane, mut scheduler) = plane();
+    let words: [AtomicU32; 6] = std::array::from_fn(|_| AtomicU32::new(0));
+    let mut data_plane = start_with_forward_lane(&plane, forward_lane);
+    data_plane
+        .signal_poller
+        .register_host_buffer(words.as_ptr() as usize, 6)
+        .unwrap();
+    data_plane.signal_poller.set_health_probe_interval_ms(15);
+    Python::attach(|py| plane.setattr(py, "signals_forwards", true).unwrap());
+
+    let completion = UnblockOnDrop::hold_completion(&plane, 100);
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    let forward = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+    Python::attach(|py| plane.setattr(py, "async_fault", true).unwrap());
+    std::thread::sleep(Duration::from_millis(25));
+    let waited = data_plane.wait_for_completion(&forward, Duration::from_millis(2));
+    let refused = calls(&plane)
+        .iter()
+        .any(|(name, _)| name == "forward signal refused");
+    if waited.is_ok() {
+        Python::attach(|py| plane.setattr(py, "async_fault", false).unwrap());
+        drop(completion);
+        data_plane.complete(forward).unwrap();
+    }
+    (waited, refused)
+}
+
+/// With the forward lane on, a forward's stalled completion signal makes the
+/// stall check probe the device and report its fault. With the lane off the
+/// handle refuses the signal, the device is never probed, and the forward
+/// still commits once the completion thread lands its results.
+#[test]
+fn only_the_forward_lane_signals_forwards_for_the_stall_check() {
+    let (on, refused_on) = wait_on_a_stalled_signal(true);
+    assert!(!refused_on);
+    let err = on.unwrap_err();
+    assert!(
+        err.0.contains("async device illegal memory access"),
+        "{}",
+        err.0
+    );
+
+    let (off, refused_off) = wait_on_a_stalled_signal(false);
+    assert!(
+        refused_off,
+        "the handle refuses a forward signal without the lane"
+    );
+    assert!(!off.unwrap(), "no probe reports the fault without the lane");
 }
 
 fn assert_stalled_forward_error<T: std::fmt::Debug>(

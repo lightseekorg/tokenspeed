@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import functools
 import mmap
 import os
@@ -15,6 +35,7 @@ from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
 from ci_system.ci_register import register_cuda_ci
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+    gdn_tree_verify_needs_node_states,
 )
 
 import tokenspeed.runtime.layers.attention.kv_cache.mha as mha_cache
@@ -589,20 +610,20 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     # Non-replay stages conv+ssm for 8 verify rows: 8 * (8 + 8). Replay: 64
     # conv staging bytes plus the captured payload (6 rows of 7 bf16
     # channels) and the fp32 A_log/dt_bias pairs -- 64 + 84 + 16.
-    # A replayed draft tree (topk 2) adds one 8-byte ssm state per draft position: 2 * 3 * 8,
-    # except at the chunked sizes (8 to 16 nodes, or to 32 on gfx950), which keep none.
+    # A replayed draft tree (topk 2) that verifies step by step adds one 8-byte
+    # ssm state per draft position (2 * 3 * 8 at 3 nodes), added below.
     (
         (False, True, 1, 3, 128),
         (True, False, 1, 3, 128),
         (True, True, 1, 3, 164),
         (False, True, 2, 3, 128),
-        (True, True, 2, 3, 212),
-        (True, True, 2, 7, 452),
+        (True, True, 2, 3, 164),
+        (True, True, 2, 7, 340),
         (True, True, 2, 8, 384),
         (True, True, 2, 16, 736),
-        (True, True, 2, 17, 1052 if GDN_TREE_VERIFY_CHUNKED_MAX_NODES < 17 else 780),
+        (True, True, 2, 17, 780),
         *(
-            ((True, True, 2, 32, 1440), (True, True, 2, 33, 2012))
+            ((True, True, 2, 32, 1440), (True, True, 2, 33, 1484))
             if GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 32
             else ()
         ),
@@ -616,6 +637,53 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     draft_tokens: int,
     expected_workspace_bytes: int,
 ) -> None:
+    setup, attn_config = _qwen_replay_verify_setup(
+        monkeypatch, replay_enabled, replay_supported, topk, draft_tokens, "float32"
+    )
+    if (
+        topk > 1
+        and replay_enabled
+        and replay_supported
+        and gdn_tree_verify_needs_node_states(
+            draft_tokens, state_dtype=torch.float32, q_dtype=attn_config.dtype
+        )
+    ):
+        expected_workspace_bytes += 2 * draft_tokens * 8
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+    linear_attn = attn_config.component(LinearAttnConfig)
+    assert linear_attn is not None
+    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
+    assert linear_attn.draft_tree is (topk > 1)
+
+
+@pytest.mark.parametrize(
+    ("mamba_ssm_dtype", "expected_workspace_bytes"),
+    # With gfx950's bounds, a 4-node tree verifies step by step over an fp32
+    # state, adding one 8-byte state per node (208 + 2 * 4 * 8), and chunked
+    # over a bf16 state with bf16 q/k, adding none.
+    (("float32", 272), ("bfloat16", 208)),
+)
+def test_qwen_recipe_sizes_tree_node_states_by_ssm_dtype(
+    monkeypatch, mamba_ssm_dtype: str, expected_workspace_bytes: int
+) -> None:
+    import tokenspeed_kernel.ops.attention.gdn as gdn
+
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES", 6)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16", 3)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MAX_NODES", 32)
+    setup, _ = _qwen_replay_verify_setup(monkeypatch, True, True, 2, 4, mamba_ssm_dtype)
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+
+
+def _qwen_replay_verify_setup(
+    monkeypatch,
+    replay_enabled: bool,
+    replay_supported: bool,
+    topk: int,
+    draft_tokens: int,
+    mamba_ssm_dtype: str,
+):
+    """Qwen GDN cache setup of a tiny target and MTP draft for verify workspace sizing."""
     from math import ceil
 
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -664,7 +732,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         ),
         enable_replay_ssm=replay_enabled,
         enable_deferred_gdn_state=False,
-        mamba_ssm_dtype="float32",
+        mamba_ssm_dtype=mamba_ssm_dtype,
     )
 
     setup = prepare_cache_setup(
@@ -679,12 +747,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
-
-    assert setup.fixed_workspace_bytes == expected_workspace_bytes
-    linear_attn = attn_config.component(LinearAttnConfig)
-    assert linear_attn is not None
-    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
-    assert linear_attn.draft_tree is (topk > 1)
+    return setup, attn_config
 
 
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
@@ -1931,6 +1994,7 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
         disaggregation_mode="null",
         mapping=SimpleNamespace(world_size=8, world_group=tuple(range(8))),
         gpu_memory_utilization=0.9,
+        gpu_memory_reserve_gib=0.0,
     )
     target = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"]),
@@ -2150,6 +2214,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
         enforce_eager=False,
         enable_memory_saver=False,
         gpu_memory_utilization=0.9,
+        gpu_memory_reserve_gib=0.0,
         device="cuda",
         # Budget each rank locally; collective reductions are tested separately.
         mapping=Mapping(rank=0, world_size=1),
@@ -2179,11 +2244,42 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     assert abs(budget - ((50 << 30) - pool)) < (1 << 20)
 
 
-def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> None:
+def test_cache_profile_preserves_positional_budget_without_extra_reserve(monkeypatch):
+    from tokenspeed.runtime.layers.attention import utils
+
+    monkeypatch.setattr(utils, "get_available_gpu_memory", lambda device, gpu_id: 60.0)
+    budget = utils.profile_available_cache_memory_bytes(
+        _mha_config(), 0, 1, 0.75, 100.0, 4 << 30, None
+    )
+    assert budget == 31 << 30
+
+
+@pytest.mark.parametrize("rank, reserve", [(0, 35.0), (1, 36.0)])
+def test_extra_reserve_must_leave_room_for_cache(monkeypatch, rank, reserve):
+    from tokenspeed.runtime.layers.attention import utils
+
+    monkeypatch.setattr(utils, "get_available_gpu_memory", lambda device, gpu_id: 60.0)
+    with pytest.raises(ValueError, match="--gpu-memory-reserve-gib"):
+        utils.profile_available_cache_memory_bytes(
+            attn_config=_mha_config(),
+            gpu_id=0,
+            rank=rank,
+            tp_size=1,
+            gpu_memory_utilization=0.75,
+            gpu_memory_reserve_gib=reserve,
+            total_gpu_memory=100.0,
+            post_profile_bytes=0,
+        )
+
+
+def test_each_rank_leaves_its_own_pool_out_before_the_minimum(
+    monkeypatch, caplog
+) -> None:
     import threading
 
     from tokenspeed.runtime.utils import common
 
+    caplog.set_level("INFO", logger="tokenspeed.runtime.layers.attention.utils")
     local = threading.local()
     registry = _fake_around_the_budget(monkeypatch, lambda: local.free)
     # One rank: just over 60 GiB free and a 4 GiB pool; its peer: 58 GiB free, no pool.
@@ -2200,6 +2296,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
         attention_backend=None,
         drafter_attention_backend=None,
         gpu_memory_utilization=0.75,
+        gpu_memory_reserve_gib=3.5,
         mapping=SimpleNamespace(world_size=len(ranks), world_group=None),
     )
     budgets = [None] * len(ranks)
@@ -2211,7 +2308,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
                 args,
                 SimpleNamespace(),
                 0,
-                0,
+                index,
                 100.0,
                 graph_reserve_bytes=0,
                 post_profile_bytes=pool,
@@ -2231,8 +2328,10 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
     for thread in threads:
         thread.join(timeout=30)
     # 100 GiB at startup at 0.75 utilization leaves 25 GiB of headroom.
-    exact = (56 << 30) + 4095 - (25 << 30)
+    # A further 3.5 GiB per GPU leaves room for a colocated process.
+    exact = (56 << 30) + 4095 - (25 << 30) - (7 << 29)
     assert budgets == [exact, exact]
+    assert sum("GPU memory budget:" in message for message in caplog.messages) == 1
 
 
 @pytest.mark.parametrize("slots, slot_mb", [(2, 1), (0, 1), (-1, 1), (2, 0), (2, -1)])

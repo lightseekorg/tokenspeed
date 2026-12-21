@@ -33,6 +33,8 @@ once at init; model-level preparation may later grow it in place.
 """
 
 import torch
+from tokenspeed_kernel.ops.communication import DeferredExpertRows
+from tokenspeed_kernel.ops.quantization import MXFP8Rows
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend.base import CommBackend, Group
@@ -156,7 +158,12 @@ class TrtllmAllReduceBackend(CommBackend):
             return False
 
     def supports_all_reduce_mhc_norm(
-        self, x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+        self,
+        x: torch.Tensor,
+        norm_weight: torch.Tensor,
+        group: Group,
+        *,
+        routed_top_k: int | None = None,
     ) -> bool:
         resource = self._resources.get(group)
         if resource is None:
@@ -166,17 +173,35 @@ class TrtllmAllReduceBackend(CommBackend):
         )
 
         return supports_allreduce_mhc_post_norm(
-            x, norm_weight, resource["device_group"]
+            x, norm_weight, resource["device_group"], routed_top_k=routed_top_k
         )
 
     def all_reduce_mhc_norm(
-        self, x, residual, post, comb, pre, weight, eps, group: Group
+        self,
+        x: torch.Tensor | DeferredExpertRows,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        eps,
+        group: Group,
+        *,
+        fp8_out: MXFP8Rows | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         resource = self._resources[group]
         from tokenspeed_kernel.ops.communication.trtllm import allreduce_mhc_post_norm
 
         return allreduce_mhc_post_norm(
-            x, residual, post, comb, pre, weight, eps, resource["device_group"]
+            x,
+            residual,
+            post,
+            comb,
+            pre,
+            weight,
+            eps,
+            resource["device_group"],
+            fp8_out=fp8_out,
         )
 
     def supports_all_reduce_sconv(
@@ -459,8 +484,6 @@ class TrtllmAllReduceBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
     ) -> torch.Tensor:
         raise NotImplementedError("Use AutoBackend for token-aware ops")
 

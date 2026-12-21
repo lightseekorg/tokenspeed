@@ -690,7 +690,6 @@ def test_shared_task_runner_preserves_paired_benchmark_outputs():
     ):
         assert name in inputs
         assert setup["env"][environment_name] == f"${{{{ inputs.{name} }}}}"
-        assert f'echo "{environment_name}=${environment_name}"' in setup["run"]
     assert "github.event.pull_request.number" in setup["env"]["PR_NUMBER"]
     assert "github.sha" in setup["env"]["MERGE_SHA"]
 

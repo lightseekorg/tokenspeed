@@ -218,5 +218,39 @@ TEST(FlatHashMap, EraseInTheLastSlotShiftsAClusterWrappedToTheFront) {
     EXPECT_EQ(values.size(), 4u);
 }
 
+TEST(FlatHashMap, AtReturnsValueOrThrowsAndEmptySentinelIsAlwaysAbsent) {
+    std::pmr::monotonic_buffer_resource arena;
+    FlatHashMap<CacheBlockLocation, std::int32_t> by_location{&arena};
+    const CacheBlockLocation empty_location{.lcm_block_id = 0, .slot_index = 0};
+    const CacheBlockLocation key{.lcm_block_id = 5, .slot_index = 2};
+
+    EXPECT_EQ(by_location.Find(empty_location), nullptr);
+    EXPECT_FALSE(by_location.contains(empty_location));
+    EXPECT_FALSE(by_location.Erase(empty_location));
+    EXPECT_THROW(static_cast<void>(by_location.At(key)), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(by_location.At(empty_location)), std::runtime_error);
+
+    ASSERT_TRUE(by_location.TryEmplace(key, 11).second);
+    EXPECT_EQ(by_location.At(key), 11);
+    by_location.At(key) = 42;
+    const auto& const_map = by_location;
+    EXPECT_EQ(const_map.At(key), 42);
+    EXPECT_EQ(const_map.Find(empty_location), nullptr);
+    EXPECT_FALSE(by_location.Erase(empty_location));
+    EXPECT_EQ(by_location.size(), 1u);
+    EXPECT_THROW(static_cast<void>(const_map.At(CacheBlockLocation{.lcm_block_id = 6, .slot_index = 0})),
+                 std::runtime_error);
+    EXPECT_THROW(static_cast<void>(const_map.At(empty_location)), std::runtime_error);
+
+    const int target = 7;
+    FlatHashMap<const int*, std::int32_t> by_pointer{&arena};
+    ASSERT_TRUE(by_pointer.TryEmplace(&target, 99).second);
+    EXPECT_EQ(by_pointer.Find(nullptr), nullptr);
+    EXPECT_FALSE(by_pointer.contains(nullptr));
+    EXPECT_FALSE(by_pointer.Erase(nullptr));
+    EXPECT_EQ(by_pointer.At(&target), 99);
+    EXPECT_THROW(static_cast<void>(by_pointer.At(nullptr)), std::runtime_error);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

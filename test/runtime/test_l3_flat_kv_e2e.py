@@ -206,6 +206,7 @@ class TestL3FlatKvRoundTripTest:
                     ),
                     slot_state_exporters=None,
                     io_backend="direct",
+                    huffman_config=None,
                     attn_tp_rank=rank,
                     kvp_rank=rank,
                     nprocs_per_node=1,
@@ -368,6 +369,7 @@ class TestL3FlatKvRoundTripTest:
             host_ratio=host_ratio,
             host_size_gb=0,
             io_backend=io_backend,
+            huffman_config=None,
             attn_tp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
@@ -384,6 +386,7 @@ class TestL3FlatKvRoundTripTest:
             library=store_library(),
             tp_size=1,
             pp_size=1,
+            gpu_id=0,
         )
 
     def _exercise_qwen(self, *, phase, namespace, mooncake, io_backend, layout_kind):

@@ -18,6 +18,7 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoEStage1,
     MegaMoEStage2,
     MegaMoETwoStageCommComputeKernel,
+    raw_lds_attrs,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
@@ -242,6 +243,7 @@ class MegaMoESolutionAdapter:
                 stage1,
                 num_warps=stage1.kNumWarps,
                 enable_fp_fusion=False,
+                llvm_fn_attrs=raw_lds_attrs(stage1),
                 **Grid((C.kNumSMs,)),
             )
             Launch(MegaMoEStage2, (stage2.kStage2GridBlocks,))(
@@ -253,6 +255,7 @@ class MegaMoESolutionAdapter:
                 stage2,
                 num_warps=stage2.kNumWarps,
                 enable_fp_fusion=False,
+                llvm_fn_attrs=raw_lds_attrs(stage2),
                 **Grid((stage2.kStage2GridBlocks,)),
             )
             Launch(MegaMoECombine, (combine.kNumSMs,))(

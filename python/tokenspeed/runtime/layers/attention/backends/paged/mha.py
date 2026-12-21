@@ -62,7 +62,7 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     GLUON_MHA_DECODE_PAGE_SIZE,
 )
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import dflash_batch_invariant
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -174,22 +174,18 @@ class MHAAttnBackend(PagedAttentionBackend):
 
     def __init__(self, config: AttnConfig, spec: MHAConfig, *, kernel_page_size: int):
         super().__init__(config, spec, kernel_page_size=kernel_page_size)
-        # --enable-draft-forward-batch-invariant: the draft's decode takes a leaf whose rows
-        # do not move with the batch, and selection fails at startup when none
-        # serves the call. The target's backend keeps the adaptive leaf.
-        self.batch_invariant = (
-            bool(config.is_draft)
-            and global_server_args_dict["enable_draft_forward_batch_invariant"]
-        )
+        # Target attention and other draft algorithms keep their own decode policy.
+        self.batch_invariant = self.is_draft and dflash_batch_invariant()
         # Map the selected backend to the corresponding kernel solution string.
         backend_name = spec.backend_name or "mha"
         self.kernel_solution = _KERNEL_SOLUTION_BY_BACKEND[backend_name]
-        # ``None`` leaves selection free, so the sink-capable leaf is reachable;
-        # a pinned solution must be the one that declares the trait.
-        self.supports_layer_window_sink = self.kernel_solution in (None, "triton")
-        solution_serves_invariant_decode = self.kernel_solution in (None, "triton")
-        if not solution_serves_invariant_decode:
-            self.supports_draft_forward_batch_invariance = False
+        # Only Triton serves window sinks and invariant decode. An unpinned
+        # solution can select it. Keep any stricter subclass capability.
+        can_select_triton = self.kernel_solution in (None, "triton")
+        self.supports_layer_window_sink = can_select_triton
+        self.supports_draft_forward_batch_invariance = (
+            self.supports_draft_forward_batch_invariance and can_select_triton
+        )
 
         self.skip_softmax_threshold = spec.skip_softmax_threshold
 

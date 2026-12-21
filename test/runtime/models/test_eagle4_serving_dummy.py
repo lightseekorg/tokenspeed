@@ -27,22 +27,20 @@ engine the way ``ts serve`` does (server args, startup's draft config keys,
 the ``llama_eagle4`` draft config check, CUDA graphs) and serves a batch of
 requests:
 
-- ``chain``: static chain, top-k 1, 7 steps, 8 draft tokens, with a forced
-  (synthetic) acceptance length of 4, so rounds commit several draft tokens;
+- ``chain``: EAGLE-Harness chain, top-k 1, 7 steps, 8 draft tokens;
 - ``tree``: static tree, top-k 4, 5 steps, 16 draft tokens;
 - ``harness``: EAGLE-Harness (exec mode 0), top-k 4, 12 steps, 16 draft
   tokens, on synthetic cost data.
 
-Dummy draft and target weights do not agree, so the tree and harness rounds
-accept no draft token; the test checks that every request finishes with all
-its tokens through speculative verify rounds, and that the chain's rounds
-commit the forced length.
+With unrelated dummy weights, acceptance is unpredictable. Each request
+must finish with all its tokens through speculative verify rounds.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -214,7 +212,7 @@ def _write_harness_cost_data(root: Path) -> None:
     512-token context intervals each (the harness only ranks widths by it)."""
     for bs in (1, 2, 4, 8):
         for model, widths, base in (
-            ("model_llm", [0, 3, 7, 15], 4000.0),
+            ("model_llm", [0, 1, 3, 5, 7, 9, 11, 13, 15], 4000.0),
             ("model_slm", [0, 1, 3], 170.0),
         ):
             path = root / "cost" / f"bs_{bs}" / model
@@ -236,12 +234,10 @@ def _write_harness_cost_data(root: Path) -> None:
 
 # mode: (top-k, steps, draft tokens, EAGLE-Harness)
 _MODES = {
-    "chain": (1, 7, 8, False),
+    "chain": (1, 7, 8, True),
     "tree": (4, 5, 16, False),
     "harness": (4, 12, 16, True),
 }
-# The chain's forced acceptance length (tokens per verify round).
-_CHAIN_ACCEPT_LENGTH = 4
 
 
 @pytest.fixture(scope="module")
@@ -253,9 +249,11 @@ def checkpoints(tmp_path_factory) -> Path:
     return root
 
 
-@pytest.mark.parametrize("mode", list(_MODES))
-def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
-    topk, steps, draft_tokens, harness = _MODES[mode]
+def _engine_args(
+    checkpoints: Path, mode: str | None, max_num_seqs: int = _MAX_NUM_SEQS
+) -> list[str]:
+    """``ts serve``'s arguments for ``mode`` (None: no speculative decoding)."""
+    harness = mode is not None and _MODES[mode][3]
     args = [
         "--model",
         str(checkpoints / "target"),
@@ -268,16 +266,21 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
         "--attention-backend",
         "mha",
         "--sampling-backend",
-        "greedy",
+        "triton" if harness else "greedy",
         "--mamba-ssm-dtype",
         "float32",
         "--max-model-len",
         "1024",
         "--max-num-seqs",
-        str(_MAX_NUM_SEQS),
+        str(max_num_seqs),
         "--gpu-memory-utilization",
         "0.3",
         "--disable-kvstore",
+    ]
+    if mode is None:
+        return args
+    topk, steps, draft_tokens, _ = _MODES[mode]
+    args += [
         "--speculative-algorithm",
         "EAGLE4",
         "--speculative-draft-model-path",
@@ -289,37 +292,43 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
         "--speculative-num-draft-tokens",
         str(draft_tokens),
     ]
-    if mode == "chain":
-        args += ["--synthetic-acceptance-length", str(_CHAIN_ACCEPT_LENGTH)]
     if harness:
         args += [
             "--speculative-exec-mode",
             "0",
             "--speculative-compute-intensity",
-            "high_intensity",
+            "chain_intensity" if mode == "chain" else "high_intensity",
             "--speculative-data-path",
             str(checkpoints / "harness"),
         ]
+    return args
+
+
+def _serve(args: list[str], prompts: list[list[int]], max_new_tokens: list[int]):
+    """Greedy completions of ``prompts``, ``max_new_tokens`` each."""
+    with WireDriver(
+        args, num_engines=1, routing="round_robin", startup_timeout_s=1200
+    ) as driver:
+        return driver.generate(
+            [
+                generate_request(
+                    prompt,
+                    {"temperature": 0.0, "max_new_tokens": n, "ignore_eos": True},
+                )
+                for prompt, n in zip(prompts, max_new_tokens)
+            ]
+        )
+
+
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
     prompts = [
         [(17 * i + 5 * j) % (_VOCAB - 16) + 3 for j in range(16 + 8 * i)]
         for i in range(_MAX_NUM_SEQS)
     ]
-    with WireDriver(
-        args, num_engines=1, routing="round_robin", startup_timeout_s=1200
-    ) as driver:
-        results = driver.generate(
-            [
-                generate_request(
-                    prompt,
-                    {
-                        "temperature": 0.0,
-                        "max_new_tokens": _MAX_NEW_TOKENS,
-                        "ignore_eos": True,
-                    },
-                )
-                for prompt in prompts
-            ]
-        )
+    results = _serve(
+        _engine_args(checkpoints, mode), prompts, [_MAX_NEW_TOKENS] * len(prompts)
+    )
     for result in results:
         assert result.finish_reason == "length", result.finish_details
         assert result.completion_tokens == _MAX_NEW_TOKENS
@@ -327,8 +336,42 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
         # Every token after the prefill's came from a verify round.
         assert 1 <= result.spec_verify_ct <= _MAX_NEW_TOKENS - 1
         assert result.accept_draft_tokens is not None
-        if mode == "chain":
-            assert (
-                result.spec_verify_ct
-                <= -(-(_MAX_NEW_TOKENS - 1) // _CHAIN_ACCEPT_LENGTH) + 1
-            ), (result.spec_verify_ct, result.accept_draft_tokens)
+
+
+def test_eagle_harness_large_batch_keeps_greedy_outputs(checkpoints: Path, capfd):
+    """An EAGLE-Harness tree batch past 128 requests (the ranking's grouped
+    single-column and split column-mean orders) serves every request's
+    greedy tokens of plain decoding; requests of different lengths finish
+    one after another, so the rounds pass through every smaller batch.
+    Platforms whose trees serve 32 requests (NVIDIA) skip."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
+        max_batch_size,
+    )
+
+    num_seqs = min(max_batch_size("high_intensity"), 160)
+    if num_seqs <= 32:
+        pytest.skip("trees serve at most 32 requests on this platform")
+    prompts = [
+        [(13 * i + 7 * j) % (_VOCAB - 16) + 3 for j in range(16 + 4 * (i % 32))]
+        for i in range(num_seqs)
+    ]
+    lengths = [8 + (5 * i) % 24 for i in range(num_seqs)]
+    plain = _serve(_engine_args(checkpoints, None, num_seqs), prompts, lengths)
+    capfd.readouterr()
+    harness = _serve(
+        _engine_args(checkpoints, "harness", num_seqs) + ["--decode-log-interval", "1"],
+        prompts,
+        lengths,
+    )
+    # The engine logs every decode round's batch: the rounds ran past 128 requests.
+    logs = "".join(capfd.readouterr())
+    print(logs, end="")
+    running = [
+        int(n) for n in re.findall(r"Decode batch\..*?#running-req: (\d+)", logs)
+    ]
+    assert running and max(running) > 128, running[:8]
+    for n, a, b in zip(lengths, plain, harness):
+        assert len(a.output_ids) == len(b.output_ids) == n
+        assert b.output_ids == a.output_ids, (n, a.output_ids, b.output_ids)
+        # Every token after the prefill's came from a verify round.
+        assert 1 <= b.spec_verify_ct <= n - 1

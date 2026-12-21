@@ -38,7 +38,10 @@ if TYPE_CHECKING:
         DSparkContextProducer,
     )
     from tokenspeed.runtime.execution.types import DpForwardMetadata
-    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.layers.attention.backends.base import (
+        AttentionBackend,
+        GraphStateCommit,
+    )
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 
 
@@ -206,6 +209,9 @@ class ForwardContext:
     # means the fixed output_layout.decode_width stride. Proposal/output
     # storage stays fixed-width even when the target queries are packed.
     decode_query_indptr: torch.Tensor | None = None
+
+    # Bound only on the target forward that records a decode graph.
+    graph_state_commit: GraphStateCommit | None = None
 
     # --- spec-decode draft (drafter-attached collaborators, per forward) ---
     # Set on the draft forwards that narrow verify-shaped rows to the

@@ -20,6 +20,9 @@
 
 #include "decode_round_benchmark.h"
 #include "full_cache_benchmark.h"
+#include "hit_and_pinned_benchmark.h"
+#include "host_stats_benchmark.h"
+#include "waiting_queue_benchmark.h"
 
 namespace tokenspeed::benchmark {
 namespace {
@@ -156,6 +159,193 @@ TEST(DecodeRoundBenchmark, StaggersPageCrossingsAcrossRequests) {
     EXPECT_EQ(config.PromptTokens(5), 69);
     EXPECT_EQ(config.PromptTokens(16), 64);
     EXPECT_THROW((DecodeRoundConfig{16, 60, 1, 1, 1}.Validate()), std::runtime_error);
+}
+
+TEST(HostStatsBenchmark, ValidatesCountsAcrossQueryAndMutationSamples) {
+    const HostStatsConfig config{.entries_per_group = 64, .num_groups = 4, .pinned_entries = 32};
+    HostStatsWorkload workload(config);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto query = workload.RunQuerySample(200);
+        EXPECT_EQ(query.host_total_blocks, workload.ExpectedTotalBlocks());
+        EXPECT_EQ(query.host_free_blocks, workload.ExpectedFreeBlocks());
+        EXPECT_EQ(query.host_cached_entries, 256);
+        EXPECT_EQ(query.host_pinned_entries, 32);
+        EXPECT_GT(query.checksum, 0U);
+        ExpectConsistent(query.query, 200, "host_query");
+
+        const auto mutate = workload.RunMutationSample(4);
+        EXPECT_EQ(mutate.host_cached_entries, 256);
+        EXPECT_EQ(mutate.host_pinned_entries, 32);
+        EXPECT_GT(mutate.checksum, 0U);
+        ExpectMeasured(mutate.mutate, 4, "host_mutate");
+    }
+    EXPECT_THROW((HostStatsConfig{0, 4, 0}.Validate()), std::runtime_error);
+    EXPECT_THROW((HostStatsConfig{16, 4, 65}.Validate()), std::runtime_error);
+    // Boundary pin count: extra pins go to higher-indexed groups so group 0
+    // keeps its tail probe entry unpinned whenever pinned_entries < TotalEntries().
+    HostStatsWorkload boundary(HostStatsConfig{.entries_per_group = 4, .num_groups = 4, .pinned_entries = 13});
+    const auto boundary_mutate = boundary.RunMutationSample(2);
+    EXPECT_EQ(boundary_mutate.host_cached_entries, 16);
+    EXPECT_EQ(boundary_mutate.host_pinned_entries, 13);
+}
+
+TEST(WaitingQueueBenchmark, DecodesActiveBatchWhileWaitingPromptsStayQueued) {
+    for (const auto mode : {WaitingQueueMode::kFullSlots, WaitingQueueMode::kKvFull}) {
+        const WaitingQueueConfig config{.active_requests = 4,
+                                        .waiting_requests = 16,
+                                        .context_tokens = 64,
+                                        .decode_tokens = 2,
+                                        .num_rounds = 4,
+                                        .mode = mode};
+        WaitingQueueWorkload workload(config);
+        for (int round = 0; round < config.num_rounds; ++round) {
+            const auto sample = workload.RunRound();
+            ExpectMeasured(sample.plan, 1, "waiting_plan");
+            ExpectMeasured(sample.advance, 1, "waiting_advance");
+            EXPECT_EQ(workload.WaitingSize(), 16U);
+        }
+        EXPECT_THROW(workload.RunRound(), std::runtime_error);
+    }
+}
+
+TEST(WaitingQueueBenchmark, ValidatesSyntheticTokenBudgetsWithoutOverflow) {
+    // Waiting requests consume kWaitingPromptTokens (64), not context_tokens.
+    EXPECT_NO_THROW((WaitingQueueConfig{.active_requests = 1,
+                                        .waiting_requests = 16384,
+                                        .context_tokens = 131072,
+                                        .decode_tokens = 1,
+                                        .num_rounds = 1,
+                                        .mode = WaitingQueueMode::kFullSlots}
+                         .Validate()));
+    // 33,554,432 waiting prompts * 64 tokens exceeds INT32_MAX - 1 even with a 16-token active context.
+    EXPECT_THROW((WaitingQueueConfig{.active_requests = 1,
+                                     .waiting_requests = 33554432,
+                                     .context_tokens = 16,
+                                     .decode_tokens = 1,
+                                     .num_rounds = 1,
+                                     .mode = WaitingQueueMode::kFullSlots}
+                      .Validate()),
+                 std::runtime_error);
+    // Extreme round/active/decode bounds must reject cleanly without int32 or int64 overflow.
+    const std::int32_t kMaxInt32 = std::numeric_limits<std::int32_t>::max();
+    for (const auto mode : {WaitingQueueMode::kFullSlots, WaitingQueueMode::kKvFull}) {
+        EXPECT_THROW((WaitingQueueConfig{.active_requests = 1,
+                                         .waiting_requests = 1,
+                                         .context_tokens = 16,
+                                         .decode_tokens = 1,
+                                         .num_rounds = kMaxInt32,
+                                         .mode = mode}
+                          .Validate()),
+                     std::runtime_error);
+        EXPECT_THROW((WaitingQueueConfig{.active_requests = kMaxInt32,
+                                         .waiting_requests = 1,
+                                         .context_tokens = 16,
+                                         .decode_tokens = kMaxInt32,
+                                         .num_rounds = kMaxInt32,
+                                         .mode = mode}
+                          .Validate()),
+                     std::runtime_error);
+    }
+    // Full-slots MaxNewTokens covers setup overshoot + extra page rounds + num_rounds.
+    const WaitingQueueConfig small_decode{.active_requests = 1,
+                                          .waiting_requests = 1,
+                                          .context_tokens = 16,
+                                          .decode_tokens = 1,
+                                          .num_rounds = 5,
+                                          .mode = WaitingQueueMode::kFullSlots};
+    EXPECT_GE(small_decode.MaxNewTokens(),
+              WaitingQueueConfig::kMaxAdmissionReserveTokens + WaitingQueueConfig::kPageSize + 5);
+}
+
+TEST(HitAndPinnedBenchmark, ReacquiresMirroredHitsAndRejectsAllPinnedPool) {
+    const HitAndPinnedConfig hit_config{
+        .branches = 8,
+        .pages_per_branch = 4,
+        .query_pages = 4,
+        .mode = HitAndPinnedMode::kHitReacquire,
+    };
+    HitAndPinnedWorkload hit_workload(hit_config);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto sample = hit_workload.RunSample(4);
+        EXPECT_EQ(sample.cached_device_pages, 32);
+        EXPECT_EQ(sample.pinned_device_pages, 0);
+        EXPECT_EQ(sample.potentially_evictable_device_pages, 32);
+        EXPECT_EQ(sample.cached_host_pages, 32);
+        EXPECT_GT(sample.checksum, 0U);
+        ExpectConsistent(sample.step, 1, "hit_reacquire");
+    }
+
+    const HitAndPinnedConfig pinned_config{
+        .branches = 8,
+        .pages_per_branch = 4,
+        .query_pages = 2,
+        .mode = HitAndPinnedMode::kAllPinnedReject,
+    };
+    HitAndPinnedWorkload pinned_workload(pinned_config);
+    EXPECT_TRUE(pinned_workload.ReusesDevicePins());
+    EXPECT_EQ(pinned_workload.PotentiallyEvictableDevicePages(), 32);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto sample = pinned_workload.RunSample(4);
+        EXPECT_EQ(sample.cached_device_pages, 32);
+        EXPECT_EQ(sample.pinned_device_pages, 32);
+        // Write-back with pin reuse short-circuits via pinned counters before
+        // touching available_order.
+        EXPECT_EQ(sample.potentially_evictable_device_pages, 32);
+        EXPECT_EQ(sample.cached_host_pages, 32);
+        EXPECT_GT(sample.checksum, 0U);
+        ExpectConsistent(sample.step, 1, "all_pinned_reject");
+    }
+
+    EXPECT_THROW((HitAndPinnedConfig{0, 4, 4, HitAndPinnedMode::kHitReacquire}.Validate()), std::runtime_error);
+    EXPECT_THROW((HitAndPinnedConfig{4, 4, 5, HitAndPinnedMode::kHitReacquire}.Validate()), std::runtime_error);
+    EXPECT_NO_THROW((HitAndPinnedConfig{4, 4, 5, HitAndPinnedMode::kAllPinnedReject}.Validate()));
+    EXPECT_NO_THROW((HitAndPinnedConfig{4, 4, 16, HitAndPinnedMode::kAllPinnedReject}.Validate()));
+    EXPECT_THROW((HitAndPinnedConfig{4, 4, 17, HitAndPinnedMode::kAllPinnedReject}.Validate()), std::runtime_error);
+    EXPECT_NO_THROW((HitAndPinnedConfig{4, 4, 5, HitAndPinnedMode::kAllPinnedRejectWriteThrough}.Validate()));
+    EXPECT_NO_THROW((HitAndPinnedConfig{4, 4, 16, HitAndPinnedMode::kAllPinnedRejectWriteThrough}.Validate()));
+    EXPECT_THROW((HitAndPinnedConfig{4, 4, 17, HitAndPinnedMode::kAllPinnedRejectWriteThrough}.Validate()),
+                 std::runtime_error);
+}
+
+TEST(HitAndPinnedBenchmark, WriteThroughAllPinnedLazilySuspendsAvailableOrder) {
+    for (const HitAndPinnedConfig wt_config : {
+             HitAndPinnedConfig{
+                 .branches = 8,
+                 .pages_per_branch = 4,
+                 .query_pages = 2,
+                 .mode = HitAndPinnedMode::kAllPinnedRejectWriteThrough,
+             },
+             // Queries larger than one branch still trigger lazy suspension as
+             // long as they fit the total pool capacity.
+             HitAndPinnedConfig{
+                 .branches = 4,
+                 .pages_per_branch = 4,
+                 .query_pages = 5,
+                 .mode = HitAndPinnedMode::kAllPinnedRejectWriteThrough,
+             },
+             HitAndPinnedConfig{
+                 .branches = 4,
+                 .pages_per_branch = 4,
+                 .query_pages = 16,
+                 .mode = HitAndPinnedMode::kAllPinnedRejectWriteThrough,
+             },
+         }) {
+        SCOPED_TRACE(wt_config.query_pages);
+        HitAndPinnedWorkload wt_workload(wt_config);
+        EXPECT_FALSE(wt_workload.ReusesDevicePins());
+        EXPECT_EQ(wt_workload.PotentiallyEvictableDevicePages(), wt_config.TotalPages());
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            const auto sample = wt_workload.RunSample(4);
+            EXPECT_EQ(sample.cached_device_pages, wt_config.TotalPages());
+            EXPECT_EQ(sample.pinned_device_pages, wt_config.TotalPages());
+            // Without pin reuse, sample 1 lazily suspends every pinned entry out of
+            // available_order so subsequent rejections stay O(groups).
+            EXPECT_EQ(sample.potentially_evictable_device_pages, 0);
+            EXPECT_EQ(sample.cached_host_pages, wt_config.TotalPages());
+            EXPECT_GT(sample.checksum, 0U);
+            ExpectConsistent(sample.step, 1, "all_pinned_reject_write_through");
+        }
+    }
 }
 
 }  // namespace

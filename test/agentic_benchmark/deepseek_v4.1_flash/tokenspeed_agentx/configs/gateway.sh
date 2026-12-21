@@ -47,8 +47,8 @@ exec python3 -m smg launch \
     --model-path "$MODEL_PATH" \
     --tokenizer-path "$MODEL_PATH" \
     --model-alias "$SERVED_MODEL_NAME=$MODEL_PATH" \
-    --reasoning-parser deepseek_v41 \
-    --tool-call-parser deepseek_v41 \
+    --reasoning-parser deepseek_v4.1 \
+    --tool-call-parser deepseek_v4.1 \
     --prefill-policy manual \
     --assignment-mode min_load \
     --decode-policy power_of_two \

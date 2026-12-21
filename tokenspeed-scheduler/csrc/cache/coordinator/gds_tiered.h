@@ -35,10 +35,10 @@ namespace tokenspeed {
 // All locations and keys are non-owning until CacheEvictor prepares the plan.
 struct TieredGdsPlan {
     struct Member {
-        std::uint32_t group;
+        std::uint32_t group{0};
         CacheBlockLocation location;
         std::optional<CacheKey> key;
-        bool request_reclaim;
+        bool request_reclaim{false};
     };
     std::vector<Member> device_removals;
     std::vector<Member> host_removals;

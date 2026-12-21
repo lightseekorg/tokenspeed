@@ -206,6 +206,7 @@ def mooncake_client(master: str, *, global_segment_size: int):
         library=store_library(),
         tp_size=1,
         pp_size=1,
+        gpu_id=0,
     )
 
 
@@ -233,6 +234,8 @@ def storage_scheduler():
     cfg.num_host_pages = 8
     cfg.host_group_packing = [1]
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.num_snapshot_pages = 1
     cfg.max_scheduled_tokens = 8
     cfg.max_batch_size = 4

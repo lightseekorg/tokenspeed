@@ -38,6 +38,7 @@ from tokenspeed.runtime.layers.attention.mm_encoder_attention import (
 from tokenspeed.runtime.multimodal.encoder_batching import pack_encoder_batches
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.host_sync import host_to_device
 
 
 @lru_cache(maxsize=16)
@@ -53,7 +54,16 @@ def get_vision_cos_sin(
     wpos = torch.arange(n_w).unsqueeze(0).expand(n_h, n_w)
     freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
     freqs = freqs.flatten(1)
-    return freqs.cos().unsqueeze(1).to(device), freqs.sin().unsqueeze(1).to(device)
+    return (
+        host_to_device(freqs.cos().unsqueeze(1), dtype=torch.float32, device=device),
+        host_to_device(freqs.sin().unsqueeze(1), dtype=torch.float32, device=device),
+    )
+
+
+def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
+    """Token types of one image on the host: start, rows of image tokens each
+    closed by a newline, end."""
+    return torch.tensor([0] + ([1] * n_llm_w + [2]) * n_llm_h + [3])
 
 
 def apply_vision_rotary(
@@ -228,7 +238,7 @@ class DeepseekV41VisionTower(nn.Module):
         ]
         cos = torch.cat([position[0] for position in positions])
         sin = torch.cat([position[1] for position in positions])
-        cu_seqlens = torch.tensor(
+        cu_seqlens = host_to_device(
             [0, *accumulate(sizes)], dtype=torch.int32, device=x.device
         )
         sequence_lengths = None
@@ -297,8 +307,7 @@ class DeepseekV41Vision(nn.Module):
         ):
             raise ValueError("V4.1 vit_grid and llm_grid disagree")
         types = data["types"].reshape(-1)
-        expected = torch.tensor([0] + ([1] * n_llm_w + [2]) * n_llm_h + [3])
-        if not torch.equal(types.cpu(), expected):
+        if not torch.equal(types.cpu(), image_token_types(n_llm_h, n_llm_w)):
             raise ValueError("V4.1 image types do not match llm_grid")
         if item.feature.shape[0] != n_vit_h * n_vit_w:
             raise ValueError("V4.1 patch count does not match vit_grid")
@@ -307,26 +316,33 @@ class DeepseekV41Vision(nn.Module):
     def _embed_batch(
         self, items: list[MultimodalDataItem], grids: list[tuple[int, int]]
     ) -> list[torch.Tensor]:
+        # An encode-only rank passes pinned host pixels.
         patches = torch.cat(
             [
-                item.feature.to(
-                    device=self.image_start.device, dtype=self.image_start.dtype
-                )
+                item.feature.to(self.image_start.device, non_blocking=True)
                 for item in items
             ]
-        )
+        ).to(dtype=self.image_start.dtype)
         features = self.vision.forward_packed(patches, grids)
         outputs = []
-        for item, (h, w), feature in zip(
-            items, grids, features.split([h * w for h, w in grids]), strict=True
+        ratio = self.aligner.downsample_ratio
+        for (h, w), feature in zip(
+            grids, features.split([h * w for h, w in grids]), strict=True
         ):
             # Padding and sentinel insertion are local to each image.
             embeds = self.aligner(feature, h, w)
-            types = (
-                item.model_specific_data["types"]
-                .reshape(-1)
-                .to(device=embeds.device, dtype=torch.int64)
+            # Validation matched the item's own types to this layout. Find the
+            # image rows on the host: a boolean mask on the device would wait
+            # for its row count.
+            types = image_token_types(
+                (h + ratio - 1) // ratio, (w + ratio - 1) // ratio
             )
+            image_rows = host_to_device(
+                torch.nonzero(types == 1).reshape(-1),
+                dtype=torch.int64,
+                device=embeds.device,
+            )
+            types = host_to_device(types, dtype=torch.int64, device=embeds.device)
             block = torch.stack(
                 [
                     self.image_start,
@@ -335,7 +351,7 @@ class DeepseekV41Vision(nn.Module):
                     self.image_end,
                 ]
             )[types]
-            block[types == 1] = embeds
+            block[image_rows] = embeds
             outputs.append(block)
         return outputs
 

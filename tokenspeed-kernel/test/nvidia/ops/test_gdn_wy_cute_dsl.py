@@ -690,7 +690,7 @@ def test_wy_empty_batch():
 def test_wy_selection_traits(
     dtype, head_dim, value_head_dim, tokens, output_only, tree, expected
 ):
-    from tokenspeed_kernel.ops.attention.gdn import _attention_format_signature
+    from tokenspeed_kernel.ops.attention._signature import attention_format_signature
     from tokenspeed_kernel.registry import KernelRegistry
     from tokenspeed_kernel.selection import select_kernel
 
@@ -704,7 +704,7 @@ def test_wy_selection_traits(
         select_kernel(
             "attention",
             "gdn_decode_mtp",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits={
                 "head_dim": head_dim,
                 "value_head_dim": value_head_dim,
@@ -720,7 +720,7 @@ def test_wy_selection_traits(
 
 
 def test_wy_selection_on_other_vendor(mi350_platform):
-    from tokenspeed_kernel.ops.attention.gdn import _attention_format_signature
+    from tokenspeed_kernel.ops.attention._signature import attention_format_signature
     from tokenspeed_kernel.selection import select_kernel
 
     probe = torch.empty(0, dtype=torch.bfloat16, device="meta")
@@ -728,7 +728,7 @@ def test_wy_selection_on_other_vendor(mi350_platform):
         select_kernel(
             "attention",
             "gdn_decode_mtp",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             platform=mi350_platform,
             traits={
                 "head_dim": 128,

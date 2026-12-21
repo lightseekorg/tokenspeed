@@ -142,6 +142,8 @@ def test_measure_policy_cycles_widths_and_lags_the_first_depth() -> None:
         policy.next_widths(4, 4)
         policy.write_round()
         rounds.append((policy.widths[1:9].tolist(), policy.verify_num.item()))
+        # The host knows the width the round's verify forward measures.
+        assert policy.verify_ready() == rounds[-1][1]
     # Draft and verify widths cycle by the counter; each round's depth 1 runs the previous round's width.
     assert rounds[0] == ([8] + [2] * 7, 32)
     assert rounds[1] == ([2] + [4] * 7, 16)
