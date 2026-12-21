@@ -205,11 +205,12 @@ def test_new_image_sizes_do_not_wait_for_the_device(backend):
     expected = model.embed_media(items)  # Compiles the kernels.
 
     vision.get_vision_cos_sin.cache_clear()
+    previous = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         actual = model.embed_media(items)
     finally:
-        torch.cuda.set_sync_debug_mode(0)
+        torch.cuda.set_sync_debug_mode(previous)
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
