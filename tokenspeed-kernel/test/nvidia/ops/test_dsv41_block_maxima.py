@@ -476,6 +476,71 @@ def test_native_block_scores_width_changes_do_not_recompile():
         for width in (1025, 32769, 65537):
             run(width)
 
+    def run_bf16_aligned(width):
+        values = torch.randn((3, width), dtype=torch.bfloat16, device="cuda")
+        ends = torch.tensor([0, 9, width], dtype=torch.int32, device="cuda")
+        actual, counts = prepare_native_block_scores(values, ends, 8, 64)
+        assert actual.dtype == torch.bfloat16
+        expected, expected_counts = prepare_scores(values, ends, 8, 64, True)
+        torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
+        for row, count in enumerate(counts.tolist()):
+            initialized = (count + 63) // 64 * 64
+            torch.testing.assert_close(
+                actual[row, :initialized],
+                expected[row, :initialized].to(torch.bfloat16),
+                rtol=0,
+                atol=0,
+            )
+
+    run_bf16_aligned(1024)
+    with assert_no_triton_compile(_reduce_blocks):
+        # Cross the first grid stride with two more eight-token blocks.
+        for width in (2048, 32768, 65536, 65536 + 16):
+            run_bf16_aligned(width)
+
+
+def test_native_block_scores_bf16_nan_and_pinning():
+    """Verify BF16 block reduction preserves NaN propagation and pinning."""
+    width, block_size, alignment = 1024, 8, 64
+    logits = torch.randn((4, width), dtype=torch.bfloat16, device="cuda")
+    lengths = torch.tensor([0, 9, 17, width], dtype=torch.int32, device="cuda")
+    # Single NaN inside a finite full block must propagate through tl.max.
+    logits[1, 3] = float("nan")
+    logits[1, 8] = 0.0
+    # Post-end NaN inside a partial newest block with finite live lane must not
+    # leak and must pin block 1 to +inf.
+    logits[1, 12] = float("nan")
+    # Live NaN in pinned newest block must stay NaN rather than pinning +inf.
+    logits[2, 16] = float("nan")
+    logits[3, 24:32] = -float("inf")
+
+    actual, ends = prepare_native_block_scores(logits, lengths, block_size, alignment)
+    assert actual.dtype == torch.bfloat16
+
+    columns = torch.arange(width, device="cuda")
+    live = logits.float().masked_fill(
+        columns[None, :] >= lengths[:, None], -float("inf")
+    )
+    ref = torch_dsv41_block_maxima(live, lengths).to(torch.bfloat16)
+    expected_ends = (lengths + block_size - 1) // block_size
+    torch.testing.assert_close(ends, expected_ends, rtol=0, atol=0)
+    for row, end in enumerate(expected_ends.tolist()):
+        initialized = min(
+            actual.shape[1], (end + alignment - 1) // alignment * alignment
+        )
+        expected_row = torch.full(
+            (initialized,), -float("inf"), dtype=torch.bfloat16, device="cuda"
+        )
+        if end:
+            expected_row[:end] = ref[row, :end]
+        torch.testing.assert_close(
+            actual[row, :initialized],
+            expected_row,
+            rtol=0,
+            atol=0,
+            equal_nan=True,
+        )
+
 
 def test_native_block_scores_reach_rows_past_int32_offsets():
     # The last of 2049 BF16 rows starts past 2**31 elements. Only that row is
@@ -488,10 +553,13 @@ def test_native_block_scores_reach_rows_past_int32_offsets():
     lengths[-1] = (1 << 20) + 37
 
     actual, ends = prepare_native_block_scores(logits, lengths, block_size, alignment)
+    assert actual.dtype == torch.bfloat16
 
     columns = torch.arange(width, device="cuda")
     live = logits[-1].float().masked_fill(columns >= lengths[-1], -torch.inf)
-    expected = torch_dsv41_block_maxima(live[None, :], lengths[-1:])[0]
+    expected = torch_dsv41_block_maxima(live[None, :], lengths[-1:])[0].to(
+        torch.bfloat16
+    )
     count = ((1 << 20) + 37 + block_size - 1) // block_size
     initialized = (count + alignment - 1) // alignment * alignment
     expected_ends = torch.zeros_like(ends)

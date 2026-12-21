@@ -199,7 +199,10 @@ if platform.is_nvidia:
         """Routed NVFP4 SiTU experts on precomputed top-k, finalized in the kernel.
 
         Args:
-            plan: The selected MoE plan.
+            plan: The selected MoE plan. ``plan["cutlass_fused_finalize"]``
+                picks GEMM2's atomic fused finalize (True), whose sum order and
+                output bits vary run to run, or the separate FP32 finalize in
+                slot order (False, forced by ``--numerics rl-bitwise``).
             x: BF16 ``[tokens, hidden]`` activations, or an NVFP4 pair of packed
                 ``[tokens, hidden / 2]`` codes and linear ``[tokens, hidden / 16]``
                 block scales quantized with ``w.w13_input_scale_quant``.
@@ -271,7 +274,7 @@ if platform.is_nvidia:
             top_k=topk_ids.shape[1],
             num_local_experts=num_local_experts,
             local_expert_offset=w._spec.ep_rank * num_local_experts,
-            use_fused_finalize=True,
+            use_fused_finalize=plan["cutlass_fused_finalize"],
             enable_pdl=enable_pdl,
             activation_type=ActivationType.Swiglu.value,
             situ_beta=w.cutedsl_situ_beta,

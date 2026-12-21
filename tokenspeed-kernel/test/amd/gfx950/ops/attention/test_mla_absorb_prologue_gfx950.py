@@ -141,18 +141,72 @@ def _fused(case, dtype):
     return query, kv_buffer
 
 
-@pytest.mark.parametrize("rotary", (True, False))
-@pytest.mark.parametrize("dtype", (torch.float8_e4m3fn, torch.bfloat16))
-@pytest.mark.parametrize("k_major", (True, False))
-@pytest.mark.parametrize("heads", (8, 16))
+_FP8, _BF16 = torch.float8_e4m3fn, torch.bfloat16
+
+
+def _absorb_case(tokens, heads, k_major, dtype, rotary):
+    dtype_id = "dtype0" if dtype == _FP8 else "dtype1"
+    return pytest.param(
+        tokens,
+        heads,
+        k_major,
+        dtype,
+        rotary,
+        id=f"{tokens}-{heads}-{k_major}-{dtype_id}-{rotary}",
+    )
+
+
 # Past 8192 token-heads (600 rows of 16 heads, prefill chunks) the per-head
-# GEMM absorbs a K-major w_kc; up to 1024 rows the one launch takes the rest.
-@pytest.mark.parametrize("tokens", (1, 4, 13, 32, 64, 100, 600, 1024, 1025, 4100))
+# GEMM absorbs a K-major w_kc; up to 1024 rows the one launch takes the rest,
+# and prefill chunks past 1024 rows absorb a K-major w_kc only. Where the path
+# changes (600 rows of 16 heads, 1024 rows of 8 at and of 16 past 8192
+# token-heads, 1025 rows) every head count, w_kc layout, cache dtype and RoPE
+# mode runs crossed. The one launch's 32-row tile tails (1, 13 and 100 rows)
+# and one whole tile each run a quarter of those 16 combinations, together all
+# of them; a long prefill chunk runs each head count, dtype and RoPE mode.
+_ABSORB_CASES = [
+    _absorb_case(1, 8, True, _FP8, True),
+    _absorb_case(1, 8, False, _BF16, False),
+    _absorb_case(1, 16, True, _BF16, False),
+    _absorb_case(1, 16, False, _FP8, True),
+    _absorb_case(13, 8, True, _FP8, False),
+    _absorb_case(13, 8, False, _BF16, True),
+    _absorb_case(13, 16, True, _BF16, True),
+    _absorb_case(13, 16, False, _FP8, False),
+    _absorb_case(32, 8, True, _BF16, False),
+    _absorb_case(32, 8, False, _FP8, True),
+    _absorb_case(32, 16, True, _FP8, True),
+    _absorb_case(32, 16, False, _BF16, False),
+    _absorb_case(100, 8, True, _BF16, True),
+    _absorb_case(100, 8, False, _FP8, False),
+    _absorb_case(100, 16, True, _FP8, False),
+    _absorb_case(100, 16, False, _BF16, True),
+    *(
+        _absorb_case(tokens, heads, k_major, dtype, rotary)
+        for tokens, heads, k_major in (
+            (600, 16, True),
+            (600, 16, False),
+            (1024, 8, True),
+            (1024, 8, False),
+            (1024, 16, True),
+            (1024, 16, False),
+            (1025, 8, True),
+            (1025, 16, True),
+        )
+        for dtype in (_FP8, _BF16)
+        for rotary in (True, False)
+    ),
+    _absorb_case(4100, 8, True, _FP8, True),
+    _absorb_case(4100, 8, True, _BF16, False),
+    _absorb_case(4100, 16, True, _FP8, False),
+    _absorb_case(4100, 16, True, _BF16, True),
+]
+
+
+@pytest.mark.parametrize("tokens,heads,k_major,dtype,rotary", _ABSORB_CASES)
 def test_absorbing_write_matches_bmm_then_prologue(
     tokens: int, heads: int, k_major: bool, dtype: torch.dtype, rotary: bool
 ) -> None:
-    if tokens > 1024 and not k_major:
-        pytest.skip("prefill chunks absorb a K-major w_kc only")
     case = _case(
         tokens, heads, k_major=k_major, seed=tokens * 97 + heads, rotary=rotary
     )

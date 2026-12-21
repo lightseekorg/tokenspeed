@@ -96,9 +96,7 @@ def _load_layout(
 
 
 @gluon.constexpr_function
-def _swiglu_split_layout(
-    block_m: int, block_n_full: int, num_warps: int
-) -> gl.constexpr:
+def _swiglu_split_layout(num_warps: int) -> gl.constexpr:
     THREADS_PER_WARP = 64  # CDNA4 wavefront size.
     return gl.BlockedLayout(
         size_per_thread=[1, 8],
@@ -156,9 +154,7 @@ def _swiglu_reduce(
     beta: gl.constexpr,
     OUT_BLOCK_N: gl.constexpr,
 ):
-    SPLIT_LAYOUT: gl.constexpr = _swiglu_split_layout(
-        acc.shape[0], acc.shape[1], gl.num_warps()
-    )
+    SPLIT_LAYOUT: gl.constexpr = _swiglu_split_layout(gl.num_warps())
     return _swiglu_reduce_with_layout(
         acc, alpha, limit, beta, OUT_BLOCK_N, SPLIT_LAYOUT
     )
@@ -188,10 +184,7 @@ def _situ_reduce(
     OUT_BLOCK_N: gl.constexpr,
 ):
     block_m: gl.constexpr = acc.shape[0]
-    block_n_full: gl.constexpr = acc.shape[1]
-    split_layout: gl.constexpr = _swiglu_split_layout(
-        block_m, block_n_full, gl.num_warps()
-    )
+    split_layout: gl.constexpr = _swiglu_split_layout(gl.num_warps())
     acc = gl.convert_layout(acc, split_layout).to(gl.bfloat16).to(gl.float32)
     gate, linear = gl.split(acc.reshape((block_m, OUT_BLOCK_N, 2)))
     gate = beta * gl.extra.libdevice.tanh(gate / beta) / (1.0 + gl.exp(-gate))

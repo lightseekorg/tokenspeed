@@ -32,7 +32,6 @@
 #include <span>
 #include <string>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -50,7 +49,6 @@
 #include "scheduler/operations/group_demands.h"
 #include "scheduler/operations/prefill_chunk.h"
 #include "scheduler/operations/progress.h"
-#include "cache/prefix/prefix_hasher.h"
 #include "scheduler/request.h"
 #include "utils.h"
 
@@ -922,7 +920,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // compaction are in flight, and only fall back to a cold start when
         // quiescent so the cached checkpoint can be evicted to fund slot 1.
         if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 && had_state_hit &&
-            lone_requests_.QuiescentForFirstChunk() && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly()) {
+            !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && lone_requests_.QuiescentForFirstChunk()) {
             if (std::optional<ColdFirstChunkAdmission> cold_admission = tryAdmitLoneFirstChunkWithoutPrefixHit(
                     plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
                     headroom, state_checkpoint)) {
@@ -1891,7 +1889,9 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
     // sacrificed. (Stream-ordered stores -- both legs of an image, and
     // eviction write-backs -- hold nothing and gate nothing; an in-flight
     // restore gates nothing because its request is Restoring, invisible to
-    // chooseVictim.)
+    // chooseVictim.) Held stores (above) have their tickets in flight
+    // already, so the round defers retraction for them like for any other
+    // pinned store.
     if (tier_transfers_.HasLoadBacksInFlight() || tier_transfers_.HasPinnedStoresInFlight()) {
         return;
     }
@@ -2206,6 +2206,7 @@ bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& buil
             break;
         }
         new_prompts_sealed = true;
+        feedback.readmission_blocked = true;
     }
     return new_prompts_sealed;
 }
@@ -2746,6 +2747,13 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
         .snapshot_stores = std::move(build.snapshot_stores),
         .snapshot_restores = std::move(build.snapshot_restores),
         .blocked_alone = alone ? stuck : nullptr,
+        // A pinned store the scheduler still holds (held_write_backs_) has
+        // no copy out yet, and it pins exactly the kind of pages a blocked
+        // admission or restore waits for (a finish's decode pages, blocks a
+        // sliding window let go): such a plan emits every held store,
+        // including those it starts after the build, so their ACK lands and
+        // the retry follows as it would had they gone out when they started.
+        .emit_held_write_backs = !feedback.capacity_blocked.empty() || feedback.readmission_blocked,
     };
 }
 

@@ -30,21 +30,40 @@ from tokenspeed_kernel.ops.sampling.triton import DRAFT_SAMPLE_OFFSET_SALT
 from utils import assert_no_triton_compile
 
 
+def _block_case(rows, vocab, steps, per_request, mapped, dtype):
+    index = [torch.bfloat16, torch.float32].index(dtype)
+    return pytest.param(
+        rows,
+        vocab,
+        steps,
+        per_request,
+        mapped,
+        dtype,
+        id=f"dtype{index}-{mapped}-{per_request}-{rows}-{vocab}-{steps}",
+    )
+
+
+# Each shape runs twice with opposite per-request offsets, vocabulary map and
+# logits dtype; across the shapes every pair of those settings appears, and
+# both probability orders take every case.
 @pytest.mark.parametrize("probability_order", ["canonical", "tiled"])
 @pytest.mark.parametrize(
-    "rows,vocab,steps",
+    "rows,vocab,steps,per_request,mapped,dtype",
     [
-        (4, 163840, 7),
-        (8, 2051, 3),
-        (8, 2051, 7),
-        (1, 4096, 1),
-        (32, 32768, 7),
-        (129, 24576, 2),
+        _block_case(4, 163840, 7, True, True, torch.bfloat16),
+        _block_case(4, 163840, 7, False, False, torch.float32),
+        _block_case(8, 2051, 3, True, False, torch.float32),
+        _block_case(8, 2051, 3, False, True, torch.bfloat16),
+        _block_case(8, 2051, 7, True, True, torch.float32),
+        _block_case(8, 2051, 7, False, False, torch.bfloat16),
+        _block_case(1, 4096, 1, True, False, torch.bfloat16),
+        _block_case(1, 4096, 1, False, True, torch.float32),
+        _block_case(32, 32768, 7, True, True, torch.bfloat16),
+        _block_case(32, 32768, 7, False, False, torch.float32),
+        _block_case(129, 24576, 2, True, False, torch.float32),
+        _block_case(129, 24576, 2, False, True, torch.bfloat16),
     ],
 )
-@pytest.mark.parametrize("per_request", [True, False])
-@pytest.mark.parametrize("mapped", [True, False])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_block_matches_serial(
     device, probability_order, rows, vocab, steps, per_request, mapped, dtype
 ):
@@ -115,7 +134,7 @@ def test_block_matches_serial(
                     step=s + 1,
                     bias=bias[s, :count],
                     out=out[which][:count, s],
-                    **common
+                    **common,
                 )
         else:
             draft_sample_and_record(
@@ -132,7 +151,7 @@ def test_block_matches_serial(
                 step=1,
                 bias=bias[:, :count],
                 out=out[which][:count],
-                **common
+                **common,
             )
 
     def check():

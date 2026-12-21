@@ -103,7 +103,7 @@ def _quant_layout(block_m, block_k, num_warps):
 
 
 @gluon.constexpr_function
-def _gate_up_pair_layout(block_m, half, num_warps):
+def _gate_up_pair_layout(half, num_warps):
     """``[rows, HALF, 2]`` layout holding each gate/up pair in one lane."""
     lanes_n = min(16, half)
     return gl.BlockedLayout(
@@ -421,7 +421,7 @@ def _mxfp4_linear_body(
             # SiLU(gate) * up in FP32 in the Triton silu_and_mul operation
             # order, rounded to BF16.
             pairs = gl.permute(gl.reshape(acc, [BLOCK_M, 2, HALF]), [0, 2, 1])
-            pair_layout: gl.constexpr = _gate_up_pair_layout(BLOCK_M, HALF, NUM_WARPS)
+            pair_layout: gl.constexpr = _gate_up_pair_layout(HALF, NUM_WARPS)
             gate, up = gl.split(gl.convert_layout(pairs, pair_layout))
             gate = gate.to(gl.bfloat16).to(gl.float32)
             up = up.to(gl.bfloat16).to(gl.float32)

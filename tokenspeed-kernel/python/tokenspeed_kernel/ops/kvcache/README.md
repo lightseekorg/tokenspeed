@@ -94,7 +94,7 @@ The final Top-K read mapping remains int32 for attention's read ABI, so the
 bound configuration rejects hot partitions whose row addresses exceed int32.
 This does not limit authoritative Host history addresses. Page IDs, logical
 positions, request IDs, counts, and per-request LRU slot indices retain their
-existing types. Runtime-scaled address products widen before multiplication.
+types. Runtime-scaled address products widen before multiplication.
 The allocator and budget planner share per-entry widths, including int64
 `entry_dest` scratch and int32 final read mappings.
 
@@ -129,10 +129,9 @@ Compiled executors are cached by device, static geometry, and pointer element
 types. Batch size, pointers, table width/stride, and sequence/accept counts remain
 runtime values. Warmup precedes graph capture; an unwarmed capture fails explicitly.
 The runtime also warms admission's int64 request reset before serving.
-The residency path uses only CuTe DSL. The former resident/selection sorting,
-binary-search lookup, and adjacent-entry miss deduplication have been removed.
-Hash ownership merges duplicate loads while preserving all attention references;
-upstream top-k ordering remains part of the attention numerical contract.
+The residency path uses only CuTe DSL. Hash ownership merges duplicate loads
+while preserving all attention references; upstream top-k ordering remains part
+of the attention numerical contract.
 
 ## KVP page tables
 
@@ -175,7 +174,7 @@ stride and payload-tile stride, including partial tiles and unselected pages.
 split along logical rows while retaining global layer indices and physical row
 strides. CUDA keeps one launch. The start row is a runtime argument.
 
-### Ascend recurrent Prefill state
+### Ascend recurrent prefill state
 
 The common `prepare_prefill_state_inputs` and `store_state_rows` entry points
 use Triton on Ascend as well as CUDA. They honor strided convolution and
@@ -203,7 +202,7 @@ a slot resolves to its page at the field's page stride, then its row at the
 row stride. K and V keep separate pointers and strides so sibling fields
 and padding remain untouched.
 
-## Ascend NPU Host cache transfers
+## Ascend NPU host cache transfers
 
 `host_transfer.transfer_cache_blocks` supports compact Host L2 and retraction
 snapshot transfers on Ascend NPU without mapped-Host zero-copy kernels:
@@ -243,3 +242,64 @@ On Ascend 950, monolithic arena clears across groups share one launch.
 A step uploads validated page IDs and per-group field-table addresses, then
 tiles over just those pages on the clearing stream. All offsets are in bytes.
 The arena owns the field tables for the lifetime of its backing allocation.
+
+## Huffman coding for byte pages
+
+`kvcache.huffman` provides three registered operations for packed KV batches.
+The caller owns all device buffers, including table storage. Each operation
+uses the current stream. Complete a write before publishing its slot and
+retain the writer's table and any raw tail until the last reader finishes.
+
+* `kv_byte_histogram` **adds** one count per byte to an `int64` tensor shaped
+  `[2, layers, channels, 256]`. Zero the counts before the first batch.
+* `huffman_lookups` builds CPU `int32` tables from right-aligned `uint16` codes and
+  `uint8` widths, with one complete prefix code per group. Each encoding entry
+  stores the length above bit 15 and the code below it. Each 11-bit lookup
+  yields the length above bit 7 and the symbol below it.
+* `huffman_encode` writes a slot and, on overflow, a raw tail.
+  `huffman_decode` restores both keys and values in the requested layer range.
+  It leaves the other layers untouched.
+
+A `uint8` page has shape `[2, layers, tokens, channels]` in contiguous K then V
+order. The leading batch dimension may have a larger stride. Channel groups
+have shape `[2, layers, channels]`. The group IDs, tables and stored pages are
+trusted inputs and must belong to the same pool. All buffers are disjoint.
+Pages and slots use 64-bit base offsets. The kernels allocate no GPU tensors.
+
+Each layer of keys or values forms an independent field. A field of B bytes
+uses W = ceil(B / 512) streams. Stream j codes positions j, j + W, ... in
+most-significant-bit order with zero padding to a 32-bit word. The encoder
+appends up to two symbols per stream at a time. An unpaired final symbol
+contributes only its own bits. The decoder checks for a refill once per pair,
+then advances by the actual code length after each lookup. The first
+`int32` in a slot is the total number of used words, followed by the start
+word of each stream relative to the slot base. The directory doubles as
+temporary space for the length scan. The slot must hold the directory, and
+one page must fit a single scan with at most 65,535 streams.
+
+A zero first word marks raw storage. All bytes after that word hold the
+beginning of the page, up to the page size. For slots shaped `[pages, words]`,
+reserve contiguous `uint8` tails of shape
+`[pages, max(0, page_bytes - 4 * (words - 1))]`. Only raw pages use them.
+This representation has no embedded pointers or device-specific addresses.
+
+### Moving Huffman pages
+
+`huffman_fields` gathers one cache group's byte fields by Device block ID.
+Its input descriptor lists each field's block-zero offset and stride in bytes
+in K then V order. The inverse operation scatters only the requested layers.
+A Device block holds the same number of codec pages as a Host block.
+Wide fields use larger tiles to share each field address lookup across
+more bytes. The tile size depends only on the field layout.
+
+`huffman_host` copies the used words of each slot and accesses a separate
+tail only for a raw page. A write program copies the same tile index in
+the slot and, for a raw page, the tail. The larger region determines the
+number of tiles per page. Reads use the stream directory to fetch just
+the selected layers. Keep slot-relative offsets intact through decoding.
+Parent rows and tails can have trailing padding. The tail ID slice can start
+at any block boundary without specializing on its pointer alignment.
+The Host block ID is one-based and the tail index is zero-based. The pool
+owner validates and pins the mappings for the lifetime of the transfer.
+Do not read the marker as a completion flag. Wait for stream completion
+before consuming a slot or recycling its tail.

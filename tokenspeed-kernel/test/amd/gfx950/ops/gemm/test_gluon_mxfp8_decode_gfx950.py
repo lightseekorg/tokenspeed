@@ -23,7 +23,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.gemm import torch_mm_fp8_blockscale
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -31,18 +31,26 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.gemm import mm_mxfp8_swiglu_quantize_fp8  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+    mm_mxfp8_swiglu_quantize_fp8,
+    prepare_grouped_mxfp8_projection,
+    warmup_grouped_mxfp8_projection,
+)
 from tokenspeed_kernel.ops.quantization import (  # noqa: E402
+    quantize_fp8,
     silu_and_mul_quantize_fp8_group32,
 )
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
+    gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950,
     gluon_mm_mxfp8_decode_gfx950,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950,
+    launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
     launch_gluon_mm_mxfp8_decode_swiglu_gfx950,
+    preshuffle_mxfp8_decode_weight,
 )
 
 # Inputs dequantize exactly and both sides accumulate in FP32 before one BF16
@@ -214,7 +222,7 @@ def test_hip_graph_replay_keeps_counters_zeroed() -> None:
         )
 
 
-def _run_swiglu(a, b, a_scales, b_scales, limit):
+def _run_swiglu(a, b, a_scales, b_scales, limit, b_preshuffled=None):
     counters = zeroed_state(
         max(
             1,
@@ -226,7 +234,7 @@ def _run_swiglu(a, b, a_scales, b_scales, limit):
         device=a.device,
     )
     return launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
-        a, b, a_scales, b_scales, limit, counters
+        a, b, a_scales, b_scales, limit, counters, b_preshuffled
     )
 
 
@@ -285,3 +293,144 @@ def test_swiglu_op_runs_only_where_a_tile_is_tuned() -> None:
     assert mm_mxfp8_swiglu_quantize_fp8(a, a_scales, b, b_scales, 10.0) is None
     a, b, a_scales, b_scales = _operands(12, 2048, 5120)
     assert mm_mxfp8_swiglu_quantize_fp8(a, a_scales, b, b_scales, 10.0) is None
+
+
+@pytest.mark.parametrize("limit", [None, 10.0])
+@pytest.mark.parametrize("m", [12, 54, 96, 144, 192, 288, 384])
+def test_preshuffled_swiglu_matches_the_canonical_launch(
+    m: int, limit: float | None
+) -> None:
+    torch.manual_seed(m)
+    a, b, a_scales, b_scales = _operands(m, 1152, 5120)
+    codes, scales = _run_swiglu(
+        a, b, a_scales, b_scales, limit, preshuffle_mxfp8_decode_weight(b)
+    )
+    want_codes, want_scales = _run_swiglu(a, b, a_scales, b_scales, limit)
+    canonical = decode._choose_swiglu_config(m, 1152, 5120)
+    preshuffled = decode._choose_preshuffled_swiglu_config(m, 1152, 5120)
+    if preshuffled is None or preshuffled[6] == canonical[6]:
+        # The same K split sums every output in the same order.
+        assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
+        assert torch.equal(scales, want_scales)
+        return
+    # Another K split only reorders FP32 sums: each output lands at most one
+    # E4M3 step (or a group amax one power of two) from the canonical one.
+    assert (scales.int() - want_scales.int()).abs().max() <= 1
+    got_scale = torch.exp2(scales.float() - 127).repeat_interleave(32, dim=1)
+    want_scale = torch.exp2(want_scales.float() - 127).repeat_interleave(32, dim=1)
+    step = torch.maximum(got_scale, want_scale)
+    error = (codes.float() * got_scale - want_codes.float() * want_scale).abs()
+    bound = (want_codes.float() * want_scale).abs() * 2**-3 + step * 2**-8
+    assert bool((error <= bound).all())
+
+
+def _grouped_operands(m: int):
+    # DeepSeek V4.1 wo_a at TP4: two 1024 x 4096 groups.
+    groups, n, k = 2, 1024, 4096
+    a = (torch.randn((m, groups, k), device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    b = (torch.randn((groups * n, k), device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    a_scales = torch.randint(
+        120, 130, (m, groups * k // 32), device="cuda", dtype=torch.uint8
+    )
+    b_scales = torch.randint(
+        118, 128, (groups * n, k // 32), device="cuda", dtype=torch.uint8
+    )
+    return a, b, a_scales, b_scales
+
+
+def _run_grouped(a, b_preshuffled, a_scales, b_scales):
+    m, groups, k = a.shape
+    n = b_preshuffled.shape[0] // groups
+    counters = zeroed_state(
+        max(
+            1, gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950(m, groups, n, k)
+        ),
+        dtype=torch.int32,
+        device=a.device,
+    )
+    return launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+        a, a_scales, b_preshuffled, b_scales, counters
+    )
+
+
+@pytest.mark.parametrize("m", [1, 12, 16, 32, 54, 96, 192, 384, 512])
+def test_grouped_quant_matches_dequantized_reference(m: int) -> None:
+    torch.manual_seed(m)
+    a, b, a_scales, b_scales = _grouped_operands(m)
+    groups, n, k = a.shape[1], b.shape[0] // a.shape[1], a.shape[2]
+    codes, scales = _run_grouped(
+        a, preshuffle_mxfp8_decode_weight(b), a_scales, b_scales
+    )
+
+    reference = torch.cat(
+        [
+            _reference(
+                a[:, g].contiguous(),
+                b[g * n : (g + 1) * n],
+                a_scales[:, g * k // 32 : (g + 1) * k // 32],
+                b_scales[g * n : (g + 1) * n],
+            )
+            for g in range(groups)
+        ],
+        dim=1,
+    )
+    _, want_scales = quantize_fp8(
+        reference.bfloat16(),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+    )
+    # FP32 accumulation order may move a BF16 output across an E4M3 rounding
+    # boundary or a group amax across a power of two.
+    assert (scales.int() - want_scales.view(torch.uint8).int()).abs().max() <= 1
+    group_scale = torch.exp2(scales.float() - 127).repeat_interleave(32, dim=1)
+    got = codes.float() * group_scale
+    torch.testing.assert_close(
+        got, reference, atol=float(group_scale.max()) * 2**-8, rtol=2**-3
+    )
+
+
+@pytest.mark.parametrize("max_tokens", [96, 512])
+def test_grouped_quant_warmup_covers_every_row_count(max_tokens: int) -> None:
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _grouped_operands(512)
+    b_preshuffled = preshuffle_mxfp8_decode_weight(b)
+    rows = (1, 2, 12, 17, 33, 54, 65, 96, 130, 288, 500, 512)
+    assert_warmup_covers(
+        (gluon_mm_mxfp8_decode_gfx950,),
+        lambda: warmup_grouped_mxfp8_projection(b_preshuffled, b_scales, 2, max_tokens),
+        lambda m: _run_grouped(a[:m], b_preshuffled, a_scales[:m], b_scales),
+        [m for m in rows if m <= max_tokens],
+    )
+
+
+def test_grouped_weight_prepare_keeps_only_exact_fp8_weights() -> None:
+    torch.manual_seed(0)
+    codes = (torch.randn((2, 1024, 4096), device="cuda") * 64).to(torch.float8_e4m3fn)
+    # Power-of-two 128 x 128 block scales, including ones below any
+    # activation quantizer's amax floor.
+    block_exponents = torch.randint(-40, 4, (2, 8, 32), device="cuda").float()
+    block_scales = torch.exp2(block_exponents).repeat_interleave(128, 1)
+    weight = (codes.float() * block_scales.repeat_interleave(128, 2)).bfloat16()
+    prepared = prepare_grouped_mxfp8_projection(weight)
+    assert prepared is not None
+    b_preshuffled, b_scales = prepared
+
+    # The prepared weight computes the BF16 weight's projection.
+    a, _, a_scales, _ = _grouped_operands(12)
+    got_codes, got_scales = _run_grouped(a, b_preshuffled, a_scales, b_scales)
+    x = a.float() * torch.exp2(a_scales.float() - 127).repeat_interleave(32, 1).view(
+        12, 2, 4096
+    )
+    reference = torch.einsum("mgk,gnk->mgn", x, weight.float()).reshape(12, 2048)
+    group_scale = torch.exp2(got_scales.float() - 127).repeat_interleave(32, dim=1)
+    torch.testing.assert_close(
+        got_codes.float() * group_scale,
+        reference,
+        atol=float(group_scale.max()) * 2**-8,
+        rtol=2**-3,
+    )
+
+    perturbed = weight.clone()
+    perturbed[1, 7, 11] = 0.3
+    assert prepare_grouped_mxfp8_projection(perturbed) is None

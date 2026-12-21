@@ -286,14 +286,8 @@ def launch_gluon_mhc_prefill_project_gfx950(
     out_sqrsum: torch.Tensor,
     *,
     n_splits: int,
-    block_m: int,
-    block_k: int,
 ) -> None:
-    """Project four BF16 streams with FP32 weights and fixed GFX950 tiles.
-
-    The portable prefill hook supplies ``block_m`` and ``block_k``; this kernel
-    uses its own tile size instead.
-    """
+    """Project four BF16 streams with FP32 weights and fixed GFX950 tiles."""
     num_tokens, _, hidden_size = residual.shape
     if hidden_size not in (4096, 7168) or n_splits not in (1, 2, 4, 8):
         raise ValueError("Unsupported GFX950 mHC prefill shape or split count")
@@ -575,8 +569,6 @@ def launch_gluon_mhc_prefill_gfx950(
         projection,
         square_sum,
         n_splits=n_splits,
-        block_m=_PREFILL_BLOCK_M,
-        block_k=_PREFILL_BLOCK_K,
     )
     launch_gluon_mhc_prefill_mix_gfx950(
         projection,

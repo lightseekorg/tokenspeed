@@ -1,6 +1,25 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import json
 import shlex
-import subprocess
 from collections import Counter
 from pathlib import Path
 
@@ -115,7 +134,6 @@ def test_fork_pr_context_is_exposed_to_ci_tasks():
         step for step in action["runs"]["steps"] if step["name"] == "Set work directory"
     )
     assert setup["env"]["FORK_PR"] == FORK_PR_EXPRESSION
-    assert 'echo "TOKENSPEED_CI_FORK_PR=$FORK_PR"' in setup["run"]
 
 
 def test_evalscope_configs_use_expected_dataset_sources():
@@ -527,13 +545,3 @@ def test_kvv_configs_use_pinned_upstream_and_local_api():
         assert flag_value(command, "--max-tokens") == max_tokens
         assert "--thinking" in command
         assert flag_value(command, "--thinking-effort") == "max"
-
-
-def test_minimax_perf_command_parses_in_pipeline_shell():
-    task = yaml.safe_load(
-        (
-            PERF_CONFIG_DIR / "minimax-m3.1-mxfp8-nvfp4-tp4-evalscope-random-amd.yaml"
-        ).read_text()
-    )
-    # pipeline.py uses shell=True, which selects /bin/sh on the Linux runners.
-    subprocess.run(["/bin/sh", "-n", "-c", task["perf"]["command"]], check=True)

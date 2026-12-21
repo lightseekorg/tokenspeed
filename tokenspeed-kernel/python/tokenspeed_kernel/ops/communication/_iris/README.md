@@ -1,5 +1,7 @@
 # Iris communication
 
+## State and lifetime
+
 Collectives share one process-wide Iris context and symmetric heap. Each
 prepared operation retains its buffers; execution never searches for a suitable
 state. Allocate in the same order on participating ranks before graph capture;
@@ -23,10 +25,12 @@ explicit: K3 fusions reuse producer storage and pull scratch, with producers
 finished and consumers ordered on one stream. Sharded activations are borrowed;
 ordinary producer-direct reductions return results in independent storage.
 
+## Generic operations
+
 `IrisBackend` retains generic operations by group and dtype. Models prepare
 additional fusion state before cache sizing and bind it to their callers.
 Generic operations can also initialize during warmup. Calls select among
-prepared variants using the existing shape and topology policies. Different
+prepared variants using the shape and topology policies. Different
 staging geometries have separate synchronization buffers because their workgroup
 IDs cover different element ranges. Triton RSAG remains independent.
 
@@ -55,6 +59,8 @@ also owns the width-parameterized RMSNorm/MXFP4 fusion, with a Lamport variant
 that shares the BF16 reduction's mailbox. Exchanges with model-specific head
 layouts, route packets, or normalization semantics stay in the model package,
 along with dispatch and capacities.
+
+## Lamport reductions and fused boundaries
 
 Lamport reductions use data as the ready signal: peers push BF16 into
 mailboxes holding an empty marker (negative zero, so payloads send it as zero),
@@ -98,6 +104,8 @@ up to 288 rows, as far as the producer-direct heap allows, and stays off from
 faster. The gathered MoE tail's finishers likewise mix the next layer's
 attention input over its snapshots and store the residual into the snapshot a
 block-write layer owes, so that layer skips its own mix.
+
+## Residual normalization and quantization
 
 `residual_rmsnorm.py` reduces BF16 rows fused with the residual add and
 RMSNorm, for callers that prepare it per group and width (draft layers). Each
@@ -143,6 +151,8 @@ separate launch. Routes without the row-owned kernel (the sentinel mailbox,
 the staged pull, the symmetric-memory Triton fallback) run that quantizer
 after their launches instead.
 
+## Quantized prefill collectives
+
 `quantized_residual_rmsnorm.py` is the same row-owned exchange for prefill
 rows, where the fabric dominates, with quantized payloads in both halves
 (behind `quantized_allreduce_residual_rmsnorm`, selected by the runtime's
@@ -159,11 +169,11 @@ the fabric serves CUs unevenly (with fixed shares the last program finished
 the first phase well after the first), and a row moves on as soon as its
 flags are set. Once some program has more than one slot to send, only the
 first programs to start send (half of them; three quarters for the MoE
-combine below) and the rest normalize: fewer concurrent senders use the
+combine) and the rest normalize: fewer concurrent senders use the
 links better, and the local normalization runs under the transfers instead
 of after them. The flags of one launch order every mailbox reuse in the next,
-so launches need no barrier and may change row counts. Everything the state
-holds, mailboxes, flags, epochs and counters, lives on the heap; callers
+so launches need no barrier and may change row counts. All state, including
+mailboxes, flags, epochs, and counters, lives on the heap; callers
 reserve its bytes before the heap exists.
 
 At 128 rows the row-owned BF16 kernel is still faster than the quantized one.
@@ -171,7 +181,7 @@ Relative Frobenius error of the reduced rows against the FP32 sum, for TP4
 partials of GLM-5.3's o_proj (real weights) and for heavy-tailed MoE-like
 partials: BF16 rounding alone 3.0e-3 / 2.8e-3; int8 g32 7.5e-3 / 1.3e-2; int8
 g128 8.9e-3 / 2.5e-2; fp8 g32 3.2e-2 / 8.6e-3; fp8 g128 3.4e-2 / 1.1e-2.
-Against a residual stream three times the update's RMS the new residual's
+Against a residual stream three times the update's RMS the residual's
 error is 1.4e-3 / 1.8e-3 for int8 g32 (BF16: 6.7e-4 / 4.4e-4).
 
 A MoE layer's output can enter the quantized kernel unfinalized
@@ -183,6 +193,8 @@ are bitwise those of the separate finalize followed by `run`. The kernel then
 reads `top_k + 1` BF16 rows per partial row from local memory; that traffic
 mostly hides under the fabric, so the folded launch measured faster than the
 finalize and the reduction as two launches.
+
+## Model-specific routing
 
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
@@ -230,6 +242,8 @@ FP32 scale per 16 elements (`payload.py`), and the pulls decode every element
 to BF16 before their unchanged arithmetic, at 1.25 bytes an element. Both
 modes share each kernel; the int8 reduce-scatter runs a wider grid on its own
 ready flags.
+
+## Heap configuration
 
 Configure the allocator and optional heap capacity on every rank before the
 first preparation:
