@@ -303,6 +303,15 @@ def validate_task(data: Dict[str, Any], path: Path) -> None:
                 f"{path}: {where} sets {DATA_PLANE_SYNC_DEBUG_ENV}; CI serves "
                 "with it set to error and a task cannot change it"
             )
+    if "accept_rate_threshold" in data:
+        threshold = data["accept_rate_threshold"]
+        if data["type"] != "eval":
+            raise ValueError(f"{path}: accept_rate_threshold needs an eval task")
+        if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+            raise ValueError(
+                f"{path}: accept_rate_threshold must be a number in (0, 1]; "
+                f"got {threshold!r}"
+            )
     if "priority" in data:
         priority = data["priority"]
         if isinstance(priority, str):
@@ -1351,6 +1360,30 @@ def summarize_eval_accept_rate(
     }
 
 
+def check_eval_accept_rate_threshold(
+    task: Dict[str, Any],
+    accept_rate: Dict[str, Any] | None,
+    stages_run: List[str],
+) -> None:
+    """Fail an eval whose mean speculative accept rate is below its threshold.
+
+    A draft model that loads wrong leaves the score unchanged, because the
+    target model verifies every token, so only the accept rate shows it.
+    """
+    threshold = task.get("accept_rate_threshold")
+    if threshold is None or "eval" not in stages_run:
+        return
+    if accept_rate is None:
+        raise ValueError(
+            "accept_rate_threshold is configured but no accept rate was found"
+        )
+    if accept_rate["accept_rate"] < threshold:
+        raise RuntimeError(
+            f"eval accept rate {accept_rate['accept_rate']:g} is below "
+            f"threshold {threshold:g}"
+        )
+
+
 def parse_eval_score_threshold(threshold: Any) -> tuple[float, float | None]:
     if isinstance(threshold, (int, float)):
         return float(threshold), None
@@ -2221,6 +2254,7 @@ def execute_task(
                 f"eval score {eval_score_check['score']:g} does not satisfy "
                 f"threshold {eval_score_check['threshold']}"
             )
+        check_eval_accept_rate_threshold(task, eval_accept_rate, stages_run)
 
     try:
         if enable_perf_diagnostics:

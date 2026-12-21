@@ -233,6 +233,11 @@ Typical use: adjust one runner instance without disturbing the same task's
 dispatch order on other GPU families. Priority only affects jobs within the
 same workflow stage. It does not change dependencies between stages.
 
+`accept_rate_threshold` (eval only) is a number in (0, 1]: the task fails when
+the mean speculative accept rate in the server and eval logs is lower, or when
+the logs have none. A draft model that loads wrong keeps the score, because the
+target model verifies every token, so `score_threshold` cannot catch it.
+
 `retries` (eval/perf only) is a non-negative integer: the pipeline restarts the
 managed server and reruns later stages that many extra times after a crash or
 score miss. Use it for infrastructure flakes (CUDA launch failure, NVLink
