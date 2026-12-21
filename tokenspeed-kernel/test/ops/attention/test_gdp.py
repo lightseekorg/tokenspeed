@@ -284,6 +284,39 @@ def test_gdp_replay_tree_verify_is_rejected(device: str, with_node_states: bool)
         )
 
 
+@pytest.mark.parametrize("n", [1, 3])
+def test_replay_verify_requires_qk_l2norm(device: str, n: int):
+    """Replay commit always L2-normalizes the recorded keys, so a ReplaySSM
+    verify that skips normalization is refused instead of committing a state
+    different from the one verified."""
+    B, T, H, K, V = 2, 4, 5, 128, 64
+    q, k, v, A_log, a, dt_bias, b = _make_gdp_decode_inputs(
+        device, B=B, T=T, H=H, K=K, V=V, n=n, seed=11
+    )
+    width = H * n * K + H * n * V + (1 + n) * H
+    with pytest.raises(ValueError, match="requires use_qk_l2norm=True"):
+        gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=torch.zeros(4, H, V, K, device=device),
+            initial_state_indices=torch.tensor(
+                [1, 2], device=device, dtype=torch.int32
+            ),
+            num_householder=n,
+            decay_lower_bound=None,
+            disable_state_update=True,
+            use_qk_l2norm=False,
+            replay_payload=torch.zeros(B * T, width, device=device, dtype=q.dtype),
+            tree_ancestors=None,
+            pending_replay=None,
+        )
+
+
 @pytest.mark.parametrize("H", [5, 24, 40])
 @pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
 @pytest.mark.parametrize("mode", ["output_only", "per_token_scatter", "separate_pool"])

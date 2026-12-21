@@ -1288,6 +1288,10 @@ def gdn_decode_mtp(
         q, k, v, b, num_householder
     )
     k, v, b = _classic_householder_layout(q, k, v, b, num_householder)
+    if not use_qk_l2norm and (replay_payload is not None or pending_replay is not None):
+        # Replay commit always L2-normalizes the recorded keys, so it would
+        # commit a different recurrent state from the one verified here.
+        raise ValueError("ReplaySSM verify requires use_qk_l2norm=True")
     if output_state_indices is not None:
         if output_state_indices.shape != q.shape[:2]:
             raise ValueError(
