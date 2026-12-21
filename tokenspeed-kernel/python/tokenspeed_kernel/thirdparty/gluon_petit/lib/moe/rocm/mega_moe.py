@@ -70,12 +70,25 @@ def MegaMoELiveRows(device):
     address for captured graphs. A launch routes only its first
     ``num_tokens * live // padded`` rows; a padded graph replay writes its
     counts before the replay and (1, 1) after it.
+
+    The first use must not be inside a CUDA graph capture: there the (1, 1)
+    fill is only recorded, so every launch outside that graph would read
+    uninitialized counts (an eager launch after the capture then dispatches
+    an arbitrary row count and faults). The workspace build creates the pair
+    eagerly; a first use under capture raises instead.
     """
     device = torch.device(device)
     if device.index is None:
         device = torch.device(device.type, torch.cuda.current_device())
     pair = _live_rows_pairs.get(device)
     if pair is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "MegaMoE live-row pair first requested inside a CUDA graph "
+                "capture, where its (1, 1) initialization would only run on "
+                "replay; create it before capturing (MegaMoELiveRows, which "
+                "the workspace build calls)"
+            )
         pair = torch.ones(2, dtype=torch.int32, device=device)
         _live_rows_pairs[device] = pair
     return pair

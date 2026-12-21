@@ -3821,6 +3821,11 @@ def _build_workspace(
     config = _megamoe_config(profile, world_size, max_tokens_per_rank)
     heap = _import_petit_kernel().create_vmm_symmetric_heap(world_size)
     inputs = config.input_views(heap, max_tokens_per_rank)
+    # Every launch reads the device's (live, padded) pair. Create it here,
+    # eagerly: created by a first launch inside a CUDA graph capture, its
+    # (1, 1) fill would run only on replay and eager launches would read
+    # uninitialized counts.
+    gluon_petit_live_requests(torch.device("cuda", key[0]))
     _workspace_cache[key] = _Workspace(config=config, heap=heap, inputs=inputs)
 
 
@@ -4043,6 +4048,12 @@ def gluon_petit_mxfp4_megamoe_apply(
     if is_warming_up() and not torch.cuda.is_current_stream_capturing():
         _compile_variants(state, workspace)
     inputs = _slice_inputs(workspace.inputs, num_tokens)
+    output = None
+    if do_finalize:
+        output = x.new_empty((num_tokens, profile.model_dim))
+        # Before the launches: a trace then books the zeroing to the routed
+        # experts, ahead of Petit's quantize, and Combine writes the live rows.
+        _zero_filler_rows(output, num_tokens)
     if num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)
         inputs.expert_ids.copy_(topk_ids.to(torch.int32))
@@ -4066,8 +4077,8 @@ def gluon_petit_mxfp4_megamoe_apply(
             w2_bias=state.w2_bias,
             inputs=inputs,
         )
+        _zero_filler_rows(routes, num_tokens)
         return routes, topk_weights, None
-    output = x.new_empty((num_tokens, profile.model_dim))
     return workspace.config.run(
         workspace.heap,
         state.w13_weight,
@@ -4080,6 +4091,35 @@ def gluon_petit_mxfp4_megamoe_apply(
         out=output,
         inputs=inputs,
     )
+
+
+def _zero_filler_rows(out: torch.Tensor, num_tokens: int) -> None:
+    """Zero a captured Petit call's filler rows, which its Combine leaves unwritten.
+
+    The finalized output is zeroed before Petit's launches (Combine then
+    writes only the live rows); deferred-finalize routes, which Petit
+    allocates, after them. (Gluon Petit defers finalize nowhere on AMD:
+    ``supports_deferred_cuda_finalize`` is NVIDIA's.)
+
+    A padded graph replay that writes its (live, padded) pair
+    (``gluon_petit_live_requests``) has Petit dispatch and combine only the
+    first ``num_tokens * live // padded`` rows. The rows after them would
+    otherwise keep whatever the graph pool held, and the filler rows carry
+    them through every later layer to the logits, where an all-NaN row's
+    argmax is the -1 sentinel (``ops.sampling.argmax``). Zeroed, a filler
+    row's routed output is no expert's, as DeepGEMM MegaMoE's is. Eager calls
+    always run at (1, 1), so only a captured call zeroes, in the graph; an
+    eager startup-warmup call launches it too (zeroing nothing at (1, 1)) so
+    the kernel is compiled before any capture.
+    """
+    if num_tokens and (torch.cuda.is_current_stream_capturing() or is_warming_up()):
+        from tokenspeed_kernel.ops.moe._triton.row_mask import zero_padded_rows
+
+        zero_padded_rows(
+            out.view(num_tokens, -1),
+            num_tokens,
+            gluon_petit_live_requests(out.device),
+        )
 
 
 # ===-----------------------------------------------------------------------===#

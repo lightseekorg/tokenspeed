@@ -112,12 +112,10 @@ from tokenspeed_kernel.ops.gemm import (
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
-    deep_gemm,
     mega_gate_warmup_token_counts,
     moe_topk,
 )
 from tokenspeed_kernel.ops.moe import record_expert_load as kernel_record_expert_load
-from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
 from tokenspeed_kernel.ops.quantization import (
     MXFP8Rows,
     plan_rmsnorm_quantize_fp8_group32,
@@ -198,7 +196,7 @@ from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.loader import build_moe_checkpoint_loader
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
 from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
-from tokenspeed.runtime.layers.moe.utils import get_moe_backend
+from tokenspeed.runtime.layers.moe.utils import get_moe_backend, moe_live_requests
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.layers.parameter import ModelWeightParameter
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -6146,19 +6144,18 @@ class DeepseekV41Model(nn.Module):
             self.mapping.attn.tp_size != 1
             or self.mapping.attn.head_tp_size != 1
             or self.mapping.moe.ep_size != self.mapping.world_size
-            or not all(layer.ffn.owns_ep_communication for layer in self.layers)
         ):
             return None
-        kernels = {layer.ffn.experts.plan["apply_kernel_name"] for layer in self.layers}
-        device = self.embed_tokens.weight.device
-        # Each stage writes its live token rows into the selected provider's
-        # persistent count pair (for DeepGEMM, also used by ForwardStepRunner
-        # for decode).
-        if kernels == {"deep_gemm_mxfp4_mega_moe_apply"}:
-            return deep_gemm.mega_moe_live_requests(device)
-        if kernels == {"gluon_petit_mxfp4_megamoe_apply"}:
-            return gluon_petit_live_requests(device)
-        return None
+        live = moe_live_requests(get_moe_backend(), self.embed_tokens.weight.device)
+        if live is None or any(
+            not layer.ffn.owns_ep_communication
+            or layer.ffn.experts.plan["apply_kernel_name"] != live.apply_kernel_name
+            for layer in self.layers
+        ):
+            return None
+        # Each stage writes its live token rows into the backend's persistent
+        # count pair, also used by ForwardStepRunner for decode.
+        return live.pair
 
     def allocate_decoder_state(self, rows: int) -> V41RowState:
         """A zero ``rows``-row state laid out like ``narrowing_forward``'s output.
