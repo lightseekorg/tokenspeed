@@ -745,7 +745,11 @@ expert shard; the caller owns dispatch and combines the ranks' partial outputs.
 EP1 execution also supports DWDP's full-expert views over sharded weight storage.
 
 The apply uses one fixed tactic (256-row routing tiles, 2-CTA clusters) and
-the fused, atomic finalize; it always finalizes. On GB300 at K3 prefill shapes
+always finalizes. `plan["cutlass_fused_finalize"]` (on by default, off under
+`--no-moe-cutlass-fused-finalize` and `--numerics rl-bitwise`) picks FlashInfer's
+fused finalize, which adds routes into BF16 rows with atomics in arrival order,
+so repeated calls differ in the last bits, or the separate finalize, which sums
+each row's routes in FP32 in slot order and repeats bit for bit. On GB300 at K3 prefill shapes
 (896 experts, top-16, uniform routing) the routed MoE layer is 5-6% faster than
 TRT-LLM-Gen at 16K rows and 11% faster at 24K rows beside a peer weight copy.
 
@@ -1316,9 +1320,9 @@ without an uncaptured launch first raises. Token counts are passed unpadded:
 DeepGEMM specializes only on the configuration its heuristic picks for a count,
 so warmup compiles one representative count per configuration
 (`mega_gate_warmup_token_counts`) across `[MEGA_GATE_MIN_TOKENS,
-MEGA_GATE_MAX_TOKENS]` (`1024..65536`). Batches outside that span take the
+MEGA_GATE_MAX_TOKENS]` (`48..65536`). Batches outside that span take the
 unfused router (`tokens_min` and `tokens_max` traits), avoiding a decode CG
-regression on small token counts.
+regression on tiny token counts.
 
 ## Masked expert load recording (`record_expert_load`)
 
@@ -1519,6 +1523,17 @@ rounds logits once to BF16. Compile/cache keys contain model dimensions only;
 row count stays runtime, with M1 and capacity-8 kernels built together before
 capture. The native tile is a temporary CUDA implementation preserving the
 validated arithmetic; no AOT files or task-specific loader are needed.
+
+## Small-batch SwiGLU routing on NVIDIA
+
+For small SwiGLU MXFP4 calls with precomputed routes and deferred finalization,
+the MXFP8 quantizer generates the routing metadata for eligible inputs.
+It accepts up to 32 contiguous unpadded BF16 rows with group-32 channels.
+FlashInfer still selects the tile with its own autotuner. BF16-only activations,
+calls that need padding and autotuning retain the existing producer.
+After tactic selection, startup looks up the serving tile for each small
+row count and warms the routing kernel even when the startup batch exceeds
+32 rows. This step runs no expert GEMMs and retains no GPU buffers.
 
 ## AMD NVFP4 checkpoint experts
 

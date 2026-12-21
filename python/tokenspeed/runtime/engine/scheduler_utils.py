@@ -76,6 +76,44 @@ _DECODE_ALLOCATION_POLICIES = {
     "deferred": SchedulerConfig.DecodeAllocationPolicy.Deferred,
 }
 
+# Whether this engine wheel's scheduler has the Host store hold. An older wheel
+# has no hold fields (and holds nothing); its nanobind SchedulerConfig refuses
+# new attributes.
+_BINDING_HOLDS_HOST_STORES = hasattr(SchedulerConfig, "host_store_hold_max_plans")
+
+
+def set_store_hold_caps(
+    cfg: Any,
+    max_plans: int | None,
+    max_blocks: int | None,
+    *,
+    binding_holds: bool,
+) -> None:
+    """Pass the Host store hold's caps (``ServerArgs.store_hold_caps``) to a
+    scheduler config.
+
+    Args:
+        cfg: the ``SchedulerConfig`` being built.
+        max_plans, max_blocks: the caps, or None for each where no pinned Host
+            store exists (Validate accepts none, or 0 and 0, there and refuses
+            positive caps).
+        binding_holds: whether ``cfg``'s binding has the hold fields. Without
+            them no cap is set, which holds nothing as 0 and 0 would; positive
+            caps raise instead of being dropped.
+    """
+    if not binding_holds:
+        if (max_plans, max_blocks) not in ((None, None), (0, 0)):
+            raise ValueError(
+                "this tokenspeed-engine build has no Host store hold; "
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "need a newer engine"
+            )
+        return
+    if max_plans is not None:
+        cfg.host_store_hold_max_plans = max_plans
+    if max_blocks is not None:
+        cfg.host_store_hold_max_blocks = max_blocks
+
 
 def engram_context_len(text_config) -> int:
     """Select caller-owned Engram inputs, not Qwen4's LCM-owned PLE state."""
@@ -136,6 +174,8 @@ def make_config(
     num_disk_pages: int,
     disk_config: DiskConfig | None,
     host_write_policy: str,
+    host_store_hold_max_plans: int | None,
+    host_store_hold_max_blocks: int | None,
     prefill_decode_interval: int,
     prefill_decode_min_interval: int,
     max_consecutive_prefill_rounds: int,
@@ -212,6 +252,16 @@ def make_config(
             refuses it where it cannot run). Required on every role; without a
             Host tier write_through has no effect, and the decode role's Host
             tier holds retraction images only.
+        host_store_hold_max_plans: The Host store hold
+            (``ServerArgs.store_hold_caps``): the most plans a write-through
+            Host store may wait for a plan that carries other cache work.
+            Required where write-through streams to a local Host L2 (fused
+            and prefill roles; 0 holds nothing), and positive on the fused
+            role only. Elsewhere None or 0 (with a block cap of 0):
+            ``SchedulerConfig::Validate`` refuses positive caps there.
+        host_store_hold_max_blocks: With host_store_hold_max_plans, the most
+            block transfers (Device pages pinned) held stores may copy before
+            a plan emits them all.
         evict_host_tail_checkpoints_first: With local LRU write-back, evict
             dirty Host-only partial-page State checkpoints before other dirty entries.
         kv_cache_proactive_eviction_watermark: Target KV occupancy. Set together
@@ -412,6 +462,12 @@ def make_config(
         cfg.shared_l2_config = shared_l2_config
     cfg.disable_l2_cache = disable_l2_cache
     cfg.host_write_policy = _HOST_WRITE_POLICIES[host_write_policy]
+    set_store_hold_caps(
+        cfg,
+        host_store_hold_max_plans,
+        host_store_hold_max_blocks,
+        binding_holds=_BINDING_HOLDS_HOST_STORES,
+    )
 
     cfg.enable_mixed_prefill_decode = enable_mixed_prefill_decode
     if prefill_decode_interval:

@@ -95,7 +95,7 @@ def _clean_logits_block_max(
         valid &= (page >= 0) & (page < NP) & (position // PAGE < TC)
     values = tl.load(X + row * X0 + position, valid, other=-float("inf"))
     tl.store(O + row * CAP + position, values, position < CAP)
-    maxima = tl.max(values, axis=1)
+    maxima = tl.max(values, axis=1, propagate_nan=tl.PropagateNan.ALL)
     maxima = tl.where(
         (end > 0) & (block == (end - 1) // 8) & (maxima > -float("inf")),
         float("inf"),
@@ -131,13 +131,13 @@ def clean_logits_and_block_max(
         or values.dtype not in (torch.float32, torch.bfloat16)
     ):
         raise RuntimeError("DeepGEMM returned incompatible score geometry")
-    alignment = input_alignment // 4
+    alignment = input_alignment // values.element_size()
     stride = triton.cdiv(triton.cdiv(capacity, 8), alignment) * alignment
     cleaned = torch.empty(
         (values.shape[0], capacity), device=values.device, dtype=values.dtype
     )
     blocks = torch.empty(
-        (values.shape[0], stride), device=values.device, dtype=torch.float32
+        (values.shape[0], stride), device=values.device, dtype=values.dtype
     )
     ends = torch.empty(values.shape[0], device=values.device, dtype=torch.int32)
     if values.shape[0] and capacity:

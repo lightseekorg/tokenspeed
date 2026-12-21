@@ -577,6 +577,7 @@ class Plane:
         self.failing = False
         self.completion_failing = False
         self.cumulative_probs = None
+        self.cache_signals = True
         self.signal_handle = None
         self.signals_forwards = False
 
@@ -585,6 +586,9 @@ class Plane:
 
     def control_thread_guard(self):
         return Guard(self)
+
+    def supports_cache_signals(self):
+        return self.cache_signals
 
     def set_signal_poller(self, handle):
         self.signal_handle = handle
@@ -823,6 +827,31 @@ fn admission_identity_and_stop_criteria_reach_python_together() {
         assert_eq!(row.get_item(3).unwrap().extract::<Vec<i32>>().unwrap(), [9]);
         assert_eq!(row.get_item(4).unwrap().extract::<i64>().unwrap(), 11);
     });
+}
+
+#[test]
+fn python_cache_acknowledgments_keep_forward_signals_active() {
+    use std::sync::atomic::AtomicU32;
+
+    for cache_signals in [true, false] {
+        let (plane, _scheduler) = plane();
+        Python::attach(|py| plane.setattr(py, "cache_signals", cache_signals).unwrap());
+        let words: [AtomicU32; 6] = std::array::from_fn(|_| AtomicU32::new(0));
+        let mut data_plane = start(&plane);
+        data_plane
+            .signal_poller
+            .register_host_buffer(words.as_ptr() as usize, words.len())
+            .unwrap();
+        Python::attach(|py| {
+            plane
+                .getattr(py, "signal_handle")
+                .unwrap()
+                .call_method1(py, "record_forward_signal", (1,))
+                .unwrap();
+        });
+        let events = data_plane.poll_cache_events().unwrap();
+        assert_eq!(events.len(), usize::from(!cache_signals));
+    }
 }
 
 #[test]

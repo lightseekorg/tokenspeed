@@ -536,6 +536,8 @@ def test_host_pools_require_explicit_packing_for_every_group(host_pool: str) -> 
         cfg.num_host_pages = 33
         cfg.disable_l2_cache = False
         cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+        cfg.host_store_hold_max_plans = 0
+        cfg.host_store_hold_max_blocks = 0
     else:
         cfg.num_snapshot_pages = 33
         cfg.max_retracted_requests = 4

@@ -21,6 +21,7 @@
 #include "scheduler/prefill_policy.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -153,6 +154,14 @@ public:
         auto selected = pending_.begin();
         if (context.Config().short_prefill_aging == ShortPrefillAging::kDisabled) {
             selected = std::ranges::min_element(pending_, {}, &Candidate::remaining_tokens);
+        } else if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitTime) {
+            const auto cutoff =
+                std::chrono::steady_clock::now() - std::chrono::seconds{context.Config().short_prefill_wait_seconds};
+            selected = std::ranges::min_element(pending_, {}, [cutoff](const Candidate& prompt) {
+                const bool aged = prompt.request->SubmittedAt() <= cutoff &&
+                                  prompt.remaining_tokens != std::numeric_limits<std::int32_t>::max();
+                return std::pair{!aged, aged ? 0 : prompt.remaining_tokens};
+            });
         } else if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitRounds) {
             selected = std::ranges::min_element(
                 pending_, {}, [chunk = context.Config().max_scheduled_tokens](const Candidate& prompt) {

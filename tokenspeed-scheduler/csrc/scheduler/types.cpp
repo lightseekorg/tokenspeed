@@ -87,6 +87,18 @@ PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
 
 void SchedulerConfig::Validate() const {
     const auto eviction = ResolveEvictionConfig();
+    if (host_tails) {
+        const auto& tails = *host_tails;
+        if (tails.group >= cache_groups.size() || tails.parts <= 0 || tails.tail_slots_per_parent <= 0)
+            throw std::invalid_argument("Scheduler: invalid Host tail group or packing");
+        // Remote writers and joint GDS placements do not carry tail reservations.
+        if (host_write_policy != HostWritePolicy::kWriteBack || HasDiskCache() || peer_config || shared_l2_config ||
+            eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || cache_groups[tails.group].shard_count != 1 ||
+            cache_groups[tails.group].attn_kind != AttnKind::kFull)
+            throw std::invalid_argument("Scheduler: Host tails require local unsharded full KV with LRU write-back");
+        if (HasSnapshotPool() && snapshot_group_packing.empty())
+            throw std::invalid_argument("Scheduler: Host tails require explicit raw snapshot packing");
+    }
     if (evict_host_tail_checkpoints_first && host_write_policy != HostWritePolicy::kWriteBack) {
         throw std::invalid_argument("--kvstore-evict-tail-checkpoints-first requires write_back");
     }
@@ -196,6 +208,13 @@ void SchedulerConfig::Validate() const {
         prefill_scheduling_policy != PrefillSchedulingPolicyKind::kShortPrefillFirst) {
         throw std::invalid_argument(
             "Scheduler: non-default --short-prefill-aging requires short-prefill-first scheduling");
+    }
+    if (short_prefill_aging == ShortPrefillAging::kWaitTime) {
+        if (short_prefill_wait_seconds <= 0) {
+            throw std::invalid_argument("Scheduler: wait-time requires positive short_prefill_wait_seconds");
+        }
+    } else if (short_prefill_wait_seconds != 0) {
+        throw std::invalid_argument("Scheduler: short_prefill_wait_seconds requires wait-time aging");
     }
     if (prefill_chunk_yield_tokens < 0) {
         throw std::invalid_argument(
@@ -319,6 +338,38 @@ void SchedulerConfig::Validate() const {
     }
     if (HasHostCache() && host_write_policy == HostWritePolicy::kUnspecified) {
         throw std::invalid_argument("Scheduler: a Host L2 cache requires an explicit host_write_policy");
+    }
+    const std::int32_t hold_plans = host_store_hold_max_plans.value_or(0);
+    const std::int32_t hold_blocks = host_store_hold_max_blocks.value_or(0);
+    if (hold_plans < 0 || hold_blocks < 0) {
+        throw std::invalid_argument(
+            "Scheduler: host_store_hold_max_plans and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, "
+            "--kvstore-store-hold-max-blocks) must not be negative; got " +
+            std::to_string(hold_plans) + " and " + std::to_string(hold_blocks));
+    }
+    if (HoldsPinnedHostStores()) {
+        if (!host_store_hold_max_plans || !host_store_hold_max_blocks) {
+            throw std::invalid_argument(
+                "Scheduler: write-through streaming to a local Host L2 requires explicit host_store_hold_max_plans "
+                "and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, --kvstore-store-hold-max-blocks; "
+                "both 0 emits every store at once)");
+        }
+        if ((hold_plans == 0) != (hold_blocks == 0)) {
+            throw std::invalid_argument(
+                "Scheduler: host_store_hold_max_plans and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, "
+                "--kvstore-store-hold-max-blocks) must be both 0 (no hold) or both positive; got " +
+                std::to_string(hold_plans) + " and " + std::to_string(hold_blocks));
+        }
+    }
+    // Both 0 means no hold, which is valid on every tier and role: the server
+    // passes 0 and 0 when it streams write-through, even if this engine has
+    // no Host pages. A prefill-role plan always extends or has no forward,
+    // so it would emit every store at once whatever the caps.
+    if ((hold_plans > 0 || hold_blocks > 0) && !(HoldsPinnedHostStores() && role == Role::kFused)) {
+        throw std::invalid_argument(
+            "Scheduler: positive host_store_hold_max_plans and host_store_hold_max_blocks "
+            "(--kvstore-store-hold-max-plans, --kvstore-store-hold-max-blocks) apply only to write-through streaming "
+            "to a local Host L2 on the fused role");
     }
     if (shared_l2_config) {
         shared_l2_config->Validate();
@@ -465,22 +516,26 @@ void SchedulerConfig::Validate() const {
             "Scheduler: prefill_interval_min_decoding (--prefill-interval-min-decoding) requires "
             "max_consecutive_prefill_rounds (--max-consecutive-prefill-rounds) > 0");
     }
-    if (HasHostCache() || HasSnapshotPool()) {
-        if (host_group_packing.size() != cache_groups.size()) {
+    if (!snapshot_group_packing.empty() && !HasSnapshotPool()) {
+        throw std::invalid_argument("Scheduler: snapshot packing requires a snapshot pool");
+    }
+    const auto validate_packing = [&](const auto& packing, std::int64_t parents) {
+        if (packing.size() != cache_groups.size()) {
             throw std::invalid_argument("Scheduler: Host pools require explicit packing for every cache group");
         }
         for (std::size_t i = 0; i < cache_groups.size(); ++i) {
-            const std::int32_t packing = host_group_packing[i];
-            if (packing <= 0 || packing % cache_groups[i].shard_count != 0) {
+            if (packing[i] <= 0 || packing[i] % cache_groups[i].shard_count != 0) {
                 throw std::invalid_argument("Scheduler: Host packing must be positive and divisible by shard_count");
             }
-            const std::int64_t parents =
-                std::max({host_allocator.NumUsableBlocks(), snapshot_allocator.NumUsableBlocks(),
-                          disk_allocator.NumUsableBlocks()});
-            if (parents * packing > std::numeric_limits<std::int32_t>::max()) {
+            if (parents * packing[i] > std::numeric_limits<std::int32_t>::max()) {
                 throw std::invalid_argument("Scheduler: Host cache block ids exceed int32 range");
             }
         }
+    };
+    if (HasHostCache() || HasSnapshotPool()) {
+        validate_packing(host_group_packing,
+                         std::max(host_allocator.NumUsableBlocks(), disk_allocator.NumUsableBlocks()));
+        if (HasSnapshotPool()) validate_packing(SnapshotGroupPacking(), snapshot_allocator.NumUsableBlocks());
     } else if (!host_group_packing.empty()) {
         throw std::invalid_argument("Scheduler: Host packing requires an L2 or snapshot pool");
     }
