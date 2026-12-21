@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
 import numpy as np
@@ -44,6 +45,8 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
 from tokenspeed.runtime.plugins import registry
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 @pytest.mark.parametrize("bs", [1, 2, 4, 8])

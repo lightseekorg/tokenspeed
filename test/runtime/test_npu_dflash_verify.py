@@ -22,6 +22,7 @@
 
 import inspect
 from dataclasses import dataclass
+from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
 import torch
@@ -41,6 +42,8 @@ from tokenspeed.runtime.execution.drafter.verify_online import (
 )
 from tokenspeed.runtime.execution.drafter.verify_sync import global_graph_batch
 from tokenspeed.runtime.sampling.ascend_packed_verify import packed_acceptance
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
