@@ -159,26 +159,27 @@ def test_w_table_w0_rows_a_batch_range_reads() -> None:
 
 def test_measured_target_runs_its_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
-    assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 256)] == [16, 16, 16, 8, 8]
+    assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 191)] == [16, 16, 16, 8, 8]
     assert table.cap(24, 64 * 1024, 16) == 8
-    # W=0 from 128 requests below 1024 tokens of context.
-    assert table.w0_from == 128
-    assert table.w0(128, 1023) and table.w0(256, 0)
-    assert not table.w0(128, 1024) and not table.w0(127, 0) and not table.w0(96, 0)
-    assert table.cap(128, 1024, 16) == table.cap(96, 0, 16) == 8
+    # W=0 from 192 requests below 6k tokens of context, from 256 below 7k.
+    assert table.w0_from == 192
+    assert table.w0(192, 6 * 1024 - 1) and table.w0(256, 7 * 1024 - 1)
+    assert not table.w0(192, 6 * 1024) and not table.w0(256, 7 * 1024)
+    assert not table.w0(191, 0) and not table.w0(128, 0)
+    assert table.cap(192, 6 * 1024, 16) == table.cap(128, 0, 16) == 8
     assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
 
 def test_measured_h32_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 32, "gfx950")]
-    caps = [table.cap(bs, 0, 32) for bs in (1, 4, 5, 15, 16, 256)]
-    assert caps == [32, 32, 16, 16, 8, 8]
+    caps = [table.cap(bs, 0, 32) for bs in (1, 3, 4, 5, 6, 31, 32, 191)]
+    assert caps == [32, 32, 16, 32, 16, 16, 8, 8]
     assert table.window == 32
-    # W=0 from 192 requests below 8192 tokens of context.
+    # W=0 from 192 requests below 7k tokens of context.
     assert table.w0_from == 192
-    assert table.w0(192, 8191) and table.w0(256, 0)
-    assert not table.w0(192, 8192) and not table.w0(191, 0) and not table.w0(128, 0)
-    assert table.cap(192, 8192, 32) == 8
+    assert table.w0(192, 7 * 1024 - 1) and table.w0(256, 0)
+    assert not table.w0(192, 7 * 1024) and not table.w0(191, 0) and not table.w0(128, 0)
+    assert table.cap(192, 7 * 1024, 32) == 8
     assert resolve_verify_caps(QWEN, 32, "gfx950") == VerifyCaps(table, "measured")
 
 

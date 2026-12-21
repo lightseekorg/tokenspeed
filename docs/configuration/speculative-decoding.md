@@ -261,17 +261,13 @@ run directory that serving reads (`--speculative-data-path RUN`):
    ```
 
    `--max-context` limits the table's contexts to those up to it (default:
-   as far as the cost data measured). The shipped Qwen3.8-27B H16 table
-   is W=0 from 128 requests below 1k tokens of context, as a build from
-   coding and math curves makes it (a build from chat curves makes it W=0
-   from 96 below 3k; the narrower region serves coding and math 2-3.5%
-   faster at 128 requests and chat within 1.5%). In the chat build W=0
-   loses 22-26% at 15k.
-   The H32 table is W=0 from 192 requests below 8k tokens of context
-   (192 and 256 requests measured to 8k; at 96 and 128 W=0 loses there).
-   Both were built with batches up to 256 in CUDA graphs; at the default
-   capture size of 80 those batches run their W=0 rounds eagerly (at the
-   default `--max-num-seqs` of 80 they are not admitted).
+   as far as the cost data measured). The shipped Qwen3.8-27B tables are
+   such builds, verbatim, from chat (c1-c256) and 8k-prefix (c32, c64)
+   curves at the default capture size of 80. At H16 they are W=0 from 192
+   requests below 6k tokens of context and from 256 below 7k; at H32 from
+   192 below 7k (192 and 256 requests measured to 8k). At 96 and 128
+   requests W=0 loses at every context (21-42% at H16, 7-28% at H32).
+   Batches that large need `--max-num-seqs` above its default of 80.
 
 Serving then reads, the first that applies:
 
@@ -285,8 +281,12 @@ Serving then reads, the first that applies:
   EAGLE-4 on MI355X, at window 16 and 32:
 
   ```json
-  {"step": 1024, "caps": {"24": [8], "128": [0, 8]}}
-  {"step": 1024, "caps": {"5": [16], "16": [8], "192": [0, 0, 0, 0, 0, 0, 0, 0, 8]}}
+  {"step": 1024, "caps": {"7": [16, 16, 16, 16, 16, 16, 16, 16, 8], "8": [16], "24": [8],
+   "192": [0, 0, 0, 0, 0, 0, 8], "256": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 16}
+  {"step": 1024, "caps": {"3": [32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 8],
+   "4": [16], "5": [32], "6": [16], "12": [16, 8], "16": [16],
+   "24": [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
+   "192": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 32}
   ```
 
 - `RUN/w_table_h<W'>.json` of another window `W'` (the nearest wider one,

@@ -263,33 +263,52 @@ def run_dir_w_table(window: int) -> str:
 
 
 # (target model_type, hidden size, layers, verify window, GPU arch) -> verify
-# width table measured (offline_w build). Built with every served batch in a
-# CUDA graph (--max-cudagraph-capture-size 256): at the default of 80 the
-# batches above it run eagerly, their W=0 rounds too.
+# width table measured (offline_w build, verbatim). Built at the default
+# capture size (--max-cudagraph-capture-size 80): batches past it ran, and
+# their W=0 rounds were timed, eagerly, as they serve.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, built from cost data to 16k
-    # tokens and the curves of a chat (60 rounds, c1-c256) and an 8k-prefix
-    # (c32, c64) benchmark: width 8 from 24 requests at every context (below,
-    # width 16 accepts 15-17% more tokens for 7-14% longer rounds; from 24,
-    # width 8 keeps 75-85% of them for 21-32% shorter rounds). W=0 from 128
-    # requests below 1k tokens of context: the default build of these
-    # curves makes it W=0 from 96 below 3k, but a build from coding and math
-    # curves alone makes it this, which serves those 2-3.5% faster at 128
-    # requests (the chat benchmarks within 1.5%); W=0 loses 22-26% at 15k.
+    # tokens (8k from 192 requests) and the curves of a chat (60 rounds,
+    # c1-c256) and an 8k-prefix (c32, c64) benchmark: width 8 from 24
+    # requests at every context (below, width 16 accepts 14-19% more tokens
+    # for 3-19% longer rounds; from 24, width 8 keeps 74-86% of them for
+    # 19-29% shorter rounds; at 7 requests from 8k the two are within 0.2%).
+    # W=0 from 192 requests below 6k tokens of context, from 256 below 7k
+    # (+21% at 192 and +30% at 256 with no context); at 96 and 128 it loses
+    # 21-42%.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
-        {"step": 1024, "caps": {"24": [8], "128": [0, 8]}}
+        {
+            "step": 1024,
+            "caps": {
+                "7": [16, 16, 16, 16, 16, 16, 16, 16, 8],
+                "8": [16],
+                "24": [8],
+                "192": [0, 0, 0, 0, 0, 0, 8],
+                "256": [0, 0, 0, 0, 0, 0, 0, 8],
+            },
+            "window": 16,
+        }
     ),
-    # The same with H32, the same benchmarks: width 32 below 5 requests
-    # (2-17% more tokens per round time than width 16), 16 from 5 and 8
-    # from 16 at every context (from 16, width 8 keeps 83-99% of width 16's
-    # tokens for 21-52% shorter rounds); offline_w's buckets
-    # below 12 requests, few rounds each, smoothed to the majority width.
-    # W=0 from 192 requests below 8k tokens of context (+42% at none, +8%
-    # at 7k; the cost data ends at 8k there); at 96 and 128 it loses (1-31%).
+    # The same with H32, the same benchmarks: width 32 below 4 requests and
+    # at 5, 16 at 4 (3-9% ahead of the other), 16 from 6 to 31 and 8 from 32
+    # at every context (8 also at 3 requests from 14k, 12 from 1k and 24 from
+    # 11k, within 2.3% of 16). W=0 from 192 requests below 7k tokens of
+    # context (+79% at 192 and +26% at 256 with no context); at 96 and 128
+    # it loses 7-28%.
     ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
         {
             "step": 1024,
-            "caps": {"5": [16], "16": [8], "192": [0, 0, 0, 0, 0, 0, 0, 0, 8]},
+            "caps": {
+                "3": [32] * 14 + [8],
+                "4": [16],
+                "5": [32],
+                "6": [16],
+                "12": [16, 8],
+                "16": [16],
+                "24": [16] * 11 + [8],
+                "32": [8],
+                "192": [0, 0, 0, 0, 0, 0, 0, 8],
+            },
             "window": 32,
         }
     ),
