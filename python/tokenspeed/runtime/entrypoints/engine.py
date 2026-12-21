@@ -80,6 +80,7 @@ from tokenspeed.runtime.utils.process import (
     register_child_failure_signals,
 )
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
@@ -403,9 +404,10 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # IPC names are unused in msgpack mode.
         port_args = PortArgs.init_new(server_args)
         logger.info(f"headless server_args={server_args!r}")
-        server_args.model, server_args.tokenizer = prepare_model_and_tokenizer(
-            server_args.model, server_args.tokenizer
-        )
+        with startup_phase("launcher.prepare_model", role="launcher"):
+            server_args.model, server_args.tokenizer = prepare_model_and_tokenizer(
+                server_args.model, server_args.tokenizer
+            )
 
         # Install before spawning so a signal in the launch window is not lost;
         # an unhandled SIGUSR1 would kill this supervisor without cleanup.
@@ -429,30 +431,34 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         if port_args.metrics_producer_configs:
             metrics_relay = MetricsRelay(port_args.metrics_producer_configs)
         try:
-            if server_args.disaggregation_mode == "encode":
-                # The encode ranks host the node's EPD bootstrap server themselves.
-                procs, readers = _start_encode_ranks(
-                    server_args,
-                    port_args,
-                    metrics_relay,
-                    parent_death_signal,
+            # From spawning the ranks until every rank reports ready: each
+            # rank's scheduler.init plus what follows it (the Rust host's
+            # mesh, startup requests and the frontend handshake).
+            with startup_phase("launcher.ranks", role="launcher"):
+                if server_args.disaggregation_mode == "encode":
+                    # The encode ranks host the node's EPD bootstrap server themselves.
+                    procs, readers = _start_encode_ranks(
+                        server_args,
+                        port_args,
+                        metrics_relay,
+                        parent_death_signal,
+                        stop_requested=lambda: bool(terminate_requested_at),
+                    )
+                else:
+                    procs, readers = _start_ranks(
+                        server_args,
+                        port_args,
+                        metrics_relay,
+                        parent_death_signal,
+                        stop_requested=lambda: bool(terminate_requested_at),
+                    )
+                scheduler_procs.extend(procs)
+                scheduler_pipe_readers.extend(readers)
+                ready_messages = receive_ready_messages(
+                    scheduler_pipe_readers,
+                    scheduler_procs,
                     stop_requested=lambda: bool(terminate_requested_at),
                 )
-            else:
-                procs, readers = _start_ranks(
-                    server_args,
-                    port_args,
-                    metrics_relay,
-                    parent_death_signal,
-                    stop_requested=lambda: bool(terminate_requested_at),
-                )
-            scheduler_procs.extend(procs)
-            scheduler_pipe_readers.extend(readers)
-            ready_messages = receive_ready_messages(
-                scheduler_pipe_readers,
-                scheduler_procs,
-                stop_requested=lambda: bool(terminate_requested_at),
-            )
         except InterruptedError:
             # A request during rank creation may precede their registration.
             _terminate_schedulers()

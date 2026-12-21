@@ -1,15 +1,15 @@
 # Model recipes
 
 Choose a model, your hardware, and the features you need to generate a launch
-command. Each model's recipe page has the same builder for that model and
-explains what is specific to the model.
+command. Each model's recipe page explains what is specific to the model, and
+most have the same builder for that model.
 
-<RecipeBuilder />
+<RecipeBuilder default-model="deepseek-v4-1-flash" />
 
 ## Use the builder
 
 Every recipe assumes a TokenSpeed installation from
-[Getting started](../guides/getting-started.md), access to the checkpoints
+[Get started with TokenSpeed](../guides/getting-started.md), access to the checkpoints
 that its command names, and `curl` for the verification requests.
 
 - The builder offers only the hardware that has a command for the selected
@@ -57,10 +57,9 @@ A GB200, GB300, or Vera Rubin tray has four GPUs, and a B200 or B300 node has
 eight. For example, two GB200 trays and one B200 node both provide eight GPUs,
 but each tray runs its own launch command with the distributed-launch flags.
 
-Recipes for other hardware, such as
-[Kimi K3 on Hopper](../guides/kimi-k3-hopper-pd.md) and
-[Qwen3-0.6B on Ascend NPU](qwen3.md#qwen3-06b-on-ascend-npu), are fixed
-procedures on their own pages.
+Other hardware has fixed procedures instead of builder commands:
+[Kimi K3 on Hopper](kimi-k3.md#deploy-on-hopper-with-pd-deepep-and-dspark)
+and [Qwen3-0.6B on Ascend NPU](../guides/getting-started.md#ascend-npu).
 
 ## Multi-node deployments
 
@@ -135,7 +134,7 @@ The following settings mean the same in every agentic configuration:
   back-to-back prefill rounds for such a prompt, and with
   `--prefill-interval-min-decoding` M, a prompt waits for the interval only
   while at least M requests are ready to decode. These flags need a
-  `tokenspeed-scheduler` release that includes them.
+  `tokenspeed-engine` release that includes them.
 - `--enable-short-prefill-first` admits prompts with less uncached work first.
   `--enable-mixed-batch` runs a prefill chunk in the same forward as the
   running requests' decode step instead of in a separate round that stalls
@@ -159,8 +158,11 @@ Where an MI355X command sets the following settings, they mean the same:
   prefill's high-priority side kernels can wait behind the forward's GEMMs.
 - `HSA_USERPTR_FOR_PAGED_MEM=0` takes the pinned host KV cache from the amdgpu
   GTT pool instead of registering pageable memory page by page, which can take
-  longer than the distributed startup timeout. The pool is about half the
-  node's memory, so keep the sum of the GPUs' `--kvstore-size` below it.
+  longer than the distributed startup timeout. GTT pages never move, so the
+  kernel's compaction cannot suspend the GPU queues to revalidate them (see
+  [pinned-memory registration](../configuration/scheduler-memory.md#pinned-memory-registration)).
+  The pool is about half the node's memory, so keep the sum of the GPUs'
+  `--kvstore-size` below it.
 
 ## All recipes
 
@@ -181,9 +183,6 @@ Beam heading). Keep them when you edit this list. -->
 
 - [DeepSeek-V4.1-Flash](deepseek-v4-1-flash.md): Serve on NVIDIA or AMD, with
   agentic and PD configurations on GB200, DSpark, and shared Engram tables.
-- [Adaptive DSpark verification for DeepSeek-V4.1](../guides/dsv41-adaptive-dspark.md):
-  Estimate startup costs and verify runtime behavior for a supported DSpark
-  deployment.
 
 ### GLM
 
@@ -210,8 +209,6 @@ Beam heading). Keep them when you edit this list. -->
   with one NVFP4 configuration and an optional DFlash draft.
 - <a id="kimi-k3"></a>[Kimi K3](kimi-k3.md): Serve on NVIDIA or AMD with
   optional speculative decoding.
-- [Kimi K3 on Hopper with PD, DeepEP, and DSpark](../guides/kimi-k3-hopper-pd.md):
-  Configure and validate the 64-GPU H200 deployment.
 - <a id="kimi-k3-1-pro"></a>[Kimi K3.1 Pro](kimi-k3-1-pro.md): Serve on NVIDIA
   Blackwell or AMD gfx950 with DSpark, including multi-node and PD
   deployments.
@@ -235,8 +232,6 @@ Beam heading). Keep them when you edit this list. -->
 
 ### Qwen
 
-- [Qwen3-0.6B on Ascend NPU](qwen3.md): Serve the BF16 checkpoint on one
-  Ascend NPU.
 - <a id="qwen3-8"></a>[Qwen3.8](qwen3-8.md): Serve 2.4T-A95B on two nodes or
   27B on one GPU.
 - <a id="qwen3-8-flash-next"></a>[Qwen3.8-Flash-Next](qwen3-8-flash-next.md):

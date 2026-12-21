@@ -46,6 +46,19 @@ to Host L2:
   one, it copies them to the Host in the same scheduling step, and they can
   be reused from there once the copy completes.
 
+Under `write_through`, `--kvstore-store-hold-max-plans N` and
+`--kvstore-store-hold-max-blocks B` (which must be given together) let a
+copy to the Host wait for a scheduling step that already carries other cache
+work, so a decode-only step launches no copy: starting a copy costs a decode
+step a fixed amount whatever its size. A copy waits at most `N` steps, and the
+waiting copies at most `B` block transfers (GPU pages pinned); a step with a
+prefill chunk, a step without a forward, a step where a request waits for
+GPU memory, or one with another copy to or from the GPU takes every waiting
+copy. Both 0, the default, wait for nothing. Positive values are refused under
+`write_back`, without the local Host L2, and on a prefill or decode server,
+where both 0 is accepted: every prefill-server step carries a prefill chunk or
+no forward, so there is nothing to hold. Negative values are refused.
+
 `write_back` lets the two tiers cache more together: the GPU and the Host
 hold mostly different pages, up to about the sum of their capacities less
 pages in use or in transit, where under `write_through` the Host spends its
@@ -130,6 +143,33 @@ and, for `write_back`,
 [scheduler §3.1](../design/scheduler.md#31-p--prefill-worker) and, on the
 fused role,
 [§3.3](../design/scheduler.md#33-fused--one-engine-everything-local).
+
+### Proactive Device eviction
+
+By default, the scheduler evicts cached blocks on demand. To spread the
+work across rounds under sustained cache pressure, enable prefix caching
+and set both options together.
+
+```bash
+--kv-cache-proactive-eviction-watermark 0.95 \
+--kv-cache-proactive-eviction-fraction 0.5
+```
+
+The watermark is the target fraction of Device KV capacity in use and
+must be between 0 and 1, exclusive. The fraction sets how much of the
+remaining gap to recover per round and must be greater than 0 and at most
+1. At 99% occupancy, the settings above target 97% in the next round.
+Live references and cache layout can limit reclamation. Admission can
+still use all available space.
+
+Smaller, more frequent evictions can reduce tail latency when a full cache
+would otherwise trigger a large eviction during admission. They can also
+increase total scheduling CPU time, especially when each round places
+write-backs on Host. Compare both planning CPU time per token and high
+percentiles of the interval between batches on your workload.
+
+Omit both options to disable proactive eviction. They are incompatible
+with `--disable-prefix-caching` and the encode role.
 
 ### Host L2 sizing
 

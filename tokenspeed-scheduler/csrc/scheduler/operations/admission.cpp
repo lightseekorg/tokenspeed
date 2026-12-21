@@ -32,7 +32,6 @@
 
 #include "fsm/forward_states.h"
 #include "fsm/pd_events.h"
-#include "fsm/peer_states.h"
 #include "utils.h"
 
 namespace tokenspeed {

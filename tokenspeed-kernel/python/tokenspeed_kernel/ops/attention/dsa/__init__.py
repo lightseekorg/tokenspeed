@@ -27,6 +27,10 @@ from functools import cached_property
 from typing import Callable
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import (
+    attention_format_signature,
+    mxfp8_attention_format_signature,
+)
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     candidate_record_width,
 )
@@ -37,12 +41,11 @@ from tokenspeed_kernel.ops.attention.dsa._workspace import (
     current_dsa_prefill_workspaces,
     dsa_prefill_workspaces,
 )
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import current_platform, pdl_enabled, resolve_enable_pdl
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
     ScaleFormat,
     dense_tensor_format,
     format_signature,
@@ -61,10 +64,6 @@ AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 _THROWAWAY_CAPTURE_DIR = os.environ.get("TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR")
 
 
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
-
-
 @dataclass(frozen=True)
 class DSAResources:
     """Provider-owned communication window, buffer views and matching release."""
@@ -78,12 +77,6 @@ def prepare_dsa_resources(*, group, rank, heads):
     """Select and allocate DSA communication resources outside graph capture."""
     return select_kernel("attention", "dsa_prepare_resources", format_signature())(
         group=group, rank=rank, heads=heads
-    )
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
     )
 
 
@@ -145,7 +138,7 @@ def dsa_quantize_index_query_mxfp4(
     kernel = select_kernel(
         "attention",
         "dsa_quantize_index_query_mxfp4",
-        _attention_format_signature(x=q),
+        attention_format_signature(x=q),
         traits={
             "inputs_aligned": aligned,
             "weights_dtype": None if query_weights is None else query_weights.dtype,
@@ -179,7 +172,7 @@ def dsa_interleave_rope(
     kernel = select_kernel(
         "attention",
         "dsa_interleave_rope",
-        _attention_format_signature(tensor=tensor),
+        attention_format_signature(tensor=tensor),
         traits={"rope_dim": int(rope_dim)},
     )
     return kernel(
@@ -187,17 +180,6 @@ def dsa_interleave_rope(
         positions=positions,
         cos_sin_cache=cos_sin_cache,
         rope_dim=rope_dim,
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
     )
 
 
@@ -218,11 +200,11 @@ def _blockscaled_signature_and_scales(
         assert (
             k_scale is not None and v_scale is not None
         ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
+        signature = mxfp8_attention_format_signature(
             q=q, k_cache=k_cache, v_cache=v_cache
         )
     else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
+        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
     return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
@@ -668,7 +650,7 @@ def dsa_decode(
         "topk_layout": "global_slots",
         "slot_order": slot_order,
     }
-    signature = _attention_format_signature(q=q)
+    signature = attention_format_signature(q=q)
     if kernel_plan is not None:
         kernel_plan.validate(
             "attention",
@@ -872,7 +854,7 @@ def dsa_decode_projected_value(
     kernel = select_kernel(
         "attention",
         "dsa_decode_projected_value",
-        _attention_format_signature(q=q),
+        attention_format_signature(q=q),
         traits={
             **_projected_value_traits(
                 tokens=tokens,
@@ -1011,7 +993,7 @@ def dsa_prefill(
         "topk_layout": "global_slots",
         "slot_order": slot_order,
     }
-    signature = _attention_format_signature(q=q)
+    signature = attention_format_signature(q=q)
     if kernel_plan is not None:
         kernel_plan.validate(
             "attention",
@@ -1283,7 +1265,7 @@ def _dsa_dcp_records(
     kernel = select_kernel(
         "attention",
         op,
-        _attention_format_signature(q=q),
+        attention_format_signature(q=q),
         traits=traits,
         solution=solution,
     )
@@ -1866,7 +1848,7 @@ def dsa_merge_candidates(
     kernel = select_kernel(
         "attention",
         "dsa_merge_candidates",
-        _attention_format_signature(records=records),
+        attention_format_signature(records=records),
         # Leaves gate on the sizes through their problem filters.
         traits={
             "topk": topk,
@@ -1974,7 +1956,7 @@ def dsa_select_owned_candidates(
     kernel = select_kernel(
         "attention",
         "dsa_select_owned_candidates",
-        _attention_format_signature(scores=scores),
+        attention_format_signature(scores=scores),
         traits=_owned_selection_traits(
             ranks=scores.shape[0],
             rows=scores.shape[1],
@@ -2056,7 +2038,7 @@ def dsa_send_owned_topm(
     kernel = select_kernel(
         "attention",
         "dsa_send_owned_topm",
-        _attention_format_signature(scores=scores),
+        attention_format_signature(scores=scores),
         traits=_owned_topm_traits(ranks=ranks, topk=topk, sent=out.shape[1]),
         solution=solution,
     )
@@ -2113,7 +2095,7 @@ def dsa_select_owned_topm(
     kernel = select_kernel(
         "attention",
         "dsa_select_owned_topm",
-        _attention_format_signature(scores=gathered),
+        attention_format_signature(scores=gathered),
         traits=_owned_topm_traits(
             ranks=gathered.shape[0], topk=topk, sent=gathered.shape[2]
         ),
@@ -2252,7 +2234,7 @@ def dsa_decode_index_candidates(
     kernel = select_kernel(
         "attention",
         "dsa_decode_index_candidates",
-        _attention_format_signature(q=q),
+        attention_format_signature(q=q),
         traits=_decode_candidate_traits(
             requests=rows // query_group_size,
             index_heads=q.shape[1],
@@ -2665,6 +2647,8 @@ def dsa_paged_score(
     page_size: int,
     q_len_per_req: int,
     out: torch.Tensor | None = None,
+    *,
+    enable_pdl: bool | None = None,
 ) -> torch.Tensor:
     """Compute FP32 DSA scores in logical token order over paged BF16 keys.
 
@@ -2680,6 +2664,8 @@ def dsa_paged_score(
         q_len_per_req: Consecutive queries per request, 1 for plain decode.
             Query row r uses block_table[r // q_len_per_req].
         out: Optional contiguous FP32 output [tokens, max_seq_len].
+        enable_pdl: Signal dependent launches early. None uses the process
+            default. A dependent kernel must wait before reading the scores.
 
     Returns:
         FP32 scores computed as sum_h(weights[h] * relu(dot(q[h], k))).
@@ -2690,7 +2676,7 @@ def dsa_paged_score(
     kernel = select_kernel(
         "attention",
         "dsa_paged_score",
-        _attention_format_signature(
+        attention_format_signature(
             q=q,
             index_k_cache=index_k_cache,
             weights=weights,
@@ -2713,6 +2699,7 @@ def dsa_paged_score(
         page_size=page_size,
         q_len_per_req=q_len_per_req,
         out=out,
+        enable_pdl=resolve_enable_pdl(enable_pdl),
     )
 
 

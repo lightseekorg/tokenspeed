@@ -41,7 +41,7 @@ Shared GPU tests compare the kernels with the CPU equations.
 On SM107, the (4, 2560, 320) geometry selects the fused CuTe mixer
 through 448 token rows. Paired measurements regressed from 449 through
 512 rows with injection, so larger calls retain GEMM/Triton. Other
-geometries retain their existing limits. Selection uses actual token
+geometries retain their limits. Selection uses actual token
 rows, independently of eager/graph execution or injection rows.
 Diagnostic overrides support up to 1,024 rows.
 
@@ -58,7 +58,7 @@ the gate and reduces across branches without writing a full normalized
 activation to global memory. A following fused site can consume the FP32 gate
 directly. Other consumers receive ordinary BF16 injection logits.
 
-Select it explicitly with the existing kernel override
+Select it explicitly with the kernel override
 `TOKENSPEED_KERNEL_OVERRIDE_RESIDUAL_GATED_RESIDUAL_PREFILL=cute_dsl_gated_residual_prefill`
 at server startup. On SM100/SM103/SM107 the kernel supports four branches, ranks 256 and 320, and
 hidden widths of at least 128 in multiples of 64. Eager prefill and mixed
@@ -88,3 +88,29 @@ DeepGEMM prenorm and TileKernels produce the pre, post and Sinkhorn mix
 coefficients. The layer input uses the preceding sublayer's pre coefficients.
 Its weighted sum rounds to BF16 before RMSNorm. An FP8 projection consumes
 the normalized activation and group-32 UE8M0 scales from the norm kernel.
+
+## Hyper-connection combine with a deferred MoE finalize
+
+`gated_residual_finalize_combine_norm` injects a MoE block's output into the
+hyper-connection streams and normalizes them for the next mixer, taking the
+block output in its deferred form: a `DeferredMoEOutput`
+(`ops/activation/deferred_moe.py`) with the routed experts' per-route BF16
+rows (token order, or a row map) and their FP32 weights, plus the shared
+expert's output and its sigmoid gate. `moe_finalize_deferred` takes the same
+type. The result is bitwise `moe_finalize_gate_add` followed by
+`gated_residual_combine_norm`.
+
+`triton_hyperconnection_finalize_combine_norm` (gfx950) does both in one
+launch: each program finalizes its token's output row with the finalize
+kernel's code, then combines and normalizes one, two, or four branches with
+the combine-norm kernel's code (`moe_finalize_gate_add_columns` and
+`gated_residual_combine_norm_store`). Both separate kernels reduce a row with
+four warps up to 2,048 columns, so one launch reproduces both reductions there;
+wider rows and other platforms run the two kernels. Every program repeats its
+token's finalize, so programs take more branches as the rows grow (one up to
+255 rows, two up to 2,047, four beyond; three compiled variants, warmed at
+startup). On MI350X at H2048, HC4, and top-8 (cold-cache graph replay) the
+launch is 1.5 us to 1.9 us faster than the two at 8 rows to 64 rows. It is
+0.9 us faster at 128 rows and breaks even at 256 rows. It is 8% to 25% faster
+at 1,024 rows to 4,096 rows. Each call does the work of one finalize launch and
+one combine-norm launch.

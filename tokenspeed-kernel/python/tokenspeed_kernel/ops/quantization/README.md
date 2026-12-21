@@ -28,8 +28,8 @@ raises `ValueError` above that.
 On NVIDIA SM10x, BF16 token-group-128 quantization writes canonical FP32
 scales directly in the quantization kernel, without a subsequent transpose
 copy. It retains reciprocal scaling and clamps each group's maximum magnitude
-to the existing BF16-rounded `1e-10` epsilon. Explicit backend overrides,
-other input dtypes and other scale encodings retain their existing routes.
+to the BF16-rounded `1e-10` epsilon. Explicit backend overrides,
+other input dtypes and other scale encodings retain their routes.
 
 `granularity="block"` accepts positive two-dimensional block sizes and
 BF16, FP16, or FP32 inputs. The quantizer masks partial edge blocks, and the
@@ -77,7 +77,7 @@ Rows are not padded, so MN-major storage alone does not guarantee TMA
 alignment.
 
 The TRT-LLM kernel writes either layout directly, so neither entry copies its
-scales. The TRT-LLM CuTe-DSL block-FP8 GEMM reads MN-major scales in place,
+scales. The TRT-LLM CuTe DSL block-FP8 GEMM reads MN-major scales in place,
 and the FlashInfer TRT-LLM FP8 MoE reads their contiguous `[K / 128, M]`
 transpose.
 
@@ -100,8 +100,7 @@ PDL and CUDA Graph replay use the same implementation.
 ### CuTe DSL implementation
 
 The BF16/group128/packed-UE8M0 path selects CuTe DSL by default on
-SM100/SM103. Ordinary FP32-scale quantization uses the existing registered
-quantizers.
+SM100/SM103. Ordinary FP32-scale quantization uses the registered quantizers.
 Eight lanes quantize each group of 128, using packed BF16 arithmetic and
 FP8x2 conversion. The scale recipe floors absmax at FP32 `1e-10`, multiplies
 by FP32 `1/448`, and rounds the exponent upward, matching SGLang's BF16
@@ -117,7 +116,7 @@ M and scale stride are runtime values; only K, thread count, PDL setting and
 device identify a compiled executor. Warm each required executor before
 CUDA Graph capture. PDL waits for the producer and signals after output
 stores. The low-level `launch` accepts preallocated outputs for benchmarks
-or graph owners; the registry wrapper allocates outputs like the existing
+or graph owners; the registry wrapper allocates outputs like the other
 quantizers and copies unaligned inputs when needed.
 
 ## Output gate and packed UE8M0
@@ -138,7 +137,6 @@ The shared Triton MXFP4 index-row codec lives in `_triton_mxfp4.py`.
 KV-cache writers and attention implementations use the same arithmetic without
 importing attention backend registration from a cache helper.
 
-
 On Ascend 950, V4.1 prefill can use the optional TileKernels RMSNorm and
 per-token cast for the Q slice of the joint projection. It rounds normalized
 rows to BF16 before group-32 E4M3 quantization. The dense projection can read
@@ -146,8 +144,7 @@ MN-major int16 exponent pairs directly. A row selection requests canonical
 scale bytes instead. Different FP32 reduction orders can round a normalized
 element to adjacent BF16 values.
 
-
-## NVFP4 expert conversion on load
+## NVFP4 expert conversion during weight loading
 
 `nvfp4_to_mxfp8` consumes canonical, low-nibble-first E2M1 expert weights,
 linear E4M3 scales per 16 columns, and FP32 decode multipliers per row shard.
@@ -160,5 +157,6 @@ The Triton conversion writes the new weights and scales directly, without a
 full BF16 staging tensor. Its row-major outputs feed the registered `gluon`
 MXFP8 MoE provider directly, without shuffling. The provider calls this
 conversion from its weight-preparation hook for gfx950 execution.
-See [MoE ops](../moe/README.md#amd-nvfp4-checkpoint-experts)
-for the provider's supported activation, routing, and parallelism contract.
+For more information about the provider's supported activation, routing, and
+parallelism contract, see
+[MoE operations](../moe/README.md#amd-nvfp4-checkpoint-experts).

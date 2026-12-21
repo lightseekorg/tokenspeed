@@ -106,14 +106,13 @@ def _quantize(vals):
     return words, (e + 127.0).to(gl.int32)
 
 
-# The row count and the input's row stride (row views of wider tensors)
-# vary, so they stay runtime arguments.
-@gluon.jit(do_not_specialize=("M", "XM"))
+# The input's row stride varies (row views of wider tensors), so it stays a
+# runtime argument.
+@gluon.jit(do_not_specialize=("XM",))
 def gluon_mm_mxfp4_decode_quantize_gfx120x(
     X,
     Out,
     Scales,
-    M,
     XM,
     K: gl.constexpr,
     OM: gl.constexpr,
@@ -306,7 +305,6 @@ def launch_gluon_mm_mxfp4_decode_gfx120x(
         x,
         words,
         scales,
-        m,
         x.stride(0),
         k,
         words.stride(0),

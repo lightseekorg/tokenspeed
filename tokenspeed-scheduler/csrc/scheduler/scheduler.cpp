@@ -25,7 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -44,7 +44,6 @@
 #include "scheduler/capacity_model.h"
 #include "scheduler/operations/admission.h"
 #include "scheduler/operations/forward.h"
-#include "scheduler/operations/group_demands.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "utils.h"
 
@@ -94,7 +93,7 @@ std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig
 
 }  // namespace
 
-Scheduler::Scheduler(SchedulerConfig config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
+Scheduler::Scheduler(const SchedulerConfig& config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
 
 Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy)
     : config_{validated(std::move(config))},
@@ -112,7 +111,8 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
           hostPoolBlocks(config_) > 0 ? &host_pool_ : nullptr, diskPoolBlocks(config_) > 0 ? &disk_pool_ : nullptr,
           snapshotPoolBlocks(config_) > 0 ? &snapshot_pool_ : nullptr, config_.StreamsDeviceCacheToHost(),
           config_.host_write_policy == SchedulerConfig::HostWritePolicy::kWriteBack,
-          config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance)},
+          config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance,
+          /*reuse_device_pins=*/!config_.peer_config)},
       tier_transfers_{coordinator_},
       storage_transfers_{config_.enable_l3_storage
                              ? std::make_unique<StorageTransferManager>(coordinator_, *config_.storage_config)
@@ -137,6 +137,11 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     const CapacityModel capacity{config_};
     max_single_request_tokens_ = capacity.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
     max_unbudgeted_request_tokens_ = capacity.MaxUnbudgetedRequestTokens(coordinator_.TotalLcmBlocks());
+    if (config_.kv_cache_proactive_eviction_watermark) {
+        const auto reference = capacity.ConcurrentGroupPages(max_single_request_tokens_, max_single_request_tokens_);
+        coordinator_.ConfigureEvictionWatermark(reference, *config_.kv_cache_proactive_eviction_watermark,
+                                                *config_.kv_cache_proactive_eviction_fraction);
+    }
 
     if (config_.enable_kv_cache_events) {
         coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheMutation mutation) {
@@ -1091,7 +1096,12 @@ bool Scheduler::belowPrefillWatermark() const {
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
     const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
-    std::vector<WriteBackOperation> write_back_operations = std::exchange(pending_write_back_operations_, {});
+    // The stream-ordered stores this plan makes (retraction images, eviction
+    // write-backs) go out in it; the pinned ones wait in held_write_backs_
+    // until a plan emits them (below).
+    std::vector<WriteBackOperation> write_back_operations;
+    // Held before this plan: the finishes' stores, and what earlier plans held.
+    const std::size_t held_before_plan = held_write_backs_.size();
     // Dropping a finished request drops what it still holds elsewhere -- its
     // session's registration under its access epoch -- with it.
     std::erase_if(requests_, [this](const auto& request) {
@@ -1137,10 +1147,18 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.pages_to_copy[group_id];
     }
     BuiltOperations built;
+    // has_forward: the plan runs a forward of its own. builds_work also counts
+    // the PD transfers (remote_decode, remote_prefill) that ride beside it.
+    bool has_forward = false;
     bool builds_work = false;
+    bool builds_extends = false;
     if (forward_allowed_) {
         built = buildForwardOperations(plan, std::move(candidates), write_back_operations, options);
-        builds_work = !built.forward.empty() || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
+        has_forward = !built.forward.empty();
+        builds_work = has_forward || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
+        builds_extends = std::ranges::any_of(built.forward, [](const ForwardOperation& operation) {
+            return std::holds_alternative<PrefillOperation>(operation);
+        });
         plan.With(ForwardBatch{std::move(built.forward)});
     }
     for (auto& [request, grant] : local_candidates) {
@@ -1151,6 +1169,12 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             plan.peer_local_choices.emplace_back(request->Id(), "local_sufficient");
         }
     }
+    // Compaction can leave a moved tail unpinned until its copy lands.
+    // Write-back victims must join this drain. Streaming publications
+    // must first pin their sources below, while they are still on Device.
+    const bool reclaim = builds_work && config_.kv_cache_proactive_eviction_watermark && !lone_requests_.ActedInPlan();
+    const bool stream_publications = forward_allowed_ && config_.StreamsDeviceCacheToHost();
+    if (reclaim && !stream_publications) coordinator_.ReclaimDeviceCapacity();
     // What the build's admissions and restores evicted under the write-back
     // policy goes to the Host in this plan: their pages may already be granted
     // again, so the copy is stream-ordered and the runtime runs it ahead of
@@ -1175,31 +1199,76 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         for (SharedL2WriteOperation& write : TakeEarlySharedL2Writes()) {
             shared_l2_operations.emplace_back(std::move(write));
         }
+        // The writes the finishes started pin their sources already: every
+        // plan carries them, so a round without forwards does not hold them
+        // back. (The local Host L2's pinned stores may wait instead: below.)
         for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
             shared_l2_operations.emplace_back(std::move(write));
         }
-        if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
+        if (stream_publications) {
             // The Host tier is the pool's proxy: the queued publications are
             // written to the pool, a bounded number at a time.
             for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
                 shared_l2_operations.emplace_back(std::move(write));
             }
         }
-    } else if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
+    } else if (stream_publications) {
         // Boundary publications of live requests: their owners hold the pages,
         // and the ticket pins them until the ACK, so the copy stays off the
         // forward's critical path.
         if (auto store =
                 tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication)) {
-            write_back_operations.push_back(std::move(*store));
+            holdWriteBack(std::move(*store));
         }
     }
+    // The pinned stores go out with this plan, or wait for a later one
+    // (SchedulerConfig::host_store_hold_max_plans). Launching a copy costs a
+    // decode step a fixed amount whatever its size, so a decode-only plan
+    // holds them back, and the next plan that pays for cache work anyway --
+    // an extend, a stream-ordered store, an image, a load-back, a restore or
+    // a state commit -- emits them all in one batch. So does a plan with no
+    // forward (an idle, paused or frozen round), a plan whose build left an admission or a
+    // restore waiting for capacity (BuiltOperations::emit_held_write_backs:
+    // it waits for their ACK), and either cap. A lone request whose
+    // compaction a pinned store refused is such an admission. The decision
+    // reads plan counts and transfer counts only, so every mirrored rank
+    // agrees.
+    // Their tickets were taken when they started: the Device sources stay
+    // pinned and later stores skip their keys, so no transfer repeats in the
+    // plan that emits them.
+    if (!held_write_backs_.empty()) {
+        const bool holds = config_.HoldsPinnedHostStores() && *config_.host_store_hold_max_plans > 0;
+        const bool emit = !holds || !has_forward || builds_extends || built.emit_held_write_backs ||
+                          !write_back_operations.empty() || !built.snapshot_stores.empty() ||
+                          !built.load_backs.empty() || !built.snapshot_restores.empty() ||
+                          !uncommitted_state_pages_.empty() ||
+                          plan_calls_ - *held_since_plan_ >= *config_.host_store_hold_max_plans ||
+                          held_blocks_ >= static_cast<std::size_t>(*config_.host_store_hold_max_blocks);
+        if (emit) {
+            // Those held before the plan go ahead of its stream-ordered stores
+            // and those it started after them, the order every plan used when
+            // nothing was held. Every held store is pinned, so the order adds
+            // no constraint on the copies.
+            const auto started_in_plan = held_write_backs_.begin() + static_cast<std::ptrdiff_t>(held_before_plan);
+            write_back_operations.insert(write_back_operations.begin(),
+                                         std::make_move_iterator(held_write_backs_.begin()),
+                                         std::make_move_iterator(started_in_plan));
+            write_back_operations.insert(write_back_operations.end(), std::make_move_iterator(started_in_plan),
+                                         std::make_move_iterator(held_write_backs_.end()));
+            held_write_backs_.clear();
+            held_since_plan_.reset();
+            held_blocks_ = 0;
+        }
+    }
+
+    if (reclaim && stream_publications) coordinator_.ReclaimDeviceCapacity();
 
     // Store legs precede loads: the runtime fences page reuse behind the
     // stream-ordered stores. Host-only storage ops keep their own completion
     // protocol; their position does not add ordering against Device copies.
+    const bool has_tier_transfers = !write_back_operations.empty() || !built.load_backs.empty();
     if (!write_back_operations.empty()) {
-        plan.With(CacheOperation{WriteBackBatch{write_back_operations}});
+        plan.With(CacheOperation{WriteBackBatch{std::move(write_back_operations)}});
     }
     if (!built.snapshot_stores.empty()) {
         plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
@@ -1211,7 +1280,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));
     }
     if (!built.load_backs.empty()) {
-        plan.With(CacheOperation{LoadBackBatch{built.load_backs}});
+        plan.With(CacheOperation{LoadBackBatch{std::move(built.load_backs)}});
     }
     if (!built.snapshot_restores.empty()) {
         plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
@@ -1224,9 +1293,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.With(CacheOperation{std::move(operation)});
     }
     trackStalledRounds(num_live_requests,
-                       /*plan_is_empty=*/!builds_work && write_back_operations.empty() &&
-                           built.snapshot_stores.empty() && !has_storage_work && built.load_backs.empty() &&
-                           built.snapshot_restores.empty() && plan.aborts.empty() && !has_shared_l2_work);
+                       /*plan_is_empty=*/!builds_work && !has_tier_transfers && built.snapshot_stores.empty() &&
+                           !has_storage_work && built.snapshot_restores.empty() && plan.aborts.empty() &&
+                           !has_shared_l2_work);
     // The no-progress abort (docs/design/scheduler.md §1.4, §2), decided on
     // the diagnostic's own count: at the kNoProgressAbortPlans-th consecutive
     // stalled plan, unless lone-request compaction moved or published

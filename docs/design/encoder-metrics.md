@@ -16,7 +16,7 @@ The Python bootstrap exposes that group-local rank as the position of its
 global rank in the ordered attention-TP group; the native host consumes the
 same value when constructing transfer metrics.
 
-`ImageCount` counts image items in a decoded encode request. The token offset
+`tokenspeed:encoder_image_count` counts image items in a decoded encode request. The token offset
 ranges within one image are not separate images. Encode wire requests usually
 carry one item; an original HTTP request with multiple images can create
 multiple encode items.

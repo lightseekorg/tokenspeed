@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from types import SimpleNamespace
 
 import torch
@@ -67,19 +87,6 @@ def test_resolve_mtp_tokens_supports_specific_and_shared_model_configs():
     explicit_zero = SimpleNamespace(image_token_id=0, media_placeholder_token_id=9)
     assert resolve_mm_pad_substitute_ids(explicit_zero)[Modality.IMAGE] == 0
 
-    qwen_omni = SimpleNamespace(
-        thinker_config=SimpleNamespace(
-            image_token_id=151_655,
-            video_token_id=151_656,
-            audio_token_id=151_676,
-        )
-    )
-    assert resolve_mm_pad_substitute_ids(qwen_omni) == {
-        Modality.IMAGE: 151_655,
-        Modality.VIDEO: 151_656,
-        Modality.AUDIO: 151_676,
-    }
-
     glm53_flash = SimpleNamespace(
         model_type="glm53_flash",
         image_token_id=154_854,
@@ -92,7 +99,7 @@ def test_resolve_mtp_tokens_supports_specific_and_shared_model_configs():
 
     nested_explicit_beats_outer_transport_placeholder = SimpleNamespace(
         image_placeholder_token_id=9,
-        thinker_config=SimpleNamespace(image_token_id=10),
+        text_config=SimpleNamespace(image_token_id=10),
     )
     assert (
         resolve_mm_pad_substitute_ids(

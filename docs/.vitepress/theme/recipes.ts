@@ -1,3 +1,23 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 // Launch configurations for the model recipe command builder.
 //
 // The builder on each recipe page is the only place a launch command is
@@ -145,9 +165,7 @@ const kimiK31NvidiaArgs = [
   "--speculative-algorithm DSPARK",
   "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
   "--speculative-num-draft-tokens 8",
-  "--drafter-attention-backend mha",
-  "--host 0.0.0.0",
-  "--port 8000"
+  "--drafter-attention-backend mha"
 ];
 
 const kimiK31MultiNodeArgs = [
@@ -180,13 +198,8 @@ const qwen38Args = (layout: string[]) => [
   "--chunked-prefill-size 8192",
   "--max-num-seqs 128",
   "--speculative-algorithm MTP",
-  "--speculative-num-steps 3",
-  "--speculative-eagle-topk 1",
-  "--speculative-num-draft-tokens 4",
   "--reasoning-parser qwen3_thinking",
-  "--tool-call-parser qwen_coder",
-  "--host 0.0.0.0",
-  "--port 8000"
+  "--tool-call-parser qwen_coder"
 ];
 
 const inkling2SmallOptions: Option[] = [
@@ -256,18 +269,15 @@ const glm53Amd = (id: string, gpus: number, args: string[], concurrency: Option)
     "--served-model-name glm-5.3",
     "--trust-remote-code",
     `--attn-tp-size ${gpus}`,
-    "--ep-size 1",
     "--kv-cache-dtype fp8",
     "--max-model-len 1048576",
     "--chunked-prefill-size 8192",
-    "--max-prefill-tokens 8192",
     "--gpu-memory-utilization 0.95",
     "--disable-kvstore",
     ...args,
     "--sampling-backend triton",
     "--draft-model-path-use-base",
-    "--speculative-algorithm MTP",
-    "--speculative-eagle-topk 1"
+    "--speculative-algorithm MTP"
   ],
   options: [concurrency],
   verify: readiness,
@@ -278,7 +288,7 @@ const glm53Amd = (id: string, gpus: number, args: string[], concurrency: Option)
 
 const glm53FlashMixed = (maxNumSeqs: number, sizes: number[], steps: number) => [
   ...decodeGraphs(maxNumSeqs, sizes),
-  ...draftSteps(steps),
+  `--speculative-num-steps ${steps}`,
   "--enable-mixed-batch"
 ];
 
@@ -297,19 +307,16 @@ const glm53FlashAmd = (id: string, weights: string, model: string, fp8: boolean)
     "--trust-remote-code",
     ...(fp8 ? [] : ["--quantization mxfp4"]),
     "--attn-tp-size 4",
-    "--ep-size 1",
     "--kv-cache-dtype fp8",
     "--max-model-len 1048576",
     "--chunked-prefill-size 8192",
-    "--max-prefill-tokens 8192",
     "--gpu-memory-utilization 0.92",
     "--enable-state-checkpoint-in-forward",
     "--disable-kvstore",
     ...glm53FlashMixed(16, [1, 2, 4, 8, 12, 16], 5),
     "--sampling-backend triton",
     "--draft-model-path-use-base",
-    "--speculative-algorithm MTP",
-    "--speculative-eagle-topk 1"
+    "--speculative-algorithm MTP"
   ],
   options: [
     agenticConcurrency("8", [
@@ -317,13 +324,13 @@ const glm53FlashAmd = (id: string, weights: string, model: string, fp8: boolean)
         id: "1",
         label: "1",
         remove: ["--enable-mixed-batch"],
-        set: [...decodeGraphs(2, [1, 2]), ...draftSteps(5)]
+        set: [...decodeGraphs(2, [1, 2]), "--speculative-num-steps 5"]
       },
       {
         id: "2",
         label: "2",
         remove: ["--enable-mixed-batch"],
-        set: [...decodeGraphs(4, [1, 2, 4]), ...draftSteps(5)]
+        set: [...decodeGraphs(4, [1, 2, 4]), "--speculative-num-steps 5"]
       },
       { id: "8", label: "8" },
       {
@@ -410,13 +417,11 @@ const kimiK31Amd = (dflash: boolean): Variant => {
       "--served-model-name kimi-k3.1",
       "--trust-remote-code",
       "--attn-tp-size 8",
-      "--ep-size 1",
       "--kv-cache-dtype fp8",
       "--dsa-index-k-format mxfp4",
       "--language-model-only",
       "--max-model-len 1048560",
       "--chunked-prefill-size 8192",
-      "--max-prefill-tokens 8192",
       `--gpu-memory-utilization ${dflash ? "0.92" : "0.95"}`,
       "--kvstore-size 128",
       ...decodeGraphs(8, upTo(8)),
@@ -437,12 +442,8 @@ const kimiK31Amd = (dflash: boolean): Variant => {
             "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark"
           ]),
       ...draftSteps(dflash ? 5 : 7),
-      "--speculative-eagle-topk 1",
       "--sampling-backend triton",
-      "--enable-speculative-sampling",
-      "--speculative-rejection-sample-method block",
-      "--host 0.0.0.0",
-      "--port 8000"
+      "--speculative-rejection-sample-method block"
     ],
     options: [
       agenticConcurrency("8", [
@@ -576,7 +577,6 @@ const kimiK31AmdPd: Variant = {
     "--served-model-name kimi-k3.1",
     "--trust-remote-code",
     "--attn-tp-size 8",
-    "--ep-size 1",
     "--kv-cache-dtype fp8",
     "--dsa-index-k-format mxfp4",
     "--language-model-only",
@@ -599,18 +599,13 @@ const kimiK31AmdPd: Variant = {
     "--speculative-algorithm DSPARK",
     "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
     ...draftSteps(7),
-    "--speculative-eagle-topk 1",
     "--sampling-backend triton",
-    "--enable-speculative-sampling",
     "--speculative-rejection-sample-method block",
     "--distributed-timeout-seconds 7200",
     "--disaggregation-mode prefill",
-    "--disaggregation-bootstrap-port 8998",
-    "--disaggregation-transfer-backend mooncake",
     "--disaggregation-ib-device <rdma-devices>",
     "--data-parallel-address <gateway-host>",
-    "--data-parallel-rpc-port <worker-port>",
-    "--zmq-engine-index 0"
+    "--data-parallel-rpc-port <worker-port>"
   ],
   options: [
     {
@@ -634,8 +629,7 @@ const kimiK31AmdPd: Variant = {
             "--prefill-graph-max-tokens",
             "--prefill-scheduling-policy",
             "--prefill-chunk-yield-tokens",
-            "--enable-state-checkpoint-in-forward",
-            "--disaggregation-bootstrap-port"
+            "--enable-state-checkpoint-in-forward"
           ],
           set: [
             "--chunked-prefill-size 8192",
@@ -722,9 +716,7 @@ const museSparkAmdArgs = (layout: string[], tuning: string[]) => [
   ...layout,
   "--dtype bfloat16",
   "--quantization mxfp4",
-  "--init-expert-location trivial",
   "--moe-backend gluon",
-  "--all2all-backend none",
   "--kv-cache-dtype fp8_e4m3",
   "--max-model-len 1048576",
   ...tuning,
@@ -735,18 +727,15 @@ const museSparkAmdArgs = (layout: string[], tuning: string[]) => [
   "--speculative-algorithm DFLASH",
   "--speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2",
   "--speculative-num-steps 7",
-  "--speculative-eagle-topk 1",
   "--speculative-num-draft-tokens 8",
-  "--enable-speculative-sampling",
   "--enable-startup-requests",
-  "--host 127.0.0.1",
-  "--port 8000"
+  "--host 127.0.0.1"
 ];
 
 const museSparkAmdEnv = ["DEBUG_HIP_FORCE_GRAPH_QUEUES=1", "DEBUG_HIP_GRAPH_BATCH_SIZE=1"];
 
 const museSparkSchedulerNote =
-  "The prefill interval flags need a tokenspeed-scheduler release that includes them.";
+  "The prefill interval flags need a tokenspeed-engine release that includes them.";
 
 // The Kimi K2 DFlash toggle, shown for the checkpoint its draft was trained for.
 const kimiK2Dflash = (ckpt: string, draft: string): Option => ({
@@ -793,9 +782,7 @@ const beamNvidiaTrays: Variant = {
     "--speculative-algorithm DFLASH",
     "--speculative-draft-model-path reflection/Beam-1.0-501B-A23B-DFlash2",
     "--drafter-attention-backend trtllm",
-    "--served-model-name reflection/Beam-1.0-501B-A23B-NVFP4",
-    "--host 0.0.0.0",
-    "--port 8000"
+    "--served-model-name reflection/Beam-1.0-501B-A23B-NVFP4"
   ],
   options: [
     speculativeOff(
@@ -865,13 +852,10 @@ const beamNvidiaNode: Variant = {
 // trays passes the distributed-launch flags on each of them.
 const pdEngine = (mode: "prefill" | "decode") => [
   `--disaggregation-mode ${mode}`,
-  ...(mode === "prefill" ? ["--disaggregation-bootstrap-port 8998"] : []),
-  "--disaggregation-transfer-backend mooncake",
   "--disaggregation-ib-device <rdma-devices>",
   "--disaggregation-layerwise-interval 0",
   "--data-parallel-address <gateway-host>",
-  "--data-parallel-rpc-port <worker-port>",
-  "--zmq-engine-index 0"
+  "--data-parallel-rpc-port <worker-port>"
 ];
 
 const pdMultiTray = (trays: number) => [
@@ -936,7 +920,6 @@ const qwen38FlashNextNvidia: Variant = {
     "--disable-cudagraph-memory-reserve",
     `--hf-overrides '{"ple_offload_embedding":true}'`,
     "--kvstore-size 236",
-    "--kvstore-io-backend kernel",
     "--kvstore-write-policy write_back",
     "--retraction-snapshot-host-gb 4",
     "--enable-state-checkpoint-in-forward",
@@ -945,8 +928,7 @@ const qwen38FlashNextNvidia: Variant = {
     "--sampling-backend flashinfer",
     "--draft-model-path-use-base",
     "--speculative-algorithm MTP",
-    ...draftSteps(3),
-    "--speculative-eagle-topk 1"
+    ...draftSteps(3)
   ],
   options: [
     agenticConcurrency("108", [
@@ -1004,15 +986,12 @@ const dsv41FlashAgg: Variant = {
     "--prefill-decode-interval 192",
     "--speculative-algorithm DSPARK",
     ...draftSteps(5),
-    "--speculative-eagle-topk 1",
     "--sampling-backend flashinfer",
     "--stream-interval 20",
     "--max-concurrent-requests 2",
     "--disable-worker-overload-protection",
     "--queue-timeout-secs 1800",
-    "--request-timeout-secs 1800",
-    "--host 0.0.0.0",
-    "--port 8000"
+    "--request-timeout-secs 1800"
   ],
   options: [
     {
@@ -1028,6 +1007,36 @@ const dsv41FlashAgg: Variant = {
     }
   ],
   verify: readiness
+};
+
+// One TP4 engine on MI355X, tuned on InferenceX AgentX at 64 concurrent sessions.
+const dsv41FlashMi355x: Variant = {
+  id: "mi355x-agentic",
+  platforms: ["mi355x"],
+  topology: "4 GPUs",
+  weights: "DSpark, decode monokernel",
+  bin: "ts serve",
+  model: dsv41FlashModel,
+  modelFlag: true,
+  args: [
+    "--served-model-name deepseek-v41-flash",
+    "--trust-remote-code",
+    "--tensor-parallel-size 4",
+    "--disable-kvstore",
+    "--max-num-seqs 64",
+    `--cudagraph-capture-sizes ${[...upTo(32), 48, 64].join(" ")}`,
+    "--chunked-prefill-size 16384",
+    "--chunk-prefill-kv-size 1310720",
+    "--prefill-decode-interval 48",
+    "--decode-monokernel",
+    "--deepseek-v41-indexer-query-parallel-size 4",
+    "--speculative-algorithm DSPARK",
+    ...draftSteps(5)
+  ],
+  verify: readiness,
+  notes: [
+    "This command samples greedily, the AMD default: requests' temperature, top_p, and top_k are ignored."
+  ]
 };
 
 // Decode graphs cover up to the extra slots, not the whole running cap.
@@ -1099,7 +1108,6 @@ const dsv41FlashPd: Variant = {
     "--kvstore-write-policy write_back",
     "--speculative-algorithm DSPARK",
     ...draftSteps(5),
-    "--speculative-eagle-topk 1",
     "--sampling-backend flashinfer",
     "--stream-interval 20",
     ...pdEngine("prefill")
@@ -1112,8 +1120,7 @@ const dsv41FlashPd: Variant = {
         "--prefill-graph-max-tokens",
         "--prefill-graph-decoder-capture-token-sizes",
         "--kvstore-size",
-        "--kvstore-write-policy",
-        "--disaggregation-bootstrap-port"
+        "--kvstore-write-policy"
       ],
       set: [
         "--data-parallel-size 16",
@@ -1237,9 +1244,7 @@ const kimiK31Gb300Pd: Variant = {
     "--kv-parallel-size 8",
     "--attention-backend dsa",
     "--moe-backend flashinfer_trtllm",
-    "--all2all-backend none",
     "--kv-cache-dtype fp8",
-    "--mamba-ssm-dtype float32",
     "--dsa-index-k-format mxfp4",
     "--indexer-logits-dtype bfloat16",
     "--max-model-len 1048576",
@@ -1263,7 +1268,6 @@ const kimiK31Gb300Pd: Variant = {
     "--speculative-algorithm DSPARK",
     "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
     ...draftSteps(5),
-    "--speculative-eagle-topk 1",
     "--sampling-backend flashinfer",
     ...pdEngine("prefill"),
     ...pdMultiTray(2)
@@ -1278,8 +1282,7 @@ const kimiK31Gb300Pd: Variant = {
         "--disable-autotune",
         "--disaggregation-decode-allocation-policy",
         "--kvstore-size",
-        "--kvstore-release-checkpoint-cache",
-        "--disaggregation-bootstrap-port"
+        "--kvstore-release-checkpoint-cache"
       ],
       set: [
         "--moe-tp-size 8",
@@ -1293,7 +1296,6 @@ const kimiK31Gb300Pd: Variant = {
         "--disable-kvstore",
         "--retraction-snapshot-host-gb 20",
         `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:20400"}'`,
-        "--enable-speculative-sampling",
         "--speculative-rejection-sample-method block",
         "--disaggregation-mode decode"
       ]
@@ -1314,9 +1316,7 @@ const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
   "--attn-tp-size 1",
   "--data-parallel-size 16",
   "--moe-tp-size 1",
-  "--all2all-backend none",
   "--kv-cache-dtype fp8",
-  "--mamba-ssm-dtype float32",
   "--dsa-index-k-format mxfp4",
   "--indexer-logits-dtype bfloat16",
   "--max-model-len 1048576",
@@ -1328,7 +1328,6 @@ const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
   "--speculative-algorithm DSPARK",
   "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
   ...draftSteps(5),
-  "--speculative-eagle-topk 1",
   "--sampling-backend flashinfer",
   ...pdEngine(mode),
   ...pdMultiTray(4)
@@ -1359,7 +1358,6 @@ const kimiK31Gb300DwdpDecode = [
   "--disaggregation-decode-extra-slots 4",
   "--retraction-snapshot-host-gb 20",
   "--checkpoint-retention-requests 640",
-  "--enable-speculative-sampling",
   "--speculative-rejection-sample-method block"
 ];
 
@@ -1368,7 +1366,6 @@ const flagOf = (line: string) => line.split(" ")[0];
 const kimiK31Gb300DwdpPrefill = [
   ...kimiK31Gb300DwdpArgs("prefill"),
   "--moe-backend flashinfer_cutedsl",
-  "--ep-size 1",
   "--moe-weight-sharing-size 16",
   "--dense-weight-sharing-size 16",
   "--max-num-seqs 512",
@@ -1455,9 +1452,7 @@ export const recipes: Recipe[] = [
           "--max-num-seqs 32",
           "--chunked-prefill-size 8192",
           "--max-cudagraph-capture-size 32",
-          "--disable-kvstore",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--disable-kvstore"
         ],
         options: [
           {
@@ -1478,7 +1473,8 @@ export const recipes: Recipe[] = [
         verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness"
       },
       dsv41FlashAgg,
-      dsv41FlashPd
+      dsv41FlashPd,
+      dsv41FlashMi355x
     ]
   },
   {
@@ -1504,15 +1500,14 @@ export const recipes: Recipe[] = [
           "--max-model-len 262144",
           "--max-num-seqs 128",
           "--draft-model-path-use-base",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3"
+          "--speculative-algorithm MTP"
         ],
         verify: readiness
       },
       glm53Amd(
         "amd",
         8,
-        [...decodeGraphs(8, [1, 2, 4, 8]), ...draftSteps(5)],
+        [...decodeGraphs(8, [1, 2, 4, 8]), "--speculative-num-steps 5"],
         agenticConcurrency("4", [
           { id: "1", label: "1", set: decodeGraphs(2, [1, 2]) },
           { id: "2", label: "2", set: decodeGraphs(4, [1, 2, 4]) },
@@ -1526,8 +1521,7 @@ export const recipes: Recipe[] = [
           ...decodeGraphs(16, [1, 2, 4, 8, 12, 16]),
           "--prefill-graph-max-tokens 2048",
           "--allreduce-quantization int8",
-          "--comm-fusion-max-num-tokens 256",
-          ...draftSteps(3)
+          "--comm-fusion-max-num-tokens 256"
         ],
         agenticConcurrency("8", [
           { id: "4", label: "4", set: decodeGraphs(8, [1, 2, 4, 8]) },
@@ -1560,8 +1554,7 @@ export const recipes: Recipe[] = [
           "--kv-cache-dtype fp8",
           "--draft-model-path-use-base",
           "--speculative-algorithm MTP",
-          "--speculative-num-steps 2",
-          "--speculative-num-draft-tokens 3"
+          "--speculative-num-steps 2"
         ],
         options: [multimodal],
         verify: readiness
@@ -1595,9 +1588,7 @@ export const recipes: Recipe[] = [
           "--attention-backend trtllm_mla",
           "--moe-backend flashinfer_trtllm",
           "--reasoning-parser kimi_k25",
-          "--tool-call-parser kimik2",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--tool-call-parser kimik2"
         ],
         options: [
           {
@@ -1641,9 +1632,7 @@ export const recipes: Recipe[] = [
           "--ep-size 8",
           "--moe-backend flashinfer_trtllm",
           "--max-num-seqs 32",
-          "--disable-kvstore",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--disable-kvstore"
         ],
         options: [
           {
@@ -1677,28 +1666,19 @@ export const recipes: Recipe[] = [
           "--max-model-len 65536",
           "--kv-cache-dtype fp8",
           "--tensor-parallel-size 8",
-          "--ep-size 1",
           "--mm-encoder-tp-mode data",
           "--speculative-algorithm EAGLE3",
           "--speculative-draft-model-path lightseekorg/kimi-k3-eagle3-mla",
-          "--speculative-num-steps 3",
-          "--speculative-num-draft-tokens 4",
-          "--speculative-eagle-topk 1",
-          "--speculative-draft-model-quantization unquant",
           "--eagle3-layers-to-capture 2,46,90",
           "--attention-backend gluon",
           "--drafter-attention-backend gluon",
-          "--moe-backend auto",
           "--max-num-seqs 16",
           "--chunked-prefill-size 8192",
-          "--max-prefill-tokens 8192",
           "--max-cudagraph-capture-size 16",
           "--cudagraph-capture-sizes 1 2 4 8 16",
           "--disable-prefill-graph",
           "--gpu-memory-utilization 0.92",
-          "--disable-kvstore",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--disable-kvstore"
         ],
         verify: kimiK3Verify("kimi-k3"),
         notes: [
@@ -1722,11 +1702,8 @@ export const recipes: Recipe[] = [
           "--mm-encoder-tp-mode data",
           "--enable-expert-parallel",
           "--attention-backend mla",
-          "--moe-backend auto",
           "--max-num-seqs 32",
-          "--disable-kvstore",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--disable-kvstore"
         ],
         verify: kimiK3Verify("kimi-k3")
       },
@@ -1787,9 +1764,8 @@ export const recipes: Recipe[] = [
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: [
-          ...kimiK31NvidiaArgs.slice(0, -2),
-          ...kimiK31MultiNodeArgs,
-          ...kimiK31NvidiaArgs.slice(-2)
+          ...kimiK31NvidiaArgs,
+          ...kimiK31MultiNodeArgs
         ],
         options: [kimiK31DsparkOff],
         verify: readiness
@@ -1804,12 +1780,11 @@ export const recipes: Recipe[] = [
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: [
-          ...kimiK31NvidiaArgs.slice(0, -2),
+          ...kimiK31NvidiaArgs,
           "--kv-parallel-size 8",
           "--decode-context-parallel-size 8",
           "--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 56 64",
-          ...kimiK31MultiNodeArgs,
-          ...kimiK31NvidiaArgs.slice(-2)
+          ...kimiK31MultiNodeArgs
         ],
         options: [
           kimiK31DsparkOff,
@@ -1854,7 +1829,6 @@ export const recipes: Recipe[] = [
           "--tensor-parallel-size 4",
           "--max-model-len 81920",
           "--max-num-seqs 16",
-          "--max-prefill-tokens 8192",
           "--chunked-prefill-size 8192",
           "--disable-cuda-graph-padding",
           "--attention-backend trtllm",
@@ -1862,13 +1836,8 @@ export const recipes: Recipe[] = [
           "--moe-backend flashinfer_trtllm",
           "--speculative-algorithm EAGLE3",
           "--speculative-draft-model-path Inferact/MiniMax-M3-EAGLE3",
-          "--speculative-num-steps 3",
-          "--speculative-eagle-topk 1",
-          "--speculative-num-draft-tokens 4",
           "--disable-kvstore",
-          "--trust-remote-code",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--trust-remote-code"
         ],
         options: [
           {
@@ -1920,11 +1889,8 @@ export const recipes: Recipe[] = [
           "--speculative-algorithm DSPARK",
           '--speculative-draft-model-path "$model_dir/dspark"',
           "--speculative-num-steps 7",
-          "--speculative-eagle-topk 1",
           "--speculative-num-draft-tokens 8",
-          "--trust-remote-code",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--trust-remote-code"
         ],
         options: [speculativeOff(["--speculative-*"], "Serves the target alone.")],
         verify: [
@@ -1954,18 +1920,13 @@ export const recipes: Recipe[] = [
           "--moe-tp-size 4",
           "--max-model-len 81920",
           "--max-num-seqs 16",
-          "--max-prefill-tokens 8192",
           "--chunked-prefill-size 8192",
           "--disable-cuda-graph-padding",
           "--trust-remote-code",
           "--attention-backend fa4",
           "--moe-backend flashinfer_trtllm",
-          "--enable-prefix-caching",
           "--disable-kvstore",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3",
-          "--speculative-eagle-topk 1",
-          "--speculative-num-draft-tokens 4"
+          "--speculative-algorithm MTP"
         ],
         options: [
           {
@@ -1991,16 +1952,11 @@ export const recipes: Recipe[] = [
           "--moe-tp-size 4",
           "--max-model-len 81920",
           "--max-num-seqs 16",
-          "--max-prefill-tokens 8192",
           "--chunked-prefill-size 8192",
           "--disable-cuda-graph-padding",
           "--trust-remote-code",
-          "--enable-prefix-caching",
           "--disable-kvstore",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3",
-          "--speculative-eagle-topk 1",
-          "--speculative-num-draft-tokens 4"
+          "--speculative-algorithm MTP"
         ],
         options: [
           {
@@ -2123,7 +2079,7 @@ export const recipes: Recipe[] = [
         nodes: 2,
         bin: "ts serve",
         model: "Qwen/Qwen3.8-2.4T-A95B",
-        args: qwen38Args(["--attn-tp-size 16", "--moe-backend auto"]),
+        args: qwen38Args(["--attn-tp-size 16"]),
         verify: "curl --fail http://<node0-host>:8000/readiness",
         notes: ["TP16 gives lower TTFT and TPOT at batch sizes 1-2."]
       },
@@ -2141,7 +2097,6 @@ export const recipes: Recipe[] = [
           "--ep-size 16",
           "--moe-backend deep_gemm",
           "--all2all-backend deepep",
-          "--deepep-mode auto",
           "--low-latency-max-num-tokens-per-gpu 64"
         ]),
         verify: "curl --fail http://<node0-host>:8000/readiness",
@@ -2176,8 +2131,7 @@ export const recipes: Recipe[] = [
           "--max-num-seqs 128",
           "--kv-cache-dtype fp8_e4m3",
           "--speculative-algorithm MTP",
-          "--speculative-draft-model-path Qwen/Qwen3.8-27B-FP8",
-          "--speculative-num-steps 3"
+          "--speculative-draft-model-path Qwen/Qwen3.8-27B-FP8"
         ],
         verify: readiness
       }
@@ -2202,8 +2156,7 @@ export const recipes: Recipe[] = [
           "--tensor-parallel-size 4",
           "--quantization fp8",
           "--moe-backend flashinfer_trtllm",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3"
+          "--speculative-algorithm MTP"
         ],
         options: [
           {
@@ -2248,17 +2201,13 @@ export const recipes: Recipe[] = [
           "--max-prefill-tokens 16384",
           "--disable-cudagraph-memory-reserve",
           "--kvstore-size 200",
-          "--kvstore-io-backend kernel",
           "--kvstore-write-policy write_back",
           "--enable-state-checkpoint-in-forward",
           "--checkpoint-retention-requests 0",
           "--retraction-snapshot-host-gb 4",
           "--stream-interval 20",
           "--sampling-backend triton",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3",
-          "--speculative-eagle-topk 1",
-          "--speculative-num-draft-tokens 4"
+          "--speculative-algorithm MTP"
         ],
         options: [
           {
@@ -2345,8 +2294,7 @@ export const recipes: Recipe[] = [
           "--quantization fp8",
           "--moe-backend flashinfer_trtllm",
           "--kv-cache-dtype nvfp4",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3"
+          "--speculative-algorithm MTP"
         ],
         verify: readiness
       },
@@ -2363,8 +2311,7 @@ export const recipes: Recipe[] = [
           "--tensor-parallel-size 1",
           "--moe-backend flashinfer_cutlass",
           "--kv-cache-dtype nvfp4",
-          "--speculative-algorithm MTP",
-          "--speculative-num-steps 3"
+          "--speculative-algorithm MTP"
         ],
         verify: readiness
       },
@@ -2384,9 +2331,6 @@ export const recipes: Recipe[] = [
           "--max-cudagraph-capture-size 16",
           "--mamba-ssm-dtype bfloat16",
           "--speculative-algorithm MTP",
-          "--speculative-num-steps 3",
-          "--speculative-eagle-topk 1",
-          "--speculative-num-draft-tokens 4",
           "--speculative-draft-lm-head-quantization fp8_weight_only",
           "--speculative-draft-moe-quantization mxfp4"
         ],
@@ -2414,9 +2358,7 @@ export const recipes: Recipe[] = [
           "--kv-cache-dtype fp8",
           "--chunked-prefill-size 8192",
           "--max-num-seqs 256",
-          "--reasoning-parser base",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--reasoning-parser base"
         ],
         verify: readiness
       },
@@ -2462,9 +2404,7 @@ export const recipes: Recipe[] = [
           "--tensor-parallel-size 1",
           "--max-model-len 131072",
           "--chunked-prefill-size 8192",
-          "--reasoning-parser base",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--reasoning-parser base"
         ],
         verify: readiness
       }
@@ -2486,13 +2426,12 @@ export const recipes: Recipe[] = [
         model: "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
         modelFlag: true,
         args: museSparkAmdArgs(
-          ["--attn-tp-size 8", "--moe-tp-size 8", "--ep-size 1"],
+          ["--attn-tp-size 8", "--moe-tp-size 8"],
           [
             "--decode-monokernel",
             "--max-num-seqs 2",
             "--prefill-decode-interval 384",
             "--chunked-prefill-size 8192",
-            "--max-prefill-tokens 8192",
             "--disable-kvstore",
             "--kvstore-ratio 0.0",
             "--cudagraph-capture-sizes 1 2 3 4 5 6 8 12 16 32 64"
@@ -2629,9 +2568,7 @@ export const recipes: Recipe[] = [
           "--trust-remote-code",
           "--kv-cache-dtype fp8",
           "--max-model-len 16384",
-          "--world-size 1",
-          "--host 0.0.0.0",
-          "--port 8000"
+          "--world-size 1"
         ],
         options: [
           {
@@ -2641,9 +2578,7 @@ export const recipes: Recipe[] = [
             default: "off",
             on: {
               set: [
-                "--speculative-algorithm MTP",
-                "--speculative-num-steps 3",
-                "--speculative-num-draft-tokens 4"
+                "--speculative-algorithm MTP"
               ]
             }
           }
@@ -2670,12 +2605,10 @@ export const recipes: Recipe[] = [
         modelFlag: true,
         args: [
           "--tensor-parallel-size 8",
-          "--ep-size 1",
           "--dtype bfloat16",
           "--kv-cache-dtype bfloat16",
           "--attention-backend mha",
           "--moe-backend gluon",
-          "--all2all-backend none",
           "--sampling-backend triton_full",
           "--grammar-backend xgrammar",
           "--disable-tf32",
@@ -2692,12 +2625,10 @@ export const recipes: Recipe[] = [
           "--enable-mixed-batch",
           "--speculative-algorithm DFLASH",
           "--speculative-draft-model-path reflection/Beam-1.0-501B-A23B-DFlash2",
-          "--speculative-draft-model-quantization unquant",
           "--drafter-attention-backend mha",
           "--speculative-num-steps 15",
           "--speculative-num-draft-tokens 16",
-          "--host 127.0.0.1",
-          "--port 8000"
+          "--host 127.0.0.1"
         ],
         options: [
           {

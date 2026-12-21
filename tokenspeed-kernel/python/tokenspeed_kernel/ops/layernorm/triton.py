@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import functools
@@ -512,7 +532,8 @@ def _gated_residual_combine_norm_kernel(
     ENABLE_PDL: tl.constexpr,
     GROUPS_FIRST: tl.constexpr,
 ):
-    row = tl.program_id(1 if GROUPS_FIRST else 0)
+    # Row offsets (row * WIDTH elements) pass 2**31 on long prefills.
+    row = tl.program_id(1 if GROUPS_FIRST else 0).to(tl.int64)
     group = tl.program_id(0 if GROUPS_FIRST else 1)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < GROUP_SIZE
@@ -533,9 +554,60 @@ def _gated_residual_combine_norm_kernel(
         block_ptr + row * GROUP_SIZE + offsets, mask=mask, other=0.0
     ).to(tl.float32)
     logit = tl.load(inject_ptr + row * (WIDTH // GROUP_SIZE) + group).to(tl.float32)
+    gated_residual_combine_norm_store(
+        residual,
+        weight,
+        block_output,
+        logit,
+        positions,
+        mask,
+        residual_out_ptr,
+        norm_out_ptr,
+        eps,
+        GROUP_SIZE,
+    )
+
+
+@triton.jit
+def gated_residual_combine_norm_store(
+    residual,
+    weight,
+    block_output,
+    logit,
+    positions,
+    mask,
+    residual_out_ptr,
+    norm_out_ptr,
+    eps: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+):
+    """Combine one branch group and store the result and its norm in place.
+
+    Computes ``residual + block_output * 2 * sigmoid(logit)``. It rounds that
+    sum to the dtype of ``residual_out_ptr`` and stores it there. It stores
+    the Gemma RMSNorm of the rounded sum at ``norm_out_ptr``. This is the
+    arithmetic of ``gated_residual_combine_norm``. Kernels that fuse it with
+    a producer call this to reproduce it bit for bit.
+
+    Args:
+        residual: FP32 column vector of the group's residual stream.
+        weight: FP32 column vector of the group's Gemma weight offsets.
+            The norm scales by ``1 + weight``.
+        block_output: FP32 column vector of the block output to inject.
+        logit: FP32 scalar injection logit of the group.
+        positions: Element offsets of the group's columns in both outputs.
+            Shaped like ``residual``.
+        mask: Boolean vector shaped like ``residual``. Set where the column
+            is below ``GROUP_SIZE``. Masked columns are neither stored nor
+            counted in the norm, so their operand values do not matter.
+        residual_out_ptr: Pointer to the combined residual streams. Written.
+        norm_out_ptr: Pointer to the normalized streams. Written.
+        eps: Epsilon added to the group's mean square.
+        GROUP_SIZE: Columns in the group, the mean square's divisor.
+    """
     combined = residual + block_output * 2.0 * tl.sigmoid(logit)
     # Match a standalone combine store before the following norm reads it.
-    combined = combined.to(residual_ptr.dtype.element_ty).to(tl.float32)
+    combined = combined.to(residual_out_ptr.dtype.element_ty).to(tl.float32)
     tl.store(residual_out_ptr + positions, combined, mask=mask)
     combined = tl.where(mask, combined, 0.0)
 

@@ -1,3 +1,25 @@
+<!--
+ Copyright (c) 2026 LightSeek Foundation
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in
+ all copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+-->
+
 <script setup lang="ts">
 import { withBase } from "vitepress";
 import { computed, onMounted, reactive, ref, watch } from "vue";
@@ -13,7 +35,9 @@ import {
 
 // `models` limits the builder to the recipes of one page, in the given order.
 // Without it, the builder offers every recipe and links to its page.
-const props = defineProps<{ models?: string[] }>();
+// `defaultModel` selects a recipe when the URL names none; without it, the
+// first one shown.
+const props = defineProps<{ models?: string[]; defaultModel?: string }>();
 
 // Alphabetical, ignoring case and comparing numbers by value (20b before 120b).
 const byName = (a: string, b: string) =>
@@ -27,6 +51,10 @@ const shown: Recipe[] = props.models
       .filter((r) => !r.pageOnly)
       .sort((a, b) => byName(a.family, b.family) || byName(a.name, b.name));
 
+const initial = props.defaultModel
+  ? shown.find((recipe) => recipe.id === props.defaultModel)!
+  : shown[0];
+
 const families = [...new Set(shown.map((recipe) => recipe.family))].map((family) => ({
   family,
   recipes: shown.filter((recipe) => recipe.family === family)
@@ -37,14 +65,14 @@ const variantsOn = (r: Recipe, platform: Platform) =>
 const firstPlatform = (r: Recipe) => platforms.find((p) => variantsOn(r, p.id).length)!.id;
 
 const state = reactive({
-  recipe: shown[0].id,
-  platform: firstPlatform(shown[0]) as Platform,
-  variant: variantsOn(shown[0], firstPlatform(shown[0]))[0].id,
+  recipe: initial.id,
+  platform: firstPlatform(initial) as Platform,
+  variant: variantsOn(initial, firstPlatform(initial))[0].id,
   values: {} as Record<string, string>,
   nodeRank: 0
 });
 
-const recipe = computed<Recipe>(() => shown.find((r) => r.id === state.recipe) ?? shown[0]);
+const recipe = computed<Recipe>(() => shown.find((r) => r.id === state.recipe) ?? initial);
 const configs = computed<Variant[]>(() => variantsOn(recipe.value, state.platform));
 const variant = computed<Variant>(
   () => configs.value.find((v) => v.id === state.variant) ?? configs.value[0]
@@ -200,7 +228,7 @@ const ready = ref(false);
 // parameter per option, and node.
 onMounted(() => {
   const params = new URLSearchParams(window.location.search);
-  const r = shown.find((x) => x.id === params.get("model")) ?? shown[0];
+  const r = shown.find((x) => x.id === params.get("model")) ?? initial;
   const hw = platforms.find((p) => p.id === params.get("hw") && variantsOn(r, p.id).length);
   if (!params.has("model") && !hw) {
     ready.value = true;
@@ -390,7 +418,7 @@ watch(
 .rb {
   margin: 24px 0;
   border: 1px solid var(--ts-border);
-  border-radius: 8px;
+  border-radius: 6px;
   overflow: hidden;
 }
 
@@ -433,20 +461,24 @@ watch(
   gap: 6px;
 }
 
+/* Primer secondary button; the selected choice uses the accent colors. */
 .rb-choice {
+  min-height: 32px;
   padding: 5px 12px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
-  background: var(--ts-surface-muted);
-  color: var(--ts-text);
+  background: var(--ts-control-bg);
+  box-shadow: var(--ts-control-shadow);
+  color: var(--ts-control-fg);
   font-size: 14px;
+  font-weight: 500;
   line-height: 20px;
   text-align: left;
   cursor: pointer;
 }
 
 .rb-choice:hover {
-  background: var(--ts-surface-hover);
+  background: var(--ts-control-bg-hover);
 }
 
 .rb-choice:focus-visible,
@@ -456,9 +488,9 @@ watch(
 }
 
 .rb-choice[aria-pressed="true"] {
-  border-color: var(--ts-link);
-  background: var(--ts-bg);
-  box-shadow: inset 0 0 0 1px var(--ts-link);
+  border-color: var(--ts-accent-emphasis);
+  background: var(--ts-accent-muted);
+  box-shadow: none;
 }
 
 .rb-stacked {
@@ -468,6 +500,8 @@ watch(
 
 .rb-sub {
   font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
   color: var(--ts-secondary);
 }
 
@@ -487,9 +521,9 @@ watch(
 }
 
 .rb-help {
-  margin: 6px 0 0;
-  font-size: 13px;
-  line-height: 20px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--ts-secondary);
 }
 
@@ -506,29 +540,32 @@ watch(
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 6px;
-  font-size: 13px;
+  margin-bottom: 8px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ts-secondary);
 }
 
 .rb-copy {
-  padding: 2px 10px;
+  height: 28px;
+  padding: 0 8px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
-  background: var(--ts-bg);
-  color: var(--ts-text);
+  background: var(--ts-control-bg);
+  box-shadow: var(--ts-control-shadow);
+  color: var(--ts-control-fg);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .rb-copy:hover {
-  background: var(--ts-surface-hover);
+  background: var(--ts-control-bg-hover);
 }
 
 .rb-block pre {
   margin: 0;
-  padding: 12px 14px;
+  padding: 16px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
   background: var(--ts-bg);
@@ -537,8 +574,8 @@ watch(
 
 .rb-block code {
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 13.6px;
+  line-height: 1.45;
   color: var(--ts-text);
   background: none;
   padding: 0;
@@ -553,7 +590,7 @@ watch(
 .rb-notes {
   margin: 12px 0 0;
   padding-left: 20px;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 20px;
   color: var(--ts-secondary);
 }

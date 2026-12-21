@@ -77,6 +77,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.multimodal.inputs import MultimodalForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -165,6 +166,8 @@ class ModelRunner:
         self.is_generation = model_config.is_generation
         self.is_multimodal = model_config.is_multimodal
         self.is_draft_worker = is_draft_worker
+        # Resolved against the loaded draft model when wiring the shared head.
+        self.drafter_impl: type[BaseDrafter] | None = None
         self.checkpoint_load_group = checkpoint_load_group
         # Captured before startup hooks; later disk reloads replace the snapshot.
         self._disk_reload_shapes: dict[str, tuple[int, ...]] = {}

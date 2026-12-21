@@ -157,7 +157,7 @@ private:
         GroupPrefixProbe pages;
     };
     struct GroupBoundaryProbe {
-        bool accepts;
+        bool accepts{false};
         GroupBoundaryHits hits;
     };
     // Return the boundary decision and its hit arrays together. Consuming the

@@ -56,7 +56,6 @@ def _relu_f32(value):
 @gluon.constexpr_function
 def _make_key_blocked_layout(
     HEAD_DIM: gl.constexpr,
-    BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     vector_width: gl.constexpr = 16
@@ -76,7 +75,6 @@ def _make_key_shared_layout():
 
 @gluon.constexpr_function
 def _make_mfma_layout(
-    BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     Q_IS_FP8: gl.constexpr,
 ):
@@ -99,12 +97,11 @@ def _make_mfma_layout(
 
 @gluon.constexpr_function
 def _make_dot_layout(
-    BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     Q_IS_FP8: gl.constexpr,
     operand_index: gl.constexpr,
 ):
-    mfma_layout = _make_mfma_layout(BLOCK_N, NUM_WARPS, Q_IS_FP8)
+    mfma_layout = _make_mfma_layout(NUM_WARPS, Q_IS_FP8)
     k_width: gl.constexpr = 16 if Q_IS_FP8 else 8
     return gl.DotOperandLayout(
         operand_index=operand_index,
@@ -167,7 +164,7 @@ def _load_key_tile_to_shared(
     IS_PREFILL: gl.constexpr,
     USE_BUFFER_LOAD: gl.constexpr,
 ):
-    blocked: gl.constexpr = _make_key_blocked_layout(HEAD_DIM, BLOCK_N, NUM_WARPS)
+    blocked: gl.constexpr = _make_key_blocked_layout(HEAD_DIM, NUM_WARPS)
     dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, blocked))[:, None]
     columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, blocked))[None, :]
     positions = candidate_start + columns
@@ -543,11 +540,11 @@ def _standard_cache_logits_body(
         candidate_end = gl.minimum(candidate_end, max_candidates)
     candidate_start = gl.minimum(candidate_start, candidate_end)
 
-    blocked: gl.constexpr = _make_key_blocked_layout(HEAD_DIM, BLOCK_N, NUM_WARPS)
+    blocked: gl.constexpr = _make_key_blocked_layout(HEAD_DIM, NUM_WARPS)
     shared_layout: gl.constexpr = _make_key_shared_layout()
-    mfma_layout: gl.constexpr = _make_mfma_layout(BLOCK_N, NUM_WARPS, Q_IS_FP8)
-    dot_a_layout: gl.constexpr = _make_dot_layout(BLOCK_N, NUM_WARPS, Q_IS_FP8, 0)
-    dot_b_layout: gl.constexpr = _make_dot_layout(BLOCK_N, NUM_WARPS, Q_IS_FP8, 1)
+    mfma_layout: gl.constexpr = _make_mfma_layout(NUM_WARPS, Q_IS_FP8)
+    dot_a_layout: gl.constexpr = _make_dot_layout(NUM_WARPS, Q_IS_FP8, 0)
+    dot_b_layout: gl.constexpr = _make_dot_layout(NUM_WARPS, Q_IS_FP8, 1)
     key_shared = gl.allocate_shared_memory(
         index_k_fp8.type.element_ty,
         [2, HEAD_DIM, BLOCK_N],
@@ -3300,7 +3297,6 @@ def _mxfp4_decode_rows(
     HEAD_DIM: gl.constexpr,
     ROWS: gl.constexpr,
     BLOCK_N: gl.constexpr,
-    CHUNK_N: gl.constexpr,
     WARPS_M: gl.constexpr,
     WARPS_N: gl.constexpr,
     EXPLICIT_ROW_LENS: gl.constexpr,
@@ -3662,7 +3658,6 @@ def gluon_dsa_decode_topk_fp8_rows_gfx950(
             HEAD_DIM,
             ROWS,
             BLOCK_N,
-            CHUNK_N,
             WARPS_M,
             WARPS_N,
             explicit_row_lens is not None,

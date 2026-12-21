@@ -148,13 +148,12 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
     )
 
 
-@gluon.jit(launch_metadata=_launch_metadata, do_not_specialize=("tokens",))
+@gluon.jit(launch_metadata=_launch_metadata)
 def gluon_mxfp8_precomputed_moe_apply_combine_gfx950(
     Routes,
     Ids,
     Weights,
     Out,
-    tokens,
     HIDDEN: gl.constexpr,
     TOP_K: gl.constexpr,
     EXPERTS: gl.constexpr,
@@ -268,7 +267,6 @@ def launch_gluon_mxfp8_precomputed_moe_apply_combine_gfx950(
         ids,
         weights,
         output,
-        tokens,
         HIDDEN=hidden,
         TOP_K=top_k,
         EXPERTS=experts,

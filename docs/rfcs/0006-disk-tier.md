@@ -1,6 +1,6 @@
 # RFC 0006: A local SSD tier below the Host cache
 
-Status: In progress. Builds on
+Status: Phases 1 through 3 implemented; phase 4 is open. Builds on
 [RFC 0004 (peer prefix sharing)](0004-peer-prefix-sharing.md) and
 [RFC 0005 (runtime P/D roles)](0005-runtime-pd-roles.md).
 

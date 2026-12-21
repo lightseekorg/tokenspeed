@@ -22,9 +22,10 @@
 
 from __future__ import annotations
 
-import socket
 import traceback
 from dataclasses import dataclass
+from test.runtime.rank_workers_test_utils import file_rendezvous
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -53,20 +54,14 @@ from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import _TOP_K_DISABLED
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
-def _worker_main(rank, world_size, port, test_fn, error_dict, args):
+def _worker_main(rank, world_size, rendezvous, test_fn, error_dict, args):
     try:
         device = torch.device(f"cuda:{rank}")
         torch.cuda.set_device(device)
 
         dist.init_process_group(
             backend="nccl",
-            init_method=f"tcp://localhost:{port}",
+            init_method=rendezvous,
             rank=rank,
             world_size=world_size,
         )
@@ -84,11 +79,11 @@ def _worker_main(rank, world_size, port, test_fn, error_dict, args):
 def _run(world_size, test_fn, **args):
     if world_size > torch.cuda.device_count():
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    port = _get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
     mp.spawn(
         _worker_main,
-        args=(world_size, port, test_fn, error_dict, args),
+        args=(world_size, rendezvous, test_fn, error_dict, args),
         nprocs=world_size,
         join=True,
     )
@@ -151,7 +146,6 @@ def _build_backend(
 ):
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         enable_output_logprobs=output_logprobs,
@@ -279,7 +273,11 @@ def _test_dp_chain_matches_legacy(
         vocab,
     ), f"legacy logits {legacy_logits.shape}, expected {(bs * n, vocab)}"
 
+    q = point_proposals(
+        req_pool_indices, candidates, backend.config.max_req_pool_size, vocab
+    )
     legacy_info = SamplingBatchInfo(
+        draft_probs=q,
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
         device=str(device),
@@ -297,6 +295,7 @@ def _test_dp_chain_matches_legacy(
     assert dp_out.next_token_logits.shape == (reqs_per_rank * n, vocab)
 
     dp_info = SamplingBatchInfo(
+        draft_probs=q,
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
         device=str(device),

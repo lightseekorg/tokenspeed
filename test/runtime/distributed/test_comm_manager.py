@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """
 Multi-GPU test for CommManager.
 
@@ -17,7 +37,7 @@ trip over the shard's row table, the final gather off, the logits processor's
 gather / reduce-scatter of a shard's ids.
 """
 
-import socket
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from typing import List
 
 import pytest
@@ -28,12 +48,6 @@ import torch.multiprocessing as mp
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
-
-
-def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
 
 
 def build_scattered(dp_tokens: List[int], tp_size: int) -> List[int]:
@@ -74,17 +88,21 @@ def make_batch(mapping, dp_tokens: List[int]) -> ForwardContext:
 
 
 def worker_fn(
-    rank, world_size, port, attn_tp, dense_tp, dp_tokens, hidden_size, error_dict
+    rank, world_size, rendezvous, attn_tp, dense_tp, dp_tokens, hidden_size, error_dict
 ):
     try:
-        _worker_main(rank, world_size, port, attn_tp, dense_tp, dp_tokens, hidden_size)
+        _worker_main(
+            rank, world_size, rendezvous, attn_tp, dense_tp, dp_tokens, hidden_size
+        )
     except Exception as e:
         import traceback
 
         error_dict[rank] = traceback.format_exc()
 
 
-def _worker_main(rank, world_size, port, attn_tp, dense_tp, dp_tokens, hidden_size):
+def _worker_main(
+    rank, world_size, rendezvous, attn_tp, dense_tp, dp_tokens, hidden_size
+):
     import sys
 
     def dbg(msg):
@@ -108,7 +126,7 @@ def _worker_main(rank, world_size, port, attn_tp, dense_tp, dp_tokens, hidden_si
     # --- Initialize distributed via ProcessGroupManager ---
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
 
@@ -214,12 +232,20 @@ def _run(world_size, attn_tp, dense_tp, dp_tokens, hidden_size=256):
         len(dp_tokens) == attn_dp
     ), f"dp_tokens length {len(dp_tokens)} != attn_dp {attn_dp}"
 
-    port = get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
 
     mp.spawn(
         worker_fn,
-        args=(world_size, port, attn_tp, dense_tp, dp_tokens, hidden_size, error_dict),
+        args=(
+            world_size,
+            rendezvous,
+            attn_tp,
+            dense_tp,
+            dp_tokens,
+            hidden_size,
+            error_dict,
+        ),
         nprocs=world_size,
         join=True,
     )
@@ -315,16 +341,16 @@ def _qcp_ctx(plan: QueryShardPlan) -> ForwardContext:
     )
 
 
-def _qcp_worker(rank, port, error_dict):
+def _qcp_worker(rank, rendezvous, error_dict):
     try:
-        _qcp_main(rank, port)
+        _qcp_main(rank, rendezvous)
     except Exception:
         import traceback
 
         error_dict[rank] = traceback.format_exc()
 
 
-def _qcp_main(rank: int, port: int) -> None:
+def _qcp_main(rank: int, rendezvous: str) -> None:
     from tokenspeed.runtime.distributed.comm_manager import CommManager
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.distributed.process_group_manager import (
@@ -342,7 +368,7 @@ def _qcp_main(rank: int, port: int) -> None:
         moe_ep_size=QCP_WORLD,
     )
     pg_manager.init_distributed(
-        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+        mapping, distributed_init_method=rendezvous, backend="gloo"
     )
     for group in (
         mapping.attn.tp_group,
@@ -551,9 +577,9 @@ def _qcp_main(rank: int, port: int) -> None:
 
 
 def test_query_sharded_layout_over_gloo():
-    port = get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
-    mp.spawn(_qcp_worker, args=(port, error_dict), nprocs=QCP_WORLD, join=True)
+    mp.spawn(_qcp_worker, args=(rendezvous, error_dict), nprocs=QCP_WORLD, join=True)
     if error_dict:
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
