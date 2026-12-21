@@ -657,6 +657,7 @@ def test_pixtral_cudagraph_adapter_shares_real_image_metadata() -> None:
         assert torch.equal(graph[key], eager[key])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_pixtral_no_jit_recompile_across_shapes() -> None:
     from tokenspeed_kernel.compile_monitor import (
         compile_stats,
