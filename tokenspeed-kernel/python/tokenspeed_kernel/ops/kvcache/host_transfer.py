@@ -1947,22 +1947,14 @@ def _range_columns_from_tuples(
         host_list.append(host_off)
         size_list.append(num_bytes)
 
-    overflows_u64 = max_host_end >= (1 << 64) or any(
-        end >= (1 << 64) for end in max_dev_end_map.values()
-    )
-    if overflows_u64:
-        # Upper-bound checks in _validate_ranges use exact Python ints and will
-        # reject these out-of-range offsets before any copy runs.
-        n = len(size_list)
-        buf_ids = np.array(buf_list, dtype=np.int64)
-        dev_offsets = np.zeros(n, dtype=np.uint64)
-        host_offsets = np.zeros(n, dtype=np.uint64)
-        sizes = np.zeros(n, dtype=np.uint64)
-    else:
-        buf_ids = np.array(buf_list, dtype=np.int64)
-        dev_offsets = np.array(dev_list, dtype=np.uint64)
-        host_offsets = np.array(host_list, dtype=np.uint64)
-        sizes = np.array(size_list, dtype=np.uint64)
+    if any(end >= (1 << 64) for end in max_dev_end_map.values()):
+        raise IndexError("cache transfer range lies outside its device buffer")
+    if max_host_end >= (1 << 64):
+        raise IndexError("cache transfer range lies outside Host buffer")
+    buf_ids = np.array(buf_list, dtype=np.int64)
+    dev_offsets = np.array(dev_list, dtype=np.uint64)
+    host_offsets = np.array(host_list, dtype=np.uint64)
+    sizes = np.array(size_list, dtype=np.uint64)
     return _BlockRangeColumns(
         buf_ids=buf_ids,
         dev_offsets=dev_offsets,

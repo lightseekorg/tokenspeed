@@ -2036,6 +2036,10 @@ def test_coalesce_range_columns_merges_only_contiguous_same_buffer_runs():
         module._range_columns_from_tuples(((0, -1, 0, 16),))
     with pytest.raises(ValueError, match="non-negative and non-empty"):
         module._range_columns_from_tuples(((0, 0, 0, 0),))
+    with pytest.raises(IndexError, match="outside its device buffer"):
+        module._range_columns_from_tuples(((0, (1 << 64) - 8, 0, 16),))
+    with pytest.raises(IndexError, match="outside Host buffer"):
+        module._range_columns_from_tuples(((0, 0, (1 << 64) - 8, 16),))
 
 
 def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch):
