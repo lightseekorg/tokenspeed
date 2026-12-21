@@ -971,6 +971,49 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
 
 
 @needs_host_chain
+@pytest.mark.parametrize("graphs", [False, True])
+@pytest.mark.parametrize("w0_from", [1, 3, MAX_BS])
+@torch.inference_mode()
+def test_w0_rounds_start_at_the_tables_first_w0_row(tmp_path, w0_from, graphs) -> None:
+    """W=0 rounds start at the verify width table's first W=0 row, whatever
+    batch size it names (the drafter adds no floor of its own), on round
+    graphs and eager rounds alike: from it a batch verifies one row per
+    request (a one-row decode graph's width), below it no batch does; a
+    round below it drafts, a round at it is W=0 and verifies each request's
+    root alone, and so is the round after that one-row verify."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    table = f'{{"step": 1024, "caps": {{"{w0_from}": [0]}}}}'
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(table):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    assert drafter._w0_from == parse_w_table(table).w0_from == w0_from
+    for bs in range(1, MAX_BS + 1):
+        assert (bs in drafter.decode_graph_query_capacities(bs)) == (bs >= w0_from)
+    if graphs:
+        rounds.capture((MAX_BS,))
+    batches = [bs for bs in (w0_from - 1, w0_from, MAX_BS) if bs > 0]
+    for i, bs in enumerate(batches):
+        w0 = bs >= w0_from
+        slots = random.Random(200 + i).sample(range(POOL), bs)
+        rounds.draft(bs, random.Random(i), slots)
+        rounds.finish_round(bs)
+        drafter.complete_round()
+        assert drafter._skip_inputs == w0
+        rows = rounds.verify_rows(bs)
+        assert drafter._kv_only_round == w0
+        tree = rounds.verify_tree(slots)
+        if w0:
+            assert rows == bs
+            roots = drafter._pool["tokens"][:bs, 0].to(torch.int32)
+            assert torch.equal(tree[:, :NODES], roots[:, None].expand(-1, NODES))
+            assert (tree[:, NODES:] == -1).all()
+        else:
+            assert rows > bs and max(_depths(tree[0, NODES:])) > 0
+
+
+@needs_host_chain
 @torch.inference_mode()
 def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
     tmp_path,
@@ -2390,38 +2433,40 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(
 
 @needs_host_chain
 @torch.inference_mode()
-def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path) -> None:
+@pytest.mark.parametrize("bs", [1, 4])
+def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path, bs) -> None:
     """A decode no decode graph serves (none here: no one-row graph is
-    captured) after a W=0 round (``{"1": [0]}``) forwards each request's
-    root alone, eagerly: one row, the full window's first on the same inputs,
-    bit for bit, and the rows past it zero. Its draft step drafts K/V only, so
-    the next round is W=0 too."""
+    captured) after a W=0 round (the table's W=0 row at the batch's size,
+    ``{"<bs>": [0]}``) forwards each request's root alone, eagerly: one row
+    per request, the full window's first on the same inputs, bit for bit, and
+    the rows past it zero. Its draft step drafts K/V only, so the next round
+    is W=0 too."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
     with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
-        '{"step": 1024, "caps": {"1": [0]}}'
+        f'{{"step": 1024, "caps": {{"{bs}": [0]}}}}'
     ):
         rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
-    assert drafter._w0_from == 1
-    target = _Target(rounds)
+    assert drafter._w0_from == bs
+    target = _Target(rounds, bs)
     runner = _runner(rounds, target)
     # No decode graph serves the batch.
     runner.max_capture_bs = 0
     rng = random.Random(7)
     empty = torch.zeros(0, dtype=torch.int32)
     for _ in range(3):
-        rounds.draft(1, rng)
-        rounds.finish_round(1)
+        rounds.draft(bs, rng)
+        rounds.finish_round(bs)
         assert drafter._skip_inputs
-        rounds.buffers.input_ids_buf[:NODES] = torch.tensor(
-            [rng.randrange(VOCAB) for _ in range(NODES)], dtype=torch.int32
+        rounds.buffers.input_ids_buf[: bs * NODES] = torch.tensor(
+            [rng.randrange(VOCAB) for _ in range(bs * NODES)], dtype=torch.int32
         )
         target.forwarded.clear()
         tokens = runner(
-            1,
-            rounds.decode_ctx(1),
+            bs,
+            rounds.decode_ctx(bs),
             None,
             extend_with_prefix=False,
             extend_prefix_lens=empty,
@@ -2434,15 +2479,20 @@ def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path) -> None:
             settle=drafter.complete_round,
             block_tables={},
         )[0].clone()
-        assert target.forwarded == {1: 1}
+        assert target.forwarded == {bs: bs}
         assert drafter._kv_only_round and drafter._graph_query_tokens is None
-        logits, hidden = target.logits.clone(), target.hidden.clone()
-        full_tokens = target(bs=1, ctx=rounds.decode_ctx(1), sampling_info=None)[0]
-        assert target.forwarded[None] == NODES
-        assert torch.equal(logits[:1], target.logits[:1])
-        assert torch.equal(hidden[:1], target.hidden[:1])
-        assert torch.equal(tokens[:1], full_tokens[:1])
-        assert not logits[1:].any() and not hidden[1:].any()
+        logits = target.logits.clone().view(bs, NODES, -1)
+        hidden = target.hidden.clone().view(bs, NODES, -1)
+        full_tokens = target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+        assert target.forwarded[None] == bs * NODES
+        full_logits = target.logits.view(bs, NODES, -1)
+        full_hidden = target.hidden.view(bs, NODES, -1)
+        assert torch.equal(logits[:, :1], full_logits[:, :1])
+        assert torch.equal(hidden[:, :1], full_hidden[:, :1])
+        assert torch.equal(
+            tokens.view(bs, NODES)[:, :1], full_tokens.view(bs, NODES)[:, :1]
+        )
+        assert not logits[:, 1:].any() and not hidden[:, 1:].any()
 
 
 @needs_host_chain

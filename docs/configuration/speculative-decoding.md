@@ -237,8 +237,10 @@ run directory that serving reads (`--speculative-data-path RUN`):
 
    For W=0, also log W=0 rounds' time: the same runs with every round W=0
    (`TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}'`),
-   at the concurrencies where W=0 may win (`acc_w0_c128.log`, ...). Without
-   these logs no entry is W=0.
+   at the same concurrencies (`acc_w0_c128.log`, ...) and capture size: a
+   batch within `--max-cudagraph-capture-size` times its one-row decode
+   graph, a batch past it its eager one-row decode, as serving runs them.
+   Without these logs no entry is W=0.
 
 3. Build the table into `RUN/w_table_h16.json` (`h<W>` is the verify window,
    `--speculative-num-draft-tokens`). It scores each width by the
@@ -247,7 +249,8 @@ run directory that serving reads (`--speculative-data-path RUN`):
    measure_run's costs only add the verify cost differences between widths
    and contexts (W=0 accepts the root alone in its logged round time). Each
    context bucket is W=0 from the smallest batch size from which W=0 wins
-   it in every row whose cost data times a root verify. Batch sizes the cost
+   it in every row whose cost data times a root verify, graphed or eager;
+   no other batch size bounds it. Batch sizes the cost
    data records as verifying the full window cap nothing and are never W=0
    (in cost data from before the record: those past 80, which its engine ran
    eagerly):

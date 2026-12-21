@@ -238,6 +238,14 @@ DP-sampled logits, and a batch holding a request no tracked round drafted for
 verify the full window. It describes this in
 `drafter/eagle_harness/__init__.py`.
 
+Its verify width table can also make a round W=0: where the table's entry
+for the batch size and the batch's mean prompt length is 0 (calibration sets
+the entries per model; no batch size bounds them), the round drafts no depth
+and its settle writes a root-only tree. The next forward verifies each
+request's root alone, one row per request, on a one-row decode graph or
+eagerly when no decode graph serves the batch, and its draft step writes the
+draft's K/V only, so the next drafting round resumes from the verified state.
+
 ### The drafter scores, the tree selects
 
 `Eagle._score_candidates` is the one place a drafter decides how to score

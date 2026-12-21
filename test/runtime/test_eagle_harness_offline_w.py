@@ -300,7 +300,46 @@ def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
     assert build_w_table(data, accept, **kw)[0].w0_from == 0
 
 
-def test_build_leaves_eager_rows_out_of_w0() -> None:
+def _w0_logs(bs: int, w0_ms: float) -> dict:
+    """A batch's logs: width 8 at 30 ms accepting 3.0 (8: 3.0, 16: 3.1), and
+    W=0 rounds at ``w0_ms`` (logged at width 1, no curve)."""
+    al = {1: 1.0, 8: 3.0, 16: 3.1}
+    return {
+        8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al},
+        1: {"rounds": 100, "ms": w0_ms, "requests": 0, "al": {}},
+    }
+
+
+def test_build_prices_w0_at_every_batch_size_graphed_or_eager() -> None:
+    # Rows 1 and 16 run on decode graphs, 96 and 256 past the default capture
+    # size of 80, eagerly at the graphs' widths (their cost data's record is
+    # not the full window): every row with a logged W=0 time is priced the
+    # same way, and only the table's wins bound W=0, at any batch size.
+    # Width 8 scores 3.0 per 30 ms (one cost interval: both buckets read
+    # it), so W=0 wins below 10 ms.
+    costs = [{1: 5.0, 8: 10.0, 16: 12.0}]
+    data = {bs: _cost(costs) for bs in (1, 16, 96, 256)}
+    kw = {"verify_num": 16, "max_context": 1024, "full_window": ()}
+    accept = {bs: _w0_logs(bs, 9.0) for bs in data}
+    table, _ = build_w_table(data, accept, **kw)
+    assert table.rows == tuple((bs, (0, 0)) for bs in data)
+    assert table.w0_from == 1
+    # W=0 loses at 16 (12 ms): the eager rows above it alone are W=0, each
+    # at its own logged (eager) time.
+    accept[16] = _w0_logs(16, 12.0)
+    accept[256] = _w0_logs(256, 9.5)
+    table, report = build_w_table(data, accept, **kw)
+    assert table.rows == ((1, (8, 8)), (16, (8, 8)), (96, (0, 0)), (256, (0, 0)))
+    assert report[16][0][0] == (1.0, 12.0, round(1000 * 16 / 12.0, 1))
+    assert report[256][0][0] == (1.0, 9.5, round(1000 * 256 / 9.5, 1))
+    assert table.w0_from == 96 and not table.w0(95, 0)
+    # An eager W=0 round dearer than drafting at 256 (10.5 ms) leaves the
+    # bucket W=0 from no batch size: no entry is W=0.
+    accept[256] = _w0_logs(256, 10.5)
+    assert build_w_table(data, accept, **kw)[0].w0_from == 0
+
+
+def test_build_leaves_full_window_rows_out_of_w0() -> None:
     costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
     data = {bs: _cost(costs) for bs in (64, 128, 256)}
     al = {1: 1.0, 8: 3.0, 16: 3.1}
@@ -309,9 +348,10 @@ def test_build_leaves_eager_rows_out_of_w0() -> None:
         for bs in data
     }
     # bs64 and bs128 win W=0 everywhere (8.5, 8 ms); bs256 logged no W=0
-    # round, so as a graphed row it loses W=0 and no row is W=0. Run eagerly
-    # (full_window: past the server's CUDA graph sizes), no round of it is
-    # W=0 and the row keeps the full window.
+    # round, so as a narrow-verify row it loses W=0 and no row is W=0.
+    # Measured at the full window (full_window: say under --enforce-eager),
+    # its cost data times no root verify: the row keeps the full window and
+    # leaves the rows below it their W=0 entries.
     for bs, ms in ((64, 8.5), (128, 8.0)):
         accept[bs][1] = {"rounds": 100, "ms": ms, "requests": 0, "al": {}}
     kw = {"verify_num": 16, "max_context": 4096}
@@ -443,6 +483,31 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
     written = build()
     assert written["caps"] == {"1": [16]}
     assert written["meta"]["full_window_batch_sizes"] == [16]
+
+
+def test_build_cli_prices_w0_past_the_capture_size(tmp_path, monkeypatch) -> None:
+    # Cost data whose engine verified 128 requests eagerly at the graphs'
+    # widths (past the default capture size of 80; its record says so):
+    # the build prices its logged W=0 rounds as a graphed row's.
+    data = {bs: _cost([{1: 5.0, 8: 10.0, 16: 12.0}]) for bs in (16, 128)}
+    monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
+    for bs in data:
+        write_full_window(str(tmp_path / "run" / "cost" / f"bs_{bs}"), False)
+    logs = []
+    for bs, w0_ms in ((16, 12.0), (128, 9.0)):
+        logged = _w0_logs(bs, w0_ms)
+        log = tmp_path / f"acc_c{bs}.log"
+        log.write_text(
+            "x EAGLE-Harness accept curves: "
+            + _curves(bs, 8, 100, 30.0, logged[8]["al"])
+            + f" | bs{bs} w1 100r {w0_ms:.2f}ms\n"
+        )
+        logs.append(str(log))
+    run = tmp_path / "run"
+    offline_w.main(["build", "--run-dir", str(run), "--accept-log", *logs])
+    written = json.loads((run / run_dir_w_table(16)).read_text())
+    assert written["caps"] == {"16": [8], "128": [0]}
+    assert written["meta"]["full_window_batch_sizes"] == []
 
 
 def test_the_builder_loads_no_device_kernels() -> None:

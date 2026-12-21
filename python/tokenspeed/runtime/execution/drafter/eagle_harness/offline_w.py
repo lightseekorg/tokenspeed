@@ -40,22 +40,27 @@ round time: ``AL(W) / t(W, L)``, where
 ``W = 0`` is a width too: the round drafts nothing and verifies each
 request's root alone, so ``AL(0) = 1``, and ``t(0, L)`` is a W=0 round's
 host time (logged at width 1 by a calibration with every round W=0) plus the
-root verify's cost difference to ``L``. A context bucket is W=0 (entry 0)
-from the smallest batch size from which W=0 wins that bucket at every
-logged batch size whose cost data times a root verify (a full-window batch,
-below, keeps its widths). At large
-batches W=0 wins short contexts only: the root verify's attention grows
-with the context, while acceptance does not.
+root verify's cost difference to ``L`` (the cost data's width 1, timed on
+the batch's narrowest verify). Every logged batch size is priced so,
+whether the server runs it on a decode graph (a one-row graph for W=0) or
+eagerly past its capture sizes: the logged times are the served ones. A
+context bucket is W=0 (entry 0) from the smallest batch size from which
+W=0 wins that bucket at every logged batch size whose cost data times a
+root verify (a full-window batch, below, keeps its widths); no other batch
+size bounds it. At large batches W=0 wins short contexts only: the root
+verify's attention grows with the context, while acceptance does not.
 
 Calibrate, then build::
 
     # 1. cost data (measure_run), e.g. into RUN
     # 2. serve on RUN logging the curves (ACCEPT_STATS turns the table off),
-    #    at the batch sizes of interest (a benchmark at a few concurrencies):
+    #    at the batch sizes of interest (a benchmark at a few concurrencies),
+    #    with the capture size the table will serve at:
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \\
         tokenspeed serve ... \\
         --speculative-data-path RUN > acc_c64.log
-    #    and the W=0 round time, every round W=0 (a table of one W=0 row):
+    #    and the W=0 round time at the same concurrencies, every round W=0
+    #    (a table of one W=0 row; graphed or eager, as served):
     TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}' \\
         TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 \\
         TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 tokenspeed serve ... \\

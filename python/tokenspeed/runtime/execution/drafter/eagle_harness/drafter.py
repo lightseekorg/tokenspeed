@@ -210,12 +210,13 @@ class EagleHarness(Eagle4):
     ``finish_round`` launches depth 1, the host each next depth once its
     decision lands, and the finalize in ``complete_round``.
 
-    W=0 rounds (the verify width table's W=0 rows; host-launched rounds
-    only) draft no depth: ``complete_round`` writes a root-only tree, which the
-    next forward verifies on a one-row decode graph or eagerly, one row per
-    request. ``draft`` still runs in that forward, writing K/V only, so the
-    draft cache and the verified state follow every accepted token and the
-    next drafting round resumes from them.
+    W=0 rounds (the verify width table's W=0 entries, whatever the batch
+    size; host-launched rounds only) draft no depth: ``complete_round`` writes
+    a root-only tree, which the next forward verifies one row per request, on
+    a one-row decode graph within the captured batch sizes and eagerly past
+    them. ``draft`` still runs in that forward, writing K/V only, so the draft
+    cache and the verified state follow every accepted token and the next
+    drafting round resumes from them.
     """
 
     def __init__(self, *args, harness: EagleHarnessConfig, **kwargs) -> None:
@@ -610,16 +611,16 @@ class EagleHarness(Eagle4):
     def _make_w0_from(self) -> tuple[int, WTable | None]:
         """The live batch size from which rounds may be W=0 (0: none), and
         the table its rounds read (None: none): the verify width table's
-        first row with a W=0 entry, where the host launches each round's
-        depths and picks its verify graph (a device policy with narrower
-        verify graphs, not in exec mode 2), greedy or sampled trees alike
-        (``_write_root_tree``).
+        first row with a W=0 entry, with no other floor, wherever the host
+        launches each round's depths and verifies at the table's widths (a
+        device policy whose rounds ``_verify_full_only`` does not name, not
+        in exec mode 2), greedy or sampled trees alike (``_write_root_tree``).
         A round is W=0 where its batch's entry for the batch's mean prompt
-        length is (``_skip_round``). Its one-row verifies (graphs from that
-        padded batch, or eager decodes from that batch) draft K/V only, so a
-        round from it reads no draft output and the next round is W=0 too; a
-        round that drafts verifies at a wider width
-        (``prepare_decode_graph_token_layout``)."""
+        length is (``_skip_round``), on decode graphs and eager decodes
+        alike. Its one-row verifies (graphs from that padded batch, or eager
+        decodes from that batch) draft K/V only, so a round from it reads no
+        draft output and the next round is W=0 too; a round that drafts
+        verifies at a wider width (``prepare_decode_graph_token_layout``)."""
         caps = self._verify_caps
         table = caps.w_table if caps is not None else None
         w0_from = table.w0_from if table is not None else 0
@@ -638,8 +639,10 @@ class EagleHarness(Eagle4):
             or self.measurement is not None
         ):
             logger.warning(
-                "EAGLE-Harness W=0 rounds need host-launched rounds on narrower "
-                "verify graphs; running without them"
+                "EAGLE-Harness W=0 rounds need host-launched device-policy rounds "
+                "that verify at the table's widths (not chains, device-chained "
+                "rounds, exec mode 2, --enforce-eager, attention DP or sharded "
+                "decode logits); running without them"
             )
             return 0, None
         if not self.tree_spec.root_verify_supported:
