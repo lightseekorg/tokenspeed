@@ -585,9 +585,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--gpu-memory-utilization",
         type=float,
-        default=0.85,
+        default=0.80,
         help="the engine's share of each GPU; the rest leaves room for the "
-        "attention microbenchmark on rank 0's GPU",
+        "attention microbenchmark on rank 0's GPU (a tree rejection "
+        "sampling engine holds more than a greedy one)",
     )
     parser.add_argument(
         "--max-cudagraph-capture-size",

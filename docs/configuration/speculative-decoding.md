@@ -165,7 +165,11 @@ run on the draft-tree path and share its requirements, with these limits:
   rejection sampling. Mode 2 measures execution costs; under `triton` or
   `flashinfer` its rounds sample and verify as serving's do (`measure_run`
   runs `--sampling-backend triton` by default, within the same row limit;
-  `greedy` times argmax rounds).
+  `greedy` times argmax rounds). Its engine takes
+  `--gpu-memory-utilization` 0.80 of the GPU by default: `triton`'s engine
+  holds more than `greedy`'s, and at 0.85 a 27B target's 256-request
+  attention microbenchmark (8k context) runs out of memory on MI355X; lower
+  it if the microbenchmark does at a longer `--context-stop`.
 
 ### Verify width table (Verify CAP matrix)
 
