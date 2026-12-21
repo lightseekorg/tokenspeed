@@ -93,7 +93,8 @@ class WTable:
     An entry of 0 is W=0: rounds of that batch size and context draft
     nothing and verify each request's root alone (:meth:`w0`; ``[0]``: at
     every context). The host decides W=0 before the round, from its batch's
-    mean prompt length (the drafter). Where a round drafts at a W=0 entry
+    mean context length estimated from the block tables' pages (the
+    drafter). Where a round drafts at a W=0 entry
     (device-chained rounds, full-window-only verifies, or a batch the host
     put in a drafting round), it reads the nearest lower row's entry there
     (no cap below the first).
@@ -168,6 +169,15 @@ class WTable:
             if min(widths) == 0:
                 return bs
         return 0
+
+    def w0_between(self, low: int, high: int) -> bool:
+        """Whether a batch of ``low`` to ``high`` requests may read a row with
+        a W=0 entry: each row serves its batch size up to the next row's."""
+        ends = [bs - 1 for bs, _ in self.rows[1:]] + [high]
+        return any(
+            min(widths) == 0 and bs <= high and end >= low
+            for (bs, widths), end in zip(self.rows, ends)
+        )
 
     def widths(self, bs: int) -> tuple[int, ...] | None:
         """The row ``bs`` requests read, per context bucket (None: no cap)."""

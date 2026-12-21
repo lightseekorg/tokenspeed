@@ -147,6 +147,16 @@ def test_w_table_w0_entries_per_batch_size_and_context() -> None:
     assert caps[3] == [16, 16] and caps[4] == caps[100] == [16, 8]
 
 
+def test_w_table_w0_rows_a_batch_range_reads() -> None:
+    # Row 2 serves 2 and 3, row 4 serves 4 to 15, row 16 every batch above.
+    table = parse_w_table('{"step": 1024, "caps": {"2": [0], "4": [8], "16": [8, 0]}}')
+    assert not table.w0_between(1, 1)
+    assert table.w0_between(1, 2) and table.w0_between(3, 4)
+    assert not table.w0_between(4, 15)
+    assert table.w0_between(15, 16) and table.w0_between(500, 1000)
+    assert not parse_w_table(_TABLE).w0_between(1, 1000)
+
+
 def test_measured_target_runs_its_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
     assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 256)] == [16, 16, 16, 8, 8]

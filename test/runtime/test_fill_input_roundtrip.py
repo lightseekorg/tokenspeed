@@ -322,6 +322,35 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
 
 
+def test_mean_context_len_counts_the_pages_requests_hold(buffers):
+    """The host's estimate of a batch's mean context (EAGLE-Harness W=0
+    rounds read it): the pages each request holds in the context group, the
+    forward's tokens included, times the tokens per page."""
+    ib, runtime = buffers
+    assert ib.mean_context_len == 0
+    ib = InputBuffers(
+        max_bs=MAX_BS,
+        max_num_tokens=MAX_TOKENS,
+        state_write_padding_pool_index=PAD_POOL,
+        device=ib.device,
+        reads_state_checkpoints=False,
+        context_group=("full_attention", 4),
+    )
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    _submit(scheduler, "a", list(range(10)))
+    _submit(scheduler, "b", list(range(100, 108)))
+    op = scheduler.next_execution_plan().forward[0]
+    assert op.num_extends() == 2
+    _fill(ib, runtime, op)
+    # 10 tokens hold 3 pages, 8 tokens 2.
+    assert ib.mean_context_len == (3 + 2) * 4 // 2
+    op = scheduler.next_execution_plan().forward[0]
+    assert op.num_extends() == 0
+    _fill(ib, runtime, op)
+    # Their decodes: 11 tokens, 3 pages; 9 tokens, 3 pages.
+    assert ib.mean_context_len == (3 + 3) * 4 // 2
+
+
 def test_tokens_and_extend_facts_land_intact(buffers):
     ib, runtime = buffers
     scheduler = _scheduler(token_budget=32, mixed=False)

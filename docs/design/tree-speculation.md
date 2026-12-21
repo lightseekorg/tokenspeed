@@ -239,7 +239,8 @@ verify the full window. It describes this in
 `drafter/eagle_harness/__init__.py`.
 
 Its verify width table can also make a round W=0: where the table's entry
-for the batch size and the batch's mean prompt length is 0 (calibration sets
+for the batch size and the batch's mean context length (estimated on the
+host from the block tables' pages) is 0 (calibration sets
 the entries per model; no batch size bounds them), the round drafts no depth
 and its settle writes a root-only tree. The next forward verifies each
 request's root alone, one row per request, on a one-row decode graph or

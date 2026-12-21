@@ -184,6 +184,9 @@ if TYPE_CHECKING:
 
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
+        CacheRuntimeContract,
+    )
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
@@ -205,6 +208,36 @@ def _extra_eager_extend_warmup_tokens(
 def _last_packed_token_rows(input_lengths: torch.Tensor) -> torch.Tensor:
     """Locate each request's last row within the scheduler's int32 token budget."""
     return torch.cumsum(input_lengths, dim=0, dtype=torch.int32).sub_(1)
+
+
+def target_forward_positions(
+    input_buffers: InputBuffers,
+    override: torch.Tensor | None,
+    rows: slice | torch.Tensor,
+    *,
+    mrope: bool,
+) -> torch.Tensor:
+    """The positions a target forward's ``rows`` read: the override (an
+    eager forward's), which spans the whole packed span as the buffers do (an
+    eager narrower verify forwards its leading rows:
+    ``EagleHarness.target_forward_context``), else the M-RoPE (``mrope``) or
+    the plain positions buffer."""
+    if override is not None:
+        return override[..., rows]
+    if mrope:
+        return input_buffers.mrope_positions_buf[:, rows]
+    return input_buffers.positions_buf[rows]
+
+
+def _context_group(contract: CacheRuntimeContract) -> tuple[str, int] | None:
+    """The cache group whose block table spans estimate a batch's context
+    (``InputBuffers.context_group``): the first with a token span (its pages
+    are absolute, even a sliding window's), and its tokens per page. None:
+    state groups alone, whose cost does not grow with the context."""
+    for spec in contract.group_specs:
+        if spec.attn_kind != "state":
+            return spec.group_id, spec.page_size
+    return None
 
 
 def _sampling_info_for_requests(
@@ -763,6 +796,7 @@ class ModelExecutor:
                 state_write_padding_pool_index=config.max_req_pool_size,
                 device=self.device,
                 reads_state_checkpoints=config.state_checkpoint_in_forward,
+                context_group=_context_group(self._cache_runtime_contract),
             )
             # Group-keyed zeroing requests carry scheduler (virtual) block IDs; this
             # rank's position in the KVP group selects the pages it owns.
@@ -1168,6 +1202,7 @@ class ModelExecutor:
                 attn_backend=self.attn_backend, kv_pool=token_to_kv_pool
             )
         self._cache_runtime_contract = token_to_kv_pool.arena.runtime_contract
+        self.input_buffers.context_group = _context_group(self._cache_runtime_contract)
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         if self.drafter is not None:
             self.drafter.set_cache_pool(draft_token_to_kv_pool)
@@ -1932,16 +1967,12 @@ class ModelExecutor:
             if ctx.query_shard is None
             else ctx.query_shard.local_row_ids
         )
-        positions = self._active_positions_override
-        if positions is None:
-            if self.config.model_is_mrope:
-                positions = self.input_buffers.mrope_positions_buf[:, rows]
-            else:
-                positions = self.input_buffers.positions_buf[rows]
-        else:
-            # The override spans the whole span too (an eager narrower verify
-            # forwards its leading rows: EagleHarness.target_forward_context).
-            positions = positions[..., rows]
+        positions = target_forward_positions(
+            self.input_buffers,
+            self._active_positions_override,
+            rows,
+            mrope=self.config.model_is_mrope,
+        )
         input_ids = self.input_buffers.input_ids_buf[rows]
         model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)
         # PP mid-pipeline: receive the upstream boundary state and thread it

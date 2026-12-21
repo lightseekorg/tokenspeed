@@ -104,10 +104,12 @@ class AcceptStats:
         self._verify_width: int | None = None
         self._last: tuple[float, int, int | None] | None = None
 
-    def open_round(self, bs: int, extends: bool) -> None:
+    def open_round(self, bs: int, extends: bool, skip: bool) -> None:
         """At a round's start (the tree it drafts is verified by the next
         forward); books the last round's host time at its verify width and
-        clears the pending width."""
+        clears the pending width. A W=0 round (``skip``) drafts no tree: the
+        next verify forwards its roots alone, at whatever width, so it books
+        its time but no curve."""
         now = time.perf_counter()
         last, self._last = self._last, (now, bs, None if extends else bs)
         if last is not None and last[2] == bs and not extends:
@@ -119,7 +121,7 @@ class AcceptStats:
                 t[1] += now - last[0]
         # Consumed: a verify that sets no width books nothing, not a stale one.
         self._verify_width = None
-        self._tree_bs = None if extends else bs
+        self._tree_bs = None if extends or skip else bs
 
     def verify_width(self, width: int) -> None:
         """The width the pending tree is verified at."""
@@ -134,16 +136,10 @@ class AcceptStats:
         tree's ranked scores, ``flat`` its flat flag. A flat round's scores
         rank the flattened batch, not each request's nodes: it is only
         counted, unless it has one request, whose flattened scores are its
-        own. A W=0 round (verify width 1, the root alone) has no curve, only
-        its time."""
+        own. A W=0 round's verify (the roots alone) has no tree to book
+        (:meth:`open_round`)."""
         width = self._verify_width
-        if (
-            num_extends > 0
-            or width is None
-            or self._tree_bs != bs
-            or bs <= 0
-            or width == 1
-        ):
+        if num_extends > 0 or width is None or self._tree_bs != bs or bs <= 0:
             return
         if not self.cost_batch_size[bs]:
             return

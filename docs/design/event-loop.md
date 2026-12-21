@@ -782,7 +782,8 @@ the narrowest decode graph that holds the round's trees, packed per request
 eagerly when no decode graph serves the batch
 (`BaseDrafter.eager_decode_layout`). A W=0 round (its verify width table's
 entry for the batch is 0, decided on the host before the round from the
-batch size and mean prompt length) launches no depth: its settle writes a
+batch size and mean context length, estimated from its block tables'
+pages) launches no depth: its settle writes a
 root-only tree, and the forward verifies one row per request, on a graph or
 eagerly alike.
 Draft graph overlap, on by default for eligible Eagle MTP decode graphs

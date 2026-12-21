@@ -110,6 +110,7 @@ from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     ModelExecutor,
     ModelExecutorConfig,
+    target_forward_positions,
 )
 from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
@@ -137,7 +138,10 @@ from tokenspeed.runtime.models.llama_eagle4 import (  # noqa: E402
     Eagle4LogitsOutput,
 )
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
-    SpeculativeSamplingPools,
+    SamplingBackendConfig,
+)
+from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
+    TritonSamplingBackend,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
 from tokenspeed.runtime.utils.env import envs  # noqa: E402
@@ -281,6 +285,14 @@ class _DraftModelConfig:
     requires_request_token_history: bool
 
 
+@dataclass(frozen=True)
+class _TargetModelConfig:
+    """The target ModelConfig fields EagleHarnessConfig reads."""
+
+    hf_eos_token_id: int | None
+    hf_text_config: PretrainedConfig
+
+
 class _DraftRunner:
     """Stands in for the draft ModelRunner (no weights): each output row's
     2K candidates and their logits, of which its K best children, are a fixed
@@ -292,6 +304,8 @@ class _DraftRunner:
         self.forward_cycles = forward_cycles
         # Forwards run (eagerly: a replayed graph runs none).
         self.forwards = 0
+        # Of them, K/V-only draft steps (``ctx.draft_kv_only``).
+        self.kv_only_forwards = 0
         self.device = torch.device("cuda")
         self.mapping = Mapping(rank=0, world_size=1)
         self.model = _DraftModel(self.mapping)
@@ -306,9 +320,13 @@ class _DraftRunner:
         positions: torch.Tensor,
         captured_hidden_states: torch.Tensor,
         spec_step_idx: int,
-    ) -> Eagle4LogitsOutput:
+    ) -> Eagle4LogitsOutput | None:
         self.forwards += 1
         torch.cuda._sleep(self.forward_cycles)
+        if ctx.draft_kv_only:
+            # As the draft model: the K/V write alone, no output.
+            self.kv_only_forwards += 1
+            return None
         rows, hidden = input_ids.long(), captured_hidden_states
         if ctx.gather_ids is not None:
             rows, hidden = rows[ctx.gather_ids], hidden[ctx.gather_ids]
@@ -524,15 +542,21 @@ def _rounds(
     tree_spec.root_verify_supported = root_verify
     drafter.bind_tree(tree_spec)
     if harness.sampled_trees:
-        # The sampling backend's pools alone (a backend needs a model config).
-        pools = SpeculativeSamplingPools(
-            temperature=torch.ones(POOL + 1, device=drafter.device),
-            top_k=torch.ones(POOL + 1, dtype=torch.int32, device=drafter.device),
-            top_p=torch.ones(POOL + 1, device=drafter.device),
-            seed=torch.zeros(POOL + 1, dtype=torch.int64, device=drafter.device),
-        )
+        # The served config's backend (sampling_backend="triton").
         drafter.bind_sampling_backend(
-            SimpleNamespace(speculative_sampling_pools=lambda: pools)
+            TritonSamplingBackend(
+                SamplingBackendConfig(
+                    synthetic_acceptance_length=None,
+                    sampling_stream="batch",
+                    logprob_order="torch",
+                    max_bs=MAX_BS,
+                    max_draft_tokens_per_req=nodes,
+                    max_req_pool_size=POOL,
+                    vocab_size=VOCAB,
+                    device=drafter.device,
+                    enable_packed_verify=False,
+                )
+            )
         )
     if late is not None:
         drafter.policy = _TimedPolicy(
@@ -568,7 +592,7 @@ def _served_harness(root: str, shape: _Shape) -> EagleHarnessConfig:
         max_num_seqs=MAX_BS,
         sampling_backend="triton",
     )
-    model_config = SimpleNamespace(
+    model_config = _TargetModelConfig(
         hf_eos_token_id=None, hf_text_config=PretrainedConfig()
     )
     return EagleHarnessConfig.from_server_args(server_args, model_config)
@@ -888,14 +912,12 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
 @needs_host_chain
 @pytest.mark.parametrize("graphs", [False, True])
 @torch.inference_mode()
-def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
-    tmp_path, monkeypatch, graphs
-) -> None:
+def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(tmp_path, graphs) -> None:
     """With a verify width table W=0 from two requests (``{"2": [0]}``) a
     round of two or more requests is a W=0 round: it launches no depth and
-    leaves the policy alone (no ``next_round``, no decision), and each
-    request's next verify tree is its root alone, verified one row per
-    request without waiting for a ``verify_num``. That one-row verify drafts
+    leaves the policy alone (its rounds and decisions count the drafting
+    rounds alone), and each request's next verify tree is its root alone,
+    verified one row per request. That one-row verify drafts
     K/V only, so the round after it is W=0 too, whatever its batch (one
     request verifies its root at the narrowest width: below the W=0 row
     nothing verifies one row). The one-request rounds after them draft the
@@ -920,22 +942,12 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
     if graphs:
         rounds.capture((MAX_BS,))
         reference.capture((MAX_BS,))
-    policy_rounds = []
-    next_round = drafter.policy.next_round
-    monkeypatch.setattr(
-        drafter.policy,
-        "next_round",
-        lambda bs, *a: (policy_rounds.append(bs), next_round(bs, *a))[1],
-    )
-    waits = []
-    wait = drafter._wait_verify_num
-    monkeypatch.setattr(drafter, "_wait_verify_num", lambda: waits.append(1) or wait())
     runner = drafter.draft_model_runner
     batches = [1, 3, 1, 1, 2, 8, 1, 1, 5, 1, 1]
     for i, bs in enumerate(batches):
         # From two requests, or after a K/V-only verify (one row, from two).
         skip = bs >= 2 or (i > 0 and batches[i - 1] >= 2)
-        forwards = runner.forwards
+        forwards, kv_only = runner.forwards, runner.kv_only_forwards
         slots = random.Random(100 + i).sample(range(POOL), bs)
         rounds.draft(bs, random.Random(i), slots)
         rounds.finish_round(bs)
@@ -955,6 +967,8 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
                 # The first step alone (draft's), no depth.
                 assert runner.forwards == forwards + 1
             continue
+        # Its draft step drafted (the verify before it was not one row).
+        assert runner.kv_only_forwards == kv_only
         # A drafting round: as a drafter without W=0 drafts it.
         reference.draft(bs, random.Random(i), slots)
         reference.finish_round(bs)
@@ -964,8 +978,7 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
             w for w in (8, 16, NODES) if w >= int(drafter.policy.verify_num.item())
         )
         assert max(_depths(tree[0, NODES:])) > 0
-    assert policy_rounds == [1, 1, 1, 1]
-    assert len(waits) == 4
+    # The policy counted the drafting rounds alone.
     assert drafter.policy._rounds == reference.drafter.policy._rounds
     assert torch.equal(drafter.policy._hist, reference.drafter.policy._hist)
 
@@ -1011,6 +1024,32 @@ def test_w0_rounds_start_at_the_tables_first_w0_row(tmp_path, w0_from, graphs) -
             assert (tree[:, NODES:] == -1).all()
         else:
             assert rows > bs and max(_depths(tree[0, NODES:])) > 0
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_one_row_verifies_only_where_a_served_batch_reads_a_w0_row(
+    tmp_path,
+) -> None:
+    """A padded batch verifies one row per request only when a live batch it
+    serves (floor + 1 to it) reads a W=0 row: past the table's last W=0 row,
+    its graphs capture no one-row verify."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    table = '{"step": 1024, "caps": {"2": [0], "4": [8]}}'
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(table):
+        rounds = _rounds(
+            str(tmp_path),
+            late=True,
+            forward_cycles=0,
+            shape=replace(_TREE, graph_floors=((2, 0), (4, 2), (8, 4))),
+        )
+    drafter = rounds.drafter
+    assert drafter._w0_from == 2
+    # Graph 4 serves 3 requests (the W=0 row 2); graph 8 serves 5 to 8 (row 4).
+    for bs, one_row in ((2, True), (4, True), (8, False)):
+        assert (bs in drafter.decode_graph_query_capacities(bs)) == one_row
 
 
 @needs_host_chain
@@ -1115,9 +1154,7 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
 
 @needs_host_chain
 @torch.inference_mode()
-def test_a_one_row_verify_from_the_w0_batch_drafts_kv_only(
-    tmp_path, monkeypatch
-) -> None:
+def test_a_one_row_verify_from_the_w0_batch_drafts_kv_only(tmp_path) -> None:
     """A one-row verify (a graph's or an eager decode's) of a batch from the
     table's W=0 row runs the draft step's K/V write alone (no head output)
     and keeps the root as the next tree's; a wider verify (drafting resumes)
@@ -1131,18 +1168,13 @@ def test_a_one_row_verify_from_the_w0_batch_drafts_kv_only(
         rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
     assert drafter._w0_from == 2
-    calls = []
-    first_step = drafter._run_first_step
-    monkeypatch.setattr(
-        drafter,
-        "_run_first_step",
-        lambda *a, **k: (calls.append(k.get("kv_only", False)), first_step(*a, **k))[1],
-    )
+    runner = drafter.draft_model_runner
     for bs, kv_only in ((2, True), (1, False), (2, False)):
         drafter.set_decode_graph_query_extent(bs * (1 if kv_only else 8))
-        calls.clear()
+        forwards, kv_only_forwards = runner.forwards, runner.kv_only_forwards
         rounds.draft(bs, random.Random(bs))
-        assert calls == [kv_only]
+        assert runner.forwards == forwards + 1
+        assert runner.kv_only_forwards == kv_only_forwards + kv_only
         rounds.finish_round(bs)
         drafter.complete_round()
         drafter.prepare_decode_graph_token_layout(
@@ -1155,7 +1187,7 @@ def test_a_one_row_verify_from_the_w0_batch_drafts_kv_only(
 @needs_host_chain
 @pytest.mark.parametrize("graphs", [False, True])
 @torch.inference_mode()
-def test_w0_rounds_follow_the_batchs_context(tmp_path, monkeypatch, graphs) -> None:
+def test_w0_rounds_follow_the_batchs_context(tmp_path, graphs) -> None:
     """With a table W=0 from two requests below 1024 tokens of context alone
     (``{"1": [16], "2": [0, 8]}``) a round of two requests is W=0 when their
     mean prompt is short and drafts when it is long. A batch whose context
@@ -1176,19 +1208,13 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, monkeypatch, graphs) -> N
         rounds.capture((MAX_BS,))
     assert drafter._skip_round(2, 1023) and not drafter._skip_round(2, 1024)
     assert not drafter._skip_round(1, 0)
-    calls = []
-    first_step = drafter._run_first_step
-    monkeypatch.setattr(
-        drafter,
-        "_run_first_step",
-        lambda *a, **k: (calls.append(k.get("kv_only", False)), first_step(*a, **k))[1],
-    )
+    runner = drafter.draft_model_runner
     rng = random.Random(5)
     slots = rng.sample(range(POOL), 2)
     skip = False
     for i, ctx_len in enumerate((500, 500, 3000, 3000, 500, 500)):
         # The forward's batch is staged before its verify graph is picked.
-        buffers.mean_prompt_len = ctx_len
+        buffers.mean_context_len = ctx_len
         rows = 2 * NODES
         if i > 0:
             rows = rounds.verify_rows(2)
@@ -1203,10 +1229,10 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, monkeypatch, graphs) -> N
             else:
                 assert rows > 2 and not drafter._kv_only_round
         drafter.set_decode_graph_query_extent(rows)
-        calls.clear()
+        kv_only = runner.kv_only_forwards
         rounds.draft(2, rng, slots)
         # Only the one-row verify drafts K/V alone.
-        assert calls == [rows == 2]
+        assert runner.kv_only_forwards == kv_only + (rows == 2)
         rounds.finish_round(2)
         skip = ctx_len < 1024
         assert drafter._skip_inputs == skip
@@ -1217,7 +1243,7 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, monkeypatch, graphs) -> N
 @needs_host_chain
 @pytest.mark.parametrize("graphs", [False, True])
 @torch.inference_mode()
-def test_served_sampled_trees_take_w0_rounds(tmp_path, monkeypatch, graphs) -> None:
+def test_served_sampled_trees_take_w0_rounds(tmp_path, graphs) -> None:
     """A server's exec mode 0 config (``from_server_args``) samples its
     trees and takes the table's W=0 rounds as greedy trees do (``{"3": [0]}``:
     W=0 from three requests). A W=0 round of greedy and sampling requests
@@ -1241,13 +1267,7 @@ def test_served_sampled_trees_take_w0_rounds(tmp_path, monkeypatch, graphs) -> N
     assert drafter._w0_from == 3 and drafter.root_verify_decodes
     if graphs:
         rounds.capture((MAX_BS,))
-    calls = []
-    first_step = drafter._run_first_step
-    monkeypatch.setattr(
-        drafter,
-        "_run_first_step",
-        lambda *a, **k: (calls.append(k.get("kv_only", False)), first_step(*a, **k))[1],
-    )
+    runner = drafter.draft_model_runner
     rng = random.Random(17)
     slots = rng.sample(range(POOL), 3)
     # The first request greedy, the others sampling.
@@ -1264,9 +1284,9 @@ def test_served_sampled_trees_take_w0_rounds(tmp_path, monkeypatch, graphs) -> N
         (None: the first round), whose draft step drafts K/V only when
         ``kv_only``; returns their next verify trees."""
         drafter.set_decode_graph_query_extent(rows)
-        calls.clear()
+        kv_only_forwards = runner.kv_only_forwards
         rounds.draft(bs, rng, slots[:bs])
-        assert calls == [kv_only]
+        assert runner.kv_only_forwards == kv_only_forwards + kv_only
         rounds.finish_round(bs, params[:bs])
         drafter.complete_round()
         return rounds.verify_tree(slots[:bs])
@@ -1342,13 +1362,13 @@ def test_prefill_rounds_join_the_batchs_running_mean_context(tmp_path) -> None:
 
     def prefill(slot: int, ctx_len: int) -> None:
         rounds.draft(1, rng, [slot])
-        buffers.mean_prompt_len = ctx_len
+        buffers.mean_context_len = ctx_len
         drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
         drafter.finish_round(replace(rounds.decode_ctx(1), num_extends=1), None)
         drafter.complete_round()
 
     rounds.draft(2, rng, slots[:2])
-    buffers.mean_prompt_len = 1500
+    buffers.mean_context_len = 1500
     rounds.finish_round(2)
     drafter.complete_round()
     assert drafter._decode_ctx == 1500
@@ -1360,7 +1380,7 @@ def test_prefill_rounds_join_the_batchs_running_mean_context(tmp_path) -> None:
     assert drafter._decode_ctx == 799 and drafter._skip_inputs
     # A mixed round leaves its own batch's mean.
     rounds.draft(3, rng, slots[3:])
-    buffers.mean_prompt_len = 3000
+    buffers.mean_context_len = 3000
     drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * 3)
     drafter.finish_round(replace(rounds.decode_ctx(3), num_extends=1), None)
     drafter.complete_round()
@@ -1370,7 +1390,7 @@ def test_prefill_rounds_join_the_batchs_running_mean_context(tmp_path) -> None:
     assert drafter._decode_ctx == 2275 and not drafter._skip_inputs
     # A mixed round of four short requests: W=0.
     rounds.draft(4, rng, slots[2:])
-    buffers.mean_prompt_len = 500
+    buffers.mean_context_len = 500
     drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * 4)
     drafter.finish_round(replace(rounds.decode_ctx(4), num_extends=1), None)
     drafter.complete_round()
@@ -2558,21 +2578,12 @@ def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
             assert torch.equal(inputs.row_parent(bs, width), parent[:bs, :width])
             assert inputs.row_parent(bs, width).is_contiguous()
             # An eager forward's override: build_positions_override's view.
-            executor = object.__new__(ModelExecutor)
-            executor.config = SimpleNamespace(pp_size=1, model_is_mrope=True)
-            executor._active_positions_override = buffers.mrope_positions_buf[:, :full]
-            executor._active_multimodal_context = None
-            executor.input_buffers = buffers
-            executor.runtime_states = SimpleNamespace(has_request_token_history=False)
-            executor.prefill_graph = SimpleNamespace(select_buckets=lambda *_: None)
-            executor.model_runner = SimpleNamespace(
-                forward=lambda _ctx, model_ids, model_positions, **_: (
-                    model_ids,
-                    model_positions,
-                )
+            model_positions = target_forward_positions(
+                buffers,
+                buffers.mrope_positions_buf[:, :full],
+                slice(0, ctx.input_num_tokens),
+                mrope=True,
             )
-            model_ids, model_positions = executor._run_target_forward(ctx)
-            assert torch.equal(model_ids, leading(ids))
             assert torch.equal(model_positions, leading(positions.expand(3, -1) + 7))
         hidden = torch.randn((bs * width, HIDDEN), device="cuda")
         assert ctx.input_num_tokens == full

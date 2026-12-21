@@ -69,8 +69,12 @@ class InputBuffers:
         state_write_padding_pool_index: int,
         device: str = "cuda",
         reads_state_checkpoints: bool = False,
+        context_group: tuple[str, int] | None = None,
     ):
         self.device = device
+        # The cache group whose block table spans estimate a staged batch's
+        # context: (group id, tokens per page); None: no estimate.
+        self.context_group = context_group
         # Whether the scheduler may give extend rows in-forward State
         # checkpoints (--enable-state-checkpoint-in-forward), so the batch
         # carries extend_state_checkpoint_lens (a scheduler build without the
@@ -82,9 +86,9 @@ class InputBuffers:
         self.all_extends_mid_chunk = False
         # The last staged batch's request pool rows, on the host.
         self.req_pool_indices_host: tuple[int, ...] = ()
-        # The last staged batch's mean prompt length, on the host: a lower
-        # bound on its mean context (generated tokens are on the device).
-        self.mean_prompt_len = 0
+        # The last staged batch's mean context length, on the host
+        # (_mean_context_len; 0 without a context group).
+        self.mean_context_len = 0
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
@@ -486,6 +490,17 @@ class InputBuffers:
         )
         return decode_ids
 
+    def _mean_context_len(self, forward_op, batch_size: int) -> int:
+        """The batch's mean context length, from the pages its requests hold
+        in ``context_group`` (rounded up to whole pages, the forward's new
+        tokens included): the generated tokens' count is on the device alone,
+        the block tables' spans on the host. 0 without a context group."""
+        if self.context_group is None or batch_size == 0:
+            return 0
+        group_id, page_size = self.context_group
+        pages = forward_op.block_table_spans()[group_id][:, 1]
+        return int(pages.sum(dtype=np.int64)) * page_size // batch_size
+
     def stage_input_buffers(
         self,
         forward_op,
@@ -564,7 +579,7 @@ class InputBuffers:
                 for i in range(num_extends)
             )
         )
-        self.mean_prompt_len = sum(prefill_lengths) // batch_size if batch_size else 0
+        self.mean_context_len = self._mean_context_len(forward_op, batch_size)
 
         if num_extends > 0:
             # Fresh bulk pinned per step (see _bulk_pinned: persistent staging races overlap scheduling).
