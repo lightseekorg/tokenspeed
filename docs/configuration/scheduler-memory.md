@@ -31,25 +31,46 @@ cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
 L2 can hold startup for a long time. Setting any registration
 option, in either the `cuda` or `hip` spelling, keeps your choice.
 
-On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
-nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
-buffers are private anonymous memory that NUMA balancing migrates between NUMA
-nodes, and each migration makes the GPU driver suspend the process's queues
-while it revalidates the registered range, which stalls decoding requests;
-`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
-parallel registration on such a host, disable NUMA balancing
-(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
-on a host that keeps NUMA balancing brings the stalls back.
+Registered buffers are private anonymous memory that the GPU driver tracks
+without pinning it. Whenever the kernel moves one of their pages, the driver
+suspends all of the process's GPU queues while it revalidates the whole
+registered range, which stalls the forward pass. Two kernel mechanisms move
+such pages:
+
+- **Compaction** migrates movable 4 KiB pages whenever an allocation needs
+  contiguous memory the host lacks, which happens routinely on a host whose
+  memory the page cache fills. Compaction does not move transparent huge
+  pages, so the registration default backs the buffers with them where the
+  host allows it: it also sets `glibc.malloc.hugetlb=1` in `GLIBC_TUNABLES`
+  for the engine's processes, so glibc maps the buffers PyTorch registers
+  with transparent huge pages. This needs glibc 2.35 or later, a PMD-sized
+  THP policy of `always` or `madvise`, and Linux 6.1 or later (for
+  `MADV_COLLAPSE`, below); elsewhere ROCm keeps `hipHostMalloc`. Other glibc tunables are kept. An explicit
+  `glibc.malloc.hugetlb` is kept too; `0` keeps 4 KiB pages, so ROCm then
+  keeps `hipHostMalloc`. Registration options set explicitly get no tunable
+  from the launcher: add `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` yourself to
+  keep the huge pages. Pages faulted while the host had no free huge page
+  stay 4 KiB, so after allocating a Host L2 or snapshot pool the engine
+  collapses them into huge pages (`MADV_COLLAPSE`) and logs the coverage; it
+  warns about pages left in 4 KiB, which compaction can still move, and
+  about explicitly chosen registration on an older kernel, which cannot
+  collapse them.
+- **Kernel NUMA balancing** (`/proc/sys/kernel/numa_balancing` nonzero)
+  migrates pages between NUMA nodes, huge pages included, so ROCm keeps the
+  serial `hipHostMalloc` default on such hosts; `hipHostMalloc` memory is a
+  shared mapping that NUMA balancing skips. To keep parallel registration on
+  such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
+  setting the registration options explicitly on a host that keeps NUMA
+  balancing brings the stalls back.
 
 Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
 takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
-and the kernel never moves. Registered pages are also moved by the kernel's
-memory compaction, routinely on a host whose memory the page cache fills, and
-each move suspends the process's GPU queues the same way; registration would
-ignore the variable. The pool is about half the node's memory
-(`mem_info_gtt_total` under the GPU's sysfs device), shared by every process on
-the node, so keep the sum of the ranks' Host L2 and snapshot pools below it; for
-larger ones, unset the variable and keep the registration default.
+and the kernel never moves; registration would ignore the variable. The pool is
+about half the node's memory (`mem_info_gtt_total` under the GPU's sysfs
+device), shared by every process on the node, so keep the sum of the ranks'
+Host L2 and snapshot pools below it; for larger ones, unset the variable and
+keep the registration default.
+
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
@@ -113,7 +134,7 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--enable-prefix-caching` / `--disable-prefix-caching` | Enable or disable prefix cache reuse. |
 | `--enforce-eager` | Disable device-graph execution (CUDA Graph on CUDA, ACL Graph on NPU). |
 | `--disable-prefill-graph` | Keep prefill eager while leaving decode device graphs enabled. |
-| `--decode-monokernel` | Run each decoder layer's small decode steps as one persistent monokernel launch on gfx950 ([decode monokernel design](../design/monokernel.md)). Off by default. Models: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`), Muse Spark (`MuseSparkForConditionalGeneration`, with its DFlash2 draft), Inkling 2 (`Inkling2ForConditionalGeneration`, and `Inkling2LoopForConditionalGeneration` for looped checkpoints), and DeepSeek V4.1 (`DeepseekV41ForCausalLM`, TP 2, 4, or 8 with attention TP equal to MoE TP and MoE EP 1, steps of up to 48 token rows, 32 at TP 2). Startup fails when a layer cannot be packed; larger steps keep the regular path. |
+| `--decode-monokernel` | Run each decoder layer's small decode steps as one persistent monokernel launch on gfx950 ([decode monokernel design](../design/monokernel.md)). Off by default. Models: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`), Muse Spark (`MuseSparkForConditionalGeneration`, with its DFlash2 draft), Inkling 2 (`Inkling2ForConditionalGeneration`, and `Inkling2LoopForConditionalGeneration` for looped checkpoints), and DeepSeek V4.1 (`DeepseekV41ForCausalLM`, TP 2, 4, or 8 with attention TP equal to MoE TP and MoE EP 1, steps of up to 48 token rows, 32 at TP 2 and 12 at TP 4). Startup fails when a layer cannot be packed; larger steps keep the regular path. |
 | `--dense-fp8-small-m {none,qkv}` | Muse Spark on gfx950: `qkv` runs decode and verify forwards' QKV projection at 33-128 rows as an FP8 GEMM (per-row FP8 activations, a per-channel FP8 weight copy made while the weights load; its memory is logged at startup, and releasing `weights` releases it (contents restored on resume)). Prefill and extend forwards stay BF16, so prompt K / V stays BF16. Startup refuses what it cannot serve (for example TP8, other GPUs, `--weight-memory-policy discard`, `--model-update-config`). A numerics change: refused under `--numerics rl-bitwise` and `--batch-invariant-collectives`. `none` (default) keeps BF16. |
 | `--monokernel-stuck-record-dir` | With `--decode-monokernel`: a directory on tmpfs (for example `/dev/shm`) where each rank keeps its stuck-poll record file; the file is GPU-registered host memory, and a disk filesystem's periodic writeback of it stalls decode. A launch poll that gives up writes what it waited for there before the launch traps, so the record outlives the process. Without it the records stay in pinned memory and are logged when the failure reaches Python. |
 | `--inkling2-loop-num-passes` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: run the looped core this many times (at least 1) instead of the checkpoint's `num_passes`. Each pass is 12 more layer visits, each with its own KV cache and convolution state unless `--inkling2-loop-share-cache` is set. DSpark drafts read hidden states at fixed visits, so with a draft model only the checkpoint's count is accepted; model-free `DUMMY` drafting serves any count. With `--decode-monokernel` each visit takes one of a step's 64 launch tags, so the 24-layer checkpoint serves at most 4 passes there. Unset by default; other checkpoints refuse it. |

@@ -484,6 +484,17 @@ into the existing `clang-tidy` pass:
   range. Validate the value against the destination range before casting, and
   use `CheckedInt32` for signed 32-bit destinations with
   `int64_t`-representable inputs.
+- `tokenspeed-pointer-unordered-iteration`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, the check flags range-based `for` loops,
+  explicit `begin`/`cbegin` calls, and iterating `std::ranges::` or
+  `std::views::` CPO calls, pipe-form adaptors (`map | std::views::keys`), and
+  locally bound standard view adaptors on `std::unordered_map`,
+  `std::unordered_set`, `std::unordered_multimap`, and
+  `std::unordered_multiset` (including `std::pmr::` and type-aliased
+  equivalents) whose key type is a pointer. Iterating in pointer hash order can
+  diverge across mirrored ranks; iterate in a deterministic order or suppress
+  with `NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration)` and an
+  order-independence reason.
 
 ### Build and run the plugin
 
@@ -506,4 +517,16 @@ python3 tokenspeed-scheduler/tests/clang_tidy/run.py --changed
 # Check a specific file. Add --all-checks to run the full .clang-tidy suite.
 python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
   tokenspeed-scheduler/csrc/scheduler/scheduler.cpp
+
+# Check all tracked translation units with the full suite and a per-TU cache
+# keyed on clang-tidy version, plugin binary, .clang-tidy configs, compile
+# flags, and every transitively included header (the same mode CI uses).
+python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
+  --all-files --all-checks --cache-dir tokenspeed-scheduler/build/tidy-cache
 ```
+
+`tokenspeed-scheduler/tests/.clang-tidy` disables `clang-analyzer-*` for tests
+and benchmarks while keeping it active for production code in `csrc/` and
+`bindings/`. GoogleTest assertion macros expand into dense branch trees that
+dominate symbolic-execution time, whereas tests already run under ASan, UBSan,
+and TSan and production headers are analyzed through `csrc/` and `bindings/`.

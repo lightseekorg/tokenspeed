@@ -40,7 +40,6 @@ from __future__ import annotations
 import functools
 import json
 import os
-import socket
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
@@ -2830,7 +2829,7 @@ def _asymmetric_owner_worker(rank, port):
     dist = torch.distributed
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        store=dist.TCPStore("127.0.0.1", port, is_master=False),
         rank=rank,
         world_size=2,
         timeout=timedelta(seconds=30),
@@ -2905,10 +2904,12 @@ def _asymmetric_owner_worker(rank, port):
 
 
 def test_communication_owner_asymmetric_failure():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    torch.multiprocessing.spawn(_asymmetric_owner_worker, args=(port,), nprocs=2)
+    # The store listens here, so no other process can take its port before the
+    # workers start.
+    store = torch.distributed.TCPStore(
+        "127.0.0.1", 0, is_master=True, wait_for_workers=False
+    )
+    torch.multiprocessing.spawn(_asymmetric_owner_worker, args=(store.port,), nprocs=2)
 
 
 @pytest.mark.parametrize("fail_drain", [False, True])

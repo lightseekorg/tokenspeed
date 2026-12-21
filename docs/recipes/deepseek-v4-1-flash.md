@@ -15,6 +15,9 @@ speculative decoding, and Engram table settings.
     access to `deepseek-ai/DeepSeek-V4.1-Flash`. Prefill/decode
     disaggregation also needs RDMA between the trays and Mooncake on every
     tray.
+  - MI355X: four GPUs for the
+    [agentic configuration](#serve-agentic-traffic-on-mi355x) and access to
+    `deepseek-ai/DeepSeek-V4.1-Flash`.
 
 ## Launch the server
 
@@ -86,6 +89,30 @@ table:
   example to `mlx5_0,mlx5_1,mlx5_2,mlx5_3` to keep transfers on the
   InfiniBand fabric. Automatic discovery also includes Ethernet RNICs, which
   can pair RoCE and InfiniBand endpoints that can't connect.
+
+## Serve agentic traffic on MI355X
+
+The **DSpark, decode monokernel** configuration serves one TP4 engine on four
+MI355X GPUs. Its settings are tuned on the InferenceX AgentX benchmark at 64
+concurrent sessions:
+
+- Up to 64 running requests, with a decode graph for each batch size from 1 to
+  32 and for 48 and 64.
+- `--decode-monokernel` runs each decoder layer as persistent kernels on
+  gfx950 in decode steps of up to 12 token rows (2 requests of 6 DSpark verify
+  rows). Larger steps take the regular path, which is faster from 3 requests
+  on at TP4.
+- `--deepseek-v41-indexer-query-parallel-size 4` splits the long-prefill
+  indexer's query projections and scoring over the four attention ranks. The
+  KV cache stays replicated.
+- 16,384-token prefill chunks. `--chunk-prefill-kv-size 1310720` caps the KV,
+  cached prefixes included, that one prefill batch reads.
+- With `--prefill-decode-interval 48`, up to 48 decode rounds run after each
+  prefill chunk. A longer interval raises the running requests' tokens per
+  second at the cost of a later first token for new requests.
+
+The command samples greedily, the AMD default, so requests' `temperature`,
+`top_p`, and `top_k` are ignored.
 
 ## Prefix replay and prefill graphs
 

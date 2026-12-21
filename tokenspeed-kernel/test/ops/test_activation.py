@@ -40,11 +40,13 @@ from tokenspeed_kernel.numerics.torch.quantization import (
     unpack_ue8m0_words,
 )
 from tokenspeed_kernel.ops.activation import silu_and_mul as dispatched_silu_and_mul
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import (
     _moe_finalize_gate_add_kernel,
     _relu2_kernel,
     fused_gate_sigmoid_mul_add,
     moe_finalize_add_shared,
+    moe_finalize_deferred,
     moe_finalize_gate_add,
     relu2,
     sigmoid_mul,
@@ -580,6 +582,30 @@ def test_moe_finalize_gate_add_token_order_matches_identity_map(
         gemm2_out, None, weights, hidden, gate_weight, shared
     )
     torch.testing.assert_close(token_order, mapped, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("token_order", [False, True])
+def test_moe_finalize_deferred_matches_the_gate_add(
+    token_order: bool, device: str
+) -> None:
+    gemm2_out, permuted, weights, hidden, gate_weight, shared = _moe_finalize_inputs(
+        17, 2560, 10, 0, torch.float32, device
+    )
+    route_rows = None if token_order else permuted
+    expected = moe_finalize_gate_add(
+        gemm2_out, route_rows, weights, hidden, gate_weight, shared
+    )
+    actual = moe_finalize_deferred(
+        DeferredMoEOutput(
+            route_outputs=gemm2_out,
+            route_rows=route_rows,
+            route_weights=weights,
+            moe_input=hidden,
+            shared_gate_weight=gate_weight,
+            shared_output=shared,
+        )
+    )
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("with_shared", [False, True])
