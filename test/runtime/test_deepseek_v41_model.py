@@ -56,6 +56,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.communication import DeferredExpertRows
 from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
     fp8_projection,
@@ -70,6 +71,7 @@ from tokenspeed_kernel.ops.moe import (
     mega_gate_warmup_token_counts,
     moe_topk,
 )
+from tokenspeed_kernel.ops.quantization import MXFP8Rows
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.selection import NoKernelFoundError
 from torch import nn
@@ -723,6 +725,20 @@ def test_hc_post_rejects_unfinished_reduction(monkeypatch):
     pending = v41.V41HCPost(x, x, x, object())
     with pytest.raises(RuntimeError, match="deferred reduction"):
         pending.finish(x)
+    deferred = DeferredExpertRows(
+        torch.zeros(6, 4),
+        torch.zeros(1, 6),
+        torch.arange(6, dtype=torch.int32),
+        None,
+    )
+    with pytest.raises(ValueError, match="Deferred expert rows require"):
+        v41.V41HCPost(deferred, x, x, None)
+    with pytest.raises(ValueError, match="own their shared output"):
+        v41.V41HCPost(deferred, x, x, object(), addend=x)
+    deferred_pending = v41.V41HCPost(deferred, x, x, object())
+    assert deferred_pending.has_expert_rows
+    with pytest.raises(RuntimeError, match="next attention norm"):
+        deferred_pending.finish(x)
 
 
 @pytest.mark.parametrize("fused", [True, False])
@@ -2563,6 +2579,163 @@ def test_cross_layer_reduction_uses_consumer_norm(
     monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", lambda *args: False)
     monkeypatch.setattr(v41, "supports_all_reduce_mhc_post", lambda *args: False)
     expected = run()
+    for got, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("routed_admitted", [True, False])
+@pytest.mark.parametrize("swizzled_consumer", [True, False])
+def test_cross_layer_deferred_expert_rows_and_swizzled_fp8_handoff(
+    monkeypatch, routed_admitted, swizzled_consumer
+):
+    class _DeferredFFN(_DenseFFN):
+        deferred_top_k = 6
+
+        def forward_uncombined(
+            self,
+            x,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            *,
+            shared_x_quantized,
+        ):
+            assert shared_x_quantized is None
+            combined = F.linear(F.silu(x.float()).to(x.dtype), self.weight)
+            rows = combined.shape[0]
+            routes = combined.repeat_interleave(6, dim=0)
+            weights = torch.tensor(
+                [0.125, 0.125, 0.125, 0.125, 0.0, 0.0], dtype=torch.float32
+            ).expand(rows, 6)
+            index = torch.arange(rows * 6, dtype=torch.int32)
+            shared = combined * 0.5
+            return DeferredExpertRows(routes, weights, index, shared)
+
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DeferredFFN)
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: False)
+    torch.manual_seed(97)
+    config = _config()
+    quant = _quant()
+    layers = [
+        DeepseekV41DecoderLayer(
+            config,
+            _mapping(0, 1, 1),
+            i,
+            20,
+            quant if i == 1 else None,
+            f"layers.{i}",
+            None,
+            None,
+            None,
+        )
+        for i in range(2)
+    ]
+    for layer in layers:
+        _initialize(layer)
+        monkeypatch.setattr(layer.comm_manager, "pre_mlp_comm", lambda x, ctx: x)
+        monkeypatch.setattr(layer.comm_manager, "get_num_tokens", lambda ctx: (3, 3))
+        monkeypatch.setattr(
+            layer.comm_manager, "post_mlp_comm", lambda x, r, ctx: (x, r)
+        )
+    producer, consumer = layers
+    if swizzled_consumer:
+        consumer.attn.wq_a_wkv.quant_method.prepared_weight_scales = torch.empty(
+            1, dtype=torch.uint8
+        )
+    with torch.no_grad():
+        consumer.attn_norm.weight.fill_(0.7)
+    consumer.attn_norm.variance_epsilon = 1e-5
+    group = (0, 1)
+    monkeypatch.setattr(
+        producer.comm_manager,
+        "mapping",
+        SimpleNamespace(moe=SimpleNamespace(has_tp_ep=True, tp_ep_group=group)),
+    )
+    monkeypatch.setattr(producer.comm_manager, "use_all_reduce", lambda *, is_moe: True)
+    monkeypatch.setattr(
+        producer.comm_manager, "post_mlp_comm", lambda x, r, ctx: (x * 2, r)
+    )
+
+    admission_top_ks = []
+    fuse_calls = []
+    observed_hidden_fp8 = []
+
+    def supports(x, norm_weight, tp_group, *, routed_top_k=None):
+        assert norm_weight is producer.ffn_norm.weight and tp_group == group
+        admission_top_ks.append(routed_top_k)
+        return routed_top_k is None or routed_admitted
+
+    def fuse(x, residual, post, comb, pre, weight, eps, tp_group, *, fp8_out):
+        assert weight is consumer.attn_norm.weight
+        assert eps == consumer.attn_norm.variance_epsilon and tp_group == group
+        fuse_calls.append((isinstance(x, DeferredExpertRows), fp8_out))
+        if isinstance(x, DeferredExpertRows):
+            rows = residual.shape[0]
+            gathered = x.routed[x.index.long()].float().view(rows, 6, -1)
+            local = (gathered * x.weights.float().unsqueeze(-1)).sum(dim=1)
+            if x.shared is not None:
+                local = local + x.shared.float()
+            reduced = local.to(residual.dtype) * 2
+        else:
+            reduced = x * 2
+        residual = v41_hc_post(reduced, residual, post, comb)
+        normed = v41._v41_hc_input(residual, pre, consumer.attn_norm)
+        if fp8_out is not None:
+            fp8_out.codes.zero_()
+            fp8_out.scales.fill_(127)
+        return residual, normed
+
+    def observe_attn(
+        positions, hidden, ctx, reduce_output, hidden_fp8=None, decoder_view=None
+    ):
+        assert reduce_output and decoder_view is None
+        observed_hidden_fp8.append(hidden_fp8)
+        return hidden.sin()
+
+    monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", supports)
+    monkeypatch.setattr(v41, "all_reduce_mhc_norm", fuse)
+    monkeypatch.setattr(consumer.attn, "forward", observe_attn)
+    initial = torch.randn(3, 4, config.hidden_size, dtype=torch.bfloat16)
+    initial_pre = torch.rand(3, 4)
+    positions = torch.arange(3)
+    ctx = _ctx(_Backend(positions, torch.zeros_like(positions)), 3, ForwardMode.DECODE)
+
+    def run(*, expect_deferred: bool):
+        residual, pre, pending = initial, initial_pre, None
+        for i, layer in enumerate(layers):
+            residual, pre, pending, tap, engram_rows = layer(
+                residual,
+                pre,
+                positions,
+                None,
+                ctx,
+                pending_post=pending,
+                allow_ffn_reduce_fusion=i == 0,
+                capture_input=i == 1,
+                engram_prefetch=None,
+            )
+            assert engram_rows is None
+            if i == 0:
+                assert pending.has_expert_rows is expect_deferred
+        return pending.finish(residual), pre, tap
+
+    actual = run(expect_deferred=routed_admitted)
+    assert admission_top_ks == [None, 6]
+    assert len(fuse_calls) == 1
+    was_deferred, fp8_out = fuse_calls[0]
+    assert was_deferred is routed_admitted
+    if routed_admitted and swizzled_consumer:
+        assert isinstance(fp8_out, MXFP8Rows)
+        assert fp8_out.layout == "swizzled"
+        assert observed_hidden_fp8 == [fp8_out]
+    else:
+        assert fp8_out is None
+        assert observed_hidden_fp8 == [None]
+
+    monkeypatch.setattr(
+        v41, "supports_all_reduce_mhc_norm", lambda *args, **kwargs: False
+    )
+    expected = run(expect_deferred=False)
     for got, ref in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, ref, atol=0, rtol=0)
 
