@@ -32,7 +32,7 @@ from collections.abc import Callable
 from typing import TypeVar
 
 import httpx
-from huggingface_hub.utils import HfHubHTTPError
+from huggingface_hub.utils import HfHubHTTPError, LocalEntryNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -72,18 +72,24 @@ def call_with_hf_rate_limit_retry(description: str, call: Callable[[], _T]) -> _
         HfHubHTTPError: Immediately for a non-retryable hub error, or once
             waiting again would exceed ``HF_RATE_LIMIT_RETRY_BUDGET_S``.
         httpx.ConnectTimeout: Once the retry budget is exhausted.
+        LocalEntryNotFoundError: Immediately if the file is not cached and no
+            retryable error caused the lookup to fail, or once the retry
+            budget is exhausted.
     """
     waited_s = 0.0
     attempt = 0
     while True:
         try:
             return call()
-        except (HfHubHTTPError, httpx.ConnectTimeout) as exc:
-            if isinstance(exc, httpx.ConnectTimeout):
+        except (HfHubHTTPError, LocalEntryNotFoundError, httpx.ConnectTimeout) as exc:
+            # On a cache miss, hf_hub_download and snapshot_download wrap the
+            # network error in LocalEntryNotFoundError. Classify its cause.
+            error = exc.__cause__ if isinstance(exc, LocalEntryNotFoundError) else exc
+            if isinstance(error, httpx.ConnectTimeout):
                 reason = "connection timeout"
                 retry_after_s = None
-            else:
-                response = exc.response
+            elif isinstance(error, HfHubHTTPError):
+                response = error.response
                 if response is None or response.status_code not in (
                     429,
                     500,
@@ -94,6 +100,8 @@ def call_with_hf_rate_limit_retry(description: str, call: Callable[[], _T]) -> _
                     raise
                 reason = str(response.status_code)
                 retry_after_s = _retry_after_s(response)
+            else:
+                raise
             delay_s = (
                 retry_after_s
                 if retry_after_s is not None
