@@ -282,9 +282,9 @@ def test_shared_scales_land_in_block_m_rows(tokens, block_m):
 
 
 def test_shared_block_m_does_not_recompile():
-    hidden = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
-    weights = torch.rand(512, 6, device="cuda", dtype=torch.float32)
-    ids = torch.randint(0, 384, (512, 6), device="cuda", dtype=torch.int32)
+    hidden = torch.randn(744, 512, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(744, 6, device="cuda", dtype=torch.float32)
+    ids = torch.randint(0, 384, (744, 6), device="cuda", dtype=torch.int32)
 
     def stage(tokens, block_m):
         out = (
