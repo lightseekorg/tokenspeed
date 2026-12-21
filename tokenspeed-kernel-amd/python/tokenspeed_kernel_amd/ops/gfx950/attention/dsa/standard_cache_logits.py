@@ -3301,6 +3301,7 @@ def _mxfp4_decode_rows(
     WARPS_N: gl.constexpr,
     EXPLICIT_ROW_LENS: gl.constexpr,
     NONFINITE_TO_NEG_INF: gl.constexpr,
+    REQUEST_ROTATE: gl.constexpr = False,
 ):
     """``_multi_row_index_k_scores_body``'s mxfp4 decode scores, every operand
     loaded straight into registers, so nothing goes through LDS and no wave
@@ -3312,6 +3313,14 @@ def _mxfp4_decode_rows(
     tl.static_assert(BLOCK_N == PAGE_SIZE and HEAD_DIM == 128)
     request_id = gl.program_id(0)
     split = gl.program_id(1)
+    if REQUEST_ROTATE:
+        # Program (i, j) is dispatched to XCD (j * requests + i) % 8, so an
+        # even request count pins a request's splits to 8 / gcd(requests, 8)
+        # XCDs. Rotating split j's requests by j is a bijection per split that
+        # spreads every request across all 8 XCDs; odd counts already visit all
+        # 8 XCDs and are left unchanged.
+        requests = gl.num_programs(0)
+        request_id = (request_id + split * (1 - requests % 2)) % requests
     mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[32, 32, 64],
@@ -3602,6 +3611,7 @@ def gluon_dsa_decode_topk_fp8_rows_gfx950(
     BATCH_PAD: gl.constexpr = 0,
     RUN_CHUNK_N: gl.constexpr = 0,
     RUN_NUM_STAGES: gl.constexpr = 0,
+    REQUEST_ROTATE: gl.constexpr = False,
 ):
     """Decode scorer over a scaled (fp8_scaled or mxfp4) paged plane.
 
@@ -3621,7 +3631,8 @@ def gluon_dsa_decode_topk_fp8_rows_gfx950(
     word of UE8M0 ``q_scales[row, head]``, over mxfp4 pages) or ``"bf16"``
     (``q_scales`` unused).
     With ``NONFINITE_TO_NEG_INF``, NaN and infinite scores are stored as
-    -inf.
+    -inf. With ``REQUEST_ROTATE`` (the mxfp4 body only), split ``j`` rotates
+    even request counts by ``j`` so each request spreads across all XCDs.
     """
     if (
         Q_FORMAT == "mxfp4"
@@ -3662,6 +3673,7 @@ def gluon_dsa_decode_topk_fp8_rows_gfx950(
             WARPS_N,
             explicit_row_lens is not None,
             NONFINITE_TO_NEG_INF,
+            REQUEST_ROTATE,
         )
     else:
         _multi_row_index_k_scores_body(

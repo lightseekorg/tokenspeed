@@ -30,7 +30,10 @@ import torch
 
 pytest.importorskip("tokenspeed_kernel_amd")
 
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import attention
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (
+    attention,
+    index_candidates,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     launch_gluon_dsa_decode_gfx950,
     launch_gluon_dsa_prefill_gfx950,
@@ -218,3 +221,97 @@ def test_scalar_rank128_still_trims_selected_width(
             page_size=64,
         )
     assert widths == [512, 2051]
+
+
+@pytest.mark.parametrize(
+    ("requests", "chunks", "compute_units", "expected"),
+    [
+        (1, 512, 256, 512),
+        (4, 512, 256, 128),
+        (8, 512, 256, 64),
+        (15, 512, 256, 64),
+        (16, 512, 256, 64),
+        (24, 512, 256, 64),
+        (32, 512, 256, 64),
+        (64, 512, 256, 64),
+        (16, 32, 256, 32),
+    ],
+)
+def test_mxfp4_group_splits_keeps_64_split_floor(
+    requests: int, chunks: int, compute_units: int, expected: int
+) -> None:
+    assert (
+        index_candidates._mxfp4_group_splits(requests, chunks, compute_units)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("index_k_format", "query_group_size", "expect_rotate", "expect_splits"),
+    [
+        ("mxfp4", 4, True, 64),
+        ("mxfp4", 1, False, None),
+        ("fp8_scaled", 4, False, None),
+    ],
+)
+def test_index_candidates_mxfp4_verify_launch_sets_rotate_and_splits(
+    monkeypatch: pytest.MonkeyPatch,
+    index_k_format: str,
+    query_group_size: int,
+    expect_rotate: bool,
+    expect_splits: int | None,
+) -> None:
+    captured: list[tuple[tuple[int, int], dict[str, Any]]] = []
+
+    class CaptureScorer:
+        def __getitem__(self, grid: tuple[int, int]) -> Any:
+            def launch(*args: Any, **kwargs: Any) -> None:
+                del args
+                captured.append((grid, kwargs))
+
+            return launch
+
+    monkeypatch.setattr(
+        index_candidates, "gluon_dsa_decode_topk_fp8_rows_gfx950", CaptureScorer()
+    )
+    monkeypatch.setattr(index_candidates, "_device_compute_units", lambda _idx: 256)
+    monkeypatch.setattr(
+        index_candidates, "_fp8_rows_decode_splits", lambda *_args: 32
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    requests = 16
+    rows = requests * query_group_size
+    heads, page_size, columns = 32, 64, 512
+    if index_k_format == "mxfp4":
+        q = torch.empty((rows, heads, 64), dtype=torch.uint8)
+        q_scales = torch.empty((rows, heads), dtype=torch.int32)
+        cache = torch.empty((64 * page_size, 68), dtype=torch.uint8)
+    else:
+        q = torch.empty((rows, heads, 128), dtype=torch.float8_e4m3fn)
+        q_scales = torch.empty((rows, heads), dtype=torch.float32)
+        cache = torch.empty((64 * page_size, 132), dtype=torch.uint8)
+    weights = torch.empty((rows, heads), dtype=torch.float32)
+    pages = torch.zeros((rows, columns), dtype=torch.int32)
+    lengths = torch.full((rows,), columns * page_size, dtype=torch.int32)
+
+    index_candidates.launch_gluon_dsa_index_candidates_gfx950(
+        q,
+        q_scales,
+        weights,
+        cache,
+        pages,
+        lengths,
+        page_size=page_size,
+        softmax_scale=0.1,
+        query_group_size=query_group_size,
+        query_requests=None,
+        request_count=None,
+        index_k_format=index_k_format,
+    )
+
+    assert len(captured) == 1
+    grid, kwargs = captured[0]
+    assert kwargs["REQUEST_ROTATE"] is expect_rotate
+    if expect_splits is not None:
+        assert grid == (requests, expect_splits)
