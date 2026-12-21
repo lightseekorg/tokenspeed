@@ -263,33 +263,33 @@ def run_dir_w_table(window: int) -> str:
 
 
 # (target model_type, hidden size, layers, verify window, GPU arch) -> verify
-# width table measured (offline_w build, verbatim). Built at the default
-# capture size (--max-cudagraph-capture-size 80): batches past it ran, and
-# their W=0 rounds were timed, eagerly, as they serve.
+# width table measured (offline_w build, verbatim), each at the capture size
+# (--max-cudagraph-capture-size) its comment states: batches within it were
+# timed on decode graphs, batches past it eagerly, as they serve.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
-    # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, built from cost data to 16k
-    # tokens (8k from 192 requests) and the curves of a chat (60 rounds,
-    # c1-c256) and an 8k-prefix (c32, c64) benchmark: width 8 from 24
-    # requests at every context (below, width 16 accepts 14-19% more tokens
-    # for 3-19% longer rounds; from 24, width 8 keeps 74-86% of them for
-    # 19-29% shorter rounds; at 7 requests from 8k the two are within 0.2%).
-    # W=0 from 192 requests below 6k tokens of context, from 256 below 7k
-    # (+21% at 192 and +30% at 256 with no context); at 96 and 128 it loses
-    # 21-42%.
+    # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, at capture size 256
+    # (--max-num-seqs 256), built from cost data to 16k tokens (8k from 192
+    # requests) and the curves of a chat (60 rounds, c1-c256) and an
+    # 8k-prefix (c32, c64) benchmark: width 16 below 24 requests (0.3-18%
+    # ahead of 8), at 24 below 7k tokens of context (within 1.1% of 8), and
+    # at 128 from 6k (within 0.2%); 8 elsewhere (3-17% ahead of 16 from 32 to
+    # 96 requests, within 0.9% at 128). W=0 from 128 requests below 2k tokens
+    # of context (+3.5% with no context, a tie at 1k) and from 192 below 6k
+    # (+30% at 192 and +26% at 256 with no context); at 96 it loses 10%.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
         {
             "step": 1024,
             "caps": {
-                "7": [16, 16, 16, 16, 16, 16, 16, 16, 8],
-                "8": [16],
-                "24": [8],
+                "24": [16, 16, 16, 16, 16, 16, 16, 8],
+                "32": [8],
+                "128": [0, 0, 8, 8, 8, 8, 16],
                 "192": [0, 0, 0, 0, 0, 0, 8],
-                "256": [0, 0, 0, 0, 0, 0, 0, 8],
             },
             "window": 16,
         }
     ),
-    # The same with H32, the same benchmarks: width 32 below 4 requests and
+    # The same with H32 at capture size 80 (window 32 runs out of memory
+    # capturing at 256), the same benchmarks: width 32 below 4 requests and
     # at 5, 16 at 4 (3-9% ahead of the other), 16 from 6 to 31 and 8 from 32
     # at every context (8 also at 3 requests from 14k, 12 from 1k and 24 from
     # 11k, within 2.3% of 16). W=0 from 192 requests below 7k tokens of

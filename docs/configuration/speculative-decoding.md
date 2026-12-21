@@ -214,8 +214,9 @@ run directory that serving reads (`--speculative-data-path RUN`):
    the capture size you serve (default: the server's); batches past it
    measure eager rounds. On MI355X, 192 and 256 requests run
    out of memory at 16k context: measure them into the same `RUN` in a second
-   run with
-   `--start-bs 192 --max-bs 256 --context-stop 8192 --gpu-memory-utilization 0.75`.
+   run with `--start-bs 192 --max-bs 256 --context-stop 8192`, adding
+   `--gpu-memory-utilization 0.75` at capture size 80 (at 256, 0.75 leaves
+   too few KV-cache pages for 192 requests to run together).
    At window 32, 128 requests do too: stop the first run at `--max-bs 96` and
    measure 128 with `--start-bs 128 --max-bs 128 --gpu-memory-utilization 0.75`.
 
@@ -265,11 +266,14 @@ run directory that serving reads (`--speculative-data-path RUN`):
    `--max-context` limits the table's contexts to those up to it (default:
    as far as the cost data measured). The shipped Qwen3.8-27B tables are
    such builds, verbatim, from chat (c1-c256) and 8k-prefix (c32, c64)
-   curves at the default capture size of 80. At H16 they are W=0 from 192
-   requests below 6k tokens of context and from 256 below 7k; at H32 from
-   192 below 7k (192 and 256 requests measured to 8k). At 96 and 128
-   requests W=0 loses at every context (21-42% at H16, 7-28% at H32).
-   Batches that large need `--max-num-seqs` above its default of 80.
+   curves (192 and 256 requests measured to 8k). H16 is built at
+   `--max-num-seqs 256 --max-cudagraph-capture-size 256`: W=0 from 128
+   requests below 2k tokens of context and from 192 below 6k. H32 is built
+   at the default capture size of 80 (window 32 runs out of memory capturing
+   at 256): W=0 from 192 requests below 7k; at 96 and 128 it loses 7-28%.
+   Batches that large need `--max-num-seqs` above its default of 80; at H16
+   they also need the capture size the table was built at: an eager W=0
+   round of 128 requests takes 36 ms, against 27 ms on graphs.
 
 Serving then reads, the first that applies:
 
@@ -283,8 +287,8 @@ Serving then reads, the first that applies:
   EAGLE-4 on MI355X, at window 16 and 32:
 
   ```json
-  {"step": 1024, "caps": {"7": [16, 16, 16, 16, 16, 16, 16, 16, 8], "8": [16], "24": [8],
-   "192": [0, 0, 0, 0, 0, 0, 8], "256": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 16}
+  {"step": 1024, "caps": {"24": [16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
+   "128": [0, 0, 8, 8, 8, 8, 16], "192": [0, 0, 0, 0, 0, 0, 8]}, "window": 16}
   {"step": 1024, "caps": {"3": [32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 8],
    "4": [16], "5": [32], "6": [16], "12": [16, 8], "16": [16],
    "24": [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
@@ -312,9 +316,8 @@ The table caps eager batches (past `--max-cudagraph-capture-size`) too, so a
 wider window costs little at high concurrency: on MI355X at the default
 capture size, window 32 runs 256 requests 6% slower than window 16, and a
 capture size of 128 runs 128 concurrent requests at window 16 within 1% of
-the default. On ROCm, `--sampling-backend triton` fails to capture
-(`hipErrorStreamCaptureUnsupported`) 192 requests at window 16 and 128 at
-window 32; 160 and 80 capture.
+the default. On MI355X, window 32 runs out of memory capturing its decode
+graphs at capture size 256 (default `--gpu-memory-utilization`).
 The server logs the window it picks; an explicit
 `--speculative-num-draft-tokens` always wins. Each node picks its default
 from its own run directory: across nodes, set the window explicitly.

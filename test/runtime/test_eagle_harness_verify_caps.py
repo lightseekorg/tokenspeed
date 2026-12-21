@@ -159,13 +159,17 @@ def test_w_table_w0_rows_a_batch_range_reads() -> None:
 
 def test_measured_target_runs_its_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
-    assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 191)] == [16, 16, 16, 8, 8]
-    assert table.cap(24, 64 * 1024, 16) == 8
-    # W=0 from 192 requests below 6k tokens of context, from 256 below 7k.
-    assert table.w0_from == 192
-    assert table.w0(192, 6 * 1024 - 1) and table.w0(256, 7 * 1024 - 1)
-    assert not table.w0(192, 6 * 1024) and not table.w0(256, 7 * 1024)
-    assert not table.w0(191, 0) and not table.w0(128, 0)
+    caps = [table.cap(bs, 0, 16) for bs in (1, 23, 24, 31, 32, 127)]
+    assert caps == [16, 16, 16, 16, 8, 8]
+    assert table.cap(24, 7 * 1024 - 1, 16) == 16 and table.cap(24, 7 * 1024, 16) == 8
+    assert table.cap(128, 6 * 1024 - 1, 16) == 8
+    assert table.cap(128, 6 * 1024, 16) == table.cap(191, 64 * 1024, 16) == 16
+    # W=0 from 128 requests below 2k tokens of context, from 192 below 6k.
+    assert table.w0_from == 128
+    assert table.w0(128, 2 * 1024 - 1) and table.w0(191, 0)
+    assert table.w0(192, 6 * 1024 - 1) and table.w0(256, 6 * 1024 - 1)
+    assert not table.w0(127, 0) and not table.w0(191, 2 * 1024)
+    assert not table.w0(192, 6 * 1024) and not table.w0(256, 6 * 1024)
     assert table.cap(192, 6 * 1024, 16) == table.cap(128, 0, 16) == 8
     assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
