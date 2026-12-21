@@ -376,6 +376,8 @@ class ModelExecutionResult:
     # P role, final chunk only: the sampled rows the commit path folds into
     # the ExtendResult as the bootstrap payload the peer's decode needs.
     next_input_ids: torch.Tensor | None = None
+    # Final prefill row indices and their FP32 q, without the bonus column.
+    bootstrap_draft_probs: tuple[list[int], torch.Tensor] | None = None
     # Per-request NaN-guard flags (int32, [bs]); None when the guard is disabled.
     output_nan_flags: torch.Tensor | None = None
     # Per-request device verdicts (int32, [bs]): 0 while the request runs,

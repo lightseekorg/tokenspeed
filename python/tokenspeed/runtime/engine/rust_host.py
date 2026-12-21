@@ -51,7 +51,6 @@ from __future__ import annotations
 import faulthandler
 import functools
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -64,7 +63,6 @@ from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
-from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -123,7 +121,10 @@ from tokenspeed.runtime.engine.rank_setup import (
     resolve_chunked_prefill_size,
     scheduler_config_from_args,
 )
-from tokenspeed.runtime.engine.result_buffers import completed_result
+from tokenspeed.runtime.engine.result_buffers import (
+    completed_result,
+    unpack_draft_probs,
+)
 from tokenspeed.runtime.engine.scheduler_utils import (
     cache_event_to_payload,
     cache_ops_from_plan,
@@ -198,6 +199,7 @@ from tokenspeed.runtime.utils.jit_compile_check import (
     install_jit_compile_check,
     mark_jit_compile_serving,
 )
+from tokenspeed.runtime.utils.launcher import THP_SYSFS_ROOT, pmd_thp_policy
 from tokenspeed.runtime.utils.network import (
     get_ip,
     get_local_ip_by_remote,
@@ -399,33 +401,17 @@ class HostProcess:
             self._popen.kill()
 
 
-_THP_ROOT = Path("/sys/kernel/mm/transparent_hugepage")
-
-
-def _thp_policy(path: Path) -> str:
-    """Return the active, bracketed THP policy from a Linux sysfs policy file."""
-    # Example sysfs content: "always [madvise] never".
-    (mode,) = re.findall(r"\[(\w+)\]", path.read_text())
-    return mode
+_THP_ROOT = THP_SYSFS_ROOT
 
 
 def _large_thp_enabled() -> bool:
     """Whether Linux allows anonymous PMD-sized THP of at least 512 MiB."""
     try:
-        pmd_bytes = int((_THP_ROOT / "hpage_pmd_size").read_text())
-        if pmd_bytes < (512 << 20):
-            return False
-        per_size = _THP_ROOT / f"hugepages-{pmd_bytes // 1024}kB" / "enabled"
-        try:
-            policy = _thp_policy(per_size)
-        except FileNotFoundError:  # Older kernels have only the global policy.
-            policy = "inherit"
-        if policy == "inherit":
-            policy = _thp_policy(_THP_ROOT / "enabled")
-        return policy in ("always", "madvise")
+        pmd_bytes, policy = pmd_thp_policy(_THP_ROOT)
     except (OSError, ValueError):
         # Leave the allocator alone when sysfs is unavailable or unrecognized.
         return False
+    return pmd_bytes >= (512 << 20) and policy in ("always", "madvise")
 
 
 def start_rust_host(
@@ -691,6 +677,8 @@ class HostConfig:
         stream_interval: The server's streaming interval.
         spec_num_tokens: The verify width with speculative decoding, else
             None.
+        require_remote_draft_probs: Whether this PD rank transfers dense
+            proposal probabilities for first verify.
         ngram_context_len: Predecessors Engram reads per token, 0 for a
             model without Engram.
         request_token_history: The model reads each request's committed
@@ -800,6 +788,7 @@ class HostConfig:
     logprob_servability: LogprobServability
     stream_interval: int
     spec_num_tokens: int | None
+    require_remote_draft_probs: bool
     ngram_context_len: int
     request_token_history: bool
     request_token_history_lookback: int | None
@@ -961,6 +950,10 @@ class HostDataPlane:
         self._grammar_entries: HostGrammarEntries | None = None
         self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
         self._signal_emitter = None
+
+    def supports_cache_signals(self) -> bool:
+        """Keep cache polling in Python when a write has a completion callback."""
+        return self._device.supports_cache_signals()
 
     def set_signal_poller(self, handle: Any) -> None:
         """Bind Rust's zero-GIL pinned host signal poller."""
@@ -1339,12 +1332,13 @@ class HostDataPlane:
 
     def land(
         self,
-        spec_candidates: tuple[int, list[int]] | None,
+        spec_candidates: tuple[int, list[int], bytes | None] | None,
         cache_slot: int | None,
     ) -> None:
-        """D role: a remote prefill landed; write its drafter candidates
-        ``(slot, ids)`` and make ``cache_slot`` ready for the first decode
-        (``run_remote_prefill_landing``)."""
+        """Land the candidates and optional FP32 proposal rows before first decode."""
+        if spec_candidates is not None:
+            slot, ids, payload = spec_candidates
+            spec_candidates = slot, ids, unpack_draft_probs(payload)
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
     def idle_forward(
@@ -1958,8 +1952,17 @@ class HostBootstrap:
                 ),
             )
 
+            # Only CPU geometry and the native tail pool cross the startup
+            # boundary. Bind before Rust takes ownership of the scheduler.
+            host_tails = (
+                device.host_cache.host_tails if device.host_cache is not None else None
+            )
+            if host_tails is not None:
+                host_tails.configure_scheduler(scheduler_config)
             #: Driven by the control thread only, once the host takes it.
             self.scheduler = Scheduler(scheduler_config)
+            if host_tails is not None:
+                host_tails.bind(self.scheduler.host_tails)
             self._max_single_request_tokens = self.scheduler.max_single_request_tokens()
             max_model_len, max_req_input_len = request_length_limits(
                 context_len=model_config.context_len,
@@ -2051,6 +2054,7 @@ class HostBootstrap:
                 spec_num_tokens=(
                     decode_input_tokens if spec_algorithm is not None else None
                 ),
+                require_remote_draft_probs=specs.require_remote_draft_probs,
                 ngram_context_len=ngram_context_len,
                 request_token_history=model_config.requires_request_token_history,
                 request_token_history_lookback=(

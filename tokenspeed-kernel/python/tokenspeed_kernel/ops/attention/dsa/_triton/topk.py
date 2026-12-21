@@ -58,7 +58,7 @@ def _mark_forced_initial_local_logits_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
     cols = block * BLOCK + tl.arange(0, BLOCK)
     causal_len = tl.load(causal_lens_ptr + row).to(tl.int32)
@@ -503,7 +503,14 @@ def prefill_topk_to_global_slots(
 
 
 @triton.jit(
-    do_not_specialize=["num_slots", "page_stride", "code_stride", "scale_stride"]
+    do_not_specialize=[
+        "num_slots",
+        "capacity",
+        "page_stride",
+        "code_stride",
+        "scale_stride",
+    ],
+    do_not_specialize_on_alignment=["slots_ptr"],
 )
 def _gather_index_k_workspace_kernel(
     pages_ptr,
@@ -511,6 +518,7 @@ def _gather_index_k_workspace_kernel(
     codes_out_ptr,
     scales_out_ptr,
     num_slots,
+    capacity,
     page_stride,
     code_stride,
     scale_stride,
@@ -537,23 +545,32 @@ def _gather_index_k_workspace_kernel(
     tl.store(
         codes_out_ptr + row[:, None] * code_stride + d[None, :],
         codes,
-        mask=mask[:, None],
+        mask=(row < capacity)[:, None],
     )
-    b = tl.arange(0, 4)
-    sf = tl.load(
-        pages_ptr
-        + page_base[:, None]
-        + PAGE_SIZE * CODE_BYTES
-        + offset[:, None] * 4
-        + b[None, :],
-        mask=mask[:, None],
-        other=0,
-    )
-    tl.store(
-        scales_out_ptr + row[:, None] * scale_stride + b[None, :],
-        sf,
-        mask=mask[:, None],
-    )
+    if scales_out_ptr.dtype.element_ty == tl.float32:
+        exponent = tl.load(
+            pages_ptr + page_base + PAGE_SIZE * CODE_BYTES + offset * 4,
+            mask=mask,
+            other=0,
+        )
+        scale = (exponent.to(tl.uint32) << 23).to(tl.float32, bitcast=True)
+        tl.store(scales_out_ptr + row, scale, mask=row < capacity)
+    else:
+        b = tl.arange(0, 4)
+        sf = tl.load(
+            pages_ptr
+            + page_base[:, None]
+            + PAGE_SIZE * CODE_BYTES
+            + offset[:, None] * 4
+            + b[None, :],
+            mask=mask[:, None],
+            other=0,
+        )
+        tl.store(
+            scales_out_ptr + row[:, None] * scale_stride + b[None, :],
+            sf,
+            mask=(row < capacity)[:, None],
+        )
 
 
 def gather_index_k_workspace(
@@ -566,6 +583,209 @@ def gather_index_k_workspace(
     """Gather ``[slots, code_bytes]`` codes and ``[slots]`` int32 scale words
     from a page-planar ``[pages, page_size * (code_bytes + 4)]`` uint8 plane in
     one launch."""
+    return _gather_index_k(
+        pages, slots, page_size, code_bytes, slots.numel(), torch.uint8
+    )
+
+
+def gather_mxfp4_index_k_workspace_into(pages, slots, *, page_size, codes, scales):
+    """Gather into a prepared operator's packed [N,64] codes and [N,4] scales."""
+    if (
+        codes.ndim != 2
+        or codes.shape[1] != 64
+        or scales.shape != (len(codes), 4)
+        or codes.dtype != torch.uint8
+        or scales.dtype != torch.uint8
+        or codes.device != pages.device
+        or scales.device != pages.device
+        or not codes.is_contiguous()
+        or not scales.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous MXFP4 key codes and scales on the page device"
+        )
+    _gather_index_k(
+        pages, slots, page_size, 64, len(codes), torch.uint8, (codes, scales)
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "live",
+        "qrow",
+        "qhead",
+        "qbyte",
+        "srow",
+        "shead",
+        "wrow",
+        "whead",
+        "astride",
+        "bstride",
+    ],
+    do_not_specialize_on_alignment=["starts", "ends"],
+)
+def _bind_mxfp4_index_queries(
+    q,
+    sf,
+    w,
+    starts,
+    ends,
+    oq,
+    osf,
+    ow,
+    oa,
+    ob,
+    live,
+    qrow,
+    qhead,
+    qbyte,
+    srow,
+    shead,
+    wrow,
+    whead,
+    astride,
+    bstride,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    h = tl.arange(0, HEADS)
+    elem = tl.arange(0, HEADS * WIDTH)
+    qval = tl.load(
+        q
+        + row * qrow
+        + (elem // WIDTH).to(tl.int64) * qhead
+        + (elem % WIDTH).to(tl.int64) * qbyte,
+        mask=row < live,
+        other=0,
+    )
+    scale = tl.load(sf + row * srow + h.to(tl.int64) * shead, mask=row < live, other=0)
+    weight = tl.load(w + row * wrow + h.to(tl.int64) * whead, mask=row < live, other=0)
+    end = tl.load(ends + tl.minimum(row, live - 1) * bstride)
+    start = tl.load(starts + row * astride, mask=row < live, other=0)
+    start = tl.where(row < live, start, end)
+    tl.store(oq + row * (HEADS * WIDTH) + elem, qval)
+    tl.store(osf + row * HEADS + h, scale)
+    tl.store(ow + row * HEADS + h, weight)
+    tl.store(oa + row, start)
+    tl.store(ob + row, end)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def bind_mxfp4_index_queries(q, sf, weights, starts, ends, *, outputs, enable_pdl):
+    """Fill prepared query rows, giving padded rows empty KV ranges."""
+    oq, osf, ow, oa, ob = outputs
+    _bind_mxfp4_index_queries[(len(oq),)](
+        q,
+        sf,
+        weights,
+        starts,
+        ends,
+        oq,
+        osf,
+        ow,
+        oa,
+        ob,
+        len(q),
+        *q.stride(),
+        *sf.stride(),
+        *weights.stride(),
+        starts.stride(0),
+        ends.stride(0),
+        HEADS=q.shape[1],
+        WIDTH=q.shape[2],
+        ENABLE_PDL=enable_pdl,
+        num_warps=4,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+@triton.jit(do_not_specialize_on_alignment=["lens"])
+def _store_throwaway_positions(
+    ids, starts, ends, out, lens, TOPK: tl.constexpr, ENABLE_PDL: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    offsets = row * TOPK + tl.arange(0, TOPK)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    start = tl.load(starts + row)
+    end = tl.load(ends + row)
+    keys = tl.load(ids + offsets)
+    tl.store(out + offsets, tl.where(keys >= 0, keys - start, -1))
+    tl.store(lens + row, tl.minimum(TOPK, tl.maximum(0, end - start)))
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def store_throwaway_positions(ids, starts, ends, out, lens, *, enable_pdl):
+    """Convert packed indices to request positions while copying only live rows."""
+    _store_throwaway_positions[(len(out),)](
+        ids,
+        starts,
+        ends,
+        out,
+        lens,
+        TOPK=out.shape[1],
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+def gather_mxfp4_index_k_workspace(
+    pages: torch.Tensor, slots: torch.Tensor, *, page_size: int, capacity: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return padded E2M1 rows and their four contiguous UE8M0 block scales."""
+    codes, words = _gather_index_k(pages, slots, page_size, 64, capacity, torch.uint8)
+    return codes, words.view(torch.uint8).reshape(capacity, 4)
+
+
+def gather_fp8_index_k_workspace_into(pages, slots, *, page_size, codes, scales):
+    """Gather FP8 keys into a prepared plan's contiguous E4M3 and FP32 buffers."""
+    if (
+        codes.shape != (len(codes), 128)
+        or scales.shape != (len(codes),)
+        or codes.dtype != torch.float8_e4m3fn
+        or scales.dtype != torch.float32
+        or codes.device != pages.device
+        or scales.device != pages.device
+        or not codes.is_contiguous()
+        or not scales.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous FP8 key codes and FP32 scales on the page device"
+        )
+    _gather_index_k(
+        pages,
+        slots,
+        page_size,
+        128,
+        len(codes),
+        torch.float32,
+        (codes.view(torch.uint8), scales),
+    )
+
+
+def gather_fp8_index_k_workspace(
+    pages: torch.Tensor, slots: torch.Tensor, *, page_size: int, capacity: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather a Kimi FP8 key pool with one FP32 scale per key.
+
+    Pages hold 128 code bytes and four identical UE8M0 bytes per slot.
+    Return contiguous E4M3 codes and decoded scales, zero-padded to capacity.
+    """
+    codes, scales = _gather_index_k(
+        pages, slots, page_size, 128, capacity, torch.float32
+    )
+    return codes.view(torch.float8_e4m3fn), scales
+
+
+def _gather_index_k(
+    pages, slots, page_size, code_bytes, capacity, scale_dtype, outputs=None
+):
     if (
         pages.ndim != 2
         or pages.dtype != torch.uint8
@@ -580,23 +800,36 @@ def gather_index_k_workspace(
             f"stride={pages.stride()} dtype={pages.dtype} code_bytes={code_bytes}"
         )
     num_slots = int(slots.numel())
-    codes = torch.empty((num_slots, code_bytes), dtype=torch.uint8, device=pages.device)
-    scales_bytes = torch.empty((num_slots, 4), dtype=torch.uint8, device=pages.device)
-    if num_slots:
+    if capacity < num_slots:
+        raise ValueError("key capacity must cover all workspace slots")
+    packed = scale_dtype == torch.uint8
+    if outputs is None:
+        codes = torch.empty(
+            (capacity, code_bytes), dtype=torch.uint8, device=pages.device
+        )
+        scales = torch.empty(
+            (capacity, 4) if packed else (capacity,),
+            dtype=scale_dtype,
+            device=pages.device,
+        )
+    else:
+        codes, scales = outputs
+    if capacity:
         slots_flat = slots.reshape(-1)
         if not slots_flat.is_contiguous() or slots_flat.device != pages.device:
             slots_flat = slots_flat.to(device=pages.device).contiguous()
         block = 32 if code_bytes <= 64 else 16
         enable_pdl = pdl_enabled()
-        _gather_index_k_workspace_kernel[(triton.cdiv(num_slots, block),)](
+        _gather_index_k_workspace_kernel[(triton.cdiv(capacity, block),)](
             pages,
             slots_flat,
             codes,
-            scales_bytes,
+            scales,
             num_slots,
+            capacity,
             pages.stride(0),
             codes.stride(0),
-            scales_bytes.stride(0),
+            scales.stride(0),
             PAGE_SIZE=int(page_size),
             CODE_BYTES=int(code_bytes),
             BLOCK=block,
@@ -605,7 +838,7 @@ def gather_index_k_workspace(
             num_stages=1,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
-    return codes, scales_bytes.view(torch.int32).squeeze(-1)
+    return codes, scales.view(torch.int32).squeeze(-1) if packed else scales
 
 
 @triton.jit
@@ -869,6 +1102,7 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
     group_size: int,
     write_mask: torch.Tensor | None,
     softmax_scale: float,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Write index keys and quantize the same rows' index queries in one launch.
 
@@ -895,11 +1129,12 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
         write_mask: Optional bool ``[tokens]`` ownership mask; False rows'
             keys are not written. None writes every row.
         softmax_scale: Score scale folded into the head weights.
+        weights_out: Optional contiguous BF16 or FP32 output for the scaled weights.
 
     Returns:
         ``[tokens, heads, 128]`` contiguous E4M3 queries and ``[tokens,
-        heads]`` contiguous FP32 head weights carrying each query's scale and
-        ``softmax_scale``; ``buf`` is written in place.
+        heads]`` folded weights in ``weights_out``'s dtype, or FP32 when omitted.
+        The index keys are written to ``buf`` in place.
     """
     key_args, key_constexprs = _index_k_layernorm_fp8_scatter_args(
         buf,
@@ -912,8 +1147,17 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
         group_size=group_size,
         write_mask=write_mask,
     )
+    if weights_out is not None and (
+        weights_out.shape != q.shape[:2]
+        or weights_out.device != q.device
+        or weights_out.dtype not in (torch.bfloat16, torch.float32)
+        or not weights_out.is_contiguous()
+    ):
+        raise ValueError(
+            "weights_out must be contiguous BF16 or FP32 [tokens, heads] on the query device"
+        )
     query_args, q_fp8, folded = _quantize_index_query_weights_args(
-        q, head_weights, softmax_scale
+        q, head_weights, softmax_scale, weights_out
     )
     tokens, heads = q.shape[:2]
     if index_k.shape[0] != tokens:
@@ -961,6 +1205,26 @@ def _combine_topk_weights_kernel(
     if q_scale_ptr is not None:
         q_scale = tl.load(q_scale_ptr + offs, mask=mask)
     tl.store(out_ptr + offs, w * q_scale * softmax_scale, mask=mask)
+
+
+def mxfp4_scoring_weights(
+    weights: torch.Tensor,
+    softmax_scale: float,
+    logits_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return contiguous MXFP4 head weights with the softmax scale applied."""
+    if (
+        softmax_scale == 1.0
+        and weights.dtype == logits_dtype
+        and weights.is_contiguous()
+    ):
+        return weights
+    return combine_topk_weights(
+        weights,
+        None,
+        softmax_scale,
+        out=torch.empty(weights.shape, dtype=logits_dtype, device=weights.device),
+    )
 
 
 def combine_topk_weights(
@@ -2021,16 +2285,6 @@ def dsa_prefill_topk_fp8(
     return out, lens_out
 
 
-def _triton_dsa_plan_impl(
-    *,
-    page_size: int,
-    seq_lens_2d: torch.Tensor,
-    out: object | None = None,
-) -> torch.Tensor:
-    # plan is unused
-    return object() if out is None else out
-
-
 def _triton_dsa_decode_topk_fp8_impl(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -2109,8 +2363,10 @@ def _triton_dsa_prefill_topk_fp8_impl(
 
 __all__ = [
     "combine_topk_weights",
+    "mxfp4_scoring_weights",
     "dsa_decode_topk_fp8",
     "dsa_prefill_topk_fp8",
+    "gather_fp8_index_k_workspace",
     "gather_index_k_workspace",
     "index_k_layernorm_fp8_scatter_and_quantize_query",
     "triton_topk_from_logits",

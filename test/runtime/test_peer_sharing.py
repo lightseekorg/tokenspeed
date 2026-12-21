@@ -53,7 +53,6 @@ from tokenspeed.runtime.cache.transfer.layout import (  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
     CacheGroupSpec,
-    peer_transfer_specs,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
 
@@ -124,34 +123,6 @@ def _spec(group_id: str, attn_kind: str) -> CacheGroupSpec:
         entry_stride_tokens=2,
         replayable=False,
     )
-
-
-def test_unified_peer_transfer_uses_history_and_window_pages_and_one_state():
-    history = _spec("history", "full_history")
-    window = CacheGroupSpec(
-        "window",
-        "sliding_window",
-        rows_per_page=4,
-        entry_stride_tokens=1,
-        sliding_window_tokens=8,
-        replayable=False,
-    )
-    state = CacheGroupSpec("checkpoint", "state", replayable=False)
-    explicit = CacheGroupSpec(
-        "snapshot", "state", transfer_policy="latest_snapshot", replayable=False
-    )
-    groups = (history, window, state, explicit)
-    wire = peer_transfer_specs(groups, "null")
-    assert [g.transfer_policy for g in wire] == [
-        "full_suffix",
-        "full_suffix",
-        "latest_snapshot",
-        "latest_snapshot",
-    ]
-    assert wire[-1] is explicit
-    assert all(g.transfer_policy is None for g in groups[:3])
-    for role in ("prefill", "decode"):
-        assert peer_transfer_specs(groups, role) == groups
 
 
 def _setup():

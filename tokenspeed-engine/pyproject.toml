@@ -1,9 +1,9 @@
 [build-system]
 requires = [
-    "setuptools>=70",
+    "setuptools>=77.0.0",
     "wheel",
-    "nanobind>=2.13.0",
-    "tokenspeed-spdlog==1.15.1",
+    "nanobind>=3.1.0",
+    "tokenspeed-spdlog==1.17.0",
     "cmake>=3.22",
     "ninja>=1.11",
 ]
@@ -17,6 +17,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["numpy", "setproctitle"]
 license = "MIT"
+license-files = ["LICENSE"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }

@@ -1,4 +1,4 @@
-# RFC 0004: Sharing cached prefixes between engines
+# RFC 0004: Cached prefix sharing between engines
 
 Historical proposal. The original same-layout wire protocol and its independent
 Host and Device drivers have been retired. Current deployments use registered
@@ -238,11 +238,6 @@ and the request is admitted again, as an ordinary prompt that asked its
 holder already, from its local hit. A partial landing is not kept: a State
 group's slots and a sliding window's retained blocks are shaped for the
 admitted boundary. No failure stops the engine.
-
-Unified workers fill missing transfer policies when publishing the peer
-contract, independently of memory saver. Full history and sliding windows
-advertise the retained suffix. State groups advertise the latest snapshot.
-This leaves explicit recipe policies and the local scheduler layout intact.
 
 ### Faults
 

@@ -13,8 +13,8 @@
 #   half-group FMA chains to its peers over DSMEM, and every CTA rebuilds that kernel's
 #   reduction tree. The kv_a RMSNorm runs in place in the same arithmetic.
 # - The index query is quantized as quantize_index_query_weights does (TRT-LLM's 1x128
-#   scale amax / 448, its IEEE reciprocal, FP32 weights folding the scale and the
-#   score scale), not with a power-of-two scale into BF16 weights.
+#   scale amax / 448 and its IEEE reciprocal). Fold both scales in FP32 and
+#   round once when storing BF16 weights.
 # - The index-K write repeats tokenspeed_triton's instruction sequence for
 #   index_k_layernorm_fp8_scatter (in-thread pairs, butterflies, approximate square
 #   root and full-range divisions) into the packed fp8_scaled plane. Under a KVP
@@ -422,8 +422,6 @@ class DecodeFront:
             raise ValueError(f"tiles must be 1-{MAX_ROWS // 16}, got {tiles}")
         if query_rows <= 0 or query_rows % (8 * HEADS):
             raise ValueError(f"{query_rows} q_b rows do not split into 32 8-row shares")
-        if weights_bf16 and not mxfp4:
-            raise ValueError("weights_bf16 is supported only with mxfp4")
         self.tiles, self.rows = tiles, 16 * tiles
         self.query_rows, self.share = query_rows, query_rows // HEADS
         self.n = DIM + self.share  # weight rows per CTA
@@ -649,11 +647,6 @@ class DecodeFront:
                         )
                         if lane == 0:
                             store_words(at(q_scales_out, b, head), (exp_word,))
-                            fold = mul_rn(head_weights[i], softmax_scale)
-                            if cutlass.const_expr(self.weights_bf16):
-                                store_u16(at(w_out, b, head), gate_bf16_bits(fold))
-                            else:
-                                store_words(at(w_out, b, head), (float_bits(fold),))
                     else:
                         amax = max_f32(abs_f32(values[0]), abs_f32(values[1]))
                         amax = max3_f32(amax, abs_f32(values[2]), abs_f32(values[3]))
@@ -666,8 +659,14 @@ class DecodeFront:
                         store_words(
                             at(q_quant, b, DIM * head + 4 * lane), (pack_fp8(codes),)
                         )
-                        if lane == 0:
-                            fold = mul_rn(mul_rn(head_weights[i], scale), softmax_scale)
+                    if lane == 0:
+                        head_weight = head_weights[i]
+                        if cutlass.const_expr(not self.mxfp4):
+                            head_weight = mul_rn(head_weight, scale)
+                        fold = mul_rn(head_weight, softmax_scale)
+                        if cutlass.const_expr(self.weights_bf16):
+                            store_u16(at(w_out, b, head), gate_bf16_bits(fold))
+                        else:
                             store_words(at(w_out, b, head), (float_bits(fold),))
                     if lane < self.share // 4:
                         b_sums = self.reduce4(w_s + (b * N + DIM + 4 * lane) * 4)
@@ -823,7 +822,7 @@ def compile_front(
         _fake(BFloat16, (rows, width), (width, 1), 16),  # projected
         _fake(Uint8, (rows, q_cols), (q_cols, 1), 16),  # quantized index query
         _fake(
-            Int32 if mxfp4 else Float32, (rows, HEADS), (HEADS, 1), 16
+            Int32 if mxfp4 else w_dtype, (rows, HEADS), (HEADS, 1), 16
         ),  # UE8M0 scales (unused on FP8)
         _fake(w_dtype, (rows, HEADS), (HEADS, 1), 16),  # folded head weights
         Int32(K),

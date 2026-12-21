@@ -3368,9 +3368,9 @@ protected:
         std::int32_t concurrency;
     };
     struct Settings {
-        Role role;
-        std::int32_t interval;  // prefill_decode_interval
-        std::int32_t yield;     // prefill_chunk_yield_tokens
+        Role role{Role::kFused};
+        std::int32_t interval{0};  // prefill_decode_interval
+        std::int32_t yield{0};     // prefill_chunk_yield_tokens
         // The two bounds; empty leaves the config's default.
         std::optional<std::int32_t> cap;
         std::optional<std::int32_t> yield_max_rounds;

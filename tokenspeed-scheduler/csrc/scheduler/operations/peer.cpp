@@ -33,7 +33,6 @@
 #include <spdlog/spdlog.h>
 
 #include "cache/prefix/prefix_hasher.h"
-#include "core/profile_span.h"
 #include "fsm/peer_events.h"
 #include "fsm/storage_events.h"
 #include "scheduler/scheduler.h"

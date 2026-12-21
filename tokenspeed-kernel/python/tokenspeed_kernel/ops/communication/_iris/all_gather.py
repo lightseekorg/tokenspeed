@@ -412,6 +412,7 @@ def iris_pull_allgather_rows(
     RANK: gl.constexpr,
     WIDTH: gl.constexpr,
     PRODUCER_WRITES_THROUGH: gl.constexpr,
+    EXIT_BARRIER: gl.constexpr,
     FLAG_ROWS: gl.constexpr,
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
@@ -421,8 +422,11 @@ def iris_pull_allgather_rows(
 
     Each source holds ceil(rows / WORLD_SIZE) rows of WIDTH features. Copy valid rows in
     rank order into output and mask padding beyond rows. Publish producer writes
-    through ready_flags, then wait for all peer reads before source is reused.
-    PRODUCER_WRITES_THROUGH selects the matching input-publication protocol.
+    through ready_flags. EXIT_BARRIER then waits for all peer reads before
+    source is reused, on the second FLAG_ROWS block of ready_flags; without it
+    the caller must not write source before the group's next collective has
+    passed its entry wait. PRODUCER_WRITES_THROUGH selects the matching
+    input-publication protocol.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
     program = gl.program_id(0)
@@ -461,18 +465,19 @@ def iris_pull_allgather_rows(
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
             mask = (offsets < local_elements) & (destination < rows * WIDTH)
             gl.amd.cdna4.buffer_store(loaded[step], output, destination, mask)
-    # The next producer may reuse the owner scratch.
-    WAIT_VMEM()
-    gl.barrier()
-    _iris_rendezvous(
-        ready_flags + FLAG_ROWS * WORLD_SIZE,
-        heaps,
-        program,
-        epoch,
-        RANK,
-        NUM_WARPS,
-        False,
-    )
+    if EXIT_BARRIER:
+        # The next producer may reuse the owner scratch.
+        WAIT_VMEM()
+        gl.barrier()
+        _iris_rendezvous(
+            ready_flags + FLAG_ROWS * WORLD_SIZE,
+            heaps,
+            program,
+            epoch,
+            RANK,
+            NUM_WARPS,
+            False,
+        )
 
 
 @gluon.jit

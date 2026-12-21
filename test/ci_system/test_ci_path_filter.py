@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import json
 import subprocess
 import sys
@@ -387,7 +407,7 @@ def test_deleted_kernel_solution_file_keeps_its_vendor(tmp_path):
 @pytest.mark.parametrize(
     ("labels", "expected"),
     [
-        (["amd-mi35x-1gpu-test", "amd-mi355-1gpu-bench"], {"amd-mi350"}),
+        (["amd-mi350-1gpu", "amd-mi355-1gpu-bench"], {"amd-mi350"}),
         (["amd-mi450-1gpu", "amd-mi45x-cpu-test"], {"amd-mi450"}),
         (
             [
@@ -400,14 +420,14 @@ def test_deleted_kernel_solution_file_keeps_its_vendor(tmp_path):
         ),
         (["tokenspeed-npu-arm64-1npu", "b200-1gpu"], {"nvidia-x86"}),
         (
-            ["tokenspeed-npu-arm64-1npu", "amd-mi35x-1gpu-test", "amd-mi450-1gpu"],
+            ["tokenspeed-npu-arm64-1npu", "amd-mi350-1gpu", "amd-mi450-1gpu"],
             {"amd-mi350", "amd-mi450"},
         ),
         (["b200-4gpu", "h100-1gpu"], {"nvidia-x86"}),
         (["gb200-4gpu"], {"nvidia-arm"}),
         (["slurm-gb200-4gpu"], {"nvidia-gb200-slurm"}),
         (["slurm-gb300-4gpu"], {"nvidia-gb300-slurm"}),
-        (["b200-1gpu", "amd-mi35x-1gpu-test"], {"nvidia-x86", "amd-mi350"}),
+        (["b200-1gpu", "amd-mi350-1gpu"], {"nvidia-x86", "amd-mi350"}),
     ],
 )
 def test_task_yaml_requires_groups_of_its_runner_labels(tmp_path, labels, expected):
@@ -480,11 +500,24 @@ def test_deleted_tasks_keep_their_directory_exclusions(tmp_path, directory):
         ("test/ci/deepswe/run_deepswe.sh", set()),
         (".github/workflows/nvidia-b200-tests-pack.yml", {"nvidia-x86"}),
         (".github/actions/run-slurm-pack/action.yml", {"nvidia-x86"}),
-        ("test/ci/run_slurm.sh", {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}),
+        (
+            "test/ci/run_slurm.sh",
+            {"nvidia-x86", "nvidia-gb200-slurm", "nvidia-gb300-slurm"},
+        ),
         (
             "test/ci_system/slurm_submit.py",
-            {"nvidia-gb200-slurm", "nvidia-gb300-slurm"},
+            {"nvidia-x86", "nvidia-gb200-slurm", "nvidia-gb300-slurm"},
         ),
+        ("test/ci_system/test_slurm_submit.py", set()),
+        ("test/ci_system/pr_test_scope.py", set(RUNNER_GROUPS)),
+        ("tokenspeed-scheduler/tests/cpp/test_block_pool.cpp", set()),
+        ("tokenspeed-scheduler/python/tests/test_retraction_image.py", set()),
+        ("tokenspeed-scheduler/CMakeLists.txt", set(RUNNER_GROUPS)),
+        (
+            f"{KERNEL}/ops/gemm/_hipblaslt/configs/gcn_arch=gfx950.csv",
+            {"amd-mi350", "amd-mi450"},
+        ),
+        (f"{KERNEL}/ops/gemm/_hipblaslt/tuning.py", set(RUNNER_GROUPS)),
     ],
 )
 def test_runner_group_scoped_paths(path, expected):

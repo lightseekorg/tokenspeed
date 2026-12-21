@@ -59,6 +59,7 @@ from tokenspeed.cli.serve_smg import (
     _gateway_args_with_default_log_level,
     _gateway_args_with_default_policy,
     _gateway_args_with_default_port,
+    _gateway_args_with_default_prometheus_host,
     _gateway_args_with_default_prometheus_port,
     _gateway_args_with_default_reasoning_parser,
     _gateway_args_with_defaults,
@@ -205,6 +206,24 @@ def test_gateway_args_preserve_user_log_level():
     gateway_args = _gateway_args_with_default_log_level(["--log-level", "debug"])
 
     assert gateway_args == ["--log-level", "debug"]
+
+
+def test_gateway_args_prometheus_host_defaults_to_gateway_host():
+    gateway_args = _gateway_args_with_default_prometheus_host(
+        ["--model", "/tmp/x"], "127.0.0.1"
+    )
+
+    assert gateway_args == ["--model", "/tmp/x", "--prometheus-host", "127.0.0.1"]
+
+
+@pytest.mark.parametrize("flag", ["--prometheus-host", "--prometheus-host=0.0.0.0"])
+def test_gateway_args_preserve_user_prometheus_host(flag):
+    gateway_args = [flag] if "=" in flag else [flag, "0.0.0.0"]
+
+    assert (
+        _gateway_args_with_default_prometheus_host(gateway_args, "127.0.0.1")
+        == gateway_args
+    )
 
 
 def test_gateway_args_default_prometheus_port_is_free_port():

@@ -284,7 +284,6 @@ def gluon_dsv41_index_topk_gfx1250(
     SCORE_CHUNK: gl.constexpr,
     CHUNK_N: gl.constexpr,
     TILE_N: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
 ):
     token = gl.program_id(0)
     split = gl.program_id(1)
@@ -743,6 +742,5 @@ def dsv41_index_logits_gfx1250(
         CHUNK_N=chunk_n,
         # One wide tile issues the whole chunk's dependent lookups at once.
         TILE_N=chunk_n & -chunk_n,
-        NUM_WARPS=_NUM_WARPS,
         num_warps=_NUM_WARPS,
     )

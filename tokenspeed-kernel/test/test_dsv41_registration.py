@@ -82,6 +82,7 @@ operations = (
     "index_q_quantize", "selected_attention", "index_score", "index_topk",
     "compressor_tail_scatter", "compressor_pool", "swa_rope_scatter",
     "rope_inplace", "rope_pad_query", "rope_pad_query_swa_scatter",
+    "rmsnorm_quantize_fp8_group32_swa_scatter",
     "rope_quantize_fp8_grouped",
     "dspark_rows", "dspark_anchors", "dspark_block",
 )

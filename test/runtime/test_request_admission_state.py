@@ -56,6 +56,54 @@ DEVICES = [
 ]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("history", [0, 3])
+def test_a_device_admission_binds_and_resets_slots_as_the_host_does(history):
+    """The device binds stop rows and resets admitted slots in one launch each;
+    the slots end in the host's state, rebinding to a shorter stop list too."""
+    finals = []
+    for device in ("cpu", "cuda"):
+        states = RuntimeStates(
+            req_pool_size=4,
+            input_vocab_size=512,
+            vocab_size=512,
+            output_length=4,
+            device=device,
+        )
+        states.init_ngram_state(history)
+        states.spec_candidates_ready.fill_(True)
+        states.stopped.fill_(True)
+        states.valid_cache_lengths.fill_(9)
+        criteria = [StopCriteria((5, 6, 7), 40), StopCriteria((), 12)]
+        states.bind_stop_criteria([1, 2], [3, 1], criteria)
+        rebound = states.bind_stop_criteria(
+            [3, 2], [3, 1], [StopCriteria((8,), 30), criteria[1]]
+        )
+        assert rebound.tolist() == [3]
+        states.reset_states(
+            torch.tensor([3, 1], dtype=torch.int64, device=device),
+            torch.tensor([17, 4], dtype=torch.int32, device=device),
+        )
+        finals.append(
+            [
+                tensor.cpu()
+                for tensor in (
+                    states.stop_token_ids,
+                    states.token_limits,
+                    states.valid_cache_lengths,
+                    states.spec_candidates_ready,
+                    states.stopped,
+                    states.ngram_accepted_tokens,
+                    states.ngram_needs_seed,
+                )
+                if tensor is not None
+            ]
+        )
+    for host, fused in zip(*finals, strict=True):
+        torch.testing.assert_close(fused, host, rtol=0, atol=0)
+    assert finals[1][0][3, :4].tolist() == [8, -1, -1, -1]
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("cause", ["old_limit", "old_stop", "old_large_limit"])
 def test_new_admission_obeys_its_stop_criteria(device, cause):
@@ -163,7 +211,6 @@ def _gpu_sampler():
     return TritonSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="per-request",
             logprob_order="torch",
             max_bs=1,

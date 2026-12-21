@@ -62,23 +62,31 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa:
 NUM_WARPS = 8
 STEP = 17
 Q = gl.constexpr(ip.SET_QUERIES)
+# Each geometry's tiles: Small's 4608-wide rows split 4096 + 512, the
+# half-width geometry's 2304 2048 + 256 (a masked second tile). The rows
+# place the tasks the same way at both geometries, so the half width runs
+# only some of Small's row counts.
+SMALL, HALF = ip.GEOMETRIES
+
+
+def _cases(small, half):
+    """``(dims, *case)`` params of ``small`` at Small and ``half`` at the
+    half width, ids ``{case}-h{hidden}``."""
+    return [
+        pytest.param(d, *case, id="-".join([*map(str, case), f"h{d.hidden}"]))
+        for d, cases in ((SMALL, small), (HALF, half))
+        for case in cases
+    ]
+
+
 # The sweep's tasks (a row and query each) run in rounds past the grid. Each
 # row count sweeps 1, 3 or 7 stored blocks (a runtime count).
-SWEEP_CASES = [
-    pytest.param(rows, chain, stored, id=f"{rows}-{chain}-{stored}")
-    for (rows, chain), stored in zip(
-        [(1, 1), (4, 4), (8, 8), (16, 8), (32, 8), (64, 8)], [1, 3, 7] * 2
-    )
-]
+SWEEP = [(1, 1, 1), (4, 4, 3), (8, 8, 7), (16, 8, 1), (32, 8, 3), (64, 8, 7)]
+SWEEP_CASES = _cases(SWEEP, [(1, 1, 1), (4, 4, 3), (64, 8, 7)])
 # The MLP mix and the attention norm take a task a row, the same code at
-# every row count: one row, a verify block and the largest launch cover
-# their placements.
-ROWS = [(1, 1), (8, 8), (64, 8)]
-# Each geometry's tiles: Small's 4608-wide rows split 4096 + 512, the
-# half-width geometry's 2304 2048 + 256 (a masked second tile).
-GEOMETRIES = pytest.mark.parametrize(
-    "dims", ip.GEOMETRIES, ids=[f"h{d.hidden}" for d in ip.GEOMETRIES]
-)
+# every row count: one row, a verify block and the largest launch (whose
+# tasks reach the grid's last CTA) cover their placements.
+ROW_CASES = _cases([(1, 1), (8, 8), (64, 8)], [(64, 8)])
 
 
 @gluon.jit
@@ -106,8 +114,7 @@ def _sweep_kernel(scratch, step, sweep, PLAN: gl.constexpr):
         )
 
 
-@GEOMETRIES
-@pytest.mark.parametrize("rows,chain,stored", SWEEP_CASES)
+@pytest.mark.parametrize("dims,rows,chain,stored", SWEEP_CASES)
 def test_sweep_is_the_regular_kernel(dims, rows, chain, stored):
     """The new block set's partials over ``stored`` blocks and this launch's
     candidate (from its mailbox) equal the regular partials kernel's over
@@ -180,8 +187,7 @@ def _boundary_mlp_mix_kernel(scratch, step, query, PLAN: gl.constexpr):
         )
 
 
-@GEOMETRIES
-@pytest.mark.parametrize("rows,chain", ROWS)
+@pytest.mark.parametrize("dims,rows,chain", ROW_CASES)
 def test_boundary_mlp_mix_is_the_regular_kernel(dims, rows, chain):
     """A boundary layer's MLP mix of the one term ``A`` over the new set's
     partial (from the sweep's mailbox regions) is bit for bit the regular
@@ -250,8 +256,7 @@ def _norm_kernel(scratch, step, terms, cand_out, gain, PLAN: gl.constexpr):
         )
 
 
-@GEOMETRIES
-@pytest.mark.parametrize("rows,chain", ROWS)
+@pytest.mark.parametrize("dims,rows,chain", ROW_CASES)
 def test_layer0_attention_norm_is_the_regular_kernel(dims, rows, chain):
     """Layer 0's attention input is the regular path's ``attn_norm`` of the
     embedding (``rmsnorm_precision``, no mix) bit for bit, over enough

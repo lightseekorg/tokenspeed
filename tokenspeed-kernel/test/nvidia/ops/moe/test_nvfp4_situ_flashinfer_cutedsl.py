@@ -181,8 +181,11 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
 
 
 @requires_cutedsl_situ
+@pytest.mark.parametrize("fused_finalize", [True, False])
 @pytest.mark.parametrize("ep_rank,ep_size", [(0, 1), (0, 2), (1, 2)])
-def test_routed_moe_matches_dequant_reference_and_trtllm(ep_rank, ep_size) -> None:
+def test_routed_moe_matches_dequant_reference_and_trtllm(
+    ep_rank, ep_size, fused_finalize
+) -> None:
     from flashinfer import fp4_quantize
     from tokenspeed_kernel.ops.moe.flashinfer import (
         flashinfer_trtllm_nvfp4_situ_moe_weights,
@@ -224,7 +227,7 @@ def test_routed_moe_matches_dequant_reference_and_trtllm(ep_rank, ep_size) -> No
 
     def run_cute(x):
         return flashinfer_cutedsl_nvfp4_situ_routed_moe_apply(
-            {},
+            {"cutlass_fused_finalize": fused_finalize},
             x,
             cute,
             router_logits=None,
@@ -254,18 +257,71 @@ def test_routed_moe_matches_dequant_reference_and_trtllm(ep_rank, ep_size) -> No
     assert cute_err < 1.5 * serving_err + 0.005, f"{cute_err=:.4f} {serving_err=:.4f}"
 
     # An NVFP4 pair from the latent projection gives the BF16-input result.
-    # The finalize adds experts with BF16 atomics in arrival order, so runs
-    # differ by rounding (measured 4.5e-3 here); a wrong layout is O(1).
+    # The fused finalize adds experts with BF16 atomics in arrival order, so
+    # runs differ by rounding (measured 4.5e-3 here); a wrong layout is O(1).
+    # The separate finalize sums in slot order, so the two agree exactly.
     x_fp4, x_sf = fp4_quantize(
         hidden_states, cute.w13_input_scale_quant, is_sf_swizzled_layout=False
     )
     prequantized = run_cute((x_fp4, x_sf))
     torch.cuda.synchronize()
-    assert _rel_l2(prequantized, actual) < 1e-2
+    if fused_finalize:
+        assert _rel_l2(prequantized, actual) < 1e-2
+    else:
+        assert torch.equal(prequantized, actual)
 
 
 @requires_cutedsl_situ
-def test_routed_moe_compiles_once_for_any_row_count() -> None:
+@pytest.mark.parametrize("ep_rank,ep_size", [(0, 1), (1, 2)])
+@pytest.mark.parametrize("num_tokens", [1, 37, 300])
+def test_separate_finalize_is_run_to_run_bitwise(ep_rank, ep_size, num_tokens) -> None:
+    """``cutlass_fused_finalize=False`` (forced by ``--numerics rl-bitwise``)
+    repeats bit for bit; the fused finalize's atomics do not."""
+    from tokenspeed_kernel.ops.moe.flashinfer_cutedsl import (
+        flashinfer_cutedsl_nvfp4_situ_moe_weights,
+        flashinfer_cutedsl_nvfp4_situ_routed_moe_apply,
+    )
+
+    generator = torch.Generator().manual_seed(20261218 + num_tokens)
+    w13, w2 = _weights(generator)
+    raw = _checkpoint(w13, w2, unit_scale=False)
+    num_local_experts = NUM_EXPERTS // ep_size
+    first_expert = ep_rank * num_local_experts
+    raw = {
+        name: (
+            value
+            if name == "w13_input_scale"
+            else value[first_expert : first_expert + num_local_experts]
+        )
+        for name, value in raw.items()
+    }
+    cute = _Experts(raw, ep_rank=ep_rank, ep_size=ep_size).cuda()
+    flashinfer_cutedsl_nvfp4_situ_moe_weights({}, cute)
+    hidden_states = (
+        (torch.randn(num_tokens, HIDDEN, generator=generator) * 0.2).bfloat16().cuda()
+    )
+    topk_ids, topk_weights = _routing(generator, num_tokens)
+    outs = [
+        flashinfer_cutedsl_nvfp4_situ_routed_moe_apply(
+            {"cutlass_fused_finalize": False},
+            hidden_states,
+            cute,
+            router_logits=None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        )
+        for _ in range(20)
+    ]
+    torch.cuda.synchronize()
+    # Nonlocal routes leave rows zero; require a nonzero result to compare.
+    assert outs[0].abs().sum() > 0
+    for out in outs[1:]:
+        assert torch.equal(out, outs[0])
+
+
+@requires_cutedsl_situ
+@pytest.mark.parametrize("fused_finalize", [True, False])
+def test_routed_moe_compiles_once_for_any_row_count(fused_finalize) -> None:
     """The fixed tactic keys no compile on the row count."""
     from tokenspeed_kernel.ops.moe.flashinfer_cutedsl import (
         flashinfer_cutedsl_nvfp4_situ_moe_weights,
@@ -282,7 +338,7 @@ def test_routed_moe_compiles_once_for_any_row_count() -> None:
         hidden_states = torch.randn(num_tokens, HIDDEN, generator=generator)
         topk_ids, topk_weights = _routing(generator, num_tokens)
         return flashinfer_cutedsl_nvfp4_situ_routed_moe_apply(
-            {},
+            {"cutlass_fused_finalize": fused_finalize},
             hidden_states.bfloat16().cuda(),
             cute,
             router_logits=None,

@@ -121,6 +121,7 @@ def _post_norm_residual_pre_norm_kernel(
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
     RETURN_PRE_FP32: tl.constexpr,
+    PRE_BF16_WRITE_THROUGH: tl.constexpr,
     MAILBOX: tl.constexpr,
     MAILBOX_BLOCK_WIDTH: tl.constexpr,
     MAILBOX_BLOCK_STRIDE: tl.constexpr,
@@ -179,9 +180,21 @@ def _post_norm_residual_pre_norm_kernel(
         pre *= _centered_bf16(weight, pre_weight_offset)
         if RETURN_PRE_FP32:
             tl.store(out_pre_fp32_ptr + row * width + offsets, pre, mask=mask)
-        tl.store(
-            out_pre_bf16_ptr + row * width + offsets, pre.to(tl.bfloat16), mask=mask
-        )
+        if PRE_BF16_WRITE_THROUGH:
+            # Peers read these rows next (an Iris gather's source), which then
+            # needs no release of its own.
+            tl.store(
+                out_pre_bf16_ptr + row * width + offsets,
+                pre.to(tl.bfloat16),
+                mask=mask,
+                cache_modifier=".wt",
+            )
+        else:
+            tl.store(
+                out_pre_bf16_ptr + row * width + offsets,
+                pre.to(tl.bfloat16),
+                mask=mask,
+            )
 
 
 @register_kernel(
@@ -230,6 +243,7 @@ def triton_post_norm_residual_pre_norm(
         branch_sentinel,
         branch_ranks,
         return_pre_fp32=True,
+        pre_bf16_out=None,
     )
 
 
@@ -249,12 +263,15 @@ def _launch_post_norm_residual_pre_norm(
     branch_ranks: int,
     *,
     return_pre_fp32: bool,
+    pre_bf16_out: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """The fused layer boundary as one Triton program per row.
 
     Same contract as the dispatcher ``post_norm_residual_pre_norm``, except that
     a mailbox branch holds one block per rank to gather, never partials to
     reduce; every step stays FP32 and only the BF16 pre-norm rounds.
+    ``pre_bf16_out``, when given, receives the BF16 pre-norm rows with
+    write-through stores instead of new storage.
     """
     if stream.ndim != 2:
         raise ValueError("the residual stream must be [rows, width]")
@@ -294,15 +311,31 @@ def _launch_post_norm_residual_pre_norm(
             raise ValueError(f"{name} must match the final dimension")
     if not stream.is_cuda:
         raise ValueError("all operands must be GPU tensors")
+    if pre_bf16_out is not None:
+        if pre_weight is None:
+            raise ValueError("pre_bf16_out needs the pre-norm")
+        if (
+            pre_bf16_out.shape != (rows, width)
+            or pre_bf16_out.dtype != torch.bfloat16
+            or not pre_bf16_out.is_contiguous()
+            or pre_bf16_out.device != stream.device
+        ):
+            raise ValueError(
+                "pre_bf16_out must be contiguous BF16 [rows, width] on the stream's device"
+            )
     stream_values = stream.contiguous()
     branch_values = branch if branch_sentinel is not None else branch.contiguous()
     out_stream = torch.empty_like(stream_values)
     has_pre = pre_weight is not None
     pre_fp32 = torch.empty_like(stream_values) if has_pre and return_pre_fp32 else None
     pre_bf16 = (
-        torch.empty((rows, width), dtype=torch.bfloat16, device=stream.device)
-        if has_pre
-        else None
+        pre_bf16_out
+        if pre_bf16_out is not None
+        else (
+            torch.empty((rows, width), dtype=torch.bfloat16, device=stream.device)
+            if has_pre
+            else None
+        )
     )
     sentinel = 0 if branch_sentinel is None else branch_sentinel
     if rows == 0:
@@ -335,6 +368,7 @@ def _launch_post_norm_residual_pre_norm(
         BLOCK=block,
         ENABLE_PDL=use_pdl,
         RETURN_PRE_FP32=return_pre_fp32,
+        PRE_BF16_WRITE_THROUGH=pre_bf16_out is not None,
         MAILBOX=branch_sentinel is not None,
         MAILBOX_BLOCK_WIDTH=block_width,
         MAILBOX_BLOCK_STRIDE=block_stride,

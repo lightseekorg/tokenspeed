@@ -35,14 +35,17 @@ Dependencies are split by purpose:
   that backend, such as kernel libraries and Mooncake.
 
 Both files are combined into install_requires and recorded in wheel
-metadata. During a source or editable build, the native build step also
-installs the core backend file before compiling. Third-party dependencies are
-installed by the outer package installer from the generated metadata. They are
-not optional despite being kept in a separate file.
+metadata. Isolated PEP 517 wheel and editable builds receive the selected
+backend's native build requirements from ``_build_backend.py`` and skip the
+nested pip install; legacy direct ``setup.py`` invocations install the CUDA
+core requirements before compiling. Third-party dependencies are installed by
+the outer package installer from the generated metadata. They are not optional
+despite being kept in a separate file.
 
 TOKENSPEED_KERNEL_CUDA_VARIANT=cu129 selects CUDA 12 CuTe metadata and omits
 CUDA-13-only KDA AOT. The outer installer supplies these dependencies, so the
-cu129 build skips the nested pip install.
+cu129 build omits them from the PEP 517 build hooks and skips the nested pip
+install.
 
 Kernel compilation
 ==================
@@ -54,8 +57,8 @@ identity, so CUDA 12/13 and architecture changes invalidate them in either
 direction. The cu129 source recipe always rebuilds its in-tree CUDA kernels.
 """
 
-import ctypes
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -78,9 +81,36 @@ ROOT = Path(__file__).resolve().parent
 REQUIREMENTS_DIR = ROOT / "requirements"
 THIRDPARTY_DIR = ROOT / "tokenspeed_kernel" / "thirdparty"
 BASE_VERSION = "0.1.5"
-BACKEND_ENV = "TOKENSPEED_KERNEL_BACKEND"
-VALID_BACKENDS = {"cuda", "rocm", "npu"}
 DEFAULT_CUDA_ARCHS = ("100a", "103a")
+
+
+def _load_build_backend():
+    backend_path = ROOT / "_build_backend.py"
+    module = sys.modules.get("_build_backend")
+    if (
+        module is not None
+        and getattr(module, "__file__", None) is not None
+        and Path(module.__file__).resolve() == backend_path
+    ):
+        return module
+    spec = importlib.util.spec_from_file_location(
+        "_tokenspeed_kernel_build_backend", backend_path
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load build backend from {backend_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_build_backend = _load_build_backend()
+BACKEND_ENV = _build_backend.BACKEND_ENV
+VALID_BACKENDS = _build_backend.VALID_BACKENDS
+SKIP_NESTED_PIP_ENV = _build_backend.SKIP_NESTED_PIP_ENV
+_is_cuda_platform = _build_backend._is_cuda_platform
+_is_rocm_platform = _build_backend._is_rocm_platform
+_selected_backend = _build_backend._selected_backend
+_read_requirements = _build_backend._read_requirements
 
 # CUDA kernels source and output directories
 CUDA_CSRC_DIR = THIRDPARTY_DIR / "cuda" / "csrc"
@@ -195,102 +225,6 @@ def _package_version() -> str:
         return BASE_VERSION
 
     return f"{BASE_VERSION}.dev{_version_date()}+git{_git_sha()}"
-
-
-def _is_cuda_platform() -> bool:
-    def toolkit_available() -> bool:
-        if shutil.which(NVCC) is not None:
-            return True
-        cuda_home = Path(CUDA_HOME)
-        return (cuda_home / "bin" / "nvcc").exists()
-
-    for lib_name in ("libcuda.so.1", "libcuda.so"):
-        try:
-            libcuda = ctypes.CDLL(lib_name)
-            break
-        except OSError:
-            pass
-    else:
-        return toolkit_available()
-
-    try:
-        if libcuda.cuInit(0) != 0:
-            return toolkit_available()
-        count = ctypes.c_int()
-        if libcuda.cuDeviceGetCount(ctypes.byref(count)) != 0:
-            return toolkit_available()
-        if count.value > 0:
-            return True
-    except AttributeError:
-        pass
-
-    return toolkit_available()
-
-
-def _is_rocm_platform() -> bool:
-    rocm_env_names = (
-        "ROCM_HOME",
-        "ROCM_PATH",
-        "ROCM_VERSION",
-        "HIP_PATH",
-        "HIP_PLATFORM",
-    )
-    if any(os.environ.get(name) for name in rocm_env_names):
-        return True
-    if shutil.which("hipcc") is not None:
-        return True
-    if Path("/dev/kfd").exists():
-        return True
-    return Path("/opt/rocm").exists()
-
-
-def _selected_backend() -> str:
-    override = os.environ.get(BACKEND_ENV, "").strip().lower()
-    if override:
-        if override not in VALID_BACKENDS:
-            valid = ", ".join(sorted(VALID_BACKENDS))
-            raise RuntimeError(f"{BACKEND_ENV} must be one of: {valid}")
-        return override
-
-    if _is_cuda_platform():
-        return "cuda"
-    if _is_rocm_platform():
-        return "rocm"
-
-    raise RuntimeError(
-        "Unable to detect CUDA or ROCm for tokenspeed_kernel dependencies. "
-        f"Set {BACKEND_ENV}=cuda, {BACKEND_ENV}=rocm, or {BACKEND_ENV}=npu."
-    )
-
-
-def _read_requirements(path: Path, seen=None) -> list[str]:
-    seen = seen or set()
-    path = path.resolve()
-    if path in seen:
-        return []
-    seen.add(path)
-
-    requirements = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        include = None
-        if line.startswith("-r ") or line.startswith("--requirement "):
-            include = line.split(maxsplit=1)[1]
-        elif line.startswith("-r") and len(line) > 2:
-            include = line[2:].strip()
-        elif line.startswith("--requirement="):
-            include = line.split("=", maxsplit=1)[1].strip()
-        if include:
-            requirements.extend(_read_requirements(path.parent / include, seen))
-            continue
-        if line.startswith("-"):
-            # Installer options such as --extra-index-url are not valid
-            # project dependency metadata.
-            continue
-        requirements.append(line)
-    return requirements
 
 
 def _selected_install_requires() -> list[str]:
@@ -1115,10 +1049,11 @@ class BuildNative(Command):
 
     def run(self):
         backend = _selected_backend()
-        _install_backend_build_requirements(getattr(self, "verbose", False))
         if backend != "cuda":
             print("CUDA backend not selected; skipping CUDA kernel build")
             return
+        if not os.environ.get(SKIP_NESTED_PIP_ENV):
+            _install_backend_build_requirements(getattr(self, "verbose", False))
 
         self.run_command("build_ext")
 
@@ -1185,6 +1120,13 @@ setup(
         # Optional JIT adapters: fused AllGather quantization, the
         # stand-alone block-scaled batched GEMM, and the routed MXFP4 SiTU
         # MoE's stand-alone trtllm-gen FC1 (with its FC2 config queries).
+        "tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor": [
+            "LICENSE",
+            "NOTICE",
+        ],
+        "tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts": [
+            "prims_ts_attn_score_configs.json",
+        ],
         "tokenspeed_kernel.thirdparty.flashinfer": [
             "allgather_quant.cu",
             "sm90_moe.patch",

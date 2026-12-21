@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import torch
+from tokenspeed_kernel.ops.communication import DeferredExpertRows
+from tokenspeed_kernel.ops.quantization import MXFP8Rows
 
 from tokenspeed.runtime.distributed.mapping import Group
 
@@ -389,13 +391,28 @@ class CommBackend(ABC):
         return tuple(self.all_reduce(value, group, op=op) for value in tensors)
 
     def supports_all_reduce_mhc_norm(
-        self, x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+        self,
+        x: torch.Tensor,
+        norm_weight: torch.Tensor,
+        group: Group,
+        *,
+        routed_top_k: int | None = None,
     ) -> bool:
         """Whether the prepared group can fuse the anticipated output spec of x."""
         return False
 
     def all_reduce_mhc_norm(
-        self, x, residual, post, comb, pre, weight, eps, group: Group
+        self,
+        x: torch.Tensor | DeferredExpertRows,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        eps,
+        group: Group,
+        *,
+        fp8_out: MXFP8Rows | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Execute admitted fusion; return residual/norm outputs or raise."""
         raise NotImplementedError(

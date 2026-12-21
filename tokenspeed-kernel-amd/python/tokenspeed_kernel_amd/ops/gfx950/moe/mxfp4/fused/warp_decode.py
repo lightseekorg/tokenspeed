@@ -410,11 +410,9 @@ def _warp_decode_stage1_coop_compute(
         False,  # WITH_X_MX_SCALE (per-tensor x scale only)
         True,  # WITH_W_MX_SCALE (e8m0 block scales)
         "swizzle",  # SCALE_LOAD_MODE -> W_SCALE_VIA_LDS unswizzle
-        gl.int32,
         (1, 1, 1),  # NUM_SUBTILES
         EVEN_K,
-        False,  # USE_GATHER
-        NUM_WARPS,
+        NUM_WARPS=NUM_WARPS,
         W_PRESHUFFLED=W_PRESHUFFLED,
         W_VIA_VGPR=False,
         W_PREFETCH=True,

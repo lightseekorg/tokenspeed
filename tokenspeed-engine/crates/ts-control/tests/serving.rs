@@ -51,7 +51,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, Subsystems,
+        LoopError, PrefillDelay, Ranks, SpeculativeLanding, Subsystems,
     },
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
@@ -167,6 +167,7 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
     let resident_requests = setup.resident_requests.unwrap_or(8);
     let host_blocks = setup.l3_host_blocks.unwrap_or(1024);
     let forced_interval = setup.debug_force_retraction_interval.unwrap_or(3);
+    let (hold_plans, hold_blocks) = setup.store_hold.unwrap_or((0, 0));
     let policy = if setup.deferred_allocation {
         "Deferred"
     } else {
@@ -187,7 +188,9 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
         Tiers::HostL2 => {
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
-             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough"
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
+             cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks = (\n\
+                 (None, None) if cfg.role == ts.SchedulerConfig.Role.D else (hold_plans, hold_blocks))"
         }
         Tiers::HostL2WriteBack => {
             "cfg.disable_l2_cache = False\n\
@@ -217,6 +220,8 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
+             cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks = (\n\
+                 (None, None) if cfg.role == ts.SchedulerConfig.Role.D else (hold_plans, hold_blocks))\n\
              cfg.enable_l3_storage = True\n\
              cfg.storage_config = ts.StorageConfig(\n\
                  8, 8, storage_host_credits, 64, 1024, 1, 10**9, 10**9,\n\
@@ -259,6 +264,7 @@ cfg.num_device_pages = ({device_pages} - 1) // {kv_shard_count} + 1
 cfg.num_snapshot_pages = 1
 cfg.enable_kv_cache_events = {kv_events}
 forced_interval = {forced_interval}
+hold_plans, hold_blocks = {hold_plans}, {hold_blocks}
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity=16,
                                         total_pages={device_pages}, attn_kind=ts.AttnKind.Full,
                                         cache_blocks_per_lcm_block={kv_shard_count},
@@ -565,7 +571,7 @@ fn lowest_allowed_but_not(handle: u64, avoid: i32) -> i32 {
 }
 
 /// A D-role landing: the drafter candidates and the slot made ready.
-type Landing = (Option<(i32, Vec<i32>)>, Option<i32>);
+type Landing = (Option<SpeculativeLanding>, Option<i32>);
 
 /// What two PD engines' stand-in transfer peers share, by room.
 #[derive(Default)]
@@ -588,6 +594,8 @@ struct WireRoom {
     preallocated: Option<i32>,
     /// The prefill engine sent the KV and this first token.
     sent: Option<i32>,
+    candidates: Option<Vec<i32>>,
+    draft_probs_by_rank: Vec<Bytes>,
     /// The prefill ranks that sent their part of the KV.
     sent_by: Vec<usize>,
     /// The transfer breaks.
@@ -785,7 +793,8 @@ impl TransferPeer for FakePeer {
                                 ),
                                 cached_tokens: 0,
                                 bootstrap_logprob: None,
-                                spec_candidate_ids: None,
+                                spec_candidate_ids: room.candidates.clone(),
+                                draft_bootstrap: room.draft_probs_by_rank.get(rank).cloned(),
                                 request_pool_index: room
                                     .preallocated
                                     .expect("admitted before the KV moved"),
@@ -1276,7 +1285,7 @@ impl DataPlane for FakeDevice {
 
     fn land(
         &mut self,
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     ) -> Result<(), DataPlaneError> {
         self.landed
@@ -2080,6 +2089,7 @@ struct Pd {
 struct Setup {
     /// Complete the in-flight forward while Control is admitting this request.
     finish_forward_on_admit: Option<&'static str>,
+    required_draft_width: Option<usize>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
     /// Keep test producers alive through post-run gauge assertions.
@@ -2160,6 +2170,10 @@ struct Setup {
     cache_ack_polls: Option<fn(usize) -> usize>,
     /// The devices acknowledge no cache op until the test opens their gates.
     held_cache_acks: bool,
+    /// Write-through to the local Host L2 (`Tiers::HostL2`, `Tiers::L3`):
+    /// the Host store hold's caps, (max plans, max blocks); both 0, no hold,
+    /// when unset.
+    store_hold: Option<(i32, i32)>,
     /// Give only this rank a write-through Host cache to exercise a
     /// rank-local finish store with a real scheduler.
     host_l2_rank: Option<usize>,
@@ -2233,6 +2247,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
     }
     LoopConfig {
         in_flight_depth,
+        required_draft_width: setup.required_draft_width,
         limits: IngressLimits {
             vocab_size: 100_000,
             eos_token_ids: Vec::new(),
@@ -4544,6 +4559,17 @@ async fn eager_grammar_waits_for_prefill_before_reading_new_requests() {
     warmup_req.sampling_params.regex = Some("a(b|x)".to_owned());
     let warmup = engine.client.generate(warmup_req).await.unwrap();
     assert_eq!(tokens(&collect(warmup).await), [0]);
+    // The warmup's last token arrives while its overlapped decode is still
+    // in flight. Closing the gate on that decode would hold back the next
+    // prefill, whose grammar needs every earlier forward committed.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *engine.ranks[0].commits.lock().unwrap() < engine.ranks[0].plans.lock().unwrap().len()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("warmup forwards never committed");
     let plans_before = engine.ranks[0].plans.lock().unwrap().len();
     let commits_before = *engine.ranks[0].commits.lock().unwrap();
 
@@ -7508,6 +7534,82 @@ fn a_prefill_abort_waits_for_its_outstanding_forward_results() {
         assert!(rank.forwards > 0 && rank.forwards < 12);
         assert_eq!(rank.released.len(), 1);
         assert_eq!(rank.released[0].0, "prefilling");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_remote_draft_aborts_only_requests_needing_first_verify() {
+    let mut payload = vec![0; 1 + 4 * 100_000];
+    let candidate = 1 + 4 * 1001;
+    payload[candidate..candidate + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+    let q = Bytes::from(payload);
+    let mut sentinel = vec![0];
+    sentinel.extend((0..100_000).flat_map(|_| 3.0_f32.to_le_bytes()));
+    let room = |candidates, draft_probs_by_rank| WireRoom {
+        sent: Some(1000),
+        sent_by: vec![0],
+        candidates,
+        draft_probs_by_rank,
+        ..WireRoom::default()
+    };
+    let ids = Some(vec![1000, 1001]);
+    let wire = Wire {
+        prefill_ranks: 1,
+        rooms: HashMap::from([
+            (70, room(ids.clone(), vec![])),
+            (71, room(None, vec![])),
+            (72, room(ids.clone(), vec![q.clone()])),
+            (73, room(None, vec![])),
+            (74, room(ids.clone(), vec![q.clone(), q.clone()])),
+            (75, room(ids, vec![q.clone(), sentinel.into()])),
+        ]),
+        ..Wire::default()
+    };
+    let decode = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: Arc::new(Mutex::new(wire)),
+            }),
+            required_draft_width: Some(2),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let requests = vec![
+        disaggregated("ids-only", 70, 20, 2),
+        disaggregated("no-candidates", 71, 20, 2),
+        disaggregated("missing-on-one-rank", 72, 20, 2),
+        disaggregated("sentinel-on-one-rank", 75, 20, 2),
+        disaggregated("terminal-anchor", 73, 20, 1),
+        disaggregated("complete", 74, 20, 2),
+    ];
+    let results = run_all(&decode.client, requests).await;
+    for chunks in &results[..4] {
+        let last = chunks.last().unwrap();
+        assert_eq!(last.finish_reason.as_deref(), Some("abort"));
+        let details = &last.finish_details.as_ref().unwrap().0;
+        assert!(details.iter().any(|(key, value)| {
+            key == "message" && matches!(value, Value::Str(text) if text.contains("matching candidates and full FP32 q"))
+        }));
+    }
+    assert_eq!(tokens(&results[4]), [1000]);
+    assert_eq!(
+        results[4].last().unwrap().finish_reason.as_deref(),
+        Some("length")
+    );
+    assert_eq!(tokens(&results[5]), [1000, 1001]);
+    decode.settle().await;
+    for rank in &decode.ranks {
+        let landed = rank.landed.lock().unwrap();
+        assert_eq!(landed.len(), 1);
+        let (slot, ids, payload) = landed[0].0.as_ref().unwrap();
+        assert_eq!(Some(*slot), landed[0].1);
+        assert_eq!(ids, &[1000, 1001]);
+        assert_eq!(payload.as_ref(), Some(&q));
     }
 }
 
@@ -11125,22 +11227,27 @@ async fn memory_release_waits_for_the_host_stores_in_flight() {
     // late. Under write-through a finished request's prefix is stored to the
     // Host; under write-back, what the third of three 3000-token prompts
     // evicts of the first one. Either way the KV cache cannot be cleared, nor
-    // released, until the stores land.
+    // released, until the stores land. Under write-through with the Host
+    // store hold, the decode-only plans and the finish hold the stores in the
+    // scheduler: the loop keeps planning until a plan emits them, and the
+    // release waits for them as for any store in flight.
     for layout in [
         Layout::Single,
         Layout::Tp(2),
         Layout::TpKvp(2, 2),
         Layout::Dp(2),
     ] {
-        for (tiers, prompts) in [
-            (Tiers::HostL2, &[("r1", 0, 65)][..]),
+        for (tiers, prompts, store_hold) in [
+            (Tiers::HostL2, &[("r1", 0, 65)][..], None),
+            (Tiers::HostL2, &[("r1", 0, 65)][..], Some((4, 64))),
             (
                 Tiers::HostL2WriteBack,
                 &[("a", 0, 3000), ("b", 10_000, 3000), ("c", 20_000, 3000)][..],
+                None,
             ),
         ] {
             let write_back = matches!(tiers, Tiers::HostL2WriteBack);
-            let case = format!("{layout:?}, write-back {write_back}");
+            let case = format!("{layout:?}, write-back {write_back}, store hold {store_hold:?}");
             let num_engines = layout.sizes().2;
             let engine = start_ranks_with(
                 layout,
@@ -11149,6 +11256,7 @@ async fn memory_release_waits_for_the_host_stores_in_flight() {
                 Setup {
                     cache_ack_polls: Some(|rank| 3 * (rank % 2)),
                     held_cache_acks: true,
+                    store_hold,
                     ..Setup::default()
                 },
             )

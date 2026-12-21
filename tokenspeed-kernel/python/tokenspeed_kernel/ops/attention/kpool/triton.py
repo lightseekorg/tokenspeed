@@ -173,9 +173,9 @@ def triton_kpool_decode_append(
 
 @functools.lru_cache(maxsize=1)
 def _load_gvr_topk():
-    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import gvr_topk
 
-    return cute_dsl
+    return gvr_topk
 
 
 def _use_gvr_topk(topk_pools: int) -> bool:
@@ -189,7 +189,7 @@ def warmup_dense_kpool_decode_fallback(topk_pools: int, device: torch.device) ->
         from tokenspeed_kernel.platform import pdl_enabled
 
         _load_gvr_topk().warmup_gvr_prefill_topk(
-            topk_pools, torch.float32, device, pdl=pdl_enabled()
+            topk_pools, torch.float32, device, pdl=pdl_enabled(), deterministic=False
         )
 
 
@@ -447,6 +447,7 @@ def _select_part_candidates_dense(
                 q_len_per_req=1,
                 max_seq_len=max_num_pools,
                 out=tile_positions,
+                deterministic=False,
             )
         else:
             tile_positions[:, :take].copy_(
@@ -565,6 +566,7 @@ def _select_pools_dense(
                 q_len_per_req=1,
                 max_seq_len=max_num_pools,
                 out=pool_indices[start:end],
+                deterministic=False,
             )
         else:
             selected = torch.topk(logits, k=topk_pools, dim=-1, sorted=False).indices

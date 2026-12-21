@@ -5,13 +5,13 @@ Use this reference to coordinate checkpoint and distributed weight updates, weig
 ## Weight versions
 
 The weight loads (see [RL weight updates](#rl-weight-updates)) take an
-optional `weight_version`. With L3 storage on, it names the namespace that new
+optional `weight_version`. With L3 storage or peer prefix sharing on, it names the namespace that new
 pages publish under (`--weight-version` names the first one), and it changes
 only after the load succeeds on every rank. A new `weight_version` requires
 `flush_cache=True`, and a flushed load must name its version, so independent
 checkpoints cannot share a namespace. Intermediate loads pass `None` to keep
-the current one until the last load flushes. Without L3 storage the engine
-keeps no version.
+the current one until the last load flushes. Without L3 storage and peer
+prefix sharing the engine keeps no version.
 
 ## RL weight updates
 
@@ -56,6 +56,20 @@ joins inherits it, and weight broadcasts stage through those small buffers;
 the engine warns when it joins. For RL weight sync on a single-GPU engine, set
 `NCCL_BUFFSIZE` in the server environment (for example `4194304`, NCCL's
 default); an explicit setting is never overridden.
+
+### Sharing GPUs with a trainer
+
+Size the cache for the largest increase in colocated memory use between
+cache profiling and any rollout, including resume. If the trainer uses
+6 GiB per GPU at startup and keeps 9 GiB after training, set
+`--gpu-memory-reserve-gib 3`. The initial 6 GiB is already unavailable.
+Use the largest increase across GPUs and add a margin for variation.
+
+TokenSpeed subtracts this reserve once when sizing the cache. It adds to
+the headroom from `--gpu-memory-utilization` and still applies with
+`--disable-cudagraph-memory-reserve`. Resume restores the original pool
+size. The reserve does not enforce a process memory limit or cover
+unexpected runtime peaks.
 
 <a id="releasing-gpu-memory---enable-memory-saver"></a>
 ### GPU memory release with the `--enable-memory-saver` flag
@@ -243,7 +257,8 @@ like the distributed update does.
 with one default: a flushed Mooncake update publishes `weight_version =
 str(version)` when none is given (an explicit value wins). An unflushed
 update keeps the current namespace unless one is given, and with L3 storage
-a new `weight_version` still requires `flush_cache=true`. A successful update
+or peer prefix sharing a new `weight_version` still requires
+`flush_cache=true`. A successful update
 stamps the version into generation metadata.
 
 ### Trainer-side contract
