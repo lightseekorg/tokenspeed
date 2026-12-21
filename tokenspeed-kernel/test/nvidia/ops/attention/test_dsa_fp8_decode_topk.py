@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The fused CuTe DSL decode top-k against an FP32 reference and a sort oracle.
+"""Ordered FP8 paged decode top-k against an FP32 reference and a sort oracle.
 
 Logits must match the FP32 reference of the DeepGEMM leaf's contract (the
 head-weighted ReLU scores of the dequantized keys, non-finite values scrubbed)
@@ -38,7 +38,23 @@ from utils import assert_no_cute_compile, is_nvidia, move_pages_past_int32
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
-from tokenspeed_kernel import platform  # noqa: E402
+from ops import test_attention_dsa  # noqa: E402
+from tokenspeed_kernel import (  # noqa: E402
+    compile_monitor,
+    platform,
+    selection,
+    signature,
+)
+from tokenspeed_kernel.ops.attention import dsa  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import paged_topk, trtllm_cutedsl  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa._triton import (  # noqa: E402
+    topk as dsa_triton_topk,
+)
+from tokenspeed_kernel.ops.kvcache.index_k_scale import (  # noqa: E402
+    decode_index_k_scale,
+    index_k_scale_dtype,
+    index_k_scale_ue8m0,
+)
 
 if (
     not platform.ArchVersion(10, 0)
@@ -47,20 +63,10 @@ if (
 ):
     pytest.skip("requires SM100 to SM107", allow_module_level=True)
 
-from ops import test_attention_dsa  # noqa: E402
-from tokenspeed_kernel import selection, signature  # noqa: E402
-from tokenspeed_kernel.ops.attention import dsa  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa._triton import (  # noqa: E402
-    topk as dsa_triton_topk,
-)
-from tokenspeed_kernel.ops.kvcache.index_k_scale import (  # noqa: E402
-    decode_index_k_scale,
-    index_k_scale_dtype,
-)
-
-if dsa_cute_dsl._fused_indexer is None:
-    pytest.skip("the fused CuTe DSL decode top-k is not built", allow_module_level=True)
+if trtllm_cutedsl._paged_mqa is None:
+    pytest.skip("requires the TRT-LLM paged scorer", allow_module_level=True)
+if torch.float32 not in paged_topk.DETERMINISTIC_DECODE_DTYPES:
+    pytest.skip("requires deterministic FP32 top-k", allow_module_level=True)
 
 PAGE = 64
 HEADS = 32
@@ -68,7 +74,7 @@ DIM = 128
 TOPK = 2048
 SOFTMAX_SCALE = DIM**-0.5 * HEADS**-0.5
 SENTINEL = 0x5A5A5A5A
-LEAF = "cute_dsl_dsa_decode_topk"
+LEAF = "trtllm_cutedsl_dsa_decode_topk_fp8"
 
 
 def _case(lengths, q_len, *, seed, extra_pages=3, zero_keys=False):
@@ -121,7 +127,7 @@ def _reference_logits(q_fp8, folded, seq_lens, table, cache, q_len):
     codes, ReLU as ``x + |x|``, weighted and summed over the heads in FP32,
     halved, and only then scaled by the key's scale. An overflowing head
     weight thus turns +inf exactly where theirs does; NaN and +inf are
-    scrubbed to -inf as the fused scorer does.
+    scrubbed to -inf by the FP32 scorer.
     """
     keys, words = _planes(cache)
     scales = decode_index_k_scale(words.contiguous()).reshape(-1)
@@ -139,58 +145,53 @@ def _reference_logits(q_fp8, folded, seq_lens, table, cache, q_len):
     return logits
 
 
-def _kernel_logits(case, logits, table=None):
-    """The fused kernel's own logits as a dense ``[tokens, capacity]`` matrix.
+def _plan(case, *, slot_order, batch_invariant):
+    rows = case["seq_lens"][:, None].expand(-1, case["q_len"]).contiguous()
+    decode_config = dsa.DSADecodeTopKConfig(
+        page_size=PAGE,
+        index_k_format="fp8_scaled",
+        index_k_layout="packed",
+        index_heads=HEADS,
+        head_dim=DIM,
+        topk=TOPK,
+        q_dtype=torch.bfloat16,
+        weights_dtype=torch.bfloat16,
+        slot_order=slot_order,
+        batch_invariant=batch_invariant,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+        logits_dtype=torch.float32,
+    )
+    return dsa.dsa_plan(config=decode_config, seq_lens_2d=rows)
 
-    Rows the kernel does not score (requests of at most K keys) and the
-    columns past each row's window are -inf.
-    """
-    table = case["table"] if table is None else table
-    width = table.shape[1]
-    tokens = case["q"].shape[0]
-    dense = torch.full((tokens, width * PAGE), -torch.inf, device="cuda")
-    for row, mine in _scratch_rows(
-        logits, case["seq_lens"], case["q_len"], width
-    ).items():
-        dense[row, : mine.numel()] = mine.float()
-    return dense
 
-
-def _fused(case, cache=None, table=None):
-    """The fused kernels' slots, counts and request-compact logits."""
+def _paged(case, cache=None, table=None):
+    """Run the facade and independently score its inputs for the sort oracle."""
+    if cache is not None:
+        case = dict(case, cache=cache, table=table)
     q_fp8, folded = dsa_triton_topk.quantize_index_query_weights(
         case["q"], case["weights"], SOFTMAX_SCALE
     )
-    tokens = q_fp8.shape[0]
-    out = torch.full((tokens, TOPK), SENTINEL, dtype=torch.int32, device="cuda")
-    lens = torch.full((tokens,), SENTINEL, dtype=torch.int32, device="cuda")
-    logits, _ = dsa_cute_dsl.fused_decode_topk_scores(
+    plan = _plan(case, slot_order="sorted", batch_invariant=False)
+    capacity = case["table"].shape[1] * PAGE
+    logits = trtllm_cutedsl._paged_mqa.fp8_paged_mqa_logits(
         q_fp8,
+        case["cache"].view(-1, PAGE * (DIM + 4)),
         folded,
+        case["table"],
         case["seq_lens"],
-        case["table"] if table is None else table,
-        case["cache"] if cache is None else cache,
+        page_size=PAGE,
         q_len_per_req=case["q_len"],
-        topk=TOPK,
-        out=out,
-        lens_out=lens,
+        max_seq_len=capacity,
+        logits_dtype=torch.float32,
+        kv_scale_is_ue8m0=index_k_scale_ue8m0(),
+        num_sms=platform.current_platform().sm_count,
+        enable_pdl=platform.pdl_enabled(),
+        arch=trtllm_cutedsl._trtllm_arch_tag(),
+        schedule_meta=plan.schedule,
     )
-    return out, lens, logits, q_fp8, folded
-
-
-def _scratch_rows(logits, seq_lens, q_len, width):
-    """Each scored row's logits from the request-compact scratch, keyed by row."""
-    ends = seq_lens.clamp(0, width * PAGE).tolist()
-    row_lengths = _row_lengths(seq_lens, q_len, width).tolist()
-    rows, start = {}, 0
-    for r, end in enumerate(ends):
-        tiles = -(-end // 128) if end > TOPK else 0
-        for j in range(q_len):
-            base = (start * q_len + j * tiles) * 128
-            row = r * q_len + j
-            rows[row] = logits[base : base + row_lengths[row]]
-        start += tiles
-    return rows
+    out, lens = _facade(case, q_fp8, folded, 1.0)
+    return out, lens, logits[:, :capacity], q_fp8, folded
 
 
 def _oracle(reference, seq_lens, table, q_len):
@@ -226,19 +227,14 @@ def _check_selection(case, out, lens, reference, table=None):
 
 
 def _check_logits(case, logits, reference):
-    rows = _scratch_rows(
-        logits, case["seq_lens"], case["q_len"], case["table"].shape[1]
-    )
-    ends = case["seq_lens"].clamp(0, case["table"].shape[1] * PAGE)
-    for row, mine in rows.items():
-        if int(ends[row // case["q_len"]]) <= TOPK:
-            continue  # the request is not scored
-        expected = reference[row, : mine.numel()].contiguous()
-        torch.testing.assert_close(mine.float(), expected, rtol=1e-3, atol=1e-3), row
+    lengths = _row_lengths(case["seq_lens"], case["q_len"], case["table"].shape[1])
+    for row, length in enumerate(lengths.tolist()):
+        torch.testing.assert_close(
+            logits[row, :length], reference[row, :length], rtol=1e-3, atol=1e-3
+        )
 
 
-# Lengths across the bypass (<= 2048), the key bound (< 2 * 2048 vectors), the
-# vector-maxima bound past it, and maxima past the shared-memory copy (131072).
+# Empty and short rows, the top-k boundary and long paged histories.
 _LENGTHS = {
     1: [0, 1, 300, 2048, 2049, 4111, 32767, 40000, 131077],
     2: [2049, 2048, 9000, 1],
@@ -254,7 +250,7 @@ _LENGTHS = {
 @pytest.mark.parametrize("q_len", sorted(_LENGTHS))
 def test_logits_match_the_reference(q_len) -> None:
     case = _case(_LENGTHS[q_len], q_len, seed=10 + q_len)
-    _, _, logits, q_fp8, folded = _fused(case)
+    _, _, logits, q_fp8, folded = _paged(case)
     reference = _reference_logits(
         q_fp8, folded, case["seq_lens"], case["table"], case["cache"], q_len
     )
@@ -264,41 +260,19 @@ def test_logits_match_the_reference(q_len) -> None:
 @pytest.mark.parametrize("q_len", sorted(_LENGTHS))
 def test_selection_matches_the_sorted_oracle(q_len) -> None:
     case = _case(_LENGTHS[q_len], q_len, seed=20 + q_len)
-    out, lens, logits, _, _ = _fused(case)
-    _check_selection(case, out, lens, _kernel_logits(case, logits))
+    out, lens, logits, _, _ = _paged(case)
+    _check_selection(case, out, lens, logits)
 
 
 @pytest.mark.parametrize("q_len", [1, 8])
-def test_the_facade_pin_runs_the_fused_leaf(q_len) -> None:
-    case = _case([2100, 37000, 5], q_len, seed=30 + q_len)
-    tokens = case["q"].shape[0]
-    out = torch.full((tokens, TOPK), SENTINEL, dtype=torch.int32, device="cuda")
-    lens = torch.full((tokens,), SENTINEL, dtype=torch.int32, device="cuda")
-    dsa.dsa_decode_topk(
-        case["q"],
-        case["weights"],
-        case["seq_lens"],
-        case["table"],
-        page_size=PAGE,
-        topk=TOPK,
-        softmax_scale=SOFTMAX_SCALE,
-        batch_invariant=False,
-        q_len_per_req=q_len,
-        index_k_cache=case["cache"],
-        seq_lens_2d=None,
-        plan=None,
-        out=out,
-        lens_out=lens,
-        slot_order="sorted",
-        solution="cute_dsl",
-        logits_dtype=torch.float32,
-    )
-    _, _, logits, _, _ = _fused(case)
-    _check_selection(case, out, lens, _kernel_logits(case, logits))
+def test_table_shorter_than_topk_selects_the_entire_causal_window(q_len) -> None:
+    case = _case([0, 2, 100], q_len, seed=30 + q_len)
+    out, lens = _facade(case, case["q"], case["weights"], SOFTMAX_SCALE)
+    _check_selection(case, out, lens, None)
 
 
 def _facade(case, q, weights, softmax_scale, **kwargs):
-    """The pinned facade's slots and counts over sentinel-filled outputs."""
+    """The default facade's slots and counts over sentinel-filled outputs."""
     tokens = q.shape[0]
     out = torch.full((tokens, TOPK), SENTINEL, dtype=torch.int32, device="cuda")
     lens = torch.full((tokens,), SENTINEL, dtype=torch.int32, device="cuda")
@@ -307,20 +281,13 @@ def _facade(case, q, weights, softmax_scale, **kwargs):
         weights,
         case["seq_lens"],
         case["table"],
-        page_size=PAGE,
-        topk=TOPK,
         softmax_scale=softmax_scale,
-        batch_invariant=False,
-        q_len_per_req=case["q_len"],
         index_k_cache=case["cache"],
         seq_lens_2d=None,
-        plan=None,
+        plan=_plan(case, slot_order="sorted", batch_invariant=False),
         out=out,
         lens_out=lens,
-        slot_order="sorted",
-        solution="cute_dsl",
         **kwargs,
-        logits_dtype=torch.float32,
     )
     return out, lens
 
@@ -340,8 +307,8 @@ def test_prequantized_queries_select_like_the_bf16_ones(q_len) -> None:
     bf16_out, bf16_lens = _facade(case, case["q"], case["weights"], SOFTMAX_SCALE)
     out, lens = _facade(case, q_fp8, folded, 1.0)
     assert torch.equal(out, bf16_out) and torch.equal(lens, bf16_lens)
-    _, _, logits, _, _ = _fused(case)
-    _check_selection(case, out, lens, _kernel_logits(case, logits))
+    _, _, logits, _, _ = _paged(case)
+    _check_selection(case, out, lens, logits)
 
 
 def test_prequantized_queries_take_unit_scales_only() -> None:
@@ -376,14 +343,10 @@ def _slot(table, request, position):
 
 @pytest.mark.parametrize("length", [2600, 9000, 45000])
 def test_equal_logits_select_the_lowest_positions(length) -> None:
-    """All-zero keys score every key 0, so the selection is the first K keys.
-
-    Once candidates overflow, the selection goes through the exact select over
-    the whole row.
-    """
+    """With all-zero scores, the first K keys win."""
     case = _case([length, 2100], 2, seed=51, zero_keys=True)
-    out, lens, logits, _, _ = _fused(case)
-    _check_selection(case, out, lens, _kernel_logits(case, logits))
+    out, lens, logits, _, _ = _paged(case)
+    _check_selection(case, out, lens, logits)
 
 
 @pytest.mark.parametrize("length", [6000, 50000])
@@ -396,9 +359,8 @@ def test_ties_at_the_threshold_go_to_the_lowest_positions(length) -> None:
     """
     generator = torch.Generator(device="cuda").manual_seed(61)
     case = _case([length], 1, seed=62)
-    _, _, logits, _, _ = _fused(case)
-    reference = _kernel_logits(case, logits)
-    ranked = torch.sort(reference[0, :length], descending=True, stable=True).indices
+    _, _, logits, _, _ = _paged(case)
+    ranked = torch.sort(logits[0, :length], descending=True, stable=True).indices
     source = int(ranked[TOPK - 100])
     copies = torch.randperm(length, device="cuda", generator=generator)[:300]
     keys, scales = _planes(case["cache"])
@@ -409,22 +371,21 @@ def test_ties_at_the_threshold_go_to_the_lowest_positions(length) -> None:
         page, offset = divmod(_slot(case["table"], 0, position), PAGE)
         keys[page, offset] = key_bytes
         scales[page, offset] = scale
-    out, lens, logits, q_fp8, folded = _fused(case)
+    out, lens, logits, q_fp8, folded = _paged(case)
     reference = _reference_logits(
         q_fp8, folded, case["seq_lens"], case["table"], case["cache"], 1
     )
     _check_logits(case, logits, reference)
-    reference = _kernel_logits(case, logits)
-    tied = reference[0, :length] == reference[0, source]
+    tied = logits[0, :length] == logits[0, source]
     assert int(tied.sum()) >= 300
-    _check_selection(case, out, lens, reference)
+    _check_selection(case, out, lens, logits)
 
 
 def test_nonfinite_logits_score_minus_infinity() -> None:
     """NaN and +inf logits score -inf.
 
     NaN keys and an overflowing head weight produce non-finite scores; the
-    fused scorer stores -inf, and rows with fewer than K finite keys take the
+    FP32 scorer stores -inf, and rows with fewer than K finite keys take the
     lowest -inf positions.
     """
     generator = torch.Generator(device="cuda").manual_seed(71)
@@ -439,48 +400,53 @@ def test_nonfinite_logits_score_minus_infinity() -> None:
     )
     # Request 2's first row: one huge head weight overflows its logits.
     case["weights"][4, 0] = 3.0e38
-    out, lens, logits, q_fp8, folded = _fused(case)
+    out, lens, logits, q_fp8, folded = _paged(case)
     reference = _reference_logits(
         q_fp8, folded, case["seq_lens"], case["table"], case["cache"], 2
     )
     assert bool(torch.isneginf(reference[0, :2999]).any())
     _check_logits(case, logits, reference)
-    _check_selection(case, out, lens, _kernel_logits(case, logits))
+    _check_selection(case, out, lens, logits)
 
 
 def test_far_pages_past_int32_offsets() -> None:
     """Pages placed past 2**31 bytes of the plane score and select as near."""
     q_len = 2
     case = _case([2300, 9000], q_len, seed=81)
-    _, near_lens, _, q_fp8, folded = _fused(case)
+    _, near_lens, _, q_fp8, folded = _paged(case)
     pages = case["cache"].shape[0] // PAGE
     (pool,), table = move_pages_past_int32(
         (case["cache"].view(pages, -1),), case["table"]
     )
     far_cache = pool.view(-1, DIM + 4)
     assert int(table.min()) * PAGE * (DIM + 4) > 2**31
-    out, lens, logits, *_ = _fused(case, cache=far_cache, table=table)
+    out, lens, logits, *_ = _paged(case, cache=far_cache, table=table)
     reference = _reference_logits(
         q_fp8, folded, case["seq_lens"], case["table"], case["cache"], q_len
     )
     _check_logits(case, logits, reference)
-    _check_selection(case, out, lens, _kernel_logits(case, logits), table=table)
+    _check_selection(case, out, lens, logits, table=table)
     assert torch.equal(lens, near_lens)
 
 
 def test_no_recompile_across_batch_shapes() -> None:
     for q_len in (1, 8):
-        _fused(_case([2100, 30], q_len, seed=90 + q_len))
-    with assert_no_cute_compile():
-        for q_len, lengths, extra_pages in (
-            (1, [5, 2049, 7000, 33000, 90], 1),
-            (1, [2500], 40),
-            (8, [2100, 3000, 12], 2),
-            (8, [2055] * 9, 7),
-        ):
-            case = _case(lengths, q_len, seed=95, extra_pages=extra_pages)
-            out, lens, logits, _, _ = _fused(case)
-            _check_selection(case, out, lens, _kernel_logits(case, logits))
+        _paged(_case([2100, 30], q_len, seed=90 + q_len))
+    # Unseen page capacities use the prewarmed GVR prefill plans in serving.
+    compile_monitor.mark_serving()
+    try:
+        with assert_no_cute_compile():
+            for q_len, lengths, extra_pages in (
+                (1, [5, 2049, 7000, 33000, 90], 1),
+                (1, [2500], 40),
+                (8, [2100, 3000, 12], 2),
+                (8, [2055] * 9, 7),
+            ):
+                case = _case(lengths, q_len, seed=95, extra_pages=extra_pages)
+                out, lens, logits, _, _ = _paged(case)
+                _check_selection(case, out, lens, logits)
+    finally:
+        compile_monitor.reopen_startup(())
 
 
 @pytest.mark.parametrize("q_len", [1, 8])
@@ -496,19 +462,12 @@ def test_graph_replay_follows_new_lengths_and_queries(q_len) -> None:
             case["weights"],
             case["seq_lens"],
             case["table"],
-            page_size=PAGE,
-            topk=TOPK,
             softmax_scale=SOFTMAX_SCALE,
-            batch_invariant=False,
-            q_len_per_req=q_len,
             index_k_cache=case["cache"],
             seq_lens_2d=None,
-            plan=None,
+            plan=_plan(case, slot_order="sorted", batch_invariant=True),
             out=out,
             lens_out=lens,
-            slot_order="selection",
-            solution="cute_dsl",
-            logits_dtype=torch.float32,
         )
 
     run()
@@ -525,18 +484,18 @@ def test_graph_replay_follows_new_lengths_and_queries(q_len) -> None:
     lens.fill_(SENTINEL)
     graph.replay()
     torch.cuda.synchronize()
-    _, _, logits, _, _ = _fused(case)
-    _check_selection(case, out, lens, _kernel_logits(case, logits))
+    _, _, logits, _, _ = _paged(case)
+    _check_selection(case, out, lens, logits)
 
 
-def test_only_the_cute_dsl_pin_selects_the_fused_leaf() -> None:
-    """Models with this indexer geometry keep their leaf unless they pin it."""
+def test_bf16_and_writer_queries_select_the_same_paged_scorer() -> None:
     bf16_signature = signature.format_signature(
         q=signature.dense_tensor_format(torch.bfloat16),
         weights=signature.dense_tensor_format(torch.bfloat16),
     )
     traits = {
         "q_len": 8,
+        "logits_dtype": torch.float32,
         "index_heads": HEADS,
         "head_dim": DIM,
         "page_size": PAGE,
@@ -547,12 +506,21 @@ def test_only_the_cute_dsl_pin_selects_the_fused_leaf() -> None:
     default = selection.select_kernel(
         "attention", "dsa_decode_topk", bf16_signature, traits=traits
     )
-    assert default.name != LEAF
-    pinned = selection.select_kernel(
+    writer = selection.select_kernel(
         "attention",
         "dsa_decode_topk",
-        bf16_signature,
+        signature.format_signature(
+            q=signature.dense_tensor_format(torch.float8_e4m3fn),
+            weights=signature.dense_tensor_format(torch.float32),
+        ),
         traits=traits,
-        solution="cute_dsl",
     )
-    assert pinned.name == LEAF
+    assert default.name == writer.name == LEAF
+    with pytest.raises(selection.NoKernelFoundError):
+        selection.select_kernel(
+            "attention",
+            "dsa_decode_topk",
+            bf16_signature,
+            traits=traits,
+            solution="cute_dsl",
+        )

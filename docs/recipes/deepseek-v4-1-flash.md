@@ -171,19 +171,18 @@ EP8 rank of an H20 with CUDA graph replay:
 
 ## Enable DSpark speculative decoding
 
-To use same-checkpoint DSpark decoding, turn on **DSpark speculative
-decoding**, which adds `--speculative-algorithm DSPARK`. No draft checkpoint
-is needed. The draft seeds its context windows from the decoder's kept rows
-and uses the first sampled token to propose a block when the prompt completes.
-For PD, run matching versions and block widths on both roles. The first
-block travels with its [proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
+Turn on **DSpark speculative decoding** (`--speculative-algorithm DSPARK`)
+to use the draft weights in the target checkpoint. The draft seeds its
+context windows from the decoder's kept rows and uses the first sampled
+token to propose a block when the prompt completes. For PD, run matching
+versions and block widths on both roles. The first block travels with its
+[proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
 so Decode can verify it on its first step.
-With fixed-width FlashInfer verification and attention TP greater than one,
-DSpark selects each proposal by distributed Markov argmax and records a
-one-hot distribution. FlashInfer uses these distributions for rejection
-sampling and honors the target request's sampling parameters.
-For adaptive verification, see
-[Adaptive DSpark verification](#adaptive-dspark-verification).
+
+Fixed-width sampling supports attention TP greater than one with
+`--sampling-backend` set to `flashinfer`, `flashinfer_full`, or `sonic`.
+[Block verification](../configuration/speculative-decoding.md#block-verification-experimental)
+requires `flashinfer`.
 
 ## Adaptive DSpark verification
 
@@ -283,19 +282,14 @@ verification. There is no online exploration or per-step timing calibration.
 Confidence feedback is updated asynchronously, and weight reload invalidates
 the costs.
 
-The greedy verifier uses point proposals. At attention TP1, Sonic and
-FlashInfer support fixed-width and packed verification with recorded
-Markov distributions. For the adaptive FlashInfer sampler, see
-[Sampled verification behavior](#sampled-verification-behavior).
-
 #### Sampled verification behavior
 
-The draft applies the request's temperature, top-k, and top-p filters and
-records its proposal distributions in `RuntimeStates`. After a PD handoff,
-Decode uses these distributions to verify the transferred block on its first
-step. If the request needs more tokens and the distributions are missing,
-Decode aborts the request. Retraction carries the recorded distributions
-with the existing slot state.
+With adaptive FlashInfer, the draft applies the request's temperature, top-k,
+and top-p filters and records its proposal distributions in `RuntimeStates`.
+After a PD handoff, Decode uses these distributions to verify the transferred
+block on its first step. If the request needs more tokens and the distributions
+are missing, Decode aborts the request. Retraction carries the recorded
+distributions with the existing slot state.
 
 Both full-width and packed execution use the same verifier. It accepts a
 proposal with probability `min(1, p(token)/q(token))`, samples a rejection from

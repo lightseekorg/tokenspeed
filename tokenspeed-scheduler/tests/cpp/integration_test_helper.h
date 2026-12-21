@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -46,6 +47,9 @@ namespace tokenspeed {
 // block's page id; and records an admission's pages on a plan as the plan
 // build does.
 struct SchedulerTestAccess {
+    static void BackdateSubmission(Scheduler& scheduler, const std::string& id, std::int32_t seconds) {
+        scheduler.findRequest(id)->submitted_at_ -= std::chrono::seconds(seconds);
+    }
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
     static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
     static const BlockPool& Pool(const Scheduler& scheduler) { return scheduler.block_pool_; }

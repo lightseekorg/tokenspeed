@@ -118,6 +118,14 @@ def _indexer_query_chunk_size(rows: int) -> int:
     return min(V41_INDEXER_MAX_QUERY_CHUNK, max(1, rows))
 
 
+@dataclass(frozen=True)
+class V41GroupedDecode:
+    """Canonical grouped FP8 output for post-RoPE queries with unpadded heads."""
+
+    heads: int
+    inverse_rope: torch.Tensor
+
+
 class V41CompressorPlan(NamedTuple):
     """Current-forward pair indices and addresses shared by all ratio-2 owners.
 
@@ -3842,6 +3850,25 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # from the kernel heads.
         return True
 
+    def plan_grouped_decode(
+        self,
+        layer_id: int,
+        q: torch.Tensor,
+        groups: int,
+        inverse_rope: torch.Tensor | None,
+    ) -> V41GroupedDecode | None:
+        """Choose the canonical FP8 epilogue before the query prologue pads heads."""
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        if (
+            inverse_rope is not None
+            and self.spec.kv_owners[layer_id] >= 0
+            and self.supports_canonical_fused_decode
+            and dsv41.can_use_h16_decode(q, groups, self.spec.index_topk)
+        ):
+            return V41GroupedDecode(q.shape[1], inverse_rope)
+        return None
+
     def forward_v41(
         self,
         q,
@@ -3861,6 +3888,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         swa_norm_eps,
         fused_decode_groups: int | None,
         out_rope_cache=None,
+        grouped_decode: V41GroupedDecode | None = None,
         key_rows: QueryShardGather | None,
         fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
         swa_prefix_snapshot: torch.Tensor | None = None,
@@ -3875,6 +3903,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         With query_rope_cache (pure prefill or decode without a model query
         shard), q is not yet rotated: its RoPE tail is rotated with that table,
         inside the attention kernel where one serves it and otherwise in place.
+
+        With grouped_decode, the post-RoPE heads return the canonical
+        grouped FP8 input (codes and scales) after the complete local softmax.
 
         With fused_decode_groups, q instead uses the prepared weight's unrotated
         layout. Local decode, prefill and mixed batches return grouped FP8
@@ -3908,6 +3939,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
+        if grouped_decode is not None and (
+            not forward_mode.is_decode()
+            or not self.supports_canonical_fused_decode
+            or fused_decode_groups is not None
+            or out_rope_cache is not None
+            or mxfp8_out
+            or key_rows is not None
+        ):
+            raise ValueError("Grouped FP8 output needs a complete local paged decode")
         if query_rope_cache is not None and (
             not (forward_mode.is_extend() or forward_mode.is_decode())
             or forward_mode.is_mixed()
@@ -4162,6 +4202,21 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 # Only selected_attention_rope rotates a deferred query.
                 dsv41.rope_inplace(q, positions, query_rope_cache, None)
                 query_rope_cache = None
+            if grouped_decode is not None:
+                # The standalone RoPE prologue can still return padded heads.
+                return dsv41.h16_decode(
+                    q[:, : grouped_decode.heads],
+                    cache,
+                    swa_slots,
+                    swa_lens,
+                    global_cache,
+                    global_slots,
+                    global_lens,
+                    attn_sink,
+                    softmax_scale,
+                    positions,
+                    grouped_decode.inverse_rope,
+                )
             if fused_decode_groups is not None:
                 return dsv41.selected_attention_fp8(
                     q,

@@ -360,12 +360,15 @@ def test_dsa_sparse_leaf_log_follows_fp8_kv_and_dcp(
             "index_k_layout": "packed",
         }
         assert solution is None
-        assert "dsa_index_candidates=fake_dsa_index_candidates [PERFORMANT+1]" in line
+        assert (
+            "dsa_index_candidates(general)=fake_dsa_index_candidates [PERFORMANT+1]"
+            in line
+        )
         assert not _sparse_leaf_records(caplog, logging.WARNING)
     else:
         # The facade refuses a bf16 plane before it selects.
         assert not candidates
-        assert "dsa_index_candidates=unresolved" in line
+        assert "dsa_index_candidates(general)=unresolved" in line
         (warning,) = _sparse_leaf_records(caplog, logging.WARNING)
         assert "index_k_format is 'bf16'" in warning
 
@@ -502,7 +505,10 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
     # Record the forward's facade selections; the probes must ask for the same leaves.
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
-    from tokenspeed.runtime.layers.attention.dcp.indexer import select_dsa_topk
+    from tokenspeed.runtime.layers.attention.dcp.indexer import (
+        build_dcp_index_metadata,
+        select_dsa_topk,
+    )
 
     backend, _ = _sparse_leaf_backend(
         monkeypatch, data_type=kv_dtype, kvp_group=tuple(range(kvp))
@@ -577,24 +583,36 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
                 topk_lens=None,
             )
     if kvp > 1:
-        # The decode and prefill indexers' call, with model-dtype query and weights.
+        # Probe the general candidate leaf with the model's input formats.
         rows = backend.spec_num_tokens
+        query = torch.zeros(rows, 32, 128, dtype=torch.bfloat16)
+        weights = torch.zeros(rows, 32, dtype=torch.bfloat16)
+        cache = torch.zeros(17 * 128, 132, dtype=torch.uint8)
+        metadata = build_dcp_index_metadata(
+            query,
+            weights,
+            cache,
+            torch.tensor([[2, 3, 4, 5]], dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int32),
+            torch.full((rows,), 200, dtype=torch.int32),
+            query_group_size=None,
+            placement=backend.cache_placement(layer),
+            page_size=64,
+            logits_dtype=torch.float32,
+        )
         with pytest.raises(_SelectionProbe):
             select_dsa_topk(
-                torch.zeros(rows, 32, 128, dtype=torch.bfloat16),
-                torch.zeros(rows, 32, dtype=torch.bfloat16),
-                torch.zeros(17 * 128, 132, dtype=torch.uint8),
-                torch.tensor([[2, 3, 4, 5]], dtype=torch.int32),
-                torch.zeros(rows, dtype=torch.int32),
-                torch.full((rows,), 200, dtype=torch.int32),
-                placement=backend.cache_placement(layer),
+                query,
+                weights,
+                cache,
+                metadata,
+                row_owner=False,
                 page_size=64,
                 topk=2048,
                 softmax_scale=0.1,
                 initial_tokens=0,
                 local_tokens=0,
                 max_logits_bytes=None,
-                logits_dtype=torch.float32,
             )
     probes = [
         (mode, signature, traits, solution)

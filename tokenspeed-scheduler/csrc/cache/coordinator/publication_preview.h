@@ -46,7 +46,7 @@ public:
 private:
     struct Point {
         ContentHash hash;
-        std::int32_t tokens;
+        std::int32_t tokens{0};
     };
     std::vector<Point> points_;
     std::vector<RecoveryIndex::Leaf> leaves_;

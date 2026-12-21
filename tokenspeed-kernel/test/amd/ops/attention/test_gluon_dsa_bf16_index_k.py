@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.numerics.torch.attention.dsa import (
     torch_dsa_paged_index_topk,
     torch_dsa_workspace_index_topk,
@@ -138,19 +139,26 @@ def _decode(
     index_k: torch.Tensor,
     q_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        index_k,
+        page_size=_PAGE_SIZE,
+        topk=_TOPK,
+        batch_invariant=False,
+        q_len_per_req=q_len,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+    )
     return dsa_ops.dsa_decode_topk(
         q,
         weights,
         seq_lens,
         block_table,
-        page_size=_PAGE_SIZE,
-        topk=_TOPK,
-        softmax_scale=_SOFTMAX_SCALE,
-        batch_invariant=False,
-        q_len_per_req=q_len,
+        plan=plan,
         index_k_cache=index_k,
-        slot_order="selection",
-        logits_dtype=torch.float32,
+        softmax_scale=_SOFTMAX_SCALE,
     )
 
 
@@ -393,22 +401,30 @@ def test_bf16_plane_decode_cuda_graph_replays_changed_inputs() -> None:
     out = torch.empty((2 * q_len, _TOPK), device=_DEVICE, dtype=torch.int32)
     lens_out = torch.empty((2 * q_len,), device=_DEVICE, dtype=torch.int32)
 
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        index_k,
+        page_size=_PAGE_SIZE,
+        topk=_TOPK,
+        batch_invariant=False,
+        q_len_per_req=q_len,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+    )
+
     def invoke() -> None:
         dsa_ops.dsa_decode_topk(
             q,
             weights,
             seq_lens,
             block_table,
-            page_size=_PAGE_SIZE,
-            topk=_TOPK,
-            softmax_scale=_SOFTMAX_SCALE,
-            batch_invariant=False,
-            q_len_per_req=q_len,
+            plan=plan,
             index_k_cache=index_k,
+            softmax_scale=_SOFTMAX_SCALE,
             out=out,
             lens_out=lens_out,
-            slot_order="selection",
-            logits_dtype=torch.float32,
         )
 
     invoke()
