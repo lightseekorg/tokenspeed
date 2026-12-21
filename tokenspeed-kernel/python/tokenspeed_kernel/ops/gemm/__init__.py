@@ -4546,6 +4546,13 @@ def kimi3_latent_projection_add3(
         elif specialized and _skinny_add3_supported(m, n, k, hidden_states.device):
             # Dual-residual skinny epilogue: 1.06x over rowcta_gemv_add3.
             solution = "skinny_add3"
+        elif (
+            Platform.get().is_cdna5
+            and 1 <= m <= _GFX1250_WMMA_ADD3_MAX_M
+            and (k, n) == (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE)
+            and specialized
+        ):
+            solution = "gluon_wmma_add3"
         elif m == 1 and specialized:
             solution = "rowcta_gemv"
         elif (
@@ -4556,13 +4563,6 @@ def kimi3_latent_projection_add3(
         ):
             # Fusing the additions saves the add3 launch: 2.0-2.6 us per call.
             solution = "gluon_mfma_add3"
-        elif (
-            Platform.get().is_cdna5
-            and 2 <= m <= _GFX1250_WMMA_ADD3_MAX_M
-            and (k, n) == (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE)
-            and specialized
-        ):
-            solution = "gluon_wmma_add3"
         else:
             solution = "composed"
     if solution == "cute_dsl":
@@ -4626,7 +4626,7 @@ def kimi3_latent_projection_add3(
     if solution == "gluon_wmma_add3":
         if (
             not Platform.get().is_cdna5
-            or not 2 <= m <= _GFX1250_WMMA_ADD3_MAX_M
+            or not 1 <= m <= _GFX1250_WMMA_ADD3_MAX_M
             or (k, n) != (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE)
             or not specialized
         ):
@@ -5065,7 +5065,7 @@ def kimi3_qkvfab_projection(
             Platform.get().is_cdna5
             and hidden_states.is_cuda
             and weight.is_cuda
-            and 2 <= m <= 64
+            and 1 <= m <= 64
             and input_width == KIMI3_HIDDEN_SIZE
             and output_width == KIMI3_QKVFAB_SIZE
             and hidden_states.dtype == torch.bfloat16
@@ -5114,7 +5114,7 @@ def kimi3_qkvfab_projection(
     if solution == "gluon_wmma_gfx1250":
         if not (
             Platform.get().is_cdna5
-            and 2 <= m <= 64
+            and 1 <= m <= 64
             and input_width == KIMI3_HIDDEN_SIZE
             and output_width == KIMI3_QKVFAB_SIZE
             and hidden_states.dtype == torch.bfloat16
