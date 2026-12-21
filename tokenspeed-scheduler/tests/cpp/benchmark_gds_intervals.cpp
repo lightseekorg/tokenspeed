@@ -34,6 +34,20 @@
 #include "cache_test_access.h"
 
 using namespace tokenspeed;  // NOLINT(google-build-using-namespace): a standalone benchmark binary
+namespace tokenspeed::benchmark {
+[[gnu::noinline]] std::size_t RunGdsIntervalsStep(const CacheStore& store, int cut) {
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    auto demands = EmptyBlockDemands(store);
+    demands[0].any_bucket_blocks = cut;
+    auto result = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    FatalCheck(result.has_value(), "pressure plan fits");
+    std::size_t selected = 0;
+    for (const auto& victim : result->victims) selected += victim.members.size();
+    return selected;
+}
+}  // namespace tokenspeed::benchmark
+
 namespace {
 std::int64_t CpuNs() {
     timespec now{};
@@ -42,9 +56,9 @@ std::int64_t CpuNs() {
 }
 }  // namespace
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::cerr
-            << "usage: gds_intervals points pages_per_checkpoint cut_pages[,cut_pages...] write_back|write_through\n";
+    if (argc != 5 && argc != 6) {
+        std::cerr << "usage: gds_intervals points pages_per_checkpoint cut_pages[,cut_pages...] "
+                     "write_back|write_through [iterations]\n";
         return 2;
     }
     const int points = std::stoi(argv[1]), pages = std::stoi(argv[2]);
@@ -53,9 +67,10 @@ int main(int argc, char** argv) {
     std::string value;
     while (std::getline(requested, value, ',')) cuts.push_back(std::stoi(value));
     const std::string policy = argv[4];
+    const int iterations = argc == 6 ? std::stoi(argv[5]) : 7;
     if (points <= 0 || points > 4096 || points % 8 || pages <= 0 || pages > 256 || cuts.empty() ||
         std::ranges::any_of(cuts, [](int cut) { return cut <= 0; }) ||
-        (policy != "write_back" && policy != "write_through"))
+        (policy != "write_back" && policy != "write_through") || iterations <= 0 || iterations > 100000)
         return 2;
     constexpr int granularity = 4;
     const std::vector<int> packing{1, 1, 32, 32, 1, 1, 1, 1, 9, 144, 1152, 1152};
@@ -133,19 +148,9 @@ int main(int argc, char** argv) {
     for (const auto cut : cuts) {
         std::vector<double> times;
         std::size_t selected = 0;
-        const auto plan = [&] {
-            std::pmr::monotonic_buffer_resource arena;
-            AdmissionCandidateConstraints constraints{&arena};
-            auto demands = EmptyBlockDemands(store);
-            demands[0].any_bucket_blocks = cut;
-            auto result = PlanTieredDeviceEviction(store, constraints, demands, &arena);
-            FatalCheck(result.has_value(), "pressure plan fits");
-            selected = 0;
-            for (const auto& victim : result->victims) selected += victim.members.size();
-        };
-        for (int repeat = 0; repeat < 9; ++repeat) {
+        for (int repeat = 0; repeat < iterations + 2; ++repeat) {
             const auto before = CpuNs();
-            plan();
+            selected = benchmark::RunGdsIntervalsStep(store, cut);
             if (repeat >= 2) times.push_back((CpuNs() - before) / 1e6);
         }
         std::ranges::sort(times);
