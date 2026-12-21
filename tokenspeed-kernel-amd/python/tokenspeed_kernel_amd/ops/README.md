@@ -4384,6 +4384,38 @@ prep into the GEMM stages, and staging weights through LDS. The block stages
 remain limited by L2 traffic from weight re-reads and by dependency waits,
 not by MFMA throughput.
 
+### RDNA dynamic-MXFP4 (A4W4) SiLU decode experts
+
+`gluon_mxfp4_precomputed_moe_apply_gfx120x` runs the experts of
+dynamic-MXFP4 checkpoints (`internal_activation_dtype="mxfp4"`, for example
+Quark MXFP4) on gfx1100 and gfx1201 with precomputed top-k and unclamped
+SiLU. One to four tokens run the decode MoE below; larger batches run the
+portable Triton MXFP4 MoE.
+
+#### Contract
+
+- BF16 input `[T, H]`, `1 <= T <= 4`, with `H % 32 == 0` and
+  `I % 32 == 0`; checkpoint-order weights `w13 [E, 2I, H/2]` (gate rows over
+  up rows) and `w2 [E, H, I/2]` with UE8M0 scales.
+- Numerics follow the Triton path up to FP32 accumulation order: activations
+  and the intermediate are quantized as `mxfp4_quantize`; gate, up, SiLU and
+  their product are rounded to BF16; per-route BF16 outputs are summed in FP32
+  in slot order. Expert ids outside `[0, E)` contribute zero.
+- The launch returns the combined `[T, H]` output; the kernel does not serve
+  deferred finalize.
+
+#### Algorithm
+
+Four launches: quantize the tokens, the gate/up GEMM with SiLU-and-mul, quantize
+the intermediate, and the down GEMM with the combine. Each GEMM program reads
+four weight rows of one route's expert, so a step streams each selected
+expert's rows once and never touches the others. The GEMMs use the RDNA MXFP4
+decode GEMM's arithmetic: E2M1 expanded exactly to int8 by two `v_perm_b32`
+lookups, 32-value groups reduced with `v_dot4_i32_iu8`, both E8M0 exponents
+applied with `v_ldexp_f32`, so each group sum is exact. The down GEMM walks a
+token's routes in slot order and adds them in registers, so no per-route rows
+are written.
+
 ### gfx950 slot-sum MoE finalize
 
 `gluon_moe_finalize_add_shared_gfx950` serves `moe_finalize_add_shared` for

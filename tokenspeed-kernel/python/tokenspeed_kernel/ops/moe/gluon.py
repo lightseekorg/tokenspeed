@@ -4372,3 +4372,78 @@ if platform.is_amd:
             routed_out=kwargs["routed_out"],
             shared_out=kwargs["shared_out"],
         )
+
+
+# ===-----------------------------------------------------------------------===#
+# Dynamic-MXFP4 decode experts: Gluon (AMD RDNA3, RDNA4)
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel.ops.moe._triton.mxfp4 import _moe as _triton_mxfp4_moe
+    from tokenspeed_kernel.ops.moe.triton import triton_mxfp4_moe_weights
+    from tokenspeed_kernel_amd.ops.gfx120x.moe import (
+        launch_gluon_mxfp4_precomputed_moe_apply_gfx120x,
+    )
+    from tokenspeed_kernel_amd.ops.gfx120x.moe.mxfp4_decode import (
+        MAX_TOKENS as _MXFP4_DECODE_MAX_TOKENS,
+    )
+
+    @register_kernel(
+        "moe",
+        "apply",
+        name="gluon_mxfp4_precomputed_moe_apply_gfx120x",
+        solution="gluon",
+        weight_preprocessor=triton_mxfp4_moe_weights,
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(11, 0),
+            max_arch_version=ArchVersion(12, 0),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"mxfp4"}),
+            "activation": frozenset({"silu"}),
+            "activation_clamped": frozenset({False}),
+            "routing_mode": frozenset({"precomputed_topk"}),
+            "supports_deferred_finalize": frozenset({False}),
+            "supports_ep": frozenset({False}),
+            "supports_all_to_all_ep": frozenset({False}),
+            "ispp_alignment": frozenset({32, 128}),
+            "internal_activation_dtype": frozenset({"mxfp4"}),
+            "supports_bias": frozenset({False}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mxfp4_precomputed_moe_apply_gfx120x(
+        plan: dict,
+        x: torch.Tensor,
+        w: torch.nn.Module,
+        router_logits: torch.Tensor,
+        topk_weights: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        num_tokens_global: int | None = None,
+        max_num_tokens_per_gpu: int | None = None,
+        do_finalize: bool = True,
+        enable_pdl: bool = False,
+    ) -> torch.Tensor:
+        """Dynamic-MXFP4 SiLU experts; 1-4 tokens run the RDNA decode MoE.
+
+        The decode MoE streams only the routed experts' rows. Larger batches
+        run the portable Triton MXFP4 MoE, whose tiles serve every expert.
+        Both quantize the activations and the intermediate as
+        ``mxfp4_quantize`` and round gate, up, the activation and each route's
+        output to BF16; only FP32 summation order differs.
+        """
+        del router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
+        if 1 <= x.shape[0] <= _MXFP4_DECODE_MAX_TOKENS:
+            return launch_gluon_mxfp4_precomputed_moe_apply_gfx120x(
+                x,
+                w.w13_weight,
+                w.w13_weight_scale,
+                w.w2_weight,
+                w.w2_weight_scale,
+                topk_ids,
+                topk_weights,
+            )
+        return _triton_mxfp4_moe(plan, x, w, topk_weights, topk_ids, do_finalize)
