@@ -2640,102 +2640,103 @@ def moe_plan(
 ) -> dict:
     """Create a MoE execution plan.
 
-        Args:
-            weight_dtype: Logical MoE weight dtype. fp16, bf16, float16,
-                bfloat16, and unquantized aliases map to unquant.
-            input_dtype: Hidden-state dtype used for the apply-kernel signature.
-            activation: Optional activation name required by the layer.
-            requires_deferred_finalize: Require a kernel that can defer finalize.
-                Otherwise the kernel must finalize, which excludes kernels
-                declaring ``supports_finalize={False}``.
-            routing_mode: Optional routing-mode requirement. "precomputed_topk"
-                requires a kernel that consumes externally computed top-k ids and
-                weights (for models whose routing function the fused kernels
-                cannot reproduce); "kernel_routing" requires in-kernel routing
-                from logits. None (default) leaves routing mode unconstrained.
-            a2a_backend: Optional all-to-all backend. deepep selects the DeepEP
-                solution when solution is not set.
-            ep_size: Optional expert-parallel size. Values > 1 require EP support.
-                The exact value is also passed as a selection trait when a kernel
-                declares an ``ep_size`` constraint.
-            ispp: Optional intermediate size per partition for alignment checks.
-            hidden: MoE input width (hidden size) for alignment checks; kernels
-                declare ``hidden`` / ``hidden_alignment`` traits the same way as
-                ``ispp`` / ``ispp_alignment``. Required keyword: pass None only
-                to leave the width unconstrained on purpose.
-            swiglu_form: For SwiGLU layers, ``"standard"`` (silu(gate) * up with an
-                optional clamp) or ``"generalized"`` (a sigmoid multiplier alpha or
-                an up-branch offset beta). Kernels whose epilogue implements only
-                the standard form declare ``swiglu_form={"standard"}``. Required
-                keyword: None for activations other than SwiGLU.
-            activation_clamped: True when the activation's output is bounded by
-                the checkpoint (a SwiGLU clamp limit). Kernels whose FP8
-                activation path relies on a fixed scale declare
-                ``activation_clamped={True}`` so unbounded layers never select
-                them. Required keyword.
-            expert_id_repeats: True when the routing may hand a kernel the same
-                expert id more than once for one token (zero-expert placeholders).
-                Kernels whose permutation needs distinct ids per token declare
-                ``expert_id_repeats={False}``. Required keyword.
-            num_experts: Global expert count. None means unknown and excludes
-                kernels restricted to a particular expert count.
-            top_k: Number of selected experts per token. None means unknown and
-                excludes kernels restricted to a particular route count.
-            fp8_scale_block_shape: Optional FP8 block-scale shape requirement.
-            internal_activation_dtype: Optional internal activation dtype requirement.
-                "input" is a special value that uses the whatever dtype the input
-                activations have. "mxfp4" requests dynamic MXFP4 activation
-                quantization. Defaults to "input" if not set.
-            expert_layout: Optional storage layout the selected kernel must read
-                the routed-expert banks in (for example "gdot128" or "n16" for the
-                gfx950 MXFP4 SiTU kernels). The selected kernel must declare it, or
-                planning raises ValueError. None leaves the layout to selection,
-                which keeps the default.
-            with_bias: Whether the selected kernel must support expert bias tensors.
-            process_group: Runtime-created process group for DeepEP or MegaMoE
-                communication. Defaults to None for backends that do not use it.
-            deepep_mode: Optional DeepEP mode for all-to-all plans: "low_latency"
-                (decode-shaped batches only), "normal" (extend-shaped batches only),
-                or "auto" to let each ``moe_apply`` pick through its ``low_latency``
-                argument. Defaults to "auto".
-            deepep_low_latency_max_num_tokens_per_gpu: Per-GPU token capacity the
-                DeepEP low-latency buffer is sized for. Required whenever the mode
-                can run the low-latency legs; batches above it must use normal mode.
-            persistent_max_num_tokens_per_gpu: Optional fixed per-GPU capacity for
-                implementations that own persistent communication buffers.
-            fast_math: Whether the selected implementation may use fast math.
-                Implementations without a fast-math path always compute precisely.
-                Required keyword.
-            combine_order: How a token's routed contributions meet across the MoE
-                TP-EP group, one of ``COMBINE_ORDERS``. ``"rank"``: the kernel
-                returns this rank's partial and the caller reduces. ``"slot"``: the
-                kernel folds the top-k slots in fp32 slot order across the EP group
-                through ``process_group`` and returns the complete output, which
-                the caller must not reduce; it needs a kernel declaring the
-                ``combine_order`` trait with ``"slot"`` and, for ``ep_size > 1``,
-                the EP process group. Required keyword.
-            features: Registered capabilities the apply kernel must declare, e.g.
-                ``frozenset({"batch_invariant"})``, which plans the kernel once
-                from static geometry (``KernelPlan``); empty for ordinary
-                selection. Required keyword.
-            solution: Optional kernel solution to force through normal selection.
-                None leaves the concrete kernel choice to the registry.
-            fp32_correction_bias: Whether routing must add the DeepSeekV3
-                correction bias in FP32. A kernel that routes from logits is kept
-                only if its ``_tokenspeed_fp32_correction_bias`` hook prepares
-                such a router and returns True; otherwise the plan uses
-                precomputed top-k, whose routers add the bias in FP32, and a
-                "kernel_routing" requirement raises ValueError.
+    Args:
+        weight_dtype: Logical MoE weight dtype. fp16, bf16, float16,
+            bfloat16, and unquantized aliases map to unquant.
+        input_dtype: Hidden-state dtype used for the apply-kernel signature.
+        activation: Optional activation name required by the layer.
+        requires_deferred_finalize: Require a kernel that can defer finalize.
+            Otherwise the kernel must finalize, which excludes kernels
+            declaring ``supports_finalize={False}``.
+        routing_mode: Optional routing-mode requirement. "precomputed_topk"
+            requires a kernel that consumes externally computed top-k ids and
+            weights (for models whose routing function the fused kernels
+            cannot reproduce); "kernel_routing" requires in-kernel routing
+            from logits. None (default) leaves routing mode unconstrained.
+        a2a_backend: Optional all-to-all backend. deepep selects the DeepEP
+            solution when solution is not set.
+        ep_size: Optional expert-parallel size. Values > 1 require EP support.
+            The exact value is also passed as a selection trait when a kernel
+            declares an ``ep_size`` constraint.
+        ispp: Optional intermediate size per partition for alignment checks.
+        hidden: MoE input width (hidden size) for alignment checks; kernels
+            declare ``hidden`` / ``hidden_alignment`` traits the same way as
+            ``ispp`` / ``ispp_alignment``. Required keyword: pass None only
+            to leave the width unconstrained on purpose.
+        swiglu_form: For SwiGLU layers, ``"standard"`` (silu(gate) * up with an
+            optional clamp) or ``"generalized"`` (a sigmoid multiplier alpha or
+            an up-branch offset beta). Kernels whose epilogue implements only
+            the standard form declare ``swiglu_form={"standard"}``. Required
+            keyword: None for activations other than SwiGLU.
+        activation_clamped: True when the activation's output is bounded by
+            the checkpoint (a SwiGLU clamp limit). Kernels whose FP8
+            activation path relies on a fixed scale declare
+            ``activation_clamped={True}`` so unbounded layers never select
+            them. Required keyword.
+        expert_id_repeats: True when the routing may hand a kernel the same
+            expert id more than once for one token (zero-expert placeholders).
+            Kernels whose permutation needs distinct ids per token declare
+            ``expert_id_repeats={False}``. Required keyword.
+        num_experts: Global expert count. None means unknown and excludes
+            kernels restricted to a particular expert count.
+        top_k: Number of selected experts per token. None means unknown and
+            excludes kernels restricted to a particular route count.
+        fp8_scale_block_shape: Optional FP8 block-scale shape requirement.
+        internal_activation_dtype: Optional internal activation dtype requirement.
+            "input" is a special value that uses the whatever dtype the input
+            activations have. "mxfp4" requests dynamic MXFP4 activation
+            quantization. Defaults to "input" if not set.
+        expert_layout: Optional storage layout the selected kernel must read
+            the routed-expert banks in (for example "gdot128" or "n16" for the
+            gfx950 MXFP4 SiTU kernels). The selected kernel must declare it, or
+            planning raises ValueError. None leaves the layout to selection,
+            which keeps the default.
+        with_bias: Whether the selected kernel must support expert bias tensors.
+        process_group: Runtime-created process group for DeepEP or MegaMoE
+            communication. Defaults to None for backends that do not use it.
+        deepep_mode: Optional DeepEP mode for all-to-all plans: "low_latency"
+            (decode-shaped batches only), "normal" (extend-shaped batches only),
+            or "auto" to let each ``moe_apply`` pick through its ``low_latency``
+            argument. Defaults to "auto".
+        deepep_low_latency_max_num_tokens_per_gpu: Per-GPU token capacity the
+            DeepEP low-latency buffer is sized for. Required whenever the mode
+            can run the low-latency legs; batches above it must use normal mode.
+        persistent_max_num_tokens_per_gpu: Optional fixed per-GPU capacity for
+            implementations that own persistent communication buffers.
+        fast_math: Whether the selected implementation may use fast math.
+            Implementations without a fast-math path always compute precisely.
+            Required keyword.
+        combine_order: How a token's routed contributions meet across the MoE
+            TP-EP group, one of ``COMBINE_ORDERS``. ``"rank"``: the kernel
+            returns this rank's partial and the caller reduces. ``"slot"``: the
+            kernel folds the top-k slots in fp32 slot order across the EP group
+            through ``process_group`` and returns the complete output, which
+            the caller must not reduce; it needs a kernel declaring the
+            ``combine_order`` trait with ``"slot"`` and, for ``ep_size > 1``,
+            the EP process group. Required keyword.
+        features: Registered capabilities the apply kernel must declare, e.g.
+            ``frozenset({"batch_invariant"})``, which plans the kernel once
+            from static geometry (``KernelPlan``); empty for ordinary
+            selection. Required keyword.
+        solution: Optional kernel solution to force through normal selection.
+            None leaves the concrete kernel choice to the registry.
+        fp32_correction_bias: Whether routing must add the DeepSeekV3
+            correction bias in FP32. A kernel that routes from logits is kept
+            only if its ``_tokenspeed_fp32_correction_bias`` hook prepares
+            such a router and returns True; otherwise the plan uses
+            precomputed top-k, whose routers add the bias in FP32, and a
+            "kernel_routing" requirement raises ValueError.
 
-        The selected apply kernel owns plan metadata. A plan with support_routing
-        false requires precomputed top-k ids and weights when calling moe_apply.
-        Weight preprocessing is selected from the ordered candidates advertised by
-        the selected apply kernel, then pinned by callable in the returned plan so load
-        time does not rerun selection or conflict resolution. The plan carries
-        ``combine_order`` and ``process_group`` for the apply kernel to read.
-        Unquantized CUTLASS, CuTe DSL NVFP4 SiTU and CuTe DSL MXFP4 ClampedRelu2
-        plans use fused expert reduction by default. Set ``plan["cutlass_fused_finalize"] = False`` before
-        warmup to use a separate reduction instead of floating-point atomics.
+    The selected apply kernel owns plan metadata. A plan with support_routing
+    false requires precomputed top-k ids and weights when calling moe_apply.
+    Weight preprocessing is selected from the ordered candidates advertised by
+    the selected apply kernel, then pinned by callable in the returned plan so load
+    time does not rerun selection or conflict resolution. The plan carries
+    ``combine_order`` and ``process_group`` for the apply kernel to read.
+    Unquantized CUTLASS, CuTe DSL NVFP4 SiTU and CuTe DSL MXFP4 ClampedRelu2
+    plans use fused expert reduction by default. Set
+    ``plan["cutlass_fused_finalize"] = False`` before warmup to use a separate
+    reduction instead of floating-point atomics.
     """
     weight_dtype = _normalize_weight_dtype(weight_dtype)
     _validate_a2a_backend(a2a_backend)
