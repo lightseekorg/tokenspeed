@@ -145,12 +145,13 @@ void RunCase(std::int32_t parents, std::int32_t fragmented, int samples) {
     const auto report = [&](const char* operation, const std::vector<std::int64_t>& timings) {
         auto ordered = timings;
         std::ranges::sort(ordered);
+        const std::size_t n = ordered.size();
+        const double median = (static_cast<double>(ordered[(n - 1) / 2]) + static_cast<double>(ordered[n / 2])) / 2.0;
         std::cout << "{\"benchmark\":\"block_pool\",\"operation\":\"" << operation << "\",\"parents\":" << parents
                   << ",\"packing\":" << kPacking << ",\"buckets\":" << kBuckets
                   << ",\"fragmented_parents\":" << fragmented << ",\"requests\":" << kRequests
                   << ",\"rounds\":" << kRounds << ",\"warmups\":1,\"samples\":" << samples
-                  << ",\"blocks_per_sample\":" << operations
-                  << ",\"median_ns_per_block\":" << static_cast<double>(ordered[ordered.size() / 2]) / operations
+                  << ",\"blocks_per_sample\":" << operations << ",\"median_ns_per_block\":" << median / operations
                   << ",\"batch_ns\":[";
         for (int i = 0; i < samples; ++i) {
             std::cout << (i ? "," : "") << timings[static_cast<std::size_t>(i)];
