@@ -56,6 +56,55 @@ def _is_direct_current_page(
     ) % page_size == 0 and page_start + page_size <= owner_end
 
 
+import threading
+
+_QCP_SEEN_LOCK = threading.Lock()
+_QCP_SEEN_BUF = None
+_QCP_PINNED_LOCK = threading.Lock()
+_QCP_PINNED_RING: dict[tuple[str, int, torch.dtype], list] = {}
+_QCP_PINNED_IDX: dict[tuple[str, int, torch.dtype], int] = {}
+
+
+def _get_qcp_seen_buf(min_size: int):
+    import numpy as np
+
+    global _QCP_SEEN_BUF
+    if _QCP_SEEN_BUF is None or _QCP_SEEN_BUF.size < min_size:
+        cap = 1 << (min_size - 1).bit_length()
+        cap = max(cap, 65536)
+        _QCP_SEEN_BUF = np.full(cap, -1, dtype=np.int32)
+    return _QCP_SEEN_BUF
+
+
+def _get_qcp_pinned_slot_locked(target_device: torch.device, dtype: torch.dtype, rows: int, cols: int, pages_len: int):
+    key = (target_device.type, int(target_device.index or 0), dtype)
+    ring = _QCP_PINNED_RING.get(key)
+    if ring is None:
+        ring = [[None, None, None], [None, None, None]]
+        _QCP_PINNED_RING[key] = ring
+        _QCP_PINNED_IDX[key] = 0
+    slot_idx = _QCP_PINNED_IDX[key]
+    slot = ring[slot_idx]
+    ev = slot[2]
+    if ev is not None:
+        ev.synchronize()
+    t_buf, p_buf, _ = slot
+    if t_buf is None or t_buf.shape[0] < rows or t_buf.shape[1] < cols:
+        r_cap = max(rows, 16)
+        c_cap = max(cols, 1024)
+        t_buf = torch.zeros((r_cap, c_cap), dtype=dtype, pin_memory=True)
+        slot[0] = t_buf
+    if p_buf is None or p_buf.numel() < pages_len:
+        p_cap = max(pages_len, 4096)
+        p_buf = torch.empty((p_cap,), dtype=torch.int64, pin_memory=True)
+        slot[1] = p_buf
+    if slot[2] is None and target_device.type == "npu":
+        slot[2] = torch.npu.Event()
+    elif slot[2] is None and target_device.type == "cuda":
+        slot[2] = torch.cuda.Event()
+    return slot, slot_idx, key
+
+
 def prepare_qcp_prefill_gather_metadata(
     table_cpu,
     extends,
@@ -79,71 +128,217 @@ def prepare_qcp_prefill_gather_metadata(
     current region directly and are never read from compact history) are
     omitted from the history gather.
     """
+    import numpy as np
+    from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
+
     if table_cpu is None or table_cpu.device.type != "cpu":
         raise ValueError("Prefill requires the scheduler's host page table")
     if layout.null_rows % page_size or len(extends) != table_cpu.shape[0]:
         raise ValueError("Prefill page and kernel table geometry disagree")
     per_block = 1 if placement is None else placement.block_granularity // page_size
-    pages = table_cpu.tolist()
-    total = sum(e for e in extends if e > 0)
-    base, extra = divmod(total, degree)
-    threshold = (base + 1) * extra
-    # Group physical pages by KVP owner and deduplicate shared prefix pages.
-    # Each entry maps the scheduler's global page to its owner's local page.
-    owners = [{} for _ in range(degree)]
-    cum_start = 0
-    for req, (prefix, extent) in enumerate(zip(prefixes, extends, strict=True)):
-        if extent <= 0:
-            continue
-        cum_end = cum_start + extent
-        count = (prefix + extent + page_size - 1) // page_size
-        if count > min(len(pages[req]), columns):
-            raise ValueError("Prefill KV length exceeds its scheduler page table")
-        for col, page in enumerate(pages[req][:count]):
-            block = page // per_block
-            if block <= 0:
-                continue
-            owner = (block - 1) % degree
-            local = ((block - 1) // degree + 1) * per_block + page % per_block
-            if local >= local_pages:
-                raise ValueError("Prefill page lies outside its owner's cache")
-            if skip_direct_current and _is_direct_current_page(
-                cum_start, cum_end, prefix, col, page_size, base, extra, threshold
-            ):
-                continue
-            owners[owner].setdefault(page, local)
-        cum_start = cum_end
-    # History receives directly into the attention planes, after the null rows.
-    # Rank-ordered offsets match the later uneven all-gather's split sizes.
-    offsets, offset = [], layout.null_rows // page_size
-    for owner in owners:
-        offsets.append(offset)
-        offset += len(owner)
-    mapping = {
-        page: offsets[owner] + i
-        for owner, entries in enumerate(owners)
-        for i, page in enumerate(entries)
-    }
-    packed = torch.zeros((len(extends), columns), dtype=table_cpu.dtype)
-    for req, (prefix, extent) in enumerate(zip(prefixes, extends, strict=True)):
-        if extent <= 0:
-            continue
-        count = (prefix + extent + page_size - 1) // page_size
-        packed[req, :count] = torch.tensor(
-            [mapping.get(page, 0) for page in pages[req][:count]],
-            dtype=packed.dtype,
-        )
-    # Only metadata moves to the device here; per-layer cache contents are
-    # read later by runtime.gather_history using these owner-local slots.
-    source_pages = torch.tensor(tuple(owners[rank].values()), dtype=torch.int64)
-    slots = (source_pages[:, None] * page_size + torch.arange(page_size)).reshape(-1)
-    target_device = torch.device(device)
-    return (
-        host_to_device(packed, dtype=packed.dtype, device=target_device),
-        host_to_device(slots, dtype=slots.dtype, device=target_device),
-        tuple(len(owner) * page_size for owner in owners),
-    )
+    bs = len(extends)
+    counts_per_req = [
+        ((p + e + page_size - 1) // page_size) if e > 0 else 0
+        for p, e in zip(prefixes, extends, strict=True)
+    ]
+    max_count = max(counts_per_req, default=0)
+    if max_count > min(int(table_cpu.shape[1]), columns):
+        raise ValueError("Prefill KV length exceeds its scheduler page table")
 
+    target_device = torch.device(device)
+    async_upload = target_device.type in ("cuda", "npu")
+    if async_upload and is_current_stream_capturing(target_device):
+        raise RuntimeError(
+            f"host_to_device cannot run under {target_device.type.upper()} graph capture"
+        )
+    if max_count == 0:
+        if async_upload:
+            return (
+                torch.zeros((bs, columns), dtype=table_cpu.dtype, device=target_device),
+                torch.empty((0,), dtype=torch.int64, device=target_device),
+                (0,) * degree,
+            )
+        packed = torch.zeros((bs, columns), dtype=table_cpu.dtype)
+        slots = torch.empty((0,), dtype=torch.int64)
+        if target_device.type == "cpu":
+            return packed, slots, (0,) * degree
+        return (
+            host_to_device(packed, dtype=packed.dtype, device=target_device),
+            slots.to(target_device),
+            (0,) * degree,
+        )
+
+    pages_sub = table_cpu[:, :max_count].numpy()
+    col_idx = np.arange(max_count, dtype=np.int64)[None, :]
+    counts_arr = np.asarray(counts_per_req, dtype=np.int64)[:, None]
+    active_mask = col_idx < counts_arr
+    blocks = pages_sub // per_block
+    valid = active_mask & (blocks > 0)
+    bm1 = blocks - 1
+    owners_all = bm1 % degree
+    locals_all = (bm1 // degree + 1) * per_block + (pages_sub % per_block)
+    if valid.any() and int(locals_all[valid].max()) >= local_pages:
+        raise ValueError("Prefill page lies outside its owner's cache")
+
+    if skip_direct_current and valid.any():
+        total = sum(e for e in extends if e > 0)
+        base, extra = divmod(total, degree)
+        threshold = (base + 1) * extra
+        cum_start = 0
+        for req, (prefix, extent) in enumerate(zip(prefixes, extends, strict=True)):
+            if extent <= 0:
+                continue
+            cum_end = cum_start + extent
+            c = counts_per_req[req]
+            if c > 0:
+                page_starts = cum_start + col_idx[0, :c] * page_size - prefix
+                in_cur = (page_starts >= cum_start) & (page_starts + page_size <= cum_end)
+                if in_cur.any():
+                    ps = page_starts[in_cur]
+                    owner_cur = np.where(
+                        ps < threshold,
+                        ps // (base + 1),
+                        extra + (ps - threshold) // max(base, 1),
+                    )
+                    owner_start = owner_cur * base + np.minimum(owner_cur, extra)
+                    owner_end = owner_start + base + (owner_cur < extra)
+                    alias = (((ps - owner_start) % page_size) == 0) & (
+                        ps + page_size <= owner_end
+                    )
+                    in_idx = np.nonzero(in_cur)[0][alias]
+                    valid[req, in_idx] = False
+            cum_start = cum_end
+
+    v_pages = pages_sub[valid]
+    if v_pages.size == 0:
+        if async_upload:
+            return (
+                torch.zeros((bs, columns), dtype=table_cpu.dtype, device=target_device),
+                torch.empty((0,), dtype=torch.int64, device=target_device),
+                (0,) * degree,
+            )
+        packed = torch.zeros((bs, columns), dtype=table_cpu.dtype)
+        slots = torch.empty((0,), dtype=torch.int64)
+        if target_device.type == "cpu":
+            return packed, slots, (0,) * degree
+        return (
+            host_to_device(packed, dtype=packed.dtype, device=target_device),
+            slots.to(target_device),
+            (0,) * degree,
+        )
+
+    v_owners = owners_all[valid]
+    v_locals = locals_all[valid]
+    max_p = int(v_pages.max())
+    min_p = int(v_pages.min())
+    null_pages = layout.null_rows // page_size
+
+    packed_host = torch.zeros((bs, columns), dtype=table_cpu.dtype) if not async_upload else None
+
+    if min_p >= 0 and max_p <= 4_000_000:
+        with _QCP_SEEN_LOCK:
+            seen = _get_qcp_seen_buf(max_p + 1)
+            try:
+                n_valid = v_pages.size
+                idx_n = np.arange(n_valid, dtype=np.int32)
+                seen[v_pages[::-1]] = idx_n[::-1]
+                uniq_first = np.nonzero(seen[v_pages] == idx_n)[0]
+                ins_pages = v_pages[uniq_first]
+                ins_owners = v_owners[uniq_first]
+                ins_locals = v_locals[uniq_first]
+
+                owner_counts = np.bincount(ins_owners, minlength=degree)
+                history_counts = tuple(int(c) * page_size for c in owner_counts)
+
+                dense_ids = np.empty(ins_pages.size, dtype=pages_sub.dtype)
+                off = null_pages
+                for r in range(degree):
+                    cnt_r = int(owner_counts[r])
+                    if cnt_r:
+                        dense_ids[ins_owners == r] = np.arange(
+                            off, off + cnt_r, dtype=pages_sub.dtype
+                        )
+                        off += cnt_r
+                seen[ins_pages] = dense_ids
+                source_pages_np = ins_locals[ins_owners == rank].astype(np.int64, copy=False)
+                if async_upload:
+                    mapped_vals = seen[v_pages]
+                else:
+                    p_np = packed_host.numpy()
+                    p_np[:, :max_count][valid] = seen[v_pages]
+            finally:
+                seen[v_pages] = -1
+    else:
+        uniq_pages, first_pos, inv = np.unique(
+            v_pages, return_index=True, return_inverse=True
+        )
+        ins_order = np.argsort(first_pos, kind="mergesort")
+        ins_owners = v_owners[first_pos[ins_order]]
+        rank_order = np.argsort(ins_owners, kind="mergesort")
+        final_u_idx = ins_order[rank_order]
+        dense_for_uniq = np.empty(uniq_pages.shape[0], dtype=pages_sub.dtype)
+        dense_for_uniq[final_u_idx] = np.arange(
+            null_pages, null_pages + uniq_pages.shape[0], dtype=pages_sub.dtype
+        )
+        owner_counts = np.bincount(ins_owners, minlength=degree)
+        history_counts = tuple(int(c) * page_size for c in owner_counts)
+        final_owners = v_owners[first_pos[final_u_idx]]
+        final_locals = v_locals[first_pos[final_u_idx]]
+        source_pages_np = final_locals[final_owners == rank].astype(np.int64, copy=False)
+        if async_upload:
+            mapped_vals = dense_for_uniq[inv]
+        else:
+            p_np = packed_host.numpy()
+            p_np[:, :max_count][valid] = dense_for_uniq[inv]
+
+    if async_upload:
+        n_sp = int(source_pages_np.size)
+        stream = (
+            torch.npu.current_stream(target_device)
+            if target_device.type == "npu"
+            else torch.cuda.current_stream(target_device)
+        )
+        with _QCP_PINNED_LOCK:
+            slot, slot_idx, key = _get_qcp_pinned_slot_locked(
+                target_device, table_cpu.dtype, bs, columns, n_sp
+            )
+            dma_started = False
+            try:
+                t_buf = slot[0][:bs, :columns]
+                t_buf.zero_()
+                t_buf.numpy()[:, :max_count][valid] = mapped_vals
+                if n_sp > 0:
+                    p_buf = slot[1][:n_sp]
+                    p_buf.numpy()[:] = source_pages_np
+                dma_started = True
+                mapped_dev = t_buf.to(target_device, non_blocking=True)
+                if n_sp == 0:
+                    slots = torch.empty((0,), dtype=torch.int64, device=target_device)
+                else:
+                    pages_dev = p_buf.to(target_device, non_blocking=True)
+                    slots = (
+                        pages_dev[:, None] * page_size
+                        + torch.arange(page_size, device=target_device, dtype=torch.int64)
+                    ).reshape(-1)
+            finally:
+                if dma_started:
+                    if slot[2] is not None:
+                        slot[2].record(stream)
+                    _QCP_PINNED_IDX[key] = slot_idx ^ 1
+        return mapped_dev, slots, history_counts
+
+    if source_pages_np.size == 0:
+        slots = torch.empty((0,), dtype=torch.int64)
+    else:
+        offs = np.arange(page_size, dtype=np.int64)[None, :]
+        slots = torch.from_numpy((source_pages_np[:, None] * page_size + offs).reshape(-1))
+    if target_device.type == "cpu":
+        return packed_host, slots, history_counts
+    return (
+        host_to_device(packed_host, dtype=packed_host.dtype, device=target_device),
+        host_to_device(slots, dtype=slots.dtype, device=target_device),
+        history_counts,
+    )
 
 class AscendQCPPrefillBackend:
     """Bind one recipe-sized Prefill workspace to a paged backend's cache pool."""

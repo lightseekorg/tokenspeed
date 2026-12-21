@@ -40,14 +40,28 @@ def rmsnorm(
     # CANN requires matching activation and scale dtypes. Keep FP32 checkpoint
     # scales intact, then restore the caller's activation/storage dtype.
     compute_dtype = torch.promote_types(x.dtype, weight.dtype)
-    norm_x = x.to(compute_dtype)
-    norm_weight = weight.to(compute_dtype)
     if residual is not None:
+        compute_dtype = torch.promote_types(compute_dtype, residual.dtype)
+        if (
+            x.dtype == compute_dtype
+            and residual.dtype == compute_dtype
+            and x.is_contiguous()
+            and residual.is_contiguous()
+            and weight.is_contiguous()
+            and x.untyped_storage().data_ptr() != residual.untyped_storage().data_ptr()
+            and hasattr(torch_npu, "npu_add_rms_norm_v2")
+        ):
+            torch_npu.npu_add_rms_norm_v2(x, residual, weight, epsilon=eps)
+            return x, residual
+        norm_x = x.to(compute_dtype)
+        norm_weight = weight.to(compute_dtype)
         result, _, residual_out = torch_npu.npu_add_rms_norm(
             norm_x, residual.to(compute_dtype), norm_weight, epsilon=eps
         )
         residual.copy_(residual_out)
         return result.to(x.dtype), residual
+    norm_x = x.to(compute_dtype)
+    norm_weight = weight.to(compute_dtype)
     result, _ = torch_npu.npu_rms_norm(norm_x, norm_weight, epsilon=eps)
     result = result.to(x.dtype)
     if out is not None:
