@@ -413,11 +413,7 @@ class DeepseekV41DSpark(BaseDrafter):
                     "V4.1 DSpark requires dense draft_probs; "
                     "verifier-owned local_draft_mass is not supported"
                 )
-            if self.runtime_states.context_only_prefill:
-                raise ValueError(
-                    "V4.1 DSpark decode drafting requires dense draft_probs"
-                )
-            return
+            raise ValueError("V4.1 DSpark requires dense draft_probs")
         from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 
         if isinstance(sampling_backend, GreedySamplingBackend):

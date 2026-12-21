@@ -1550,6 +1550,7 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
     runner.server_args = ServerArgs(
         model="unused",
         disaggregation_mode=mode,
+        sampling_backend="greedy",
         speculative_algorithm="DSPARK",
         speculative_num_steps=5,
         speculative_num_draft_tokens=6,
@@ -2568,13 +2569,13 @@ def test_bind_sampling_backend_contracts_for_sonic():
     with pytest.raises(ValueError, match="flashinfer, flashinfer_full or sonic"):
         _drafter(adaptive=False).bind_sampling_backend(triton_backend)
 
-    prefill_only_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
-    prefill_only = _drafter(adaptive=False, runtime_states=prefill_only_states)
-    prefill_only.bind_sampling_backend(triton_backend)
-    assert prefill_only.candidates is None and prefill_only._sampled_workspace is None
+    unallocated_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
+    with pytest.raises(ValueError, match="requires dense draft_probs"):
+        _drafter(
+            adaptive=False, runtime_states=unallocated_states
+        ).bind_sampling_backend(triton_backend)
 
     local_mass_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
-    local_mass_states.context_only_prefill = True
     local_mass_states.local_draft_mass = lambda rows, tokens: torch.ones_like(
         tokens, dtype=torch.float32
     )
