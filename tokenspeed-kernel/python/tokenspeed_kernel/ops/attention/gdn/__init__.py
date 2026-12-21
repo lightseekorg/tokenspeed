@@ -251,6 +251,30 @@ def _validate_householder_shapes(
     return num_q_heads, num_v_heads, head_dim, value_head_dim
 
 
+def _classic_householder_layout(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    num_householder: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Drop the explicit size-1 Householder axis of validated GDN inputs.
+
+    ``num_householder == 1`` accepts ``[..., H, 1, K]``, ``[..., HV, 1, V]``
+    and ``[..., HV, 1]``; every GDN path takes the classic layout, so they are
+    viewed as ``[..., H, K]``, ``[..., HV, V]`` and ``[..., HV]``.
+    """
+    if num_householder != 1:
+        return k, v, beta
+    if k.ndim == q.ndim + 1:
+        k = k.squeeze(-2)
+    if v.ndim == q.ndim + 1:
+        v = v.squeeze(-2)
+    if beta.ndim == q.ndim:
+        beta = beta.squeeze(-1)
+    return k, v, beta
+
+
 def _chunk_prefill_traits(
     head_dim: int,
     value_head_dim: int,
@@ -522,6 +546,7 @@ def gdn_chunk_prefill(
     num_q_heads, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
         q, k, v, beta, num_householder
     )
+    k, v, beta = _classic_householder_layout(q, k, v, beta, num_householder)
     if output_h and state_checkpoints is not None:
         raise ValueError(
             "gdn_chunk_prefill: output_h and state_checkpoints are exclusive"
@@ -694,6 +719,7 @@ def gdn_decode_step(
     _, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
         q, k, v, b, num_householder
     )
+    k, v, b = _classic_householder_layout(q, k, v, b, num_householder)
     signature = attention_format_signature(q=q, k=k, v=v)
     traits = {
         "head_dim": head_dim,
@@ -1235,8 +1261,9 @@ def gdn_decode_mtp(
             candidate records into the same arena. It requires ``output_norm=None``.
             ``GdnFlashInferReplay`` verifies against its private FP16 slot state
             instead of the state pool and returns its caller-owned ``output``.
-            It requires ``output_norm=None``, ``use_qk_l2norm=True`` and no
-            ``override`` or ``solution``.
+            It requires ``output_norm=None``, ``use_qk_l2norm=True``, no
+            ``override`` or ``solution``, and the GDN recurrence
+            (``num_householder=1``, ``decay_lower_bound=None``).
         replay_payload: Optional contiguous ``[B * T, num_q_heads * n * head_dim +
             num_v_heads * n * head_v_dim + (1 + n) * num_v_heads]`` ReplaySSM
             payload, in the inputs' dtype, that a chunked ReplaySSM tree verify
@@ -1260,6 +1287,7 @@ def gdn_decode_mtp(
     _, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
         q, k, v, b, num_householder
     )
+    k, v, b = _classic_householder_layout(q, k, v, b, num_householder)
     if output_state_indices is not None:
         if output_state_indices.shape != q.shape[:2]:
             raise ValueError(
@@ -1559,6 +1587,7 @@ def gdn_chain_verify(
     _, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
         q, k, v, b, num_householder
     )
+    k, v, b = _classic_householder_layout(q, k, v, b, num_householder)
     signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
