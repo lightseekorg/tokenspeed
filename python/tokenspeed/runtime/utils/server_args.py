@@ -81,7 +81,7 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
-_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
+_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none", "wait-time")
 
 # Spec-decode overshoot spans the physical KV extent must absorb past the
 # logical context_len. The overlap scheduler steps a finished request at most
@@ -522,6 +522,7 @@ class ServerArgs:
 
     # Memory and scheduling
     gpu_memory_utilization: float | None = None
+    gpu_memory_reserve_gib: float = dataclasses.field(default=0.0, kw_only=True)
     max_num_seqs: int | None = None
     # Additional resident requests per attention-DP rank; forwards still use
     # max_num_seqs. Omission adds one rank-local batch on decode; zero disables
@@ -555,6 +556,7 @@ class ServerArgs:
     prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
     short_prefill_aging: str = "bypass"
+    short_prefill_wait_seconds: int | None = None
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -896,6 +898,7 @@ class ServerArgs:
         "standard"
     )
     enable_replay_ssm: bool = True
+    gdn_verify_backend: str = "triton"
     enable_deferred_gdn_state: bool = False
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
@@ -1703,6 +1706,11 @@ class ServerArgs:
         # Set GPU memory utilization.
         if self.gpu_memory_utilization is None:
             self.gpu_memory_utilization = 0.95
+        if (
+            not math.isfinite(self.gpu_memory_reserve_gib)
+            or self.gpu_memory_reserve_gib < 0
+        ):
+            raise ValueError("--gpu-memory-reserve-gib must be finite and non-negative")
 
         # Set CUDA graph max capture size.
         if self.max_cudagraph_capture_size is None:
@@ -4032,6 +4040,21 @@ class ServerArgs:
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
         capacity = self.linear_attn_history_capacity
+        if self.gdn_verify_backend == "flashinfer":
+            if backend != "gdn" or self.disaggregation_mode == "prefill":
+                raise ValueError(
+                    "FlashInfer retained verify requires a GDN decode target"
+                )
+            if self.enable_deferred_gdn_state or not self.speculative_algorithm:
+                raise ValueError(
+                    "FlashInfer retained verify requires speculative chain verification"
+                )
+            capacity = 16 if capacity is None else capacity
+            width = self.speculative_num_draft_tokens or 1
+            if not 2 <= width <= 8 or not width <= capacity <= 16:
+                raise ValueError(
+                    "FlashInfer verify requires 2..8 tokens and at most 16 retained positions"
+                )
         legacy_capacity = self.kda_history_capacity
         if legacy_capacity is not None:
             if backend != "kda":
@@ -4083,6 +4106,14 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if (
+            self.gdn_verify_backend == "flashinfer"
+            and self.mamba_ssm_dtype != "bfloat16"
+        ):
+            raise ValueError(
+                "--gdn-verify-backend flashinfer requires --mamba-ssm-dtype bfloat16 "
+                f"(got {self.mamba_ssm_dtype})"
+            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -4109,6 +4140,25 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
+        if self.short_prefill_aging == "wait-time":
+            # Rank-local clocks can cross the threshold in different rounds.
+            if not self.emulate_rank_zero and (
+                self.mapping.has_pp or self.mapping.attn.tp_size > 1
+            ):
+                raise ValueError(
+                    "--short-prefill-aging wait-time requires a single rank per replica"
+                )
+            if (
+                self.short_prefill_wait_seconds is None
+                or not 0 < self.short_prefill_wait_seconds < 2**31
+            ):
+                raise ValueError(
+                    "wait-time requires positive int32 --short-prefill-wait-seconds"
+                )
+        elif self.short_prefill_wait_seconds is not None:
+            raise ValueError(
+                "--short-prefill-wait-seconds requires --short-prefill-aging wait-time"
+            )
         if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
             raise ValueError(
                 f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
@@ -4525,7 +4575,16 @@ class ServerArgs:
             metavar="GPU_MEMORY_UTILIZATION",
             type=float,
             default=ServerArgs.gpu_memory_utilization,
-            help="The fraction of GPU memory to use for model weights and KV cache. Use a smaller value if you see out-of-memory errors.",
+            help="Fraction of free GPU memory at distributed initialization to use "
+            "for weights and cache. Lower it to leave more runtime headroom.",
+        )
+        parser.add_argument(
+            "--gpu-memory-reserve-gib",
+            type=float,
+            default=ServerArgs.gpu_memory_reserve_gib,
+            help="Additional GiB per GPU to leave out of the cache budget for "
+            "growth of other processes, on top of --gpu-memory-utilization "
+            "headroom. Memory already in use is excluded automatically.",
         )
         parser.add_argument(
             "--max-num-seqs",
@@ -4603,13 +4662,20 @@ class ServerArgs:
             "Cannot be combined with --prefill-scheduling-policy.",
         )
         parser.add_argument(
+            "--short-prefill-wait-seconds",
+            type=int,
+            help="With wait-time aging, prioritize first chunks waiting this many seconds in arrival order.",
+        )
+        parser.add_argument(
             "--short-prefill-aging",
             choices=_SHORT_PREFILL_AGING_MODES,
             default=ServerArgs.short_prefill_aging,
             help="With short-prefill-first scheduling, bypass promotes the oldest "
             "prompt after eight later admissions. From its fourth eligible "
             "prefill round, wait-rounds ranks each waiting prompt at no more "
-            "than one chunk of work. With none, a long prompt can wait indefinitely "
+            "than one chunk of work. On single-rank replicas, wait-time promotes "
+            "prompts after --short-prefill-wait-seconds. "
+            "With none, a long prompt can wait indefinitely "
             "for its first chunk while shorter prompts keep arriving.",
         )
         parser.add_argument(
@@ -6142,6 +6208,13 @@ class ServerArgs:
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
             "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
+        )
+        parser.add_argument(
+            "--gdn-verify-backend",
+            choices=("triton", "flashinfer"),
+            default=ServerArgs.gdn_verify_backend,
+            help="Retained GDN chain verify implementation. FlashInfer on Rubin "
+            "requires BF16 activations and --mamba-ssm-dtype bfloat16.",
         )
         parser.add_argument(
             "--enable-deferred-gdn-state",

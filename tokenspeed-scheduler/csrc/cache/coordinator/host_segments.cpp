@@ -19,7 +19,6 @@
 // SOFTWARE.
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -256,8 +255,8 @@ private:
     // The second pass borrows the key within this plan. Keeping the two
     // complete snapshots would also keep both session owners alive.
     struct Duplicate {
-        const CacheKey* key;
-        std::uint64_t epoch;
+        const CacheKey* key{nullptr};
+        std::uint64_t epoch{0};
         CacheBlockLocation host_location;
     };
 
@@ -579,8 +578,8 @@ private:
     const BlockPool* disk_pool_;
     Stage stage_;
     static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
-    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buf_;
-    std::pmr::monotonic_buffer_resource scratch_{scratch_buf_.data(), scratch_buf_.size()};
+    alignas(std::max_align_t) std::byte scratch_buf_[kInlineScratchBytes];
+    std::pmr::monotonic_buffer_resource scratch_{scratch_buf_, sizeof(scratch_buf_)};
     FlatHashSet<CacheBlockLocation> seen_{&scratch_};
     std::vector<HostCopyVictim> buffered_;
     std::size_t buffered_index_{0};
@@ -714,17 +713,17 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // A plan changes only shadow occupancy. Reuse non-owning Host snapshots
     // while ranking and expanding its victims; the next plan reads them anew.
     struct HostEntry {
-        std::uint32_t group_id;
+        std::uint32_t group_id{0};
         CacheBlockLocation location;
-        bool in_use;
-        std::uint64_t last_access_epoch;
+        bool in_use{false};
+        std::uint64_t last_access_epoch{0};
         // A checkpoint that counts as demoted (CacheEvictor::IsDemotedEntry); read for State
         // entries only.
-        bool demoted;
+        bool demoted{false};
         // The Disk holds its key too: the Host copy is clean, and dropping it
         // loses nothing a prefetch cannot read back (docs/rfcs/0006-disk-tier.md).
         // Keep clean-evictability rules here in sync with `CleanReserveStatus` below.
-        bool on_disk;
+        bool on_disk{false};
     };
     const BlockPool* disk_pool = store_.DiskPool();
     const auto on_disk = [&](std::size_t group, const CacheKey& key) {

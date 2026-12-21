@@ -28,8 +28,8 @@ Usage:
 """
 
 import importlib.util
-import socket
 from functools import partial
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -522,33 +522,27 @@ def test_distributed_initializer_gathers_fabric_after_groups(monkeypatch, amd):
         assert kernel_iris.__name__ not in sys.modules
 
 
-def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
 
 
-def worker_fn(rank, world_size, port, test_fn, error_dict):
+def worker_fn(rank, world_size, rendezvous, test_fn, error_dict):
     try:
-        _worker_main(rank, world_size, port, test_fn)
+        _worker_main(rank, world_size, rendezvous, test_fn)
     except Exception:
         import traceback
 
         error_dict[rank] = traceback.format_exc()
 
 
-def _worker_main(rank, world_size, port, test_fn):
+def _worker_main(rank, world_size, rendezvous, test_fn):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
 
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world_size,
     )
@@ -595,12 +589,12 @@ def _run(world_size, test_fn):
     if world_size > torch.cuda.device_count():
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
 
-    port = get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
 
     mp.spawn(
         worker_fn,
-        args=(world_size, port, test_fn, error_dict),
+        args=(world_size, rendezvous, test_fn, error_dict),
         nprocs=world_size,
         join=True,
     )
