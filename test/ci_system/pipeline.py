@@ -27,6 +27,7 @@ import csv
 import glob
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -58,6 +59,7 @@ from ci_system.runtime_suite import (
 from ci_system.serving_startup import (
     STARTUP_TIMING_ENV,
     TaskTimer,
+    referenced_artifact_logs,
 )
 
 try:
@@ -1329,6 +1331,7 @@ def summarize_eval_accept_rate(
     command_results: List[Dict[str, Any]],
     stages_run: List[str],
     server_log_path: Path | None,
+    artifacts_dir: Path,
 ) -> Dict[str, Any] | None:
     if task["type"] != "eval" or "eval" not in stages_run:
         return None
@@ -1341,9 +1344,15 @@ def summarize_eval_accept_rate(
     if server_log_path is not None and server_log_path.exists():
         # An external server's log is still being appended on another node, so
         # a read can end inside a multibyte character.
-        accept_rates.extend(
-            extract_accept_rates(server_log_path.read_text(errors="replace"))
-        )
+        server_log = server_log_path.read_text(errors="replace")
+        accept_rates.extend(extract_accept_rates(server_log))
+        # A disaggregated server logs each worker to a file it names here.
+        for worker_log in referenced_artifact_logs(
+            server_log, artifacts_dir, {server_log_path.resolve()}
+        ):
+            accept_rates.extend(
+                extract_accept_rates(worker_log.read_text(errors="replace"))
+            )
 
     if not accept_rates:
         print("[eval-accept-rate] no accept_rate found in eval logs", flush=True)
@@ -1377,10 +1386,11 @@ def check_eval_accept_rate_threshold(
         raise ValueError(
             "accept_rate_threshold is configured but no accept rate was found"
         )
-    if accept_rate["accept_rate"] < threshold:
+    rate = accept_rate["accept_rate"]
+    # The mean of rates such as 0.23 and 0.57 rounds to just below 0.4.
+    if rate < threshold and not math.isclose(rate, threshold):
         raise RuntimeError(
-            f"eval accept rate {accept_rate['accept_rate']:g} is below "
-            f"threshold {threshold:g}"
+            f"eval accept rate {rate:g} is below threshold {threshold:g}"
         )
 
 
@@ -2244,7 +2254,11 @@ def execute_task(
                     )
 
         eval_accept_rate = summarize_eval_accept_rate(
-            task, command_results, stages_run, server_log_path
+            task,
+            command_results,
+            stages_run,
+            server_log_path,
+            repo_root / ".ci-artifacts",
         )
         eval_score_check = check_eval_score_threshold(
             task, command_results, stages_run, declared_runner

@@ -2862,7 +2862,21 @@ def test_eval_accept_rate_reads_server_log_cut_inside_a_character(tmp_path):
     server_log.write_bytes(b"INFO accept_rate: 0.75\n" + "INFO caf\u00e9".encode()[:-1])
 
     summary = pipeline.summarize_eval_accept_rate(
-        {"type": "eval"}, [], ["server", "eval"], server_log
+        {"type": "eval"}, [], ["server", "eval"], server_log, tmp_path
+    )
+
+    assert summary == {"accept_rate": 0.75, "samples": 1}
+
+
+def test_eval_accept_rate_reads_announced_worker_logs_once(tmp_path):
+    artifacts = tmp_path / ".ci-artifacts"
+    (artifacts / "pd").mkdir(parents=True)
+    (artifacts / "pd" / "decode.log").write_text("INFO accept_rate: 0.75\n")
+    server_log = artifacts / "server.log"
+    server_log.write_text("[pd] decode log=.ci-artifacts/pd/decode.log\n" * 2)
+
+    summary = pipeline.summarize_eval_accept_rate(
+        {"type": "eval"}, [], ["server", "eval"], server_log, artifacts
     )
 
     assert summary == {"accept_rate": 0.75, "samples": 1}
@@ -2872,6 +2886,7 @@ def test_eval_accept_rate_reads_server_log_cut_inside_a_character(tmp_path):
     ("log_line", "error"),
     [
         ("accept_rate: 0.70", None),
+        ("accept_rate: 0.23 accept_rate: 0.57", None),
         ("accept_rate: 0.02", "accept rate 0.02 is below threshold 0.4"),
         ("no speculation", "no accept rate was found"),
     ],
