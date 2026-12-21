@@ -32,12 +32,10 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _e2m1_encode,
     _global_e4m3_scale,
     _integers,
-    _mxfp4_index_rows,
     _planar_offset,
-    _rotate_interleaved,
     _same_device,
     _ue8m0_exponent,
-    _ue8m0_word,
+    _ue8m0_inverse,
 )
 from tokenspeed_kernel.platform import (
     CapabilityRequirement,
@@ -56,6 +54,33 @@ def _ascend_pack_index_rows(groups, scaled_max, ROWS: tl.constexpr):
     values = tl.div_rn(groups, scale[:, :, None])
     codes = _e2m1_encode(values)
     low, high = tl.split(tl.reshape(codes, (ROWS, 64, 2)))
+    return low | (high << 4), exponent
+
+
+@triton.jit
+def _encode_mxfp4_index_rows(groups, scaled_max, rows: tl.constexpr):
+    """Encode FP32 [rows, 4, 32] index groups into packed E2M1 and UE8M0."""
+    exponent = _ue8m0_exponent(scaled_max)
+    # UE8M0 scales are exact powers of two, so multiplying by the exact
+    # reciprocal matches tl.div_rn(groups, scale) bit-for-bit.
+    codes = _e2m1_encode(groups * _ue8m0_inverse(exponent)[:, :, None])
+    low, high = tl.split(tl.reshape(codes, (rows, 64, 2)))
+    return low | (high << 4), exponent
+
+
+@triton.jit
+def _encode_mxfp4_half_row(values, rows: tl.constexpr, ascend: tl.constexpr):
+    """Encode an FP32 [rows, 64] half-row into 32 packed E2M1 bytes."""
+    groups = tl.reshape(values, (rows, 2, 32))
+    amax = tl.maximum(tl.max(tl.abs(groups), 2), 6 * 2.0**-126)
+    exponent = _ue8m0_exponent(tl.div_rn(amax, 6.0))
+    if ascend:
+        scale = (exponent << 23).to(tl.float32, bitcast=True)
+        scaled = tl.div_rn(groups, scale[:, :, None])
+    else:
+        scaled = groups * _ue8m0_inverse(exponent)[:, :, None]
+    codes = _e2m1_encode(scaled)
+    low, high = tl.split(tl.reshape(codes, (rows, 32, 2)))
     return low | (high << 4), exponent
 
 
@@ -84,24 +109,22 @@ def _normalized_index_keys(
     weight = tl.load(W + d).to(tl.float32)
     # Preserve the materialized BF16 RMSNorm output before the RoPE products.
     normalized = (x * rstd[:, None] * weight[None, :]).to(tl.bfloat16).to(tl.float32)
-    partner = tl.gather(
-        normalized, tl.broadcast_to((d ^ 1)[None, :], (ROWS, 128)), axis=1
-    )
+    even, odd = tl.split(tl.reshape(normalized, (ROWS, 64, 2)))
     position = tl.maximum(tl.load(POS + rows * P0, rows < N, 0).to(tl.int64), 0)
     valid = position < MAX_POS
     tl.device_assert(
         valid | (rows >= N), "RoPE position is outside the cosine/sine table"
     )
-    rope = d >= 128 - R
-    pair = (d - (128 - R)) // 2
+    pair_idx = tl.arange(0, 64)
+    start_pair: tl.constexpr = (128 - R) // 2
+    rope = pair_idx >= start_pair
+    pair = pair_idx - start_pair
     mask = (rows[:, None] < N) & valid[:, None] & rope[None, :]
     cosine = tl.load(CS + position[:, None] * CS0 + pair[None, :], mask, 1.0)
     sine = tl.load(CS + position[:, None] * CS0 + R // 2 + pair[None, :], mask, 0.0)
-    first = normalized * cosine
-    second = partner * sine
-    rotated = tl.where((d[None, :] & 1) != 0, first + second, first - second)
-    result = tl.where(rope[None, :], rotated, normalized)
-    return result
+    rot_even = tl.where(rope[None, :], even * cosine - odd * sine, even)
+    rot_odd = tl.where(rope[None, :], odd * cosine + even * sine, odd)
+    return tl.reshape(tl.join(rot_even, rot_odd), (ROWS, 128))
 
 
 @triton.jit(do_not_specialize=["N"])
@@ -403,9 +426,9 @@ def _index_key_norm_rope_scatter(
     if ASCEND:
         packed, exponent = _ascend_pack_index_rows(groups, scaled_max, ROWS)
     else:
-        packed, exponent = _mxfp4_index_rows(groups, scaled_max, ROWS)
+        packed, exponent = _encode_mxfp4_index_rows(groups, scaled_max, ROWS)
     slots = tl.load(SLOTS + rows * S0, rows < N, -1).to(tl.int64)
-    valid = (rows < N) & (slots >= 0) & (slots < CAP)
+    valid = (rows < N) & (slots >= 0) & (slots < CAP.to(tl.int64))
     base = CACHE + (slots // 64) * CP
     data_offset = (slots % 64)[:, None] * 64 + tl.arange(0, 64)[None, :]
     scale_offset = 4096 + (slots % 64)[:, None] * 4 + tl.arange(0, 4)[None, :]
@@ -498,7 +521,7 @@ def triton_dsv41_index_key_norm_rope_scatter(
 
 
 @triton.jit(
-    do_not_specialize=["N", "Q0", "Q1", "Q2", "W0", "W1", "P0", "CS0"],
+    do_not_specialize=["Q0", "Q1", "Q2", "W0", "W1", "P0", "CS0"],
     do_not_specialize_on_alignment=["POS", "W"],
 )
 def _index_query_rope_quant(
@@ -510,7 +533,6 @@ def _index_query_rope_quant(
     SCALES,
     WEIGHTS,
     NUM_LIVE_ROWS,
-    N,
     H: tl.constexpr,
     Q0,
     Q1,
@@ -522,7 +544,7 @@ def _index_query_rope_quant(
     ASCEND: tl.constexpr,
     SCALE: tl.constexpr,
     MAX_POS: tl.constexpr,
-    ROWS: tl.constexpr,
+    block_heads: tl.constexpr,
     DENSE_QUERY: tl.constexpr,
     DENSE_WEIGHTS: tl.constexpr,
     DENSE_POSITIONS: tl.constexpr,
@@ -541,56 +563,54 @@ def _index_query_rope_quant(
         P0 = 1
     if DENSE_ROPE:
         CS0 = 64
-    first = tl.program_id(0).to(tl.int64) * ROWS
-    rows = first + tl.arange(0, ROWS)
-    token, head = rows // H, rows % H
-    live = rows < N
+    # Share one position and cos/sin load across up to 8 heads of one token,
+    # and rotate interleaved pairs in registers via tl.split/tl.join.
+    token = tl.program_id(0).to(tl.int64)
+    head = (tl.program_id(1) * block_heads + tl.arange(0, block_heads)).to(tl.int64)
+    h_mask = head < H
+    row = token * H + head
     if NUM_LIVE_ROWS is not None:
         num_live_rows = tl.load(NUM_LIVE_ROWS)
-        if first // H >= num_live_rows:
+        if token >= num_live_rows:
             tl.store(
-                DATA + rows[:, None] * 64 + tl.arange(0, 64)[None, :],
+                DATA + row[:, None] * 64 + tl.arange(0, 64)[None, :],
                 0,
-                (rows < N)[:, None],
+                h_mask[:, None],
             )
-            tl.store(SCALES + rows, 0x01010101, rows < N)
-            tl.store(WEIGHTS + rows, 0, rows < N)
+            tl.store(SCALES + row, 0x01010101, h_mask)
+            tl.store(WEIGHTS + row, 0, h_mask)
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
             return
-        live = live & (token < num_live_rows)
-    d = tl.arange(0, 128)
-    q = tl.load(
-        Q + token[:, None] * Q0 + head[:, None] * Q1 + d[None, :] * Q2,
-        live[:, None],
-        0,
-    ).to(tl.float32)
-    partner = tl.gather(q, tl.broadcast_to((d ^ 1)[None, :], (ROWS, 128)), 1)
-    position = tl.maximum(tl.load(POS + token * P0, live, 0).to(tl.int64), 0)
+    position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
     valid = position < MAX_POS
-    tl.device_assert(valid | ~live, "RoPE position is outside the cosine/sine table")
-    pair = (d - 64) // 2
-    mask = live[:, None] & valid[:, None] & (d >= 64)[None, :]
-    cosine = tl.load(CS + position[:, None] * CS0 + pair[None, :], mask, 1.0)
-    sine = tl.load(CS + position[:, None] * CS0 + 32 + pair[None, :], mask, 0.0)
-    rotated = _rotate_interleaved(q, partner, cosine, sine, (d[None, :] & 1) != 0)
-    q = tl.where((d >= 64)[None, :], rotated, q).to(tl.bfloat16).to(tl.float32)
-    groups = tl.reshape(q, (ROWS, 4, 32))
-    amax = tl.maximum(tl.max(tl.abs(groups), 2), 6 * 2.0**-126)
-    if ASCEND:
-        packed, exponent = _ascend_pack_index_rows(groups, tl.div_rn(amax, 6.0), ROWS)
-    else:
-        packed, exponent = _mxfp4_index_rows(groups, tl.div_rn(amax, 6.0), ROWS)
-    weight = tl.load(W + token * W0 + head * W1, live, 0).to(tl.float32)
+    tl.device_assert(valid, "RoPE position is outside the cosine/sine table")
+    pair = tl.arange(0, 32)
+    cosine = tl.load(CS + position * CS0 + pair, valid, 1.0)[None, :]
+    sine = tl.load(CS + position * CS0 + 32 + pair, valid, 0.0)[None, :]
+    q_base = Q + token * Q0 + head[:, None] * Q1
+    d64 = tl.arange(0, 64)[None, :]
+    q_nope = tl.load(q_base + d64 * Q2, h_mask[:, None], 0.0).to(tl.float32)
+    q_rope_raw = tl.load(q_base + (64 + d64) * Q2, h_mask[:, None], 0.0).to(tl.float32)
+    even, odd = tl.split(tl.reshape(q_rope_raw, (block_heads, 32, 2)))
+    # Preserve the BF16 rounding between RoPE and MXFP4 quantization.
+    rot_even = (even * cosine - odd * sine).to(tl.bfloat16).to(tl.float32)
+    rot_odd = (odd * cosine + even * sine).to(tl.bfloat16).to(tl.float32)
+    q_rope = tl.reshape(tl.join(rot_even, rot_odd), (block_heads, 64))
+    packed_nope, exp_nope = _encode_mxfp4_half_row(q_nope, block_heads, ASCEND)
+    packed_rope, exp_rope = _encode_mxfp4_half_row(q_rope, block_heads, ASCEND)
+    weight = tl.load(W + token * W0 + head * W1, h_mask, 0.0).to(tl.float32)
     scaled = (weight * tl.full((), SCALE, tl.float32)).to(tl.bfloat16)
-    scale_words = _ue8m0_word(exponent)
-    tl.store(
-        DATA + rows[:, None] * 64 + tl.arange(0, 64)[None, :],
-        packed,
-        (rows < N)[:, None],
+    half = tl.arange(0, 32)[None, :]
+    tl.store(DATA + row[:, None] * 64 + half, packed_nope, h_mask[:, None])
+    tl.store(DATA + row[:, None] * 64 + 32 + half, packed_rope, h_mask[:, None])
+    exp_n0, exp_n1 = tl.split(exp_nope.to(tl.uint32))
+    exp_r0, exp_r1 = tl.split(exp_rope.to(tl.uint32))
+    scale_words = (exp_n0 | (exp_n1 << 8) | (exp_r0 << 16) | (exp_r1 << 24)).to(
+        tl.int32
     )
-    tl.store(SCALES + rows, scale_words, rows < N)
-    tl.store(WEIGHTS + rows, scaled, rows < N)
+    tl.store(SCALES + row, scale_words, h_mask)
+    tl.store(WEIGHTS + row, scaled, h_mask)
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -630,10 +650,13 @@ def triton_dsv41_index_query_rope_quant(
         or num_live_rows.device != query.device
     ):
         raise ValueError("num_live_rows must be a single int64 on the query device")
-    count = query.shape[0] * query.shape[1]
-    if count:
+    tokens, heads = query.shape[:2]
+    if tokens:
         enable_pdl = pdl_enabled()
-        kernel_launcher(_index_query_rope_quant, (triton.cdiv(count, 4),))(
+        block_heads = min(triton.next_power_of_2(heads), 8)
+        kernel_launcher(
+            _index_query_rope_quant, (tokens, triton.cdiv(heads, block_heads))
+        )(
             query,
             head_weights,
             positions,
@@ -642,8 +665,7 @@ def triton_dsv41_index_query_rope_quant(
             scales,
             weights,
             num_live_rows,
-            count,
-            query.shape[1],
+            heads,
             *query.stride(),
             *head_weights.stride(),
             positions.stride(0),
@@ -651,13 +673,13 @@ def triton_dsv41_index_query_rope_quant(
             query.device.type == "npu",
             weight_scale,
             cos_sin_cache.shape[0],
-            4,
-            query.stride() == (query.shape[1] * 128, 128, 1),
-            head_weights.stride() == (query.shape[1], 1),
+            block_heads,
+            query.stride() == (heads * 128, 128, 1),
+            head_weights.stride() == (heads, 1),
             positions.stride(0) == 1,
             cos_sin_cache.stride(0) == 64,
             enable_pdl=enable_pdl,
-            num_warps=4,
+            num_warps=2,
             enable_fp_fusion=False,
             debug=True,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -706,17 +728,20 @@ def _global_rope_scatter(
     if slot >= 0 and slot // 64 < NP:
         d = tl.arange(0, 512)
         x = tl.load(X + token * X0 + d * X1).to(tl.float32)
-        partner = tl.gather(x, d ^ 1, axis=0)
-        pair = (d - 448) // 2
-        rope = d >= 448
+        even, odd = tl.split(tl.reshape(x, (256, 2)))
+        pair_idx = tl.arange(0, 256)
+        rope = pair_idx >= 224
+        pair = pair_idx - 224
         cosine = tl.load(CS + position * CS0 + pair, rope & position_valid, 1.0)
         sine = tl.load(CS + position * CS0 + 32 + pair, rope & position_valid, 0.0)
         # Match the BF16 materialization between RoPE and the existing codec.
-        rotated = tl.where(
-            rope,
-            _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0).to(tl.bfloat16),
-            x.to(tl.bfloat16),
-        ).to(tl.float32)
+        rot_even = tl.where(
+            rope, (even * cosine - odd * sine).to(tl.bfloat16), even.to(tl.bfloat16)
+        )
+        rot_odd = tl.where(
+            rope, (odd * cosine + even * sine).to(tl.bfloat16), odd.to(tl.bfloat16)
+        )
+        rotated = tl.reshape(tl.join(rot_even, rot_odd), (512,)).to(tl.float32)
         grouped = tl.reshape(rotated, (32, 16))
         amax = tl.max(tl.abs(grouped), axis=1)
         scale = _global_e4m3_scale(amax)
@@ -839,7 +864,7 @@ def triton_dsv41_global_rope_scatter(
             cache.stride(1) == 288 * cache.stride(2),
             ASCEND=values.device.type == "npu",
             enable_pdl=enable_pdl,
-            num_warps=4 if values.shape[0] <= 512 else 1,
+            num_warps=2,
             enable_fp_fusion=False,
             debug=True,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -848,5 +873,5 @@ def triton_dsv41_global_rope_scatter(
 
 register_triton_warmup(
     _global_rope_scatter,
-    variants=({"num_warps": (1, 4), "CONTIGUOUS_ROW": (False, True)},),
+    variants=({"CONTIGUOUS_ROW": (False, True)},),
 )
