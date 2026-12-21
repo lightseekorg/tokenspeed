@@ -45,8 +45,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-# A fresh worker process reads this host's own NUMA balancing sysctl.
+# A fresh worker process reads this host's own NUMA balancing sysctl and
+# transparent huge page policy.
 HOST_NUMA_BALANCING = launcher.numa_balancing_enabled(launcher.NUMA_BALANCING_SYSCTL)
+HOST_THP = launcher.transparent_huge_pages_enabled(launcher.THP_SYSFS_ROOT)
+HOST_MADV_COLLAPSE = launcher.kernel_supports_madv_collapse(launcher.KERNEL_OSRELEASE)
 
 
 def _set_numa_balancing(monkeypatch, tmp_path, mode):
@@ -55,12 +58,40 @@ def _set_numa_balancing(monkeypatch, tmp_path, mode):
     monkeypatch.setattr(launcher, "NUMA_BALANCING_SYSCTL", str(sysctl))
 
 
+def _set_kernel_release(monkeypatch, tmp_path, release):
+    osrelease = tmp_path / "osrelease"
+    osrelease.write_text(f"{release}\n")
+    monkeypatch.setattr(launcher, "KERNEL_OSRELEASE", str(osrelease))
+
+
+def _set_thp(monkeypatch, tmp_path, global_mode, per_size=None, pmd_bytes=2 << 20):
+    root = tmp_path / "transparent_hugepage"
+    root.mkdir(exist_ok=True)
+    (root / "hpage_pmd_size").write_text(f"{pmd_bytes}\n")
+    (root / "enabled").write_text(f"{global_mode}\n")
+    if per_size is not None:
+        size = root / f"hugepages-{pmd_bytes // 1024}kB"
+        size.mkdir(exist_ok=True)
+        (size / "enabled").write_text(f"{per_size}\n")
+    monkeypatch.setattr(launcher, "THP_SYSFS_ROOT", root)
+
+
+# Registration on ROCm also needs glibc's huge-page tunable; read this host's.
+GLIBC_HUGETLB = launcher.glibc_supports_hugetlb_tunable(
+    os.confstr("CS_GNU_LIBC_VERSION") or ""
+)
+
+
 @pytest.fixture(autouse=True)
 def allocator_environment(monkeypatch, tmp_path):
-    for key in (*KEYS, launcher.ROCM_GTT_HOST_MEMORY[0]):
+    for key in (*KEYS, launcher.ROCM_GTT_HOST_MEMORY[0], "GLIBC_TUNABLES"):
         monkeypatch.delenv(key, raising=False)
-    # In-process calls see NUMA balancing off unless a test sets a mode.
+    # In-process calls see NUMA balancing off, transparent huge pages on for
+    # madvised memory and a kernel with MADV_COLLAPSE unless a test sets
+    # otherwise.
     _set_numa_balancing(monkeypatch, tmp_path, 0)
+    _set_thp(monkeypatch, tmp_path, "always [madvise] never")
+    _set_kernel_release(monkeypatch, tmp_path, "6.8.0-60-generic")
 
 
 def _native_supports(setting):
@@ -108,8 +139,10 @@ def background_suffix():
 @pytest.fixture(scope="module")
 def rocm_suffix():
     """What the launcher appends on ROCm for parallel page-locking, if supported."""
-    supported = torch.version.hip and _native_supports(
-        launcher.ROCM_HOST_REGISTRATION_DEFAULT[0]
+    supported = (
+        torch.version.hip
+        and GLIBC_HUGETLB
+        and _native_supports(launcher.ROCM_HOST_REGISTRATION_DEFAULT[0])
     )
     return f",{ROCM_REGISTRATION}" if supported else ""
 
@@ -218,6 +251,142 @@ def test_gtt_host_memory_keeps_rocm_default_allocation(
     if registers:
         added += rocm_suffix
     assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+    assert ("GLIBC_TUNABLES" in os.environ) == bool(registers and rocm_suffix)
+
+
+def test_rocm_registration_backs_malloc_with_huge_pages(monkeypatch, rocm_suffix):
+    # Registered buffers come from malloc; glibc must map them with huge pages,
+    # which compaction does not move. Other tunables are kept.
+    if not rocm_suffix:
+        pytest.skip("Requires ROCm registration with glibc huge-page support")
+    launcher.set_pinned_allocator_default()
+    assert os.environ["GLIBC_TUNABLES"] == "glibc.malloc.hugetlb=1"
+    monkeypatch.setenv("GLIBC_TUNABLES", "glibc.malloc.arena_max=4")
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF")
+    launcher.set_pinned_allocator_default()
+    assert os.environ["GLIBC_TUNABLES"] == (
+        "glibc.malloc.arena_max=4:glibc.malloc.hugetlb=1"
+    )
+    assert os.environ["PYTORCH_ALLOC_CONF"].endswith(rocm_suffix)
+
+
+@pytest.mark.parametrize("hugetlb, registers", [("0", False), ("1", True), ("2", True)])
+def test_rocm_registration_keeps_explicit_glibc_hugetlb(
+    monkeypatch,
+    native_supports_threshold,
+    background_suffix,
+    rocm_suffix,
+    hugetlb,
+    registers,
+):
+    # The user's glibc.malloc.hugetlb is kept; 0 keeps 4 KiB pages, which
+    # compaction moves, so ROCm then keeps hipHostMalloc.
+    tunables = f"glibc.malloc.hugetlb={hugetlb}:glibc.malloc.arena_max=4"
+    monkeypatch.setenv("GLIBC_TUNABLES", tunables)
+    launcher.set_pinned_allocator_default()
+    added = (
+        (f",{SETTING}" if native_supports_threshold else "")
+        + background_suffix
+        + (rocm_suffix if registers else "")
+    )
+    assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+    assert os.environ["GLIBC_TUNABLES"] == tunables
+
+
+@pytest.mark.parametrize(
+    "global_mode, per_size, registers",
+    [
+        ("always madvise [never]", None, False),
+        ("always madvise [never]", "always inherit [madvise] never", True),
+        ("[always] madvise never", "always [inherit] madvise never", True),
+        ("[always] madvise never", "always inherit madvise [never]", False),
+    ],
+)
+def test_rocm_registration_needs_transparent_huge_pages(
+    monkeypatch,
+    tmp_path,
+    native_supports_threshold,
+    background_suffix,
+    rocm_suffix,
+    global_mode,
+    per_size,
+    registers,
+):
+    # Without huge pages for the PMD size, registered buffers keep 4 KiB pages
+    # and ROCm keeps hipHostMalloc. The per-size policy overrides the global.
+    _set_thp(monkeypatch, tmp_path, global_mode, per_size)
+    launcher.set_pinned_allocator_default()
+    added = (
+        (f",{SETTING}" if native_supports_threshold else "")
+        + background_suffix
+        + (rocm_suffix if registers else "")
+    )
+    assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+    assert ("GLIBC_TUNABLES" in os.environ) == bool(registers and rocm_suffix)
+
+
+@pytest.mark.parametrize("release, registers", [("6.1.0", True), ("5.15.0-91", False)])
+def test_rocm_registration_needs_madv_collapse(
+    monkeypatch,
+    tmp_path,
+    native_supports_threshold,
+    background_suffix,
+    rocm_suffix,
+    release,
+    registers,
+):
+    # A kernel before Linux 6.1 cannot collapse the 4 KiB pages glibc leaves in
+    # registered buffers, so ROCm keeps hipHostMalloc.
+    _set_kernel_release(monkeypatch, tmp_path, release)
+    launcher.set_pinned_allocator_default()
+    added = (
+        (f",{SETTING}" if native_supports_threshold else "")
+        + background_suffix
+        + (rocm_suffix if registers else "")
+    )
+    assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+    assert ("GLIBC_TUNABLES" in os.environ) == bool(registers and rocm_suffix)
+
+
+@pytest.mark.parametrize(
+    "release, supported",
+    [
+        ("6.1.0", True),
+        ("6.8.12-1-pve", True),
+        ("10.0.0", True),
+        ("6.0.19", False),
+        ("5.15.0-91-generic", False),
+        ("", False),
+    ],
+)
+def test_madv_collapse_kernel_releases(tmp_path, release, supported):
+    osrelease = tmp_path / "osrelease"
+    osrelease.write_text(f"{release}\n")
+    assert launcher.kernel_supports_madv_collapse(str(osrelease)) is supported
+
+
+def test_missing_osrelease_means_no_madv_collapse(tmp_path):
+    assert launcher.kernel_supports_madv_collapse(str(tmp_path / "missing")) is False
+
+
+@pytest.mark.parametrize(
+    "version, supported",
+    [
+        ("glibc 2.35", True),
+        ("glibc 2.39", True),
+        ("glibc 3.0", True),
+        ("glibc 2.34", False),
+        ("glibc 2.17", False),
+        ("", False),
+        ("musl 1.2.4", False),
+    ],
+)
+def test_glibc_hugetlb_tunable_versions(version, supported):
+    assert launcher.glibc_supports_hugetlb_tunable(version) is supported
+
+
+def test_missing_thp_sysfs_means_no_huge_pages(tmp_path):
+    assert launcher.transparent_huge_pages_enabled(tmp_path / "missing") is False
 
 
 @pytest.mark.parametrize(
@@ -322,6 +491,19 @@ torch.cuda.synchronize()
 assert staged.item() == 1
 del staged
 assert torch.empty(1, pin_memory=True).is_pinned()
+if os.environ["EXPECT_HOST_REGISTER"] == "1":
+    # A registered buffer's mapping must be eligible for huge pages.
+    buffer = torch.empty(64 << 20, dtype=torch.uint8, pin_memory=True)
+    pointer, inside, eligible = buffer.data_ptr(), False, None
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            fields = line.split()
+            if "-" in fields[0] and not fields[0].endswith(":"):
+                low, high = (int(x, 16) for x in fields[0].split("-"))
+                inside = low <= pointer < high
+            elif inside and fields[0] == "THPeligible:":
+                eligible = fields[1]
+    assert eligible == "1", eligible
 """
 result = os.spawnve(os.P_WAIT, sys.executable,
     [sys.executable, "-c", worker],
@@ -335,7 +517,12 @@ print(json.dumps({"fork": "passed", "fresh_process": "passed"}))
             os.environ,
             EXPECT_PINNED_THRESHOLD=str(int(native_supports_threshold)),
             EXPECT_HOST_REGISTER=str(
-                int(bool(rocm_suffix) and not HOST_NUMA_BALANCING)
+                int(
+                    bool(rocm_suffix)
+                    and not HOST_NUMA_BALANCING
+                    and HOST_THP
+                    and HOST_MADV_COLLAPSE
+                )
             ),
         ),
         capture_output=True,

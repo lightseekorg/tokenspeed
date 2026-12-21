@@ -316,12 +316,13 @@ By default, Host allocations follow PyTorch's existing allocator configuration, 
 never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
 parallel registration because it page-locks a large Host L2 faster than serial
-`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. ROCm keeps
-`hipHostMalloc` with kernel NUMA balancing enabled, and where
-`HSA_USERPTR_FOR_PAGED_MEM=0` gives it GTT memory that never moves: NUMA
-balancing and compaction migrate registered pages, and every migration
-suspends the process's GPU queues (see the server configuration's "Scheduler
-and memory" section).
+`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. Every
+migration of a registered page suspends the process's GPU queues while the
+driver revalidates the registration, so the registered buffers get transparent
+huge pages, which compaction does not move, and ROCm keeps `hipHostMalloc`
+where they cannot, where kernel NUMA balancing migrates them anyway, and where
+`HSA_USERPTR_FOR_PAGED_MEM=0` gives it GTT memory that never moves (see the
+server configuration's "Scheduler and memory" section).
 
 With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
 the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the
@@ -1846,8 +1847,11 @@ Its responsibilities:
   request published (pages, tail, state slot 1) is queued before request
   ownership is released. Under write-through, ordinary sliding-window
   entries stream whenever published. The queue is drained by
-  `TierTransferManager::StartPendingStores(guard, cause)`, and every store it
-  issues pins its Device sources until the ACK. A retraction does not use the
+  `TierTransferManager::StartPendingStores(guard, cause)` in every plan, and
+  every store it issues pins its Device sources until the ACK; the scheduler
+  may emit such a pinned store some plans later (the Host store hold,
+  `scheduler.md` §2), but its ticket and pins start at the drain. A
+  retraction does not use the
   queue: the scheduler publishes the victim's computed prefix the same way,
   `CacheCoordinator::PublishedDataSlots` names the data slots that are
   published entries (with the key, logical index, and boundary kind each was

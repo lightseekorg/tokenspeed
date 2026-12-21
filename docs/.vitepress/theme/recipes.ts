@@ -1009,6 +1009,36 @@ const dsv41FlashAgg: Variant = {
   verify: readiness
 };
 
+// One TP4 engine on MI355X, tuned on InferenceX AgentX at 64 concurrent sessions.
+const dsv41FlashMi355x: Variant = {
+  id: "mi355x-agentic",
+  platforms: ["mi355x"],
+  topology: "4 GPUs",
+  weights: "DSpark, decode monokernel",
+  bin: "ts serve",
+  model: dsv41FlashModel,
+  modelFlag: true,
+  args: [
+    "--served-model-name deepseek-v41-flash",
+    "--trust-remote-code",
+    "--tensor-parallel-size 4",
+    "--disable-kvstore",
+    "--max-num-seqs 64",
+    `--cudagraph-capture-sizes ${[...upTo(32), 48, 64].join(" ")}`,
+    "--chunked-prefill-size 16384",
+    "--chunk-prefill-kv-size 1310720",
+    "--prefill-decode-interval 48",
+    "--decode-monokernel",
+    "--deepseek-v41-indexer-query-parallel-size 4",
+    "--speculative-algorithm DSPARK",
+    ...draftSteps(5)
+  ],
+  verify: readiness,
+  notes: [
+    "This command samples greedily, the AMD default: requests' temperature, top_p, and top_k are ignored."
+  ]
+};
+
 // Decode graphs cover up to the extra slots, not the whole running cap.
 const dsv41FlashPdDecode = (maxNumSeqs: number, graphs: number) => [
   `--max-num-seqs ${maxNumSeqs}`,
@@ -1443,7 +1473,8 @@ export const recipes: Recipe[] = [
         verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness"
       },
       dsv41FlashAgg,
-      dsv41FlashPd
+      dsv41FlashPd,
+      dsv41FlashMi355x
     ]
   },
   {
