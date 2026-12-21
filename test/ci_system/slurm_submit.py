@@ -1,4 +1,24 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Select and submit existing TokenSpeed CI YAML tasks through Slurm/Pyxis."""
 
 from __future__ import annotations
@@ -20,6 +40,7 @@ import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
@@ -452,7 +473,17 @@ def render_script(
     ]
     if task.declared_runner is not None:
         pipeline.append(f"--runner-override={task.runner}")
+    # Compile caches are per node. Nodes share the cache mount over NFS, so a
+    # kernel that two nodes compile at once is rewritten under the other
+    # node's reader, which fails with ESTALE or a bus error on a mapped file.
     bootstrap = (
+        'node_cache="/home/runner/.cache/nodes/'
+        '${SLURMD_NODENAME:?Slurm sets SLURMD_NODENAME on every node}"; '
+        # FlashInfer appends .cache/flashinfer to this base, ignoring
+        # XDG_CACHE_HOME.
+        'export FLASHINFER_WORKSPACE_BASE="$node_cache"; '
+        # Triton otherwise caches in the discarded container home.
+        'export TRITON_CACHE_DIR="$node_cache/triton"; '
         'export LD_LIBRARY_PATH="/opt/tokenspeed-cuda-runtime'
         '${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; '
         'if ! python3 -c "import yaml" >/dev/null 2>&1; then '
@@ -472,8 +503,7 @@ def render_script(
         "--container-writable",
         "--container-remap-root",
         "--container-env=SLURM_JOB_ID,RUNNER_NAME,HF_TOKEN,"
-        "HUGGING_FACE_HUB_TOKEN,HF_HOME,XDG_CACHE_HOME,FLASHINFER_WORKSPACE_BASE,"
-        "TRITON_CACHE_DIR,"
+        "HUGGING_FACE_HUB_TOKEN,HF_HOME,XDG_CACHE_HOME,SLURMD_NODENAME,"
         "INSTALL_TOKENSPEED_MLA_FROM_SOURCE,TOKENSPEED_CI_SOURCE_SHA,"
         "TOKENSPEED_KERNEL_TEST_PART,"
         "TOKENSPEED_CI_CHANGED_PATHS,MAX_JOBS,CMAKE_BUILD_PARALLEL_LEVEL,CARGO_BUILD_JOBS,"
@@ -487,7 +517,8 @@ def render_script(
 # GB300 nodes keep large model snapshots on their local RAID.  Keep the
 # source configurable for other coordinators while exposing one stable path
 # to server containers.
-local_model_root="${TS_CI_LOCAL_MODEL_ROOT:-/scratch/${USER}-models}"
+local_user="${USER:-$(id -un)}"
+local_model_root="${TS_CI_LOCAL_MODEL_ROOT:-/scratch/${local_user}-models}"
 if [ -d "$local_model_root" ]; then
   model_mounts+=("$local_model_root:/models:ro")
 fi
@@ -536,10 +567,6 @@ export RUNNER_NAME="slurm-${{SLURM_JOB_ID}}{suffix}"
 export TOKENSPEED_CI_SOURCE_SHA={shlex.quote(source.stem)}
 export HF_HOME=/home/runner/.cache/huggingface
 export XDG_CACHE_HOME=/home/runner/.cache
-# FlashInfer appends .cache/flashinfer to this base, ignoring XDG_CACHE_HOME.
-export FLASHINFER_WORKSPACE_BASE=/home/runner
-# Triton otherwise caches in the discarded container home.
-export TRITON_CACHE_DIR=/home/runner/.cache/triton
 # Slurm uses declared task labels, not the ARC runner family alias.
 unset TOKENSPEED_B200_RUNNER_LABEL
 unset GITHUB_STEP_SUMMARY GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STATE \
@@ -743,7 +770,10 @@ srun "${{client_prepare_args[@]}}" \
 {shell_array("server_srun_args", server_srun)}
 server_srun_args+=(--container-mounts="$server_container_mounts")
 {shell_array("server_command", server_command)}
-srun "${{server_srun_args[@]}}" "${{server_command[@]}}" &
+# The client step reads the server's startup spans from server.log, which
+# reaches it through the shared $run mount; tee keeps them in the job log too.
+srun "${{server_srun_args[@]}}" "${{server_command[@]}}" \
+  > >(tee "$run/server.log") 2>&1 &
 server_step_pid=$!
 
 {shell_array("client_srun_args", client_srun)}
@@ -1036,6 +1066,62 @@ def queued_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
             "reason": reason if state.upper() == "PENDING" else "",
         }
     return states
+
+
+def slurm_queue_times(job_ids: list[str]) -> dict[str, dict[str, object]]:
+    """Return when each job was submitted and started, and its queue wait.
+
+    Times are Slurm's local timestamps. ``queue_s`` is None for a job that
+    never started, such as one cancelled while pending.
+    """
+    result = subprocess.run(
+        [
+            "sacct",
+            "-X",
+            "-n",
+            "-P",
+            "-j",
+            ",".join(job_ids),
+            "--format=JobIDRaw,Submit,Start",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    times: dict[str, dict[str, object]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split("|")
+        if len(fields) != 3 or fields[0] not in job_ids:
+            continue
+        job_id, submitted, started = fields
+        times[job_id] = {
+            "submitted": submitted,
+            "started": started,
+            "queue_s": slurm_seconds_between(submitted, started),
+        }
+    return times
+
+
+def slurm_seconds_between(earlier: str, later: str) -> int | None:
+    """Seconds between two sacct timestamps, or None if either is unset."""
+    try:
+        return int(
+            (
+                datetime.fromisoformat(later) - datetime.fromisoformat(earlier)
+            ).total_seconds()
+        )
+    except ValueError:
+        # sacct prints Unknown or None for a time that has not happened.
+        return None
+
+
+def with_queue_times(
+    states: dict[str, dict[str, str]], times: dict[str, dict[str, object]]
+) -> dict[str, dict[str, object]]:
+    """Add each job's queue times to its final state for the report."""
+    return {
+        job_id: {**state, **times.get(job_id, {})} for job_id, state in states.items()
+    }
 
 
 def read_task_result(directory: Path) -> tuple[dict, str] | None:
@@ -1400,6 +1486,7 @@ def wait_all(
             )
         )
         step_states = pack_step_states(missing_jobs) if missing_jobs else None
+        states = with_queue_times(states, slurm_queue_times(job_ids))
         report_ok = write_report(
             submissions,
             states,

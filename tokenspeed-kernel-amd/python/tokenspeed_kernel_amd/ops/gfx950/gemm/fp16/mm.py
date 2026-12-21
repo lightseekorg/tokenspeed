@@ -212,7 +212,7 @@ def _use_coalesced_store(block_m: int, block_n: int, num_warps: int):
 
 
 @gluon.constexpr_function
-def _coalesced_store_layout(block_m: int, block_n: int, num_warps: int):
+def _coalesced_store_layout(block_n: int, num_warps: int):
     lanes_n = min(block_n // 8, 64)
     return gl.BlockedLayout([1, 8], [64 // lanes_n, lanes_n], [num_warps, 1], [1, 0])
 
@@ -1348,9 +1348,7 @@ def gluon_mm_a16w16_medium_gfx950(
         )
     if QUANT_OUT:
         gl.static_assert(BLOCK_N % 32 == 0, "quantized output needs BLOCK_N % 32")
-        quant_layout: gl.constexpr = _coalesced_store_layout(
-            BLOCK_M, BLOCK_N, NUM_WARPS
-        )
+        quant_layout: gl.constexpr = _coalesced_store_layout(BLOCK_N, NUM_WARPS)
         values = gl.convert_layout(
             acc_store.to(gl.bfloat16).to(gl.float32), layout=quant_layout
         )
@@ -1394,7 +1392,7 @@ def gluon_mm_a16w16_medium_gfx950(
     if _use_coalesced_store(BLOCK_M, BLOCK_N, NUM_WARPS):
         # Rows of 8 contiguous outputs per lane store 16 bytes at a time; the
         # MFMA layout would scatter 4-element column pieces instead.
-        storeLayout: gl.constexpr = _coalesced_store_layout(BLOCK_M, BLOCK_N, NUM_WARPS)
+        storeLayout: gl.constexpr = _coalesced_store_layout(BLOCK_N, NUM_WARPS)
         offs_sm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, storeLayout))
         offs_sn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, storeLayout))
         sm = row_base + offs_sm

@@ -207,6 +207,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
         });
     }
     std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> locations;
+    // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): pure boolean validation across distinct blocks
     for (const auto& [block, count] : counts) {
         if (!block->IsOwnedBy(*pool) || !pool->IsOccupied(block->Location()) || count.indexed > 1 ||
             count.observed != count.storage + count.indexed || !locations.insert(block->Location()).second) {
@@ -215,7 +216,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
     }
     // This catches unindexed, non-storage Host owners as well as pins on an
     // indexed block shared by storage and an active request or tier transfer.
-    return locations.size() == static_cast<std::size_t>(pool->NumOccupiedSlots());
+    return locations.size() == static_cast<std::size_t>(pool->NumOccupiedBlocks());
 }
 
 void CacheCoordinator::ClearCacheRetainingStorage() {

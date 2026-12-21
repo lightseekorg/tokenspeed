@@ -20,7 +20,6 @@
 
 #include "cache/core/cache_block_ref.h"
 
-#include <limits>
 #include <utility>
 
 #include "cache/core/block_pool.h"

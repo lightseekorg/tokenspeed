@@ -177,6 +177,11 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_swa_sink.cpp
         tests/cpp/test_match_host_pages.cpp
         tests/cpp/test_cache_coordinator.cpp
+        tests/cpp/test_cache_coordinator_host_tier.cpp
+        tests/cpp/test_cache_coordinator_tails_and_segments.cpp
+        tests/cpp/test_cache_coordinator_host_segments.cpp
+        tests/cpp/test_cache_coordinator_write_back.cpp
+        tests/cpp/test_cache_coordinator_retraction_images.cpp
         tests/cpp/test_checkpoint_retention.cpp
         tests/cpp/test_gds_eviction.cpp
         tests/cpp/test_gds_async_ranker.cpp
@@ -199,6 +204,8 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_parent_fit_eviction.cpp
         tests/cpp/test_kv_cache_lifecycle.cpp
         tests/cpp/test_cache_scenarios.cpp
+        tests/cpp/test_cache_scenarios_retraction.cpp
+        tests/cpp/test_cache_scenarios_prefix_and_tiers.cpp
         tests/cpp/test_prefill_policy.cpp
         tests/cpp/test_scheduler_plan.cpp
         tests/cpp/test_delayed_decode_admission.cpp
@@ -344,6 +351,16 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     )
 
     target_link_libraries(tokenspeed_scheduler_waiting_queue_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+
+    add_executable(tokenspeed_scheduler_hit_and_pinned_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_hit_and_pinned.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_hit_and_pinned_benchmark
         PRIVATE
             tokenspeed_scheduler_core
             GTest::gtest

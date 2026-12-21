@@ -30,6 +30,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import psutil
@@ -102,13 +103,44 @@ ROCM_HOST_REGISTRATION_DEFAULT = (
     "pinned_use_hip_host_register:True",
     "pinned_num_register_threads:64",
 )
-# Kernel NUMA balancing migrates private anonymous pages between NUMA nodes.
-# Registered pinned buffers (malloc plus hipHostRegister) are such pages, and
-# each migration makes the GPU driver suspend all of the process's queues while
-# it revalidates the registered range, stalling the forward pass. hipHostMalloc
-# memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
-# balancing is on.
+# ROCr's HSA_USERPTR_FOR_PAGED_MEM=0 makes hipHostMalloc take pinned memory
+# from the amdgpu GTT pool: pages the driver allocates itself, which the kernel
+# never moves. Registered buffers (malloc plus hipHostRegister) are private
+# anonymous pages that the GPU driver tracks without pinning them; whenever the
+# kernel moves one, by NUMA balancing or compaction, it suspends all of the
+# process's queues while it revalidates the registered range. Registration
+# ignores the variable, so setting it is a choice of hipHostMalloc. The pool
+# is about half the host's memory.
+ROCM_GTT_HOST_MEMORY = ("HSA_USERPTR_FOR_PAGED_MEM", "0")
+# Registered pinned buffers (malloc plus hipHostRegister) are private anonymous
+# pages that the GPU driver tracks without pinning them. Whenever the kernel
+# moves one of them, it suspends all of the process's queues while it
+# revalidates the whole registered range, stalling the forward pass. Two kernel
+# mechanisms move such pages:
+#
+# * Kernel NUMA balancing migrates them between NUMA nodes. hipHostMalloc
+#   memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
+#   balancing is on.
+# * Compaction migrates movable 4 KiB pages whenever an allocation needs
+#   contiguous memory the host lacks, routinely on a host whose memory the page
+#   cache fills. Revalidating a 4 KiB-page range took 20-300 ms per GiB on
+#   MI355X hosts, so each moved page of a 357 GiB Host L2 suspends its rank
+#   for seconds, and compaction moves many. Compaction does not move
+#   transparent huge pages, and revalidating them is several times faster, so
+#   the registration default also makes glibc back the buffers it allocates
+#   with transparent huge pages (ROCM_HOST_REGISTRATION_TUNABLE), and applies
+#   only where they can.
 NUMA_BALANCING_SYSCTL = "/proc/sys/kernel/numa_balancing"
+THP_SYSFS_ROOT = Path("/sys/kernel/mm/transparent_hugepage")
+# glibc 2.35 added this tunable: 1 madvises the memory malloc maps with
+# MADV_HUGEPAGE, 2 maps it from hugetlbfs pages, 0 does neither.
+ROCM_HOST_REGISTRATION_TUNABLE = ("glibc.malloc.hugetlb", "1")
+_HUGETLB_TUNABLE_GLIBC = (2, 35)
+# The pages glibc faulted while the host had no free huge page stay 4 KiB; the
+# Host allocation collapses them with MADV_COLLAPSE, which Linux 6.1 added and
+# older kernels reject.
+KERNEL_OSRELEASE = "/proc/sys/kernel/osrelease"
+_MADV_COLLAPSE_KERNEL = (6, 1)
 
 
 def numa_balancing_enabled(sysctl_path: str) -> bool:
@@ -129,6 +161,109 @@ def numa_balancing_enabled(sysctl_path: str) -> bool:
         return False
 
 
+def _thp_policy(path: Path) -> str:
+    """Return the active, bracketed THP policy from a Linux sysfs policy file."""
+    # Example sysfs content: "always [madvise] never".
+    (mode,) = re.findall(r"\[(\w+)\]", path.read_text())
+    return mode
+
+
+def pmd_thp_policy(thp_root: Path) -> tuple[int, str]:
+    """Return the PMD-sized transparent huge page and its effective policy.
+
+    Args:
+        thp_root: The ``/sys/kernel/mm/transparent_hugepage`` directory.
+
+    Returns:
+        ``(pmd_bytes, policy)``: the PMD page size and its per-size policy
+        (``hugepages-<size>kB/enabled``), or the global one (``enabled``) when
+        the per-size policy is ``inherit`` or, on older kernels, absent.
+
+    Raises:
+        OSError: A sysfs file is unreadable.
+        ValueError: A sysfs file holds no single active entry.
+    """
+    pmd_bytes = int((thp_root / "hpage_pmd_size").read_text())
+    try:
+        policy = _thp_policy(thp_root / f"hugepages-{pmd_bytes // 1024}kB" / "enabled")
+    except FileNotFoundError:
+        policy = "inherit"
+    if policy == "inherit":
+        policy = _thp_policy(thp_root / "enabled")
+    return pmd_bytes, policy
+
+
+def transparent_huge_pages_enabled(thp_root: Path) -> bool:
+    """Return whether madvised anonymous memory gets PMD-sized huge pages.
+
+    Args:
+        thp_root: The ``/sys/kernel/mm/transparent_hugepage`` directory.
+
+    Returns:
+        True when the PMD page's effective policy is ``always`` or
+        ``madvise``; False for ``never`` or when sysfs is missing or
+        unrecognized.
+    """
+    try:
+        _, policy = pmd_thp_policy(thp_root)
+    except (OSError, ValueError):
+        return False
+    return policy in ("always", "madvise")
+
+
+def glibc_supports_hugetlb_tunable(libc_version: str) -> bool:
+    """Return whether this C library honors ``glibc.malloc.hugetlb``.
+
+    Args:
+        libc_version: ``os.confstr("CS_GNU_LIBC_VERSION")``, such as
+            ``"glibc 2.39"``; empty for a C library other than glibc.
+
+    Returns:
+        True for glibc 2.35 or later.
+    """
+    match = re.fullmatch(r"glibc (\d+)\.(\d+).*", libc_version)
+    return (
+        match is not None
+        and (int(match.group(1)), int(match.group(2))) >= _HUGETLB_TUNABLE_GLIBC
+    )
+
+
+def kernel_supports_madv_collapse(osrelease_path: str) -> bool:
+    """Return whether the running kernel accepts ``MADV_COLLAPSE``.
+
+    Args:
+        osrelease_path: The ``kernel.osrelease`` file, holding a release such
+            as ``"6.8.12-1-pve"``.
+
+    Returns:
+        True for Linux 6.1 or later; False for an older kernel, a release
+        without a leading ``major.minor``, or no such file (not Linux).
+    """
+    try:
+        with open(osrelease_path) as osrelease:
+            match = re.match(r"(\d+)\.(\d+)", osrelease.read().strip())
+    except FileNotFoundError:
+        return False
+    return (
+        match is not None
+        and (int(match.group(1)), int(match.group(2))) >= _MADV_COLLAPSE_KERNEL
+    )
+
+
+def _with_rocm_registration_tunable(tunables: str) -> str | None:
+    """``tunables`` (a ``GLIBC_TUNABLES`` value) backing malloc with huge pages,
+    or None when it sets ``glibc.malloc.hugetlb`` to keep 4 KiB pages. A set
+    value is the user's choice and is kept."""
+    name, value = ROCM_HOST_REGISTRATION_TUNABLE
+    entries = [entry for entry in tunables.split(":") if entry]
+    chosen = [
+        entry.split("=", 1)[1] for entry in entries if entry.startswith(f"{name}=")
+    ]
+    if chosen:
+        return tunables if chosen[-1] in ("1", "2") else None
+    return ":".join([*entries, f"{name}={value}"])
+
+
 def set_pinned_allocator_default() -> None:
     """Default the pinned host allocator for fresh worker processes.
 
@@ -137,9 +272,15 @@ def set_pinned_allocator_default() -> None:
     per-step staging copies, a CUDA host function in flight (the captured
     grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
     On ROCm, buffers are also page-locked by parallel registration
-    (``ROCM_HOST_REGISTRATION_DEFAULT``) unless any registration option is
-    set or kernel NUMA balancing is on (see ``NUMA_BALANCING_SYSCTL``). Each
-    setting applies only where the native allocator parses it.
+    (``ROCM_HOST_REGISTRATION_DEFAULT``) backed by transparent huge pages
+    (``ROCM_HOST_REGISTRATION_TUNABLE`` in ``GLIBC_TUNABLES``), unless any
+    registration option is set, hipHostMalloc is asked for GTT memory
+    (``ROCM_GTT_HOST_MEMORY``), kernel NUMA balancing is on,
+    ``GLIBC_TUNABLES`` already sets ``glibc.malloc.hugetlb=0``, or this host
+    cannot give the buffers huge pages: a THP policy other than ``always`` or
+    ``madvise``, glibc before 2.35, or a kernel without ``MADV_COLLAPSE`` (see
+    ``NUMA_BALANCING_SYSCTL`` and ``KERNEL_OSRELEASE``). Each setting applies
+    only where the native allocator parses it.
     """
     import torch
 
@@ -167,14 +308,24 @@ def set_pinned_allocator_default() -> None:
         ):
             config = f"{config},{default}" if config else default
             added = True
+    tunables = None
     if (
         torch.version.hip
         and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
+        and os.environ.get(ROCM_GTT_HOST_MEMORY[0]) != ROCM_GTT_HOST_MEMORY[1]
         and not numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
-        and _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
+        and transparent_huge_pages_enabled(THP_SYSFS_ROOT)
+        and glibc_supports_hugetlb_tunable(os.confstr("CS_GNU_LIBC_VERSION") or "")
+        and kernel_supports_madv_collapse(KERNEL_OSRELEASE)
+    ):
+        tunables = _with_rocm_registration_tunable(os.environ.get("GLIBC_TUNABLES", ""))
+    if tunables is not None and _supports_allocator_setting(
+        ROCM_HOST_REGISTRATION_DEFAULT[0]
     ):
         config = ",".join(filter(None, (config, *ROCM_HOST_REGISTRATION_DEFAULT)))
         added = True
+        # Workers read it when they start; this process's malloc keeps its own.
+        os.environ["GLIBC_TUNABLES"] = tunables
     if added:
         os.environ[key] = config
 

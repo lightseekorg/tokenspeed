@@ -35,6 +35,7 @@ if not torch.cuda.is_available():
 
 from utils import (  # noqa: E402
     assert_no_triton_compile,
+    assert_warmup_covers,
     is_nvidia,
     kernel_supported,
     make_mxfp4_moe_weights,
@@ -395,8 +396,8 @@ def test_pdl_expert_gemm_reads_the_planned_slot_after_its_stores(
         if do_finalize
         else None
     )
-    slot = flashinfer_moe._mxfp4_situ_routing_slot(
-        w, x, ids, weights, output, do_finalize
+    slot = flashinfer_moe._mxfp4_routing_slot(
+        w, x, ids, weights, output, do_finalize, flashinfer_moe.ActivationType.Situ
     )
     metadata = (
         slot.total_num_padded_tokens,
@@ -484,3 +485,91 @@ def test_padding_rows_without_experts_leave_the_live_rows_unchanged(
     assert torch.equal(
         gemm2[expanded[:routes].long()], ref_gemm2[ref_expanded[:routes].long()]
     )
+
+
+def test_swiglu_large_warmup_covers_small_routing_batches():
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    num_experts, top_k, hidden, ispp = 384, 6, 512, 256
+    generator = torch.Generator(device="cuda").manual_seed(938)
+    raw = make_mxfp4_moe_weights(num_experts, hidden, ispp, generator, device="cuda")
+    w = _Experts(raw, num_experts, top_k, hidden)
+    flashinfer_moe.flashinfer_trtllm_mxfp4_moe_weights({}, w)
+    x = _activations(128, hidden, seed=7)
+    ids, weights = _routes(128, top_k, num_experts, seed=8)
+
+    def run(rows):
+        flashinfer_moe.flashinfer_trtllm_mxfp4_moe_apply(
+            {},
+            x[:rows],
+            w,
+            None,
+            weights[:rows],
+            ids[:rows],
+            do_finalize=False,
+            enable_pdl=True,
+        )
+
+    def warm():
+        flashinfer_moe._warmed_swiglu_routes.clear()
+        with kernel_warmup(enabled=True):
+            run(128)
+
+    assert_warmup_covers(
+        [mxfp8_routing._mxfp8_quantize_routing_kernel], warm, run, range(1, 33)
+    )
+
+
+@pytest.mark.parametrize("rows", [6, 12, 18, 24, 32])
+@pytest.mark.parametrize("repeated", [False, True])
+def test_swiglu_planned_routes_preserve_active_expert_rows(rows, repeated):
+    num_experts, top_k, hidden, ispp = 384, 6, 512, 256
+    generator = torch.Generator(device="cuda").manual_seed(938)
+    raw = make_mxfp4_moe_weights(num_experts, hidden, ispp, generator, device="cuda")
+    w = _Experts(raw, num_experts, top_k, hidden)
+    flashinfer_moe.flashinfer_trtllm_mxfp4_moe_weights({}, w)
+    x = _activations(rows, hidden, seed=rows)
+    ids, weights = _k3_routes(w, rows, repeated, seed=rows + 1)
+
+    def call(routes):
+        return flashinfer_moe.flashinfer_trtllm_mxfp4_moe_apply(
+            {}, x, w, None, weights, routes, do_finalize=False, enable_pdl=True
+        )
+
+    def reference():
+        q, scales = mxfp8_quantize(x, False, alignment=hidden, backend="cute-dsl")
+
+        def route_in_gemm(routes):
+            return flashinfer_moe._call_mxfp4_routed_moe(
+                w,
+                weights,
+                routes,
+                q,
+                None,
+                True,
+                scales.view(torch.float8_e4m3fn).reshape(rows, -1),
+                False,
+                flashinfer_moe.ActivationType.Swiglu,
+                None,
+            )
+
+        if not repeated:
+            return route_in_gemm(ids)
+        # Some short-batch FlashInfer tactics coalesce duplicate picks.
+        # Evaluate expert zero once per token with unique picks, then reuse
+        # its result for every valid choice on that row.
+        unique = torch.arange(top_k, device="cuda", dtype=torch.int32).repeat(rows, 1)
+        values, scores, index = route_in_gemm(unique)
+        first = index.view(rows, top_k)[:, :1]
+        assert (first >= 0).all()
+        return values, scores, torch.where(ids >= 0, first, -1).flatten()
+
+    expected = reference()
+    _assert_same_experts(call(ids), expected, False, rows * top_k)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = call(ids)
+    ids.copy_(ids.flip(0))
+    x.mul_(-0.75)
+    graph.replay()
+    _assert_same_experts(captured, reference(), False, rows * top_k)

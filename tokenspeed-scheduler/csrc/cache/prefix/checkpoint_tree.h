@@ -192,6 +192,7 @@ public:
     template <typename Visit>
     void ForEachAged(CacheTier tier, std::int32_t distance, const Visit& visit) const {
         _assert(distance > leaf_distance_ && distance <= kMaxDistance, "aged distance out of range");
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): caller sorts by tie-free evictionKey
         for (const Node* node : aged_[static_cast<std::size_t>(tier)][static_cast<std::size_t>(distance)]) {
             visit(*node->hash);
         }
@@ -745,6 +746,7 @@ private:
             const std::int32_t page_start = full * prefix_granularity_;
             Node* best = nullptr;
             if (const auto it = tails_by_prior_.find(prior); it != tails_by_prior_.end()) {
+                // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): picks unique longest prefix
                 for (Node* candidate : it->second) {
                     if (candidate->num_tokens >= length ||
                         (best != nullptr && candidate->num_tokens <= best->num_tokens)) {

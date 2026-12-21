@@ -53,6 +53,7 @@ DECODE_ROUNDS = "tokenspeed_scheduler_decode_rounds_benchmark"
 HOST_STATS = "tokenspeed_scheduler_host_stats_benchmark"
 WAITING_QUEUE = "tokenspeed_scheduler_waiting_queue_benchmark"
 AGED_CACHE = "tokenspeed_scheduler_aged_cache_benchmark"
+HIT_AND_PINNED = "tokenspeed_scheduler_hit_and_pinned_benchmark"
 
 # The scheduler API calls a benchmark process makes inside its measured region.
 API_FUNCTIONS = (
@@ -72,6 +73,15 @@ HOST_MUTATION_FUNCTIONS = (
 )
 HOST_REGISTER_FUNCTION = "tokenspeed::HostCache::CacheHostBlock("
 AGED_ADMIT_FUNCTIONS = ("tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(",)
+HIT_REACQUIRE_FUNCTIONS = (
+    "tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(",
+)
+ALL_PINNED_REJECT_FUNCTIONS = (
+    "tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep(",
+)
+ALL_PINNED_WT_REJECT_FUNCTIONS = (
+    "tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep(",
+)
 
 SCHEDULER_API_METRICS: tuple[tuple[str, str | None], ...] = (
     ("api", None),
@@ -86,6 +96,10 @@ HOST_MUTATION_METRICS: tuple[tuple[str, str | None], ...] = (
     ("register", HOST_REGISTER_FUNCTION),
 )
 AGED_ADMIT_METRICS: tuple[tuple[str, str | None], ...] = (("admit", ADMIT_FUNCTION),)
+HIT_AND_PINNED_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("admit", ADMIT_FUNCTION),
+)
 
 # Instruction counts are exact, so the budget only absorbs incidental code
 # changes (a check, a branch) rather than measurement noise.
@@ -161,6 +175,20 @@ class InstructionCase:
             # PARENTS PACKING GRANULARITY HISTORY AGE_ROUNDS EVICT_PERCENT CHUNK,
             # then WARMUPS REPEATS.
             return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
+        if self.binary == HIT_AND_PINNED:
+            # BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE MODE;
+            # WARMUPS REPEATS precede the explicit MODE argument.
+            branches, pages_per_branch, query_pages, ops_per_sample, mode = self.args
+            return [
+                str(bin_dir / self.binary),
+                branches,
+                pages_per_branch,
+                query_pages,
+                ops_per_sample,
+                "0",
+                str(samples),
+                mode,
+            ]
         raise GuardError(f"unsupported instruction benchmark {self.binary}")
 
 
@@ -294,6 +322,60 @@ INSTRUCTION_CASES = (
         AGED_ADMIT_FUNCTIONS,
         AGED_ADMIT_METRICS,
     ),
+    InstructionCase(
+        "hit_reacquire_16k",
+        HIT_AND_PINNED,
+        ("1024", "16", "16", "4", "hit_reacquire"),
+        1,
+        11,
+        HIT_REACQUIRE_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "hit_reacquire_64k",
+        HIT_AND_PINNED,
+        ("4096", "16", "16", "4", "hit_reacquire"),
+        1,
+        11,
+        HIT_REACQUIRE_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "all_pinned_reject_1k",
+        HIT_AND_PINNED,
+        ("64", "16", "4", "4", "all_pinned_reject"),
+        2,
+        12,
+        ALL_PINNED_REJECT_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "all_pinned_reject_4k",
+        HIT_AND_PINNED,
+        ("256", "16", "4", "4", "all_pinned_reject"),
+        2,
+        12,
+        ALL_PINNED_REJECT_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "all_pinned_wt_4k",
+        HIT_AND_PINNED,
+        ("256", "16", "4", "4", "all_pinned_reject_write_through"),
+        2,
+        6,
+        ALL_PINNED_WT_REJECT_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "all_pinned_wt_16k",
+        HIT_AND_PINNED,
+        ("1024", "16", "4", "4", "all_pinned_reject_write_through"),
+        2,
+        6,
+        ALL_PINNED_WT_REJECT_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
 )
 
 
@@ -381,6 +463,38 @@ SCALING_CHECKS = (
         "aged_cache_512_dspark",
         1.25,
         "multi-group packed eviction in an aged cache stays bounded as parent count grows 4x",
+    ),
+    ScalingCheck(
+        "hit_reacquire_vs_cache_size",
+        "admit",
+        "hit_reacquire_16k",
+        "hit_reacquire_64k",
+        1.25,
+        "mirrored write-back prefix hit reacquisition does not scale with total cache size",
+    ),
+    ScalingCheck(
+        "hit_reacquire_step_vs_cache_size",
+        "step",
+        "hit_reacquire_16k",
+        "hit_reacquire_64k",
+        1.25,
+        "mirrored write-back prefix hit probe, admit, and release do not scale with total cache size",
+    ),
+    ScalingCheck(
+        "all_pinned_reject_vs_entries",
+        "admit",
+        "all_pinned_reject_1k",
+        "all_pinned_reject_4k",
+        1.25,
+        "write-back all-pinned rejection short-circuits via pinned counters without walking ranked segments",
+    ),
+    ScalingCheck(
+        "all_pinned_wt_reject_vs_entries",
+        "admit",
+        "all_pinned_wt_4k",
+        "all_pinned_wt_16k",
+        1.25,
+        "write-through all-pinned rejection lazily suspends pinned entries once and stays O(groups) without rescanning",
     ),
 )
 

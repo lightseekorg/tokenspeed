@@ -21,10 +21,8 @@
 #include "cache/coordinator/gds_tiered.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -2140,8 +2138,8 @@ std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
     return TieredVictims(std::move(plan), resource);
 }
 
-// O(1) single-key compaction check: allows removing a Device key iff it is unpinned, unprotected,
-// and either an orphan (no live checkpoint depends on it) or already backed by Host/Disk without
+// Single-key compaction check without a full-cache scan: allows removing a Device key iff it is unpinned,
+// unprotected, and either an orphan (no live checkpoint depends on it) or already backed by Host/Disk without
 // breaking the Host-suffix rule.
 std::optional<PlannedEviction> PlanTieredCompaction(const CacheStore& store,
                                                     const AdmissionCandidateConstraints& constraints,
@@ -2216,7 +2214,8 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
         GdsAdmissionConsumer consumer{store, nullptr};
         std::vector<bool> accepted(groups.size(), false);
         std::set<std::pair<std::uint32_t, std::int32_t>> failed_rows;
-        std::size_t first = 0, count = 0;
+        std::size_t first = 0;
+        std::size_t count = 0;
         for (auto end : segment_ends) {
             _assert(end >= first && end <= groups.size(), "Host segments cover rows in order");
             const auto row = end - first == 1 ? std::optional{std::pair{groups[first], buckets[first]}} : std::nullopt;

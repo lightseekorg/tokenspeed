@@ -373,6 +373,8 @@ def _disk_scheduler(
                 num_host_blocks=num_host_pages - 1,
             ),
             host_write_policy="write_back",
+            host_store_hold_max_plans=None,
+            host_store_hold_max_blocks=None,
             prefill_decode_interval=0,
             prefill_decode_min_interval=0,
             max_consecutive_prefill_rounds=0,

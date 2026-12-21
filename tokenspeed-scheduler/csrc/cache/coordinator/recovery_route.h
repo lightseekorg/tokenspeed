@@ -32,7 +32,7 @@
 namespace tokenspeed {
 struct RecoveryDependency {
     CacheKey key;
-    CacheTier tier;
+    CacheTier tier{CacheTier::kDevice};
 };
 struct RecoveryRoute {
     std::int32_t split_tokens;

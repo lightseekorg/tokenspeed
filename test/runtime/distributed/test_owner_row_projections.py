@@ -21,9 +21,9 @@
 """Gather and scatter projections of owner rows on real process groups."""
 
 import gc
-import socket
 import sys
 from pathlib import Path
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -53,7 +53,7 @@ def _gathered_reference(inputs, counts, rows, weight):
     return (torch.cat(parts).float() @ weight.float().T).to(torch.bfloat16)
 
 
-def _worker(rank: int, port: int, world_size: int, backend_name: str) -> None:
+def _worker(rank: int, rendezvous: str, world_size: int, backend_name: str) -> None:
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
     from tokenspeed.runtime.distributed.comm_backend.projection import ProjectionSpec
@@ -70,7 +70,7 @@ def _worker(rank: int, port: int, world_size: int, backend_name: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world_size,
     )
@@ -286,11 +286,12 @@ def _worker(rank: int, port: int, world_size: int, backend_name: str) -> None:
 def _spawn(world_size: int, backend_name: str) -> None:
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} GPUs")
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    rendezvous = file_rendezvous()
     mp.spawn(
-        _worker, args=(port, world_size, backend_name), nprocs=world_size, join=True
+        _worker,
+        args=(rendezvous, world_size, backend_name),
+        nprocs=world_size,
+        join=True,
     )
 
 

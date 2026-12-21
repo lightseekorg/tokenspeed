@@ -1,6 +1,6 @@
 # Relative attention output precision
 
-The prefill, cached-extend and decode facades require `output_dtype` explicitly.
+The prefill, cached-extend, and decode facades require `output_dtype` explicitly.
 `None` preserves legacy output precision. `torch.float32` requires the
 accumulation result in FP32 before any BF16 or FP16 output store. Casting a
 rounded output to FP32 does not satisfy this contract.
@@ -37,7 +37,8 @@ heads in one launch. A V head runs the `rmsnorm_precision` arithmetic (a shared
 helper) and matches that op bit for bit. A clipped head rounds where the
 `l2_clip` equation does; its FP32 norm sums in kernel order, so it may differ
 from the CPU equation by one unit in the last place. Tests pin it bit for bit to
-a standalone kernel of the same arithmetic (`test/l2_clip_helpers.py`).
+a standalone kernel of the same arithmetic
+([test helpers](../../../../../test/l2_clip_helpers.py)).
 Given the relative projection weight, a relative head's program also projects
 its clipped head to relative logits with a 16-row tensor-core product, which
 matches `torch.matmul` of the stored clipped heads bit for bit on B300. That
@@ -47,7 +48,9 @@ tokens (prefill) store the clipped heads and run that matmul instead.
 The GQA prologue's relative head steps (`RelativeHeadNorm`) run the same
 kernel with its K/V rows written once more into their cache slots
 (`relative_head_prologue`), so a layer clips, normalizes, projects and writes
-its KV in one launch; see `docs/design/attention-prologue.md`. Over a decode
+its KV in one launch. For more information, see the
+[attention prologue design](../../../../../../docs/design/attention-prologue.md).
+Over a decode
 batch the K and V programs also take the K/V short convolution
 (`KVShortConv`): each convolves its head's channels as
 `inkling_ring_sconv`'s decode kernel does, from the chunk's rows and the
