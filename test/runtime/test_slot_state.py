@@ -83,6 +83,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.hybrid_glm53_flash import (  #
     HybridGlm53FlashTokenToKVPool,
     _KPoolTailWorkspace,
 )
+from tokenspeed.runtime.sampling.backends.ascend_full import (  # noqa: E402
+    AscendFullSamplingBackend,
+)
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackend,
     SamplingBackendConfig,
@@ -110,6 +113,7 @@ from tokenspeed.runtime.sampling.utils import coin_eps  # noqa: E402
 
 SAMPLING_BACKENDS = (
     GreedySamplingBackend,
+    AscendFullSamplingBackend,
     FlashInferSamplingBackend,
     FlashInferFullSamplingBackend,
     TritonSamplingBackend,
@@ -261,6 +265,12 @@ def _cpu_sampling_backend(cls, *, sampling_stream: str) -> SamplingBackend:
         device="cpu",
         enable_packed_verify=False,
     )
+    if cls is AscendFullSamplingBackend:
+        # The CPU-only state checks never dispatch an NPU sampling kernel.
+        with patch(
+            "tokenspeed.runtime.sampling.backends.ascend_full.SamplingWorkspace"
+        ):
+            return cls(config)
     # The Triton backends size a scratch buffer by the SM count.
     with patch.object(
         torch.cuda,
@@ -503,7 +513,7 @@ def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls, dst
     # the oracle for what an unretracted next step would have drawn.
     generator = (
         backend._cpu_generator_per_slot[src_slot]
-        if isinstance(backend, FlashInferSamplingBackend)
+        if isinstance(backend, (FlashInferSamplingBackend, AscendFullSamplingBackend))
         else None
     )
 
@@ -582,7 +592,7 @@ def test_sampling_backend_images_an_unprepared_slot_as_nobodys(cls, previous_occ
     # sonic keeps its temperature in bf16.
     assert float(temperature[dst_slot]) == pytest.approx(0.3, abs=2**-8)
     assert int(seed[dst_slot]) == int(params.seed)
-    if isinstance(backend, FlashInferSamplingBackend):
+    if isinstance(backend, (FlashInferSamplingBackend, AscendFullSamplingBackend)):
         # The coin stream starts from the request's own seed: the step above
         # drew its coins from a generator seeded by the reset.
         expected = torch.Generator(device="cpu")
@@ -1026,7 +1036,7 @@ def test_new_admission_replaces_sampling_parameters_and_history(cls):
         backend.slot_state_rows(4), fresh.slot_state_rows(4), strict=True
     ):
         assert torch.equal(actual, expected)
-    if isinstance(backend, FlashInferSamplingBackend):
+    if isinstance(backend, (FlashInferSamplingBackend, AscendFullSamplingBackend)):
         assert torch.equal(
             backend._cpu_generator_per_slot[4].get_state(),
             fresh._cpu_generator_per_slot[4].get_state(),
@@ -1055,7 +1065,7 @@ def test_snapshot_before_new_admissions_first_prepare_omits_previous_payload(
         strict=True,
     ):
         assert torch.equal(actual, expected)
-    if isinstance(backend, FlashInferSamplingBackend):
+    if isinstance(backend, (FlashInferSamplingBackend, AscendFullSamplingBackend)):
         assert torch.equal(
             backend._cpu_generator_per_slot[destination].get_state(),
             fresh._cpu_generator_per_slot[destination].get_state(),

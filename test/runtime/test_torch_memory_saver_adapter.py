@@ -2632,8 +2632,8 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     The drafter is the real one and binds through its own
     ``bind_sampling_backend``: base DFLASH allocating the dense ``draft_probs``
     rows plus the shared sampler's scratch, or DFlash2 allocating its sparse
-    ``future_draft_q``. Only the verifier is stood in, since constructing one
-    needs the sampling kernels' GPU libraries.
+    ``future_draft_q``. Use the greedy sampler's one-hot pools for both
+    layouts so binding requires no external sampling libraries.
 
     Args:
         sparse: Bind DFlash2 (sparse q) instead of base DFLASH (dense rows).
@@ -2647,7 +2647,12 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
-    from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+    class TestVerifier(GreedySamplingBackend):
+        def reads_sparse_draft_q(self) -> bool:
+            return sparse
 
     vocab, pool, width, max_bs, top_k = 64, 6, 4, 4, 3
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
@@ -2668,11 +2673,18 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
             state_write_padding_pool_index=pool,
             device="cuda",
         )
-        pools = SpeculativeSamplingPools(
-            temperature=torch.ones(pool + 1, device="cuda"),
-            top_k=torch.ones(pool + 1, dtype=torch.int32, device="cuda"),
-            top_p=torch.ones(pool + 1, device="cuda"),
-            seed=torch.zeros(pool + 1, dtype=torch.int64, device="cuda"),
+        executor.sampling_backend = TestVerifier(
+            SamplingBackendConfig(
+                synthetic_acceptance_length=None,
+                sampling_stream="batch",
+                logprob_order="torch",
+                enable_packed_verify=False,
+                max_bs=max_bs,
+                max_req_pool_size=pool,
+                max_draft_tokens_per_req=width,
+                vocab_size=vocab,
+                device="cuda",
+            )
         )
 
     drafter_cls = DFlash2 if sparse else DFlash
@@ -2695,13 +2707,6 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     if sparse:
         drafter.selector_top_k = top_k
     executor.drafter = drafter
-    # Constructing a real verifier needs the sampling kernels' GPU libraries;
-    # the bind path reads only these three members of it.
-    executor.sampling_backend = SimpleNamespace(
-        config=SimpleNamespace(sampling_stream="batch"),
-        reads_sparse_draft_q=lambda: sparse,
-        speculative_sampling_pools=lambda: pools,
-    )
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
         SimpleNamespace(
@@ -2743,7 +2748,11 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
                 pool + 1, device="cuda", dtype=torch.int32
             )
         synthetic_tokens = sample_synthetic_targets(
-            synthetic_probs, synthetic_lengths, slots, pools.seed, synthetic_frontiers
+            synthetic_probs,
+            synthetic_lengths,
+            slots,
+            sampler._pools.seed,
+            synthetic_frontiers,
         ).cpu()
         sampled = sampler.propose(logits, step=0).cpu()
         workspace = sampler._sample_workspace
@@ -2785,7 +2794,7 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
                         synthetic_probs[:rows],
                         synthetic_lengths[:rows],
                         slots[:rows],
-                        pools.seed,
+                        sampler._pools.seed,
                         synthetic_frontiers,
                     ).cpu(),
                     synthetic_tokens[:rows],
