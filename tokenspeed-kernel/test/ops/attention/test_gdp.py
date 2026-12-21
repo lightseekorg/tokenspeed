@@ -576,6 +576,7 @@ def test_gdp_conv_replay_payload_and_replay_commit(
                 dtype=torch.int32,
             ),
             parent_indices=None,
+            ready_history_row_step=None,
             out=torch.empty_like(mixed_qkv),
             replay_payload=(payload[layer], a, b),
         )
