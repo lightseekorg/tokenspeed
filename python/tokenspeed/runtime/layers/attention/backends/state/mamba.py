@@ -1867,6 +1867,7 @@ class MambaAttnBackend(AttentionBackend):
             conv_state_indices=read_indices,
             output_state_indices=state_out_blocks.view(-1, 1),
             parent_indices=None,
+            ready_history_row_step=None,
         )
 
         query, key, value = torch.split(
@@ -2234,14 +2235,22 @@ class MambaAttnBackend(AttentionBackend):
                     )
                 # Read the committed window and write per-position states into the
                 # verify scratch. The accepted position is committed afterward.
-                if layer_id == self._state_layer_ids()[0]:
+                first_state_layer = layer_id == self._state_layer_ids()[0]
+                if first_state_layer:
                     self._seed_verify_scratch_batched(
                         batch_size,
                         window,
                         reads_committed=verify_traits.reads_committed_recurrent_state,
                     )
+                # The first convolution waits for the seed of every layer.
+                # Later chain layers can read their rows during the projection.
+                ready_history_row_step = None
+                conv_read = None
+                if conv_rows is not None and not first_state_layer:
+                    ready_history_row_step = window + 1
+                else:
+                    conv_read = self._verify_scratch_base_rows(batch_size, window)
                 conv_states = conv_scratch
-                conv_read = self._verify_scratch_base_rows(batch_size, window)
                 # shouldn't use contiguous here, because causal_conv1d_update
                 # support input non-contiguous
                 mixed_qkv_reshaped = mixed_qkv.view(
@@ -2254,6 +2263,7 @@ class MambaAttnBackend(AttentionBackend):
                     bias,
                     activation,
                     conv_state_indices=conv_read,
+                    ready_history_row_step=ready_history_row_step,
                     output_state_indices=conv_out,
                     parent_indices=self._tree_parents(batch_size, draft_token_num),
                     out=None if conv_rows is None else conv_rows.transpose(1, 2),
