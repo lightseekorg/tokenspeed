@@ -198,6 +198,40 @@ def test_non_padded_masking_and_torch_solution(bias_space: str) -> None:
 
 
 @pytest.mark.parametrize("bias_space", ["logit", "score"])
+def test_padded_batch_on_a_router_without_bounded_routing(bias_space: str) -> None:
+    """A router that does not declare num_token_non_padded (the torch route)
+    still serves a padded batch: it routes as for an unpadded batch and the
+    padded rows are masked to id -1 and weight 0. A live row whose sigmoid
+    weights all underflow keeps zero weights instead of NaN."""
+    logits = torch.randn(
+        3, 64, device="cuda", generator=torch.Generator(device="cuda").manual_seed(3)
+    )
+    logits[1] = -128.0
+    bias = torch.zeros(64, device="cuda")
+    kw = dict(
+        score_function="sigmoid",
+        selection_method="topk",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        correction_bias=bias,
+        bias_space=bias_space,
+        solution="torch",
+    )
+    weights, ids = moe_topk(
+        logits,
+        4,
+        num_token_non_padded=torch.tensor([2], device="cuda", dtype=torch.int32),
+        **kw,
+    )
+    live_weights, live_ids = moe_topk(logits[:2], 4, **kw)
+    assert torch.isfinite(weights).all()
+    assert (ids[2] == -1).all() and (weights[2] == 0).all()
+    assert torch.equal(ids[:2], live_ids)
+    assert torch.equal(weights[:2], live_weights)
+    assert (weights[1] == 0).all()
+
+
+@pytest.mark.parametrize("bias_space", ["logit", "score"])
 def test_no_triton_recompile_across_tokens_and_scales(bias_space: str) -> None:
     logits = torch.randn(1100, 512, device="cuda", dtype=torch.float32)
     bias = torch.randn(512, device="cuda", dtype=torch.float32)

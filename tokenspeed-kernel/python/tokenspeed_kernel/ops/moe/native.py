@@ -109,7 +109,12 @@ def torch_sigmoid_bias_topk(
     topk_ids = torch.topk(choice_scores, topk, dim=-1, sorted=False).indices
     topk_weights = scores.gather(1, topk_ids)
     if normalize_topk_weights:
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+        # As the fused kernels do: an all-underflowed row keeps zero weights
+        # instead of dividing by a zero sum.
+        weights_sum = topk_weights.sum(dim=-1, keepdim=True)
+        topk_weights = topk_weights / torch.where(
+            weights_sum != 0, weights_sum, torch.ones_like(weights_sum)
+        )
     topk_weights = topk_weights * routed_scaling_factor
     return topk_weights.to(weights_dtype), topk_ids.to(torch.int32)
 

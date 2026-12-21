@@ -1294,16 +1294,25 @@ def _moe_sigmoid_bias_topk(
                 topk_weights, topk_ids = mapped_kernel(**kwargs)
             return topk_weights, topk_ids
 
+    # Select as an unpadded call would, so padding never changes a live row's
+    # route; the count goes to a kernel that declares it, and is applied by
+    # masking after the call otherwise.
+    unbounded_features = feature_set - {"num_token_non_padded"}
     kernel = select_kernel(
         "moe",
         "sigmoid_bias_topk",
         signature,
-        features=features,
+        features=frozenset(unbounded_features) if unbounded_features else None,
         traits=traits,
         override=override,
         solution=solution,
     )
     spec = KernelRegistry.get().get_by_name(kernel.name)
+    bounded = (
+        num_token_non_padded is not None
+        and spec is not None
+        and "num_token_non_padded" in spec.features
+    )
     supports_output_buffers = spec is not None and True in spec.traits.get(
         "supports_output_buffers", frozenset({False})
     )
@@ -1318,7 +1327,7 @@ def _moe_sigmoid_bias_topk(
         routed_scaling_factor=routed_scaling_factor,
         normalize_topk_weights=normalize_topk_weights,
         weights_dtype=weights_dtype,
-        **bound,
+        **(bound if bounded else {}),
     )
     if spec is not None and "logit_bias_space" in spec.features:
         kwargs["bias_space"] = bias_space
@@ -1326,6 +1335,11 @@ def _moe_sigmoid_bias_topk(
         topk_weights, topk_ids = kernel(**kwargs, out=out)
     else:
         topk_weights, topk_ids = kernel(**kwargs)
+    if num_token_non_padded is not None and not bounded:
+        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+        padded = (rows >= num_token_non_padded).unsqueeze(1)
+        topk_ids.masked_fill_(padded, -1)
+        topk_weights.masked_fill_(padded, 0)
     if logical_to_physical_map is not None:
         topk_ids = logical_to_physical_map[topk_ids.long()].to(torch.int32)
         if out is not None:

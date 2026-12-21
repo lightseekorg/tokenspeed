@@ -332,28 +332,6 @@ def test_mxfp8_e8m0_byte_255_fails_the_load() -> None:
         )
 
 
-def test_shortcut_latent_routes_every_row_then_masks_padding() -> None:
-    """Padded batches route every row with the platform's ordinary sigmoid
-    top-k (no padding feature needed), so live rows route as an unpadded batch
-    does; padded rows get id -1 and weight 0."""
-    from tokenspeed.runtime.layers.moe.shortcut_latent import _route_live_rows
-    from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
-
-    ids = torch.tensor([[3, 1], [0, 2], [5, 4]], dtype=torch.int32)
-    weights = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5]])
-
-    def topk(hidden_states, router_logits, num_token_non_padded=None):
-        assert num_token_non_padded is None
-        return StandardTopKOutput(weights, ids, router_logits)
-
-    hidden, logits = torch.zeros(3, 4), torch.zeros(3, 8)
-    out = _route_live_rows(topk, hidden, logits, torch.tensor([2], dtype=torch.int32))
-    assert torch.equal(out.topk_ids[:2], ids[:2])
-    assert torch.equal(out.topk_weights[:2], weights[:2])
-    assert (out.topk_ids[2] == -1).all() and (out.topk_weights[2] == 0).all()
-    assert _route_live_rows(topk, hidden, logits, None).topk_ids is ids
-
-
 def test_mxfp8_mxfp4_config_and_registry() -> None:
     assert get_quantization_config("mxfp8_mxfp4") is Mxfp8Mxfp4Config
     assert (

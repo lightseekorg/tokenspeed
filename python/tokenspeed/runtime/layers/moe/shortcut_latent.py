@@ -44,40 +44,12 @@ from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.mlp import ClampedRelu2MLP
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
-from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput, TopK
+from tokenspeed.runtime.layers.moe.topk import TopK
 from tokenspeed.runtime.layers.moe.utils import RoutingMethodType
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.utils import add_prefix
 
 TensorReducer = Callable[[torch.Tensor], torch.Tensor]
-
-
-def _route_live_rows(
-    topk: TopK,
-    hidden_states: torch.Tensor,
-    router_logits: torch.Tensor,
-    num_token_non_padded: torch.Tensor | None,
-):
-    """Route every row, then give padded rows id -1 and weight 0.
-
-    Any sigmoid top-k serves this (none needs the padding feature, which not
-    every platform's route declares), and live rows route exactly as an
-    unpadded batch does. Bypassed outputs route inside the expert kernel, so
-    they keep the count.
-    """
-    output = topk(hidden_states, router_logits)
-    if num_token_non_padded is None:
-        return output
-    if not isinstance(output, StandardTopKOutput):
-        return topk(
-            hidden_states, router_logits, num_token_non_padded=num_token_non_padded
-        )
-    rows = torch.arange(output.topk_ids.shape[0], device=output.topk_ids.device)
-    padded = (rows >= num_token_non_padded).unsqueeze(1)
-    return output._replace(
-        topk_ids=output.topk_ids.masked_fill(padded, -1),
-        topk_weights=output.topk_weights.masked_fill(padded, 0),
-    )
 
 
 class ShortcutLatentMoE(nn.Module):
@@ -397,8 +369,10 @@ class ShortcutLatentMoE(nn.Module):
             num_tokens if max_num_tokens_per_gpu is None else max_num_tokens_per_gpu
         )
         router_logits = self._compute_router_logits(hidden_states)
-        topk_output = _route_live_rows(
-            self.topk, hidden_states, router_logits, num_token_non_padded
+        topk_output = self.topk(
+            hidden_states,
+            router_logits,
+            num_token_non_padded=num_token_non_padded,
         )
         routed_input, _ = self.routed_expert_down_proj(hidden_states)
         routed_latent = self.experts(
