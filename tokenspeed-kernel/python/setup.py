@@ -1143,6 +1143,8 @@ setup(
             "csrc/full_vocab_scoring_topk.cuh",
             "csrc/full_vocab_scoring_LICENSE",
             "csrc/kimi3_router.cu",
+            "csrc/throwaway_decode/*.cu",
+            "csrc/throwaway_decode/*.cuh",
             # Vendored FlashInfer/Cake Kimi-K3 front programs, JIT-built like the router.
             "csrc/kimi3_latent_front/*.cu",
             "csrc/kimi3_latent_front/*.h",

@@ -3322,6 +3322,7 @@ import tokenspeed_kernel.ops.attention.dsa.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsa.cuda_throwaway  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.flashinfer  # noqa: E402,F401
 from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import (  # noqa: E402
     PREFILL_THROWAWAY_MAX_KEYS,

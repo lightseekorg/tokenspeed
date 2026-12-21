@@ -108,6 +108,40 @@ rows per request across tiles and TP or KVP row shards. Four or more rows trigge
 a dump of that request’s Q/K, scales, weights and causal bounds. Keep
 diagnostics disabled for performance measurements.
 
+## Kimi-K3.1-Pro selective decode
+
+On SM100/103, add the following options to a Kimi-K3.1-Pro DSpark
+launch with unsharded index keys (KVP1). The decode flag defaults to off
+and operates independently of selective prefill.
+
+```sh
+--speculative-algorithm DSPARK --speculative-num-steps 5 \
+--speculative-num-draft-tokens 6 --speculative-eagle-topk 1 \
+--dsa-index-k-format mxfp4 --indexer-logits-dtype bfloat16 \
+--dsa-slot-order selection --enable-decode-throwaway
+```
+
+The `cuda_throwaway` solution handles six causal queries per request,
+32 index heads of width 128, 64-token pages and top-2048. Other query
+widths use the ordinary decode path. The implementation is local to
+TokenSpeed and uses the FlashInfer JIT build utility and CUTLASS headers.
+
+The scorer reuses each key for all six rows. TMA loads mark the streaming
+keys and scales for early L2 eviction. Row `j` sees `max(0, length - 5 + j)`
+keys. A thread-block cluster samples the BF16 logits. With more rows than
+SMs, three smaller blocks split the sample and combine their histograms
+to agree on a threshold. Otherwise each block computes the same threshold
+independently. The cluster filters score pairs into shared memory and
+selects the exact cutoff with a radix histogram. If the sample leaves
+too few candidates or the buffer overflows, the cluster rescans the
+row. Output entries are physical slots with -1 padding. Equal scores at
+the cutoff may yield different valid subsets, so bitwise mode is unsupported.
+
+The scorer materializes a temporary BF16 matrix with one row per query
+and one column per key in the page-table capacity. CUDA graph replay
+reads the current lengths and page IDs. The selector retains no per-request
+state and needs no global candidate buffer.
+
 ## FlashInfer Prims-TS FP8 D576
 
 The default `flashinfer_prims` solution consumes native E4M3 queries and KV

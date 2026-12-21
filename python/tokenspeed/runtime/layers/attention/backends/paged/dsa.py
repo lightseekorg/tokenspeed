@@ -640,6 +640,9 @@ class DSABackend(PagedAttentionBackend):
             else None
         )
         # KVP schedules its own candidate tiles. KPool scores pooled keys.
+        self.enable_decode_throwaway = (
+            global_server_args_dict["enable_decode_throwaway"] and not config.is_draft
+        )
         self.indexer_config: DSADecodeTopKConfig | None = None
         self.indexer_kernel_plan: KernelPlan | None = None
         if len(self.kvp_group) <= 1 and self.kpool_runtime is None and self.index_topk:
@@ -1624,6 +1627,11 @@ class DSABackend(PagedAttentionBackend):
             metadata._dsa_plan = dsa_plan(
                 config=self.indexer_config,
                 kernel_plan=self.indexer_kernel_plan,
+                solution=(
+                    "cuda_throwaway"
+                    if self.enable_decode_throwaway and seq_lens_2d.shape[1] == 6
+                    else None
+                ),
                 seq_lens_2d=seq_lens_2d,
                 out=plan,
             )

@@ -75,18 +75,22 @@ class TestAttentionBackendChoices:
     @pytest.mark.parametrize(
         ("flags", "enabled"), [([], False), (["--enable-prefill-throwaway"], True)]
     )
-    def test_prefill_throwaway_worker_setting(self, flags, enabled):
+    @pytest.mark.parametrize("decode", [False, True])
+    def test_throwaway_worker_settings(self, flags, enabled, decode):
         from tokenspeed.runtime.utils.env import (
             global_server_args_dict,
             global_server_args_dict_update,
         )
 
+        if decode:
+            flags = [*flags, "--enable-decode-throwaway"]
         previous = global_server_args_dict.copy()
         try:
             global_server_args_dict_update(
                 prepare_server_args(["--model", "x", *flags])
             )
             assert global_server_args_dict["enable_prefill_throwaway"] is enabled
+            assert global_server_args_dict["enable_decode_throwaway"] is decode
         finally:
             global_server_args_dict.update(previous)
 

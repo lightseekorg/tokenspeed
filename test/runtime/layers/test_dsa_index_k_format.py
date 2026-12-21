@@ -554,3 +554,51 @@ def test_prefill_throwaway_dwdp16_target(tmp_path, monkeypatch):
         indexer_logits_dtype="bfloat16",
     )
     assert config.index_k_format == "mxfp4"
+
+
+@pytest.mark.parametrize(
+    "changes,reason",
+    [
+        ({}, None),
+        ({"enable_prefill_throwaway": True}, None),
+        ({"disaggregation_mode": "prefill"}, "prefill-only"),
+        (
+            {"kv_parallel_size": 2, "world_size": 2, "decode_context_parallel_size": 2},
+            "KVP1",
+        ),
+        (
+            {"speculative_num_draft_tokens": 5, "speculative_num_steps": 4},
+            "six verify tokens",
+        ),
+        ({"dsa_index_k_format": "fp8_scaled"}, "mxfp4"),
+        ({"indexer_logits_dtype": "float32"}, "bfloat16"),
+        ({"dsa_slot_order": "sorted"}, "selection"),
+        ({"numerics": "rl-bitwise"}, "bitwise"),
+    ],
+)
+def test_kimi_decode_throwaway_config(tmp_path, monkeypatch, changes, reason):
+    from test.runtime.test_kimi_k31 import _K31_CONFIG_JSON
+
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 3)
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.configs.model_config.current_platform", lambda: platform
+    )
+    flags = dict(
+        enable_decode_throwaway=True,
+        dsa_index_k_format="mxfp4",
+        indexer_logits_dtype="bfloat16",
+        speculative_algorithm="DSPARK",
+        speculative_num_steps=5,
+        speculative_num_draft_tokens=6,
+        speculative_eagle_topk=1,
+    )
+    flags.update(changes)
+    if reason is None:
+        _model_config(tmp_path, _K31_CONFIG_JSON, **flags)
+    else:
+        with pytest.raises(ValueError, match=reason):
+            _model_config(tmp_path, _K31_CONFIG_JSON, **flags)

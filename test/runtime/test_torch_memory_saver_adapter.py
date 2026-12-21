@@ -5242,14 +5242,95 @@ def _check_kimi_mxfp4_throwaway_prefill_on_cuda():
     _check_kimi_throwaway_format_on_cuda("mxfp4")
 
 
+def _check_kimi_throwaway_decode_on_cuda():
+    from tokenspeed_kernel.ops.attention.dsa import (
+        DSADecodeTopKConfig,
+        dsa_decode_topk,
+        dsa_plan,
+    )
+
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    global_server_args_dict["enable_memory_saver"] = True
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    for batch, pages in ((2, 1024), (16, 2048), (32, 4096)):
+        rows = batch * 6
+        with saver.named_region("runtime_states"):
+            q = torch.full((rows, 32, 64), 0x22, device="cuda", dtype=torch.uint8)
+            scales = torch.full(
+                (rows, 32), 0x7F7F7F7F, device="cuda", dtype=torch.int32
+            )
+            weights = torch.ones((rows, 32), device="cuda", dtype=torch.bfloat16)
+            cache = torch.zeros((pages, 4352), device="cuda", dtype=torch.uint8)
+            cache[:32, :4096].fill_(0x22)
+            cache[:, 4096:].fill_(127)
+            table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(
+                batch, 1
+            )
+            lengths = table.new_full((batch,), pages * 64)
+            out = table.new_empty((rows, 2048))
+            lens = table.new_empty((rows,))
+
+            causal = lengths[:, None] + lengths.new_tensor(range(-5, 1))
+            config = DSADecodeTopKConfig(
+                page_size=64,
+                index_heads=32,
+                head_dim=128,
+                topk=2048,
+                q_dtype=torch.uint8,
+                weights_dtype=torch.bfloat16,
+                logits_dtype=torch.bfloat16,
+                slot_order="selection",
+                batch_invariant=False,
+                forced_initial_local=False,
+                topk_layout="global_slots",
+                index_k_format="mxfp4",
+                index_k_layout="packed",
+            )
+            plan = dsa_plan(
+                config=config, seq_lens_2d=causal, solution="cuda_throwaway"
+            )
+
+        def run():
+            dsa_decode_topk(
+                q,
+                weights,
+                lengths,
+                table,
+                softmax_scale=1.0,
+                index_k_cache=cache.view(-1, 68),
+                q_scales=scales,
+                plan=plan,
+                seq_lens_2d=causal,
+                out=out,
+                lens_out=lens,
+            )
+            assert (lens == 2048).all()
+            expected = torch.arange(2048, dtype=torch.int32).expand(rows, -1)
+            torch.testing.assert_close(out.cpu().sort().values, expected)
+
+        run()
+        saved = [
+            (v, v.data_ptr(), v.cpu())
+            for v in (q, scales, weights, cache, table, lengths, causal, out, lens)
+        ]
+        for _ in range(2):
+            _assert_sleep_cycle_zero_ordinary_bytes(saver, saved)
+            out.fill_(-1)
+            run()
+            saved[-2] = (out, out.data_ptr(), out.cpu())
+        del saved
+
+
 @pytest.mark.parametrize(
     "check",
     [
         _check_kimi_throwaway_prefill_on_cuda,
         _check_kimi_mxfp4_throwaway_prefill_on_cuda,
+        _check_kimi_throwaway_decode_on_cuda,
     ],
 )
-def test_kimi_throwaway_prefill_survives_sleep_and_growth(check):
+def test_kimi_throwaway_survives_sleep_and_growth(check):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
         (10, 0),
         (10, 3),
