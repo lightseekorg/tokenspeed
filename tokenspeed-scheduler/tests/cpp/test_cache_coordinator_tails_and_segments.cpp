@@ -2559,6 +2559,74 @@ TEST_F(SegmentEvictionTest, AReleasedAlignedInputCanResumeAnotherBranchAfterWrit
     coordinator_.Free(next);
 }
 
+TEST_F(SegmentEvictionTest, SettleEvictedSegmentReleasesMemberHostBlocksBeforeReturning) {
+    const std::vector<std::int32_t> first_tokens = MakeTokens(2 * kP);
+    std::vector<BlockTable> first(4);
+    PublishFinal(first, first_tokens);
+    coordinator_.Free(first);
+    const std::vector<std::int32_t> second_tokens = MakeTokens(2 * kP, 100);
+    std::vector<BlockTable> second(4);
+    PublishFinal(second, second_tokens);
+    coordinator_.Free(second);
+    HoldFreeCapacity(pool_, /*spare_parents=*/0);
+    std::vector<BlockTable> next(4);
+    ASSERT_TRUE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
+                             GroupDemand{.extent = DenseGrowth{kP}}));
+    auto segments = coordinator_.TakeEvictedSegments();
+    ASSERT_EQ(segments.size(), 1u);
+    const std::size_t num_members = segments.front().members.size();
+    ASSERT_GT(num_members, 0u);
+    for (auto& member : segments.front().members) {
+        member.host_block = host_pool_.AcquireBlock(member.key.group_id);
+        ASSERT_TRUE(member.host_block);
+    }
+
+    // Keep `segments` alive across settlement and inspect Host pin counts
+    // inside the same full-expression as SettleEvictedSegment(...): under the
+    // Itanium ABI, the caller destroys the by-value `segment` parameter only
+    // at the semicolon, so clearing `published` inside this helper verifies
+    // that SettleEvictedSegment released every member's Host block reference
+    // before returning rather than relying on parameter destruction.
+    CacheKey published_key{};
+    const auto verify_placed_before_full_expression_ends = [&](std::vector<HostPublication> published) {
+        ASSERT_EQ(published.size(), num_members);
+        published_key = published.front().key;
+        EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), static_cast<std::int32_t>(num_members));
+        published.clear();
+        EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+    };
+    verify_placed_before_full_expression_ends(
+        coordinator_.Host().SettleEvictedSegment(std::move(segments.front()), /*placed_on_host=*/true));
+    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+
+    // Also verify the unplaced path releases both member Host block references
+    // and preservation holds before SettleEvictedSegment returns.
+    std::vector<BlockTable> third(4);
+    ASSERT_TRUE(AdmitForTest(coordinator_, third, coordinator_.Prober().ProbePrefix({}),
+                             GroupDemand{.extent = DenseGrowth{kP}}));
+    auto unplaced_segments = coordinator_.TakeEvictedSegments();
+    ASSERT_EQ(unplaced_segments.size(), 1u);
+    ASSERT_FALSE(unplaced_segments.front().members.empty());
+    CacheBlockRef host_pin = coordinator_.GroupPrefixIndex(published_key.group_id).Find(host_pool_, published_key);
+    ASSERT_TRUE(host_pin);
+    auto& unplaced_member = unplaced_segments.front().members.front();
+    unplaced_member.host_block = host_pin;
+    unplaced_member.preservation_holds =
+        std::make_shared<std::vector<CacheBlockRef>>(std::vector<CacheBlockRef>{host_pin});
+    host_pin.reset();
+    ASSERT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 1);
+    const auto verify_unplaced_before_full_expression_ends = [&](const std::vector<HostPublication>& published) {
+        EXPECT_TRUE(published.empty());
+        EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+    };
+    verify_unplaced_before_full_expression_ends(
+        coordinator_.Host().SettleEvictedSegment(std::move(unplaced_segments.front()), /*placed_on_host=*/false));
+    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+
+    coordinator_.Free(third);
+    coordinator_.Free(next);
+}
+
 TEST_F(SegmentEvictionTest, AReleasedSupersededTailIsNotWrittenBack) {
     std::vector<BlockTable> first(4);
     const auto tail = *PublishFinal(first, MakeTokens(6));

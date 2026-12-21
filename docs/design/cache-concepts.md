@@ -1900,10 +1900,12 @@ Its responsibilities:
   the group and page offset. Transfer batches check for duplicate rows
   before moving content hashes into columns. Only snapshot operations may
   have no page rows because they also transfer a slot-state blob.
-  Settlement consumes the segment and releases its Host and preservation
-  references before the next segment, including when placement fails or
-  every block is already on the Host. At each ACK the transfer manager
-  settles ready segments in drain order and compacts pending waits once.
+  Settlement takes the segment by value and clears its members before
+  returning, releasing every member's Host and preservation references
+  before the call returns (and before the next segment settles), including
+  when placement fails or every block is already on the Host. At each ACK
+  the transfer manager settles ready segments in drain order and compacts
+  pending waits once.
   A superseded input (above) an admission or a restore evicts is dropped, as
   the reclaim of the request that superseded it.
   Write-through's publication and finish stores and L3 prefetches take Host

@@ -88,6 +88,8 @@ struct CacheKey {
 };
 
 struct CacheKeyHash {
+    // Mixes the full 64-bit string hash of the SHA-256 content_hash into every bit.
+    struct is_avalanching {};
     // Hashing the content digest is not a cheap integer operation. Without
     // noexcept, libstdc++ retains each node's hash instead of recomputing it
     // while traversing a bucket or erasing an entry.
