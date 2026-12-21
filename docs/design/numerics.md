@@ -263,9 +263,10 @@ construction error. The hook receives the resolved launch
 can name the plane its leaves score under `server_args.numerics` and keep
 the FP8 plane under `auto`. The ordinary recipe plans that plane, the
 pool writes keys in the plane's own dtype and never converts between the
-two, and `dsa_decode_topk` / `dsa_prefill_topk` read `index_k_format` and
-`index_k_layout` off the plane's dtype and shape, so a bf16 plane selects
-only a leaf declaring `index_k_format={"bf16"}` (the kernel package's DSA
+two. Decode plans select for the configured format and layout and validate
+the actual plane on each call. Prefill reads both traits from the plane's
+dtype and shape. A bf16 plane selects only a leaf declaring
+`index_k_format={"bf16"}` (the kernel package's DSA
 README has the table); the GLM-5.3-Flash recipe plans pooled `fp8_scaled`
 rows and refuses any other plane. `candidate_lens_cpu` reaches every top-k
 leaf registered with the `candidate_lens_cpu` feature and no other. Index
@@ -468,12 +469,18 @@ provider's declaration covers its internal choices across the varying rows.
 `plan_dsa_topk` and `plan_mla_project_value` offer the same contract for the
 DSA indexer top-k and the MLA value projection: the index-key format, head
 geometry and slot order are static, while request counts and history lengths
-vary without provider selection. These operators run inside the model, so the
-model builds their plans and passes them in (`kernel_plan=` on
-`dsa_prefill_topk` / `dsa_decode_topk`, `plan=` on `mla_project_value`). No
-in-tree model plans them yet, since none is verified under `rl-bitwise` (see
-the [per-model verification criteria](#acceptance)); out-of-tree models that
-are verified are the current callers.
+vary without provider selection. For replicated DSA decode, the backend
+pins one top-k scorer for a batch-invariant indexer during initialization.
+It passes that `KernelPlan` to `dsa_plan` on every forward to validate the
+width and refresh any GPU schedule for the pinned provider. Layers call
+`dsa_decode_topk(plan=...)` with the resulting forward plan. They must use
+the pinned query and weight formats even if the scorer supports others.
+Prefill and MLA value projection retain their model-owned plans
+(`kernel_plan=` on `dsa_prefill_topk`, `plan=` on `mla_project_value`).
+Out-of-tree models using `kernel_plan=` on `dsa_decode_topk` must move the
+pin to `dsa_plan` and pass only the forward plan at execution. Binding a
+scorer alone does not establish a model's `rl-bitwise` verification
+(see the [per-model verification criteria](#acceptance)).
 Plans for different operators or phases still require cross-phase numerical
 acceptance; an individual capability declaration does not establish that.
 
@@ -533,9 +540,10 @@ DFlash checks that capability at construction and rejects `fa3`, `fa4`,
 
 A planned attention leaf that can be recorded into a CUDA graph also declares
 the `cuda_graph` feature. `MLAAttnBackend` and `DSABackend` derive their graph
-support from the leaves they planned (`CudaGraphSupport.from_plans`), so a
-leaf without the feature runs eagerly instead of being captured; startup logs
-which backend disabled which graph.
+support from the leaves they planned (`CudaGraphSupport.from_plans`).
+For DSA decode, both the pinned indexer and the sparse core must allow
+capture. A leaf without the feature runs eagerly. Startup logs which
+backend disabled which graph.
 
 ### Absorbed MLA
 
