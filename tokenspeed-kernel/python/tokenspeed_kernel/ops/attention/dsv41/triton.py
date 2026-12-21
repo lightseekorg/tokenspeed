@@ -2532,7 +2532,7 @@ def rope_pad_query_swa_scatter(
 
 
 @triton.jit(
-    do_not_specialize=["M", "X0", "SA", "NP"],
+    do_not_specialize=["M", "SA", "NP"],
     do_not_specialize_on_alignment=["SWA_POS", "SLOTS"],
 )
 def _rmsnorm_fp8_group32_swa_insert(
