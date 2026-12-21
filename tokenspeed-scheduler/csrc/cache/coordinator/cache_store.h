@@ -94,7 +94,7 @@ public:
     // candidates for the write-back policy.
     CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool, BlockPool* host_pool,
                BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-               std::int32_t checkpoint_retention_leaf_distance);
+               std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
     CacheStore(const CacheStore&) = delete;
     ~CacheStore() { ClearGroups(); }
     CacheStore& operator=(const CacheStore&) = delete;
@@ -308,8 +308,8 @@ public:
     // group, including State; replayable groups publish no entries.
     enum class BoundaryResidency { kNone, kPartial, kComplete };
     BoundaryResidency DeviceBoundaryResidency(const CacheKey& boundary, std::int32_t tail_tokens) const;
-    // O(1) equivalent of `DeviceBoundaryResidency(...) == kComplete` when the
-    // caller already holds `node`.
+    // Equivalent to `DeviceBoundaryResidency(...) == kComplete` when the caller already holds `node`,
+    // without another BoundaryTree lookup.
     bool DeviceBoundaryComplete(const BoundaryTree::Node& node) const {
         const std::int32_t cached = node.Entries(BoundaryTree::kDevice);
         return cached > 0 && cached == NumBoundaryKeys(node.tail_tokens);

@@ -28,10 +28,11 @@ compute. The chunk is ``SPREAD_BYTES`` divided by the number of ranks. A worker 
 chunks, since the call blocks while the copy stream's queue is full, in batches
 of ``BATCH_COPIES``: the driver may start a batch's copies only once its
 submission returns, so one batch per layer can run submission and copying back
-to back, while several let the first batches copy during the rest. GPU-side
-sequence flags order fetches against readers. Enqueue a flag wait only after
-its write is enqueued (``CopyEngineWorker.wait_submitted``): a wait ahead of its
-producer blocks the GPU, and lazy module loading on any thread then deadlocks.
+to back, while several let the first batches copy during the rest. CUDA streams
+order fetches and readers by writing and waiting on sequence flags. Enqueue a
+flag wait only after its write is enqueued (``CopyEngineWorker.wait_submitted``).
+A wait ahead of its producer blocks the GPU, and lazy module loading on any
+thread then deadlocks.
 """
 
 from __future__ import annotations
@@ -87,16 +88,30 @@ def load_peer_copy_module():
     from tokenspeed_kernel.thirdparty.flashinfer.jit import build_cuda_module
 
     return build_cuda_module(
-        "tokenspeed_peer_copy_v5", [Path(__file__).with_name("peer_copy.cu")]
+        "tokenspeed_peer_copy_v7", [Path(__file__).with_name("peer_copy.cu")]
     )
 
 
 class SequenceFlags:
-    """Monotonic 64-bit counters in device memory, waited on and written by streams."""
+    """Monotonic 64-bit counters waited on and written by CUDA streams."""
 
-    def __init__(self, count: int, device: torch.device) -> None:
+    def __init__(self, count: int, device: torch.device, *, host_mapped: bool) -> None:
         self._module = load_peer_copy_module()
-        self.values = torch.zeros(count, dtype=torch.int64, device=device)
+        self.values = torch.zeros(
+            count,
+            dtype=torch.int64,
+            device="cpu" if host_mapped else device,
+            pin_memory=host_mapped,
+        )
+
+    @classmethod
+    def for_device(cls, count: int, device: torch.device) -> SequenceFlags:
+        """Queue the probe on the current stream. Order other streams after it."""
+        flags = cls(count, device, host_mapped=False)
+        stream = torch.cuda.current_stream(device)
+        if flags._module.supports_device_flags(flags.values, stream.cuda_stream):
+            return flags
+        return cls(count, device, host_mapped=True)
 
     def wait(self, index: int, value: int, stream: torch.cuda.Stream) -> None:
         """Make ``stream`` wait until counter ``index`` reaches ``value``."""
@@ -111,7 +126,12 @@ class CopyEngineWorker:
     """Background submitter of per-layer copy batches on one copy stream."""
 
     def __init__(
-        self, device: torch.device, stream: torch.cuda.Stream, batch_copies: int
+        self,
+        device: torch.device,
+        stream: torch.cuda.Stream,
+        batch_copies: int,
+        *,
+        batch_copy: bool,
     ) -> None:
         """Attach to the copy stream's ordered submitter.
 
@@ -120,10 +140,11 @@ class CopyEngineWorker:
             stream: Copy stream the worker submits to.
             batch_copies: Copies per submitted batch; a layer's schedule is
                 submitted in consecutive batches of this many.
+            batch_copy: Use cudaMemcpyBatchAsync for this endpoint.
         """
         self._module = load_peer_copy_module()
         self._handle: int | None = self._module.create_worker(
-            device.index, stream.cuda_stream, batch_copies
+            device.index, stream.cuda_stream, batch_copies, batch_copy
         )
 
     def set_layer(

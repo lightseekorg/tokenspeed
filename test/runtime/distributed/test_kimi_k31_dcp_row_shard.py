@@ -154,11 +154,7 @@ def _row_shard_case(
         _assert_close_to_reference(got, reference.float(), fraction)
 
 
-def _extend_requests(attention, comm, router, pool, hidden, *, slots, spans, tables):
-    """One EXTEND forward of request ``r``'s rows ``spans[r] = (prefix, end)``
-    of ``hidden[r]`` in request slot ``slots[r]`` with block table
-    ``tables[r]``, the rows before each prefix being cached; their outputs,
-    request-major."""
+def _extend_context(router, pool, slots, spans, tables):
     from test.runtime.test_kimi_k31 import FULL_ATTENTION
 
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -190,7 +186,7 @@ def _extend_requests(attention, comm, router, pool, hidden, *, slots, spans, tab
         query_shard=None,
         block_tables_cpu={FULL_ATTENTION: table},
     )
-    ctx = ForwardContext(
+    return ForwardContext(
         attn_backend=router,
         token_to_kv_pool=pool,
         bs=count,
@@ -199,6 +195,14 @@ def _extend_requests(attention, comm, router, pool, hidden, *, slots, spans, tab
         forward_mode=ForwardMode.EXTEND,
         output_layout=ForwardOutputLayout(count, count, 0, 1),
     )
+
+
+def _extend_requests(attention, comm, router, pool, hidden, *, slots, spans, tables):
+    """One EXTEND forward of request ``r``'s rows ``spans[r] = (prefix, end)``
+    of ``hidden[r]`` in request slot ``slots[r]`` with block table
+    ``tables[r]``, the rows before each prefix being cached; their outputs,
+    request-major."""
+    ctx = _extend_context(router, pool, slots, spans, tables)
     positions = torch.cat([torch.arange(p, e, device="cuda") for p, e in spans])
     with torch.no_grad():
         return attention(
@@ -378,3 +382,243 @@ def test_kvp2_row_sharded_prefill_projects_values_like_one_rank(ranks):
     ranks.run(2, _row_shard_case, torch.float8_e4m3fn, 4, 8e-2, 48, 2048, None, True)
     # The group keeps its decode exchange and value tail for its lifetime.
     ranks.close()
+
+
+def _throwaway_history_case(rank: int):
+    import json
+    from dataclasses import replace
+    from tempfile import TemporaryDirectory
+    from test.runtime.test_kimi_k31 import _k31_attention_stack
+
+    from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_workspaces
+    from tokenspeed_kernel.profiling import start_shape_capture, stop_shape_capture
+
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    world = dist.get_world_size()
+    rows, keys, topk = 8192, 65536, 2048
+    with pytest.MonkeyPatch.context() as patch, TemporaryDirectory() as folder:
+        for key, value in dict(
+            enable_prefill_throwaway=True,
+            dsa_index_k_format="mxfp4",
+            indexer_logits_dtype="bfloat16",
+        ).items():
+            patch.setitem(global_server_args_dict, key, value)
+        attention, _, router, pool = _k31_attention_stack(
+            kv_cache_dtype=torch.float8_e4m3fn,
+            spec_width=1,
+            heads=96 // world,
+            index_topk=topk,
+            kvp_size=world,
+            kvp_rank=rank,
+            full_blocks=keys // _BLOCK + world,
+            context_len=keys + world * _BLOCK,
+            dsa_index_k_format="mxfp4",
+            dsa_kernel_solution=None,
+        )
+        # The stack constructs local projection heads. Selection uses the real TP group.
+        attention.mapping = global_server_args_dict["mapping"]
+        (leaf,) = [x for x in router.leaves.values() if isinstance(x, DSABackend)]
+        tables = [list(range(1, keys // _BLOCK + 1))]
+        _extend_context(router, pool, [0], [(keys - rows - 1, keys - 1)], tables)
+        if not leaf._history_rows_sharded:
+            assert leaf.history_prefill_plan() is None
+        ctx = _extend_context(router, pool, [0], [(keys - rows, keys)], tables)
+        plan = leaf.history_prefill_plan()
+        assert plan is not None
+        (group,) = plan.groups
+        page = pool.index_k_page_size
+        plane = pool.get_index_k_buffer(3).view(-1, page * 68)
+        # All keys are -1 except the first topk logical keys, which are +1.
+        plane[:, : page * 64].fill_(0xAA)
+        plane[:, page * 64 :].fill_(127)
+        pages = plan.page_table[0, : topk // page].long() - rank * group.send_pages
+        owned = pages[(pages >= 0) & (pages < group.send_pages)]
+        plane[group.fetch_pages[owned], : page * 64] = 0x22
+        ends = torch.arange(keys - rows + 1, keys + 1, dtype=torch.int32)
+        trace = Path(folder) / "kernels.json"
+        start_shape_capture()
+        try:
+            with dsa_prefill_workspaces(enabled=True):
+                slots, lengths = attention._select_history_prefill_topk_slots(
+                    replace(ctx, attn_backend=leaf),
+                    plan,
+                    q=torch.ones(rows, 32, 128, device="cuda", dtype=torch.bfloat16),
+                    weights=torch.ones(rows, 32, device="cuda", dtype=torch.bfloat16),
+                    row_starts=torch.zeros_like(ends, device="cuda"),
+                    row_ends=ends.cuda(),
+                    row_requests=torch.zeros_like(ends, device="cuda"),
+                    candidate_lens_cpu=ends,
+                    max_logits_bytes=512 << 20,
+                    topk=topk,
+                    query_proj=None,
+                )
+        finally:
+            stop_shape_capture(trace)
+        selected = [
+            x for x in json.loads(trace.read_text()) if x["mode"] == "dsa_prefill_topk"
+        ]
+        assert [x["kernel_name"] for x in selected] == [
+            "flashinfer_throwaway_dsa_prefill_topk_mxfp4"
+        ]
+        expected_rows = rows // world if plan.rows_sharded else rows
+        assert slots.shape == (expected_rows, topk)
+        assert torch.all(lengths == topk)
+        expected = plan.slots[:topk].sort().values
+        assert torch.equal(slots.sort(1).values, expected.expand(expected_rows, -1))
+
+
+@pytest.mark.parametrize("world_size", [2, 8])
+def test_kvp_throwaway_at_batch_boundary(ranks, world_size):
+    from tokenspeed_kernel.ops.attention.dsa import supports_prefill_throwaway
+    from tokenspeed_kernel.platform import current_platform
+
+    if torch.cuda.device_count() < world_size or not supports_prefill_throwaway(
+        current_platform()
+    ):
+        pytest.skip(f"requires {world_size} SM100/103 GPUs")
+    ranks.run(world_size, _throwaway_history_case)
+
+
+def _throwaway_groups_case(rank: int, row_shard: bool):
+    from dataclasses import replace
+    from test.runtime.test_kimi_k31 import _k31_attention_stack
+
+    from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_workspaces
+
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.layers.attention import dsa_recovery
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    mapping = global_server_args_dict["mapping"]
+    process_group_manager.init_process_group(mapping.attn.kvp_group, backend="gloo")
+    keys, rows, topk = 65536, 4096, 2048
+    with pytest.MonkeyPatch.context() as patch:
+        for key, value in dict(
+            enable_prefill_throwaway=True,
+            dsa_index_k_format="mxfp4",
+            indexer_logits_dtype="bfloat16",
+        ).items():
+            patch.setitem(global_server_args_dict, key, value)
+        attention, _, router, pool = _k31_attention_stack(
+            kv_cache_dtype=torch.float8_e4m3fn,
+            spec_width=1,
+            heads=48,
+            index_topk=topk,
+            kvp_size=2,
+            kvp_rank=rank,
+            full_blocks=2 * keys // _BLOCK + 4,
+            context_len=keys + 2 * _BLOCK,
+            dsa_index_k_format="mxfp4",
+            dsa_kernel_solution=None,
+        )
+        attention.mapping = mapping
+        (leaf,) = [x for x in router.leaves.values() if isinstance(x, DSABackend)]
+        blocks = keys // _BLOCK
+        ctx = _extend_context(
+            router,
+            pool,
+            [0, 1],
+            [(keys - 1, keys), (keys + 1 - (rows - 1), keys + 1)],
+            [list(range(1, blocks + 1)), list(range(blocks + 1, 2 * blocks + 2))],
+        )
+        plan = leaf.history_prefill_plan()
+        assert plan.rows_sharded == row_shard
+        first, second = plan.groups
+        assert first.send_pages < second.send_pages
+        # Equal scores force recovery. The first group leaves one rank idle.
+        page = pool.index_k_page_size
+        plane = pool.get_index_k_buffer(3).view(-1, page * 68)
+        plane[:, : page * 64].fill_(0x22)
+        plane[:, page * 64 :].fill_(127)
+        starts = torch.full((rows,), keys, dtype=torch.int32)
+        starts[0] = 0
+        lengths = torch.arange(keys + 2 - rows, keys + 2, dtype=torch.int32)
+        lengths[0] = keys
+        token = dsa_recovery._requests.set({0: "single", keys: "large"})
+        try:
+            with dsa_prefill_workspaces(enabled=True):
+                slots, counts = attention._select_history_prefill_topk_slots(
+                    replace(ctx, attn_backend=leaf),
+                    plan,
+                    q=torch.ones(rows, 32, 128, device="cuda", dtype=torch.bfloat16),
+                    weights=torch.ones(rows, 32, device="cuda", dtype=torch.bfloat16),
+                    row_starts=starts.cuda(),
+                    row_ends=(starts + lengths).cuda(),
+                    row_requests=(starts != 0).to(device="cuda", dtype=torch.int32),
+                    candidate_lens_cpu=lengths,
+                    max_logits_bytes=512 << 20,
+                    topk=topk,
+                    query_proj=None,
+                )
+        finally:
+            dsa_recovery._requests.reset(token)
+        assert torch.all(counts == topk)
+        assert torch.all(slots >= 0)
+        assert torch.all(slots.sort(1).values.diff(dim=1) > 0)
+        # Each gather has its own slot numbering. Check causality in request order.
+        offset = 0
+        for group in plan.groups:
+            group_slots = plan.slots[group.keys]
+            positions = torch.full((2 * group.send_pages * page,), -1, device="cuda")
+            positions[group_slots] = torch.arange(len(group_slots), device="cuda")
+            visible = lengths[group.rows].cuda()
+            selected = positions[slots[offset : offset + len(visible)]]
+            assert torch.all((selected >= 0) & (selected < visible[:, None]))
+            offset += len(visible)
+
+
+@pytest.mark.parametrize("row_shard", [False, True])
+def test_throwaway_unequal_history_groups_and_recovery(
+    ranks, tmp_path, monkeypatch, row_shard
+):
+    import json
+
+    from tokenspeed_kernel.ops.attention.dsa import supports_prefill_throwaway
+    from tokenspeed_kernel.platform import current_platform
+
+    if not supports_prefill_throwaway(current_platform()):
+        pytest.skip("requires SM100/103")
+    ranks.close()
+    (tmp_path / "collect").touch()
+    monkeypatch.setenv("TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR", str(tmp_path))
+    monkeypatch.setenv(
+        "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_PREFILL",
+        (
+            "flashinfer_trtllm_dsa_prefill"
+            if row_shard
+            else "flashinfer_prims_dsa_prefill"
+        ),
+    )
+    try:
+        ranks.run(2, _throwaway_groups_case, row_shard)
+    finally:
+        ranks.close()
+    gathered_keys = {
+        json.loads(line)["live_keys"]
+        for f in tmp_path.glob("*.jsonl")
+        for line in f.read_text().splitlines()
+    }
+    assert gathered_keys == {65536, 65537}
+    events = [
+        json.loads(line)
+        for f in tmp_path.glob("*.cases")
+        for line in f.read_text().splitlines()
+    ]
+    assert len(events) == 2
+    records = {event["request_id"]: event for event in events}
+    assert records["single"]["live_rows"] == 1
+    assert not records["single"]["samples"]
+    large = records["large"]
+    assert large["live_rows"] == 4095
+    assert large["fallback_rows"] > 3
+    assert large["samples"]
+    for name in large["samples"]:
+        sample = torch.load(tmp_path / name, weights_only=True)
+        assert sample["request_id"] == "large"
+        assert sample["original_key_begin"] == 0
+        assert sample["case_fallback_rows"] == large["fallback_rows"]

@@ -28,10 +28,10 @@ version = "0.1.1"
 description = "TokenSpeed is a speed-of-light LLM inference engine."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
     # Floor at the first release line with cp312 wheels: when PyPI serves a
@@ -76,9 +76,9 @@ dependencies = [
     "torchvision",
     "tokenspeed-kernel>=0.1.5.dev0",
     "tokenspeed-engine>=0.1.1.dev0",
-    "tokenspeed-smg==1.16.0.post20261205",
-    "tokenspeed-smg-grpc-proto==0.5.0.post20261204",
-    "tokenspeed-smg-grpc-servicer==0.16.0.post20261204",
+    "tokenspeed-smg==1.17.1.post20261217",
+    "tokenspeed-smg-grpc-proto==0.8.0.post20261217",
+    "tokenspeed-smg-grpc-servicer==0.18.1.post20261217",
     "tokenspeed-xgrammar==0.2.9.post20261125",
     "tqdm",
     "transformers==5.12.0",
@@ -97,9 +97,6 @@ ts = "tokenspeed.cli:main"
 [project.optional-dependencies]
 ascend-memory-saver = ["tokenspeed-torch-memory-saver-npu==0.1.7.post20261203"]
 runai = ["runai-model-streamer>=0.16.1"]
-
-[tool.setuptools]
-license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 
 [tool.setuptools.packages.find]
 include = ["tokenspeed*"]

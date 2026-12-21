@@ -100,6 +100,7 @@ constexpr int kRankItems = 15;
 constexpr int kRankTile = kRankThreads * kRankItems;
 constexpr int kRankTiles = 2;
 // The shapes whose torch.mean(dim=0) reduction order the ranking replicates.
+// eagle_harness_policy_select_verify_max_rows exports kRankMaxRows to Python.
 constexpr int kRankMaxRows = 32;
 constexpr int kRankMaxCols = 64;
 
@@ -1057,9 +1058,13 @@ void eagle_harness_policy_select_verify(TensorView state, TensorView recent, Ten
       top_scores.stride(0), tables, static_cast<int>(exec_mode));
 }
 
+int64_t eagle_harness_policy_select_verify_max_rows() { return kRankMaxRows; }
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_policy_begin_round, eagle_harness_policy_begin_round);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_policy_decide_tree, eagle_harness_policy_decide_tree);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_policy_decide_chain,
                               eagle_harness_policy_decide_chain);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_policy_select_verify,
                               eagle_harness_policy_select_verify);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_policy_select_verify_max_rows,
+                              eagle_harness_policy_select_verify_max_rows);

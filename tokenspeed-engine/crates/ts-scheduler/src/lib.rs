@@ -1050,6 +1050,7 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
+        fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
         fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
@@ -1112,6 +1113,7 @@ mod ffi {
         fn peer_lease_can_pin(scheduler: &Scheduler, lease: &PeerLeaseView) -> bool;
         fn peer_lease_held(scheduler: &Scheduler, lease: &PeerLeaseView) -> bool;
         fn plan_calls(scheduler: &Scheduler) -> i64;
+        fn has_unplanned_write_backs(scheduler: &Scheduler) -> bool;
         fn take_peer_pin_samples(scheduler: Pin<&mut Scheduler>) -> Vec<PinSampleView>;
         fn peer_stats(scheduler: &Scheduler) -> PeerStatsView;
         fn demote_sessions(
@@ -1153,6 +1155,7 @@ mod ffi {
         fn kv_event_tokens(batch: &KvEventBatch) -> &[i32];
         fn kv_event_media(batch: &KvEventBatch) -> &[u8];
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
+        fn live_decode_state_pages(scheduler: &Scheduler, request_id: &str) -> Vec<i32>;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
         fn defers_decode_state(scheduler: &Scheduler) -> bool;
         fn disk_has_quarantined(scheduler: &Scheduler) -> bool;
@@ -1178,6 +1181,9 @@ mod ffi {
         fn can_clear_cache(scheduler: &Scheduler) -> bool;
         fn max_single_request_tokens(scheduler: &Scheduler) -> i32;
         fn start_shared_l2_lookups(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2LookupView>;
+        fn start_provisional_shared_l2_lookups(
+            scheduler: Pin<&mut Scheduler>,
+        ) -> Vec<SharedL2LookupView>;
         fn apply_shared_l2_answers(
             scheduler: Pin<&mut Scheduler>,
             answers: &[SharedL2AnswerView],
@@ -1449,6 +1455,11 @@ impl Scheduler {
         ))
     }
 
+    /// Take the finished requests' writes that can run without waiting for another forward.
+    pub fn take_early_shared_l2_writes(&mut self) -> Vec<SharedL2OpView> {
+        ffi::take_early_shared_l2_writes(self.pinned())
+    }
+
     /// Advance L3, Disk, and Peer Host-tier prefetching without planning a
     /// forward or device cache work (unbounded per round, matching
     /// `next_execution_plan`).
@@ -1485,19 +1496,23 @@ impl Scheduler {
         )
     }
 
-    /// With a shared L2 pool: the lookups of the waiting prompts not handed
-    /// out yet, each once. A prompt is admitted only once its lookup is
-    /// answered; one whose Device prefix covers what it may reuse asks
-    /// nothing.
+    /// Admission lookups, including refreshes of provisional lookups.
+    /// A prompt whose Device prefix covers what it may reuse asks nothing.
     pub fn start_shared_l2_lookups(&mut self) -> Vec<SharedL2LookupView> {
         let _span = profile::span("Scheduler::start_shared_l2_lookups");
         ffi::start_shared_l2_lookups(self.pinned())
     }
 
-    /// Settle the lookups with the pool's answers, in order. Returns the
-    /// proxy Host blocks created, for the pool's loader. Fails on an answer
-    /// the scheduler cannot take: one no lookup waits for, or that does not
-    /// fit its prompt; the answers after it are not applied.
+    /// Provisional lookups while a forward is in flight; refreshed at admission.
+    pub fn start_provisional_shared_l2_lookups(&mut self) -> Vec<SharedL2LookupView> {
+        let _span = profile::span("Scheduler::start_provisional_shared_l2_lookups");
+        ffi::start_provisional_shared_l2_lookups(self.pinned())
+    }
+
+    /// Apply current replies and return the proxy Host blocks for the loader.
+    /// Replies match by request ID. The caller must discard superseded
+    /// provisional replies and release their tickets when they arrive.
+    /// An invalid answer stops the batch before later answers are applied.
     pub fn apply_shared_l2_answers(
         &mut self,
         answers: &[SharedL2AnswerView],
@@ -1614,6 +1629,13 @@ impl Scheduler {
         ffi::plan_calls(self.get())
     }
 
+    /// Whether the scheduler holds a pinned Host store that no plan has
+    /// emitted yet (the Host store hold): the next plan without a forward
+    /// emits it, so the engine is not idle until then.
+    pub fn has_unplanned_write_backs(&self) -> bool {
+        ffi::has_unplanned_write_backs(self.get())
+    }
+
     /// Drain hard pins released or expired since the last sample.
     pub fn take_peer_pin_samples(&mut self) -> Vec<PinSampleView> {
         ffi::take_peer_pin_samples(self.pinned())
@@ -1693,6 +1715,15 @@ impl Scheduler {
     /// scheduler does not hold.
     pub fn request_token_size(&self, request_id: &str) -> i32 {
         ffi::request_token_size(self.get(), request_id)
+    }
+
+    /// Device State pages the request can still update in place, by group.
+    /// Query before advancing the batch that finishes the request.
+    pub fn live_decode_state_pages(&self, request_id: &str) -> impl Iterator<Item = (u32, i32)> {
+        ffi::live_decode_state_pages(self.get(), request_id)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(group, page)| (page != 0).then_some((group as u32, page)))
     }
 
     /// Whether the request holds no pages yet, so an abort can finish it

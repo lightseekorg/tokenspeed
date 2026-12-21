@@ -13,6 +13,9 @@ on:
       - ".github/workflows/scheduler-cpp-test.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: scheduler-cpp-test-${{ github.ref }}
   cancel-in-progress: true
@@ -20,49 +23,107 @@ concurrency:
 jobs:
   test:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The plain build: every compiler warning in the scheduler's own
-          # targets fails it (TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS).
+          # The plain build: -O1 without NDEBUG keeps debug-only invariant
+          # checks while cutting test runtime, and every compiler warning in
+          # the scheduler's own targets fails it
+          # (TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS).
           - name: gcc
+            runs_on: ubuntu-latest-16-cores-hosted
             sanitize: ""
-            cxx_flags: ""
+            cxx_flags: "-O1"
             werror: "ON"
           # AddressSanitizer with LeakSanitizer, and UndefinedBehaviorSanitizer.
           # -O1 without NDEBUG keeps the debug-only invariant checks.
           - name: asan-ubsan
+            runs_on: ubuntu-latest-16-cores-hosted
             sanitize: "address;undefined"
             cxx_flags: "-O1 -g1"
             werror: "OFF"
           # ThreadSanitizer, for the GDS rank worker thread and its queues.
+          # Runs on ubuntu-latest because ubuntu-latest-16-cores-hosted is a
+          # container with a read-only /proc/sys and cannot lower
+          # vm.mmap_rnd_bits for GCC 13 ThreadSanitizer.
           - name: tsan
+            runs_on: ubuntu-latest
             sanitize: "thread"
             cxx_flags: "-O1 -g1"
             werror: "OFF"
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build
-          python -m pip install "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
+          sudo apt-get install -y ccache cmake ninja-build
+          python -m pip install "nanobind>=3.1.0" tokenspeed-spdlog==1.17.0
+          {
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$RUNNER_TEMP/ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_NOHASHDIR=1"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=1G"
+          } >> "$GITHUB_ENV"
+
+      - name: Identify build environment
+        id: build-env
+        # Assign first so bash -e propagates a key-computation failure instead
+        # of writing an empty key that silently stops invalidating the cache.
+        run: |
+          set -euo pipefail
+          jobs="$(nproc)"
+          # A container's CPU limit is a quota, which nproc does not report.
+          if read -r quota period < /sys/fs/cgroup/cpu.max 2>/dev/null && [[ "$quota" != max ]]; then
+            jobs="$(((quota + period - 1) / period))"
+          fi
+          env_key="$(
+            {
+              printf '%s\n' "${RUNNER_OS}-${RUNNER_ARCH}"
+              uname -sm
+              cc --version
+              c++ --version
+              cmake --version
+              python -c 'import importlib.metadata as m; print(m.version("nanobind"), m.version("tokenspeed-spdlog"))'
+            } | sha256sum | awk '{print $1}'
+          )"
+          {
+            echo "jobs=${jobs}"
+            echo "key=${env_key}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore the C++ compiler cache
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: scheduler-cpp-ccache-${{ matrix.name }}-${{ steps.build-env.outputs.key }}-${{ hashFiles('tokenspeed-scheduler/**', '.github/workflows/scheduler-cpp-test.yml') }}
+          restore-keys: scheduler-cpp-ccache-${{ matrix.name }}-${{ steps.build-env.outputs.key }}-
 
       # GCC 13's ThreadSanitizer cannot map its shadow memory with the 32 bits
       # of mmap randomization the runner's kernel uses ("FATAL:
       # ThreadSanitizer: unexpected memory mapping").
       - name: Reduce ASLR entropy for ThreadSanitizer
         if: matrix.sanitize == 'thread'
-        run: sudo sysctl -w vm.mmap_rnd_bits=28
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          actual="$(sudo sysctl -n vm.mmap_rnd_bits)"
+          if [[ "$actual" -ne 28 ]]; then
+            echo "expected vm.mmap_rnd_bits=28, got ${actual}" >&2
+            exit 1
+          fi
 
       - name: Configure scheduler C++ tests
         run: |
@@ -75,7 +136,10 @@ jobs:
             "-DTOKENSPEED_SCHEDULER_SANITIZE=${{ matrix.sanitize }}"
 
       - name: Build scheduler C++ tests
-        run: cmake --build tokenspeed-scheduler/build --target tokenspeed_scheduler_tests --parallel "$(nproc)"
+        run: |
+          ccache --zero-stats
+          cmake --build tokenspeed-scheduler/build --target tokenspeed_scheduler_tests --parallel "${{ steps.build-env.outputs.jobs }}"
+          ccache --show-stats
 
       - name: Run scheduler C++ tests
         working-directory: tokenspeed-scheduler/build
@@ -83,4 +147,159 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-        run: ctest --output-on-failure --parallel "$(nproc)" --timeout 1800
+          SCHEDULER_TEST_SHARDS: ${{ steps.build-env.outputs.jobs }}
+          SCHEDULER_TEST_REQUIRE_PASSED: ${{ matrix.name == 'asan-ubsan' && 'FixedSlotResource.FreeSlotsArePoisonedUntilHandedOut' || '' }}
+        run: |
+          python - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          binary = Path("./tokenspeed_scheduler_tests").resolve()
+          shards = int(os.environ["SCHEDULER_TEST_SHARDS"])
+          if shards < 1:
+              raise SystemExit(f"expected positive shard count, got {shards}")
+          timeout_seconds = 1800
+          require_passed = os.environ.get("SCHEDULER_TEST_REQUIRE_PASSED", "").strip()
+
+          def run_shard(index: int, tmpdir: Path) -> dict[str, object]:
+              log_path = tmpdir / f"shard_{index}.log"
+              json_path = tmpdir / f"shard_{index}.json"
+              status_path = tmpdir / f"shard_{index}.status"
+              env = os.environ.copy()
+              env["GTEST_TOTAL_SHARDS"] = str(shards)
+              env["GTEST_SHARD_INDEX"] = str(index)
+              env["GTEST_SHARD_STATUS_FILE"] = str(status_path)
+              start = time.monotonic()
+              timed_out = False
+              returncode = -1
+              with log_path.open("wb") as log_file:
+                  try:
+                      completed = subprocess.run(
+                          [str(binary), f"--gtest_output=json:{json_path}"],
+                          env=env,
+                          stdout=log_file,
+                          stderr=subprocess.STDOUT,
+                          timeout=timeout_seconds,
+                          check=False,
+                      )
+                      returncode = completed.returncode
+                  except subprocess.TimeoutExpired:
+                      timed_out = True
+              elapsed = time.monotonic() - start
+              return {
+                  "index": index,
+                  "returncode": returncode,
+                  "timed_out": timed_out,
+                  "elapsed": elapsed,
+                  "log_path": log_path,
+                  "json_path": json_path,
+                  "status_ok": status_path.exists(),
+              }
+
+          wall_start = time.monotonic()
+          with tempfile.TemporaryDirectory(prefix="scheduler-gtest-shards-") as tmp:
+              tmpdir = Path(tmp)
+              with concurrent.futures.ThreadPoolExecutor(max_workers=shards) as pool:
+                  futures = [pool.submit(run_shard, i, tmpdir) for i in range(shards)]
+                  results = [f.result() for f in futures]
+
+              failed = []
+              total_tests = 0
+              required_statuses: list[str] = []
+              for res in results:
+                  idx = res["index"]
+                  elapsed = res["elapsed"]
+                  shard_tests = 0
+                  report_ok = False
+                  report_error = ""
+                  if res["json_path"].exists():
+                      try:
+                          report = json.loads(
+                              res["json_path"].read_text(encoding="utf-8", errors="replace")
+                          )
+                          if not isinstance(report, dict):
+                              raise ValueError("unexpected JSON report root")
+                          shard_tests = int(report.get("tests", 0))
+                          total_tests += shard_tests
+                          report_ok = (
+                              int(report.get("failures", 0)) == 0
+                              and int(report.get("errors", 0)) == 0
+                          )
+                          if require_passed:
+                              for suite in report.get("testsuites", []):
+                                  for case in suite.get("testsuite", []):
+                                      full_name = f"{case.get('classname')}.{case.get('name')}"
+                                      if full_name == require_passed:
+                                          if case.get("status") != "RUN":
+                                              status = str(case.get("status", "UNKNOWN"))
+                                          elif case.get("failures"):
+                                              status = "FAILED"
+                                          else:
+                                              status = str(case.get("result", "UNKNOWN"))
+                                          required_statuses.append(status)
+                      except (ValueError, TypeError, AttributeError) as exc:
+                          report_ok = False
+                          report_error = f"unparseable report ({exc})"
+                  ok = (
+                      not res["timed_out"]
+                      and res["returncode"] == 0
+                      and res["status_ok"]
+                      and report_ok
+                  )
+                  if ok:
+                      print(
+                          f"shard {idx}/{shards}: ok ({shard_tests} tests in {elapsed:.1f}s)",
+                          flush=True,
+                      )
+                  else:
+                      reason = (
+                          f"timed out after {timeout_seconds}s"
+                          if res["timed_out"]
+                          else f"exit={res['returncode']}, shard_status={res['status_ok']}, report_ok={report_ok}"
+                      )
+                      if report_error:
+                          reason = f"{reason}, {report_error}"
+                      print(
+                          f"shard {idx}/{shards}: FAILED ({reason}, {elapsed:.1f}s)",
+                          flush=True,
+                      )
+                      failed.append(res)
+
+              for res in failed:
+                  print(
+                      f"\n===== shard {res['index']}/{shards} output =====",
+                      flush=True,
+                  )
+                  sys.stdout.write(res["log_path"].read_text(errors="replace"))
+                  sys.stdout.flush()
+
+              wall_elapsed = time.monotonic() - wall_start
+              print(
+                  f"\nRan {total_tests} tests across {shards} shards in {wall_elapsed:.1f}s",
+                  flush=True,
+              )
+              if failed:
+                  raise SystemExit(f"{len(failed)}/{shards} shards failed")
+              if total_tests == 0:
+                  raise SystemExit("no tests ran across any shard")
+              if require_passed:
+                  if required_statuses != ["COMPLETED"]:
+                      raise SystemExit(
+                          f"expected {require_passed} to run once and pass (COMPLETED), got {required_statuses}"
+                      )
+                  print(f"Verified required test passed: {require_passed}", flush=True)
+          PY
+
+      # Pull requests restore main's cache; only main publishes one.
+      - name: Save the C++ compiler cache
+        if: github.event_name == 'push' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}

@@ -1,1 +1,2 @@
+include _build_backend.py
 recursive-include requirements *.txt

@@ -381,24 +381,29 @@ def _check_moe_combine_on_one_gpu(world_size):
             assert torch.all(mailbox.view(torch.int32) == -(1 << 31))
 
 
-def _one_gpu_worker(check, world_size, error_dict):
-    try:
-        check(world_size)
-    except Exception:
-        error_dict[0] = traceback.format_exc()
+# The mock world sizes a one-GPU check runs, in turn, in one fresh process:
+# starting the process costs more than a world size's check.
+ONE_GPU_WORLD_SIZES = (4, 8)
 
 
-def _run_on_one_gpu(check, world_size, monkeypatch):
+def _one_gpu_worker(check, error_dict):
+    for world_size in ONE_GPU_WORLD_SIZES:
+        try:
+            check(world_size)
+        except Exception:
+            error_dict[0] = f"world_size={world_size}\n{traceback.format_exc()}"
+            return
+
+
+def _run_on_one_gpu(check, monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     # A fresh process whose runtime gives every mock rank's stream its own
-    # hardware queue.
-    monkeypatch.setenv("GPU_MAX_HW_QUEUES", str(2 * world_size))
+    # hardware queue, for the largest mock world.
+    monkeypatch.setenv("GPU_MAX_HW_QUEUES", str(2 * max(ONE_GPU_WORLD_SIZES)))
     context = mp.get_context("spawn")
     error_dict = context.Manager().dict()
-    process = context.Process(
-        target=_one_gpu_worker, args=(check, world_size, error_dict)
-    )
+    process = context.Process(target=_one_gpu_worker, args=(check, error_dict))
     process.start()
     process.join()
     if error_dict:
@@ -406,9 +411,8 @@ def _run_on_one_gpu(check, world_size, monkeypatch):
     assert process.exitcode == 0
 
 
-@pytest.mark.parametrize("world_size", [4, 8])
-def test_moe_combine_matches_combine_then_reduce_on_one_gpu(world_size, monkeypatch):
-    _run_on_one_gpu(_check_moe_combine_on_one_gpu, world_size, monkeypatch)
+def test_moe_combine_matches_combine_then_reduce_on_one_gpu(monkeypatch):
+    _run_on_one_gpu(_check_moe_combine_on_one_gpu, monkeypatch)
 
 
 def _quantize_reciprocal(values):
@@ -620,9 +624,8 @@ def _check_fp8_outputs_on_one_gpu(world_size):
             assert torch.all(mailbox.view(torch.int32) == -(1 << 31))
 
 
-@pytest.mark.parametrize("world_size", [4, 8])
-def test_fp8_outputs_match_the_standalone_quantizer_on_one_gpu(world_size, monkeypatch):
-    _run_on_one_gpu(_check_fp8_outputs_on_one_gpu, world_size, monkeypatch)
+def test_fp8_outputs_match_the_standalone_quantizer_on_one_gpu(monkeypatch):
+    _run_on_one_gpu(_check_fp8_outputs_on_one_gpu, monkeypatch)
 
 
 def test_fp8_outputs_are_validated():

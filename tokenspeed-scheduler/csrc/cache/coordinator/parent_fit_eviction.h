@@ -158,8 +158,8 @@ inline ParentFitOutcome PlanParentFitEviction(
     }
 
     constexpr std::size_t kInlineScratchBytes = 4 * 1024;
-    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buffer;
-    std::pmr::monotonic_buffer_resource arena{scratch_buffer.data(), scratch_buffer.size()};
+    alignas(std::max_align_t) std::byte scratch_buffer[kInlineScratchBytes];
+    std::pmr::monotonic_buffer_resource arena{scratch_buffer, sizeof(scratch_buffer)};
     CacheEvictionCandidates::LocationSet selected_locations{&arena};
     CacheEvictionCandidates::LocationSet emptied_parents{&arena};
 

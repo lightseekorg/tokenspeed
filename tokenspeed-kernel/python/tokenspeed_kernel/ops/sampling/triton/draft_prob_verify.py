@@ -18,8 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Dense target probabilities and draft-probability verify for the triton
-sampling backend (``--enable-speculative-sampling``).
+"""Dense target probabilities and rejection sampling against recorded draft
+probabilities for the Triton sampling backend.
 
 The target distribution ``p'`` of a verify row is the one the backend's own
 route samples plain rows from: ``softmax(logits / T)`` on the no-filter

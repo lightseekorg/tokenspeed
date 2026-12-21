@@ -3812,6 +3812,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         return self.kvp_size == 1
 
     @property
+    def supports_mxfp8_output(self) -> bool:
+        # forward_v41(mxfp8_out=True) may return paged decode output as
+        # group-32 MXFP8 codes and scales.
+        return True
+
+    @property
     def supports_canonical_fused_decode(self) -> bool:
         return (
             self.supports_fused_attention
@@ -3858,6 +3864,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         swa_prefix_snapshot: torch.Tensor | None = None,
         prefill_query_rope_cache: torch.Tensor | None = None,
         query_rope_cache: torch.Tensor | None = None,
+        mxfp8_out: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Joint SWA/global attention; returns BF16 [T,Hlocal,512].
 
@@ -3892,6 +3899,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         request_indices describe the complete canonical source window. The
         source SWA is gathered before reading/writing cache; only local queries
         are evaluated. Global selections and Reindex candidates remain query-local.
+
+        With mxfp8_out, paged decode rotated back by out_rope_cache may instead
+        return E4M3 codes [T,Hlocal,512] and UE8M0 scales [T,Hlocal*16] of the
+        BF16 output (group 32) where a kernel serves it; callers handle both.
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
@@ -4217,7 +4228,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     dsv41.rope_inplace(out, positions, out_rope_cache, None)
                 return out
             if out_rope_cache is not None:
-                return dsv41.selected_attention_rope(
+                args = (
                     q,
                     cache,
                     swa_slots,
@@ -4232,6 +4243,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     out_rope_cache,
                     query_rope_cache,
                 )
+                if mxfp8_out:
+                    quantized = dsv41.selected_attention_rope_mxfp8(*args)
+                    if quantized is not None:
+                        return quantized
+                return dsv41.selected_attention_rope(*args)
             return dsv41.selected_attention(
                 q,
                 cache,

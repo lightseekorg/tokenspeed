@@ -112,6 +112,17 @@ Overloaded(Ts...) -> Overloaded<Ts...>;
 
 namespace detail {
 
+// The SplitMix64 finalizer spreads regular page and address strides across
+// the low bits used to index power-of-two tables.
+constexpr std::size_t MixHashBits(std::uint64_t bits) noexcept {
+    bits ^= bits >> 30U;
+    bits *= 0xbf58476d1ce4e5b9ULL;
+    bits ^= bits >> 27U;
+    bits *= 0x94d049bb133111ebULL;
+    bits ^= bits >> 31U;
+    return static_cast<std::size_t>(bits);
+}
+
 // The checks' failure paths, kept out of line so that a passing check is an
 // inlined compare and branch. Inline, the message formatting, throw and
 // logging make the whole check too large to inline, and every passing check

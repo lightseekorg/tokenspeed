@@ -30,9 +30,11 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+from tokenspeed_kernel.ops.attention._signature import (  # noqa: E402
+    attention_format_signature,
+)
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     GdnStateCheckpoints,
-    _attention_format_signature,
     _chunk_prefill_traits,
     gdn_chunk_prefill,
 )
@@ -92,7 +94,7 @@ def test_registry_selects_gluon_prefill() -> None:
         kernel = select_kernel(
             "attention",
             "gdn_chunk_prefill",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits=_chunk_prefill_traits(D, D, HQ, HV, False, True, checkpoints),
         )
         assert kernel.name == "gluon_gdn_chunk_prefill_gfx950"

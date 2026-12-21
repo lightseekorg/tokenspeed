@@ -92,7 +92,6 @@ def _drafter(
     """A DSpark carrying only the state the block graphs read."""
     drafter = object.__new__(DSpark)
     drafter._shares_dp_head = False
-    drafter._head_max_bs = max_bs
     drafter.draft_sampler = None
     drafter.attention_kind = attention_kind
     drafter.draft_model_runner = SimpleNamespace(
