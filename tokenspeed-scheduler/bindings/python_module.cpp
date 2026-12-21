@@ -314,6 +314,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("host_group_packing", &tokenspeed::SchedulerConfig::host_group_packing)
         .def_rw("disable_l2_cache", &tokenspeed::SchedulerConfig::disable_l2_cache)
         .def_rw("host_write_policy", &tokenspeed::SchedulerConfig::host_write_policy)
+        .def_rw("host_store_hold_max_plans", &tokenspeed::SchedulerConfig::host_store_hold_max_plans)
+        .def_rw("host_store_hold_max_blocks", &tokenspeed::SchedulerConfig::host_store_hold_max_blocks)
         .def_rw("enable_l3_storage", &tokenspeed::SchedulerConfig::enable_l3_storage)
         .def_rw("enable_kv_cache_events", &tokenspeed::SchedulerConfig::enable_kv_cache_events)
         .def_rw("enable_mixed_prefill_decode", &tokenspeed::SchedulerConfig::enable_mixed_prefill_decode)
@@ -1130,6 +1132,9 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
              "Count requests waiting for their PD bootstrap handshake.")
         .def("waiting_size", &tokenspeed::Scheduler::WaitingSize,
              "Count Submitted, Prefetching, Retracted and Restoring requests awaiting admission or their restore.")
+        .def("has_unplanned_write_backs", &tokenspeed::Scheduler::HasUnplannedWriteBacks,
+             "Whether pinned Host stores wait in the scheduler for a later plan; the engine is not idle "
+             "while they do.")
         .def("retracted_size", &tokenspeed::Scheduler::RetractedSize,
              "Count requests suspended with an image (Retracted or Restoring); a weight update must not flush "
              "while this is non-zero.")

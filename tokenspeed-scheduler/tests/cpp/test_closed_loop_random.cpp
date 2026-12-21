@@ -161,6 +161,10 @@ struct ClosedLoop {
     // round allocates an admitted prompt's destination.
     bool deferred{false};
     double grant_probability{0.7};
+    // The fused role's Host store hold under write-through
+    // (SchedulerConfig::host_store_hold_max_plans): 0 and 0 is no hold.
+    std::int32_t hold_plans{0};
+    std::int32_t hold_blocks{0};
     // Mirrored: allocated between the two schedulers' constructions, so the
     // second one's allocations are not the first one's at a fixed offset.
     std::vector<std::uint8_t> heap_perturbation;
@@ -306,6 +310,17 @@ struct ClosedLoop {
             grant_probability =
                 std::vector<double>{0.05, 0.2, 0.7}[std::uniform_int_distribution<std::size_t>(0, 2)(policy_rng)];
         }
+        if (role == Role::kFused && !write_back) {
+            // From a stream of its own, so the seed keeps its other draws:
+            // half the write-through seeds hold pinned Host stores back.
+            std::mt19937 hold_rng(seed + 2);
+            if (std::uniform_int_distribution<int>(0, 1)(hold_rng) == 1) {
+                hold_plans = std::vector<std::int32_t>{1, 2, 4, 8,
+                                                       32}[std::uniform_int_distribution<std::size_t>(0, 4)(hold_rng)];
+                hold_blocks =
+                    std::vector<std::int32_t>{1, 4, 16, 64}[std::uniform_int_distribution<std::size_t>(0, 3)(hold_rng)];
+            }
+        }
         const std::int32_t history_block = Rand(0, 2) == 0 ? kP : kP / 2;
         // Restricted State groups require in-forward checkpoints.
         const bool in_forward = knobs.in_forward.value_or(Rand(0, 2) == 0) || knobs.state_grain > 1;
@@ -382,6 +397,10 @@ struct ClosedLoop {
             cfg.snapshot_allocator.total_pages = 17;
             cfg.max_retracted_requests = 2;
             cfg.debug_force_retraction_interval = force_retraction_interval;
+        }
+        if (hold_plans > 0) {
+            cfg.host_store_hold_max_plans = hold_plans;
+            cfg.host_store_hold_max_blocks = hold_blocks;
         }
         schedulers.push_back(std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg)));
         if (mirrored) {
@@ -1045,12 +1064,15 @@ TEST(ClosedLoopRandomTest, FusedRoleNeverRaisesAndDrains) {
     std::uint64_t restores = 0;
     std::uint64_t decode_only_write_backs = 0;
     std::uint64_t aborts = 0;
+    std::uint64_t held_seeds = 0;
     for (unsigned seed = 0; seed < 64; ++seed) {
         ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/false, LoopKnobs{});
+        held_seeds += loop.hold_plans > 0;
         SCOPED_TRACE(::testing::Message()
                      << "seed " << seed << (loop.write_back ? " write-back" : " write-through") << " mixed "
                      << loop.mixed << " capacity retraction " << loop.capacity_retraction << " knob "
-                     << loop.force_retraction_interval << " shards " << loop.kv_shards);
+                     << loop.force_retraction_interval << " shards " << loop.kv_shards << " hold " << loop.hold_plans
+                     << " plans " << loop.hold_blocks << " blocks");
         try {
             loop.Run();
         } catch (const std::exception& error) {
@@ -1079,6 +1101,7 @@ TEST(ClosedLoopRandomTest, FusedRoleNeverRaisesAndDrains) {
     EXPECT_GT(restores, 0u);
     EXPECT_GT(decode_only_write_backs, 0u);
     EXPECT_GT(aborts, 0u);
+    EXPECT_GT(held_seeds, 0u);
 }
 
 // 16 seeds of the fused role, each driving two schedulers as the ranks of one
@@ -1086,12 +1109,15 @@ TEST(ClosedLoopRandomTest, FusedRoleNeverRaisesAndDrains) {
 TEST(ClosedLoopRandomTest, MirroredFusedSchedulersPlanAlike) {
     std::uint64_t write_backs = 0;
     std::uint64_t restores = 0;
+    std::uint64_t held_seeds = 0;
     for (unsigned seed = 64; seed < 80; ++seed) {
         ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/true, LoopKnobs{});
+        held_seeds += loop.hold_plans > 0;
         SCOPED_TRACE(::testing::Message()
                      << "seed " << seed << (loop.write_back ? " write-back" : " write-through") << " mixed "
                      << loop.mixed << " capacity retraction " << loop.capacity_retraction << " knob "
-                     << loop.force_retraction_interval << " shards " << loop.kv_shards);
+                     << loop.force_retraction_interval << " shards " << loop.kv_shards << " hold " << loop.hold_plans
+                     << " plans " << loop.hold_blocks << " blocks");
         try {
             loop.Run();
         } catch (const std::exception& error) {
@@ -1108,6 +1134,7 @@ TEST(ClosedLoopRandomTest, MirroredFusedSchedulersPlanAlike) {
     }
     EXPECT_GT(write_backs, 0u);
     EXPECT_GT(restores, 0u);
+    EXPECT_GT(held_seeds, 0u);
 }
 
 // Superseded checkpoint demotion on conversations: 16 seeds per role and

@@ -210,9 +210,22 @@ def _kernel_has_madv_collapse() -> bool:
     return launcher.kernel_supports_madv_collapse(launcher.KERNEL_OSRELEASE)
 
 
+def _thp_is_2mib() -> bool:
+    # A 64 KiB-page arm64 kernel's PMD page is 512 MiB, and MADV_COLLAPSE
+    # rejects a 2 MiB-aligned range there with EINVAL.
+    try:
+        size = Path("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size").read_text()
+    except OSError:
+        return False
+    return int(size) == 2 << 20
+
+
 @pytest.mark.skipif(
-    sys.platform != "linux" or _thp_never() or not _kernel_has_madv_collapse(),
-    reason="requires Linux 6.1+ transparent huge pages",
+    sys.platform != "linux"
+    or _thp_never()
+    or not _thp_is_2mib()
+    or not _kernel_has_madv_collapse(),
+    reason="requires Linux 6.1+ 2 MiB transparent huge pages",
 )
 def test_collapse_backs_the_aligned_interior_with_huge_pages():
     # A 4 KiB-page buffer, as glibc leaves the pages it faulted while the host
@@ -225,8 +238,10 @@ def test_collapse_backs_the_aligned_interior_with_huge_pages():
     interior = (start + buffer.numel()) // (2 << 20) * (2 << 20) - (
         -(-start // (2 << 20)) * (2 << 20)
     )
+    # The kernel may merge the mapping with an anonymous neighbour, so smaps
+    # can report more than its 16 MiB.
     size, huge = _mapping_huge_page_bytes(start)
-    assert size == 16 << 20 and huge >= interior > 0
+    assert size >= 16 << 20 and huge >= interior > 0
     assert torch.all(buffer == 3).item()
     del buffer
     mapping.close()
