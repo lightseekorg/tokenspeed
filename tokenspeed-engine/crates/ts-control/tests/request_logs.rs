@@ -31,7 +31,6 @@ use ts_wire::{SamplingParams, TokenizedGenerateReqInput};
 
 fn register(p: &mut OutputProcessor, request: TokenizedGenerateReqInput) {
     let limits = IngressLimits {
-        probe_prefill_tokens: 1,
         vocab_size: 128,
         eos_token_ids: vec![2],
         top_k_exclusive_max: None,

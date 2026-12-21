@@ -46,9 +46,13 @@ class Request {
 public:
     Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool awaits_bootstrap);
 
-    Request(const RequestSpec& spec, std::int32_t prefix_granularity, LocalProbePlan plan);
+    struct LocalPrefill {};
+    Request(const RequestSpec& spec, std::int32_t prefix_granularity, LocalPrefill)
+        : Request(spec, prefix_granularity, /*awaits_bootstrap=*/false) {
+        local_prefill_probe_ = true;
+    }
 
-    bool IsLocalPrefillProbe() const { return local_probe_plan_ == LocalProbePlan::kPrefill; }
+    bool IsLocalPrefillProbe() const { return local_prefill_probe_; }
 
     // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
     const char* peer_local_reason{nullptr};
@@ -443,7 +447,7 @@ private:
         return std::int64_t{safe_steps} * (std::int64_t{retraction_count_} + 1);
     }
 
-    std::optional<LocalProbePlan> local_probe_plan_{};
+    bool local_prefill_probe_{false};
     std::string id_;
     std::uint64_t admission_id_{0};
     std::uint64_t restore_sequence_{0};

@@ -21,7 +21,7 @@
 //! Health integration at the existing round, dispatch and commit boundaries.
 //! Keep device work and replica collectives on the scheduling thread.
 use super::*;
-use crate::forward_health::Probe;
+use crate::forward_health::{ComputeProbe, Phase, Probe};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LivenessVote {
@@ -78,16 +78,18 @@ pub(super) struct ForwardEvidence {
 }
 
 impl ForwardEvidence {
+    pub(super) fn probe_only(self) -> bool {
+        self.probe.is_some() && !self.has_business
+    }
+
     fn capture(
         ids: &[String],
         startup: bool,
-        probe: Option<&Probe>,
+        probe: Option<&ComputeProbe>,
         epoch: u64,
         admitted_through: u64,
     ) -> Self {
-        let probe = probe
-            .filter(|p| p.admission != 0)
-            .and_then(|p| ids.iter().position(|rid| rid == &p.rid));
+        let probe = probe.and_then(|p| ids.iter().position(|rid| rid == &p.rid));
         Self {
             epoch,
             admitted_through,
@@ -99,20 +101,31 @@ impl ForwardEvidence {
 
 impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// Registration precedes serving and all warmup work drains before admission.
-    pub fn attach_health(&mut self, health: Arc<Health>) {
+    pub fn attach_health(&mut self, health: Arc<Health>, query_shard_size: usize) {
         let role = self.outputs.role();
         if role != crate::output::Role::Decode {
             self.replay_retirements
                 .get_or_insert_with(ReplayRetirements::default);
         }
-        self.health = Some(ForwardHealth::new(health, self.ranks.mesh.rank(), role));
+        self.health = Some(ForwardHealth::new(
+            health,
+            self.ranks.mesh.rank(),
+            role,
+            query_shard_size,
+        ));
     }
     pub(super) fn stop_serving(&mut self) {
         self.stopping = true;
         self.begin_health_maintenance();
     }
-    fn reserved(&mut self, rid: &str) -> Option<&mut Probe> {
-        self.health.as_mut()?.reserved_probe(rid)
+    fn reserved(&mut self, rid: &str) -> Option<&mut ComputeProbe> {
+        self.health
+            .as_mut()?
+            .active
+            .as_mut()?
+            .row
+            .as_mut()
+            .filter(|p| p.rid == rid)
     }
     pub(super) fn abort_reserved_probe(&mut self, rid: &str) -> bool {
         let Some(p) = self.reserved(rid) else {
@@ -163,11 +176,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 
     pub(super) fn begin_health_maintenance(&self) {
-        if let Some(health) = &self.health {
-            if health.shared.snapshot().lifecycle == HealthLifecycle::Serving {
-                health.shared.begin_maintenance();
-            }
-        }
+        self.update_health_lifecycle(false);
     }
 
     pub(super) fn health_maintenance(&self) -> bool {
@@ -214,8 +223,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let private = self
             .health
             .as_ref()
-            .and_then(|h| h.active.as_ref())
-            .is_some_and(|p| p.admission != 0 && self.outputs.state(&p.rid).is_some());
+            .and_then(ForwardHealth::row)
+            .is_some_and(|p| self.outputs.state(&p.rid).is_some());
         if self.outputs.num_running() == compiling_business + usize::from(private) {
             return false;
         }
@@ -244,7 +253,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             // A local P probe can queue behind completed prompts that still
             // hold rows for transfer. It owes no business completion.
-            self.scheduler.business_waiting_size() > 0
+            (sizes.waiting > 0
+                && (self.health.as_ref().and_then(ForwardHealth::row).is_none()
+                    || self.scheduler.business_waiting_size() > 0))
                 || self.outputs.unfinished_business_prompts()
                     > sizes.bootstrapping + self.staged.len() + compiling_business
         }
@@ -252,17 +263,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Lifecycle snapshots change before work that may wait on the device.
     /// Only completed restoration starts a new generation with empty evidence.
-    pub(super) fn update_health_lifecycle(&self, resident: bool) {
-        let Some(h) = &self.health else { return };
-        let available =
-            resident && !self.startup_origin && !self.stopping && !self.health_maintenance();
-        match (h.shared.snapshot().lifecycle, available) {
-            (HealthLifecycle::Serving, false) => h.shared.begin_maintenance(),
-            (HealthLifecycle::Maintenance, true) => {
-                h.shared.mark_serving(Instant::now());
-            }
-            _ => {}
-        }
+    pub(super) fn update_health_lifecycle(&self, resident: bool) -> bool {
+        self.health.as_ref().is_some_and(|h| {
+            h.shared.set_available(
+                resident && !self.startup_origin && !self.stopping && !self.health_maintenance(),
+            )
+        })
     }
 
     pub(super) fn apply_health_command(
@@ -284,25 +290,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         let (id, epoch) = match command {
             HealthCommand::Liveness { id, epoch } => {
-                h.begin(Probe {
-                    id,
-                    epoch,
-                    ..Probe::default()
-                });
+                h.begin(Probe::new(id, epoch));
                 return Ok(None);
             }
             HealthCommand::Cancel { id } => {
                 let Some(p) = h.active.as_mut().filter(|p| p.id == id) else {
                     return Ok(None);
                 };
-                p.cancelled = true;
-                p.failed = true;
-                if p.admission == 0 {
-                    return Ok(None);
-                }
-                let rid = p.rid.clone();
+                p.phase = Phase::Cancelled;
+                let Some(row) = &p.row else { return Ok(None) };
+                let rid = row.rid.clone();
                 if let Some(state) = self.outputs.state(&rid) {
-                    if state.admission != p.admission || state.origin != p.origin() {
+                    if state.admission != row.admission || state.origin != p.origin() {
                         return Err(LoopError::Control(
                             "probe admission changed before retirement".into(),
                         ));
@@ -322,12 +321,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // All members pick the same free key before acquiring any row.
         // Rejected inputs may still own a device release in this round.
         let mut attempt = 0_u64;
-        let (mut probe, admission) = loop {
-            let mut p = Probe::new(id, epoch);
+        let mut probe = Probe::new(id, epoch);
+        let admission = loop {
+            let mut key = format!("__ts_local_health_{epoch}_{id}");
             if attempt != 0 {
-                p.rid.push_str(&format!("_{attempt}"));
+                key.push_str(&format!("_{attempt}"));
             }
-            let rid = &p.rid;
+            let rid = &key;
             let ready = available && (attempt == 0 || !owner || h.permit_start_round());
             let free = ready
                 && !released.contains(rid)
@@ -335,7 +335,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && !self.outputs.has_pending_abort(rid)
                 && self.scheduler.request_token_size(rid) < 0;
             let admission = if free {
-                ForwardHealth::admission(&p, &self.config.limits, self.outputs.role())
+                h.admission(rid, &self.config.limits)
             } else {
                 None
             };
@@ -355,10 +355,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 return Ok(None);
             }
             if !ready {
-                break (p, None);
+                break None;
             }
             if free {
-                break (p, admission);
+                break admission;
             }
             attempt += 1;
         };
@@ -368,8 +368,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         self.outputs.assign_admission(&mut admission.state);
-        probe.admission = admission.state.admission;
-        admission.spec.admission_id = probe.admission;
+        admission.spec.admission_id = admission.state.admission;
+        admission.state.origin = probe.origin();
+        probe.row = Some(ComputeProbe {
+            rid: admission.rid.clone(),
+            admission: admission.state.admission,
+            refused_client_add: false,
+            retirement: None,
+        });
         h.begin(probe);
         self.data_plane.admit(std::slice::from_ref(&admission))?;
         let rid = admission.rid.clone();
@@ -377,9 +383,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .register(rid.clone(), admission.state, &admission.sampling_params);
         let submitted = match self.outputs.role() {
             crate::output::Role::Plain => self.scheduler.submit_requests(&[admission.spec]),
-            crate::output::Role::Prefill => self
-                .scheduler
-                .submit_local_probe(&admission.spec, LocalProbePlan::Prefill),
+            crate::output::Role::Prefill => {
+                self.scheduler.submit_local_prefill_probe(&admission.spec)
+            }
             crate::output::Role::Decode => unreachable!("D uses an idle forward"),
         };
         if let Err(error) = submitted {
@@ -406,12 +412,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         let Some(p) = &h.active else { return Ok(None) };
-        if !h.pending_liveness() && (p.admission == 0 || p.started || p.cancelled) {
+        if p.phase != Phase::Pending || (p.row.is_none() && !h.pending_liveness()) {
             return Ok(None);
         }
         let id = p.id;
         let group = &self.ranks.replica;
-        let ready = !p.failed && (p.admission != 0 || h.shared.liveness_available(p.epoch));
+        let ready = !p.failed && (p.row.is_some() || h.shared.liveness_available(p.epoch));
         let ready = if group.size() > 1 {
             self.ranks
                 .mesh
@@ -444,17 +450,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     pub(super) fn health_retirement_status(&self) -> Option<(bool, bool)> {
         let h = self.health.as_ref()?;
         let p = h.active.as_ref()?;
-        let role = self.outputs.role();
-        if role == crate::output::Role::Decode {
+        let complete = p.phase == Phase::Complete;
+        let Some(row) = &p.row else {
+            // D has no row. A rejected compute admission has no resources either.
             return Some((
-                p.complete(role) || p.cancelled,
-                p.cancelled || !h.shared.liveness_available(p.epoch),
+                p.failed || p.phase != Phase::Pending,
+                p.failed || p.phase == Phase::Cancelled || !h.shared.liveness_available(p.epoch),
             ));
-        }
-        if p.admission == 0 {
-            return Some((true, true));
-        }
-        let retired = p
+        };
+        let retired = row
             .retirement
             .zip(self.replay_retirements.as_ref())
             .is_some_and(|(id, f)| f.completed >= id)
@@ -462,9 +466,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .in_flight
                 .iter()
                 .any(|flight| flight.evidence.probe.is_some())
-            && self.outputs.state(&p.rid).is_none()
-            && self.scheduler.request_token_size(&p.rid) < 0;
-        Some((retired, p.failed || !p.complete(role)))
+            && self.outputs.state(&row.rid).is_none()
+            && self.scheduler.request_token_size(&row.rid) < 0;
+        Some((retired, p.failed || !complete))
     }
 
     pub(super) fn finish_health_round(
@@ -474,15 +478,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         sizes: Option<&SchedulerSizes>,
         events: &[ForwardEvent],
     ) {
-        let Some(h) = self.health.as_mut() else {
-            return;
-        };
-        let committed = h.business.take();
-        self.update_health_lifecycle(resident && !stop);
-        if let Some(h) = &self.health {
-            if h.shared.snapshot().lifecycle != HealthLifecycle::Serving {
-                return;
-            }
+        let committed = self.health.as_mut().and_then(|h| h.business.take());
+        if self.update_health_lifecycle(resident && !stop) {
+            let h = self.health.as_ref().expect("serving health");
             let now = Instant::now();
             if let Some((epoch, at)) = committed {
                 h.shared.record_business_success(epoch, at);
@@ -505,17 +503,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.commit_down_to(0, events, outputs, released)?;
         events.push(pd_event(ForwardEventKind::Abort, &rid, -1));
         self.record_scheduler_metrics(None, &[], 0);
-        let dp = self.dp_round(None, false, stop, false, LivenessVote::Blocked)?;
+        let dp = self.dp_round(None, false, stop, false, LivenessVote::Blocked, false)?;
         let forwarded = dp.as_ref().is_some_and(|dp| dp.idle_forward);
-        if let Some(dp) = dp.filter(|dp| dp.idle_forward) {
+        if let Some(dp) = dp.as_ref().filter(|dp| dp.idle_forward) {
             if self.copies_confirmed_at.is_none() {
                 let data_plane = &mut self.data_plane;
-                ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.idle_forward(&dp))?;
+                ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.idle_forward(dp))?;
             } else {
-                self.data_plane.idle_forward(&dp)?;
+                self.data_plane.idle_forward(dp)?;
             }
         }
-        self.note_forward(forwarded)?;
+        self.note_forward(forwarded, dp.is_some_and(|d| d.probe_only))?;
 
         Ok((true, 0))
     }
@@ -549,8 +547,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             data_plane.complete_idle_forward()?
         };
         let h = self.health.as_mut().expect("local liveness intent");
-        let origin = h.active.as_ref().expect("local liveness probe").origin();
-        h.record_row(origin, true, false, true, completed_at);
+        h.record_step(true, completed_at);
         Ok(())
     }
 
@@ -561,14 +558,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let evidence = ForwardEvidence::capture(
             &batch.request_ids,
             self.startup_origin,
-            h.active.as_ref(),
+            h.row(),
             h.shared.epoch(),
             self.outputs.last_admission_id(),
         );
         if evidence.probe.is_some() {
             if let Some(p) = &mut h.active {
-                if !p.started {
-                    p.started = true;
+                if p.phase == Phase::Pending {
+                    p.phase = Phase::Dispatched;
                     h.trace("dispatched");
                 }
             }
@@ -604,15 +601,26 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let committed =
             self.outputs
                 .commit_at(batch, logprobs, result, evidence.admitted_through)?;
-        if let (Some(i), Some(p)) = (evidence.probe, h.active.as_ref()) {
+        if let (Some(i), Some(p)) = (evidence.probe, h.row()) {
             let valid = committed.probe_success == Some(p.admission)
                 && (self.outputs.role() != crate::output::Role::Prefill
                     || usize::try_from(batch.input_lengths[i])
-                        .is_ok_and(|rows| rows >= self.config.limits.probe_prefill_tokens));
-            h.record_row(p.origin(), valid, failed, i >= batch.num_extends, at);
+                        .is_ok_and(|rows| rows >= h.query_shard_size));
+            if failed {
+                h.fail();
+            } else if valid {
+                h.record_step(i >= batch.num_extends, at);
+            }
         }
         if committed.business_success {
             h.business = Some((evidence.epoch, at));
+        } else if committed.business_nan && self.outputs.role() == crate::output::Role::Decode {
+            // A drain can commit several batches. Apply the preceding success
+            // first so it cannot erase later failures from this same drain.
+            if let Some((epoch, previous)) = h.business.take() {
+                h.shared.record_business_success(epoch, previous);
+            }
+            h.shared.record_decode_nan(evidence.epoch, at);
         }
         Ok(committed)
     }
@@ -623,9 +631,11 @@ mod tests {
     use super::*;
     #[test]
     fn probe_rows_keep_batch_indices_without_counting_warmup_as_business() {
-        let p = Probe {
+        let p = ComputeProbe {
+            rid: "probe".into(),
             admission: 5,
-            ..Probe::new(7, 3)
+            refused_client_add: false,
+            retirement: None,
         };
         let ids = ["warmup".into(), p.rid.clone(), "client".into()];
         let startup = ForwardEvidence::capture(&ids[..1], true, None, 3, 4);

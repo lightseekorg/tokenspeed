@@ -365,6 +365,8 @@ pub struct Committed {
     /// One successful business row is sufficient for this DP. A probe
     /// has its own admission and never contributes to that bit.
     pub(crate) business_success: bool,
+    /// A live business row reported numerical failure, independent of client aborts.
+    pub(crate) business_nan: bool,
     pub(crate) probe_success: Option<u64>,
     /// Feedback for the scheduler, in order.
     pub events: Vec<ForwardEvent>,
@@ -1944,12 +1946,12 @@ impl OutputProcessor {
                 ));
                 continue;
             };
-            let valid_row = state.admission <= admitted_through
+            let live = state.admission <= admitted_through
                 && batch.input_lengths[i] > 0
-                && !nan_flag
-                && !state.numerical_error_detected
                 && !state.to_abort
                 && !state.finished();
+            let valid_row = live && !nan_flag && !state.numerical_error_detected;
+            committed.business_nan |= nan_flag && live && state.origin.is_business();
             if i < batch.num_extends {
                 tracing::debug!(
                     rid,
@@ -5294,6 +5296,7 @@ mod tests {
             samples.nan_flags = Some(vec![0, 1]);
             let committed = p.commit_at(&first, None, &samples, through).unwrap();
             assert_eq!(committed.business_success, matches_good_admission);
+            assert!(committed.business_nan);
 
             let last = batch(
                 &[
@@ -5309,6 +5312,21 @@ mod tests {
                 .unwrap();
             assert_eq!(committed.business_success, matches_good_admission);
         }
+    }
+
+    #[test]
+    fn a_cancelled_or_reused_row_cannot_supply_a_numerical_failure() {
+        let mut p = processor(None);
+        register(&mut p, "cancelled", 4, 4, &[]);
+        p.mark_abort("cancelled", false);
+        let cutoff = p.last_admission_id();
+        register(&mut p, "replacement", 4, 4, &[]);
+        let batch = batch(&[("cancelled", 4, 0, 4), ("replacement", 4, 0, 4)], 2);
+        let mut samples = result(&[1, 2], &[1, 1]);
+        samples.nan_flags = Some(vec![1, 1]);
+        let committed = p.commit_at(&batch, None, &samples, cutoff).unwrap();
+        assert!(!committed.business_nan);
+        assert!(!committed.business_success);
     }
 
     #[test]

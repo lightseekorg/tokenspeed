@@ -119,13 +119,6 @@ mod ffi {
         max_cached_prefix_tokens: i32,
     }
 
-    /// Preparation for an internal request that executes on a P worker.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum LocalProbePlan {
-        /// Run the ordinary prefill path and retire locally.
-        Prefill,
-    }
-
     /// The kind of a [`ForwardEvent`].
     #[derive(Debug)]
     enum ForwardEventKind {
@@ -637,6 +630,11 @@ mod ffi {
         cache_epoch: u64,
     }
 
+    struct RequestLoad {
+        waiting: bool,
+        pending_prefill_tokens: i64,
+    }
+
     /// Request and page counts.
     #[derive(Debug, Clone, PartialEq)]
     struct SchedulerSizes {
@@ -1052,10 +1050,9 @@ mod ffi {
         ) -> Result<()>;
 
         fn submit_requests(scheduler: Pin<&mut Scheduler>, specs: &[RequestSpec]) -> Result<()>;
-        fn submit_local_probe(
+        fn submit_local_prefill_probe(
             scheduler: Pin<&mut Scheduler>,
             spec: &RequestSpec,
-            plan: LocalProbePlan,
         ) -> Result<()>;
         fn next_execution_plan(
             scheduler: Pin<&mut Scheduler>,
@@ -1145,6 +1142,7 @@ mod ffi {
             input_ids: &[i32],
             max_prefix_tokens: i32,
         ) -> Result<SharedPrefixPublication>;
+        fn request_load(scheduler: &Scheduler, request_id: &str) -> RequestLoad;
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
         fn business_waiting_size(scheduler: &Scheduler) -> usize;
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
@@ -1271,11 +1269,11 @@ pub use ffi::{
     BlockTableView, CacheEvent, CacheEventKind, CacheGroupPages, CacheObservation,
     CacheObservationKind, CacheOpKind, CacheOpView, CacheReleaseView, DiskDoneView, DiskOpKind,
     DiskOpView, DiskStatsView, ForwardBatchView, ForwardEvent, ForwardEventKind, GdsStatsView,
-    KvEventView, LocalProbePlan, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView,
-    PeerFetchView, PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier,
-    PinSampleView, PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView,
-    SchedulerSizes, SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind,
-    SharedL2OpView, SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
+    KvEventView, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView, PeerFetchView,
+    PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PinSampleView,
+    PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView, SchedulerSizes,
+    SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView,
+    SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
     StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageOpView,
     StorageStatsView, StorageTickView, TransferBatchView,
 };
@@ -1452,12 +1450,8 @@ impl Scheduler {
 
     /// Submit a local probe on the P worker through its dedicated preparation entry.
     /// Ordinary request specs cannot select this origin.
-    pub fn submit_local_probe(
-        &mut self,
-        spec: &RequestSpec,
-        plan: LocalProbePlan,
-    ) -> Result<(), cxx::Exception> {
-        ffi::submit_local_probe(self.pinned(), spec, plan)
+    pub fn submit_local_prefill_probe(&mut self, spec: &RequestSpec) -> Result<(), cxx::Exception> {
+        ffi::submit_local_prefill_probe(self.pinned(), spec)
     }
 
     /// Plan the next round. `allow_prefill` gates the fused role's prefill
@@ -1700,6 +1694,12 @@ impl Scheduler {
     pub fn sizes(&self) -> SchedulerSizes {
         let _span = profile::span("Scheduler::sizes");
         ffi::sizes(self.get())
+    }
+
+    /// Waiting and pending tokens included in the scheduler counts for this ID.
+    pub fn request_load(&self, request_id: &str) -> (bool, i64) {
+        let load = ffi::request_load(self.get(), request_id);
+        (load.waiting, load.pending_prefill_tokens)
     }
 
     /// Waiting scheduler requests, excluding locally submitted P probes.

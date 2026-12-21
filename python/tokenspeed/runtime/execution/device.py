@@ -191,7 +191,6 @@ from tokenspeed.runtime.distributed.nccl_suspend import (
 from tokenspeed.runtime.engine.scheduler_utils import is_device_cache_op
 from tokenspeed.runtime.epd.recv_pool import recv_pool_bytes
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
     ModelExecutionResult,
@@ -346,9 +345,6 @@ class DeviceSpecs:
             rows (the PD decode role, whose prefill node returns them) or its
             LM head scores every prompt row on this rank (no row narrowing,
             no pipeline split). The ingress refuses such requests otherwise.
-        probe_prefill_tokens: Computed rows one local prefill probe needs in
-            a single forward to give every model query-shard rank work.
-            Cached history does not contribute to this minimum.
         cache_state_group_ids: Group ids of the state cache groups,
             for the per-group page-usage debug line. Empty for pools with no
             recurrent/conv state.
@@ -385,7 +381,6 @@ class DeviceSpecs:
     requires_forward_coordination: bool
     supports_pd_layerwise_finalization: bool
     supports_prompt_logprobs: bool
-    probe_prefill_tokens: int
     cache_state_group_ids: tuple[str, ...]
     num_host_pages: int
     num_snapshot_pages: int
@@ -523,6 +518,7 @@ class DeviceHandle:
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
+        self._expert_recording = True
         self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's retraction commits.
@@ -1466,6 +1462,28 @@ class DeviceHandle:
             with allow_host_sync("expert load snapshot"):
                 return placement.snapshot_load()
 
+    @contextlib.contextmanager
+    def exclude_probe_routes(self):
+        """Mask synthetic routes on the launch stream without resetting the window."""
+        executor = self._executor
+        gates = [
+            p.load_rows.recording_enabled
+            for p in _warmup_expert_placements(executor)
+            if p.load_rows.recording_enabled is not None
+        ]
+        if not self._expert_recording or not gates:
+            yield
+            return
+        try:
+            with executor.device_module.stream(executor.execution_stream):
+                for gate in gates:
+                    gate.fill_(False)
+            yield
+        finally:
+            with executor.device_module.stream(executor.execution_stream):
+                for gate in gates:
+                    gate.fill_(True)
+
     def set_expert_recording(self, enabled: bool) -> None:
         """Toggle expert-load recording at the edges of a short window."""
         self.settle()
@@ -1477,6 +1495,7 @@ class DeviceHandle:
                     if enabled:
                         placement.reset_load()
                     placement.load_rows.recording_enabled.fill_(enabled)
+        self._expert_recording = enabled
 
     def apply_expert_placement(
         self,
@@ -2971,9 +2990,6 @@ def build_device_side(
         supports_prompt_logprobs=(
             server_args.disaggregation_mode == "decode"
             or executor.supports_prompt_logprobs
-        ),
-        probe_prefill_tokens=QueryShardPlan.minimum_tokens_for_all_ranks(
-            executor.config.query_shard_size
         ),
         cache_state_group_ids=tuple(
             str(spec.group_id)

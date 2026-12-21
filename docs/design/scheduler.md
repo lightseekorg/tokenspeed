@@ -77,7 +77,7 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
 
 ## Local forward probes on PD workers
 
-Only the P role admits a PD health probe through SubmitLocalProbe. The
+Only the P role admits a PD health probe through SubmitLocalPrefillProbe. The
 internal prefill plan uses ordinary chunk scheduling and request ownership.
 No bootstrap or remote decode destination is required. Its final chunk
 waits in PrefillAwaitingResult until the local output processor returns
@@ -88,13 +88,29 @@ The scheduler's business waiting and running counts filter local prefill
 probes by their actual request state. The P event loop uses the business
 waiting count when deciding whether a local forward is due. Completed
 business prompts holding rows for transfer and a queued prefill probe alone
-therefore leave the business progress timer idle. Public load counters
-continue to describe all waiting and running requests.
+therefore leave the business progress timer idle. Frontend load excludes the
+private row and its tokens. Physical KV, slot and device metrics include
+actual resource use. The existing DP exchange identifies probe-only rounds
+so all ranks exclude them from EPLB windows and route samples together.
+A round with business on any rank advances the window on every rank.
 
 Plain uses ordinary request submission for its compute probe. D checks
 liveness with a zero-request idle forward coordinated by the event loop.
 It can run even when remote prefills occupy every request row. Its intent
 requires no scheduler admission, decode permit or KV allocation.
+
+An idle D check cannot validate logits. Three successive business batches
+reporting numerical errors without a valid business row latch a fault on
+that DP. A valid row resets the streak, including in a mixed batch. Only a
+newer successful business forward clears the fault. Ordinary cancellations,
+idle checks, and queue drain provide no evidence of numerical recovery.
+
+The native transport alternates business and health replies under backlog.
+Per engine, 256 health slots cover outstanding checks and queued replies.
+Only the first 128 slots can start or join a waiting probe. Checks needing
+another waiter fail closed under overload. Fresh progress can still answer
+immediately. A full reply queue applies socket backpressure so callers
+retain their reply IDs.
 
 <a id="1-admission-is-per-chunk"></a>
 ## 1. Admission is per chunk

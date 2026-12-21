@@ -316,29 +316,6 @@ struct Shared {
     compiled_keys: HashSet<GrammarKey>,
 }
 
-/// The compiler used by asynchronous grammar workers.
-pub trait GrammarCompiler: Send + Sync {
-    /// Compile a request's grammar outside the scheduling loop.
-    fn compile(&self, key: &GrammarKey) -> Result<CompiledGrammar, String>;
-}
-
-struct NativeGrammarCompiler {
-    compiler: Compiler,
-    any_whitespace: bool,
-    json_framing: Option<JsonFraming>,
-}
-
-impl GrammarCompiler for NativeGrammarCompiler {
-    fn compile(&self, key: &GrammarKey) -> Result<CompiledGrammar, String> {
-        compile(
-            &self.compiler,
-            key,
-            self.any_whitespace,
-            self.json_framing.as_ref(),
-        )
-    }
-}
-
 /// The compiled-grammar cache and its compile workers
 /// (`XGrammarGrammarBackend`).
 pub struct Grammars {
@@ -449,19 +426,20 @@ impl Grammars {
     /// The cache, with its workers started.
     pub fn new(config: GrammarConfig) -> Result<Self, String> {
         let info = TokenizerInfo::from_json(&config.tokenizer_info).map_err(|e| e.to_string())?;
-        let compiler = Arc::new(NativeGrammarCompiler {
-            compiler: Compiler::new(&info, COMPILE_THREADS).map_err(|e| e.to_string())?,
-            any_whitespace: config.any_whitespace,
-            json_framing: config.json_framing.clone(),
-        });
-        Self::with_compiler(config, compiler)
+        let compiler = Compiler::new(&info, COMPILE_THREADS).map_err(|e| e.to_string())?;
+        let any_whitespace = config.any_whitespace;
+        let framing = config.json_framing.clone();
+        Self::with_compiler(config, move |key| {
+            compile(&compiler, key, any_whitespace, framing.as_ref())
+        })
     }
 
-    /// The cache and its workers, using the supplied compiler.
+    /// Start the cache workers with a shared, statically dispatched compiler.
     pub fn with_compiler(
         config: GrammarConfig,
-        compiler: Arc<dyn GrammarCompiler>,
+        compile: impl Fn(&GrammarKey) -> Result<CompiledGrammar, String> + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        let compiler = Arc::new(compile);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (jobs, queue) = mpsc::channel::<GrammarKey>();
         let queue = Arc::new(Mutex::new(queue));
@@ -481,7 +459,7 @@ impl Grammars {
                     {
                         *started_at = Some(Instant::now());
                     }
-                    let compiled = compiler.compile(&key);
+                    let compiled = compiler(&key);
                     let mut state = shared.lock().expect("grammar cache lock");
                     // A timeout may have replaced the entry meanwhile; a
                     // finished compile still wins, as `record_timeout`

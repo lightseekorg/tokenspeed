@@ -98,6 +98,7 @@ pub(crate) fn synchronize_forward_result(results: &Bound<'_, PyAny>) -> PyResult
 
 /// One round's plan and what its forward needs besides.
 struct Execution {
+    probe_only: bool,
     queued_at: Option<Instant>,
     plan: ExecutionPlan,
     forward: Option<ForwardId>,
@@ -644,6 +645,7 @@ impl DataPlane for PythonDataPlane {
         });
         let idle_forward = dispatch.dp.is_some_and(|dp| dp.idle_forward);
         self.queue(Op::Execute(Box::new(Execution {
+            probe_only: dispatch.probe_only,
             queued_at: tracing::enabled!(tracing::Level::DEBUG).then(Instant::now),
             plan,
             forward,
@@ -1154,6 +1156,7 @@ fn run(
         }
         Op::Execute(execution) => {
             let Execution {
+                probe_only,
                 queued_at,
                 plan,
                 forward,
@@ -1217,7 +1220,21 @@ fn run(
                 )
             });
             let history = history.map(|seeds| (seeds.slots, seeds.prefix_lengths, seeds.tokens));
-            let launched = if let Some(retirement_id) = retirement_id {
+            let launched = if probe_only {
+                plane.call_method1(
+                    "execute",
+                    (
+                        plan,
+                        dp,
+                        ngram,
+                        grammar_advance,
+                        logprobs,
+                        history,
+                        retirement_id,
+                        true,
+                    ),
+                )
+            } else if let Some(retirement_id) = retirement_id {
                 plane.call_method1(
                     "execute",
                     (
@@ -1289,19 +1306,20 @@ fn run(
             answer(reply, completed)?;
         }
         Op::IdleForward { dp, reply } => {
-            let ran = plane
-                .call_method1(
-                    "idle_forward",
-                    ((
-                        dp.num_tokens,
-                        dp.batch_sizes,
-                        dp.num_extends,
-                        dp.prompt_logprob_ranks,
-                        dp.liveness_probe,
-                    ),),
-                )
-                .map(drop)
-                .map_err(python);
+            let metadata = (
+                dp.num_tokens,
+                dp.batch_sizes,
+                dp.num_extends,
+                dp.prompt_logprob_ranks,
+                dp.liveness_probe,
+            );
+            let ran = if dp.probe_only {
+                plane.call_method1("idle_forward", (metadata, true))
+            } else {
+                plane.call_method1("idle_forward", (metadata,))
+            }
+            .map(drop)
+            .map_err(python);
             answer(reply, ran)?;
         }
         Op::CheckWeightUpdate { payload, reply } => {

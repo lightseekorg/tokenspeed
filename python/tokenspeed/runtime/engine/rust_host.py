@@ -688,8 +688,7 @@ class HostConfig:
             when the backend normalizes every positive finite top_k.
         max_model_len: The longest request, prompt and output.
         max_req_input_len: The longest prompt.
-        probe_prefill_tokens: Computed rows a local prefill probe must run in
-            one forward to cover every model query-shard rank.
+        query_shard_size: Number of ranks sharing a prefill query.
         logprob_servability: Which logprobs the engine returns; its
             ingress refuses the others.
         stream_interval: The server's streaming interval.
@@ -801,7 +800,7 @@ class HostConfig:
     top_k_exclusive_max: int | None
     max_model_len: int
     max_req_input_len: int
-    probe_prefill_tokens: int
+    query_shard_size: int
     logprob_servability: LogprobServability
     stream_interval: int
     spec_num_tokens: int | None
@@ -1093,6 +1092,7 @@ class HostDataPlane:
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
         history: tuple[list[int], list[int], list[list[int]]] | None,
         retirement_id: int | None = None,
+        probe_only: bool = False,
     ) -> _Dispatched | None:
         """Run one round's plan; the forward to complete later, if one ran.
 
@@ -1115,6 +1115,7 @@ class HostDataPlane:
                 slots, prefix lengths and tokens); None when no row needs
                 one.
             retirement_id: The host's fence for snapshots and scheduler aborts.
+            probe_only: Exclude an all-probe round from expert load samples.
         """
         dp_metadata = None
         idle_forward = False
@@ -1229,7 +1230,9 @@ class HostDataPlane:
                 request.replay_slot = slot
         # The engine's own startup requests let the kernels they reach
         # prepare their compile variants, as model-only warmup does.
-        with kernel_warmup(enabled=self._starting):
+        with kernel_warmup(enabled=self._starting), (
+            self._device.exclude_probe_routes() if probe_only else nullcontext()
+        ):
             results = self._device.execute(
                 plan,
                 planned,
@@ -1376,22 +1379,25 @@ class HostDataPlane:
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
     def idle_forward(
-        self, dp: tuple[list[int], list[int], list[int], list[int], bool]
+        self,
+        dp: tuple[list[int], list[int], list[int], list[int], bool],
+        probe_only: bool = False,
     ) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
         prefill rows, plus the ranks scoring prompts."""
         num_tokens, batch_sizes, num_extends, prompt_ranks, liveness_probe = dp
-        self._device.run_idle_forward(
-            DpForwardMetadata.from_ranks(
-                global_num_tokens=num_tokens,
-                global_batch_size=batch_sizes,
-                global_num_extends=num_extends,
-                prompt_logprob_ranks=frozenset(prompt_ranks),
-                need_idle_forward=True,
-                liveness_probe=liveness_probe,
-                liveness_groups=self._liveness_groups if liveness_probe else (),
+        with self._device.exclude_probe_routes() if probe_only else nullcontext():
+            self._device.run_idle_forward(
+                DpForwardMetadata.from_ranks(
+                    global_num_tokens=num_tokens,
+                    global_batch_size=batch_sizes,
+                    global_num_extends=num_extends,
+                    prompt_logprob_ranks=frozenset(prompt_ranks),
+                    need_idle_forward=True,
+                    liveness_probe=liveness_probe,
+                    liveness_groups=self._liveness_groups if liveness_probe else (),
+                )
             )
-        )
 
     def check_weight_update(self, payload: bytes) -> tuple[bool, str]:
         """Check a weight load's local prerequisites (a msgpack control
@@ -2071,7 +2077,7 @@ class HostBootstrap:
                 ).top_k_exclusive_max,
                 max_model_len=max_model_len,
                 max_req_input_len=max_req_input_len,
-                probe_prefill_tokens=specs.probe_prefill_tokens,
+                query_shard_size=mapping.attn.qcp_size,
                 logprob_servability=LogprobServability.of(
                     server_args,
                     supports_prompt_logprobs=specs.supports_prompt_logprobs,

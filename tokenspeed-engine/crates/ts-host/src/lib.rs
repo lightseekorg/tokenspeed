@@ -424,6 +424,7 @@ struct HostConfig {
     engine_index: u16,
     ready_response: Vec<u8>,
     in_flight_depth: usize,
+    query_shard_size: usize,
     limits: IngressLimits,
     stream_interval: i64,
     spec_num_tokens: Option<usize>,
@@ -695,9 +696,9 @@ impl HostConfig {
                 .as_bytes()
                 .to_vec(),
             in_flight_depth: config.getattr("in_flight_depth")?.extract()?,
+            query_shard_size: config.getattr("query_shard_size")?.extract()?,
             limits: IngressLimits {
                 vocab_size: config.getattr("vocab_size")?.extract()?,
-                probe_prefill_tokens: config.getattr("probe_prefill_tokens")?.extract()?,
                 eos_token_ids: config.getattr("eos_token_ids")?.extract()?,
                 top_k_exclusive_max: config.getattr("top_k_exclusive_max")?.extract()?,
                 max_model_len: config.getattr("max_model_len")?.extract()?,
@@ -1313,7 +1314,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             peer,
         },
     );
-    event_loop.attach_health(health.clone());
+    event_loop.attach_health(health.clone(), config.query_shard_size);
     let _panic_notice = PanicNotice(launcher);
     // The engine registers only once its own requests ran: no client
     // request can reach it before then.

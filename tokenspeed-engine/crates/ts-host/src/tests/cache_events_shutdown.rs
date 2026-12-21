@@ -128,7 +128,7 @@ class CpuConfig:
     top_k_exclusive_max: int = 128
     max_model_len: int = 256
     max_req_input_len: int = 128
-    probe_prefill_tokens: int = 1
+    query_shard_size: int = 1
     multimodal: bool = False
     stream_interval: int = 1
     spec_num_tokens: object = None

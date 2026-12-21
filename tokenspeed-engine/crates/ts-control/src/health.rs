@@ -97,11 +97,17 @@ impl Check {
     }
 }
 
+pub(crate) enum ForwardCheck {
+    Ready(bool),
+    Pending(ProbeIntent, watch::Receiver<Option<bool>>),
+}
+
 struct State {
     snapshot: HealthSnapshot,
     mode: ProbeMode,
     fault_at: Option<Instant>,
     recovery_success: Option<Instant>,
+    decode_nan_batches: u8,
     idle_timeout_at: Option<Instant>,
     next_id: u64,
     check: Option<Check>,
@@ -142,6 +148,7 @@ impl State {
             self.fault_at = None;
         }
         self.recovery_success = None;
+        self.decode_nan_batches = 0;
         let s = &mut self.snapshot;
         s.epoch = s.epoch.checked_add(1).expect("health epoch overflow");
         s.lifecycle = lifecycle;
@@ -177,6 +184,7 @@ impl Health {
                 mode: ProbeMode::Compute,
                 fault_at: None,
                 recovery_success: None,
+                decode_nan_batches: 0,
                 idle_timeout_at: None,
                 next_id: 0,
                 check: None,
@@ -217,6 +225,20 @@ impl Health {
         s.snapshot.epoch
     }
 
+    /// Round observations cannot start the engine or revive a fatal rank.
+    pub(crate) fn set_available(&self, available: bool) -> bool {
+        let mut s = self.state();
+        match (s.snapshot.lifecycle, available) {
+            (HealthLifecycle::Serving, false) => self.suspend(&mut s),
+            (HealthLifecycle::Maintenance, true) => {
+                s.transition(HealthLifecycle::Serving);
+                s.snapshot.last_loop_progress = Instant::now();
+            }
+            _ => {}
+        }
+        s.snapshot.lifecycle == HealthLifecycle::Serving
+    }
+
     /// Settle the preceding interval before losing its clocks.
     pub fn begin_maintenance(&self) {
         let mut s = self.state();
@@ -224,9 +246,13 @@ impl Health {
             s.snapshot.lifecycle,
             HealthLifecycle::Serving | HealthLifecycle::Starting
         ) {
-            self.observe(&mut s, Instant::now(), true);
-            s.transition(HealthLifecycle::Maintenance);
+            self.suspend(&mut s);
         }
+    }
+
+    fn suspend(&self, s: &mut State) {
+        self.observe(s, Instant::now(), true);
+        s.transition(HealthLifecycle::Maintenance);
     }
 
     /// Fatal failures cannot be recovered by old completions.
@@ -311,6 +337,22 @@ impl Health {
         }
     }
 
+    /// D idle synchronization cannot validate logits. Three failed business
+    /// batches without a valid row in between require real decode recovery.
+    pub(crate) fn record_decode_nan(&self, epoch: HealthEpoch, at: Instant) {
+        let mut s = self.state();
+        if s.mode != ProbeMode::Liveness
+            || s.snapshot.lifecycle != HealthLifecycle::Serving
+            || s.snapshot.epoch != epoch
+        {
+            return;
+        }
+        s.decode_nan_batches = s.decode_nan_batches.saturating_add(1);
+        if s.decode_nan_batches >= 3 {
+            s.fault(at);
+        }
+    }
+
     /// Device time decides whether the work progressed. Publication time
     /// decides whether a waiting caller can still receive success.
     pub fn record_business_success(&self, epoch: HealthEpoch, at: Instant) {
@@ -322,6 +364,7 @@ impl Health {
         self.observe(&mut s, at, true);
         s.snapshot.last_business_success = s.snapshot.last_business_success.max(Some(at));
         s.recovery_success = s.recovery_success.max(Some(at));
+        s.decode_nan_batches = 0;
         if let Some(t) = &mut s.snapshot.no_progress_since {
             *t = at.max(*t);
         }
@@ -369,35 +412,50 @@ impl Health {
     /// Every waiter gets the same fixed deadline. The scheduler owns the
     /// operation, so cancellation of any caller leaves the probe intact.
     pub async fn check_forward(&self) -> bool {
-        let (intent, mut rx) = {
-            let mut s = self.state();
-            let now = Instant::now();
-            if !self.observe(&mut s, now, false) || !s.can_probe() {
-                return false;
-            }
-            if let Some(c) = s.check.as_ref().filter(|c| c.pending()) {
-                (c.intent, c.result.subscribe())
-            } else if self.has_progress(&s, now) && s.usable() {
-                return true;
-            } else if s.snapshot.no_progress_since.is_some() || s.check.is_some() {
-                return false;
+        self.finish_check(self.start_check(true)).await
+    }
+
+    /// Decide synchronously so fresh business never queues behind idle waiters.
+    pub(crate) fn start_check(&self, may_wait: bool) -> ForwardCheck {
+        let mut s = self.state();
+        let now = Instant::now();
+        if !self.observe(&mut s, now, false) || !s.can_probe() {
+            return ForwardCheck::Ready(false);
+        }
+        if let Some(c) = s.check.as_ref().filter(|c| c.pending()) {
+            return if may_wait {
+                ForwardCheck::Pending(c.intent, c.result.subscribe())
             } else {
-                let intent = ProbeIntent {
-                    id: s.next_id,
-                    epoch: s.snapshot.epoch,
-                    deadline: now + self.timeout,
-                };
-                s.next_id = s.next_id.checked_add(1).expect("health probe id overflow");
-                let (result, rx) = watch::channel(None);
-                s.check = Some(Check {
-                    intent,
-                    result,
-                    claimed: false,
-                    failed: false,
-                    compute_finished: None,
-                });
-                (intent, rx)
-            }
+                ForwardCheck::Ready(false)
+            };
+        }
+        if self.has_progress(&s, now) && s.usable() {
+            return ForwardCheck::Ready(true);
+        }
+        if !may_wait || s.snapshot.no_progress_since.is_some() || s.check.is_some() {
+            return ForwardCheck::Ready(false);
+        }
+        let intent = ProbeIntent {
+            id: s.next_id,
+            epoch: s.snapshot.epoch,
+            deadline: now + self.timeout,
+        };
+        s.next_id = s.next_id.checked_add(1).expect("health probe id overflow");
+        let (result, rx) = watch::channel(None);
+        s.check = Some(Check {
+            intent,
+            result,
+            claimed: false,
+            failed: false,
+            compute_finished: None,
+        });
+        ForwardCheck::Pending(intent, rx)
+    }
+
+    pub(crate) async fn finish_check(&self, check: ForwardCheck) -> bool {
+        let (intent, mut rx) = match check {
+            ForwardCheck::Ready(value) => return value,
+            ForwardCheck::Pending(intent, rx) => (intent, rx),
         };
         // All publishers also settle the deadline, even if every waiter goes away.
         if tokio::time::timeout_at(intent.deadline.into(), rx.changed())
@@ -527,6 +585,29 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(10);
 
     #[test]
+    fn availability_only_changes_serving_and_maintenance_edges() {
+        let now = Instant::now();
+        let health = Health::new(Duration::from_secs(10), now);
+        assert!(!health.set_available(true));
+        assert!(!health.set_available(false));
+        assert_eq!(health.snapshot().lifecycle, HealthLifecycle::Starting);
+        let epoch = health.mark_serving(now);
+        health.record_business_success(epoch, now);
+        assert!(health.set_available(true));
+        assert_eq!(health.snapshot().last_business_success, Some(now));
+        assert!(!health.set_available(false));
+        assert!(!health.set_available(false));
+        assert_eq!(health.epoch(), epoch + 1);
+        assert!(health.set_available(true));
+        assert_eq!(health.epoch(), epoch + 2);
+        assert_eq!(health.snapshot().last_business_success, None);
+        health.mark_fatal();
+        assert!(!health.set_available(true));
+        assert!(!health.set_available(false));
+        assert_eq!(health.snapshot().lifecycle, HealthLifecycle::Fatal);
+    }
+
+    #[test]
     #[should_panic(expected = "health timeout must be positive")]
     fn rejects_a_zero_timeout() {
         Health::new(Duration::ZERO, Instant::now());
@@ -542,6 +623,27 @@ mod tests {
         assert_eq!(short_timeout.idle_wait(max_wait), Duration::from_millis(1));
         assert_eq!(long_timeout.idle_wait(max_wait), max_wait);
         assert_eq!(short_timeout.idle_wait(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_numerical_fault_ignores_stale_epochs_and_delayed_recovery() {
+        let now = Instant::now();
+        let health = Health::new(Duration::from_secs(10), now);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let old = health.mark_serving(now);
+        health.begin_maintenance();
+        let epoch = health.mark_serving(now);
+        health.observe_work(now, true);
+        health.record_decode_nan(old, now);
+        health.record_decode_nan(epoch, now);
+        health.record_decode_nan(epoch, now);
+        assert!(health.check(now));
+        let failure = Instant::now();
+        health.record_decode_nan(epoch, failure);
+        health.record_business_success(epoch, now);
+        assert!(!health.check(failure));
+        health.record_business_success(epoch, failure + Duration::from_nanos(1));
+        assert!(health.check(failure + Duration::from_nanos(1)));
     }
 
     #[test]

@@ -39,7 +39,7 @@ protected:
 };
 
 TEST_F(LocalPrefillProbeTest, ComputesAndRetiresWithoutPeerDestination) {
-    scheduler_->SubmitLocalProbe(MakeRequestSpec("probe", 3), LocalProbePlan::kPrefill);
+    scheduler_->SubmitLocalPrefillProbe(MakeRequestSpec("probe", 3));
     EXPECT_EQ(scheduler_->BootstrappingSize(), 0u);
     auto first = PlanOnce();
     ASSERT_NE(FindForwardBatch(first), nullptr);
@@ -59,7 +59,7 @@ TEST_F(LocalPrefillProbeTest, ComputesAndRetiresWithoutPeerDestination) {
 }
 
 TEST_F(LocalPrefillProbeTest, CancellationDrainsForwardWithoutTransferAcknowledgement) {
-    scheduler_->SubmitLocalProbe(MakeRequestSpec("probe", 2), LocalProbePlan::kPrefill);
+    scheduler_->SubmitLocalPrefillProbe(MakeRequestSpec("probe", 2));
     ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
     SendAbortEvent("probe");
     EXPECT_EQ(scheduler_->AllocatedRequestSlots(), 1);
@@ -74,7 +74,7 @@ TEST_F(LocalPrefillProbeTest, QueuedProbeDoesNotCountAsWaitingBusiness) {
     SendForwardDone("client", {42});
     ASSERT_EQ(scheduler_->AwaitingDestinationSize(), 1u);
 
-    scheduler_->SubmitLocalProbe(MakeRequestSpec("probe", 3), LocalProbePlan::kPrefill);
+    scheduler_->SubmitLocalPrefillProbe(MakeRequestSpec("probe", 3));
     EXPECT_EQ(scheduler_->WaitingSize(), 1u);
     EXPECT_EQ(scheduler_->BusinessWaitingSize(), 0u);
     EXPECT_EQ(scheduler_->RunningSize(), 1u);
@@ -85,7 +85,7 @@ TEST_F(LocalPrefillProbeTest, QueuedProbeDoesNotCountAsWaitingBusiness) {
 }
 
 TEST_F(LocalPrefillProbeTest, AbortingRunningProbePreservesWaitingBusiness) {
-    scheduler_->SubmitLocalProbe(MakeRequestSpec("probe", 3), LocalProbePlan::kPrefill);
+    scheduler_->SubmitLocalPrefillProbe(MakeRequestSpec("probe", 3));
     ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
     EXPECT_EQ(scheduler_->RunningSize(), 1u);
 
@@ -114,7 +114,7 @@ TEST_F(CachedLocalPrefillProbeTest, ZeroPrefixBoundComputesEveryChunkOfAWarmProm
     for (const std::string id : {"first", "warm"}) {
         auto spec = MakeRequestSpec(id, 3);
         spec.max_cached_prefix_tokens = 0;
-        scheduler_->SubmitLocalProbe(spec, LocalProbePlan::kPrefill);
+        scheduler_->SubmitLocalPrefillProbe(spec);
         const auto first = PlanOnce();
         const auto* batch = FindForwardBatch(first);
         ASSERT_NE(batch, nullptr);
@@ -131,7 +131,7 @@ TEST_F(CachedLocalPrefillProbeTest, ZeroPrefixBoundComputesEveryChunkOfAWarmProm
     }
     // The same prompt can hit without the per-request bound, proving the
     // previous probe took the full compute path even with a warm cache.
-    scheduler_->SubmitLocalProbe(MakeRequestSpec("cached", 3), LocalProbePlan::kPrefill);
+    scheduler_->SubmitLocalPrefillProbe(MakeRequestSpec("cached", 3));
     const auto hit = PlanOnce();
     ASSERT_NE(FindForwardBatch(hit), nullptr);
     EXPECT_EQ(FindForwardBatch(hit)->extend_prefix_lens, (std::vector<std::int32_t>{4}));
@@ -152,7 +152,7 @@ TEST_F(LocalPrefillProbeTest, DecodeWorkerRequiresBootstrapAndRejectsLocalPrefil
         decode.NextExecutionPlan(Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false});
     EXPECT_TRUE(FindForwardBatch(idle) == nullptr || FindForwardBatch(idle)->empty());
     EXPECT_FALSE(idle.remote_prefill.has_value());
-    EXPECT_THROW(decode.SubmitLocalProbe(MakeRequestSpec("probe", 1), LocalProbePlan::kPrefill), std::invalid_argument);
+    EXPECT_THROW(decode.SubmitLocalPrefillProbe(MakeRequestSpec("probe", 1)), std::invalid_argument);
     EXPECT_EQ(decode.AllocatedRequestSlots(), 0);
 }
 

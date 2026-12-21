@@ -27,7 +27,10 @@
 use bytes::Bytes;
 use ts_wire::EngineRequest;
 
-use crate::codec::{Reader, Writer};
+use crate::{
+    codec::{Reader, Writer},
+    forward_health::Command,
+};
 
 /// A relay that does not decode.
 #[derive(Debug, thiserror::Error)]
@@ -50,7 +53,7 @@ pub fn encode(stop: bool, messages: &[EngineRequest]) -> Vec<u8> {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct RoundInputs {
     pub stop: bool,
-    pub health: Option<crate::forward_health::Command>,
+    pub health: Option<Command>,
     pub messages: Vec<EngineRequest>,
     pub decisions: Vec<ts_pd::readiness::Decision>,
     /// Local to the frontend owner, including across a read-ahead commit.
@@ -135,7 +138,7 @@ fn encode_round(
     stop: bool,
     messages: &[EngineRequest],
     decisions: &[ts_pd::readiness::Decision],
-    health: Option<crate::forward_health::Command>,
+    health: Option<Command>,
 ) -> Vec<u8> {
     out.flag(stop);
     out.count(messages.len());
@@ -158,8 +161,25 @@ fn encode_round(
             Ok(s) | Err(s) => s.as_bytes(),
         });
     }
-    if health.is_some() {
-        out.bytes(&crate::forward_health::encode(health));
+    if let Some(command) = health {
+        // Private command, length-prefixed just like other relay fields.
+        match command {
+            Command::Cancel { id } => {
+                out.count(9);
+                out.u8(2);
+                out.u64(id);
+            }
+            Command::Start { id, epoch } | Command::Liveness { id, epoch } => {
+                out.count(17);
+                out.u8(if matches!(command, Command::Start { .. }) {
+                    1
+                } else {
+                    3
+                });
+                out.u64(id);
+                out.u64(epoch);
+            }
+        }
     }
     out.finish()
 }
@@ -204,7 +224,22 @@ pub(crate) fn decode_round(payload: &[u8]) -> Result<RoundInputs, RelayError> {
     let health = if reader.is_empty() {
         None
     } else {
-        crate::forward_health::decode(reader.bytes().ok_or(RelayError::Truncated)?)?
+        let mut command = Reader::new(reader.bytes().ok_or(RelayError::Truncated)?);
+        let tag = command.u8().ok_or(RelayError::Truncated)?;
+        let id = command.u64().ok_or(RelayError::Truncated)?;
+        let decoded = match tag {
+            1 => Command::Start {
+                id,
+                epoch: command.u64().ok_or(RelayError::Truncated)?,
+            },
+            2 => Command::Cancel { id },
+            3 => Command::Liveness {
+                id,
+                epoch: command.u64().ok_or(RelayError::Truncated)?,
+            },
+            _ => return Err(RelayError::Truncated),
+        };
+        Some(command.finish(decoded).ok_or(RelayError::Truncated)?)
     };
     reader.finish(()).ok_or(RelayError::Truncated)?;
     Ok(RoundInputs {
@@ -295,7 +330,6 @@ mod tests {
 
     #[test]
     fn probe_commands_survive_normal_and_read_ahead_relays() {
-        use crate::forward_health::Command;
         for command in [
             Command::Start { id: 3, epoch: 4 },
             Command::Liveness { id: 5, epoch: 6 },

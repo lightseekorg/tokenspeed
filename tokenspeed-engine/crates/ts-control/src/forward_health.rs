@@ -28,11 +28,9 @@ use std::{sync::Arc, time::Instant};
 use ts_wire::{SamplingParams, TokenizedGenerateReqInput};
 
 use crate::{
-    codec::{Reader, Writer},
     health::{Health, HealthEpoch, ProbeIntent, ProbeMode},
     ingress::{self, Admission, Admitted, IngressLimits},
     output::Role,
-    relay::RelayError,
     request::RequestOrigin,
 };
 
@@ -53,62 +51,31 @@ pub(crate) enum Command {
     },
 }
 
-pub(crate) fn encode(command: Option<Command>) -> Vec<u8> {
-    let mut out = Writer::new();
-    match command {
-        None => out.u8(0),
-        Some(Command::Start { id, epoch }) => {
-            out.u8(1);
-            out.u64(id);
-            out.u64(epoch);
-        }
-        Some(Command::Liveness { id, epoch }) => {
-            out.u8(3);
-            out.u64(id);
-            out.u64(epoch);
-        }
-        Some(Command::Cancel { id }) => {
-            out.u8(2);
-            out.u64(id);
-        }
-    }
-    out.finish()
+/// A check has one execution phase. Only compute probes have an admitted
+/// row, which remains reserved even after cancellation or a failed forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Pending,
+    Dispatched,
+    Prefilled,
+    Complete,
+    Cancelled,
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> Result<Option<Command>, RelayError> {
-    let mut reader = Reader::new(bytes);
-    let command = (|| match reader.u8()? {
-        0 => Some(None),
-        1 => Some(Some(Command::Start {
-            id: reader.u64()?,
-            epoch: reader.u64()?,
-        })),
-        2 => Some(Some(Command::Cancel { id: reader.u64()? })),
-        3 => Some(Some(Command::Liveness {
-            id: reader.u64()?,
-            epoch: reader.u64()?,
-        })),
-        _ => None,
-    })()
-    .ok_or(RelayError::Truncated)?;
-    reader.finish(command).ok_or(RelayError::Truncated)
+pub(crate) struct ComputeProbe {
+    pub rid: String,
+    pub admission: u64,
+    pub refused_client_add: bool,
+    pub retirement: Option<u64>,
 }
 
-/// One local operation, also used for decode's row-free idle round. A
-/// submitted request keeps its routing key until the last release fence.
-#[derive(Default)]
 pub(crate) struct Probe {
     pub id: u64,
     pub epoch: HealthEpoch,
-    pub rid: String,
-    pub admission: u64,
-    pub started: bool,
+    pub phase: Phase,
+    // A local submission failure still joins the next replica vote.
     pub failed: bool,
-    pub cancelled: bool,
-    pub refused_client_add: bool,
-    pub retirement: Option<u64>,
-    pub prefill: bool,
-    pub decode: bool,
+    pub row: Option<ComputeProbe>,
 }
 
 impl Probe {
@@ -116,21 +83,15 @@ impl Probe {
         Self {
             id,
             epoch,
-            rid: format!("__ts_local_health_{epoch}_{id}"),
-            ..Self::default()
+            phase: Phase::Pending,
+            failed: false,
+            row: None,
         }
     }
     pub fn origin(&self) -> RequestOrigin {
         RequestOrigin::Probe {
             id: self.id,
             epoch: self.epoch,
-        }
-    }
-    pub fn complete(&self, role: Role) -> bool {
-        match role {
-            Role::Prefill => self.prefill,
-            Role::Decode => self.decode,
-            Role::Plain => self.prefill && self.decode,
         }
     }
 }
@@ -144,10 +105,11 @@ pub(crate) struct ForwardHealth {
     intent: Option<ProbeIntent>,
     rank: usize,
     role: Role,
+    pub query_shard_size: usize,
 }
 
 impl ForwardHealth {
-    pub fn new(health: Arc<Health>, rank: usize, role: Role) -> Self {
+    pub fn new(health: Arc<Health>, rank: usize, role: Role, query_shard_size: usize) -> Self {
         health.set_probe_mode(if role == Role::Decode {
             ProbeMode::Liveness
         } else {
@@ -157,6 +119,7 @@ impl ForwardHealth {
             shared: health,
             rank,
             role,
+            query_shard_size,
             active: None,
             intent: None,
             business: None,
@@ -165,7 +128,7 @@ impl ForwardHealth {
 
     pub fn command(&mut self) -> Option<Command> {
         if let Some(p) = &self.active {
-            return (!p.cancelled && !self.permit_start_round())
+            return (p.phase != Phase::Cancelled && !self.permit_start_round())
                 .then_some(Command::Cancel { id: p.id });
         }
         let ProbeIntent { id, epoch, .. } = self.shared.pending_probe()?;
@@ -203,26 +166,25 @@ impl ForwardHealth {
             && self
                 .active
                 .as_ref()
-                .is_some_and(|p| !p.decode && !p.cancelled)
+                .is_some_and(|p| p.phase == Phase::Pending)
     }
 
-    pub fn reserved_probe(&mut self, rid: &str) -> Option<&mut Probe> {
-        self.active
-            .as_mut()
-            .filter(|p| p.admission != 0 && p.rid == rid)
+    pub fn row(&self) -> Option<&ComputeProbe> {
+        self.active.as_ref()?.row.as_ref()
     }
 
     pub fn requires_retirement(&self, rids: &[String]) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|p| p.admission != 0 && rids.contains(&p.rid))
+        self.row().is_some_and(|row| rids.contains(&row.rid))
     }
 
     pub fn released(&mut self, rids: &[String], retirement: Option<u64>) {
-        if self.requires_retirement(rids) {
-            if let Some(p) = &mut self.active {
-                p.retirement = retirement;
-            }
+        if let Some(row) = self
+            .active
+            .as_mut()
+            .and_then(|p| p.row.as_mut())
+            .filter(|row| rids.contains(&row.rid))
+        {
+            row.retirement = retirement;
             self.trace("release_requested");
         }
     }
@@ -236,33 +198,25 @@ impl ForwardHealth {
         }
     }
 
-    pub fn record_row(
-        &mut self,
-        origin: RequestOrigin,
-        valid: bool,
-        failed: bool,
-        decode: bool,
-        at: Instant,
-    ) {
-        let Some(p) = self.active.as_mut().filter(|p| p.origin() == origin) else {
+    pub fn record_step(&mut self, decode: bool, at: Instant) {
+        let Some(p) = self.active.as_mut() else {
             return;
         };
-        if failed {
-            self.fail();
+        if p.failed {
             return;
         }
-        if !valid {
-            return;
-        }
-        if decode {
-            p.decode = true;
-        } else {
-            p.prefill = true;
-        }
-        if p.complete(self.role) && !p.failed {
-            if let Some(i) = self.intent {
-                self.shared.note_probe_compute_finished_at(i, at);
+        match (p.phase, self.role, decode) {
+            (Phase::Cancelled | Phase::Complete, _, _) => return,
+            (_, Role::Plain, false) => p.phase = Phase::Prefilled,
+            (Phase::Prefilled, Role::Plain, true)
+            | (_, Role::Decode, true)
+            | (_, Role::Prefill, false) => {
+                p.phase = Phase::Complete;
+                if let Some(i) = self.intent {
+                    self.shared.note_probe_compute_finished_at(i, at);
+                }
             }
+            _ => return,
         }
         self.trace("commit");
     }
@@ -272,19 +226,21 @@ impl ForwardHealth {
             return;
         }
         let Some(p) = self.active.take() else { return };
-        let success = p.complete(self.role) && !p.failed && !p.cancelled && !failed;
+        let success = p.phase == Phase::Complete && !p.failed && !failed;
         tracing::info!(rank=self.rank,role=?self.role,probe_id=p.id,epoch=p.epoch,stage="retired_replica",success,"forward health probe");
         if let Some(i) = self.intent.take() {
             self.shared.retire_probe(i, success);
         }
     }
     /// Role-specific preparation; all actual compute uses ordinary forward plans.
-    pub fn admission(probe: &Probe, limits: &IngressLimits, role: Role) -> Option<Admission> {
+    pub fn admission(&self, rid: &str, limits: &IngressLimits) -> Option<Admission> {
+        let role = self.role;
         if limits.vocab_size <= 0 {
             return None;
         }
         let prompt_tokens = if role == Role::Prefill {
-            limits.probe_prefill_tokens
+            // The first query shard cycle gives one new row to each rank.
+            self.query_shard_size
         } else {
             1
         };
@@ -298,7 +254,7 @@ impl ForwardHealth {
         let mut limits = limits.clone();
         limits.requires_bootstrap = false;
         let mut request = TokenizedGenerateReqInput::new(
-            &probe.rid,
+            rid,
             SamplingParams {
                 max_new_tokens: Some(if role == Role::Plain { 2 } else { 1 }),
                 min_new_tokens: if role == Role::Plain { 2 } else { 0 },
@@ -318,10 +274,6 @@ impl ForwardHealth {
             // Publication and later cache teardown still use the ordinary path.
             admission.spec.max_cached_prefix_tokens = 0;
         }
-        admission.state.origin = RequestOrigin::Probe {
-            id: probe.id,
-            epoch: probe.epoch,
-        };
         Some(*admission)
     }
 }
@@ -329,6 +281,25 @@ impl ForwardHealth {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn neither_a_late_step_nor_cancellation_can_rescue_a_failed_probe() {
+        let health = Arc::new(Health::new(Duration::from_secs(1), Instant::now()));
+        let mut h = ForwardHealth::new(health, 0, Role::Plain, 1);
+        h.begin(Probe::new(1, 1));
+        h.record_step(false, Instant::now());
+        assert_eq!(h.active.as_ref().unwrap().phase, Phase::Prefilled);
+        h.fail();
+        h.record_step(true, Instant::now());
+        assert_ne!(h.active.as_ref().unwrap().phase, Phase::Complete);
+        h.finish(true, false);
+        let mut p = Probe::new(2, 1);
+        p.phase = Phase::Cancelled;
+        h.begin(p);
+        h.record_step(false, Instant::now());
+        h.record_step(true, Instant::now());
+        assert_eq!(h.active.as_ref().unwrap().phase, Phase::Cancelled);
+    }
 
     #[tokio::test]
     async fn delayed_probe_row_keeps_the_original_compute_time() {
@@ -340,7 +311,7 @@ mod tests {
             let health = health.clone();
             async move { health.check_forward().await }
         });
-        let mut coordinator = ForwardHealth::new(health.clone(), 0, Role::Prefill);
+        let mut coordinator = ForwardHealth::new(health.clone(), 0, Role::Prefill, 1);
         let command = tokio::time::timeout(Duration::from_millis(200), async {
             loop {
                 if let Some(command) = coordinator.command() {
@@ -364,13 +335,7 @@ mod tests {
         let deadline = coordinator.intent.unwrap().deadline;
         assert!(callback_at < deadline);
         health.heartbeat(callback_at);
-        coordinator.record_row(
-            RequestOrigin::Probe { id, epoch },
-            true,
-            false,
-            false,
-            completed_at,
-        );
+        coordinator.record_step(false, completed_at);
         coordinator.finish(true, false);
         assert!(
             Instant::now() < deadline,

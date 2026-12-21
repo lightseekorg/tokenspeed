@@ -53,7 +53,7 @@ use ts_control::{
         CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
         LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
     },
-    grammar::{GrammarCompiler, GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
+    grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     health::{Health, HealthLifecycle},
     ingress::{Admission, IngressLimits, LogprobServability},
     kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
@@ -388,6 +388,7 @@ struct FakeDevice {
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
     forward_gate: Arc<Gate>,
     finish_forward_on_admit: Option<&'static str>,
+    nan_request: Option<fn(&str) -> bool>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
     prefill_lengths: Arc<Mutex<Vec<(String, i32)>>>,
@@ -523,31 +524,18 @@ fn toy_grammars() -> Grammars {
     Grammars::new(toy_grammar_config()).unwrap()
 }
 
-/// Hold compilation off the scheduling loop, then compile the real grammar.
-struct HeldGrammarCompiler {
-    compiler: ts_grammar::Compiler,
-    gate: Arc<Gate>,
-}
-
-impl HeldGrammarCompiler {
-    fn new(gate: Arc<Gate>) -> Self {
-        let info =
-            ts_grammar::TokenizerInfo::from_json(&toy_grammar_config().tokenizer_info).unwrap();
-        Self {
-            compiler: ts_grammar::Compiler::new(&info, 1).unwrap(),
-            gate,
-        }
-    }
-}
-
-impl GrammarCompiler for HeldGrammarCompiler {
-    fn compile(&self, key: &GrammarKey) -> Result<ts_grammar::CompiledGrammar, String> {
-        self.gate.pass();
+fn gated_grammars(gate: Arc<Gate>) -> Grammars {
+    let config = toy_grammar_config();
+    let info = ts_grammar::TokenizerInfo::from_json(&config.tokenizer_info).unwrap();
+    let compiler = ts_grammar::Compiler::new(&info, 1).unwrap();
+    Grammars::with_compiler(config, move |key| {
+        gate.pass();
         assert_eq!(key.kind, "regex");
-        self.compiler
+        compiler
             .compile(ts_grammar::GrammarKind::Regex, &key.source, true)
-            .map_err(|error| error.to_string())
-    }
+            .map_err(|e| e.to_string())
+    })
+    .unwrap()
 }
 
 /// The lowest token the matcher behind `handle` allows next; a finished
@@ -1245,6 +1233,15 @@ impl DataPlane for FakeDevice {
             };
             result.output_tokens.push(token);
             result.output_lengths.push(1);
+        }
+        if let Some(fails) = self.nan_request {
+            result.nan_flags = Some(
+                batch
+                    .request_ids
+                    .iter()
+                    .map(|rid| i32::from(fails(rid)))
+                    .collect(),
+            );
         }
         // Like the sampler, the device always reports each token's logprob:
         // here -token/1000.
@@ -2043,6 +2040,7 @@ struct Engine {
 /// Observe each mirror's control result before its normal frontend decides
 /// whether to send it to the client. The non-owner ranks have no transport.
 struct ObservedFrontend<F> {
+    loads: Option<Arc<Mutex<Vec<Load>>>>,
     inner: F,
     replies: Arc<Mutex<Vec<ControlOutput>>>,
     waits: Arc<Mutex<VecDeque<Option<Duration>>>>,
@@ -2065,6 +2063,9 @@ impl<F: Frontend> Frontend for ObservedFrontend<F> {
     }
 
     fn send(&mut self, outputs: Vec<StreamedOutput>, load: Load) {
+        if let Some(loads) = &self.loads {
+            loads.lock().unwrap().push(load);
+        }
         self.inner.send(outputs, load);
     }
 
@@ -2210,9 +2211,10 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    observed_loads: Option<Arc<Mutex<Vec<Load>>>>,
     /// Independent replicas share a process mesh but have no DP round group.
     independent_dp: bool,
-    probe_prefill_tokens: Option<usize>,
+    query_shard_size: Option<usize>,
     max_scheduled_tokens: Option<usize>,
     health_timeout: Option<Duration>,
     small_cache_rank: Option<usize>,
@@ -2229,6 +2231,7 @@ struct Setup {
     release_gate: Option<Arc<Gate>>,
     /// Complete the in-flight forward while Control is admitting this request.
     finish_forward_on_admit: Option<&'static str>,
+    nan_request: Option<fn(&str) -> bool>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
     /// Keep test producers alive through post-run gauge assertions.
@@ -2275,7 +2278,7 @@ struct Setup {
     /// Grammar-constrained decoding over the toy vocabulary.
     grammar: bool,
     /// An alternative compiler for controlled asynchronous grammar completion.
-    grammar_compiler: Option<Arc<dyn GrammarCompiler>>,
+    compile_gate: Option<Arc<Gate>>,
     /// A thinking budget enforced with the toy vocabulary's markers
     /// ([`THINK_OPEN`], [`THINK_CLOSE`]).
     thinking_budget: bool,
@@ -2385,7 +2388,6 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
     LoopConfig {
         in_flight_depth,
         limits: IngressLimits {
-            probe_prefill_tokens: setup.probe_prefill_tokens.unwrap_or(1),
             vocab_size: 100_000,
             eos_token_ids: setup.eos_token_ids.clone(),
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),
@@ -2609,7 +2611,7 @@ fn run_rank<F: Frontend>(
         pd,
         eplb,
         grammar,
-        grammar_compiler,
+        compile_gate,
         grammar_timeouts,
         epd_receive_enabled,
         epd_receivers,
@@ -2749,12 +2751,7 @@ fn run_rank<F: Frontend>(
             kv_events,
             eplb: eplb.map(|config| Controller::new(config(world, rank)).unwrap()),
             grammars: grammar.then(|| {
-                let mut grammars = match grammar_compiler {
-                    Some(compiler) => {
-                        Grammars::with_compiler(toy_grammar_config(), compiler).unwrap()
-                    }
-                    None => toy_grammars(),
-                };
+                let mut grammars = compile_gate.map_or_else(toy_grammars, gated_grammars);
                 let key = GrammarKey {
                     kind: "regex",
                     source: TIMED_OUT_GRAMMAR.to_owned(),
@@ -2787,7 +2784,7 @@ fn run_rank<F: Frontend>(
     );
     let health = setup.health.get(rank);
     if let Some(health) = health {
-        event_loop.attach_health(health.clone());
+        event_loop.attach_health(health.clone(), setup.query_shard_size.unwrap_or(1));
     }
 
     if let Some(timeout) = setup.local_clear_drain_timeout {
@@ -2826,6 +2823,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
         last_admission: 0,
         forward_gate: Gate::opened(),
         finish_forward_on_admit: setup.finish_forward_on_admit,
+        nan_request: setup.nan_request,
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
         ack_gate: if setup.held_cache_acks {
@@ -2973,11 +2971,13 @@ async fn start_ranks_with(
                 kv_events_progress: None,
             };
             let health = setup.health.get(rank).cloned();
+            let loads = setup.observed_loads.clone();
             let (handshake, stop) = (handshake.clone(), stop.clone());
             let thread = thread::spawn(move || {
                 // The TP group's first member owns the frontend; each
                 // attention-DP rank is its own engine.
                 let frontend = || ObservedFrontend {
+                    loads,
                     replies: control_replies,
                     waits: frontend_waits,
                     inner: (rank % tp_size == 0).then(|| {

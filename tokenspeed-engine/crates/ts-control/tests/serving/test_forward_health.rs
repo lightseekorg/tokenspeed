@@ -276,7 +276,7 @@ async fn follower_local_stop_keeps_idle_probe_collectives_aligned() {
                 },
                 Subsystems::default(),
             );
-            event_loop.attach_health(health.clone());
+            event_loop.attach_health(health.clone(), 1);
             health.mark_serving(Instant::now());
             ready.send(rank).unwrap();
             while let Ok(stop) = receive.recv() {
@@ -856,7 +856,7 @@ async fn one_scheduler_rejects_after_probe_preflight() {
         Tiers::DeviceOnly,
         Setup {
             small_cache_rank: Some(1),
-            probe_prefill_tokens: Some(128),
+            query_shard_size: Some(128),
             max_scheduled_tokens: Some(128),
             pd: Some(Pd {
                 role: Role::Prefill,
@@ -903,7 +903,7 @@ async fn forward_health_prefill_probe_recomputes_its_full_query_geometry() {
         2,
         Tiers::DeviceOnly,
         Setup {
-            probe_prefill_tokens: Some(32),
+            query_shard_size: Some(32),
             max_scheduled_tokens: Some(32),
             pd: Some(Pd {
                 role: Role::Prefill,
@@ -939,7 +939,7 @@ async fn forward_health_prefill_probe_refuses_a_chunk_below_its_query_geometry()
         2,
         Tiers::DeviceOnly,
         Setup {
-            probe_prefill_tokens: Some(32),
+            query_shard_size: Some(32),
             max_scheduled_tokens: Some(16),
             pd: Some(Pd {
                 role: Role::Prefill,
@@ -1494,7 +1494,6 @@ async fn grammar_compilation_wait_permits_real_health_probes_in_each_role() {
         let timeout = Duration::from_millis(300);
         let health = Arc::new(Health::new(timeout, Instant::now()));
         let compiling = Gate::closed();
-        let compiler = Arc::new(HeldGrammarCompiler::new(compiling.clone()));
         let wire = Arc::new(Mutex::new(Wire {
             prefill_ranks: 1,
             ..Default::default()
@@ -1505,7 +1504,7 @@ async fn grammar_compilation_wait_permits_real_health_probes_in_each_role() {
             Tiers::DeviceOnly,
             Setup {
                 grammar: true,
-                grammar_compiler: Some(compiler),
+                compile_gate: Some(compiling.clone()),
                 health: vec![health.clone()],
                 pd: (role != Role::Plain).then(|| Pd {
                     role,
@@ -1559,14 +1558,13 @@ async fn a_ready_grammar_starts_a_new_local_business_budget() {
     let timeout = Duration::from_millis(300);
     let health = Arc::new(Health::new(timeout, Instant::now()));
     let compiling = Gate::closed();
-    let compiler = Arc::new(HeldGrammarCompiler::new(compiling.clone()));
     let engine = start_ranks_with(
         Layout::Single,
         1,
         Tiers::L3,
         Setup {
             grammar: true,
-            grammar_compiler: Some(compiler),
+            compile_gate: Some(compiling.clone()),
             health: vec![health.clone()],
             l3_held_queries: true,
             ..Default::default()
@@ -2311,7 +2309,7 @@ async fn a_stream_of_compiling_requests_cannot_starve_a_compute_probe() {
         };
         setup.health = vec![health.clone()];
         setup.grammar = true;
-        setup.grammar_compiler = Some(Arc::new(HeldGrammarCompiler::new(compiling.clone())));
+        setup.compile_gate = Some(compiling.clone());
         let device = fake_device(Layout::Single, 0, &setup);
         let plans = device.plans.clone();
         let script = (0..12)
@@ -2943,4 +2941,159 @@ fn decode_liveness_after_peer_pause() {
             },
         },
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reliability_decode_repeated_nan_batches_need_real_recovery() {
+    for depth in 0..=2 {
+        let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(2));
+        setup.nan_request = Some(|rid| rid.starts_with("nan-"));
+        let engine = start_ranks_with(Layout::Single, depth, Tiers::DeviceOnly, setup).await;
+        for room in 1..=3 {
+            let rid = format!("nan-{room}");
+            let chunks = run(&engine.client, ready_dp_decode(&wire, &rid, room, 0, 3)).await;
+            assert_eq!(
+                chunks.last().unwrap().finish_reason.as_deref(),
+                Some("abort")
+            );
+            assert_eq!(
+                check_health(&engine).await,
+                [room < 3],
+                "depth {depth}, failure {room}"
+            );
+        }
+        assert_eq!(check_health(&engine).await, [false]);
+        control(&engine, pause("wait")).await;
+        control(&engine, resume()).await;
+        assert_eq!(check_health(&engine).await, [false]);
+        let ok = run(&engine.client, ready_dp_decode(&wire, "recovered", 4, 0, 3)).await;
+        assert_eq!(ok.last().unwrap().finish_reason.as_deref(), Some("length"));
+        assert_eq!(check_health(&engine).await, [true]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reliability_private_probes_do_not_report_business_load() {
+    for role in [Role::Plain, Role::Prefill] {
+        let loads = Arc::new(Mutex::new(Vec::<Load>::new()));
+        let mut setup = health_setup();
+        setup.observed_loads = Some(loads.clone());
+        if role == Role::Prefill {
+            setup.pd = remote_wait_setup(role, Duration::from_secs(2)).0.pd;
+        }
+        let engine = start_ranks_with(Layout::Single, 2, Tiers::DeviceOnly, setup).await;
+        assert_eq!(check_health(&engine).await, [true]);
+        admission_on_every_rank(&engine).await;
+        let seen = loads.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        for load in seen {
+            assert_eq!(
+                (
+                    load.num_running,
+                    load.num_waiting,
+                    load.num_resident_tokens,
+                    load.num_waiting_uncached_tokens
+                ),
+                (0, 0, 0, 0),
+                "{role:?} {load:?}"
+            );
+        }
+        if role == Role::Plain {
+            run(&engine.client, request("real", 8, budget(5))).await;
+            assert!(loads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.num_running == 1 && l.num_resident_tokens >= 8));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reliability_idle_checks_do_not_consume_eplb_windows() {
+    fn short(size: usize, rank: usize) -> EplbConfig {
+        EplbConfig {
+            window_size: 2,
+            rebalance_num_iterations: 100,
+            ..eplb_config(size, rank)
+        }
+    }
+    for role in [Role::Plain, Role::Prefill, Role::Decode] {
+        let mut setup = health_setup();
+        if role != Role::Plain {
+            setup.pd = remote_wait_setup(role, Duration::from_secs(2)).0.pd;
+        }
+        setup.eplb = Some(short);
+        let engine = start_ranks_with(Layout::Dp(2), 1, Tiers::DeviceOnly, setup).await;
+        for _ in 0..6 {
+            assert_eq!(check_health(&engine).await, [true, true], "{role:?}");
+        }
+        let applied = || {
+            engine
+                .ranks
+                .iter()
+                .filter(|r| {
+                    r.device_ops
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|op| op == "apply expert chunk")
+                })
+                .count()
+        };
+        assert_eq!(
+            applied(),
+            0,
+            "probe-only traffic triggered placement changes on {role:?}"
+        );
+        if role != Role::Plain {
+            continue;
+        }
+        run(
+            &engine.client,
+            TokenizedGenerateReqInput {
+                data_parallel_rank: Some(0),
+                ..request("business-ep", 8, budget(9))
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), wait_until(|| applied() == 2))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reliability_decode_success_resets_the_numerical_streak_per_dp() {
+    let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(3));
+    setup.nan_request = Some(|rid| rid.starts_with("nan-"));
+    let engine = start_ranks_with(Layout::Dp(2), 1, Tiers::DeviceOnly, setup).await;
+    for (room, rid, dp) in [
+        (1, "nan-1", 0),
+        (2, "nan-2", 0),
+        (3, "ok", 0),
+        (4, "nan-4", 0),
+        (5, "nan-5", 0),
+        (6, "peer", 1),
+        (7, "nan-7", 0),
+        (8, "peer-again", 1),
+        (9, "restored", 0),
+    ] {
+        let chunks = run(&engine.client, ready_dp_decode(&wire, rid, room, dp, 3)).await;
+        let reason = if rid.starts_with("nan-") {
+            "abort"
+        } else {
+            "length"
+        };
+        assert_eq!(
+            chunks.last().unwrap().finish_reason.as_deref(),
+            Some(reason)
+        );
+        let health = check_health(&engine).await;
+        assert_eq!(
+            health.iter().filter(|&&ok| !ok).count(),
+            usize::from(matches!(room, 7 | 8)),
+            "{rid}: {health:?}"
+        );
+    }
 }

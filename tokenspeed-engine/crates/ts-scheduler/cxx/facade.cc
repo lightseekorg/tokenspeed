@@ -160,11 +160,8 @@ void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const Request
     scheduler.SubmitRequests(converted);
 }
 
-void submit_local_probe(tokenspeed::Scheduler& scheduler, const RequestSpec& spec, LocalProbePlan plan) {
-    if (plan != LocalProbePlan::Prefill) {
-        throw std::invalid_argument("invalid local probe plan");
-    }
-    scheduler.SubmitLocalProbe(request_spec(spec), tokenspeed::LocalProbePlan::kPrefill);
+void submit_local_prefill_probe(tokenspeed::Scheduler& scheduler, const RequestSpec& spec) {
+    scheduler.SubmitLocalPrefillProbe(request_spec(spec));
 }
 
 namespace {
@@ -582,6 +579,11 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
 
 std::size_t business_waiting_size(const tokenspeed::Scheduler& scheduler) {
     return scheduler.BusinessWaitingSize();
+}
+
+RequestLoad request_load(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
+    const auto [waiting, tokens] = scheduler.RequestLoad(std::string(request_id));
+    return RequestLoad{.waiting = waiting, .pending_prefill_tokens = tokens};
 }
 
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {

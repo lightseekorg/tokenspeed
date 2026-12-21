@@ -27,10 +27,10 @@ use std::{ffi::CString, sync::Once};
 use pyo3::{prelude::*, types::PyDict};
 use ts_scheduler::{
     profile, BlockTableView, CacheEvent, CacheEventKind, CacheOpKind, ForwardEvent,
-    ForwardEventKind, LocalProbePlan, RequestSpec, Scheduler, SharedL2AnswerView,
-    SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2Pool,
-    SharedL2PoolStatsView, StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind,
-    StorageRound, StorageTickView, TransferBatchView,
+    ForwardEventKind, RequestSpec, Scheduler, SharedL2AnswerView, SharedL2CheckpointView,
+    SharedL2LookupView, SharedL2OpKind, SharedL2Pool, SharedL2PoolStatsView,
+    StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageRound,
+    StorageTickView, TransferBatchView,
 };
 
 /// Start the interpreter once per test process, with the scheduler module
@@ -2534,9 +2534,7 @@ fn local_prefill_probe_counts_follow_business_queue_membership() {
     let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
     let mut request = spec("probe", vec![7]);
     request.max_new_tokens = 1;
-    scheduler
-        .submit_local_probe(&request, LocalProbePlan::Prefill)
-        .unwrap();
+    scheduler.submit_local_prefill_probe(&request).unwrap();
 
     assert_eq!(scheduler.sizes().waiting, 1);
     assert_eq!(scheduler.business_waiting_size(), 0);
@@ -2573,9 +2571,7 @@ fn local_probe_bridge_keeps_pd_preparation_out_of_client_requests() {
     let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
     let mut request = spec("local", vec![7]);
     request.max_new_tokens = 1;
-    scheduler
-        .submit_local_probe(&request, LocalProbePlan::Prefill)
-        .unwrap();
+    scheduler.submit_local_prefill_probe(&request).unwrap();
     assert_eq!(scheduler.sizes().bootstrapping, 0);
     let execution = scheduler.next_execution_plan(true, false);
     let batches = execution.forward_batches();

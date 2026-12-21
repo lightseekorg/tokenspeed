@@ -338,7 +338,6 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         multimodal_encoder_dtype=None,
         cache_storage={},
         supports_prompt_logprobs=False,
-        probe_prefill_tokens=1,
         expert_rebalance=None,
         draft_expert_rebalance=None,
         requires_forward_coordination=False,

@@ -67,8 +67,8 @@ use ts_metrics::{DiskMetrics, EngineMetrics, L3Metrics};
 use ts_pd::{EmbeddingItem, EmbeddingReceiver, LandedItems, PdError, PdEvent, TransferPeer};
 use ts_scheduler::{
     profile, CacheEvent, CacheOpKind, ExecutionPlan, ForwardBatchView, ForwardEvent,
-    ForwardEventKind, LocalProbePlan, Scheduler, SchedulerSizes, SharedL2AnswerView,
-    SharedL2LookupView, StorageRound, StorageTickView,
+    ForwardEventKind, Scheduler, SchedulerSizes, SharedL2AnswerView, SharedL2LookupView,
+    StorageRound, StorageTickView,
 };
 use ts_wire::{
     control::{FlushCacheReqOutput, ProfileReqOutput},
@@ -506,6 +506,8 @@ pub trait DataPlane {
 /// What a round hands the data plane besides its plan.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dispatch<'a> {
+    /// No rank has business tokens in this health forward.
+    pub probe_only: bool,
     /// Completion fence for replay handled before this plan's cache work.
     pub retirement_id: Option<u64>,
     /// The model batch, if one runs.
@@ -543,6 +545,8 @@ pub struct DpRound {
     /// All ranks have zero real tokens and at least one replica requested
     /// liveness. The device may replay its smallest captured decode batch.
     pub liveness_probe: bool,
+    /// A coordinated compute or liveness probe with no business on any rank.
+    pub probe_only: bool,
 }
 
 /// The ranks a loop agrees with every round.
@@ -583,7 +587,7 @@ pub struct Load {
     pub kv_total_pages: i64,
     /// Resident cache blocks, including reclaimable prefix-cache entries.
     pub kv_used_pages: i64,
-    /// Prompt plus committed output tokens of every request held by the rank.
+    /// Prompt plus committed output tokens, excluding private probes.
     pub num_resident_tokens: i64,
     /// Waiting prompts less observed cache hits, plus unscheduled prefill tokens.
     pub num_waiting_uncached_tokens: i64,
@@ -1479,12 +1483,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             let copies_clear = self.copies_confirmed_at.is_none();
             let mut forwarded = false;
+            let mut probe_only = false;
             let vote = if memory_resident {
                 self.liveness_vote(false)
             } else {
                 LivenessVote::Blocked
             };
-            if let Some(dp) = self.dp_round(None, false, &mut stop, copies_clear, vote)? {
+            if let Some(dp) = self.dp_round(None, false, &mut stop, copies_clear, vote, false)? {
+                probe_only = dp.probe_only;
                 if dp.idle_forward && memory_resident {
                     if !copies_clear {
                         self.data_plane.idle_forward(&dp)?;
@@ -1498,7 +1504,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
             busy |= forwarded;
-            self.note_forward(forwarded)?;
+            self.note_forward(forwarded, probe_only)?;
             if !copies_clear {
                 std::thread::sleep(PAUSED_IDLE_SLEEP);
             } else {
@@ -1850,18 +1856,35 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return None;
         }
         let sizes = self.scheduler.sizes();
-        let load = Load {
-            num_running: self
+        let mut registered = self.outputs.num_running();
+        let mut waiting = sizes.waiting;
+        let mut pending = sizes.pending_prefill_tokens;
+        let mut resident = self.outputs.num_resident_tokens();
+        // Keep physical occupancy intact. Only the frontend workload omits
+        // the private row, including when business joins an in-flight probe.
+        if let Some(p) = self.health.as_ref().and_then(ForwardHealth::row) {
+            if let Some(state) = self
                 .outputs
-                .num_running()
-                .checked_sub(sizes.waiting)
+                .state(&p.rid)
+                .filter(|s| s.admission == p.admission)
+            {
+                let (queued, tokens) = self.scheduler.request_load(&p.rid);
+                registered -= 1;
+                waiting -= usize::from(queued);
+                pending -= tokens;
+                resident -= state.prompt_len + state.output_ids.len() as i64;
+            }
+        }
+        let load = Load {
+            num_running: registered
+                .checked_sub(waiting)
                 .expect("waiting requests must be registered") as i64,
-            num_waiting: sizes.waiting as i64,
+            num_waiting: waiting as i64,
             kv_active_pages: i64::from(self.active_pages()),
             kv_total_pages: self.config.kv_total_pages,
             kv_used_pages: self.config.kv_total_pages - i64::from(sizes.empty_lcm_blocks),
-            num_resident_tokens: self.outputs.num_resident_tokens(),
-            num_waiting_uncached_tokens: sizes.pending_prefill_tokens,
+            num_resident_tokens: resident,
+            num_waiting_uncached_tokens: pending,
             prefill_work: self.prefill_work_projection(),
         };
         if !outputs.is_empty()
@@ -1880,13 +1903,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     fn prefill_work_projection(&self) -> Option<Projection> {
         let estimator = self.prefill_estimator.as_ref()?;
-        let Some(front) = self.in_flight.front() else {
+        let mut workload = self.in_flight.iter().filter(|f| !f.evidence.probe_only());
+        let Some(front) = workload.next() else {
             return Some(Projection::Idle);
         };
         let timing = front.prefill.as_ref()?;
         let started_at = timing.started_at?;
         let (mut seconds, token_rate) = estimator.predict(timing.features)?;
-        for queued in self.in_flight.iter().skip(1) {
+        for queued in workload {
             seconds += estimator.predict(queued.prefill.as_ref()?.features)?.0;
         }
         Some(Projection::Active {
@@ -1981,7 +2005,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .map(|batch| self.outputs.logprob_plan(batch));
         let has_prompt_rows = logprobs.as_ref().is_some_and(|plan| plan.input.is_some());
         let vote = self.liveness_vote(true);
-        let dp = self.dp_round(forward.as_ref(), has_prompt_rows, stop, dp_unlock, vote)?;
+        let local_probe = evidence.probe_only();
+        let dp = self.dp_round(
+            forward.as_ref(),
+            has_prompt_rows,
+            stop,
+            dp_unlock,
+            vote,
+            local_probe,
+        )?;
+        let probe_only = dp.as_ref().map_or(local_probe, |dp| dp.probe_only);
         if dp.as_ref().is_some_and(|dp| dp.idle_forward) {
             // Padding for a peer is not a local request batch.
             forward = None;
@@ -2020,6 +2053,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.commit_down_to(0, events, outputs, released)?;
         }
         let dispatch = Dispatch {
+            probe_only,
             retirement_id,
             forward: forward.as_ref(),
             dp: dp.as_ref(),
@@ -2102,7 +2136,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // forward dispatched does.
             self.copies_confirmed_at = Some(self.forwards_dispatched + u64::from(!queued));
         }
-        self.note_forward(forwarded)?;
+        self.note_forward(forwarded, probe_only)?;
 
         // Drain fully without a new batch so results never wait for traffic.
         let depth = if has_forward {
@@ -2338,11 +2372,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         planned_sizes
     }
 
-    /// Count this round's forward, real or idle, for the expert rebalance;
-    /// the steps it makes due complete through the gate. Every round on
-    /// every rank, frozen or not: the attention-DP ranks forward in step,
-    /// so their counts, and the steps that follow, stay rank-identical.
-    fn note_forward(&mut self, forwarded: bool) -> Result<(), LoopError> {
+    /// Physical forward metrics include probes. EPLB counts a coordinated
+    /// business round on every rank, including ranks that only padded it.
+    fn note_forward(&mut self, forwarded: bool, probe_only: bool) -> Result<(), LoopError> {
         if forwarded {
             if let Some(metrics) = &self.metrics {
                 metrics.record_target_forward_dispatch();
@@ -2350,7 +2382,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         if let Some(controller) = self.eplb.as_mut() {
             let before = controller.recording();
-            let due = controller.note_round(forwarded);
+            let due = controller.note_round(forwarded && !probe_only);
             if before != controller.recording() {
                 self.data_plane
                     .set_expert_recording(controller.recording())?;
@@ -3721,9 +3753,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     .to_owned(),
             ),
             _ => {
-                if control::is_weight_load(&op) {
-                    self.begin_health_maintenance();
-                }
                 let (local, message) = self.data_plane.update_weights(&op)?;
                 let agreed = self.converge(local)?;
                 let message = if local && !agreed {
@@ -4811,6 +4840,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         stop: &mut bool,
         allow_unlock: bool,
         vote: LivenessVote,
+        local_probe: bool,
     ) -> Result<Option<DpRound>, LoopError> {
         let (num_tokens, batch_size, num_extends) = match forward {
             Some(batch) => {
@@ -4853,6 +4883,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     prompt_logprob_ranks: Vec::new(),
                     idle_forward: true,
                     liveness_probe: true,
+                    probe_only: true,
                 }),
             );
         };
@@ -4867,6 +4898,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(has_prompt_rows),
             i64::from(wants_liveness),
             i64::from(vote != LivenessVote::Blocked),
+            i64::from(local_probe),
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -4916,6 +4948,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .collect(),
             idle_forward: num_tokens == 0 && (any_work || liveness_probe),
             liveness_probe,
+            probe_only: liveness_probe
+                || (any_work && rows.iter().all(|row| row[0] == 0 || row[9] != 0)),
         }))
     }
 
