@@ -26,42 +26,19 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import (
+    attention_format_signature,
+    mxfp8_attention_format_signature,
+)
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
-from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
-    dense_tensor_format,
-    format_signature,
-    tensor_format,
-)
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
-
-
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
-    )
 
 
 def _blockscaled_signature_and_scales(
@@ -81,11 +58,11 @@ def _blockscaled_signature_and_scales(
         assert (
             k_scale is not None and v_scale is not None
         ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
+        signature = mxfp8_attention_format_signature(
             q=q, k_cache=k_cache, v_cache=v_cache
         )
     else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
+        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
     return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
@@ -229,7 +206,7 @@ def gdn_chunk_prefill_capturable(
         kernel = select_kernel(
             "attention",
             "gdn_chunk_prefill",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits=_chunk_prefill_traits(
                 head_dim,
                 value_head_dim,
@@ -290,7 +267,7 @@ def gdn_chunk_prefill_stores_state_checkpoints(
         select_kernel(
             "attention",
             "gdn_chunk_prefill",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits=_chunk_prefill_traits(
                 head_dim,
                 value_head_dim,
@@ -333,7 +310,7 @@ def gdn_chunk_prefill_supports_state_pages(
         True when indexing the state pool preserves kernel selection.
     """
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = _chunk_prefill_traits(
         head_dim,
         value_head_dim,
@@ -428,7 +405,7 @@ def gdn_chunk_prefill(
             )
         features = frozenset({"state_pages"})
         traits = {**traits, "state_dtype": initial_state.pool.dtype}
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "gdn_chunk_prefill",
@@ -557,7 +534,7 @@ def gdn_decode_step(
         Decode output shaped ``[B, 1, num_v_heads, head_v_dim]`` (q.dtype).
     """
     head_dim = q.shape[-1]
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     traits = {
         "head_dim": head_dim,
         "value_head_dim": v.shape[-1],
@@ -829,7 +806,7 @@ def gdn_retained_replay_supported(
         select_kernel(
             "attention",
             "gdn_decode_mtp_retained",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits={"state_dtype": state_dtype, "verify_tokens": verify_width},
         )
     except NoKernelFoundError:
@@ -912,7 +889,7 @@ def gdn_pending_replay_supported(
         or vheads % 4
     ):
         return False
-    signature = _attention_format_signature(
+    signature = attention_format_signature(
         q=torch.empty((), dtype=dtype),
         k=torch.empty((), dtype=dtype),
         v=torch.empty((), dtype=dtype),
@@ -1106,7 +1083,7 @@ def gdn_decode_mtp(
                 )
 
     head_dim = q.shape[-1]
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     output_only = (
         disable_state_update
         and intermediate_states_buffer is None
@@ -1278,7 +1255,7 @@ def gdn_chain_verify(
         Verify output shaped ``[B, T, num_v_heads, head_v_dim]`` (q.dtype).
     """
     head_dim = q.shape[-1]
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "gdn_chain_verify",
@@ -1425,7 +1402,7 @@ def _gdn_decode_feature_kernel(
     """The kernel both the default selection and the one requiring ``trait``
     pick (see ``gdn_decode_supports``), or None when they differ."""
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = dict(traits)
     output_only = op == "gdn_decode_mtp" and traits["output_only"]
     traits.setdefault(
@@ -1599,7 +1576,7 @@ def gdn_pending_metadata(
     Returns:
         None. Updates the workspace metadata on the current stream.
     """
-    signature = _attention_format_signature(
+    signature = attention_format_signature(
         q=buffers["payload"], k=buffers["payload"], v=buffers["payload"]
     )
     kernel = select_kernel("attention", "gdn_pending_metadata", signature)
@@ -1642,7 +1619,7 @@ def gdn_retained_conv_update(
     kernel = select_kernel(
         "attention",
         "gdn_retained_conv_update",
-        _attention_format_signature(q=qkv, k=qkv, v=qkv),
+        attention_format_signature(q=qkv, k=qkv, v=qkv),
     )
     return kernel(
         qkv,
@@ -1699,7 +1676,7 @@ def gdn_retained_round(
     """
     if (accepted is None) != (stopped is None):
         raise ValueError("GDN acceptance requires both accepted lengths and stop flags")
-    signature = _attention_format_signature(q=records, k=records, v=records)
+    signature = attention_format_signature(q=records, k=records, v=records)
     kernel = select_kernel("attention", "gdn_retained_round", signature)
     kernel(
         records,
@@ -1745,7 +1722,7 @@ def gdn_retained_prefill(
     tensor and accepted convolution taps into `conv` at `live_pages`.
     Set `has_history` for restored rows. `geometry` gives the head counts and dimensions.
     """
-    signature = _attention_format_signature(q=records, k=records, v=records)
+    signature = attention_format_signature(q=records, k=records, v=records)
     kernel = select_kernel("attention", "gdn_retained_prefill", signature)
     kernel(
         records,
@@ -1781,7 +1758,7 @@ def gdn_retained_conv_writeback(
     `group_indices` maps each layer to its page table row.
     The operation updates those pools in place and returns None.
     """
-    signature = _attention_format_signature(q=ring, k=ring, v=ring)
+    signature = attention_format_signature(q=ring, k=ring, v=ring)
     kernel = select_kernel("attention", "gdn_retained_conv_writeback", signature)
     kernel(
         ring,
@@ -1883,7 +1860,7 @@ def gdn_retained_commit(
         )
     if batch == 0:
         return
-    signature = _attention_format_signature(q=records, k=records, v=records)
+    signature = attention_format_signature(q=records, k=records, v=records)
     kernel = select_kernel("attention", "gdn_retained_commit", signature)
     with kernel_scope(
         "attention",
@@ -2007,7 +1984,7 @@ def gdn_replay_commit(
     batch_size = accepted_length.numel()
     num_k_heads, num_v_heads, head_k_dim, head_v_dim = geometry
 
-    signature = _attention_format_signature(q=payload, k=payload, v=payload)
+    signature = attention_format_signature(q=payload, k=payload, v=payload)
     kernel = select_kernel(
         "attention",
         "gdn_replay_commit",
@@ -2065,7 +2042,7 @@ def gdn_replay_commit_supported(
         current platform.
     """
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    signature = attention_format_signature(q=probe, k=probe, v=probe)
     try:
         select_kernel(
             "attention",

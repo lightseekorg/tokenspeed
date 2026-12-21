@@ -105,6 +105,7 @@ bool peer_pages_match(const tokenspeed::Scheduler& scheduler, const PeerEventVie
 bool peer_lease_can_pin(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
 bool peer_lease_held(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
 std::int64_t plan_calls(const tokenspeed::Scheduler& scheduler);
+bool has_unplanned_write_backs(const tokenspeed::Scheduler& scheduler);
 rust::Vec<PinSampleView> take_peer_pin_samples(tokenspeed::Scheduler& scheduler);
 PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler);
 std::size_t demote_sessions(tokenspeed::Scheduler& scheduler, rust::Slice<const rust::String> ids, bool ended);
@@ -134,6 +135,7 @@ rust::Slice<const std::uint64_t> kv_event_hashes(const tokenspeed::KvEventBatch&
 rust::Slice<const std::int32_t> kv_event_tokens(const tokenspeed::KvEventBatch& batch);
 rust::Slice<const std::uint8_t> kv_event_media(const tokenspeed::KvEventBatch& batch);
 std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
+rust::Vec<std::int32_t> live_decode_state_pages(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler);
 bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler);

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import functools
@@ -29,6 +49,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     row_invariant_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.gvr_topk import (
+    _zero_row_starts,
     gvr_index_candidates,
     gvr_prefill_topk,
     has_gvr_topk,
@@ -962,8 +983,7 @@ if _HAS_DEEP_GEMM:
                 int(max_logits_bytes)
                 // (max(max_row_keys, 1) * weights.element_size()),
             )
-        local_starts_i32 = torch.zeros_like(row_starts)
-        fused = _fused_scoring_topk(
+        if _fused_scoring_topk(
             q_values,
             keys,
             weights,
@@ -975,10 +995,13 @@ if _HAS_DEEP_GEMM:
             ranks_every_candidate=(
                 not batch_invariant and initial_tokens == 0 and local_tokens == 0
             ),
-        )
-        if not fused and batch_invariant:
+        ):
+            return out, lens_out
+        if batch_invariant:
             out.fill_(-1)
-        for start in () if fused else range(0, tokens, max_query_rows):
+        else:
+            local_starts = _zero_row_starts(min(tokens, max_query_rows), device)
+        for start in range(0, tokens, max_query_rows):
             end = min(start + max_query_rows, tokens)
             tile_max_seqlen_k = _resolve_prefill_tile_max_seqlen_k(
                 candidate_lens,
@@ -1020,8 +1043,8 @@ if _HAS_DEEP_GEMM:
             elif has_gvr_topk():
                 gvr_prefill_topk(
                     logits,
-                    local_starts_i32[start:end],
-                    tile_lens.to(torch.int32).contiguous(),
+                    local_starts[: end - start],
+                    tile_lens,
                     max_row_keys=tile_max_seqlen_k,
                     out=out[start:end],
                     deterministic=False,
@@ -1029,13 +1052,11 @@ if _HAS_DEEP_GEMM:
             else:
                 indexer_topk_prefill(
                     logits,
-                    local_starts_i32[start:end],
-                    tile_lens.to(torch.int32).contiguous(),
+                    local_starts[: end - start],
+                    tile_lens,
                     out[start:end],
                     int(topk),
                 )
-        valid = out >= 0
-        out.copy_(torch.where(valid, out + row_starts.unsqueeze(1), out))
         return out, lens_out
 
 

@@ -180,6 +180,7 @@ def gluon_fp8_channel_bf16_precomputed_moe_apply(
 if platform.is_amd:
     from tokenspeed_kernel.ops.moe._triton.block_scaled import _block_scaled_moe_routes
     from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
+        GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         gluon_block_scaled_moe_routes_mm_gfx950,
     )
 
@@ -257,6 +258,7 @@ if platform.is_amd:
             # for every output tile, and streams
             # whole tiles of either format through its LDS ring.
             bf16_activations=True,
+            matmul_options=GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         )
 
 
@@ -1628,6 +1630,7 @@ def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4 import (
         preshuffle_mxfp4_weight as _preshuffle_dense_mxfp4_weight,
     )
@@ -1682,6 +1685,8 @@ if platform.is_amd:
     )
 
     add_state_region_setter(set_sorted_ready_region)
+    # The SiTU intermediate scale and the latent-input projections' counters.
+    add_state_region_setter(set_scratch_region)
 
     def gluon_mxfp4_gfx950_moe_weights(plan: dict, w: torch.nn.Module):
         return preprocess_gluon_mxfp4_gfx950_moe_weights(plan, w, preshuffle=True)

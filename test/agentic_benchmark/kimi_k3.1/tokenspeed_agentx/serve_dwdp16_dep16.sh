@@ -37,12 +37,17 @@ export DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:?local Inferact/Kimi-K3.1-Pro-DSpark
 export DISAGGREGATION_IB_DEVICE="${DISAGGREGATION_IB_DEVICE:-mlx5_0,mlx5_1,mlx5_2,mlx5_3}"
 export NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
 export SERVED_MODEL_NAME=kimi-k3.1-agentx-pd
-export SHARED_L2_PROVIDER_BYTES=360777252864 SHARED_L2_HEAD_PROVIDER_BYTES=200000000000
+# Decimal bytes per provider in allocation order. The first prefill node also hosts the client.
+PROVIDER_BYTES=(
+    350000000000 415000000000 415000000000 415000000000  # prefill
+    373750000000 373750000000 373750000000 373750000000  # decode
+)
 RUN_DIR="$SCRIPT_DIR/outputs/serve_$(date +%Y%m%d_%H%M%S)"
 
 mapfile -t NODES < <(scontrol show hostnames "$(squeue -h -j "$JOBID" -o '%N')")
 (( ${#NODES[@]} >= 8 )) || { echo 'DWDP16 + DEP16 requires eight four-GPU nodes' >&2; exit 2; }
 NODES=("${NODES[@]:0:8}")
+(( ${#PROVIDER_BYTES[@]} == ${#NODES[@]} )) || { echo 'Expected one L2 budget per node' >&2; exit 2; }
 NODELIST=$(IFS=,; echo "${NODES[*]}")
 PREFILL_NODELIST=$(IFS=,; echo "${NODES[*]:0:4}")
 DECODE_NODELIST=$(IFS=,; echo "${NODES[*]:4:4}")
@@ -61,7 +66,7 @@ SRUN_ARGS=(
     --container-name="$CONTAINER_NAME"
     --container-mounts="$CONTAINER_MOUNTS"
     --container-workdir="$SCRIPT_DIR"
-    --container-env=NVIDIA_VISIBLE_DEVICES,NVIDIA_DRIVER_CAPABILITIES,SHARED_L2_PROVIDER_BYTES,SHARED_L2_HEAD_PROVIDER_BYTES,MODEL_PATH,TOKENIZER_PATH,DRAFT_MODEL_PATH,AGENTX_HEAD,DECODE_HEAD,GATEWAY_ADDR,SERVED_MODEL_NAME,DISAGGREGATION_IB_DEVICE
+    --container-env=NVIDIA_VISIBLE_DEVICES,NVIDIA_DRIVER_CAPABILITIES,MODEL_PATH,TOKENIZER_PATH,DRAFT_MODEL_PATH,AGENTX_HEAD,DECODE_HEAD,GATEWAY_ADDR,SERVED_MODEL_NAME,DISAGGREGATION_IB_DEVICE
     --container-remap-root
     --no-container-mount-home
     --container-writable
@@ -161,7 +166,8 @@ wait_for 'decode graph capture' 14400 phase_completed decode graph.capture
 "${SRUN[@]}" --nodes=8 --ntasks=8 --ntasks-per-node=1 --nodelist="$NODELIST" \
     --job-name="${STEP_PREFIX}_release_checkpoints" --output="$RUN_DIR/checkpoint-release-%N.log" \
     "${SRUN_ARGS[@]}" bash configs/shared_l2_services.sh release-checkpoints
-launch shared_l2_providers "$NODELIST" "$RUN_DIR/shared_l2_provider-%N.log" bash configs/shared_l2_services.sh provider
+launch shared_l2_providers "$NODELIST" "$RUN_DIR/shared_l2_provider-%N.log" \
+    bash configs/shared_l2_services.sh provider "${PROVIDER_BYTES[@]}"
 wait_for 'shared L2 providers' 14400 providers_joined
 wait_for 'prefill scheduler initialization' 14400 phase_completed prefill scheduler.init
 wait_for 'decode scheduler initialization' 14400 phase_completed decode scheduler.init
@@ -182,7 +188,10 @@ SRT_PREFILL_ENDPOINTS=$(IFS=,; echo "${prefill_metrics[*]}")
 SRT_DECODE_ENDPOINTS=$(IFS=,; echo "${decode_metrics[*]}")
 SERVER_METRICS_URLS=$(IFS=,; echo "${metrics_urls[*]}")
 
-shared_l2_pool_bytes=$((2 * SHARED_L2_HEAD_PROVIDER_BYTES + 2 * (${#NODES[@]} - 1) * SHARED_L2_PROVIDER_BYTES))
+shared_l2_pool_bytes=0
+for bytes in "${PROVIDER_BYTES[@]}"; do
+    (( shared_l2_pool_bytes += 2 * bytes ))
+done
 shared_l2_pool_gb=$((shared_l2_pool_bytes / 1000000000 + (shared_l2_pool_bytes % 1000000000 != 0)))
 cat > "$RUN_DIR/endpoints.env" <<ENDPOINTS
 DEPLOYMENT=dwdp16_dep16

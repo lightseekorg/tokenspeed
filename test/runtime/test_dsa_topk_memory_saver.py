@@ -217,6 +217,25 @@ def _check_workspace_survives_release() -> None:
     def select_dcp():
         if dcp_plan is None:
             return
+        # Prefill first uses four zero starts, then DCP grows the buffer to eight.
+        prefill, lens = dsa_ops.dsa_prefill_topk(
+            dcp_q[:4],
+            dcp_weights[:4],
+            torch.arange(64, 128, device=device),
+            row_starts[:4],
+            dcp_lengths[:4],
+            index_k_cache=dcp_cache,
+            page_size=64,
+            topk=512,
+            softmax_scale=1.0,
+            candidate_lens_cpu=torch.tensor([61, 62, 63, 64]),
+            batch_invariant=False,
+            slot_order="selection",
+            logits_dtype=torch.float32,
+            solution="deep_gemm",
+        )
+        assert torch.equal(lens, dcp_lengths[:4])
+        assert torch.equal(prefill[-1, :64].sort().values.cpu(), torch.arange(64))
         positions, scores = dsa_ops.dsa_index_candidates(
             dcp_q[:, :16],
             dcp_weights[:, :16],

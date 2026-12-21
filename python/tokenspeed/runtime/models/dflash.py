@@ -78,7 +78,7 @@ from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import dflash_batch_invariant, global_server_args_dict
 from tokenspeed.runtime.utils.server_args import spec_rope_positions
 from tokenspeed.runtime.utils.spec_block_geometry import read_checkpoint_block_size
 
@@ -166,7 +166,7 @@ class DFlashAttention(nn.Module):
         # not cover: plan it at construction when the draft is batch-invariant
         # (no post-load hook, which would make the draft refuse an in-place reload).
         self.kv_proj_plan: KernelPlan | None = None
-        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+        if dflash_batch_invariant():
             self.kv_proj_plan = plan_dense_gemm(
                 mode="mm",
                 input_size=self.hidden_size,
@@ -457,10 +457,7 @@ class DFlashDecoderLayer(nn.Module):
 
 
 def _require_batch_invariant_draft(layer_cls, config, quant_config) -> None:
-    """Stop the launch when ``--enable-draft-forward-batch-invariant`` names a
-    draft it was not built and checked for: layers of the plain GQA draft layer
-    class (not DFlash2's or another family's), all with a sliding window, and
-    unquantized weights."""
+    """Check the draft geometry qualified for bitwise DFLASH before planning."""
     layer_types = get_dflash_layer_types(config)
     mla = _is_dflash_mla_config(config)
     windowed = layer_types is not None and all(
@@ -473,7 +470,7 @@ def _require_batch_invariant_draft(layer_cls, config, quant_config) -> None:
         or quant_config is not None
     ):
         raise ValueError(
-            "--enable-draft-forward-batch-invariant supports only a DFLASH GQA "
+            "Bitwise numerics support only a DFLASH GQA "
             "draft with sliding-window layers and unquantized weights; got "
             f"layer class {layer_cls.__name__}, mla={mla}, "
             f"layer_types={layer_types}, quantized={quant_config is not None}"
@@ -538,7 +535,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
     ) -> None:
         super().__init__()
         self.config = config
-        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+        if dflash_batch_invariant():
             _require_batch_invariant_draft(self.decoder_layer_cls, config, quant_config)
         # Under attention DP, a rank whose DP group holds no request skips the
         # draft, so the MLP is replicated (Mapping.replicated_for_draft) to

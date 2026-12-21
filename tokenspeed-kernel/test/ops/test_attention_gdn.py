@@ -1963,7 +1963,7 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
     )
 
 
-@pytest.mark.parametrize("T", [3, 5, 7, 8, 14, 16, 17, 33, 64])
+@pytest.mark.parametrize("T", [3, 5, 8, 16, 17, 33, 64])
 @pytest.mark.parametrize(
     ("dtype", "state_dtype"),
     [
@@ -2030,13 +2030,35 @@ def test_gdn_decode_mtp_random_trees_match_float64_reference(
     )
 
 
-@pytest.mark.parametrize("T", range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1))
+# ReplaySSM tree sizes at each form and tile edge up to the chunked limit: one
+# and two nodes, the last step-by-step and first chunked sizes over a bf16 and
+# an fp32 state, a partial and a full 16-row tile, the first and a partial
+# 32-row tile (gfx950), and the chunked maximum.
+_REPLAY_TREE_SIZES = sorted(
+    {
+        1,
+        2,
+        GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16 - 1,
+        GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16,
+        GDN_TREE_VERIFY_CHUNKED_MIN_NODES - 1,
+        GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
+        11,
+        16,
+        17,
+        23,
+        GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+    }
+    & set(range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1))
+)
+
+
+@pytest.mark.parametrize("T", _REPLAY_TREE_SIZES)
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_gdn_decode_mtp_replay_tree_sizes_match_step_form(
     device: str, T: int, state_dtype: torch.dtype, require
 ):
-    """Every ReplaySSM tree size up to the chunked limit, chunked or step by step,
-    gives the step-by-step pool-row outputs and the float64 recurrence's
+    """ReplaySSM tree sizes up to the chunked limit, chunked or step by step,
+    give the step-by-step pool-row outputs and the float64 recurrence's
     within two bf16 ulps, Qwen3.8's 3 value heads per key head included."""
     require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
     q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(

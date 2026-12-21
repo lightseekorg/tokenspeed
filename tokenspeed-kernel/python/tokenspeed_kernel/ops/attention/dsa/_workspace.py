@@ -18,11 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Persistent DSA inputs shared across layers and graph replays."""
+"""Persistent decode inputs and per-forward prefill workspaces for DSA."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TypeVar
 
 import torch
@@ -48,3 +50,27 @@ def grown_constant(
         with persistent_workspace_region():
             buffers.append(make(size))
     return buffers[-1][:numel]
+
+
+_prefill_workspaces: ContextVar[dict | None] = ContextVar(
+    "dsa_prefill_workspaces", default=None
+)
+
+
+@contextmanager
+def dsa_prefill_workspaces(*, enabled: bool, scratch=None):
+    """Scope stream-local indexer plans to one forward.
+
+    When enabled, scratch may supply a frozen pool and its execution stream.
+    Exiting the context releases the plans and restores the previous scope.
+    """
+    token = _prefill_workspaces.set({"scratch": scratch} if enabled else None)
+    try:
+        yield
+    finally:
+        _prefill_workspaces.reset(token)
+
+
+def current_dsa_prefill_workspaces():
+    """Return this forward's stream-local workspace owners, if enabled."""
+    return _prefill_workspaces.get()

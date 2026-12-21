@@ -271,19 +271,6 @@ def _run_fresh_process(code: str, cwd) -> None:
     subprocess.run([sys.executable, "-c", code], env=env, cwd=cwd, check=True)
 
 
-def test_off_unless_loaded(tmp_path):
-    # A process that imports the module and runs GEMMs but loads no file keeps
-    # TunableOp off and writes no results file.
-    _run_fresh_process(
-        "import torch, tokenspeed_kernel.ops.gemm.hipblaslt\n"
-        f"a = torch.randn({TUNED_M}, {K}, device='cuda', dtype=torch.bfloat16)\n"
-        "torch.mm(a, a.t())\n"
-        "assert not torch.cuda.tunable.is_enabled()\n",
-        cwd=tmp_path,
-    )
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_online_tuning_adds_unlisted_gemms_in_memory(tuned_file, tmp_path):
     before = open(tuned_file, "rb").read()
     listed = next(
@@ -313,10 +300,16 @@ def test_online_tuning_adds_unlisted_gemms_in_memory(tuned_file, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_online_tuning_without_file(tmp_path):
+def test_off_unless_loaded_then_online_tuning_without_file(tmp_path):
+    # One fresh process for both checks, as starting one costs more than
+    # either. A process that imports the module and runs GEMMs but loads no
+    # file keeps TunableOp off; online tuning then tunes in memory only.
     _run_fresh_process(
         "import torch\n"
         "from tokenspeed_kernel.ops.gemm.hipblaslt import hipblaslt_online_tuning\n"
+        f"a = torch.randn({TUNED_M}, {K}, device='cuda', dtype=torch.bfloat16)\n"
+        "torch.mm(a, a.t())\n"
+        "assert not torch.cuda.tunable.is_enabled()\n"
         "with hipblaslt_online_tuning():\n"
         f"    x = torch.randn({UNTUNED_M}, {K}, device='cuda', dtype=torch.bfloat16)\n"
         f"    w = torch.randn({N}, {K}, device='cuda', dtype=torch.bfloat16)\n"

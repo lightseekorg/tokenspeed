@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import scheduler_perf_guard as guard
 
@@ -56,6 +58,8 @@ def test_per_sample_cost_cancels_setup():
     assert guard.per_sample(1000 + 10 * 50, 1000 + 40 * 50, 10, 40) == 50
     with pytest.raises(guard.GuardError):
         guard.per_sample(1, 2, 3, 3)
+    with pytest.raises(guard.GuardError):
+        guard.per_sample(100, 100, 1, 11)
 
 
 @pytest.mark.parametrize(
@@ -72,13 +76,35 @@ def test_instruction_budget(candidate, expected):
 
 
 def _results(
-    scale_admit: float, decode_admit_64k: float
+    scale_admit: float,
+    decode_admit_64k: float,
+    host_pinned_16k: float = 100.0,
+    host_query_16k: float = 200.0,
+    host_pinned_g1: float = 30.0,
+    host_mutate_16k: float = 1050.0,
+    waiting_1024_admit: float = 100.0,
+    waiting_1024_api: float = 1200.0,
+    aged_512_admit: float = 105.0,
 ) -> dict[str, dict[str, float]]:
-    results = {
-        case.name: {"api": 1000.0, "admit": 100.0} for case in guard.INSTRUCTION_CASES
-    }
+    results = {}
+    for case in guard.INSTRUCTION_CASES:
+        results[case.name] = {
+            metric: (
+                1000.0
+                if metric in ("api", "mutate")
+                else (200.0 if metric == "query" else 100.0)
+            )
+            for metric, _ in case.metrics
+        }
     results["full_cache_1m_hit0"]["api"] = 1000.0 * scale_admit
     results["decode_64k"]["admit"] = decode_admit_64k
+    results["host_stats_query_16k"]["pinned"] = host_pinned_16k
+    results["host_stats_query_16k"]["query"] = host_query_16k
+    results["host_stats_query_4k_g1"]["pinned"] = host_pinned_g1
+    results["host_stats_mutations_16k"]["mutate"] = host_mutate_16k
+    results["waiting_full_slots_1024"]["admit"] = waiting_1024_admit
+    results["waiting_full_slots_1024"]["api"] = waiting_1024_api
+    results["aged_cache_512_dspark"]["admit"] = aged_512_admit
     return results
 
 
@@ -118,6 +144,72 @@ def test_a_base_without_a_benchmark_bootstraps_its_cases():
     assert "within_budget" in guard.render_instructions(report)
 
 
+def test_host_stats_scaling_checks_block_on_bootstrap_and_catch_write_shift():
+    # Even on a bootstrap run (base predates host_stats), a full-table scan or
+    # a write-side scan in the candidate must fail immediately.
+    base = _results(1.0, 100.0)
+    for case in guard.INSTRUCTION_CASES:
+        if case.binary == guard.HOST_STATS:
+            del base[case.name]
+
+    ok = guard.instruction_report(base, _results(1.0, 100.0))
+    assert ok["status"] == "bootstrap"
+    assert _status(ok, "host_pinned_query_vs_entries") == "passed"
+    assert _status(ok, "host_summary_query_vs_entries") == "passed"
+    assert _status(ok, "host_pinned_query_vs_groups") == "passed"
+    assert _status(ok, "host_mutations_vs_entries") == "passed"
+
+    query_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, host_pinned_16k=390.0, host_query_16k=490.0)
+    )
+    assert query_scan["status"] == "regression"
+    assert _status(query_scan, "host_pinned_query_vs_entries") == "regression"
+    assert _status(query_scan, "host_summary_query_vs_entries") == "regression"
+
+    write_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, host_mutate_16k=3800.0)
+    )
+    assert write_scan["status"] == "regression"
+    assert _status(write_scan, "host_mutations_vs_entries") == "regression"
+
+    group_blowup = guard.instruction_report(
+        base, _results(1.0, 100.0, host_pinned_g1=10.0)
+    )
+    assert group_blowup["status"] == "regression"
+    assert _status(group_blowup, "host_pinned_query_vs_groups") == "regression"
+
+
+def test_waiting_queue_and_aged_cache_scaling_checks_block_on_bootstrap():
+    base = _results(1.0, 100.0)
+    for case in guard.INSTRUCTION_CASES:
+        if case.binary in (guard.WAITING_QUEUE, guard.AGED_CACHE):
+            del base[case.name]
+
+    ok = guard.instruction_report(base, _results(1.0, 100.0))
+    assert ok["status"] == "bootstrap"
+    assert _status(ok, "waiting_queue_full_slots_admit") == "passed"
+    assert _status(ok, "waiting_queue_full_slots_api") == "passed"
+    assert _status(ok, "aged_cache_admit_vs_parents") == "passed"
+
+    waiting_admit_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, waiting_1024_admit=390.0)
+    )
+    assert waiting_admit_scan["status"] == "regression"
+    assert _status(waiting_admit_scan, "waiting_queue_full_slots_admit") == "regression"
+
+    waiting_quadratic = guard.instruction_report(
+        base, _results(1.0, 100.0, waiting_1024_api=9000.0)
+    )
+    assert waiting_quadratic["status"] == "regression"
+    assert _status(waiting_quadratic, "waiting_queue_full_slots_api") == "regression"
+
+    aged_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, aged_512_admit=350.0)
+    )
+    assert aged_scan["status"] == "regression"
+    assert _status(aged_scan, "aged_cache_admit_vs_parents") == "regression"
+
+
 def test_timing_uses_the_median_round():
     # One slow round does not decide; two of three do.
     assert (
@@ -150,6 +242,199 @@ def test_round_change_compares_medians():
     assert delta == pytest.approx(2.0)
 
 
+def test_missing_required_symbols_parses_defined_code_symbols_only():
+    nm_output = "\n".join(
+        [
+            "00000000000f6c70 T tokenspeed::Scheduler::SubmitRequests(std::vector<int> const&)",
+            "00000000000afc70 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)",
+            "00000000000376cc t tokenspeed::Scheduler::Advance(int) (.cold)",
+            "000000000053ed20 d tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(int)",
+            "                 U tokenspeed::Scheduler::NextExecutionPlan(int)",
+        ]
+    )
+    symbols = guard.parse_defined_code_symbols(nm_output)
+    assert (
+        guard.missing_required_symbols(
+            symbols,
+            (
+                "tokenspeed::Scheduler::SubmitRequests(",
+                "tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(",
+                "tokenspeed::Scheduler::Advance(",
+            ),
+        )
+        == []
+    )
+    assert guard.missing_required_symbols(
+        symbols,
+        (
+            "tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(",
+            "tokenspeed::Scheduler::NextExecutionPlan(",
+        ),
+    ) == [
+        "tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(",
+        "tokenspeed::Scheduler::NextExecutionPlan(",
+    ]
+
+
+def _write_executable(path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def test_run_instructions_bootstraps_incompatible_base_but_requires_candidate_symbols(
+    tmp_path,
+):
+    candidate_dir = tmp_path / "candidate"
+    base_dir = tmp_path / "base"
+    candidate_dir.mkdir()
+    base_dir.mkdir()
+
+    all_binaries = {case.binary for case in guard.INSTRUCTION_CASES}
+    for binary in all_binaries:
+        (candidate_dir / binary).write_text("candidate\n", encoding="utf-8")
+        (base_dir / binary).write_text("base\n", encoding="utf-8")
+
+    nm_script = tmp_path / "fake-nm"
+    _write_executable(
+        nm_script,
+        """#!/bin/sh
+set -eu
+for arg do bin="$arg"; done
+name="${bin##*/}"
+dir="${bin%/*}"
+side="${dir##*/}"
+echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
+echo "0000000000001010 T tokenspeed::Scheduler::NextExecutionPlan(int)"
+echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
+echo "0000000000001030 T tokenspeed::CacheCoordinator::Admit(int)"
+if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
+  echo "0000000000002000 W tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(int)"
+  echo "0000000000002010 W tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(int)"
+  echo "0000000000002020 T tokenspeed::HostCache::CacheHostBlock(int)"
+  if [ "$side" = "candidate" ]; then
+    echo "0000000000002030 T tokenspeed::HostCache::NumPinnedHostCachedBlocks() const"
+  fi
+fi
+if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
+fi
+""",
+    )
+
+    valgrind_script = tmp_path / "fake-valgrind"
+    _write_executable(
+        valgrind_script,
+        """#!/bin/sh
+set -eu
+out=""
+for arg do
+  case "$arg" in
+    --callgrind-out-file=*) out="${arg#--callgrind-out-file=}" ;;
+  esac
+done
+stem="${out##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+total=$((1000 + samples * 100))
+printf 'events: Ir\\nsummary: %d\\ntotals: %d\\n' "$total" "$total" > "$out"
+""",
+    )
+
+    annotate_script = tmp_path / "fake-annotate"
+    _write_executable(
+        annotate_script,
+        """#!/bin/sh
+set -eu
+for arg do callgrind_file="$arg"; done
+stem="${callgrind_file##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+cost=$((500 + samples * 50))
+printf '  %d (50.00%%)  ???:tokenspeed::CacheCoordinator::Admit(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::NumPinnedHostCachedBlocks() [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\\n' "$cost"
+""",
+    )
+
+    out_dir = tmp_path / "out"
+    exit_code = guard.main(
+        [
+            "instructions",
+            "--candidate",
+            str(candidate_dir),
+            "--base",
+            str(base_dir),
+            "--output",
+            str(out_dir),
+            "--valgrind",
+            str(valgrind_script),
+            "--callgrind-annotate",
+            str(annotate_script),
+            "--nm",
+            str(nm_script),
+        ]
+    )
+    assert exit_code == 0
+    report = json.loads((out_dir / "instructions.json").read_text(encoding="utf-8"))
+    assert report["status"] == "bootstrap"
+    # Base missing toggle wrapper (aged_cache) or metric symbol (host_stats_query) bootstraps.
+    aged_comparisons = [
+        item for item in report["comparisons"] if item["case"].startswith("aged_cache_")
+    ]
+    assert {item["classification"] for item in aged_comparisons} == {"bootstrap"}
+    host_query_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("host_stats_query_")
+    ]
+    assert {item["classification"] for item in host_query_comparisons} == {"bootstrap"}
+    host_mut_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("host_stats_mutations_")
+    ]
+    assert {item["classification"] for item in host_mut_comparisons} == {
+        "within_budget"
+    }
+    full_comparisons = [
+        item for item in report["comparisons"] if item["case"].startswith("full_cache_")
+    ]
+    assert {item["classification"] for item in full_comparisons} == {"within_budget"}
+    assert _status(report, "aged_cache_admit_vs_parents") == "passed"
+    assert not (out_dir / "base" / "aged_cache_128_dspark-1.callgrind").exists()
+    assert not (out_dir / "base" / "host_stats_query_4k-1.callgrind").exists()
+    assert (out_dir / "candidate" / "aged_cache_128_dspark-1.callgrind").exists()
+
+    # Candidate missing a required toggle or metric symbol must fail immediately.
+    bad_nm = tmp_path / "fake-nm-missing-candidate"
+    _write_executable(
+        bad_nm,
+        """#!/bin/sh
+echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
+echo "0000000000001010 T tokenspeed::Scheduler::NextExecutionPlan(int)"
+echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
+""",
+    )
+    bad_exit = guard.main(
+        [
+            "instructions",
+            "--candidate",
+            str(candidate_dir),
+            "--base",
+            str(base_dir),
+            "--output",
+            str(tmp_path / "out-bad"),
+            "--valgrind",
+            str(valgrind_script),
+            "--callgrind-annotate",
+            str(annotate_script),
+            "--nm",
+            str(bad_nm),
+        ]
+    )
+    assert bad_exit == 2
+
+
 def test_a_candidate_without_benchmarks_is_an_error(tmp_path):
     exit_code = guard.main(
         [
@@ -164,6 +449,8 @@ def test_a_candidate_without_benchmarks_is_an_error(tmp_path):
             "valgrind",
             "--callgrind-annotate",
             "callgrind_annotate",
+            "--nm",
+            "nm",
         ]
     )
     assert exit_code == 2

@@ -344,6 +344,10 @@ std::int64_t plan_calls(const tokenspeed::Scheduler& scheduler) {
     return scheduler.PlanCalls();
 }
 
+bool has_unplanned_write_backs(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.HasUnplannedWriteBacks();
+}
+
 rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler) {
     rust::Vec<PeerLookupView> out;
     for (const tokenspeed::PeerLookupRequest& lookup : scheduler.TakePeerLookups()) {
@@ -679,6 +683,10 @@ rust::Slice<const std::uint8_t> kv_event_media(const tokenspeed::KvEventBatch& b
 
 std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
     return scheduler.RequestTokenSize(std::string(request_id));
+}
+
+rust::Vec<std::int32_t> live_decode_state_pages(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
+    return to_rust(scheduler.LiveDecodeStatePages(std::string(request_id)));
 }
 
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {

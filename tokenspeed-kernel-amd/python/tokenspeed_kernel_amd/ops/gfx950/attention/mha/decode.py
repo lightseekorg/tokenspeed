@@ -33,15 +33,18 @@ from tokenspeed_kernel_amd._extern import (
     release_wait_vmem,
     wave_uniform_i32,
 )
+from tokenspeed_kernel_amd._scratch import warmed_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _INV_LN2,
     _INV_LN2_VALUE,
     InputStrides,
+    async_copy_layout,
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_shared_layout,
     max,
     maximum,
     reject_block_scales,
@@ -80,7 +83,6 @@ _DECODE_MAX_BLOCK_M = 64
 # Sliding windows, or contexts, of at most this many pages are short: their
 # rows take one-wave work-groups, and their split counts follow the pages.
 _SHORT_WINDOW_PAGES = 16
-_SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 
 
 # ===-----------------------------------------------------------------------===#
@@ -119,7 +121,8 @@ class AttentionConfig:
     k_layout: gl.constexpr
     p_layout: gl.constexpr
     v_layout: gl.constexpr
-    load_layout: gl.constexpr
+    k_load_layout: gl.constexpr
+    v_load_layout: gl.constexpr
     store_layout: gl.constexpr
     reduce_layout: gl.constexpr
     k_smem_layout: gl.constexpr
@@ -172,10 +175,10 @@ class AttentionConfig:
             k_layout,
             p_layout,
             v_layout,
-            load_layout,
+            _,
             store_layout,
-            k_smem_layout,
-            v_smem_layout,
+            _,
+            _,
         ) = attention_layouts(
             HEAD_DIM,
             BLOCK_N,
@@ -185,6 +188,18 @@ class AttentionConfig:
             instr_shape=[16, 16, 32],
             fp8_pv_k_width=8,
         )
+        # K and V each keep the built-in's row order, which their LDS reads
+        # need to be free of bank conflicts, and each is copied with 128-bit
+        # loads that follow its own order.
+        load_vec = 128 // KV_DTYPE.primitive_bitwidth
+        k_smem_layout = kv_shared_layout(
+            k_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=True
+        )
+        v_smem_layout = kv_shared_layout(
+            v_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=False
+        )
+        k_load_layout = async_copy_layout(k_smem_layout, load_vec, NUM_WARPS)
+        v_load_layout = async_copy_layout(v_smem_layout, load_vec, NUM_WARPS)
         reduce_layout = gl.BlockedLayout([1, HEAD_DIM // 64], [1, 64], [1, 1], [1, 0])
 
         self.SM_SCALE = gl.constexpr(SM_SCALE)
@@ -233,7 +248,8 @@ class AttentionConfig:
         self.k_layout = gl.constexpr(k_layout)
         self.p_layout = gl.constexpr(p_layout)
         self.v_layout = gl.constexpr(v_layout)
-        self.load_layout = gl.constexpr(load_layout)
+        self.k_load_layout = gl.constexpr(k_load_layout)
+        self.v_load_layout = gl.constexpr(v_load_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.reduce_layout = gl.constexpr(reduce_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)
@@ -252,7 +268,6 @@ class AttentionProgram:
     k_cache_ptr: gl.tensor
     v_cache_ptr: gl.tensor
     page_table_ptr: gl.tensor
-    cache_seqlens_ptr: gl.tensor
     mid_o_ptr: gl.tensor
     mid_lse_ptr: gl.tensor
     batch: gl.tensor
@@ -275,7 +290,6 @@ class AttentionProgram:
         k_cache_ptr,
         v_cache_ptr,
         page_table_ptr,
-        cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
         batch,
@@ -295,7 +309,6 @@ class AttentionProgram:
         self.k_cache_ptr = k_cache_ptr
         self.v_cache_ptr = v_cache_ptr
         self.page_table_ptr = page_table_ptr
-        self.cache_seqlens_ptr = cache_seqlens_ptr
         self.mid_o_ptr = mid_o_ptr
         self.mid_lse_ptr = mid_lse_ptr
         self.batch = batch
@@ -384,7 +397,6 @@ class AttentionProgram:
             k_cache_ptr,
             v_cache_ptr,
             page_table_ptr,
-            cache_seqlens_ptr,
             mid_o_ptr,
             mid_lse_ptr,
             batch,
@@ -542,12 +554,13 @@ class AttentionProgram:
         return gl.where(self.cache_len > 0, page, 0)
 
     @gluon.jit
-    def page_tile_offsets(self):
+    def page_tile_offsets(self, load_layout: gl.constexpr):
         """Element offsets of a [BLOCK_N, HEAD_DIM] tile within a page, before
-        the KV head's offset."""
+        the KV head's offset, for copies in load_layout (cfg.k_load_layout or
+        cfg.v_load_layout)."""
         cfg = self.cfg
-        offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.load_layout))
-        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.load_layout))
+        offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, load_layout))
+        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, load_layout))
         return offs_n[:, None] * (cfg.NUM_KV_HEADS * cfg.HEAD_DIM) + offs_d[None, :]
 
     @gluon.jit
@@ -570,26 +583,33 @@ class AttentionProgram:
     @gluon.jit
     def issue_load_k(self, physical_page, k_smem):
         self.load_page_to_shared(
-            self.k_cache_ptr, physical_page, self.page_tile_offsets(), k_smem
+            self.k_cache_ptr,
+            physical_page,
+            self.page_tile_offsets(self.cfg.k_load_layout),
+            k_smem,
         )
         async_copy.commit_group()
 
     @gluon.jit
     def issue_load_v(self, physical_page, v_smem):
         self.load_page_to_shared(
-            self.v_cache_ptr, physical_page, self.page_tile_offsets(), v_smem
+            self.v_cache_ptr,
+            physical_page,
+            self.page_tile_offsets(self.cfg.v_load_layout),
+            v_smem,
         )
         async_copy.commit_group()
 
     @gluon.jit
-    def issue_load_kv(self, physical_page, tile_offsets, k_smem, v_smem):
-        """Copy one page of K and V into LDS as a single async group."""
+    def issue_load_kv(self, physical_page, k_offsets, v_offsets, k_smem, v_smem):
+        """Copy one page of K and V into LDS as a single async group; k_offsets
+        and v_offsets are their page_tile_offsets."""
         # load_page_indices leaves the page in a VGPR. A buffer descriptor
         # must be in SGPRs; without v_readfirstlane the compiler would wrap each
         # copy in a loop over distinct lane values.
         physical_page = wave_uniform_i32(physical_page)
-        self.load_page_to_shared(self.k_cache_ptr, physical_page, tile_offsets, k_smem)
-        self.load_page_to_shared(self.v_cache_ptr, physical_page, tile_offsets, v_smem)
+        self.load_page_to_shared(self.k_cache_ptr, physical_page, k_offsets, k_smem)
+        self.load_page_to_shared(self.v_cache_ptr, physical_page, v_offsets, v_smem)
         async_copy.commit_group()
 
     @gluon.jit
@@ -1213,11 +1233,13 @@ def stream_split_pipelined(
     next_pages = program.load_page_indices(
         program.split_start + iteration_tokens, NUM_STAGES
     )
-    tile_offsets = program.page_tile_offsets()
+    k_offsets = program.page_tile_offsets(cfg.k_load_layout)
+    v_offsets = program.page_tile_offsets(cfg.v_load_layout)
     for stage in gl.static_range(NUM_STAGES - 1):
         program.issue_load_kv(
             program.select_page(pages, stage),
-            tile_offsets,
+            k_offsets,
+            v_offsets,
             k_smem.index(stage),
             v_smem.index(stage),
         )
@@ -1237,7 +1259,8 @@ def stream_split_pipelined(
                 prefetch_page = program.select_page(next_pages, stage - 1)
             program.issue_load_kv(
                 prefetch_page,
-                tile_offsets,
+                k_offsets,
+                v_offsets,
                 k_smem.index((stage + NUM_STAGES - 1) % NUM_STAGES),
                 v_smem.index((stage + NUM_STAGES - 1) % NUM_STAGES),
             )
@@ -1705,22 +1728,16 @@ def _sliding_split_counters(
     Reusing that warmed allocation keeps the otherwise redundant ``zeros``
     launch out of every replay; the last-arriving split resets every counter.
     Batch size is part of the key, so independently captured graph shapes do
-    not alias one another.
+    not alias one another. A capture without that warmup zeroes its own
+    counters inside the graph.
     """
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    stream_id = int(torch.cuda.current_stream(device_index).cuda_stream)
-    key = (device_index, stream_id, num_requests, head_blocks)
-    counters = _SLIDING_SPLIT_COUNTERS.get(key)
-    if counters is None:
-        counters = torch.zeros(
-            (num_requests, head_blocks),
-            device=q.device,
-            dtype=torch.int32,
-        )
-        _SLIDING_SPLIT_COUNTERS[key] = counters
-    return counters
+    return warmed_stream_scratch(
+        ("mha_sliding_split_counters", num_requests, head_blocks),
+        q.device,
+        lambda: torch.zeros(
+            (num_requests, head_blocks), device=q.device, dtype=torch.int32
+        ),
+    )
 
 
 def _full_decode_stages(
@@ -2382,7 +2399,6 @@ def _locate_balanced(
         k_cache_ptr,
         v_cache_ptr,
         page_table_ptr,
-        cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
         request,
@@ -2467,11 +2483,13 @@ def _stream_balanced(
     next_pages = program.load_page_indices(
         program.split_start + iteration_tokens, NUM_STAGES
     )
-    tile_offsets = program.page_tile_offsets()
+    k_offsets = program.page_tile_offsets(cfg.k_load_layout)
+    v_offsets = program.page_tile_offsets(cfg.v_load_layout)
     for stage in gl.static_range(NUM_STAGES - 1):
         program.issue_load_kv(
             program.select_page(pages, stage),
-            tile_offsets,
+            k_offsets,
+            v_offsets,
             k_smem.index(stage),
             v_smem.index(stage),
         )
@@ -2488,7 +2506,8 @@ def _stream_balanced(
                 prefetch_page = program.select_page(next_pages, stage - 1)
             program.issue_load_kv(
                 prefetch_page,
-                tile_offsets,
+                k_offsets,
+                v_offsets,
                 k_smem.index((stage + NUM_STAGES - 1) % NUM_STAGES),
                 v_smem.index((stage + NUM_STAGES - 1) % NUM_STAGES),
             )

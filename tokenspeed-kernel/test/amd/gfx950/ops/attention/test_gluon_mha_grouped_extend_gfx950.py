@@ -658,14 +658,15 @@ def test_fp8_warp_pipeline_as_accurate_as_four_wave(
         assert error.mean() <= 1.1 * baseline_error.mean() + slack
 
 
-def fp8_case(queries, prefixes, *, heads, kv_heads):
-    """A full-attention, causal, head-dim-64 case with FP8 Q / K / V."""
+def fp8_case(queries, prefixes, *, heads, kv_heads, window):
+    """A causal, head-dim-64 case with FP8 Q / K / V; window -1 is full
+    attention."""
     case = make_case(
         queries,
         prefixes,
         heads=heads,
         kv_heads=kv_heads,
-        window=-1,
+        window=window,
         causal=True,
         sinks=False,
         head_dim=64,
@@ -679,26 +680,31 @@ def fp8_case(queries, prefixes, *, heads, kv_heads):
 
 
 @pytest.mark.parametrize(
-    "queries,prefixes",
+    "queries,prefixes,window",
     [
         # A served long-prefix chunk of one request (Muse Spark TP4: 32
         # query, 4 KV heads) at 156k cached keys.
-        pytest.param([2500], [156000], id="long-prefix-chunk"),
+        pytest.param([2500], [156000], -1, id="long-prefix-chunk"),
         # A short extend over a long prefix takes the split-K kernel.
-        pytest.param([150], [131072 + 5], id="split"),
+        pytest.param([150], [131072 + 5], -1, id="split"),
         # Several requests of unequal cached lengths, two rounds of
         # work-group pairs and more: four waves a SIMD.
-        pytest.param([4096] * 4, [49152, 102400, 151552, 200704], id="4-unequal"),
+        pytest.param([4096] * 4, [49152, 102400, 151552, 200704], -1, id="4-unequal"),
+        # A sliding-window chunk of one request over a long prefix.
+        pytest.param([2944], [142016], 2047, id="window"),
     ],
 )
 @pytest.mark.usefixtures("require_gfx950")
-def test_fp8_eight_wave_occupancy_keeps_every_bit(queries, prefixes, monkeypatch):
-    """The FP8 full-attention 8-wave tile, at four waves a SIMD, gives the
-    same output and LSE bits as at the compiler's occupancy, and repeats
-    bit for bit, for one request and for batches of several."""
+def test_fp8_eight_wave_occupancy_keeps_every_bit(
+    queries, prefixes, window, monkeypatch
+):
+    """The FP8 8-wave tile, at four waves a SIMD, gives the same output and
+    LSE bits as at the compiler's occupancy, and repeats bit for bit, for one
+    request and for batches of several, under full attention and a sliding
+    window."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha import extend
 
-    case = fp8_case(queries, prefixes, heads=32, kv_heads=4)
+    case = fp8_case(queries, prefixes, heads=32, kv_heads=4, window=window)
     assert uses_warp_pipeline(case)
     capped, capped_lse = case.invoke("gluon", return_lse=True)
     again, again_lse = case.invoke("gluon", return_lse=True)
@@ -720,21 +726,18 @@ def test_fp8_eight_wave_occupancy_keeps_every_bit(queries, prefixes, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "num_warps,element_size,window,share_cus,capped",
+    "num_warps,element_size,share_cus,capped",
     [
-        # Only the FP8 full-attention 8-wave tile of a launch that shares
-        # CUs (_shares_cus) takes the occupancy cap.
-        (8, 1, -1, True, True),
-        (8, 1, -1, False, False),
-        (8, 1, 2047, True, False),
-        (8, 2, -1, True, False),
-        (4, 1, -1, True, False),
-        (2, 1, -1, True, False),
+        # Only the FP8 8-wave tile of a launch that shares CUs (_shares_cus)
+        # takes the occupancy cap.
+        (8, 1, True, True),
+        (8, 1, False, False),
+        (8, 2, True, False),
+        (4, 1, True, False),
+        (2, 1, True, False),
     ],
 )
-def test_eight_wave_occupancy_selection(
-    num_warps, element_size, window, share_cus, capped
-):
+def test_eight_wave_occupancy_selection(num_warps, element_size, share_cus, capped):
     if not is_amd():
         pytest.importorskip(
             "tokenspeed_kernel_amd", reason="AMD kernel package is optional"
@@ -742,10 +745,7 @@ def test_eight_wave_occupancy_selection(
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha import extend
 
     options = extend._launch_options(
-        num_warps,
-        element_size=element_size,
-        window_left=window,
-        share_cus=share_cus,
+        num_warps, element_size=element_size, share_cus=share_cus
     )
     assert options["num_warps"] == num_warps
     assert options.get("waves_per_eu") == (4 if capped else None)
@@ -773,21 +773,25 @@ def test_several_requests_share_cus_from_two_rounds(batch, num_workgroups, share
     assert extend._shares_cus(batch, num_workgroups) == shares
 
 
-def _fp8_request_count_case(count: int) -> PagedCase:
+def _fp8_request_count_case(count: int, window: int) -> PagedCase:
     """count FP8 requests of 2,048 new rows behind 20,000 cached tokens.
 
     Equal prefixes keep the page-table width, a compile-time stride, fixed as
     a served page table's is; only the request count varies.
     """
-    return fp8_case([2048] * count, [20000] * count, heads=32, kv_heads=4)
+    return fp8_case(
+        [2048] * count, [20000] * count, heads=32, kv_heads=4, window=window
+    )
 
 
+@pytest.mark.parametrize("window", [-1, 2047])
 @pytest.mark.usefixtures("require_gfx950")
-def test_fp8_request_counts_compile_at_warmup():
+def test_fp8_request_counts_compile_at_warmup(window):
     """After one warm-up, no batch of 1-8 requests compiles at launch.
 
     The batches cross the shared-CU grid size (_shares_cus) at 4 requests of
-    2,048 rows on 4 KV heads.
+    2,048 rows on 4 KV heads. Under the 2047-key window, 1-4 requests take the
+    8-wave tile and more the 4-wave one.
     """
     from tokenspeed_kernel.ops.tuning import kernel_warmup
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha.extend import (
@@ -798,14 +802,14 @@ def test_fp8_request_counts_compile_at_warmup():
     from utils import assert_no_triton_compile
 
     with kernel_warmup(enabled=True):
-        _fp8_request_count_case(1).invoke("gluon", return_lse=True)
+        _fp8_request_count_case(1, window).invoke("gluon", return_lse=True)
     with assert_no_triton_compile(
         gluon_mha_extend_gfx950,
         gluon_mha_extend_split_gfx950,
         gluon_mha_extend_reduce_gfx950,
     ):
         for count in range(1, 9):
-            _fp8_request_count_case(count).invoke("gluon", return_lse=True)
+            _fp8_request_count_case(count, window).invoke("gluon", return_lse=True)
 
 
 @pytest.mark.usefixtures("require_gfx950")
@@ -828,11 +832,13 @@ def test_fp8_request_count_keeps_bits_and_compiles_at_warmup():
 
     # 150 rows over 20000 keys split the KV stream.
     queries, prefix = 150, 20000
-    two = fp8_case([queries, queries], [prefix, prefix], heads=16, kv_heads=2)
+    two = fp8_case(
+        [queries, queries], [prefix, prefix], heads=16, kv_heads=2, window=-1
+    )
     # The second request repeats the first: same queries, same pages.
     two.q[queries:] = two.q[:queries]
     two.table[1] = two.table[0]
-    one = fp8_case([queries], [prefix], heads=16, kv_heads=2)
+    one = fp8_case([queries], [prefix], heads=16, kv_heads=2, window=-1)
     one = dataclasses.replace(
         one, q=two.q[:queries], k=two.k, v=two.v, table=two.table[:1]
     )
@@ -866,10 +872,16 @@ def test_xcd_head_order_keeps_every_bit(heads, kv_heads, queries, prefix):
     """The unsplit kernel places each KV head's workgroups on their own XCDs.
     Every workgroup still computes one (query block, head), so a request's
     output equals the oracle and repeats bit for bit beside another request."""
-    two = fp8_case([queries, queries], [prefix, prefix], heads=heads, kv_heads=kv_heads)
+    two = fp8_case(
+        [queries, queries],
+        [prefix, prefix],
+        heads=heads,
+        kv_heads=kv_heads,
+        window=-1,
+    )
     two.q[queries:] = two.q[:queries]
     two.table[1] = two.table[0]
-    one = fp8_case([queries], [prefix], heads=heads, kv_heads=kv_heads)
+    one = fp8_case([queries], [prefix], heads=heads, kv_heads=kv_heads, window=-1)
     one = dataclasses.replace(
         one, q=two.q[:queries], k=two.k, v=two.v, table=two.table[:1]
     )
@@ -909,7 +921,7 @@ def test_extend_rejects_head_slices_of_the_cache():
 def test_fp8_eight_wave_reads_pages_past_int32_range():
     # The FP8 8-wave tile computes each KV page base in 64-bit too: pages past
     # 2**31 elements read exactly what the same pages read in a small pool.
-    case = fp8_case([256], [20000], heads=32, kv_heads=4)
+    case = fp8_case([256], [20000], heads=32, kv_heads=4, window=-1)
     assert uses_warp_pipeline(case)
     expected = case.invoke("gluon", return_lse=False)
     (k_far, v_far), far_table = move_pages_past_int32((case.k, case.v), case.table)

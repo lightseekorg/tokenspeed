@@ -118,7 +118,7 @@ struct HostCacheStats {
 
 class Scheduler {
 public:
-    explicit Scheduler(SchedulerConfig config);
+    explicit Scheduler(const SchedulerConfig& config);
     Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
     // Detaches the KV event sink first: members destroyed after the KV event
     // index (in-flight transfers, pending Host stores) still release holds.
@@ -296,6 +296,12 @@ public:
     bool PeerLeaseHeld(const PeerLeaseId& lease) const { return peer_exports_ && peer_exports_->Held(lease); }
     // Plans built so far: no cache entry leaves between two plans.
     std::int64_t PlanCalls() const { return plan_calls_; }
+    // Pinned Host stores started but not yet carried by any plan
+    // (SchedulerConfig::host_store_hold_max_plans). While true, the engine is
+    // not idle: a held store names Device pages and Host blocks, and only a
+    // later plan emits it, so the event loop must keep planning (a plan with
+    // no forward emits every held store) and must not release memory under it.
+    bool HasUnplannedWriteBacks() const { return !held_write_backs_.empty(); }
     struct PeerStats {
         std::size_t leases{0};
         std::size_t pinned_blocks{0};
@@ -384,6 +390,9 @@ public:
     // Excludes local prefill compute and aborted-transfer cleanup.
     std::size_t PrefillInflightSize() const;
     std::int32_t RequestTokenSize(const std::string& id) const;
+    // Before Finish releases the request's tables, identify the in-place
+    // decode State sources by cache group. Zero denotes an absent page.
+    std::vector<std::int32_t> LiveDecodeStatePages(const std::string& id) const;
     // Only fused, page-less requests can finish without the normal forward/PD
     // completion fence. This is a read-only check for the head event channel.
     bool CanAbortBeforeAdmission(const std::string& id) const;
@@ -496,6 +505,10 @@ private:
         // (prefill_chunk_yield_tokens) cut shorter than the budget allowed;
         // the phases clear it before each attempt.
         bool chunk_gave_way{false};
+        // Set by the restore phase when a landed image waited for capacity
+        // (scheduleReadmission). Like capacity_blocked, it makes the plan
+        // emit the pinned Host stores the scheduler holds (BuiltOperations).
+        bool readmission_blocked{false};
 
         void NoteCapacityBlocked(Request* request) {
             if (capacity_blocker == nullptr) {
@@ -518,6 +531,11 @@ private:
         // holds pages, so no release can fund it: the one the no-progress
         // abort takes (NextExecutionPlan).
         Request* blocked_alone{nullptr};
+        // Whether an admission or a restore waited for capacity in this
+        // build: the plan then emits every pinned Host store the scheduler
+        // holds, so the ACK that frees their pages can land
+        // (NextExecutionPlan).
+        bool emit_held_write_backs{false};
     };
     BuiltOperations buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
                                            std::vector<WriteBackOperation>& write_back_operations, PlanOptions options);
@@ -669,6 +687,9 @@ private:
     // and one whose finish overtook an overlapped decode settles with that
     // decode's result -- paused or not, plan or no plan.
     void settleFinishedRequests();
+    // Queues a pinned Host store for a later plan's emission
+    // (held_write_backs_), stamping the hold's age and counting its transfers.
+    void holdWriteBack(WriteBackOperation store);
     void publishCompletedPages(Request& request);
     struct SharedL2WriteSources {
         std::int32_t first_store_page{0};
@@ -1106,7 +1127,16 @@ private:
     bool storage_allowed_{false};
     std::uint64_t storage_pressure_bypasses_{0};
     bool forward_allowed_{true};
-    std::vector<WriteBackOperation> pending_write_back_operations_;
+    // Pinned Host stores no plan has carried yet: finishes' stores started
+    // between plans and the publications decode-only plans held back
+    // (NextExecutionPlan, docs/design/scheduler.md §2). Their tickets are in
+    // flight from the first, so later stores skip their keys and the gates on
+    // pinned stores (maybeRetractForCapacity, lone-request compaction) see
+    // them. held_since_plan_ is the plan_calls_ value when the oldest was
+    // started (empty when nothing is held) and held_blocks_ their transfers.
+    std::vector<WriteBackOperation> held_write_backs_;
+    std::optional<std::int64_t> held_since_plan_{};
+    std::size_t held_blocks_{0};
     // Decoded endpoints of deferred-decode-state groups that a retraction
     // published while peers can pin: gathered while a plan is built, then
     // held under that plan's state_commit_fence until the runtime

@@ -125,7 +125,7 @@ def _register(registry, invariant, *, graph, indexer_graph=True):
         )
 
 
-def _backend(index_k_format="bf16", backend_cls=DSABackend, *, index_kpool=None):
+def _backend(index_k_format="bf16", *, index_kpool=None):
     spec = DSAConfig(
         backend_name="dsa",
         num_attention_heads=4,
@@ -156,7 +156,7 @@ def _backend(index_k_format="bf16", backend_cls=DSABackend, *, index_kpool=None)
         components=(spec,),
         speculative_num_draft_tokens=2,
     )
-    return backend_cls(config, spec, kernel_page_size=64)
+    return DSABackend(config, spec, kernel_page_size=64)
 
 
 @pytest.fixture
@@ -166,38 +166,6 @@ def decode_metadata():
         page_table=torch.zeros((1, 1), dtype=torch.int32),
         seq_lens=torch.tensor([8], dtype=torch.int32),
     )
-
-
-def test_dots3_keeps_page_planar_topk_with_batch_invariant_attention(
-    registry, decode_metadata
-):
-    from tokenspeed.runtime.layers.attention.backends.dots3_note import (
-        Dots3NoteDSABackend,
-    )
-
-    _register(registry, True, graph=False)
-    # Only the attention cores require batch invariance on this path.
-    registry.register(
-        KernelSpec(
-            name="page_planar_topk",
-            family="attention",
-            mode="dsa_decode_topk",
-            solution="public_reference",
-            format_signatures=format_signatures(
-                ("q", "weights"), "dense", {torch.bfloat16}
-            ),
-            traits={
-                "index_k_layout": frozenset({"page_planar"}),
-                "logits_dtype": frozenset({torch.float32}),
-            },
-        ),
-        lambda **kwargs: pytest.fail("planning must not run the scorer"),
-    )
-    backend = _backend(index_k_format="fp8_scaled", backend_cls=Dots3NoteDSABackend)
-    backend._refresh_indexer_plan(decode_metadata, decode_metadata.seq_lens[:, None])
-    plan = decode_metadata._dsa_plan
-    assert plan.kernel.name == "page_planar_topk"
-    assert plan.schedule is None
 
 
 @pytest.mark.parametrize("fmt", ["bf16", "fp8_scaled"])

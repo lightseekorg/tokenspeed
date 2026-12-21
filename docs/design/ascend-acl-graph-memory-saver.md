@@ -25,7 +25,7 @@ The following table defines the retention invariant for each storage category:
 | Target parameters | `cpu_backup` preserves bytes; explicit `discard` requires a model-owned complete in-place checkpoint contract and an immutable-buffer inventory. |
 | Independent draft parameters | `retain` uses CPU backup; `refresh` requires complete target and draft streams in one version. The target alone owns shared parameters. |
 | Persistent buffers | `executor_inputs`, `runtime_states`, `attention_state`, and `workspace` alias `PoolKey("weights", CPU_BACKUP, "persistent_buffers")`, distinct from parameter-discard pools. Contents and addresses survive either parameter policy. |
-| Device KV | Discard and clear on wake; synchronize zeroing before admission. Target and draft share the arena. Scheduler cache references are cleared after release readiness agreement. |
+| Device KV | With target weights on `cpu_backup`, back up and restore; otherwise discard and clear on wake, synchronizing zeroing before admission. Target and draft share the arena. Scheduler cache references are cleared after release readiness agreement. |
 | Decode graph private pool | Default `discard` releases temporary storage; `cpu_backup` preserves its contents in host memory. Executables and reserved virtual addresses survive. |
 | Communication and unmanaged storage | HCCL groups, communication workspaces, and allocations outside managed regions stay resident. |
 
@@ -65,7 +65,7 @@ See the [decode data contract](unified_path.md).
    addresses, shapes, strides, and dtypes stay unchanged. Every rank agrees on
    admission and final commit, including cache namespace publication, before KV
    can wake. Complete discard loads also converge errors before post-load hooks.
-4. Resume KV, clear its arena, complete all-rank wake, then admit requests
+4. Resume KV, clear its arena unless it was backed up, complete all-rank wake, then admit requests
    using the original ACL Graph.
 
 Disk updates use the existing checkpoint reader and model loading hooks.

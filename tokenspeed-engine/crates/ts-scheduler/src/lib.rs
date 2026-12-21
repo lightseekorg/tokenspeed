@@ -1113,6 +1113,7 @@ mod ffi {
         fn peer_lease_can_pin(scheduler: &Scheduler, lease: &PeerLeaseView) -> bool;
         fn peer_lease_held(scheduler: &Scheduler, lease: &PeerLeaseView) -> bool;
         fn plan_calls(scheduler: &Scheduler) -> i64;
+        fn has_unplanned_write_backs(scheduler: &Scheduler) -> bool;
         fn take_peer_pin_samples(scheduler: Pin<&mut Scheduler>) -> Vec<PinSampleView>;
         fn peer_stats(scheduler: &Scheduler) -> PeerStatsView;
         fn demote_sessions(
@@ -1154,6 +1155,7 @@ mod ffi {
         fn kv_event_tokens(batch: &KvEventBatch) -> &[i32];
         fn kv_event_media(batch: &KvEventBatch) -> &[u8];
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
+        fn live_decode_state_pages(scheduler: &Scheduler, request_id: &str) -> Vec<i32>;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
         fn defers_decode_state(scheduler: &Scheduler) -> bool;
         fn disk_has_quarantined(scheduler: &Scheduler) -> bool;
@@ -1627,6 +1629,13 @@ impl Scheduler {
         ffi::plan_calls(self.get())
     }
 
+    /// Whether the scheduler holds a pinned Host store that no plan has
+    /// emitted yet (the Host store hold): the next plan without a forward
+    /// emits it, so the engine is not idle until then.
+    pub fn has_unplanned_write_backs(&self) -> bool {
+        ffi::has_unplanned_write_backs(self.get())
+    }
+
     /// Drain hard pins released or expired since the last sample.
     pub fn take_peer_pin_samples(&mut self) -> Vec<PinSampleView> {
         ffi::take_peer_pin_samples(self.pinned())
@@ -1706,6 +1715,15 @@ impl Scheduler {
     /// scheduler does not hold.
     pub fn request_token_size(&self, request_id: &str) -> i32 {
         ffi::request_token_size(self.get(), request_id)
+    }
+
+    /// Device State pages the request can still update in place, by group.
+    /// Query before advancing the batch that finishes the request.
+    pub fn live_decode_state_pages(&self, request_id: &str) -> impl Iterator<Item = (u32, i32)> {
+        ffi::live_decode_state_pages(self.get(), request_id)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(group, page)| (page != 0).then_some((group as u32, page)))
     }
 
     /// Whether the request holds no pages yet, so an abort can finish it

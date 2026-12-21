@@ -1412,7 +1412,7 @@ def row_mirror_leaves(fresh_registry, h100_platform):
             logits = (logits * kwargs["weights"][token, :, None]).sum(0)
             logits = logits * kwargs["softmax_scale"]
             count = min(kwargs["topk"], end - start)
-            rows[token, :count] = logits.topk(count).indices + start
+            rows[token, :count] = logits.topk(count).indices
             lens[token] = count
         return rows, lens
 
@@ -1507,7 +1507,7 @@ def test_row_mirror_preserves_scoring(row_mirror_leaves, dispatch, empty, dtype)
     for result, reference in zip(actual, expected):
         torch.testing.assert_close(result, reference)
     if not empty:
-        assert actual[0].tolist() == [[2, 1], [6, 5]]
+        assert actual[0].tolist() == [[2, 1], [3, 2]]
         assert actual[1].tolist() == [2, 2]
 
 
@@ -1524,7 +1524,7 @@ def test_row_mirror_rejects_unsupported_provider(row_mirror_leaves, dispatch):
         _run_row_mirror(row_starts_cpu=torch.tensor([0, 3], dtype=torch.int32), **extra)
     # Explicit None has the same meaning as omission, including on saved plans.
     rows, lens = _run_row_mirror(row_starts_cpu=None, **extra)
-    assert rows.tolist() == [[2, 1], [6, 5]]
+    assert rows.tolist() == [[2, 1], [3, 2]]
     assert lens.tolist() == [2, 2]
 
 
@@ -1575,7 +1575,7 @@ def test_row_mirror_with_gathered_keys_and_candidate_lengths(
     )
     assert row_mirror_leaves[-1][0] is starts
     assert row_mirror_leaves[-1][1] is lengths
-    assert rows.tolist() == [[2, -1], [4, 3], [7, 6], [-1, -1]]
+    assert rows.tolist() == [[0, -1], [2, 1], [1, 0], [-1, -1]]
     assert lens.tolist() == [1, 2, 2, 0]
 
 

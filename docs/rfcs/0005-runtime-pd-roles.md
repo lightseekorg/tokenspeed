@@ -2,7 +2,8 @@
 
 # RFC 0005: Runtime prefill and decode role switches
 
-Status: Draft for discussion. Builds on
+Status: Draft for discussion; the decode role already serves as a peer
+holder. Builds on
 [RFC 0004 (peer prefix sharing)](0004-peer-prefix-sharing.md) and lifts its
 exclusion of the decode role.
 

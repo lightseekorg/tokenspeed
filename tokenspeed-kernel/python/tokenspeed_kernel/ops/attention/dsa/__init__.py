@@ -22,15 +22,24 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from dataclasses import dataclass
 from typing import Callable
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import (
+    attention_format_signature,
+    mxfp8_attention_format_signature,
+)
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     candidate_record_width,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
     compact_index_pages,
+)
+from tokenspeed_kernel.ops.attention.dsa._workspace import (
+    current_dsa_prefill_workspaces,
+    dsa_prefill_workspaces,
 )
 from tokenspeed_kernel.platform import PlatformInfo, current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -43,7 +52,6 @@ from tokenspeed_kernel.selection import (
     select_kernel,
 )
 from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
     FormatSignature,
     ScaleFormat,
     dense_tensor_format,
@@ -60,8 +68,7 @@ from tokenspeed_kernel.traits import (
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
 
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
+_THROWAWAY_CAPTURE_DIR = os.environ.get("TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR")
 
 
 @dataclass(frozen=True)
@@ -77,12 +84,6 @@ def prepare_dsa_resources(*, group, rank, heads):
     """Select and allocate DSA communication resources outside graph capture."""
     return select_kernel("attention", "dsa_prepare_resources", format_signature())(
         group=group, rank=rank, heads=heads
-    )
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
     )
 
 
@@ -147,7 +148,7 @@ def dsa_quantize_index_query_mxfp4(
     kernel = select_kernel(
         "attention",
         "dsa_quantize_index_query_mxfp4",
-        _attention_format_signature(x=q),
+        attention_format_signature(x=q),
         traits={
             "inputs_aligned": aligned,
             "weights_dtype": None if query_weights is None else query_weights.dtype,
@@ -181,7 +182,7 @@ def dsa_interleave_rope(
     kernel = select_kernel(
         "attention",
         "dsa_interleave_rope",
-        _attention_format_signature(tensor=tensor),
+        attention_format_signature(tensor=tensor),
         traits={"rope_dim": int(rope_dim)},
     )
     return kernel(
@@ -189,17 +190,6 @@ def dsa_interleave_rope(
         positions=positions,
         cos_sin_cache=cos_sin_cache,
         rope_dim=rope_dim,
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
     )
 
 
@@ -220,11 +210,11 @@ def _blockscaled_signature_and_scales(
         assert (
             k_scale is not None and v_scale is not None
         ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
+        signature = mxfp8_attention_format_signature(
             q=q, k_cache=k_cache, v_cache=v_cache
         )
     else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
+        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
     return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
@@ -653,7 +643,7 @@ def dsa_decode(
         "topk_layout": "global_slots",
         "slot_order": slot_order,
     }
-    signature = _attention_format_signature(q=q)
+    signature = attention_format_signature(q=q)
     if kernel_plan is not None:
         kernel_plan.validate(
             "attention",
@@ -856,7 +846,7 @@ def dsa_decode_projected_value(
     kernel = select_kernel(
         "attention",
         "dsa_decode_projected_value",
-        _attention_format_signature(q=q),
+        attention_format_signature(q=q),
         traits={
             **_projected_value_traits(
                 tokens=tokens,
@@ -997,7 +987,7 @@ def dsa_prefill(
         "topk_layout": "global_slots",
         "slot_order": slot_order,
     }
-    signature = _attention_format_signature(q=q)
+    signature = attention_format_signature(q=q)
     if kernel_plan is not None:
         kernel_plan.validate(
             "attention",
@@ -1268,7 +1258,7 @@ def _dsa_dcp_records(
     kernel = select_kernel(
         "attention",
         op,
-        _attention_format_signature(q=q),
+        attention_format_signature(q=q),
         traits=traits,
         solution=solution,
     )
@@ -1959,7 +1949,7 @@ def dsa_merge_candidates(
     kernel = select_kernel(
         "attention",
         "dsa_merge_candidates",
-        _attention_format_signature(records=records),
+        attention_format_signature(records=records),
         # Leaves gate on the sizes through their problem filters.
         traits={
             "topk": topk,
@@ -2067,7 +2057,7 @@ def dsa_select_owned_candidates(
     kernel = select_kernel(
         "attention",
         "dsa_select_owned_candidates",
-        _attention_format_signature(scores=scores),
+        attention_format_signature(scores=scores),
         traits=_owned_selection_traits(
             ranks=scores.shape[0],
             rows=scores.shape[1],
@@ -2149,7 +2139,7 @@ def dsa_send_owned_topm(
     kernel = select_kernel(
         "attention",
         "dsa_send_owned_topm",
-        _attention_format_signature(scores=scores),
+        attention_format_signature(scores=scores),
         traits=_owned_topm_traits(ranks=ranks, topk=topk, sent=out.shape[1]),
         solution=solution,
     )
@@ -2206,7 +2196,7 @@ def dsa_select_owned_topm(
     kernel = select_kernel(
         "attention",
         "dsa_select_owned_topm",
-        _attention_format_signature(scores=gathered),
+        attention_format_signature(scores=gathered),
         traits=_owned_topm_traits(
             ranks=gathered.shape[0], topk=topk, sent=gathered.shape[2]
         ),
@@ -2521,8 +2511,9 @@ def dsa_prefill_topk(
     kv_workspace_slots must be int64; row_starts and row_ends must be int32.
 
     Returns:
-        Tuple of workspace row ids and valid counts. Returned indices are
-        absolute row ids into kv_workspace_slots; invalid entries are -1.
+        Request-relative positions and valid counts. Position ``p`` in row
+        ``i`` selects ``kv_workspace_slots[row_starts[i] + p]``. Invalid
+        entries are -1.
     """
     if candidate_lens_cpu is not None and (
         candidate_lens_cpu.device.type != "cpu"
@@ -2558,6 +2549,12 @@ def dsa_prefill_topk(
         "page_size": None if page_size is None else int(page_size),
         "topk": int(topk),
     }
+    if solution == "flashinfer_throwaway" and q.shape[0] and slot_order == "selection":
+        # Use the padded key capacity in the selection cache key, so nearby
+        # request lengths reuse the model-specific choice.
+        traits.update(
+            workspace_capacity=1 << max(0, kv_workspace_slots.numel() - 1).bit_length(),
+        )
     if (index_k_fp8 is None) != (index_k_scale is None):
         raise ValueError(
             "index_k_fp8 and index_k_scale must be provided together for "
@@ -2650,6 +2647,18 @@ def dsa_prefill_topk(
     ShapeCapture.get().record(
         "attention", "dsa_prefill_topk", kernel.name, q.dtype, shape_params
     )
+    if _THROWAWAY_CAPTURE_DIR:
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+            record_prefill_dispatch,
+        )
+
+        record_prefill_dispatch(
+            _THROWAWAY_CAPTURE_DIR,
+            kernel.name,
+            candidate_lens_cpu,
+            len(q),
+            kv_workspace_slots.numel(),
+        )
     with kernel_scope(
         "attention",
         "dsa_prefill_topk",
@@ -2723,7 +2732,7 @@ def dsa_paged_score(
     kernel = select_kernel(
         "attention",
         "dsa_paged_score",
-        _attention_format_signature(
+        attention_format_signature(
             q=q,
             index_k_cache=index_k_cache,
             weights=weights,
@@ -3207,6 +3216,13 @@ import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.flashinfer  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import (  # noqa: E402
+    PREFILL_THROWAWAY_MAX_KEYS,
+    PREFILL_THROWAWAY_MIN_KEYS,
+    supports_prefill_throwaway,
+    validate_prefill_throwaway_backend,
+    warmup_dsa_prefill_topk,
+)
 import tokenspeed_kernel.ops.attention.dsa.flashinfer_prims  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.gluon  # noqa: E402,F401
@@ -3217,6 +3233,13 @@ if current_platform().is_npu:
 # isort: on
 
 __all__ = [
+    "PREFILL_THROWAWAY_MAX_KEYS",
+    "PREFILL_THROWAWAY_MIN_KEYS",
+    "current_dsa_prefill_workspaces",
+    "dsa_prefill_workspaces",
+    "observe_dsa_request_recovery",
+    "supports_prefill_throwaway",
+    "validate_prefill_throwaway_backend",
     "CANDIDATE_LENS_CPU_FEATURE",
     "INDEX_CANDIDATE_PAGES_FEATURE",
     "INDEX_CANDIDATE_SCORES_OUT_FEATURE",
@@ -3243,6 +3266,7 @@ __all__ = [
     "dsa_prefill_dcp_records",
     "dsa_prefill_dcp_records_supported",
     "dsa_prefill_topk",
+    "warmup_dsa_prefill_topk",
     "dsa_decode_topk",
     "dsa_plan",
     "dsa_quantize_index_query_mxfp4",
@@ -3251,3 +3275,20 @@ __all__ = [
     "plan_dsa_topk",
     "select_dsa_prefill_topk_for_rows",
 ]
+
+
+def observe_dsa_request_recovery(
+    directory, requests, layer, *, rank, size, group, split
+):
+    """Return a context for recording one layer's per-request recovery counts.
+
+    requests maps packed KV offsets to request IDs. The TP rank, size and
+    group determine how to aggregate split rows before writing to directory.
+    """
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+        observe_requests,
+    )
+
+    return observe_requests(
+        directory, requests, layer, rank=rank, size=size, group=group, split=split
+    )
