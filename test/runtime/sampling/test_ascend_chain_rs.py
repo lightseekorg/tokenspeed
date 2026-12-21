@@ -27,7 +27,7 @@ pytest.importorskip("torch_npu")
 pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="requires Ascend")
 
 
-def new_backend(width):
+def new_backend(width, *, role=None):
     from tokenspeed.runtime.sampling.backends.ascend_full import (
         AscendFullSamplingBackend,
     )
@@ -45,6 +45,7 @@ def new_backend(width):
             vocab_size=512,
             device="npu",
             enable_tp_sync=False,
+            disaggregation_mode=role,
         )
     )
 
@@ -63,10 +64,12 @@ def backend_and_slots(width):
     return backend, torch.tensor(slots, device="npu")
 
 
-def test_w8_graph_reads_new_proposals_at_the_same_slots():
+@pytest.mark.parametrize("sparse", [False, True])
+def test_w8_graph_reads_new_proposals_at_the_same_slots(sparse):
     """With a fixed coin of .75 and p=.5, changing q from .5 to 1 rejects."""
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
 
     backend, slots = backend_and_slots(width=8)
     candidates = torch.ones((4, 8), device="npu", dtype=torch.int32)
@@ -83,25 +86,46 @@ def test_w8_graph_reads_new_proposals_at_the_same_slots():
             LogitsProcessorOutput(logits), info, candidates, tree=None
         )
 
+    lanes = DraftTreeQ.zeros(6, 7, 2, 8, "npu")
+    info.draft_q = lanes
+    with pytest.raises(ValueError, match="exactly one"):
+        run()
     info.draft_probs = None
+    info.draft_q = None
     with pytest.raises(RuntimeError, match="recorded FP32 draft_probs"):
         run()
     info.draft_probs = proposals[:, :7]
     with pytest.raises(RuntimeError, match="draft_probs geometry"):
         run()
-    info.draft_probs = proposals
+    if sparse:
+        info.draft_probs = None
+        lanes.slot[:, 1:] = torch.arange(7, dtype=torch.int32, device="npu")
+        lanes.q_ids[:] = torch.tensor([1, 2], dtype=torch.int32, device="npu")
+        lanes.q.fill_(0.5)
+        info.draft_q = lanes
+        pair = lanes.q[2, 3]
+    else:
+        info.draft_probs = proposals
+        pair = proposals[2, 3, 1:3]
     _, lengths = run()
     assert lengths.tolist() == [8] * 4
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         tokens, lengths = run()
-    proposals[2, 3, 1:3] = torch.tensor([1.0, 0.0], device="npu")
+    pair.copy_(torch.tensor([1.0, 0.0], device="npu"))
     graph.replay()
     assert lengths.tolist() == [8, 4, 8, 8]
     assert tokens.view(4, 8)[1, :4].tolist() == [1, 1, 1, 2]
-    proposals[2, 3, 1:3] = 0.5
+    pair.fill_(0.5)
     graph.replay()
     assert lengths.tolist() == [8] * 4
+    if sparse:
+        # A missing proposal ends the prefix even if the target redraws the same ID.
+        lanes.slot[2, 4] = -1
+        backend._final_coins_buf.fill_(0.25)
+        graph.replay()
+        assert lengths.tolist() == [8, 4, 8, 8]
+        assert tokens.view(4, 8)[1, 3].item() == 1
 
 
 def test_position_draws_follow_each_rejection_or_bonus():
@@ -498,3 +522,94 @@ def test_dummy_w8_consumes_deterministic_proposals():
     assert lengths.tolist() == [8] * 4
     assert torch.equal(tokens.view(4, 8)[:, :7], candidates[:, 1:])
     assert tokens.view(4, 8)[:, 7].tolist() == [13] * 4
+
+
+@pytest.mark.parametrize("width", [1, 8])
+@pytest.mark.parametrize(
+    "penalty", ["presence_penalty", "frequency_penalty", "repetition_penalty"]
+)
+def test_pd_counts_remote_anchor_once_across_replay_and_restore(width, penalty):
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    backend = new_backend(width, role="decode")
+    params = SamplingParams(temperature=0.0, **{penalty: 2.0})
+    slots = torch.tensor([1], device="npu")
+    candidates = torch.full((1, width), 17, dtype=torch.int32, device="npu")
+    logits = torch.full((width, 512), -100.0, device="npu")
+    # The remote first token is 17. Any of these penalties puts 18 ahead of it.
+    logits[:, 17] = 2
+    logits[:, 18] = 1.5
+    info = SamplingBatchInfo(req_pool_indices=slots)
+    if width > 1:
+        info.draft_probs = torch.zeros((6, width, 512), device="npu")
+        info.draft_probs[:, :-1, 17] = 1
+
+    def run():
+        return backend.verify(
+            LogitsProcessorOutput(logits), info, candidates, tree=None
+        )
+
+    backend.prepare_step([10], [1], [params], width)
+    run()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        tokens, lengths = run()
+
+    # Reuse the warm-up slot for a fresh admission under the captured graph.
+    backend.prepare_step([11], [1], [params], width)
+    graph.replay()
+    assert (tokens[0].item(), lengths.item()) == (18, 1)
+    assert backend._counts[1, 17:19].tolist() == [1, 1]
+
+    image = torch.empty(backend.slot_state_bytes(), dtype=torch.uint8, pin_memory=True)
+    backend.export_slot_state(1, image, None, admission_id=11)
+    torch.npu.synchronize()
+    backend.prepare_step([12], [2], [params], width)
+    backend.import_slot_state(2, image, None, admission_id=11)
+    slots.fill_(2)
+    candidates[:, 0] = 18
+    logits[:, 19] = 5
+    backend.prepare_step([11], [2], [params], width)
+    graph.replay()
+    assert tokens[0].item() == 19
+    assert backend._counts[2, 17:20].tolist() == [1, 1, 1]
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_invalid_greedy_proposals_fail_pd_export(mapped, monkeypatch):
+    backend, slots, buffers, states = chain_inputs()
+    if not mapped:
+        monkeypatch.setattr(
+            "tokenspeed.runtime.sampling.backends.ascend_full.resolve_draft_writer",
+            lambda: None,
+        )
+    mapping = torch.arange(511, -1, -2, device="npu") if mapped else None
+    sampler = backend.create_draft_sampler(
+        runtime_states=states,
+        input_buffers=buffers,
+        spec_num_tokens=8,
+        vocab_map=mapping,
+    )
+    backend._top_k_pool.fill_(1)
+    backend._draft_coins.fill_(0.5)
+    logits = torch.zeros((7, 4, 256 if mapped else 512), device="npu")
+    logits[:, :, 10] = 2
+    logits[0, 0, 8] = torch.nan
+    logits[0, 1, 9] = torch.inf
+    logits[0, 2] = -torch.inf
+    out = torch.zeros((4, 8), dtype=torch.int32, device="npu")
+    sampler.propose(logits, step=0, out=out[:, 1:])
+    assert out[:, 1].tolist() == [0, 0, 0, 10]
+    if mapped:
+        out[:, 1:] = mapping[out[:, 1:].long()]
+    states.publish_draft_window(slots, out, proposed=True)
+    assert states.invalid_draft_rows(slots, out[:, 1:]).tolist() == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    rows = states.bootstrap_draft_probs(slots)
+    assert rows[:, 0].gather(1, out[:, 1:2].long()).flatten().tolist() == [0, 0, 0, 1]

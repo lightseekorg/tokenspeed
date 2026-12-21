@@ -93,7 +93,8 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         elif sp.top_k > self._MAX_TOP_K:
             sp = msgspec.structs.replace(sp, top_k=self._MAX_TOP_K)
         super()._reset_slot(pool_idx, sp)
-        if self.config.disaggregation_mode == "decode":
+        if self._pending_remote_anchor is not None:
+            self._pending_remote_anchor[pool_idx].fill_(1)
             # The peer already sampled the first token and its draft block
             # with this seed. Separate the CPU stream using the low 32 bits
             # used by MT19937. Position-based draws still use the original seed.
@@ -173,6 +174,12 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             device=config.device,
         )
 
+        # Only a Decode worker receives an already emitted first token.
+        self._pending_remote_anchor = (
+            torch.zeros_like(self._top_k_pool, dtype=torch.int32)
+            if config.disaggregation_mode == "decode"
+            else None
+        )
         self._draft_coins: torch.Tensor | None = None
         self._proposal_workspace: SamplingWorkspace | None = None
         self._generator_state_bytes = self._capture_gen.get_state().numel()
@@ -181,7 +188,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         )
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
-        return [
+        rows = [
             pool[slot]
             for pool in (
                 self._temperature_pool,
@@ -197,6 +204,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
                 self._rep_pen_pool,
             )
         ]
+        if self._pending_remote_anchor is not None:
+            rows.append(self._pending_remote_anchor[slot])
+        return rows
 
     def _slot_payload_bytes(self) -> int:
         return self._generator_image_bytes + super()._slot_payload_bytes()
@@ -453,6 +463,8 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         in_vocab = (tokens >= 0) & (tokens < vocab)
         safe_tokens = tokens.clamp(0, vocab - 1)
         p = probs[:, :-1].gather(2, safe_tokens.unsqueeze(-1)).squeeze(-1)
+        # Built-in Ascend drafters record dense rows. External callers can
+        # supply selector lanes directly without changing the draft allocation.
         sparse = info.draft_q
         if sparse is None:
             table = info.draft_probs
@@ -482,11 +494,8 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             cand_ids = sparse.q_ids[slots, rejected_node].long()
             cand_q = sparse.q[slots, rejected_node]
             cand_ok = (cand_ids >= 0) & (cand_ids < vocab)
-            rejected = torch.zeros_like(target)
-            rejected.index_put_(
-                (rows[:, None].expand_as(cand_ids), cand_ids.clamp(0, vocab - 1)),
-                torch.where(cand_ok, cand_q, 0.0),
-                accumulate=True,
+            rejected = torch.zeros_like(target).scatter_add_(
+                1, cand_ids.clamp(0, vocab - 1), torch.where(cand_ok, cand_q, 0.0)
             )
         residual = (target - rejected).clamp_min_(0)
         mass = residual.sum(1, keepdim=True)
@@ -604,6 +613,15 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             if candidates_local.dtype == torch.int32
             else candidates_local.to(torch.int32)
         )
+        if self._pending_remote_anchor is not None:
+            # Column zero came from Prefill on first use. Later anchors are
+            # already in the emitted prefix. Keep all TP replicas in sync.
+            slots = sampling_info.req_pool_indices.long()
+            pending = self._pending_remote_anchor.index_select(0, slots)
+            anchors = candidates[:, 0].long().clamp(0, self.config.vocab_size - 1)
+            self._accumulate_counts(slots, anchors, pending)
+            self._pending_remote_anchor.index_fill_(0, slots, 0)
+
         # The fused operator has no input for the proposal distribution.
         can_mega_verify = (
             num_tokens_per_req == 1
@@ -892,18 +910,18 @@ class AscendDraftProposalSampler:
         ).view(steps, bs)
         greedy = forced >= 0
         valid = torch.isfinite(q.amax(-1))
-        ids = torch.where(greedy, forced, torch.where(valid, drawn, 0))
+        ids = torch.where(valid, torch.where(greedy, forced, drawn), 0)
         out.copy_(ids.t())
         one_hot = (
             torch.arange(q.shape[-1], device=q.device) == forced[..., None]
         ).float()
-        recorded = torch.where(
-            greedy[..., None], one_hot, torch.where(valid[..., None], q, self._sentinel)
-        )
+        recorded = torch.where(greedy[..., None], one_hot, q)
         if self._vocab_map is not None:
             full = recorded.new_zeros((steps, bs, self._draft_probs.shape[-1]))
             full.scatter_(-1, self._vocab_map.expand_as(recorded), recorded)
-            recorded = torch.where((valid | greedy)[..., None], full, self._sentinel)
+            recorded = full
+        # Invalid logits must never become a valid point mass, even for greedy rows.
+        recorded = torch.where(valid[..., None], recorded, self._sentinel)
         table = self._draft_probs[:, step : step + steps]
         # All padded rows share the final slot. Preserve its original contents.
         table[slots] = torch.where(

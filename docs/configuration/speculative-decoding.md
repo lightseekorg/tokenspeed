@@ -193,8 +193,10 @@ Greedy requests on a mixed sampling backend retain that backend's q storage.
 | `ascend_full` | Single-step sampling and standard chain rejection sampling for stepwise and block proposals with full-vocabulary FP32 proposal rows and matching sampled IDs for PD handoff. The target-only fused operator runs only for single-step sampling. |
 
 On Ascend, disaggregated Decode uses a separate CPU random stream so its
-first acceptance test cannot reuse Prefill's first token draw. A retraction
-saves that stream alongside the sampling parameters and penalty history.
+first acceptance test cannot reuse Prefill's first token draw. Before its
+first verification, Decode counts the token emitted by Prefill once for
+frequency, presence and repetition penalties. A retraction preserves that
+accounting and the random stream.
 Only sampled draft writers draw proposal noise. Deterministic point proposals
 leave the target stream unchanged.
 
