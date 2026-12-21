@@ -1307,7 +1307,7 @@ def _situ_backend(monkeypatch, calls, fail, tuning):
     monkeypatch.setattr(mxfp4_module, "mxfp8_quantize", quantizer)
     monkeypatch.setattr(mxfp4_module, "is_autotuning", lambda: tuning)
     # The doubles keep routing inside the launch, as FlashInfer does without a tile.
-    monkeypatch.setattr(mxfp4_module, "_mxfp4_situ_routing_slot", lambda *args: None)
+    monkeypatch.setattr(mxfp4_module, "_mxfp4_routing_slot", lambda *args: None)
     return quantizer
 
 

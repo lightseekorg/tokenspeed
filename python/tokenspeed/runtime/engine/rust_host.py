@@ -957,6 +957,10 @@ class HostDataPlane:
         self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
         self._signal_emitter = None
 
+    def supports_cache_signals(self) -> bool:
+        """Keep cache polling in Python when a write has a completion callback."""
+        return self._device.supports_cache_signals()
+
     def set_signal_poller(self, handle: Any) -> None:
         """Bind Rust's zero-GIL pinned host signal poller."""
         emitter = self._device.attach_signal_poller(handle)
@@ -1983,8 +1987,17 @@ class HostBootstrap:
                 ),
             )
 
+            # Only CPU geometry and the native tail pool cross the startup
+            # boundary. Bind before Rust takes ownership of the scheduler.
+            host_tails = (
+                device.host_cache.host_tails if device.host_cache is not None else None
+            )
+            if host_tails is not None:
+                host_tails.configure_scheduler(scheduler_config)
             #: Driven by the control thread only, once the host takes it.
             self.scheduler = Scheduler(scheduler_config)
+            if host_tails is not None:
+                host_tails.bind(self.scheduler.host_tails)
             self._max_single_request_tokens = self.scheduler.max_single_request_tokens()
             max_model_len, max_req_input_len = request_length_limits(
                 context_len=model_config.context_len,

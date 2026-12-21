@@ -352,3 +352,66 @@ def test_warmup_fp8_projections_leaves_nothing_to_compile(tmp_path, fp8_output):
         timeout=900,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@requires_fp8_projection
+@pytest.mark.parametrize("pdl", [False, True])
+@pytest.mark.parametrize("groups", [1, 2])
+def test_split_output_projection_replay_and_rounding(pdl, groups):
+    from tokenspeed_kernel.ops.gemm._triton import split_mxfp8
+    from tokenspeed_kernel.platform import pdl_enabled
+    from tokenspeed_kernel.thirdparty.deepgemm import grouped_fp8_mm
+    from utils import assert_no_triton_compile
+
+    previous = pdl_enabled()
+    pdl_enabled(pdl)
+    try:
+        n, k = 1024, 4096
+        w, scale = _weights(groups, n, k)
+        prepared = prepare_grouped_fp8_projection(w, scale, groups)
+        weight = w.view(groups, n, k)
+
+        def args(m):
+            values, pos, freq = _inputs(m)
+            codes, scales = rope_quantize_fp8_grouped(
+                values[:, : groups * HEADS_PER_GROUP], pos, freq, groups
+            )
+            return codes, scales, weight, prepared
+
+        sizes = [1, 6, 12, 16, 18, 24, 32]
+        if groups == 1:
+            sizes.extend([33, 48, 64])
+        for m in (6, 24, sizes[-1]):
+            sample = args(m)
+            grouped_fp8_projection(*sample, None)
+            grouped_fp8_projection_quantize_fp8(*sample)
+        samples = [args(m) for m in sizes]
+        with assert_no_triton_compile(split_mxfp8._wo_tiles, split_mxfp8._wo_pack):
+            for sample in samples:
+                result, words = grouped_fp8_projection_quantize_fp8(*sample)
+                projected = grouped_fp8_projection(*sample, None)
+                assert split_mxfp8.supports_split_projection(*sample, projected, None)
+                assert split_mxfp8.supports_split_projection(*sample, result, words)
+                codes, exponents = _quantize_group32(projected.flatten(1).float())
+                assert torch.equal(result.view(torch.uint8), codes.view(torch.uint8))
+                assert torch.equal(_unpack(words), exponents)
+                # FP32 addition order changes a few BF16 rounding decisions.
+                # Keep the independent, unsplit DeepGEMM comparison as well.
+                expected = grouped_fp8_mm(*sample, torch.empty_like(projected), None)
+                codes, exponents = _quantize_group32(expected.flatten(1).float())
+                got = _dequantize(result, _unpack(words))
+                ref = _dequantize(codes, exponents)
+                assert (got - ref).norm() < 0.003 * ref.norm()
+        larger = args(sizes[-1] + 1)
+        out = grouped_fp8_projection(*larger, None)
+        assert not split_mxfp8.supports_split_projection(*larger, out, None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = grouped_fp8_projection_quantize_fp8(*samples[1])
+        samples[1][0].view(torch.uint8).zero_()
+        graph.replay()
+        assert not actual[0].float().any()
+        assert (_unpack(actual[1]) == 105).all()
+        assert actual[1].stride() == (1, 8)
+    finally:
+        pdl_enabled(previous)

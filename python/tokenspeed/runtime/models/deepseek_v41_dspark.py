@@ -223,7 +223,10 @@ class _WindowAttention:
         fp8_out=None,
         prefill_query_rope_cache=None,
         query_rope_cache=None,
+        grouped_decode=None,
     ):
+        if grouped_decode is not None:
+            raise ValueError("DSpark window attention cannot use a paged decode plan")
         if prefill_query_rope_cache is not None:
             raise ValueError("DSpark window attention only serves decode")
         if query_rope_cache is not None:

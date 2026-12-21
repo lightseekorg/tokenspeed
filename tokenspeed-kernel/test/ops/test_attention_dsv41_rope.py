@@ -495,10 +495,10 @@ def test_fused_rope_launches_reuse_compilation_across_token_counts():
     keys(17)
     global_keys(17)
     # Token counts and cache page counts change every batch; neither may key
-    # a new binary. (Above 512 tokens the global launch uses fewer warps.)
+    # a new binary, including token counts past 512.
     with assert_no_triton_compile(rope._index_key_norm_rope):
         with assert_no_triton_compile(rope._global_rope_scatter):
-            for tokens in (1, 3, 64, 129, 500):
+            for tokens in (1, 3, 64, 129, 500, 1024):
                 keys(tokens)
                 global_keys(tokens)
 
@@ -545,10 +545,11 @@ def test_index_query_rope_reuses_compilation_across_weight_strides():
     with assert_no_triton_compile(
         rope._index_query_rope_quant, rope._index_query_rope_weights
     ):
-        for tokens in (1, 33, 257):
+        for tokens in (1, 33, 257, 383, 384, 385):
             q = torch.randn(tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
             pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
-            for layout in ("fused", "unaligned", "broadcast"):
+            pos.remainder_(table.shape[0])
+            for layout in ("contiguous", "fused", "unaligned", "broadcast"):
                 weights = make_weights(tokens, layout)
                 for output_dtype in (torch.bfloat16, torch.float32):
                     packed_q, actual_w = dsv41.index_query_rope_quant(
@@ -618,11 +619,11 @@ def test_rope_inplace_rotates_every_head_tail_exactly(heads, dim, strided):
             rope_inplace(values[:tokens], positions[:tokens], cache)
 
 
-def test_global_rope_scatter_warmup_covers_warps_and_strides():
-    """Warmup covers global RoPE scatter warp counts and strided inputs.
+def test_global_rope_scatter_warmup_covers_token_counts_and_strides():
+    """Warmup covers global RoPE scatter token counts and strided inputs.
 
-    Verifies that warming up once covers token counts across warp-count
-    buckets and strided input/cache views without Triton recompilation.
+    One warmup covers both sides of the Blackwell warp threshold and
+    strided input/cache views without Triton recompilation.
     """
     from tokenspeed_kernel.ops.attention.dsv41._triton import rope
     from tokenspeed_kernel.ops.tuning import kernel_warmup
@@ -634,7 +635,7 @@ def test_global_rope_scatter_warmup_covers_warps_and_strides():
         dsv41.global_rope_scatter(values, positions, rope_cache, warm_cache, slots)
 
     with assert_no_triton_compile(rope._global_rope_scatter):
-        for tokens in (1, 17, 500, 513, 1024):
+        for tokens in (1, 17, 500, 513, 1024, 4095, 4096, 4097):
             torch.manual_seed(400 + tokens)
             val_storage = torch.randn(tokens, 768, device="cuda", dtype=torch.bfloat16)
             vals = val_storage[:, :512]
@@ -652,3 +653,74 @@ def test_global_rope_scatter_warmup_covers_warps_and_strides():
             _global_reference(vals, pos, cos_sin, ref_storage[:, :64, :288], slt)
             dsv41.global_rope_scatter(vals, pos, cos_sin, actual_cache, slt)
             torch.testing.assert_close(actual_storage, ref_storage, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("heads", [1, 3, 7, 16, 32, 64])
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float32])
+def test_index_query_rope_quant_head_counts_and_live_rows(heads, output_dtype):
+    """Verify index_query_rope_quant across head counts and live-row bounds."""
+    torch.manual_seed(913 + heads)
+    tokens, live_count = 19, 11
+    q = torch.randn(tokens, heads, 128, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(tokens, heads, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(tokens, device="cuda", dtype=torch.int32) - 1
+    table = _table("cuda")
+    scale = 0.023456789
+    num_live = torch.tensor([live_count], device="cuda", dtype=torch.int64)
+
+    (got_data, got_scales), got_weights = dsv41.index_query_rope_quant(
+        q, weights, positions, table, scale, output_dtype, num_live
+    )
+    rotated = rope_inplace(q[:live_count].clone(), positions[:live_count], table)
+    (want_data, want_scales), want_weights = pack_index_inputs(
+        rotated, weights[:live_count] * scale, output_dtype
+    )
+    torch.testing.assert_close(got_data[:live_count], want_data, rtol=0, atol=0)
+    torch.testing.assert_close(got_scales[:live_count], want_scales, rtol=0, atol=0)
+    _assert_bits(got_weights[:live_count], want_weights)
+    assert torch.all(got_data[live_count:] == 0)
+    assert torch.all(got_scales[live_count:] == 0x01010101)
+    assert torch.all(got_weights[live_count:] == 0)
+
+
+def test_rope_scatter_writes_far_pages_past_int32_bytes():
+    """Verify global and index RoPE scatters address pages past 2**31 bytes."""
+    global_page_bytes = 64 * 288
+    global_first = 2**31 // global_page_bytes + 1
+    index_page_bytes = 64 * 68
+    index_first = 2**31 // index_page_bytes + 1
+    needed = (global_first + 3) * global_page_bytes + (256 << 20)
+    if torch.cuda.mem_get_info("cuda")[0] < needed:
+        pytest.skip("requires 2.5 GiB of free device memory")
+
+    # Global cache scatter past 2**31 bytes.
+    tokens = 17
+    g_cache = torch.empty((global_first + 3, 64, 288), dtype=torch.uint8, device="cuda")
+    g_far = g_cache[global_first - 1 :]
+    g_far.fill_(165)
+    g_ref = g_far.clone()
+    vals, pos, rope_cache, _, _ = _global_inputs(tokens, False, "normal")
+    rel_slots = torch.arange(tokens, device="cuda", dtype=torch.int64) + 64
+    far_slots = rel_slots + (global_first - 1) * 64
+    assert int(far_slots.max()) * 288 > 2**31
+    _global_reference(vals, pos, rope_cache, g_ref, rel_slots)
+    dsv41.global_rope_scatter(vals, pos, rope_cache, g_cache, far_slots)
+    torch.testing.assert_close(g_far, g_ref, rtol=0, atol=0)
+    assert torch.all(g_far[0] == 165)
+    del g_cache, g_far, g_ref
+
+    # Index cache scatter past 2**31 bytes.
+    i_cache = torch.empty((index_first + 3, 64, 68), dtype=torch.uint8, device="cuda")
+    i_far = i_cache[index_first - 1 :]
+    i_far.fill_(0xA7)
+    i_ref = i_far.clone()
+    k_vals, k_weight, k_pos, k_table = _key_inputs(tokens, 64, False)
+    i_far_slots = rel_slots + (index_first - 1) * 64
+    assert int(i_far_slots.max()) * 68 > 2**31
+    normalized = index_key_norm_rope(k_vals, k_weight, k_pos, k_table, 1e-6)
+    dsv41.cache_scatter(normalized, i_ref, rel_slots, "index")
+    dsv41.index_key_norm_rope_scatter(
+        k_vals, k_weight, k_pos, k_table, 1e-6, i_cache, i_far_slots
+    )
+    torch.testing.assert_close(i_far, i_ref, rtol=0, atol=0)
+    assert torch.all(i_far[0] == 0xA7)
