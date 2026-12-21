@@ -258,7 +258,7 @@ TEST_P(PrefillWatermarkSuite, CapacityRetryDoesNotBypassThePrefillGate) {
     cfg.cache_groups[0].total_pages = 8;
     cfg.disable_l2_cache = true;
     SetTestSnapshotPool(cfg);
-    scheduler_ = std::make_unique<Scheduler>(cfg);
+    scheduler_ = std::make_unique<Scheduler>(WithNoStoreHold(cfg));
     Submit(MakeRequestSpec("decode", /*num_pages=*/1));  // No declared generation reserve.
     ASSERT_TRUE(InBatch(Batch(Plan(true)), "decode"));
     SendForwardDone("decode", {42});

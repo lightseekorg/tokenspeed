@@ -20,7 +20,7 @@ jobs:
       scheduler_cpp: ${{ steps.scheduler_cpp_changes.outputs.changed }}
       pre_commit_skip: ${{ steps.scheduler_cpp_changes.outputs.pre_commit_skip }}
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Classify changed files
         id: scheduler_cpp_changes
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           changed_files="$RUNNER_TEMP/tokenspeed-lint-changed-files.txt"
           scheduler_cpp_files='^tokenspeed-scheduler/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$'
-          scheduler_cpp_config='^(tokenspeed-scheduler/(\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake)|\.pre-commit-config\.yaml|\.github/workflows/lint\.yml)$'
+          scheduler_cpp_config='^(tokenspeed-scheduler/((.*/)?\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake|tests/clang_tidy/.*)|\.pre-commit-config\.yaml|\.github/workflows/lint\.yml)$'
           engine_files='^(tokenspeed-engine/|\.pre-commit-config\.yaml$|\.github/workflows/lint\.yml$)'
 
           list_changed_files() {
@@ -81,16 +81,16 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install pre-commit hook
         run: |
-          python -m pip install pre-commit ruff "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
+          python -m pip install pre-commit ruff "nanobind>=3.1.0" tokenspeed-spdlog==1.17.0
           pre-commit install
 
       - name: Linting
@@ -111,6 +111,12 @@ jobs:
 
       - name: Check CI path filter and MI450 report digest
         run: python -m pytest -q test/ci_system/test_ci_path_filter.py test/ci_system/test_mi450_sim_report_digest.py
+
+      - name: Check CI task pipeline and Slurm submission
+        run: python -m pytest -q test/ci_system/test_pipeline.py test/ci_system/test_slurm_submit.py test/ci_system/test_serving_startup.py
+
+      - name: Check CI test planning and dispatch workflows
+        run: python -m pytest -q test/ci_system/test_dispatch_workflows.py
 
       - name: Lint scheduler Python and file starts
         run: |
@@ -147,17 +153,21 @@ jobs:
     if: needs.changes.outputs.scheduler_cpp == 'true'
     # clang-tidy takes about 50 minutes on the four CPUs of ubuntu-latest.
     runs-on: ubuntu-latest-16-cores-hosted
+    env:
+      # Avoid writing mtime-stamped .pyc files into tokenspeed-scheduler/ before
+      # hashFiles() computes the clang-tidy cache key.
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install scheduler C++ lint tools
         run: |
-          python -m pip install pyyaml "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
+          python -m pip install pyyaml "nanobind>=3.1.0" tokenspeed-spdlog==1.17.0
           # Use the same formatter as local pre-commit, regardless of runner image.
           python - <<'PY'
           import subprocess
@@ -175,8 +185,55 @@ jobs:
           subprocess.run([sys.executable, "-m", "pip", "install", f"clang-format=={version}"], check=True)
           PY
           sudo apt-get update
-          sudo apt-get install -y clang-tidy cmake g++ libssl-dev ninja-build
+          sudo apt-get install -y clang clang-tidy libclang-dev llvm-dev cmake g++ libssl-dev ninja-build
           clang-format --version
+
+      - name: Build and test the scheduler clang-tidy plugin
+        run: |
+          set -euo pipefail
+          # The plugin must use the same LLVM installation as its clang-tidy host.
+          bin="$(llvm-config --bindir)"
+          python3 -m unittest discover -s tokenspeed-scheduler/tests/clang_tidy -p 'test_*.py' -v
+          LLVM_CONFIG="$bin/llvm-config" python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
+            --plugin "$RUNNER_TEMP/scheduler_tidy.so" \
+            --test
+          echo "SCHEDULER_LLVM_CONFIG=$bin/llvm-config" >> "$GITHUB_ENV"
+
+      - name: Identify clang-tidy cache environment
+        id: tidy-env
+        # Assign first so bash -e propagates a key-computation failure instead
+        # of writing an empty key that silently stops invalidating the cache.
+        run: |
+          set -euo pipefail
+          bin="$("$SCHEDULER_LLVM_CONFIG" --bindir)"
+          jobs="$(nproc)"
+          # A container's CPU limit is a quota, which nproc does not report.
+          if read -r quota period < /sys/fs/cgroup/cpu.max 2>/dev/null && [[ "$quota" != max ]]; then
+            jobs="$(((quota + period - 1) / period))"
+          fi
+          env_key="$(
+            {
+              printf '%s\n' "${RUNNER_OS}-${RUNNER_ARCH}"
+              uname -sm
+              "$bin/clang-tidy" --version
+              "$bin/clang++" --version
+              c++ --version
+              cmake --version
+              python -c 'import importlib.metadata as m; print(m.version("nanobind"), m.version("tokenspeed-spdlog"))'
+            } | sha256sum | awk '{print $1}'
+          )"
+          {
+            echo "jobs=${jobs}"
+            echo "key=${env_key}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore the clang-tidy cache
+        id: clang-tidy-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/clang-tidy-cache
+          key: scheduler-cpp-clang-tidy-${{ steps.tidy-env.outputs.key }}-${{ hashFiles('tokenspeed-scheduler/**', '!tokenspeed-scheduler/**/__pycache__/**', '.github/workflows/lint.yml') }}
+          restore-keys: scheduler-cpp-clang-tidy-${{ steps.tidy-env.outputs.key }}-
 
       - name: Configure scheduler compile database
         run: |
@@ -188,16 +245,10 @@ jobs:
 
       - name: Lint scheduler C++
         run: |
+          set -euo pipefail
           cpp_files="$(git ls-files tokenspeed-scheduler | grep -E '\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$')"
-          jobs="$(nproc)"
-          # A container's CPU limit is a quota, which nproc does not report.
-          if read -r quota period < /sys/fs/cgroup/cpu.max 2>/dev/null && [[ "$quota" != max ]]; then
-            jobs="$(((quota + period - 1) / period))"
-          fi
-          # Largest first, so that the slowest translation units do not run alone at the end.
-          tidy_files="$(printf '%s\n' "$cpp_files" | grep -E '\.(c|cc|cpp|cxx)$' | xargs -r ls -S || true)"
+          jobs="${{ steps.tidy-env.outputs.jobs }}"
           format_count="$(printf '%s\n' "$cpp_files" | sed '/^$/d' | wc -l)"
-          tidy_count="$(printf '%s\n' "$tidy_files" | sed '/^$/d' | wc -l)"
 
           echo "Running clang-format on ${format_count} files with ${jobs} workers"
           printf '%s\n' "$cpp_files" | xargs -r -n 16 -P "$jobs" sh -c '
@@ -205,8 +256,19 @@ jobs:
             clang-format --dry-run --Werror "$@"
           ' sh
 
-          echo "Running clang-tidy on ${tidy_count} translation units with ${jobs} workers"
-          printf '%s\n' "$tidy_files" | xargs -r -n 1 -P "$jobs" sh -c '
-            echo "clang-tidy: $1"
-            clang-tidy -p tokenspeed-scheduler/build "$1"
-          ' sh
+          LLVM_CONFIG="$SCHEDULER_LLVM_CONFIG" python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
+            --all-files \
+            --all-checks \
+            --plugin "$RUNNER_TEMP/scheduler_tidy.so" \
+            --build-dir tokenspeed-scheduler/build \
+            --cache-dir "$RUNNER_TEMP/clang-tidy-cache" \
+            --prune-cache \
+            -j "$jobs"
+
+      # Pull requests restore main's cache; only main publishes one.
+      - name: Save the clang-tidy cache
+        if: github.event_name == 'push' && steps.clang-tidy-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/clang-tidy-cache
+          key: ${{ steps.clang-tidy-cache.outputs.cache-primary-key }}

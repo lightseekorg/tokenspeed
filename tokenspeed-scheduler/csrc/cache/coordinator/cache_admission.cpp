@@ -120,8 +120,8 @@ std::optional<AdmissionResult> CacheCoordinator::Admit(PrefixProbe&& prefix, std
                                                        const std::string& session_id,
                                                        const std::string& cache_group_id) {
     ProfileSpan profile_span{"CacheCoordinator::Admit"};
-    return AdmitWith<AdmissionPlanner>(std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
-                                       request_access_epoch, session_id, cache_group_id);
+    return AdmitWith<DeviceEvictionPlanner>(std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
+                                            request_access_epoch, session_id, cache_group_id);
 }
 
 std::vector<GroupDemand> CacheCoordinator::prepareAdmission(const PrefixProbe& prefix,

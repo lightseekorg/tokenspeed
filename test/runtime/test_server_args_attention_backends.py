@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Regression tests for --attention-backend / --drafter-attention-backend names.
 
 Guards against the bug where --drafter-attention-backend rejected valid main-model
@@ -51,6 +71,24 @@ class TestAttentionBackendChoices:
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
         return parser
+
+    @pytest.mark.parametrize(
+        ("flags", "enabled"), [([], False), (["--enable-prefill-throwaway"], True)]
+    )
+    def test_prefill_throwaway_worker_setting(self, flags, enabled):
+        from tokenspeed.runtime.utils.env import (
+            global_server_args_dict,
+            global_server_args_dict_update,
+        )
+
+        previous = global_server_args_dict.copy()
+        try:
+            global_server_args_dict_update(
+                prepare_server_args(["--model", "x", *flags])
+            )
+            assert global_server_args_dict["enable_prefill_throwaway"] is enabled
+        finally:
+            global_server_args_dict.update(previous)
 
     def _action(self, parser: argparse.ArgumentParser, dest: str) -> argparse.Action:
         for action in parser._actions:

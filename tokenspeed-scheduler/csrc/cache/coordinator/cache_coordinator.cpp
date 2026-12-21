@@ -66,7 +66,7 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
                                    bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                    BlockPool* snapshot_pool, bool stream_device_cache_to_host,
                                    bool write_back_evictions, std::int64_t checkpoint_retention_requests,
-                                   std::int32_t checkpoint_retention_leaf_distance)
+                                   std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
     : store_{std::move(groups),
              prefix_granularity,
              pool,
@@ -74,7 +74,8 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
              disk_pool,
              snapshot_pool,
              write_back_evictions,
-             checkpoint_retention_leaf_distance},
+             checkpoint_retention_leaf_distance,
+             reuse_device_pins},
       stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr},
       write_back_evictions_{write_back_evictions},
       history_{store_.Checkpoints(), checkpoint_retention_requests},
@@ -206,6 +207,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
         });
     }
     std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> locations;
+    // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): pure boolean validation across distinct blocks
     for (const auto& [block, count] : counts) {
         if (!block->IsOwnedBy(*pool) || !pool->IsOccupied(block->Location()) || count.indexed > 1 ||
             count.observed != count.storage + count.indexed || !locations.insert(block->Location()).second) {
@@ -258,6 +260,10 @@ bool CacheCoordinator::ClearDeviceCache() {
     // A Device-only clear leaves Host L2 untouched: the Host pages under a
     // Device prefix it emptied are not collected for it.
     store_.Boundaries().ClearDeadCandidates();
+    if (eviction_watermark_) {
+        eviction_watermark_->shared = {};
+        eviction_watermark_->mapped = {};
+    }
     return true;
 }
 
@@ -716,27 +722,23 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
         }
         // A State group's hits count from page 0 (PrefixProbe::Tier).
         const std::int32_t begin_block = GroupIsState(i) ? 0 : floor_tokens / store_.Geometry()[i].BlockGranularity();
-        out.per_group[i] = store_.Groups()[i].Index().AcquireMatched(
-            pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch));
-        if constexpr (Tier == CacheTier::kDevice) {
-            if (store_.HostPool() != nullptr) {
-                store_.Groups()[i].Index().TouchExisting(
-                    *store_.HostPool(), std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks,
-                    access_epoch, SessionForAccess(access_epoch));
+        const BlockPool* refresh = Tier == CacheTier::kDevice ? store_.HostPool() : nullptr;
+        // A continuing decode has no prefix to acquire. A partial tail can
+        // still have its own matches even when the full-page range is empty.
+        if (!probe.per_group[i].hits.empty()) {
+            out.per_group[i] = store_.Groups()[i].Index().AcquireMatchedAndTouch(
+                pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch),
+                refresh);
+            if constexpr (Tier == CacheTier::kDevice) {
+                recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
             }
-            recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
         }
         if (probe.tail && !probe.tail->group_keys[i].empty()) {
             // The tail's blocks follow the full pages in the same table.
-            PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatched(
-                pool, probe.tail->group_keys[i],
-                /*begin_block=*/0, probe.tail->per_group[i], access_epoch, SessionForAccess(access_epoch));
+            PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatchedAndTouch(
+                pool, probe.tail->group_keys[i], /*begin_block=*/0, probe.tail->per_group[i], access_epoch,
+                SessionForAccess(access_epoch), refresh);
             if constexpr (Tier == CacheTier::kDevice) {
-                if (store_.HostPool() != nullptr) {
-                    store_.Groups()[i].Index().TouchExisting(*store_.HostPool(), probe.tail->group_keys[i],
-                                                             tail_match.blocks, access_epoch,
-                                                             SessionForAccess(access_epoch));
-                }
                 recordDeviceHits(probe.tail->group_keys[i], tail_match.blocks);
             }
             out.per_group[i].blocks.insert(out.per_group[i].blocks.end(),
@@ -1142,6 +1144,50 @@ void CacheCoordinator::validateCopyInBlocks(const RequestProgress& progress,
                                         [](const CacheBlockRef& block) { return static_cast<bool>(block); }),
                 "the owner holds a copy-in block for every copy-in slot");
     }
+}
+
+std::optional<CacheKey> CacheCoordinator::inForwardCheckpointKey(std::size_t group_index,
+                                                                 const CompletedPages& completed) const {
+    if (!GroupIsState(group_index) || completed.state_checkpoint_pages <= 0 ||
+        group_index >= completed.state_checkpoint_blocks.size() || !completed.state_checkpoint_blocks[group_index]) {
+        return std::nullopt;
+    }
+    const auto page = static_cast<std::size_t>(completed.state_checkpoint_pages - 1);
+    _assert(page < completed.prefix_hashes.size(), "an in-forward State checkpoint lies inside the hashed prefix");
+    return CacheKey{.group_id = store_.Groups()[group_index].Id(),
+                    .content_hash = ContentHash{completed.prefix_hashes[page]},
+                    .page_offset = 0};
+}
+
+CacheCoordinator::PinnedStoreSources CacheCoordinator::PinCompletedBlocksForStore(std::span<const BlockTable> tables,
+                                                                                  const RequestProgress& progress,
+                                                                                  std::int32_t first_store_page) const {
+    _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
+    _assert(progress.completed_pages.has_value(), "completed sources require published pages");
+    store_.ValidateProgress(progress);
+    CompletedPages snapshot = *progress.completed_pages;
+    _assert(first_store_page >= 0 && static_cast<std::size_t>(first_store_page) <= snapshot.prefix_hashes.size(),
+            "first store page out of range for published prefix hashes");
+    snapshot.first_new_prefix_page = std::min(snapshot.first_new_prefix_page, first_store_page);
+    PinnedStoreSources sources;
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.GroupIsReplayable(static_cast<std::int32_t>(i))) continue;
+        const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
+        for (const CacheStore::PublishedRange& range : store_.CompletedBlockRanges(i, snapshot)) {
+            _assert(range.first_cache_block >= 0, "published range starts at a negative block");
+            const auto first = static_cast<std::size_t>(range.first_cache_block);
+            for (std::size_t j = 0; j < range.keys.size(); ++j) {
+                const std::size_t slot = first + j;
+                if (slot < blocks.size() && blocks[slot]) {
+                    sources.try_emplace(range.keys[j], blocks[slot]);
+                }
+            }
+        }
+        if (auto key = inForwardCheckpointKey(i, snapshot)) {
+            sources.try_emplace(*key, snapshot.state_checkpoint_blocks[i]);
+        }
+    }
+    return sources;
 }
 
 void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
@@ -1569,18 +1615,9 @@ void CacheCoordinator::cacheCompletedBlocksForGroup(std::size_t group_index, Blo
     // An in-forward State checkpoint sits outside the table: its block is
     // published like a natural checkpoint's slot 1, under its page's hash.
     if constexpr (Tier == CacheTier::kDevice) {
-        if (GroupIsState(group_index) && completed.state_checkpoint_pages > 0 &&
-            group_index < completed.state_checkpoint_blocks.size() && completed.state_checkpoint_blocks[group_index]) {
-            _assert(completed.state_checkpoint_pages <= static_cast<std::int32_t>(completed.prefix_hashes.size()),
-                    "an in-forward State checkpoint lies inside the hashed prefix");
-            const CacheKey key{
-                .group_id = store_.Groups()[group_index].Id(),
-                .content_hash =
-                    ContentHash{
-                        completed.prefix_hashes[static_cast<std::size_t>(completed.state_checkpoint_pages - 1)]},
-                .page_offset = 0};
+        if (auto key = inForwardCheckpointKey(group_index, completed)) {
             cacheBlocksForGroup<Tier>(group_index, completed.state_checkpoint_blocks.subspan(group_index, 1),
-                                      std::span<const CacheKey>(&key, 1), /*first_logical_block=*/1, access_epoch,
+                                      std::span<const CacheKey>(&*key, 1), /*first_logical_block=*/1, access_epoch,
                                       CacheBoundaryKind::kEndpoint, completed.stream_completed_to_host);
         }
     }
@@ -1882,7 +1919,7 @@ std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlotsAfter(st
                 // to that canonical block.
                 CacheBlockRef canonical = store_.Groups()[i].Index().Find(store_.DevicePool(), range.keys[j]);
                 slots.push_back(ImageSlot{.slot_index = slot,
-                                          .block = canonical ? std::move(canonical) : blocks[index],
+                                          .block = canonical ? std::move(canonical) : CacheBlockRef{blocks[index]},
                                           .key = range.keys[j],
                                           .logical_block_index = slot,
                                           .boundary_kind = range.boundary_kind});
@@ -1984,7 +2021,7 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance) {
+                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins) {
     _assert(!specs.empty(), "MakeCoordinator requires at least one spec");
     _assert(prefix_granularity > 0, "prefix_granularity must be > 0");
     _assert(specs.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
@@ -2024,7 +2061,8 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                             stream_device_cache_to_host,
                             write_back_evictions,
                             checkpoint_retention_requests,
-                            checkpoint_retention_leaf_distance};
+                            checkpoint_retention_leaf_distance,
+                            reuse_device_pins};
 }
 
 }  // namespace tokenspeed

@@ -207,6 +207,7 @@ def triton_canonical_draft_sample_and_record(
     inverse_vocab_map,
     bias,
     out,
+    next_embedding,
 ):
     # Preserve the exact softmax/Gumbel/argmax leaves and RNG stream. Only
     # parameter preparation, invalid-row detection and the pool write fuse.
@@ -233,6 +234,7 @@ def triton_canonical_draft_sample_and_record(
                 inverse_vocab_map=inverse_vocab_map,
                 bias=None if bias is None else bias[position],
                 out=out[:, position],
+                next_embedding=None,
             )
         return out
 
@@ -324,4 +326,9 @@ def triton_canonical_draft_sample_and_record(
         vocab,
         128,
     )
+    if next_embedding is not None:
+        from tokenspeed_kernel.ops.sampling.triton.draft import gather_draft_embedding
+
+        table, latent = next_embedding
+        gather_draft_embedding(table, out, latent)
     return out

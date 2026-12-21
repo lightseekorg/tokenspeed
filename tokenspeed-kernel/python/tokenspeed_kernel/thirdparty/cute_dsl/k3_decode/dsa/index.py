@@ -19,7 +19,10 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     at,
     bits_float,
     load_bf16x8,
+    load_words,
+    mul2,
     store_words,
+    unpack_bf16,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.front import (
     DIM,
@@ -27,6 +30,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.front import (
     MXFP4_CODE_BYTES,
     abs_f32,
     div_rn,
+    max3_f32,
     max_f32,
     normalize_index_key,
     rcp_rn,
@@ -197,4 +201,104 @@ def compile_index_pack(
     )
     return cute.compile(
         DsaIndexPack(heads, page_size, enable_pdl), *args, options="--enable-tvm-ffi"
+    )
+
+
+def _pack_query_half(pointer, half):
+    """Pack two 32-channel groups and assemble the head's four scale bytes."""
+    codes = ()
+    scales = Uint32(0)
+    for group in range(2):
+        values = ()
+        for offset in (0, 16):
+            words = load_words(
+                pointer + group * 32 + offset, count=8, cache_policy="", mutable=True
+            )
+            values += tuple(unpack_bf16(word) for word in words)
+        amax = Float32(MXFP4_AMAX_FLOOR)
+        for lo, hi in values:
+            amax = max3_f32(amax, abs_f32(lo), abs_f32(hi))
+        exponent = ue8m0_exponent(div_rn(amax, Float32(6.0)))
+        # Negate the unbiased exponent. An infinite scale has reciprocal +0.
+        inverse_exponent = cutlass.max(Int32(254) - exponent, Int32(0))
+        inv = bits_float(inverse_exponent << Int32(23))
+        scales |= Uint32(exponent) << Uint32(8 * group)
+        for i in range(0, 16, 4):
+            scaled = ()
+            for pair in values[i : i + 4]:
+                scaled += mul2(pair, (inv, inv))
+            codes += (pack_e2m1(scaled),)
+    scales <<= Uint32(half * 16)
+    return codes, scales | cute.arch.shuffle_sync_bfly(scales, 1)
+
+
+class DsaIndexQueryPack:
+    """One warp packs 16 heads, with two lanes per head."""
+
+    def __init__(self, heads, enable_pdl):
+        self.heads = heads
+        self.tiles = (heads + 15) // 16
+        self.enable_pdl = enable_pdl
+
+    @cute.jit
+    def __call__(self, *args):
+        self.kernel(*args[:-1]).launch(
+            grid=(args[0].shape[0] * self.tiles, 1, 1),
+            block=(32, 1, 1),
+            stream=args[-1],
+            use_pdl=self.enable_pdl,
+        )
+
+    @cute.kernel
+    def kernel(self, q, weights, codes, scales, folded, scale: Float32):
+        block, _, _ = cute.arch.block_idx()
+        lane, _, _ = cute.arch.thread_idx()
+        token = Int64(block // self.tiles)
+        head = (block % self.tiles) * 16 + lane // 2
+        half = lane % 2
+        # Keep every lane active for the scale shuffle on a partial tile.
+        src = head
+        if cutlass.const_expr(self.heads % 16):
+            src = min(head, self.heads - 1)
+        pointer = at(q, token, src, half * 64)
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(weights is not None):
+            weight = Float32(weights[token, src])
+        words, word = _pack_query_half(pointer, half)
+        if head < self.heads:
+            dest = at(codes, token, head, half * 32)
+            store_words(dest, words[:4])
+            store_words(dest + 16, words[4:])
+            if half == 0:
+                scales[token, head] = Int32(word)
+                if cutlass.const_expr(weights is not None):
+                    folded[token, head] = folded.element_type(weight * scale)
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+@functools.cache
+def compile_index_query_pack(heads, weight_type, folded_type, enable_pdl):
+    """Token counts and row pitches remain dynamic across batches."""
+    rows = cute.sym_int()
+    stride = cute.sym_int64
+    return cute.compile(
+        DsaIndexQueryPack(heads, enable_pdl),
+        fake((rows, heads, DIM), (stride(), stride(), 1), align=32),
+        (
+            fake((rows, heads), (stride(), 1), weight_type, weight_type.itemsize)
+            if weight_type
+            else None
+        ),
+        fake((rows, heads, MXFP4_CODE_BYTES), dtype=torch.uint8, align=16),
+        fake((rows, heads), dtype=torch.int32, align=4),
+        (
+            fake((rows, heads), dtype=folded_type, align=folded_type.itemsize)
+            if folded_type
+            else None
+        ),
+        Float32(0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
     )

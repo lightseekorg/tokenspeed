@@ -35,6 +35,7 @@ import torch.distributed as dist
 
 pytest.importorskip("cuda.bindings.driver")
 
+from tokenspeed_kernel.ops.communication._cuda.peer_copy import SequenceFlags
 from tokenspeed_kernel.ops.communication.peer_weights import (
     ExpertPartition,
     ExpertWeightShard,
@@ -354,6 +355,36 @@ def test_full_model_mapping_count(peers, make_store):
                     atol=0,
                 )
             store.release(layer)
+    finally:
+        store.close()
+
+
+def test_first_publication_waits_for_flag_initialization(
+    peers, make_store, monkeypatch
+):
+    partition, device = peers
+    init = torch.cuda.Stream(device=device)
+    initialized = torch.cuda.Event()
+    original = SequenceFlags.for_device
+
+    def delayed_flags(count, device):
+        flags = original(count, device)
+        # Model a late zero write without risking a stuck wait in acquire().
+        torch.cuda._sleep(300_000_000)
+        flags.write(0, 0, init)
+        initialized.record(init)
+        return flags
+
+    monkeypatch.setattr(SequenceFlags, "for_device", staticmethod(delayed_flags))
+    value = torch.ones(partition.count, 1, device=device)
+    with torch.cuda.stream(init):
+        store = make_store()
+    try:
+        store.publish_layer(
+            0, (ExpertWeightShard("scale", value, True),), layout="stream-order-test"
+        )
+        torch.cuda.current_stream(device).synchronize()
+        assert initialized.query()
     finally:
         store.close()
 

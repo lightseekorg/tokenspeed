@@ -83,31 +83,6 @@ logger = get_colorful_logger(__name__)
 
 _SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
 
-# Sampling backends whose verify runs a draft-prob chain kernel
-# (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP, and
-# DSpark's Markov steps): the FlashInfer and triton backends over whole rows,
-# sonic over its top-128 candidates. greedy verifies by exact match and
-# triton_full by target-sampled exact match; the step drafters' dense
-# recorded distribution never enters either.
-SPECULATIVE_SAMPLING_BACKENDS = frozenset(
-    {"flashinfer", "flashinfer_full", "sonic", "triton"}
-)
-# The one backend whose verify reads the DFlash2 candidate selector's sparse
-# draft q (RuntimeStates.future_draft_q): a DFlash2 draft needs it. A base DFLASH
-# draft or a v2 Domino corrector records the dense q and takes
-# SPECULATIVE_SAMPLING_BACKENDS; under block verification every DFLASH draft
-# records the dense q, on either. DFlash.bind_sampling_backend checks the
-# pairing once the draft is loaded.
-DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
-
-# Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
-# written as threshold + 1.0 in fp32 and detected by ``draft_prob > threshold``:
-# below 1.0 a real probability would read as the sentinel, and from 2**24 on
-# fp32 (24 significand bits, ulp 2.0 there) can no longer resolve the + 1.0;
-# 2**20 leaves a wide margin, and nothing is gained from a larger sentinel.
-SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN = 1.0
-SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX = float(1 << 20)
-
 # Spec-decode overshoot spans the physical KV extent must absorb past the
 # logical context_len. The overlap scheduler steps a finished request at most
 # ONE extra iteration (the depth-1 event loop commits the previous step every
@@ -158,9 +133,6 @@ EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3", "DFLASH")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
-# Draft sampling, named as vLLM's draft_sample_method; "probabilistic" is
-# --enable-speculative-sampling.
-DRAFT_SAMPLE_METHODS = ("greedy", "probabilistic")
 
 
 def expert_placement_requested(server_args) -> bool:
@@ -614,6 +586,8 @@ class ServerArgs:
     # is the scheduler's default, 16 times the per-rank batch size.
     checkpoint_retention_requests: int | None = None
     prefix_cache_evict_policy: str = "lru"
+    kv_cache_proactive_eviction_watermark: float | None = None
+    kv_cache_proactive_eviction_fraction: float | None = None
     prefix_cache_gds_prefill_cost: list[float] | None = None
     prefix_cache_gds_disk_read_cost: list[float] | None = None
     # Checkpoints within this many later requests of the newest on their
@@ -739,11 +713,20 @@ class ServerArgs:
     kvstore_size: int = 0
     kvstore_host_register_chunk_size: float = 0.0
     kvstore_host_register_serialize: bool = False
+    release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
+    # The Host store hold (--kvstore-store-hold-max-plans/-blocks,
+    # docs/design/scheduler.md section 2): how long a write-through store may
+    # wait for a plan that carries other cache work. Wherever such stores
+    # exist, None means 0 (no hold; see store_hold_caps); elsewhere only 0
+    # (no hold) is accepted.
+    kvstore_store_hold_max_plans: int | None = None
+    kvstore_store_hold_max_blocks: int | None = None
     kvstore_evict_tail_checkpoints_first: bool = False
     # Optional L3 storage beneath the compact Host cache.
     kvstore_storage_backend: str | None = None
@@ -905,18 +888,6 @@ class ServerArgs:
     enable_dsv41_adaptive_dspark: bool = False
     dsv41_dspark_min_batch_size: int = 32
     synthetic_acceptance_length: float | None = None
-    # Standard (draft-prob) rejection sampling for the chain drafters: the
-    # drafter samples each step from its own distribution q and records it,
-    # verify accepts with coin * q(x) < p(x). Off: the target-only rule
-    # (accept with probability p(x) whatever the proposal). Both serve the
-    # target distribution; this one trades a sampled proposal for a higher
-    # acceptance rate under sampling temperatures.
-    enable_speculative_sampling: bool = False
-    # DFLASH draft whose rows do not move with the batch: the draft's GQA
-    # decode takes a leaf with no key split and its context K|V write takes a
-    # batch-invariant GEMM plan. Off: the draft keeps the adaptive leaf and the
-    # library GEMM.
-    enable_draft_forward_batch_invariant: bool = False
     # Verify rule, named as vLLM's rejection_sample_method. "standard" is the
     # existing token-wise rule; "block" is block verification of a sampled
     # DSpark or EAGLE3 topk=1 chain; "synthetic" forces benchmark acceptance
@@ -924,11 +895,6 @@ class ServerArgs:
     speculative_rejection_sample_method: Literal["standard", "block", "synthetic"] = (
         "standard"
     )
-    # Recorded draft probabilities above this value mark a slot with no
-    # proposal (fresh admission, PD landing): always reject. Sentinel rows
-    # are written as threshold + 1, so it must lie within
-    # [SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN, SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX].
-    spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
     eagle3_layers_to_capture: str | None = None
@@ -1028,6 +994,7 @@ class ServerArgs:
     # Other models refuse a set value.
     dsa_index_k_format: str | None = None
     indexer_logits_dtype: str = "float32"
+    enable_prefill_throwaway: bool = False
     low_latency_max_num_tokens_per_gpu: int = 256
     max_cudagraph_capture_size: int | None = None
     disable_prefill_graph: bool | None = False
@@ -1098,6 +1065,10 @@ class ServerArgs:
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
     disaggregation_layerwise_interval: int = 1
+    # Opt-in: a PD prefill role streaming KV layerwise also replays the prefill
+    # graphs of a model whose attention keeps every cache write at eager breaks
+    # (ModelConfig.dsa_padded_prefill_replay).
+    enable_layerwise_prefill_graph: bool = False
 
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
@@ -1148,7 +1119,65 @@ class ServerArgs:
             return 0
         return _SPEC_OVERSHOOT_SPANS * int(self.speculative_num_draft_tokens)
 
+    def store_hold_caps(self) -> tuple[int, int] | tuple[None, None]:
+        """The Host store hold's (max plans, max blocks) for the scheduler:
+        None, None where no pinned Host store exists, else the flags, 0 and 0
+        (no hold) when they are not given."""
+        if not self.holds_pinned_host_stores:
+            return None, None
+        if self.kvstore_store_hold_max_plans is None:
+            return 0, 0
+        return self.kvstore_store_hold_max_plans, self.kvstore_store_hold_max_blocks
+
+    def validate_store_hold(self) -> None:
+        """Check the Host store hold's two caps: given together, not
+        negative, both 0 (no hold) or both positive, and positive only on a
+        fused server with pinned Host stores (every prefill-server step
+        carries a prefill chunk or no forward, so it holds nothing)."""
+        hold = (self.kvstore_store_hold_max_plans, self.kvstore_store_hold_max_blocks)
+        if hold == (None, None):
+            return
+        plans, blocks = hold
+        if plans is None or blocks is None:
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "must be given together"
+            )
+        if plans < 0 or blocks < 0:
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                f"must not be negative; got {plans} and {blocks}"
+            )
+        if (plans == 0) != (blocks == 0):
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                f"must both be 0 (no hold) or both positive; got {plans} and {blocks}"
+            )
+        if plans > 0 and (
+            not self.holds_pinned_host_stores or self.disaggregation_mode == "prefill"
+        ):
+            raise ValueError(
+                "positive --kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "apply only to --kvstore-write-policy write_through with the local "
+                "Host L2 on a fused server"
+            )
+
     def validate_prefix_cache_eviction(self) -> None:
+        watermark = self.kv_cache_proactive_eviction_watermark
+        fraction = self.kv_cache_proactive_eviction_fraction
+        if (watermark is None) != (fraction is None):
+            raise ValueError(
+                "--kv-cache-proactive-eviction-watermark and "
+                "--kv-cache-proactive-eviction-fraction must be set together"
+            )
+        if watermark is not None and not 0 < watermark < 1:
+            raise ValueError(
+                "--kv-cache-proactive-eviction-watermark must be in (0, 1)"
+            )
+        if fraction is not None and not 0 < fraction <= 1:
+            raise ValueError("--kv-cache-proactive-eviction-fraction must be in (0, 1]")
+        if watermark is not None and not self.enable_prefix_caching:
+            raise ValueError("proactive eviction requires prefix caching")
         if self.prefix_cache_evict_policy not in ("lru", "gds"):
             raise ValueError("prefix-cache-evict-policy must be lru or gds")
         if self.kvstore_evict_tail_checkpoints_first and (
@@ -1273,7 +1302,6 @@ class ServerArgs:
         # capacity.
         flashinfer_fixed_verify = (
             self.sampling_backend == "flashinfer"
-            and self.enable_speculative_sampling
             and self.speculative_rejection_sample_method in ("block", "synthetic")
         )
         if (
@@ -1310,14 +1338,15 @@ class ServerArgs:
                 "V4.1 adaptive verification requires DSPARK and greedy, "
                 "flashinfer, or sonic sampling"
             )
+        if self.sampling_backend == "sonic" and self.mapping.attn.tp_size != 1:
+            raise ValueError("Adaptive V4.1 DSpark with Sonic requires attention TP1")
         if self.sampling_backend == "flashinfer" and (
-            not self.enable_speculative_sampling
-            or self.sampling_stream != "per-request"
+            self.sampling_stream != "per-request"
             or self.mapping.attn.tp_size != 1
             or self.speculative_rejection_sample_method != "standard"
         ):
             raise ValueError(
-                "sampled adaptive DSpark requires --enable-speculative-sampling, "
+                "sampled adaptive DSpark requires "
                 "--sampling-stream per-request, standard rejection sampling "
                 "and attention TP1"
             )
@@ -1348,11 +1377,7 @@ class ServerArgs:
                 "--enable-output-cumulative-probs"
             )
         if (
-            (
-                self.enable_speculative_sampling
-                and self.sampling_backend in ("greedy", "sonic")
-            )
-            or self.speculative_draft_tree
+            self.speculative_draft_tree
             or envs.TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN.get()
             or self.disable_sampling_tp_sync
         ):
@@ -1607,20 +1632,15 @@ class ServerArgs:
                     )
                 self.speculative_rejection_sample_method = rejection
 
-            if "draft_sample_method" in config:
-                draft_sample = config["draft_sample_method"]
-                if draft_sample not in DRAFT_SAMPLE_METHODS:
+            for removed in (
+                "draft_sample_method",
+                "enable_speculative_sampling",
+                "spec_reject_draft_prob_threshold",
+            ):
+                if removed in config:
                     raise ValueError(
-                        f"draft_sample_method must be one of "
-                        f"{DRAFT_SAMPLE_METHODS}, got {draft_sample!r}"
+                        f"Remove {removed} from --speculative-config. Speculative decoding always uses rejection sampling."
                     )
-                if self.enable_speculative_sampling and draft_sample == "greedy":
-                    raise ValueError(
-                        "--enable-speculative-sampling conflicts with "
-                        "draft_sample_method='greedy' in --speculative-config"
-                    )
-                if draft_sample == "probabilistic":
-                    self.enable_speculative_sampling = True
 
             method = config.get("method")
             if method is not None and self.speculative_algorithm is None:
@@ -1696,6 +1716,20 @@ class ServerArgs:
                 self.max_cudagraph_capture_size = 80
             else:
                 self.max_cudagraph_capture_size = 160
+            # A derived cap must not drop explicitly requested sizes.
+            if self.cudagraph_capture_sizes:
+                self.max_cudagraph_capture_size = max(
+                    self.max_cudagraph_capture_size, max(self.cudagraph_capture_sizes)
+                )
+        elif (
+            self.cudagraph_capture_sizes
+            and max(self.cudagraph_capture_sizes) > self.max_cudagraph_capture_size
+        ):
+            raise ValueError(
+                f"--cudagraph-capture-sizes includes {max(self.cudagraph_capture_sizes)}, "
+                f"above --max-cudagraph-capture-size {self.max_cudagraph_capture_size}; "
+                "raise the max or drop the larger sizes."
+            )
 
         # Set max number of sequences.
         if self.max_num_seqs is None:
@@ -2143,6 +2177,37 @@ class ServerArgs:
         return self.disaggregation_mode not in ("prefill", "encode")
 
     @property
+    def holds_pinned_host_stores(self) -> bool:
+        """Whether the scheduler streams write-through stores to a local Host
+        L2 (the fused and prefill roles), the stores the Host store hold
+        applies to; mirrors ``SchedulerConfig::HoldsPinnedHostStores``."""
+        return (
+            self.enable_kvstore
+            and self.kvstore_write_policy == "write_through"
+            and self.shared_l2_config is None
+            and self.disaggregation_mode != "decode"
+        )
+
+    @property
+    def streams_kv_layerwise(self) -> bool:
+        """Whether this engine sends prompt KV layer by layer during the
+        forward: a prefill role with a positive layerwise interval, whose
+        attention backends tick a transfer step counter."""
+        return (
+            self.disaggregation_mode == "prefill"
+            and self.disaggregation_layerwise_interval > 0
+        )
+
+    @property
+    def replays_layerwise_prefill_graphs(self) -> bool:
+        """Whether this engine replays prefill graphs while streaming KV
+        layerwise (``--enable-layerwise-prefill-graph``). The step counter
+        keeps every replay on the ordinary route (attention at eager breaks),
+        so the inline attention variants are not captured
+        (``PrefillGraph.capture_plan``)."""
+        return self.enable_layerwise_prefill_graph and self.streams_kv_layerwise
+
+    @property
     def has_host_tier(self) -> bool:
         """Whether this engine's scheduler has a Host tier: the local Host L2,
         or a shared L2 pool in its place."""
@@ -2430,17 +2495,9 @@ class ServerArgs:
                     f"[1, {self.speculative_num_draft_tokens}] "
                     "(the speculative verify width including the target token)"
                 )
-            # With sampled drafts (vLLM's draft_sample_method=probabilistic) the
-            # drafter stays on the path and only the verify outcome is forced,
-            # so it uses the flashinfer verifier; sonic forces either kind.
-            if self.sampling_backend not in ("greedy", "sonic") and not (
-                self.enable_speculative_sampling
-                and self.sampling_backend == "flashinfer"
-            ):
+            if self.sampling_backend not in ("greedy", "sonic", "flashinfer"):
                 raise ValueError(
-                    "--synthetic-acceptance-length requires --sampling-backend greedy "
-                    "or sonic, or --sampling-backend flashinfer with "
-                    "--enable-speculative-sampling"
+                    "--synthetic-acceptance-length requires --sampling-backend greedy or sonic, or --sampling-backend flashinfer"
                 )
             if self.speculative_eagle_topk != 1:
                 raise ValueError(
@@ -2546,8 +2603,7 @@ class ServerArgs:
         )
         if sampled_chain_verify:
             if (
-                not self.enable_speculative_sampling
-                or self.speculative_algorithm not in BLOCK_REJECTION_ALGORITHMS
+                self.speculative_algorithm not in BLOCK_REJECTION_ALGORITHMS
                 or self.speculative_eagle_topk != 1
                 or not (
                     self.sampling_backend == "flashinfer"
@@ -2559,21 +2615,17 @@ class ServerArgs:
                     f"--speculative-rejection-sample-method "
                     f"{self.speculative_rejection_sample_method} with sampled drafts "
                     "requires a DSPARK, EAGLE3 or DFLASH chain "
-                    "(--speculative-eagle-topk 1), --enable-speculative-sampling, "
+                    "(--speculative-eagle-topk 1), "
                     "the flashinfer sampling backend (or triton for block), and "
                     "no pipeline parallelism"
                 )
             if self.speculative_rejection_sample_method == "synthetic":
-                # vLLM's draft_sample_method=probabilistic with
-                # rejection_sample_method=synthetic: drafts stay sampled, the
-                # standard draft-probability verify runs for its cost, and the
-                # synthetic length replaces its outcome.
                 logger.warning(
                     "Synthetic rejection over sampled drafts: drafts are sampled "
                     "and recorded, but the accepted length is forced and the "
                     "verify outcome is discarded."
                 )
-        if self.enable_speculative_sampling:
+        if self.speculative_algorithm is not None:
             self._validate_speculative_sampling()
 
     @property
@@ -2644,74 +2696,21 @@ class ServerArgs:
             )
 
     def _validate_speculative_sampling(self):
-        """Refuse ``--enable-speculative-sampling`` launches it cannot serve.
-
-        The accept test needs a proposal drawn from the recorded draft
-        distribution q, so the drafter must propose one token per step from
-        its own logits (the Eagle family, the multi-depth MTP drafter, and
-        DSpark's Markov steps) and the verifier must be a backend that runs
-        the draft-prob chain rule:
-        ``greedy`` verifies by exact match and ``triton_full`` by a
-        target-sampled exact match, so a dense q never enters either. DFLASH
-        is admitted with either ``triton`` (a DFlash2 draft's sparse q, or
-        under block verification the dense q every DFLASH draft then records)
-        or a draft-prob backend (a dense q); only the loaded checkpoint says
-        which, so the drafter refuses the wrong pairing when it binds the
-        verifier. The prefill role accepts these settings but disables
-        verification state in its runtime configs. The sentinel threshold is
-        validated here once for every layer below: at least 1.0 so no real
-        probability reads as the sentinel, and at most 2**20 so the fp32
-        sentinel ``threshold + 1.0`` stays distinguishable from it.
-        """
-        if self.speculative_algorithm is None:
-            raise ValueError(
-                "--enable-speculative-sampling needs speculative decoding: pass "
-                "--speculative-algorithm EAGLE3, MTP, DSPARK, or DFLASH"
-            )
-        # EAGLE-Harness samples its trees (validate_eagle_harness_args).
-        if self.speculative_eagle_topk != 1 and not self.eagle_harness:
-            raise ValueError(
-                "--enable-speculative-sampling supports only the topk=1 chain: "
-                f"{self.speculative_eagle_topk=}"
-            )
-        if self.speculative_algorithm == "DFLASH":
-            if (
-                self.sampling_backend != DFLASH_SPECULATIVE_SAMPLING_BACKEND
-                and self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS
-            ):
-                raise ValueError(
-                    "--enable-speculative-sampling with DFLASH needs "
-                    f"--sampling-backend {DFLASH_SPECULATIVE_SAMPLING_BACKEND} "
-                    f"(DFlash2) or one of {sorted(SPECULATIVE_SAMPLING_BACKENDS)} "
-                    f"(base draft); got --sampling-backend {self.sampling_backend}"
-                )
-        elif self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS:
-            if self.sampling_backend == "greedy":
-                why = "verifies by exact match, so the draft distribution never enters"
-            elif self.sampling_backend == "triton_full":
-                why = (
-                    "verifies by target-sampled exact match and has no dense "
-                    "draft-prob rejection rule"
-                )
-            else:
-                why = "has no draft-prob rejection kernel"
-            raise ValueError(
-                "--enable-speculative-sampling needs a verifier with the draft-prob "
-                f"chain kernel ({sorted(SPECULATIVE_SAMPLING_BACKENDS)}); "
-                f"--sampling-backend {self.sampling_backend} {why}"
-            )
-        threshold = self.spec_reject_draft_prob_threshold
-        if not (
-            SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN
-            <= threshold
-            <= SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX
+        """Check capabilities that are known before loading the draft model."""
+        if (
+            self.sampling_backend == "ascend_full"
+            and self.speculative_num_draft_tokens > 1
         ):
             raise ValueError(
-                "--spec-reject-draft-prob-threshold must be within "
-                f"[{SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN}, "
-                f"{SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX}]: at least 1.0 so no real "
-                "probability reads as the no-proposal sentinel, and small enough "
-                f"that the fp32 sentinel threshold + 1.0 stays above it; got {threshold}"
+                "ascend_full has no chain verifier that reads draft probabilities"
+            )
+        if self.speculative_draft_tree and self.sampling_backend not in (
+            "flashinfer",
+            "triton",
+            "greedy",
+        ):
+            raise ValueError(
+                f"{self.sampling_backend} has no recursive tree rejection sampler"
             )
 
     def resolve_communication(self):
@@ -2818,29 +2817,6 @@ class ServerArgs:
                 "numerics; --numerics rl-bitwise needs bf16"
             )
         resolve_numerics_envelope(self)
-        if (
-            self.enable_draft_forward_batch_invariant
-            and self.speculative_algorithm != "DFLASH"
-        ):
-            raise ValueError(
-                "--enable-draft-forward-batch-invariant applies to --speculative-algorithm "
-                f"DFLASH, not {self.speculative_algorithm!r}"
-            )
-        if (
-            self.enable_draft_forward_batch_invariant
-            and self.numerics not in BITWISE_ENVELOPES
-        ):
-            # The flag replaces the draft's decode attention and context K|V
-            # slice. The draft's other GEMMs (fc, the query side of qkv_proj,
-            # o_proj, the MLP, the head projection) plan batch-invariantly only
-            # under a bitwise envelope, and a library GEMM's row bits follow the
-            # batch's row count, so the drafted tokens would still depend on it.
-            raise ValueError(
-                "--enable-draft-forward-batch-invariant needs a bitwise numerics "
-                f"envelope ({', '.join(sorted(BITWISE_ENVELOPES))}), not "
-                f"--numerics {self.numerics}: the draft's other GEMMs are "
-                "batch-invariant only under one"
-            )
         _require_choice(
             "--speculative-draft-lm-head-quantization",
             self.speculative_draft_lm_head_quantization,
@@ -2999,6 +2975,11 @@ class ServerArgs:
                 raise ValueError(
                     "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
                 )
+        if self.enable_layerwise_prefill_graph and not self.streams_kv_layerwise:
+            raise ValueError(
+                "--enable-layerwise-prefill-graph requires --disaggregation-mode "
+                "prefill with --disaggregation-layerwise-interval > 0"
+            )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
         # feedback, no overlap schedule).
@@ -3368,6 +3349,40 @@ class ServerArgs:
         import mmap
 
         chunk_gib = self.kvstore_host_register_chunk_size
+        if self.release_snapshot_on_sleep and (
+            not self.retracting_role
+            or self.retraction_snapshot_pool_disabled
+            or self.kv_offload_config is not None
+        ):
+            raise ValueError(
+                "--release-snapshot-on-sleep requires a retraction snapshot pool"
+            )
+        sleep_options = []
+        if self.release_host_cache_on_sleep:
+            sleep_options.append("--release-host-cache-on-sleep")
+        if self.release_snapshot_on_sleep:
+            sleep_options.append("--release-snapshot-on-sleep")
+        if sleep_options:
+            options = " and ".join(sleep_options)
+            if not self.enable_memory_saver or self.device != "cuda":
+                raise ValueError(
+                    f"Using {options} requires CUDA and --enable-memory-saver"
+                )
+            if not self.enable_kvstore or chunk_gib <= 0:
+                raise ValueError(
+                    f"Using {options} requires local Host L2 and a "
+                    "positive --kvstore-host-register-chunk-size"
+                )
+            if (
+                self.shared_l2_config is not None
+                or self.kvstore_storage_backend is not None
+                or self.disk_tier_paths is not None
+                or self.peer_prefix_port is not None
+            ):
+                raise ValueError(
+                    f"Using {options} does not support shared L2, "
+                    "L3, Disk or peer prefix sharing"
+                )
         if not math.isfinite(chunk_gib) or chunk_gib < 0:
             raise ValueError(
                 "--kvstore-host-register-chunk-size must be finite and nonnegative"
@@ -3460,6 +3475,7 @@ class ServerArgs:
             self.kvstore_write_policy,
             ("write_through", "write_back"),
         )
+        self.validate_store_hold()
         if self.kvstore_write_policy == "write_back":
             # L3 staging would split what is written back; pipeline stages and query context
             # parallelism have not run write-back. Attention TP and
@@ -4685,6 +4701,21 @@ class ServerArgs:
             "docs/design/scheduler.md section 1.2.",
         )
         parser.add_argument(
+            "--kv-cache-proactive-eviction-watermark",
+            type=float,
+            default=ServerArgs.kv_cache_proactive_eviction_watermark,
+            help="Target Device KV occupancy in (0, 1) for proactive eviction. "
+            "Set together with --kv-cache-proactive-eviction-fraction. "
+            "Omit both to disable proactive eviction.",
+        )
+        parser.add_argument(
+            "--kv-cache-proactive-eviction-fraction",
+            type=float,
+            default=ServerArgs.kv_cache_proactive_eviction_fraction,
+            help="Fraction of the missing KV headroom to reclaim per round in (0, 1]. "
+            "Set together with --kv-cache-proactive-eviction-watermark.",
+        )
+        parser.add_argument(
             "--prefix-cache-evict-policy",
             choices=("lru", "gds"),
             default=ServerArgs.prefix_cache_evict_policy,
@@ -4774,6 +4805,20 @@ class ServerArgs:
             "across this node's worker processes.",
         )
         parser.add_argument(
+            "--release-host-cache-on-sleep",
+            action="store_true",
+            help="Return local Host L2 pages on weight "
+            "sleep, then wake empty. KV-only pauses keep L2. Requires "
+            "NVIDIA CUDA, memory saver and chunked Host registration.",
+        )
+        parser.add_argument(
+            "--release-snapshot-on-sleep",
+            action="store_true",
+            help="Return idle retraction snapshot pages on weight sleep independently "
+            "of Host L2. Requires a snapshot pool, NVIDIA CUDA, memory saver "
+            "and chunked Host registration.",
+        )
+        parser.add_argument(
             "--kvstore-size",
             type=int,
             default=ServerArgs.kvstore_size,
@@ -4817,6 +4862,27 @@ class ServerArgs:
             "--pipeline-parallel-size > 1 or --query-context-parallel-size > 1, "
             "and at startup for a model with more than 64 cache groups; see "
             "docs/configuration/server.md.",
+        )
+        parser.add_argument(
+            "--kvstore-store-hold-max-plans",
+            type=int,
+            default=ServerArgs.kvstore_store_hold_max_plans,
+            help="Under write_through, the most scheduling steps a Host store "
+            "may wait for a step that already carries other cache work (an "
+            "extend, a step without a forward, or another copy), so a "
+            "decode-only step launches no copy. Give it with "
+            "--kvstore-store-hold-max-blocks; both 0 (the default) hold "
+            "nothing. Positive values are refused without write_through to "
+            "the local Host L2 or on a prefill or decode server; see "
+            "docs/configuration/cache-tiers.md.",
+        )
+        parser.add_argument(
+            "--kvstore-store-hold-max-blocks",
+            type=int,
+            default=ServerArgs.kvstore_store_hold_max_blocks,
+            help="With --kvstore-store-hold-max-plans, the most block transfers "
+            "(GPU pages pinned) held stores may copy before the next step emits "
+            "them all.",
         )
         parser.add_argument(
             "--kvstore-evict-tail-checkpoints-first",
@@ -5542,8 +5608,10 @@ class ServerArgs:
             type=int,
             default=ServerArgs.linear_attn_history_capacity,
             help="FP32 decode records per execution slot and GDN or KDA layer, "
-            "including the full verify window. Supported GDN and KDA targets "
-            f"default to {DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY}.",
+            "including the full verify window. Supported KDA targets and GDN "
+            "verify windows wider than one token default to "
+            f"{DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY}; GDN at verify width 1 "
+            "retains history only when set.",
         )
         legacy_history_args = parser.add_argument_group(
             "Deprecated linear-attention capacity options"
@@ -5634,8 +5702,7 @@ class ServerArgs:
             "Allocates a counts[max_req_pool_size, vocab_size] int32 buffer (substantial memory). "
             "ascend_full caps finite top_k at 4096; larger values use 4096. "
             "Other backends require finite top_k < 128. -1 disables top-k. "
-            "'sonic': one fused Triton pipeline per step (vendored sonic-sampler; two kernels "
-            "for sampling, three for chain verification) covering greedy, "
+            "'sonic': fused sampling and chain verification covering greedy, "
             "temperature/top_k/top_p/min_p, penalties, logit_bias and grammar for both "
             "single-step sampling and chain verification; a request with no top_k, top_p "
             "or min_p samples its whole vocabulary, the others select among its top-128 "
@@ -5928,7 +5995,7 @@ class ServerArgs:
             default=ServerArgs.enable_dsv41_adaptive_dspark,
             help="Adapt DeepSeek V4.1 DSpark verification capacity using confidence "
             "and calibrated step costs. Requires CUDA graphs and greedy sampling "
-            "or flashinfer with --enable-speculative-sampling.",
+            "or flashinfer.",
         )
         parser.add_argument(
             "--dsv41-dspark-min-batch-size",
@@ -5948,7 +6015,7 @@ class ServerArgs:
             "--speculative_config",
             type=str,
             default=ServerArgs.speculative_config,
-            help="JSON speculative decoding configuration. Supported keys are method, model, num_speculative_tokens, synthetic_acceptance_length, rejection_sample_method, and draft_sample_method (vLLM names).",
+            help="JSON speculative decoding configuration. Supported keys are method, model, num_speculative_tokens, synthetic_acceptance_length and rejection_sample_method.",
         )
         parser.add_argument(
             "--speculative-algorithm",
@@ -6021,9 +6088,9 @@ class ServerArgs:
             "--speculative-exec-mode",
             type=int,
             choices=[-1, 0, 1, 2],
-            help="EAGLE4 drafting: -1 a static chain or tree; 0 EAGLE-Harness dynamic "
-            "trees sized from --speculative-data-path (serving); 1 the same for "
-            "evaluation; 2 measures that cost data.",
+            help="EAGLE4 drafting: -1 for static trees only. EAGLE-Harness sizes "
+            "chains and trees from --speculative-data-path in mode 0 (serving) "
+            "or 1 (evaluation). Mode 2 measures that cost data.",
             default=ServerArgs.speculative_exec_mode,
         )
         parser.add_argument(
@@ -6064,43 +6131,7 @@ class ServerArgs:
             "target token, in [1, speculative_num_draft_tokens]. Forces a "
             "floor/ceil acceptance distribution; generated text is not valid "
             "for correctness evaluation. Selects the synthetic rejection method. "
-            "Requires --sampling-backend greedy or sonic (or flashinfer with "
-            "--enable-speculative-sampling for sampled drafts) without "
-            "--enable-output-logprobs. Unset disables it.",
-        )
-        parser.add_argument(
-            "--enable-speculative-sampling",
-            action="store_true",
-            default=ServerArgs.enable_speculative_sampling,
-            help="Standard rejection sampling for chain speculative decoding: the "
-            "drafter samples each step from its own distribution q (per-request "
-            "temperature; greedy rows stay argmax) and verify accepts with "
-            "coin * q(x) < p(x) instead of the target-only rule (vLLM's "
-            "draft_sample_method=probabilistic). Needs EAGLE3, MTP, DSPARK or "
-            "DFLASH with a base draft, with --speculative-eagle-topk 1 and the "
-            "flashinfer or flashinfer_full sampling backend, EAGLE4 on "
-            "EAGLE-Harness (--speculative-exec-mode 0 or 1, trees or chains) "
-            "and the flashinfer backend, or DFLASH with a DFlash2 (candidate "
-            "selector) draft and the triton backend; refused on the prefill "
-            "role of a disaggregated deployment. Every drafter but a DFlash2 "
-            "draft costs a per-request fp32 draft distribution buffer; see "
-            "docs/configuration/server.md.",
-        )
-        parser.add_argument(
-            "--enable-draft-forward-batch-invariant",
-            action="store_true",
-            default=ServerArgs.enable_draft_forward_batch_invariant,
-            help="Make a DFLASH draft's rows independent of the batch they run "
-            "in: its decode attention folds a row's keys in index order (the "
-            "default leaf splits them by batch size and SM count) and its "
-            "context K|V write uses a batch-invariant GEMM plan. Supported and "
-            "verified only for a DFLASH GQA draft whose layers all use a "
-            "sliding window, unquantized; any other draft "
-            "fails at startup. Requires a bitwise --numerics envelope "
-            "(rl-bitwise): the draft's other GEMMs are batch-invariant only "
-            "under one. The attention leaf costs time where the batch "
-            "leaves the device underfilled. Off by default, also under "
-            "--numerics rl-bitwise.",
+            "Requires greedy, sonic or flashinfer without DP sampling or output logprobs.",
         )
         parser.add_argument(
             "--speculative-rejection-sample-method",
@@ -6110,19 +6141,7 @@ class ServerArgs:
             help="Verify rule, as vLLM's rejection_sample_method. 'standard': the "
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
-            "--enable-speculative-sampling and --sampling-backend flashinfer, "
-            "aggregate TP (including DCP) without DP, PP or PD disaggregation. "
-            "'synthetic': benchmark-only forced acceptance; set by "
-            "--synthetic-acceptance-length.",
-        )
-        parser.add_argument(
-            "--spec-reject-draft-prob-threshold",
-            type=float,
-            default=ServerArgs.spec_reject_draft_prob_threshold,
-            help="With --enable-speculative-sampling, recorded draft probabilities "
-            "above this value mark a request with no proposal yet (fresh "
-            "admission, PD landing) and always reject. Must lie within "
-            "[1.0, 2**20].",
+            "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
         )
         parser.add_argument(
             "--enable-deferred-gdn-state",
@@ -6264,7 +6283,9 @@ class ServerArgs:
             metavar="MAX_CUDAGRAPH_CAPTURE_SIZE",
             type=int,
             default=ServerArgs.max_cudagraph_capture_size,
-            help="Set the maximum batch size for CUDA graph capture.",
+            help="Set the maximum batch size for CUDA graph capture. The default "
+            "covers --cudagraph-capture-sizes; an explicit max below one of them "
+            "is an error.",
         )
         parser.add_argument(
             "--cudagraph-capture-sizes",
@@ -6704,7 +6725,8 @@ class ServerArgs:
             help="Numerics envelope. rl-bitwise folds the determinism "
             "switches (batch-invariant collectives, no autotune/TF32/PDL, no "
             "fused all-reduce, the batch-invariant MoE leaves, per-request "
-            "sampling) so outputs and logprobs are bitwise identical across "
+            "sampling, batch-invariant DFLASH draft forward) so outputs and "
+            "logprobs are bitwise identical across "
             "runs and batch compositions within one deployment, and the "
             "trainer-operation-order switches (docs/design/numerics.md, "
             "alignment.trainer) so a teacher-forced pass reproduces the RL "
@@ -6827,6 +6849,13 @@ class ServerArgs:
             "'mxfp4': E2M1 keys with one UE8M0 scale per 32 elements, 68 "
             "bytes, scored against MXFP4 queries on gfx950 and sm100-sm103; "
             "refused under bitwise numerics.",
+        )
+        parser.add_argument(
+            "--enable-prefill-throwaway",
+            action="store_true",
+            help="Enable Kimi-K3.1-Pro throwaway top-k for prefill batches where "
+            "any query sees at least 65,536 keys on NVIDIA SM100/103. Disabled by "
+            "default. In disaggregated serving, set only on the prefill worker.",
         )
         parser.add_argument(
             "--indexer-logits-dtype",
@@ -6991,6 +7020,16 @@ class ServerArgs:
             type=int,
             default=ServerArgs.disaggregation_layerwise_interval,
             help="The interval of layerwise transfer for disaggregation. Default is 1.",
+        )
+        parser.add_argument(
+            "--enable-layerwise-prefill-graph",
+            action="store_true",
+            help="On a PD prefill role with layerwise KV transfer "
+            "(--disaggregation-layerwise-interval > 0), also replay the prefill "
+            "CUDA graphs of a DSA model that keeps every attention cache write "
+            "at the graphs' eager breaks (Kimi-K3.1, GLM-DSA). Only the ordinary "
+            "graphs are captured, since the transfer's step counter keeps inline "
+            "attention out of every replay. Refused on other roles.",
         )
 
         parser.add_argument(
