@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""BF16 GEMM for a few rows on RDNA4: ``out = a @ w.T`` streams ``w`` once."""
+"""BF16 GEMM for a few rows on RDNA3 and RDNA4: ``out = a @ w.T`` streams ``w`` once."""
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton

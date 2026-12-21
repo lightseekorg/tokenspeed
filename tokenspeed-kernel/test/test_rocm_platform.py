@@ -76,6 +76,7 @@ def test_rdna_detection(detect_amd, arch, version, generation, suffix):
 @pytest.mark.parametrize("arch", ["gfx1100", "gfx1151", "gfx1201"])
 def test_rdna_uses_portable_capabilities(detect_amd, arch):
     platform = detect_amd(arch)
+    assert platform.is_rdna
     assert CapabilityRequirement(vendors=frozenset({"amd"})).satisfied_by(platform)
     assert CapabilityRequirement(
         vendors=frozenset({"amd"}), min_arch_version=ArchVersion(12, 0)
@@ -108,6 +109,7 @@ def test_cdna_detection_is_preserved(detect_amd, arch, version, generation, cdna
     assert platform.generation_name == generation
     assert platform.is_cdna4_plus
     assert platform.is_cdna5_plus == cdna5
+    assert not platform.is_rdna
     assert platform.sm_features == frozenset(
         {"tensor_core:f16", "tensor_core:f8", "tensor_core:f4", "memory:async_copy"}
     )

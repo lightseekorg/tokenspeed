@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""RDNA4 GEMM kernels."""
+"""RDNA3 and RDNA4 GEMM kernels."""
 
 from tokenspeed_kernel_amd.ops.gfx120x.gemm.bf16_decode import (
     launch_gluon_mm_bf16_decode_gfx120x,

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""MXFP4 decode GEMM for 1-3 rows on RDNA4.
+"""MXFP4 decode GEMM for 1-3 rows on RDNA3 and RDNA4.
 
 The activations are quantized to MXFP4 once, with E2M1 expanded exactly to
 integers (2x); the GEMM expands the weights the same way, reduces with packed
@@ -277,7 +277,7 @@ def launch_gluon_mm_mxfp4_decode_gfx120x(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``mxfp4(x) @ weight.T`` for 1-3 BF16 rows on RDNA4.
+    """``mxfp4(x) @ weight.T`` for 1-3 BF16 rows on RDNA3 and RDNA4.
 
     One kernel quantizes ``x`` as ``mxfp4_quantize`` does, straight into
     E2M1 expanded to int8 (``[lo | hi]`` words), then the GEMM reads them.
