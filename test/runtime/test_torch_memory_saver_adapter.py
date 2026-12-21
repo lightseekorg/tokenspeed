@@ -494,7 +494,9 @@ def test_host_transfer_lane_metadata_survives_sleep_and_later_growth(
     )
     saver = adapter.TorchMemorySaverAdapter.create(enable=enabled, device="cuda")
     lane = lanes.HostTransferLane(saver)
-    for count in (1, 257):
+    # Fill every slot once, then wrap back onto slot 0 with a larger batch so
+    # in-place workspace growth (1 -> 257) after pause/resume stays covered.
+    for count in (*([1] * len(lane.workspaces)), 257):
         assert (
             lane._stage(
                 [(0, 1, 1)] * count,
@@ -520,6 +522,7 @@ def test_host_transfer_lane_metadata_survives_sleep_and_later_growth(
         assert [tensor.data_ptr() for tensor in tensors] == pointers
         for tensor, reference in zip(tensors, expected):
             torch.testing.assert_close(tensor, reference, rtol=0, atol=0)
+    assert lane.workspaces[0].capacity == 257
 
 
 def _ordinary_cuda_bytes() -> int:

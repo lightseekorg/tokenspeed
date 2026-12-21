@@ -903,12 +903,6 @@ class HostCacheExecutor:
         )
         self._snapshot_uses_kernel_transfers: bool = False
 
-        def _lane_workspaces(lane) -> tuple[HostTransferWorkspace, ...]:
-            buffered = getattr(lane, "workspaces", None)
-            if isinstance(buffered, tuple):
-                return buffered
-            return (lane.workspace,)
-
         # Resolve each buffer binding on its eventual copy stream at startup,
         # so the first serving transfer only uploads its per-operation rows.
         for is_l2, storage, write_lanes, load_lanes in (
@@ -936,7 +930,7 @@ class HostCacheExecutor:
                     self._memory_saver_adapter.named_region("cache_transfer"),
                 ):
                     for lane in lanes:
-                        for workspace in _lane_workspaces(lane):
+                        for workspace in lane.workspaces:
                             mode = workspace.prepare_backend(
                                 self.layout.buffers,
                                 storage.host_buffer,
@@ -1841,11 +1835,7 @@ class HostCacheExecutor:
         )
         assert self._prefix is not None
         use_poller = self._use_host_signal_poller()
-        can_recycle = (
-            recycle_finish
-            and not use_poller
-            and isinstance(getattr(lane, "workspaces", None), tuple)
-        )
+        can_recycle = recycle_finish and not use_poller
         write_kwargs: dict[str, Any] = {"prerequisite_stream": prerequisite_stream}
         if can_recycle:
             write_kwargs["finish_event_factory"] = self._completions.acquire_event
@@ -1991,10 +1981,8 @@ class HostCacheExecutor:
                 and not (timing is not None and timing.finish is not None)
             ):
                 # Keep CompletionQueue's polled event separate from the
-                # forward thread's 3-slot LayerwiseLoadTracker ring (even
-                # when a [None]-initialized slot populates layer_done_events
-                # for the first time) so an unpolled ACK cannot race with a
-                # later begin_load() wrap.
+                # forward thread's 3-slot LayerwiseLoadTracker ring so an
+                # unpolled ACK cannot race with a later begin_load() wrap.
                 finish = self._completions.acquire_event(device_module.Event)
                 finish.record(self.load_stream)
                 recycle_completion = True
@@ -2057,15 +2045,8 @@ class HostCacheExecutor:
         for load_events, count in active_trackers:
             load_events.layer_ready_flags = None
             load_events.wait_layer_ready = None
-            restore = getattr(load_events, "restore_layer_events", None)
-            if restore is not None:
-                restore()
-            for index in range(count):
-                event = load_events.layer_done_events[index]
-                if event is None:
-                    event = device_module.Event()
-                    load_events.layer_done_events[index] = event
-                events.append(event)
+            load_events.restore_layer_events()
+            events.extend(load_events.layer_done_events[:count])
         if not events or len(events) != len(self.layout.consumers):
             raise RuntimeError("Host-load trackers do not cover the transfer layout")
         load.submit(events)

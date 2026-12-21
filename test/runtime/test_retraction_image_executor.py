@@ -271,6 +271,8 @@ def _build(
     if l2_tier:
         lane_names += ("load",)
     lanes = {name: Mock(name=f"{name}_lane") for name in lane_names}
+    for lane in lanes.values():
+        lane.workspaces = (lane.workspace,)
     storages = iter(
         [
             SimpleNamespace(

@@ -674,9 +674,9 @@ class CompletionQueue:
 
         An optional, CPU-only observer freezes metadata immediately after each
         successful query, before later queries or the caller processes any ACKs.
-        If a fence query or observer raises, the failing entry is retired
-        without recycling its event, while earlier unreturned entries remain
-        pending and unrecycled so no ACK is lost or aliased.
+        If a fence query or observer raises, the failing entry is marked
+        non-recyclable and kept pending alongside earlier unreturned entries so
+        no ACK is dropped and no live or faulted event is recycled.
         """
         ready: list[Any] = []
         ready_entries: list[tuple[Any, Any]] = []
@@ -688,14 +688,14 @@ class CompletionQueue:
                     is_ready = bool(finish_event.query())
                 except BaseException:
                     self._recyclable.discard(id(finish_event))
-                    self._pending = ready_entries + still + pending[index + 1 :]
+                    self._pending = ready_entries + still + pending[index:]
                     raise
                 if is_ready:
                     try:
                         observed = payload if on_ready is None else on_ready(payload)
                     except BaseException:
                         self._recyclable.discard(id(finish_event))
-                        self._pending = ready_entries + still + pending[index + 1 :]
+                        self._pending = ready_entries + still + pending[index:]
                         raise
                     ready.append(observed)
                     ready_entries.append((finish_event, payload))
