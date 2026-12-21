@@ -300,6 +300,7 @@ mod tests {
 
     #[test]
     fn values_round_trip_and_a_cut_payload_does_not_read() {
+        let long_i32s: Vec<i32> = (-20..20).collect();
         let mut out = Writer::new();
         out.u8(7);
         out.flag(true);
@@ -308,6 +309,7 @@ mod tests {
         out.i64(-5);
         out.bytes(b"abc");
         out.i32s(&[-1, 2]);
+        out.i32s(&long_i32s);
         out.f64s(&[0.5]);
         out.flags(&[true, false]);
         out.option(Some(3_i64), Writer::i64);
@@ -323,6 +325,7 @@ mod tests {
                 reader.u64()?,
                 reader.i64()?,
                 reader.bytes()?.to_vec(),
+                reader.i32s()?,
                 reader.i32s()?,
                 reader.f64s()?,
                 reader.flags()?,
@@ -341,6 +344,7 @@ mod tests {
                 -5,
                 b"abc".to_vec(),
                 vec![-1, 2],
+                long_i32s,
                 vec![0.5],
                 vec![true, false],
                 Some(3),
@@ -367,16 +371,16 @@ mod tests {
     }
 
     #[test]
-    fn sha256_sink_matches_writer_across_buffer_boundaries() {
+    fn sha256_sink_matches_writer_across_block_boundaries() {
         let cases: &[&[&[u8]]] = &[
-            // Exact 4096-byte fill followed by single byte push_byte flush.
-            &[&[0x11; 4096], &[0x22]],
-            // Partial fill + exact complement to 4096 + single byte.
-            &[&[0x33; 100], &[0x44; 3996], &[0x55]],
-            // Direct passthrough of >= 4096 chunk on empty and non-empty buffer.
+            // Exact 64-byte SHA-256 block fill followed by single-byte push_byte.
+            &[&[0x11; 64], &[0x22]],
+            // Partial block + exact complement to 64 bytes + single-byte push_byte.
+            &[&[0x33; 19], &[0x44; 45], &[0x55]],
+            // Large multi-block push_bytes aligned and unaligned to 64-byte blocks.
             &[&[0x66; 4096]],
             &[&[0x77; 17], &[0x88; 4096], &[0x99; 5000], &[0xAA; 13]],
-            // Exact fill then another >= 4096 chunk.
+            // Single-byte push_byte interleaved with large multi-block push_bytes.
             &[&[0xAB; 4095], &[0xCD], &[0xEF; 4097]],
         ];
         for chunks in cases {

@@ -133,7 +133,7 @@ public:
                               /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
                               /*cache_group_id=*/{});
         ASSERT_TRUE(admitted);
-        const auto prefix = prompt.Prefix(num_tokens, /*with_tail=*/false);
+        const auto prefix = prompt.Prefix(num_tokens, /*include_tail=*/false);
         const auto page_count = static_cast<std::size_t>(num_tokens / coordinator.Store().PrefixGranularity());
         coordinator.CacheCompletedBlocks(
             tables,

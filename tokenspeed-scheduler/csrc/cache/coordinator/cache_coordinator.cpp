@@ -908,8 +908,9 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
                     if ((*blocks)[j]) {
                         const CacheKey& expected_key = key_for(i, tier, j);
 #ifndef NDEBUG
-                        const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
-                        _assert(store_.Groups()[i].Index().KeyOf(pool, (*blocks)[j]) == expected_key,
+                        const BlockPool* pool = tier == CacheTier::kDevice ? &store_.DevicePool() : store_.HostPool();
+                        _assert(pool != nullptr, "ExportPrefix host block requires a HostPool");
+                        _assert(store_.Groups()[i].Index().KeyOf(*pool, (*blocks)[j]) == expected_key,
                                 "ExportPrefix State key_for does not match live PrefixCacheIndex");
 #endif
                         out.blocks.push_back(ExportedBlock{.key = expected_key,
@@ -929,8 +930,9 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
                 if (blocks[j]) {
                     const CacheKey& expected_key = key_for(i, tier, j);
 #ifndef NDEBUG
-                    const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
-                    _assert(store_.Groups()[i].Index().KeyOf(pool, blocks[j]) == expected_key,
+                    const BlockPool* pool = tier == CacheTier::kDevice ? &store_.DevicePool() : store_.HostPool();
+                    _assert(pool != nullptr, "ExportPrefix host block requires a HostPool");
+                    _assert(store_.Groups()[i].Index().KeyOf(*pool, blocks[j]) == expected_key,
                             "ExportPrefix key_for does not match live PrefixCacheIndex");
 #endif
                     out.blocks.push_back(ExportedBlock{.key = expected_key,
