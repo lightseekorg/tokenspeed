@@ -1098,10 +1098,14 @@ def _warmup_mhc_post_pre_norm(layers: list[DeepseekV41DecoderLayer]) -> None:
     on combined prefill+decode workers whose extend warmup does not hit the
     swizzled FP8 join or wave-saving token bands.
     """
+    if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
+        return
     warmed: set[tuple[torch.device, int, float]] = set()
     for module in layers:
         dev = module.attn_norm.weight.device
         hidden = module.attn_norm.weight.numel()
+        if hidden % 128 != 0:
+            continue
         eps = float(module.attn_norm.variance_epsilon)
         key = (dev, hidden, eps)
         if key in warmed:
