@@ -1733,14 +1733,25 @@ class K3IrisState:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return normalized AttnRes output and the accumulated residual.
 
-        Within the state's Lamport window one fused Lamport two-shot reduces
+        Within the Lamport window a fused two-shot normally reduces
         and finishes the partial. Otherwise it reduces through the Lamport
-        one-shot (below 8 rows) or two-shot mailboxes, in the fused kernel's
+        one-shot or two-shot mailboxes, in the fused kernel's
         ascending rank order, and a row epilogue finishes it; the fused push
         one-shot serves the rest.
         """
         assert self.attnres is not None
-        if partial.shape[0] <= self.attnres.lamport_max_rows:
+        # At eight rows on gfx1250, a separate row epilogue lets the
+        # one-shot reduction use 112 single-wave programs. Keep the fused
+        # path when the one-shot mailbox or payload window is unavailable.
+        split = (
+            partial.shape[0] == 8
+            and current_platform().is_cdna5
+            and self.lamport is not None
+            and partial.is_contiguous()
+            and partial.numel() <= self.lamport.max_numel
+            and partial.numel() < self.two_shot_min_numel
+        )
+        if partial.shape[0] <= self.attnres.lamport_max_rows and not split:
             return self.attnres.lamport(
                 partial, residual, score_weight, output_weight, scratch, eps
             )

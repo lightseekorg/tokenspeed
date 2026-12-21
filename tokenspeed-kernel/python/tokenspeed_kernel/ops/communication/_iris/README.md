@@ -88,6 +88,14 @@ two-shot followed by the Triton boundary, and uses its own region and
 per-sender / per-row stage words, so the plain two-shot's counters stay
 untouched.
 
+Kimi K3 on gfx1250 uses a one-shot TP8 reduction for eight contiguous
+attention rows when the K3 mailbox fits and the payload is below the
+two-shot threshold. One wave handles each 512-element tile. A separate
+row kernel mixes the residual and normalizes the result. This uses the same
+ascending rank order and BF16 reduction boundary as the fused path. The
+reduction advances the K3 mailbox counters independently of the generic
+mailbox used by the fused MoE tail.
+
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
 partials reduce into the bank's own Lamport mailbox, and per-row finishers

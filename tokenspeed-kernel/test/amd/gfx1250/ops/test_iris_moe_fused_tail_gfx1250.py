@@ -357,6 +357,48 @@ def _fused_tail_worker(rank: int, port: int) -> None:
         dist.destroy_process_group()
 
 
+def _check_attnres_replay(state, rank, device):
+    """Cross the eight-row boundary and wrap the K3 mailbox during replay."""
+    generator = torch.Generator(device=device).manual_seed(415)
+    shape = (9, _HIDDEN)
+    dtype = torch.bfloat16
+
+    def noise(*size):
+        return torch.randn(size, generator=generator, device=device)
+
+    residual = noise(*shape).to(dtype)
+    score = (noise(_HIDDEN) * 0.01).to(dtype)
+    weight = (noise(_HIDDEN) + 1).to(dtype)
+    history = (noise(9), noise(9).abs() + 1, noise(*shape))
+    partial = (noise(*shape) * (rank + 1)).to(dtype)
+
+    def sequence(combine):
+        results = []
+        for rows in (7, 8, 9, 8):
+            scratch = tuple(t[:rows] for t in history)
+            results.extend(
+                combine(
+                    partial[:rows], residual[:rows], score, weight, scratch, eps=_EPS
+                )
+            )
+        return results
+
+    sequence(state.attnres_combine)
+    sequence(state.attnres.lamport)
+    torch.cuda.synchronize(device)
+    stream = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = sequence(state.attnres_combine)
+    for _ in range(4):
+        partial.copy_(noise(*shape) * (rank + 1))
+        expected = sequence(state.attnres.lamport)
+        graph.replay()
+        for result, reference in zip(actual, expected, strict=True):
+            assert torch.equal(result.view(torch.uint8), reference.view(torch.uint8))
+    graph.reset()
+
+
 def _check_fused_tail(
     rank: int, device: torch.device, group: dist.ProcessGroup
 ) -> None:
@@ -374,14 +416,22 @@ def _check_fused_tail(
         rank_in_group=rank,
         staged_max_numel=0,
         producer_direct_max_numel=192 * (_LATENT + _HIDDEN),
-        attnres_max_numel=0,
-        attnres_max_rows=0,
+        attnres_max_numel=16 * _HIDDEN,
+        attnres_max_rows=16,
         enable_lamport=True,
         sharded_max_rows=0,
         dtype=torch.bfloat16,
         device=device,
         all_reduce=None,
     )
+    # Only the communication state should remain after each graph is released.
+    torch.cuda.synchronize(device)
+    baseline = torch.cuda.memory_allocated(device)
+    for _ in range(2):
+        _check_attnres_replay(state, rank, device)
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_allocated(device) == baseline
+
     producer = state.all_reduce
     generator = torch.Generator(device=device).manual_seed(20261204)
     weight = (
