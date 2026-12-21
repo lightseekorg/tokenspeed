@@ -2283,6 +2283,13 @@ buffer after the bias projection consumes it.
 The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
+V4.1 DSpark replicates the Markov projection for FlashInfer and Sonic on
+both Prefill and Decode. Other backends load attention TP shards. When
+drafting is required, the drafter validates the backend at binding and
+allocates its workspace in `runtime_states`. Sampled drafting gathers sharded
+LM head logits once per block. Each rank records full-vocabulary proposal
+probabilities even when Sonic verifies sharded target logits.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap
@@ -3312,19 +3319,14 @@ counts distinguish packed selection, full selection, missing feedback and
 missing calibration without adding device reads or collectives. Startup clears
 these counters before serving.
 
-Sampled V4.1 DSpark uses the same packed-query boundary for full-width and
-shortened verification. That adaptive verifier applies the token-wise rule
-only. Fixed-width sampled drafts verify on Sonic by the token-wise rule or on
-FlashInfer by block or synthetic verification
-(`--speculative-rejection-sample-method block` or `synthetic`), under shared or
-DP-local graphs.
+Adaptive sampled verification requires attention TP1. Full-width and
+shortened verification share the packed-query boundary and token-wise rule.
 
 The sampler returns ordinary fixed-width outputs and an accepted length
 including the residual or bonus token, so runtime frontier and Engram commit
 remain shared. Proposal distributions belong to `RuntimeStates`, are
 invalidated at PD landing and slot reuse, and are exported with retraction
 state. Query capacity does not shorten the scheduler's reserved write extent.
-The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 
@@ -3402,6 +3404,16 @@ rows restore only their own inputs, while the trailing decode rows carry
 their verify history. Retraction uses the same State fold and peer
 acknowledgment as KDA. The cache recipe budgets the records, rings, and verify
 metadata in the CPU-backed `attention_state` region.
+
+On a Rubin GDN target, the optional FlashInfer retained verifier keeps private
+FP16 state per execution slot. A fresh slot imports its public BF16 checkpoint.
+The backend publishes accepted state and convolution taps on stop, retraction,
+or transition to prefill. It budgets one verify output shared by sequential
+layers and clears padded output rows when refreshing the decode metadata.
+This verifier selects rows by their execution slots, not by the padded State
+pages. A capture or idle replay, which prepares no round, therefore marks
+every row's slot as padding so that the verifier skips the slots of an
+earlier round.
 
 ## Canonical draft sampling scratch
 
