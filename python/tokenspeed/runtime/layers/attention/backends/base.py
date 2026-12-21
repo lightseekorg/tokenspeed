@@ -516,6 +516,11 @@ class CachePoolBinding:
     def release_forward_caches(self) -> None:
         """Drop host-side caches of ordinary device allocations built for past
         forwards, before any memory release (weights-only included)."""
+        # KVP-local write slots resolved by past rounds (and their ownership
+        # masks) would pin an ordinary allocator segment through the sleep.
+        sparse_topk = getattr(self, "_sparse_topk", None)
+        if sparse_topk is not None:
+            sparse_topk.clear()
         for child in self.child_backends():
             child.release_forward_caches()
 

@@ -2173,6 +2173,69 @@ def test_every_release_drops_attention_forward_caches():
     assert trace.count("attn.release_forward_caches") == 1
 
 
+def test_releases_reach_a_distinct_draft_attention_backend():
+    """A separate draft backend's per-forward caches and transient KV spans
+    are dropped too, on weights-only and KV release, and on repeated cycles;
+    a draft that is the target's backend is released once."""
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+
+    def backend(name):
+        return SimpleNamespace(
+            prepare_kv_release=lambda: trace.append(f"{name}.prepare_kv_release"),
+            release_forward_caches=lambda: trace.append(
+                f"{name}.release_forward_caches"
+            ),
+        )
+
+    executor.attn_backend, executor.draft_attn_backend = backend("attn"), backend(
+        "draft"
+    )
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    adapter = SimpleNamespace(pause=lambda tag: trace.append(tag))
+    for _ in range(2):
+        trace.clear()
+        handle.release_weights(adapter)
+        assert trace.count("draft.release_forward_caches") == 1
+        assert trace.index("draft.release_forward_caches") < trace.index("weights")
+        trace.clear()
+        handle.prepare_kv_release()
+        assert trace.count("draft.prepare_kv_release") == 1
+        assert trace.count("draft.release_forward_caches") == 1
+    executor.draft_attn_backend = executor.attn_backend
+    trace.clear()
+    handle.prepare_kv_release()
+    assert trace.count("attn.release_forward_caches") == 1
+    assert not any(event.startswith("draft.") for event in trace)
+
+
+def test_release_forward_caches_drops_resolved_write_slots():
+    """The KVP-local write slots past rounds resolved (an ordinary CUDA
+    allocation) are dropped by release_forward_caches, so nothing pins an
+    allocator segment through a weights-only sleep; repeated cycles too."""
+    from tokenspeed.runtime.layers.attention.backends.base import (
+        AttentionBackend,
+        SparseTopKShare,
+    )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    backend = object.__new__(AttentionBackend)
+    backend._sparse_topk = SparseTopKShare()
+    for _ in range(2):
+        slots = torch.arange(4096, device=device)
+        owned = torch.ones(4096, dtype=torch.bool, device=device)
+        backend._sparse_topk.write_slots.append((slots, 0, None, False, (slots, owned)))
+        del slots, owned
+        if device == "cuda":
+            torch.cuda.synchronize()
+            held = torch.cuda.memory_allocated()
+        AttentionBackend.release_forward_caches(backend)
+        assert backend._sparse_topk.write_slots == []
+        if device == "cuda":
+            assert torch.cuda.memory_allocated() < held
+
+
 def test_host_sleep_follows_weights_and_failed_registration_blocks_wake():
     from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
 
