@@ -188,11 +188,10 @@ only the draft's K/V (`[0]`: W=0 at every context). For example,
 `{"24": [8], "96": [0, 0, 0, 8]}` is width 8 from 24 requests, and W=0 from
 96 below 3072 tokens of context. The host decides W=0 per round from the
 batch size and the batch's mean context length, which it estimates before
-the round from the KV-cache pages its requests hold (rounded up to whole
-pages). Large
-batches of short contexts gain from it when the target's verify, not
-acceptance, bounds the throughput; the root verify's attention grows with
-the context, so at long contexts drafting wins again.
+the round from the KV-cache pages its requests hold (whole pages, with the
+slot reserved for the next decode). Large batches of short contexts gain from it when the target's
+verify, not acceptance, bounds the throughput; the root verify's attention
+grows with the context, so at long contexts drafting wins again.
 
 Build it before serving, once per (target, draft, GPU, draft shape), into the
 run directory that serving reads (`--speculative-data-path RUN`):
@@ -322,11 +321,14 @@ Chains, platforms whose rounds chain on the device (CUDA) and servers
 without decode graphs (`--enforce-eager`) always verify the full window, and
 no table caps their trees. Attention DP and vocabulary-sharded or DP-sampled logits
 verify the full window too, but an explicit
-`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees. Where rounds
-draft at a W=0 entry (all of those) it reads as the nearest lower row's entry
-there. Sampled trees take W=0 rounds as greedy ones do: a root alone has no
-draft token to accept, so its verify samples the root's token from the
-target's distribution, as a plain decode does.
+`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees. W=0 rounds also
+need a target attention backend that decodes a root over the committed
+prefix alone (`--attention-backend mha`); with another the server warns and
+drafts every round. Wherever W=0 rounds do not run, a round at a W=0 entry
+drafts, and the entry reads as the nearest lower row's entry. Sampled trees take
+W=0 rounds as greedy ones do: a root alone has no draft token to accept, so
+its verify samples the root's token from the target's distribution, as a
+plain decode does.
 
 ## Draft-prob rejection sampling
 

@@ -342,12 +342,15 @@ def test_mean_context_len_counts_the_pages_requests_hold(buffers):
     op = scheduler.next_execution_plan().forward[0]
     assert op.num_extends() == 2
     _fill(ib, runtime, op)
-    # 10 tokens hold 3 pages, 8 tokens 2.
-    assert ib.mean_context_len == (3 + 2) * 4 // 2
+    # A prompt's last chunk also holds its first decode's slot: 10 + 1 tokens
+    # hold 3 pages, 8 + 1 tokens 3.
+    assert op.block_table_spans()["full_attention"][:, 1].tolist() == [3, 3]
+    assert ib.mean_context_len == (3 + 3) * 4 // 2
     op = scheduler.next_execution_plan().forward[0]
     assert op.num_extends() == 0
     _fill(ib, runtime, op)
-    # Their decodes: 11 tokens, 3 pages; 9 tokens, 3 pages.
+    # Their decodes: 11 and 9 tokens, 3 pages each.
+    assert op.block_table_spans()["full_attention"][:, 1].tolist() == [3, 3]
     assert ib.mean_context_len == (3 + 3) * 4 // 2
 
 

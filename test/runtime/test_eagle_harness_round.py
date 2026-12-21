@@ -2470,6 +2470,9 @@ def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path, bs) -> N
         rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
     assert drafter._w0_from == bs
+    # Bound as the executor binds them: a batch's one-row verify packs them.
+    tree = drafter.tree_spec
+    tree.verify_inputs = TreeVerifyInputs(tree.mask_buf, NODES, tree.parent_buf)
     target = _Target(rounds, bs)
     runner = _runner(rounds, target)
     # No decode graph serves the batch.

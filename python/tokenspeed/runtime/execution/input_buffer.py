@@ -492,9 +492,10 @@ class InputBuffers:
 
     def _mean_context_len(self, forward_op, batch_size: int) -> int:
         """The batch's mean context length, from the pages its requests hold
-        in ``context_group`` (rounded up to whole pages, the forward's new
-        tokens included): the generated tokens' count is on the device alone,
-        the block tables' spans on the host. 0 without a context group."""
+        in ``context_group`` (whole pages, holding the forward's new tokens and
+        the slot the scheduler reserves for the next decode): the generated
+        tokens' count is on the device alone, the block tables' spans on the
+        host. 0 without a context group."""
         if self.context_group is None or batch_size == 0:
             return 0
         group_id, page_size = self.context_group
