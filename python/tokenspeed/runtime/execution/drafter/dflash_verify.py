@@ -73,11 +73,20 @@ def proposal_statistics(states, slots, tokens, *, width):
         valid = records_ok & (positions >= 0) & (positions < q.shape[-1])
     elif states.draft_probs is not None:
         q = states.draft_probs
-        if q.device.type == "cpu":
+        if q.device.type in ("cpu", "npu"):
             # Reference path; GPU reduction never materializes [B,W,V].
-            maxima = q[:, :-1].amax(-1).index_select(0, slots)
+            # Reduce a step at a time to bound scratch by the active batch.
+            maxima = torch.stack(
+                [
+                    q[:, step].index_select(0, slots).amax(-1)
+                    for step in range(width - 1)
+                ],
+                dim=1,
+            )
             selected = q[
-                slots[:, None], torch.arange(width - 1)[None, :], tokens.long()
+                slots[:, None],
+                torch.arange(width - 1, device=slots.device)[None, :],
+                tokens.long(),
             ]
         else:
             from tokenspeed_kernel.ops.sampling.packed_verify import proposal_row_maxima
@@ -153,11 +162,11 @@ def measure_dflash_profile(
         )
         flags = nan_guard.flags_cpu
         # flags_cpu initiates a fresh asynchronous copy after the timed replays.
-        torch.cuda.synchronize(device)
+        torch.get_device_module(device).synchronize(device)
         return timings, flags is None or not bool(flags.any())
     finally:
         if grammar is not None:
-            torch.cuda.synchronize(device)
+            torch.get_device_module(device).synchronize(device)
             grammar.reset_state()
 
 

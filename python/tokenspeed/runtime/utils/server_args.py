@@ -1391,7 +1391,7 @@ class ServerArgs:
                 raise ValueError(
                     "adaptive DFlash requires chain sampling without DP sampling"
                 )
-            if self.sampling_backend not in ("flashinfer", "triton"):
+            if self.sampling_backend not in ("flashinfer", "triton", "ascend_full"):
                 raise ValueError("adaptive DFlash requires a packed-capable sampler")
         if (
             type(self.dsv41_dspark_min_batch_size) is not int

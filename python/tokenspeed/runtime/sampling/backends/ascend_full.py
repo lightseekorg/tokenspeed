@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -68,6 +69,39 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     probabilities; compact finite-top-k kernels can replace `_sampling_probs`
     without changing backend state or DP communication.
     """
+
+    supports_packed_verify = True
+    supports_packed_verify_filters = True
+    supports_packed_verify_output_logprobs = False
+
+    def cuda_graph_capture_variants(self, num_tokens_per_req):
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        if (
+            global_server_args_dict["enable_adaptive_verify"]
+            and os.environ.get("TOKENSPEED_VERIFY_DIAG_PACKED_FULL") == "1"
+        ):
+            return ("default", "packed_full")
+        return ("default",)
+
+    def prepare_capture_variant(self, bs, num_tokens_per_req, variant):
+        return super().prepare_capture_variant(
+            bs, num_tokens_per_req, "default" if variant == "packed_full" else variant
+        )
+
+    def packed_verify_kinds(self):
+        return frozenset(("dense",))
+
+    def packed_profile_variants(self, verify_width):
+        # packed_full is only a numerical reference, never a policy tier.
+        return ("default",)
+
+    def speculative_sampling_pools(self):
+        from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+
+        return SpeculativeSamplingPools(
+            self._temperature_pool, self._top_k_pool, self._top_p_pool, self._seed_pool
+        )
 
     _SUPPORTS_DP_VERIFY = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
@@ -524,7 +558,16 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         candidates: torch.Tensor,
         *,
         tree: TreeVerifyBatch | None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if query_start_loc is not None:
+            return self._verify_packed(
+                logits_output,
+                sampling_info,
+                candidates,
+                tree=tree,
+                query_start_loc=query_start_loc,
+            )
         if tree is not None:
             raise NotImplementedError("Ascend sampling supports chain verify only")
         if sampling_info.draft_q is not None and sampling_info.draft_probs is not None:
@@ -799,6 +842,57 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             num_tokens_per_req,
         )
         return predict, accept_length
+
+    def _verify_packed(
+        self, logits_output, sampling_info, candidates, *, tree, query_start_loc
+    ):
+        from tokenspeed.runtime.sampling.ascend_packed_verify import verify_packed_chain
+
+        if tree is not None:
+            raise ValueError("Packed Ascend verify requires a chain")
+        if logits_output.logits_layout_plan is not None:
+            raise NotImplementedError(
+                "Packed Ascend logits DP exchange is not yet implemented"
+            )
+        batch, width = candidates.shape
+        if sampling_info.draft_q is not None:
+            raise ValueError("Packed Ascend verify requires a dense chain verifier")
+        recorded = self._validate_draft_probs(sampling_info.draft_probs, width)
+        rows = torch.arange(
+            logits_output.next_token_logits.shape[0], device=candidates.device
+        )
+        owners = torch.searchsorted(query_start_loc[1:], rows, right=True).clamp_max(
+            batch - 1
+        )
+        slots = sampling_info.req_pool_indices
+        # Each packed row retains its request's filters. Prefix penalties need
+        # original local candidate coordinates before they can be admitted.
+        pending = NanGuard.consume_deferred_logits_audit(logits_output)
+        logits = self._prepare_fallback_logits(
+            logits_output, sampling_info, pending, sampling_info.vocab_mask
+        )
+        temperatures, top_ks, top_ps, min_ps = self._gather_sampling_scalars(slots)
+        probs = self._sampling_probs(
+            logits, temperatures[owners], top_ks[owners], top_ps[owners], min_ps[owners]
+        )
+        row0 = sampling_info.batch_row_offset
+        predict, lengths = verify_packed_chain(
+            probs,
+            candidates,
+            query_start_loc,
+            self._coins_buf[row0 : row0 + batch, :width],
+            self._final_coins_buf[row0 : row0 + batch],
+            self._sampling_workspace,
+            draft_probs=recorded,
+            draft_pool_indices=slots,
+        )
+        predict_out = self._predict_buf[: batch * width]
+        lengths_out = self._accept_length_buf[:batch]
+        predict_out.copy_(predict)
+        lengths_out.copy_(lengths)
+        self.broadcast_verify_outputs()
+        self._accumulate_accepted_prefix(slots, predict_out, lengths_out, width)
+        return predict_out, lengths_out
 
 
 class AscendDraftProposalSampler:

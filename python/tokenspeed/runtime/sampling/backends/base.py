@@ -215,6 +215,7 @@ class SamplingBackend(ABC):
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
     supports_packed_verify_filters: bool = False
+    supports_packed_verify_output_logprobs: bool = True
     # Backends that can consume a deferred decode NanGuard logits audit inside
     # their fused verify-sampling kernel.
     supports_deferred_nan_audit: bool = False
