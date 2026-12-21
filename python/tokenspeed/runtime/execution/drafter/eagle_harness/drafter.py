@@ -1003,16 +1003,28 @@ class EagleHarness(Eagle4):
             self._carried_verify_num = 0
             return
         self._round_slots |= slots
-        # Whether a joined batch's verify narrows (the widest batch's buckets
-        # hold every batch's).
         if (
             self.measurement is None
             and self._round_published
-            and len(self.decode_graph_query_capacities(self.input_buffers.max_bs)) > 1
+            and self._verify_narrows()
         ):
             self._carried_verify_num = max(
                 self._carried_verify_num, self._last_verify_num()
             )
+
+    def _verify_narrows(self) -> bool:
+        """Whether some batch's verify may forward fewer rows per request
+        than the full window, so a joined batch's verify reads the carried
+        ``verify_num``: a width below the window (``verify_graph_widths``),
+        or a W=0 round's one row, which only the batches a W=0 row serves
+        verify (``_serves_w0``; the largest batch's graph may serve none)."""
+        if self._verify_full_only():
+            return False
+        window = self.spec_num_tokens
+        return self._w0_from > 0 or any(
+            len(verify_graph_widths(bs, window, full_only=False)) > 1
+            for bs in {1, min(2, self.input_buffers.max_bs)}
+        )
 
     def _cap_batch_size(self, bs: int, num_extends: int) -> int:
         """The batch size whose verify width caps a round of ``bs`` requests

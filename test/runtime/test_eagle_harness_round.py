@@ -1154,6 +1154,57 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
 
 @needs_host_chain
 @torch.inference_mode()
+@pytest.mark.parametrize("graphs", [True, False])
+def test_a_w0_row_only_smaller_batches_read_still_carries_the_drafted_trees(
+    tmp_path, graphs: bool
+) -> None:
+    """A 4-node window narrows no drafting round's verify, and the largest
+    batch's graph (5 to 8 requests) serves no W=0 row, but batches of 3 and
+    4 requests verify a W=0 round's one row: a W=0 prefill-only round
+    joining a 2-request decode batch at 3 requests still verifies the
+    decode round's trees at their width, not the W=0 roots' one row."""
+    nodes = 4
+    _write_cost_data(str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 1, 3))
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"3": [0], "5": [4]}}'
+    ):
+        rounds = _rounds(
+            str(tmp_path),
+            late=True,
+            forward_cycles=0,
+            shape=replace(_TREE, nodes=nodes, graph_floors=((2, 0), (4, 2), (8, 4))),
+        )
+    drafter = rounds.drafter
+    assert drafter._w0_from == 3
+    assert drafter.decode_graph_query_capacities(MAX_BS) == (MAX_BS * nodes,)
+    assert drafter.decode_graph_query_capacities(3) == (3, 3 * nodes)
+    if graphs:
+        rounds.capture((MAX_BS,))
+    rng = random.Random(13)
+    slots = rng.sample(range(POOL), 3)
+    decode, prefill = slots[:2], slots[2:]
+    rounds.draft(2, rng, decode)
+    rounds.finish_round(2)
+    drafter.complete_round()
+    decode_num = drafter._wait_verify_num()
+    assert decode_num > 1
+    rounds.draft(1, rng, prefill)
+    drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+    drafter.finish_round(replace(rounds.decode_ctx(1), num_extends=1), None)
+    drafter.complete_round()
+    # The joined batch reads the W=0 row: the prefill round publishes roots.
+    assert drafter._skip_inputs
+    assert drafter._carried_verify_num == decode_num
+    rounds.buffers.req_pool_indices_host = tuple(slots)
+    assert rounds.verify_rows(3) == 3 * nodes
+    parents = rounds.verify_tree(slots)[:, nodes:]
+    # The decode requests' trees have children; the W=0 root has none.
+    assert (parents[:2, 1:] >= 0).any()
+    assert (parents[2:] == -1).all()
+
+
+@needs_host_chain
+@torch.inference_mode()
 def test_a_one_row_verify_from_the_w0_batch_drafts_kv_only(tmp_path) -> None:
     """A one-row verify (a graph's or an eager decode's) of a batch from the
     table's W=0 row runs the draft step's K/V write alone (no head output)
