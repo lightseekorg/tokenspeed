@@ -4444,12 +4444,15 @@ def index_k_layernorm_scatter_and_pack_query(
             or scales.dtype != torch.int32
             or not data.is_contiguous()
             or not scales.is_contiguous()
+            or data.device != q.device
+            or scales.device != q.device
         ):
             raise ValueError(
                 f"packing {tokens}x{heads} index queries takes contiguous uint8 "
                 f"[{tokens}, {heads}, 64] codes and int32 [{tokens}, {heads}] "
-                f"scales, got {data.dtype} {tuple(data.shape)} and "
-                f"{scales.dtype} {tuple(scales.shape)}"
+                f"scales on {q.device}, got {data.dtype} {tuple(data.shape)} on "
+                f"{data.device} and {scales.dtype} {tuple(scales.shape)} on "
+                f"{scales.device}"
             )
     if tokens and mla_rope is not None:
         enable_pdl = pdl_enabled()
@@ -4476,12 +4479,14 @@ def index_k_layernorm_scatter_and_pack_query(
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     elif tokens and heads:
-        # Each CuTe lane reads eight adjacent BF16 channels in a single load.
+        # Each CuTe lane reads eight adjacent BF16 channels in a single load and
+        # stores the codes as 32-bit words.
         aligned = (
             q.stride(2) == 1
             and q.stride(1) % 8 == 0
             and q.stride(0) % 8 == 0
             and q.data_ptr() % 16 == 0
+            and data.data_ptr() % 4 == 0
         )
         kernel = select_kernel(
             "attention",
