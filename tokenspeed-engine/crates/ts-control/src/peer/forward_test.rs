@@ -479,6 +479,10 @@ fn control_gate_replays_deferred_reader_feedback_in_order() {
     let window = reader
         .cache_window(super::super::CacheWait::ControlGate, 1)
         .unwrap();
+    // A sibling reservation can start while confirmed reads are waiting.
+    let mut start = super::super::PeerRound::default();
+    start.decisions.push(("sibling".to_owned(), "landing"));
+    tx.send(Ok(start)).unwrap();
     tx.send(pending("first", 7_000_000)).unwrap();
     tx.send(pending("second", 6_000_000)).unwrap();
     drop(window);
@@ -486,6 +490,7 @@ fn control_gate_replays_deferred_reader_feedback_in_order() {
         .unwrap()
         .unwrap();
     assert!(batch.now_us >= 7_000_000);
+    assert_eq!(batch.decisions, [("sibling".to_owned(), "landing")]);
     assert_eq!(
         batch.landed,
         [("first".to_owned(), 0, 8), ("second".to_owned(), 0, 8)]

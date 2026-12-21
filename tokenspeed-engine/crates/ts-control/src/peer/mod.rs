@@ -191,7 +191,9 @@ pub struct PeerRound {
 impl PeerRound {
     fn only_landings(&self) -> bool {
         !self.events.is_empty()
-            && self.decisions.is_empty()
+            // A sibling reservation start only updates admission timing. The
+            // gate records it together with these completions after publish.
+            && self.decisions.iter().all(|(_, reason)| *reason == "landing")
             && self.events.len() == self.landed.len()
             && self
                 .events
@@ -522,7 +524,10 @@ mod gate_batch_checks {
 
     #[test]
     fn complete_acks_may_publish_together() {
-        assert!(!PeerRound::default().only_landings());
+        let mut starts = PeerRound::default();
+        assert!(!starts.only_landings());
+        starts.decisions.push(("sibling".to_owned(), "landing"));
+        assert!(!starts.only_landings());
         let mut b = done("one");
         assert!(b.only_landings());
         let mut c = done("two");

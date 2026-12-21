@@ -2509,7 +2509,9 @@ An independent asynchronous Host reader can apply a batch of confirmed,
 successful landings after control agreement and before planning. It stamps
 the ready holds with a non-expiring clock update at publication, at least as
 recent as the worker results. Only the ordinary peer round runs lease and
-wait expiration. A mixed or failed batch stays intact ahead of newer feedback
+wait expiration. A timing notification for a sibling Host reservation can
+accompany successful completions. The gate reports it after publication.
+A batch with other decisions or failures stays intact ahead of newer feedback
 for that round. Multi-member readers still deliver feedback together there.
 Earlier visibility alone leaves prefill policy unchanged. The optional
 [early prefill window](./prefill-delay.md#optional-early-window-for-a-landed-peer-prompt)
