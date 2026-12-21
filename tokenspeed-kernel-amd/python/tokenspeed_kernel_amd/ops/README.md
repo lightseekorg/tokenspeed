@@ -3866,7 +3866,9 @@ columns, so SiTU never needs a second kernel.
 - Up to 16 tokens one row tile leaves those 188 weight streams too few to
   saturate memory, so `gluon_latent_input_decode_gfx1250` gives each
   one-warp workgroup a single 16-row weight slice through eight 256-wide
-  TDM buffers. The 280 router and routed slices stream the whole reduction
+  TDM buffers. The eight-row FP8 handoff uses seven buffers so both the
+  14-tile and 28-tile reductions start draining at the same slot.
+  The 280 router and routed slices stream the whole reduction
   and store directly. The 48 gate and 48 up slices of the shared region
   split it in two, launch first, and so finish early enough to hide their
   exchange: each stores an FP32 partial at device scope, drains its stores,

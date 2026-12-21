@@ -438,8 +438,9 @@ def test_eight_row_routed_fp8_projection() -> None:
     with torch.cuda.graph(graph):
         got = project(8, fp8)
     assert got is not None
-    for _ in range(2):
-        hidden.neg_()
+    for _ in range(3):
+        hidden.normal_()
+        packed[WIDTHS[0] + WIDTHS[1] :].neg_()
         storage[1:-1].zero_()
         graph.replay()
         ref = _project(hidden[:8], views, "gluon_latent_input_decode_gfx1250")

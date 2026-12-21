@@ -140,6 +140,37 @@ def _store_direct(
             gl.amd.cdna5.buffer_store(fp8, fp8_ptr, idx, mask=live)
 
 
+@gluon.jit
+def _advance_input_tile(
+    a_desc,
+    b_desc,
+    a_smem,
+    b_smem,
+    acc,
+    k_first,
+    tile,
+    DOT_A: gl.constexpr,
+    DOT_B: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    W_CACHE_MODIFIER: gl.constexpr,
+):
+    gl.amd.cdna5.tdm.async_wait(2 * (NUM_BUFFERS - 2))
+    slot = tile % NUM_BUFFERS
+    a = a_smem.index(slot).load(layout=DOT_A)
+    b = b_smem.index(slot).permute([1, 0]).load(layout=DOT_B)
+    refill = tile + NUM_BUFFERS - 1
+    offset = (k_first + refill) * BLOCK_K
+    gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(refill % NUM_BUFFERS))
+    gl.amd.cdna5.tdm.async_load(
+        b_desc,
+        [0, offset],
+        b_smem.index(refill % NUM_BUFFERS),
+        cache_modifier=W_CACHE_MODIFIER,
+    )
+    return gl.amd.cdna5.wmma(a, b, acc)
+
+
 @gluon.jit(launch_metadata=_decode_launch_metadata)
 def gluon_latent_input_decode_gfx1250(
     a_ptr,
@@ -276,28 +307,64 @@ def gluon_latent_input_decode_gfx1250(
             b_desc, [0, offset], b_smem.index(tile), cache_modifier=W_CACHE_MODIFIER
         )
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
-    main_k_tiles = k_tiles - (NUM_BUFFERS - 1)
-    for tile in range(0, main_k_tiles):
-        gl.amd.cdna5.tdm.async_wait(2 * (NUM_BUFFERS - 2))
-        slot = tile % NUM_BUFFERS
-        a = a_smem.index(slot).load(layout=dot_layout_a)
-        b = b_smem.index(slot).permute([1, 0]).load(layout=dot_layout_b)
-        refill = tile + NUM_BUFFERS - 1
-        offset = (k_first + refill) * BLOCK_K
-        gl.amd.cdna5.tdm.async_load(
-            a_desc, [0, offset], a_smem.index(refill % NUM_BUFFERS)
-        )
-        gl.amd.cdna5.tdm.async_load(
-            b_desc,
-            [0, offset],
-            b_smem.index(refill % NUM_BUFFERS),
-            cache_modifier=W_CACHE_MODIFIER,
-        )
-        acc = gl.amd.cdna5.wmma(a, b, acc)
+    if NUM_BUFFERS == 7 and shared_k_tiles == 14 and num_k_tiles == 28:
+        # Both reductions end at the same ring slot. With six loads in
+        # flight, consume eight tiles in common and fourteen more for
+        # direct stores. Constant slot indices avoid dynamic LDS indexing.
+        for tile in gl.static_range(8):
+            acc = _advance_input_tile(
+                a_desc,
+                b_desc,
+                a_smem,
+                b_smem,
+                acc,
+                k_first,
+                tile,
+                dot_layout_a,
+                dot_layout_b,
+                BLOCK_K,
+                NUM_BUFFERS,
+                W_CACHE_MODIFIER,
+            )
+        if not is_shared:
+            for tile in gl.static_range(8, 22):
+                acc = _advance_input_tile(
+                    a_desc,
+                    b_desc,
+                    a_smem,
+                    b_smem,
+                    acc,
+                    k_first,
+                    tile,
+                    dot_layout_a,
+                    dot_layout_b,
+                    BLOCK_K,
+                    NUM_BUFFERS,
+                    W_CACHE_MODIFIER,
+                )
+        tail_start = 1
+    else:
+        main_k_tiles = k_tiles - (NUM_BUFFERS - 1)
+        for tile in range(0, main_k_tiles):
+            acc = _advance_input_tile(
+                a_desc,
+                b_desc,
+                a_smem,
+                b_smem,
+                acc,
+                k_first,
+                tile,
+                dot_layout_a,
+                dot_layout_b,
+                BLOCK_K,
+                NUM_BUFFERS,
+                W_CACHE_MODIFIER,
+            )
+        tail_start = main_k_tiles
     # Lower the wait before each tail tile instead of draining everything.
     for tail in gl.static_range(NUM_BUFFERS - 1):
         gl.amd.cdna5.tdm.async_wait(2 * (NUM_BUFFERS - 2 - tail))
-        slot = (main_k_tiles + tail) % NUM_BUFFERS
+        slot = (tail_start + tail) % NUM_BUFFERS
         a = a_smem.index(slot).load(layout=dot_layout_a)
         b = b_smem.index(slot).permute([1, 0]).load(layout=dot_layout_b)
         acc = gl.amd.cdna5.wmma(a, b, acc)
@@ -677,7 +744,7 @@ def _launch_small_batch(
         BLOCK_M=config.block_m,
         BLOCK_N=block_n,
         BLOCK_K=config.block_k,
-        NUM_BUFFERS=config.num_buffers,
+        NUM_BUFFERS=7 if routed_fp8 is not None else config.num_buffers,
         SHARED_SPLIT=config.shared_split,
         ROUTER_N=_ROUTER_N,
         LATENT_N=_LATENT_N,
