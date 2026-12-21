@@ -33,12 +33,13 @@ if ! command -v cargo > /dev/null 2>&1; then
     if [ ! -x "${HOME}/.cargo/bin/cargo" ]; then
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
             sh -s -- -y --profile minimal --default-toolchain stable
+        # Use the minimal toolchain we just installed so rustup won't fetch
+        # rustfmt and clippy for the wheel. Preinstalled toolchains must keep
+        # the environment used to compute the wheel cache key.
+        export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     fi
     export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
-# The wheel only needs minimal Rust. Without an explicit toolchain, rustup
-# tries to fetch rustfmt and clippy from rust-toolchain.toml during the build.
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 cargo --version
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
