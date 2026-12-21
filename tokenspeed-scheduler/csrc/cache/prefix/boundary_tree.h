@@ -153,11 +153,11 @@ public:
         auto operator<=>(const DeviceRank&) const noexcept = default;
     };
     struct DeviceMember {
-        const CacheBlockRef* block;
-        const std::uint64_t* epoch;
-        std::int32_t position_rank;
-        std::uint32_t group_id;
-        std::int32_t page_offset;
+        const CacheBlockRef* block{nullptr};
+        const std::uint64_t* epoch{nullptr};
+        std::int32_t position_rank{0};
+        std::uint32_t group_id{0};
+        std::int32_t page_offset{0};
 
         DeviceRank Rank() const noexcept {
             const auto location = (*block)->Location();
@@ -173,7 +173,7 @@ public:
     // Keep the blocking reference with the rank so skipping a pinned root
     // needs neither a separate allocation nor a lookup through the node.
     struct DeviceSegment {
-        const Node* node;
+        const Node* node{nullptr};
         const CacheBlockRef* pinned_block{nullptr};
         std::pmr::vector<DeviceMember> members;
 
@@ -184,9 +184,10 @@ public:
     using DeviceOrder = std::pmr::map<DeviceRank, DeviceSegment>;
 
     struct Node {
-        Node(const ContentHash& hash, BoundaryTree& tree) : hash{hash}, tree_{&tree} {
-            if (tree.device_ranking_) device_segment_ = tree.device_ranking_->order.end();
-        }
+        Node(const ContentHash& hash, BoundaryTree& tree)
+            : hash{hash},
+              device_segment_{tree.device_ranking_ ? tree.device_ranking_->order.end() : DeviceOrder::iterator{}},
+              tree_{&tree} {}
 
         // Some group indexes this hash on the Device tier.
         bool OnDevice() const noexcept { return entries_[kDevice] > 0; }
@@ -414,8 +415,8 @@ public:
     bool IsDeviceSubtreePinned(const Node* node) const { return DeviceSubtreePin(node) != nullptr; }
 
     struct DevicePin {
-        const Node* node;
-        const CacheBlockRef* block;
+        const Node* node{nullptr};
+        const CacheBlockRef* block{nullptr};
     };
 
     void RememberDevicePin(DevicePin pin) {

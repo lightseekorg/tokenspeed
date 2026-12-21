@@ -121,7 +121,11 @@ struct RecoveryIndex::Impl {
     std::uint64_t route_updates{0};
     std::uint64_t range_visits{0};
     std::uint64_t disk_route_losses{0};
-    std::size_t ready{0}, device_ready{0}, pending{0}, disk_recoverable{0}, broken{0};
+    std::size_t ready{0};
+    std::size_t device_ready{0};
+    std::size_t pending{0};
+    std::size_t disk_recoverable{0};
+    std::size_t broken{0};
     explicit Impl(const CacheStore& store) : store{store} {}
 
     CacheKey KeyAt(const Record& record, std::size_t group, std::int32_t block) const {
@@ -578,7 +582,8 @@ RecoveryIndex::Registration RecoveryIndex::Register(const ContentHash& hash, std
                                 base + impl.store.TailBlocksFor(static_cast<std::int32_t>(i), tail)});
         }
         std::ranges::sort(required, {}, &CacheStore::BlockRange::first);
-        std::int32_t first = 0, end = 0;
+        std::int32_t first = 0;
+        std::int32_t end = 0;
         for (auto range : required) {
             if (range.first >= range.past_end) continue;
             if (range.first > end) {

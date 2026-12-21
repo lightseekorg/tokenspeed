@@ -70,8 +70,10 @@ public:
     // member already on the Host leaves it once nothing else holds it. Without
     // placed_on_host (no Host placement), nothing is published. Either way
     // every member's hold on its tree node ends and a node left dead is queued
-    // for collection. Consume the segment so its Host and preservation holds
-    // end here. Each returned publication holds its canonical Host block.
+    // for collection. Takes `segment` by value and clears its members before
+    // returning so its Host block references and preservation holds end before
+    // the call returns on every ABI (before any next segment settles). Each
+    // returned publication holds its canonical Host block.
     std::vector<HostPublication> SettleEvictedSegment(CacheEvictor::EvictedSegment segment, bool placed_on_host);
     // Demotes key's Host entry, as CacheCoordinator::DemoteEntries does, while the segments of
     // an eviction write-back hold it write_back_holds times to publish into

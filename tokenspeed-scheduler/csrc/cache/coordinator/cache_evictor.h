@@ -176,11 +176,11 @@ public:
     // earlier victim's cascade took it, or something still holds its block
     // (an admission's own released slot until its table lets go).
     struct UnevictedVictim {
-        std::uint32_t group_id;
+        std::uint32_t group_id{0};
         CacheBlockLocation location;
-        DeviceEvictionCounts DeviceEvictionStats::*reason;
-        EvictedSegment* write_back_segment;
-        bool exact_removal;
+        DeviceEvictionCounts DeviceEvictionStats::*reason{nullptr};
+        EvictedSegment* write_back_segment{nullptr};
+        bool exact_removal{false};
     };
     // What EvictCachedBlockAlone took out of the index.
     struct EvictedEntry {
