@@ -2862,21 +2862,13 @@ def build_device_side(
             ]
             semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
             schema = CacheTransferSchema()
-        peer_specs = tuple(arena.cache_group_specs)
-        if (
-            server_args.enable_memory_saver
-            and server_args.disaggregation_mode == "null"
-        ):
-            from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
-                apply_pd_transfer_policies,
-            )
+        from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+            peer_transfer_specs,
+        )
 
-            peer_specs = tuple(
-                default if spec.transfer_policy is None else spec
-                for spec, default in zip(
-                    peer_specs, apply_pd_transfer_policies(peer_specs)
-                )
-            )
+        peer_specs = peer_transfer_specs(
+            arena.cache_group_specs, server_args.disaggregation_mode
+        )
         transfer_contract = CacheTransferContract(
             arena.plan, peer_specs, schema
         ).to_wire_bytes()
