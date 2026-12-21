@@ -251,19 +251,12 @@ pub struct Engine {
     library: Arc<Library>,
     raw: NonNull<c_void>,
     session_id: String,
-    registered: Mutex<Registrations>,
+    registered: Mutex<Vec<Registration>>,
     quarantined: std::sync::atomic::AtomicBool,
-}
-
-#[derive(Default)]
-struct Registrations {
-    regions: Vec<Registration>,
-    bytes: u64,
 }
 
 struct Registration {
     addr: usize,
-    length: usize,
     _owner: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -322,7 +315,7 @@ impl Engine {
             library,
             raw,
             session_id,
-            registered: Mutex::default(),
+            registered: Mutex::new(Vec::new()),
             quarantined: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -360,25 +353,16 @@ impl Engine {
         let status =
             unsafe { (self.library.register)(self.raw.as_ptr(), addr as *mut c_void, length) };
         if status != 0 {
-            tracing::error!(addr, length, status, "Mooncake registration failed");
             return Err(Error::Register {
                 addr,
                 length,
                 status,
             });
         }
-        registered.regions.push(Registration {
+        registered.push(Registration {
             addr,
-            length,
             _owner: owner,
         });
-        registered.bytes += length as u64;
-        tracing::info!(
-            addr,
-            length,
-            registered_bytes = registered.bytes,
-            "Mooncake region registered"
-        );
         Ok(())
     }
 
@@ -398,28 +382,12 @@ impl Engine {
         // SAFETY: as in `register`.
         let status = unsafe { (self.library.unregister)(self.raw.as_ptr(), addr as *mut c_void) };
         if status != 0 {
-            tracing::error!(
-                addr,
-                status,
-                "Mooncake unregister failed, retaining registration"
-            );
             return Err(Error::Unregister { addr, status });
         }
         let removed = registered
-            .regions
             .iter()
             .rposition(|entry| entry.addr == addr)
-            .map(|index| registered.regions.remove(index));
-        if let Some(entry) = &removed {
-            registered.bytes -= entry.length as u64;
-        }
-        tracing::info!(
-            addr,
-            status,
-            length = removed.as_ref().map(|entry| entry.length),
-            registered_bytes = registered.bytes,
-            "Mooncake region unregistered"
-        );
+            .map(|index| registered.remove(index));
         drop(registered);
         drop(removed);
         Ok(())
@@ -640,17 +608,14 @@ impl Drop for Engine {
             return;
         }
         // Keep owners alive through native destruction.
-        let mut remaining = registered.bytes;
-        for entry in registered.regions.iter().rev() {
+        for entry in registered.iter().rev() {
             // SAFETY: this address was registered on this live engine.
             let status =
                 unsafe { (self.library.unregister)(self.raw.as_ptr(), entry.addr as *mut c_void) };
             if status != 0 {
                 tracing::error!(
                     addr = entry.addr,
-                    length = entry.length,
                     status,
-                    registered_bytes = remaining,
                     "Mooncake unregister failed during shutdown"
                 );
                 *self.quarantined.get_mut() = true;
@@ -658,14 +623,6 @@ impl Drop for Engine {
                 TEARDOWN_FAILED.store(true, std::sync::atomic::Ordering::Release);
                 return;
             }
-            remaining -= entry.length as u64;
-            tracing::info!(
-                addr = entry.addr,
-                length = entry.length,
-                status,
-                registered_bytes = remaining,
-                "Mooncake region unregistered during shutdown"
-            );
         }
         // SAFETY: `raw` is this engine's, destroyed once.
         unsafe { (self.library.destroy)(self.raw.as_ptr()) };

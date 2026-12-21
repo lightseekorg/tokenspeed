@@ -334,13 +334,19 @@ Ratio sizing also caps L2 to each rank's Host memory share. An explicit
 size that exceeds the Host memory budget is rejected. Ranks agree on the
 resulting block count before allocation.
 
-On Ascend, the optional HugeTLB allocator binds and faults the mapping
-before checking its page size and NUMA placement. Only the mapping rounds
-up to 2 MiB. The tensor, ACL PINNED registration and peer regions cover
-the original payload. The tensor's storage retains the mapping, including
-through peer registrations. After the last view is gone, the owner waits
-for local device work and unregisters with ACL before unmapping. A failed
-unregister retains the mapping and reports the original error.
+Device plugins may register a local L2 allocator through
+`register_host_l2_allocator(device, factory)`. The factory receives the
+launch arguments and returns `None` for built-in allocation or a
+`HostL2Allocator` backed by a separate pool. The allocator reports the
+payload capacity per rank sharing its NUMA node, including any page rounding.
+All ranks must agree on the block count and fit the full requested size.
+Snapshots and slot-state rows still count against ordinary Host memory.
+
+The allocator returns a pinned CPU byte vector of exactly the requested
+length, aligned to 4 KiB when required. Its storage owns the registration
+through the last view and any peer references. Transfers consult the
+allocator's pin check for storage outside PyTorch's pinned allocator. The
+check must not retain the storage.
 
 On NVIDIA, a positive registration chunk size applies to both Host L2 and
 the retraction snapshot page pool. Each pool has a separate contiguous,

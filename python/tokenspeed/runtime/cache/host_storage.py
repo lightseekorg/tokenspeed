@@ -25,11 +25,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 
 if TYPE_CHECKING:
+    import torch
+
     from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
     from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
@@ -234,6 +236,24 @@ def validate_host_group_packing(packing: tuple[int, ...], *, cpu_group) -> None:
             )
 
 
+class HostL2Allocator(Protocol):
+    """A separate Host L2 pool shared by local ranks on the same NUMA node."""
+
+    numa_node: int | None
+
+    def available_bytes(self, ranks: int) -> int:
+        """Per-rank payload capacity, accounting for allocation granularity."""
+        ...
+
+    def allocate(self, nbytes: int) -> torch.Tensor:
+        """Return an aligned pinned CPU uint8 vector whose storage owns the pin."""
+        ...
+
+    def is_pinned(self, tensor: torch.Tensor) -> bool:
+        """Check a live registration, including for views of its storage."""
+        ...
+
+
 class HostCacheStorage:
     """Shared Host allocation indexed by scheduler CacheBlock IDs.
 
@@ -253,7 +273,7 @@ class HostCacheStorage:
         register_serialize: bool,
         numa_node: int | None,
         sleep_buffers: HostCacheSleep | None = None,
-        ascend_hugetlb_numa_node: int | None = None,
+        host_l2_allocator: HostL2Allocator | None,
     ):
         """
         Args:
@@ -270,7 +290,7 @@ class HostCacheStorage:
             numa_node: Host NUMA node the buffer's pages are bound to, the one
                 of the GPU that copies it; None keeps the thread's policy.
             sleep_buffers: Owner of this mapping across weight sleep, when enabled.
-            ascend_hugetlb_numa_node: Optional explicit HugeTLB pool for local L2.
+            host_l2_allocator: External local L2 pool, or None for built-in allocation.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
@@ -313,21 +333,38 @@ class HostCacheStorage:
                     f"(one page-aligned group of LCM blocks)"
                 )
 
-        from tokenspeed_kernel.host_memory import is_pinned_host_buffer
+        if host_l2_allocator is None:
+            self.host_buffer = allocate_host_buffer(
+                self.host_buffer_bytes,
+                align=align_host_buffer,
+                register_chunk_bytes=self.register_chunk_bytes,
+                serialize=register_serialize,
+                numa_node=numa_node,
+                chunk_alignment_bytes=unit,
+                sleep_buffers=sleep_buffers,
+            )
+            pinned = self.host_buffer.is_pinned()
+        else:
+            import torch
+            from tokenspeed_kernel.host_memory import track_host_registration
 
-        self.host_buffer = allocate_host_buffer(
-            self.host_buffer_bytes,
-            align=align_host_buffer,
-            register_chunk_bytes=self.register_chunk_bytes,
-            serialize=register_serialize,
-            numa_node=numa_node,
-            chunk_alignment_bytes=unit,
-            sleep_buffers=sleep_buffers,
-            ascend_hugetlb_numa_node=ascend_hugetlb_numa_node,
-        )
-        if self.host_buffer.data_ptr() == 0 or not is_pinned_host_buffer(
-            self.host_buffer
-        ):
+            buffer = host_l2_allocator.allocate(self.host_buffer_bytes)
+            if (
+                buffer.device.type != "cpu"
+                or buffer.dtype != torch.uint8
+                or buffer.shape != (self.host_buffer_bytes,)
+                or not buffer.is_contiguous()
+                or (
+                    align_host_buffer
+                    and buffer.data_ptr() % HOST_BUFFER_ALIGNMENT_BYTES
+                )
+            ):
+                raise ValueError("Invalid external Host L2 buffer layout or alignment")
+            self.host_buffer = buffer
+            pinned = host_l2_allocator.is_pinned(buffer)
+            if pinned:
+                track_host_registration(buffer, host_l2_allocator.is_pinned)
+        if self.host_buffer.data_ptr() == 0 or not pinned:
             raise RuntimeError(
                 f"Failed to allocate {self.host_buffer_bytes} pinned CPU bytes "
                 f"for Host cache (address={self.host_buffer.data_ptr()})"

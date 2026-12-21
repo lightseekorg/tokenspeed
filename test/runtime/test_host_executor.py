@@ -90,6 +90,80 @@ class _SyntheticPool:
         self.load_tracker = tracker
 
 
+def _external_l2_rank(rank, rendezvous):
+    import torch
+    import torch.distributed as dist
+
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+    from tokenspeed.runtime.cache.transfer.layout import (
+        CacheField,
+        CacheGroupLayout,
+        CacheTransferLayout,
+    )
+
+    size = 32 << rank
+    field = CacheField("k", 0, 0, size, size)
+    layout = CacheTransferLayout(
+        5,
+        (CacheGroupLayout("kv", 1, (field,)),),
+        (torch.empty(6 * size, dtype=torch.uint8),),
+        (("k",),),
+    )
+
+    class Pool:
+        numa_node = 0
+
+        def available_bytes(self, ranks):
+            assert ranks == 2
+            return 384
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # 320 bytes requests 10 and 5 blocks respectively, while the tighter
+        # rank fits 6. Neither rank may exit before agreeing on the counts.
+        for gb, error, message in (
+            (320 / 1e9, ValueError, "5 to 10 Host L2 LCM blocks"),
+            (0, MemoryError, "need 10 blocks per rank, tightest rank fits 6"),
+        ):
+            with pytest.raises(error, match=message):
+                HostCacheExecutor(
+                    _SyntheticPool(layout),
+                    l2_tier=True,
+                    host_ratio=2,
+                    host_size_gb=gb,
+                    host_l2_allocator=Pool(),
+                    host_register_chunk_bytes=0,
+                    host_register_serialize=False,
+                    release_host_cache_on_sleep=False,
+                    release_snapshot_on_sleep=False,
+                    snapshot_pool=NO_POOL,
+                    slot_state_exporters=None,
+                    io_backend="direct",
+                    block_alignment=1,
+                    attn_tp_rank=0,
+                    kvp_rank=0,
+                    nprocs_per_node=2,
+                    world_cpu_group=dist.group.WORLD,
+                )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_external_l2_ranks_agree_before_refusing_capacity(tmp_path):
+    import torch
+
+    torch.multiprocessing.spawn(
+        _external_l2_rank, args=(str(tmp_path / "external-l2"),), nprocs=2
+    )
+
+
 def _ratio_alignment_rank(rank, rendezvous):
     torch = import_module("torch")
     # Import the executor before the group exists. Its imports reach
@@ -1174,6 +1248,7 @@ class TestGroupAwareWireTest:
                 target_pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_l2_allocator=None,
                 release_host_cache_on_sleep=False,
                 release_snapshot_on_sleep=False,
                 draft_pool=draft_pool,
@@ -1310,6 +1385,7 @@ class TestGroupAwareWireTest:
                         pool,
                         host_register_chunk_bytes=0,
                         host_register_serialize=False,
+                        host_l2_allocator=None,
                         release_host_cache_on_sleep=False,
                         release_snapshot_on_sleep=False,
                         l2_tier=True,
@@ -1683,6 +1759,7 @@ class TestHostMemoryShareTest:
                 pool,
                 host_register_chunk_bytes=host_register_chunk_bytes,
                 host_register_serialize=False,
+                host_l2_allocator=None,
                 release_host_cache_on_sleep=release_host_cache_on_sleep,
                 release_snapshot_on_sleep=release_snapshot_on_sleep,
                 host_headroom_bytes=host_headroom_bytes,
@@ -2534,6 +2611,7 @@ class TestCompactHostParentTest:
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_l2_allocator=None,
                 release_host_cache_on_sleep=False,
                 release_snapshot_on_sleep=False,
                 l2_tier=True,
@@ -2743,6 +2821,7 @@ class TestCompactLayoutRoundTripTest:
                 pool,
                 host_register_chunk_bytes=register_chunk_bytes,
                 host_register_serialize=register_chunk_bytes > 0,
+                host_l2_allocator=None,
                 release_host_cache_on_sleep=release_host_cache_on_sleep,
                 release_snapshot_on_sleep=release_snapshot_on_sleep,
                 draft_pool=draft_pool,

@@ -452,6 +452,73 @@ def test_qwen35_mha_plugin_keeps_plane_layout(tmp_path, monkeypatch, isolated):
     assert FLAT_KV_PLANE not in planes
 
 
+def test_external_host_l2_storage_and_views(isolated, monkeypatch):
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.host_memory import is_pinned_host_buffer
+
+    from tokenspeed.runtime.cache.host_storage import HostCacheStorage
+    from tokenspeed.runtime.cache.transfer.layout import (
+        CacheField,
+        CacheGroupLayout,
+        CacheTransferLayout,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+    class Allocator:
+        numa_node = None
+        active = True
+
+        def allocate(self, nbytes):
+            return torch.arange(nbytes, dtype=torch.uint8, device="cpu")
+
+        def is_pinned(self, tensor):
+            return self.active
+
+    monkeypatch.setattr(registry, "_HOST_L2_ALLOCATORS", {})
+    args = SimpleNamespace(device="fixture")
+    assert registry.create_host_l2_allocator(args) is None
+    registry.register_host_l2_allocator("fixture", lambda args: Allocator())
+    allocator = registry.create_host_l2_allocator(args)
+    field = CacheField("k", 0, 0, 32, 32)
+    layout = CacheTransferLayout(
+        2, (CacheGroupLayout("kv", 1, (field,)),), (object(),), (("k",),)
+    )
+    storage = HostCacheStorage(
+        layout,
+        group_specs=(
+            CacheGroupSpec(
+                "kv",
+                "full_history",
+                rows_per_page=1,
+                entry_stride_tokens=1,
+                replayable=False,
+            ),
+        ),
+        num_host_lcm_blocks=2,
+        block_alignment=1,
+        align_host_buffer=False,
+        register_chunk_bytes=0,
+        register_serialize=False,
+        numa_node=None,
+        host_l2_allocator=allocator,
+    )
+    tail = storage.host_buffer[32:]
+    ref = weakref.ref(allocator)
+    del storage, allocator
+    gc.collect()
+    assert tail.tolist() == list(range(32, 64))
+    assert is_pinned_host_buffer(tail)
+    assert not is_pinned_host_buffer(tail.clone())
+    ref().active = False
+    assert not is_pinned_host_buffer(tail)
+    del tail
+    gc.collect()
+    assert ref() is None
+
+
 def test_cache_recipe_and_pool_registration(isolated) -> None:
     registry.register_cache_recipe("fixture_family", _FixtureRecipe)
     assert recipe_setup._RECIPES["fixture_family"] is _FixtureRecipe

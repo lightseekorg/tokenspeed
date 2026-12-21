@@ -335,12 +335,10 @@ def allocate_host_buffer(
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
     sleep_buffers: HostCacheSleep | None = None,
-    ascend_hugetlb_numa_node: int | None = None,
 ):
     """Allocate pinned uint8 storage, optionally returning a 4 KiB-aligned view.
 
-    An explicit Ascend NUMA node requests ACL-pinned HugeTLB storage.
-    Otherwise zero chunk bytes use PyTorch's policy. Positive chunk bytes use
+    Zero chunk bytes use PyTorch's current policy. Positive chunk bytes use
     a dedicated page-aligned mapping whose Tensor storage owns registration.
     Chunked buffers must be used on the allocating worker's CUDA device.
     ``numa_node`` binds the pages this thread pins to that host NUMA node;
@@ -361,18 +359,6 @@ def allocate_host_buffer(
         raise ValueError(
             "Serialized or prefaulted registration requires a positive chunk size"
         )
-    if ascend_hugetlb_numa_node is not None:
-        from tokenspeed_kernel.host_memory import ascend_hugetlb
-
-        if ascend_hugetlb_numa_node < 0:
-            raise ValueError("HugeTLB NUMA node must be nonnegative")
-        if register_chunk_bytes or sleep_buffers is not None or numa_node is not None:
-            raise ValueError(
-                "Ascend HugeTLB requires its own NUMA binding and registration"
-            )
-        allocator = ascend_hugetlb()
-        with pages_on_node(ascend_hugetlb_numa_node):
-            return allocator.allocate(nbytes, ascend_hugetlb_numa_node)
     if register_chunk_bytes:
         backing = allocate_registered_host_buffer(
             nbytes,

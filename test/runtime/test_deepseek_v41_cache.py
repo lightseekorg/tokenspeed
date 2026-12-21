@@ -2254,6 +2254,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        host_l2_allocator=None,
         release_host_cache_on_sleep=False,
         release_snapshot_on_sleep=False,
         draft_pool=None,

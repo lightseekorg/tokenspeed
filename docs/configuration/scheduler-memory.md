@@ -230,16 +230,6 @@ captures that produce outputs share one set of output and break-handoff buffers
 (narrowing encoders keep a separate handoff map). Graph objects and stable
 metadata remain resident per configuration.
 
-## Ascend Host L2 on HugeTLB
-
-On Ascend, `--kvstore-ascend-hugetlb-numa-node 0` places each local Host L2
-buffer on NUMA node 0 using reserved 2 MiB HugeTLB pages. Omit the option
-to keep PyTorch pinning. Reserve enough pages for all ranks on that node,
-rounding each rank's payload up independently. The server never changes
-the reservation. Both ratio and explicit sizes must fit. A shortage,
-placement mismatch or ACL registration failure stops startup. Snapshot
-and slot-state allocations retain their ordinary Host memory budget.
-
 ## Host L2 registration chunks
 
 On NVIDIA with Host L2 enabled, `--kvstore-host-register-chunk-size 1`

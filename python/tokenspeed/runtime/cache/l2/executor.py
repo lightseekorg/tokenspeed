@@ -57,7 +57,7 @@ import time
 from collections.abc import Iterable, Sequence
 from enum import Enum
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -126,6 +126,9 @@ from tokenspeed.runtime.utils import get_colorful_logger, get_device_module
 from tokenspeed.runtime.utils.pinned_host_observation import (
     trace_pinned_host_allocation,
 )
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.host_storage import HostL2Allocator
 
 logger = get_colorful_logger(__name__)
 device_module = get_device_module()
@@ -332,7 +335,7 @@ class HostCacheExecutor:
         host_register_serialize: bool,
         release_host_cache_on_sleep: bool,
         release_snapshot_on_sleep: bool,
-        ascend_hugetlb_numa_node: int | None = None,
+        host_l2_allocator: HostL2Allocator | None,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -361,7 +364,7 @@ class HostCacheExecutor:
                 larger pinned bucket; one that exceeds Host memory is refused.
             host_register_chunk_bytes: L2 and snapshot registration chunk bytes.
                 Zero uses PyTorch.
-            ascend_hugetlb_numa_node: Explicit 2 MiB HugeTLB pool for L2 alone.
+            host_l2_allocator: External L2 pool, or None for built-in allocation.
             host_register_serialize: Serialize both pools' registrations across workers.
             release_host_cache_on_sleep: Return local L2 pages on weight sleep.
             release_snapshot_on_sleep: Return idle snapshot pages on weight sleep.
@@ -502,7 +505,10 @@ class HostCacheExecutor:
                 )
                 if prefault is not None and prefault[0] < share_bytes:
                     share_bytes, share_source = prefault
-        huge_node = ascend_hugetlb_numa_node
+        if host_l2_allocator is not None and (not l2_tier or chunked_registration):
+            raise ValueError(
+                "An external allocator requires local L2 without chunked registration"
+            )
         align_host_buffer = l2_tier and (
             chunked_registration
             or block_alignment > 1
@@ -510,7 +516,9 @@ class HostCacheExecutor:
         )
         alignment_padding = (
             HOST_BUFFER_ALIGNMENT_BYTES - 1
-            if align_host_buffer and not chunked_registration and huge_node is None
+            if align_host_buffer
+            and not chunked_registration
+            and host_l2_allocator is None
             else 0
         )
         self.sleep_buffers = HostCacheSleep(host_node) if sleep_enabled else None
@@ -551,13 +559,19 @@ class HostCacheExecutor:
                         host_lcm_blocks = aligned_blocks
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
         # it is also a barrier: no rank pins before every rank read its share.
-        if huge_node is not None:
-            # Reserved huge pages are outside the ordinary Host memory budget.
-            # Snapshot storage and the slot-state arena still use that budget.
-            allocator = host_memory.ascend_hugetlb()
-            ranks = _ranks_on_numa_node(huge_node, nprocs_per_node, world_cpu_group)
-            available = allocator.free_pages(huge_node) // ranks * allocator.PAGE_BYTES
-            fitting_l2_blocks = available // host_lcm_block_bytes
+        if host_l2_allocator is not None:
+            ranks = _ranks_on_numa_node(
+                host_l2_allocator.numa_node, nprocs_per_node, world_cpu_group
+            )
+            try:
+                fitting_l2_blocks = (
+                    host_l2_allocator.available_bytes(ranks) // host_lcm_block_bytes
+                )
+            except OSError:
+                # A local pool can be missing on just one host. Join the
+                # agreement below before any rank refuses the allocation.
+                logger.exception("Cannot query external Host L2 capacity")
+                fitting_l2_blocks = -1
         elif chunked_registration:
             room = max(0, share_bytes - pool_pinned_bytes)
             fitting_l2_blocks = (
@@ -576,13 +590,12 @@ class HostCacheExecutor:
             # PP stages can cross different buckets; agree on the ratio's count.
             fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
         fitting_l2_blocks = _min_over_ranks(fitting_l2_blocks, world_cpu_group)
-        if huge_node is not None and fitting_l2_blocks < host_lcm_blocks:
-            raise MemoryError(
-                f"Insufficient 2 MiB HugeTLB pages for Host L2: need {host_lcm_blocks} "
-                f"blocks per rank, tightest rank fits {fitting_l2_blocks} "
-                f"(local NUMA node {huge_node})"
-            )
-        if l2_tier and host_size_gb <= 0 and 0 < fitting_l2_blocks < host_lcm_blocks:
+        if (
+            host_l2_allocator is None
+            and l2_tier
+            and host_size_gb <= 0
+            and 0 < fitting_l2_blocks < host_lcm_blocks
+        ):
             # Only the ratio's size shrinks, to one size on every rank: the
             # mirrored schedulers share one Host page count. An explicit
             # --kvstore-size that does not fit is refused below instead,
@@ -641,10 +654,19 @@ class HostCacheExecutor:
             self.host_group_packing,
             cpu_group=world_cpu_group,
         )
+        if host_l2_allocator is not None and fitting_l2_blocks < host_lcm_blocks:
+            if fitting_l2_blocks < 0:
+                raise MemoryError(
+                    "External Host L2 capacity unavailable on at least one rank"
+                )
+            raise MemoryError(
+                f"Insufficient external Host L2 capacity: need {host_lcm_blocks} "
+                f"blocks per rank, tightest rank fits {fitting_l2_blocks}"
+            )
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
         l2_pinned_bytes = (
             page_pool_reservation(l2_bytes + alignment_padding)
-            if huge_node is None
+            if host_l2_allocator is None
             else 0
         )
         check_host_memory(
@@ -662,7 +684,7 @@ class HostCacheExecutor:
             )
         logger.info(
             f"Host pinned memory budget: L2 payload={l2_bytes / 1e9:.2f} GB, "
-            f"L2 ordinary reservation={l2_pinned_bytes / 1e9:.2f} GB, "
+            f"L2 reservation={l2_pinned_bytes / 1e9:.2f} GB, "
             f"snapshot reservation={pool_pinned_bytes / 1e9:.2f} GB, "
             f"rank share={share_bytes / 1e9:.2f} GB"
         )
@@ -678,7 +700,7 @@ class HostCacheExecutor:
                     num_host_lcm_blocks=host_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=align_host_buffer,
-                    ascend_hugetlb_numa_node=huge_node,
+                    host_l2_allocator=host_l2_allocator,
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
                     numa_node=host_node,
@@ -710,6 +732,7 @@ class HostCacheExecutor:
                     self.layout,
                     group_specs=contract.group_specs,
                     num_host_lcm_blocks=snapshot_lcm_blocks,
+                    host_l2_allocator=None,
                     block_alignment=block_alignment,
                     align_host_buffer=False,
                     register_chunk_bytes=host_register_chunk_bytes,

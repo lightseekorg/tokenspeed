@@ -47,8 +47,7 @@ NVIDIA only (``cuda.bindings``). ``platform_supported`` says whether this
 platform has such memory at all and ``probe_host_memory`` why a GPU cannot get
 it; callers keep their other kind of host memory.
 
-The separate Ascend HugeTLB facade uses reserved Linux pages and ACL PINNED.
-It is imported lazily and keeps its allocations outside the CUDA VMM path.
+External Host registrations are tracked by storage independently of CUDA VMM.
 """
 
 from __future__ import annotations
@@ -57,7 +56,7 @@ import ctypes
 import functools
 import logging
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,7 +70,7 @@ __all__ = [
     "create_host_memory",
     "host_numa_node",
     "is_pinned_host_buffer",
-    "ascend_hugetlb",
+    "track_host_registration",
     "import_host_memory",
     "node_memory",
     "platform_supported",
@@ -84,20 +83,26 @@ _NODE_ROOT = Path("/sys/devices/system/node")
 _GIB = 1 << 30
 
 
-def ascend_hugetlb():
-    """Load the explicit HugeTLB allocator only for Ascend workers."""
-    if not current_platform().is_npu:
-        raise ValueError("Ascend HugeTLB requires an NPU")
-    from tokenspeed_kernel_npu import hugetlb
+# A slice has its own data pointer. Key the check by the shared storage and
+# drop it with the last view so a reused address never inherits a registration.
+_host_registrations: weakref.WeakKeyDictionary[
+    torch.UntypedStorage, Callable[[torch.Tensor], bool]
+] = weakref.WeakKeyDictionary()
 
-    return hugetlb
+
+def track_host_registration(
+    tensor: torch.Tensor, check: Callable[[torch.Tensor], bool]
+) -> None:
+    """Associate a pin check with this storage. The callback must not retain it."""
+    _host_registrations[tensor.untyped_storage()] = check
 
 
 def is_pinned_host_buffer(tensor: torch.Tensor) -> bool:
-    """Accept PyTorch pins and live, explicitly registered ACL storage."""
+    """Accept PyTorch pins and live, externally registered Host storage."""
     if tensor.is_pinned():
         return True
-    return hasattr(torch, "npu") and ascend_hugetlb().is_pinned(tensor)
+    check = _host_registrations.get(tensor.untyped_storage())
+    return check is not None and check(tensor)
 
 
 @dataclass(frozen=True)

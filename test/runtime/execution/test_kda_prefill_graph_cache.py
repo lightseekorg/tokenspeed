@@ -1435,6 +1435,7 @@ def kimi_host_cache():
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        host_l2_allocator=None,
         release_host_cache_on_sleep=False,
         release_snapshot_on_sleep=False,
         draft_pool=None,
