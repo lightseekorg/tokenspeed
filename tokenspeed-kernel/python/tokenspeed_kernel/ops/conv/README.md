@@ -53,6 +53,14 @@ Under PDL, the `inkling_ring_sconv` decode kernel triggers its dependents
 before its own wait. It loads its request metadata and pre-chunk ring taps
 before that wait. It follows projections and collectives, which all wait first.
 
+In GDN chain verification, scratch row `i * (verify_width + 1)` holds the
+committed convolution window for request `i`. The first recurrent layer seeds
+all layers and waits before reading its window. Each subsequent scratch-backed
+convolution can load its seeded window and static weights while the preceding
+input projection runs. Projected inputs and replay gates are read after the
+PDL wait. Per-token output windows and replay payloads keep their usual layout.
+Tree verification and retained-ring convolution use their own history mapping.
+
 ## Prefill convolution for Q, K, and V outputs
 
 `causal_conv1d_qkv_fn` is `causal_conv1d_fn` for a packed `[q | k | v]` channel
