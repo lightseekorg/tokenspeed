@@ -1095,7 +1095,7 @@ class IndexerCandidates:
         K = self.topk
         # A dense row has under 2K vectors: at most ``held`` per thread, kept in
         # registers for the second pass while that is at most 4.
-        held: cutlass.Constexpr = 2 * K // SELECT_THREADS
+        held: cutlass.Constexpr = (2 * K + SELECT_THREADS - 1) // SELECT_THREADS
         hold: cutlass.Constexpr = held <= 4
         keys = cute.make_rmem_tensor((held, 8), Uint32)
         self.clear(hist, info, tid)
