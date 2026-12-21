@@ -1100,3 +1100,61 @@ def test_gdp_backend_refuses_a_layer_decay_floor_it_does_not_commit_with(
     with pytest.raises(ValueError, match="disagrees with backend decay_lower_bound"):
         with torch.no_grad():
             mixer(x, ctx)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "num_householder, decay_lower_bound, gate_dtype",
+    [(1, None, torch.bfloat16), (1, -20.0, torch.float32), (3, None, torch.float32)],
+)
+def test_gdp_prefill_gate_matches_decode_precision(
+    monkeypatch, num_householder, decay_lower_bound, gate_dtype
+):
+    """Decode and replay compute the GDP update gate in FP32, so prefill does
+    too, for one Householder update with a decay floor as for several; classic
+    GDN keeps its BF16 gate."""
+    from tokenspeed.runtime.layers.attention.backends.state import mamba
+
+    device, n, heads, dim, tokens = "cuda", num_householder, 24, 128, 3
+    backend, _ = _make_gdp_backend(
+        num_heads=heads,
+        head_k_dim=dim,
+        head_v_dim=64,
+        num_householder=n,
+        decay_lower_bound=decay_lower_bound,
+        device=device,
+    )
+    captured = {}
+
+    class _Captured(Exception):
+        pass
+
+    def capture(*args, **kwargs):
+        captured["beta"] = args[4]
+        raise _Captured
+
+    monkeypatch.setattr(mamba, "gdn_chunk_prefill", capture)
+    bf16 = dict(device=device, dtype=torch.bfloat16)
+    with pytest.raises(_Captured):
+        backend.linear_attn_backend._prefill_scan(
+            torch.randn(1, tokens, heads, dim, **bf16),
+            torch.randn(1, tokens, heads, n, dim, **bf16),
+            torch.randn(1, tokens, heads, n, 64, **bf16),
+            torch.zeros(1, heads, 64, dim, device=device),
+            torch.tensor([0, tokens], device=device, dtype=torch.int32),
+            layer_id=0,
+            A_log=torch.zeros(heads, device=device),
+            dt_bias=torch.zeros(heads, device=device),
+            D=None,
+            a=torch.randn(tokens, heads, **bf16),
+            b=torch.randn(tokens, heads * n, **bf16),
+            g_raw=None,
+            f_a_out=None,
+            f_b_weight=None,
+            beta_raw=None,
+            seq_len=tokens,
+            num_real_tokens=tokens,
+            lower_bound=decay_lower_bound,
+            qk_l2norm=True,
+        )
+    assert captured["beta"].dtype == gate_dtype

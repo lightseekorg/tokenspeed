@@ -2983,10 +2983,12 @@ class MambaAttnBackend(AttentionBackend):
         n = self._num_householder
         head_k_dim = query.shape[3]
         g = fused_gdn_gating(A_log, a, dt_bias, lower_bound=lower_bound).unsqueeze(0)
-        if n == 1:
+        if n == 1 and lower_bound is None:
             beta = b.sigmoid().unsqueeze(0)
         else:
-            # FP32 sigmoid for GDP: in BF16, beta > 0.998 snaps to 1.0.
+            # FP32 sigmoid for GDP, as decode and replay compute it: in BF16,
+            # beta > 0.998 snaps to 1.0 and the cached state would depend on
+            # where prefill ends. The prefill entry drops a size-1 axis.
             beta = b.float().sigmoid().view(1, seq_len, value.shape[2], n)
 
         gdn_result = gdn_chunk_prefill(
