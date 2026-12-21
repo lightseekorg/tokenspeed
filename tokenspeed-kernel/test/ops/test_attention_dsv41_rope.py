@@ -618,11 +618,11 @@ def test_rope_inplace_rotates_every_head_tail_exactly(heads, dim, strided):
             rope_inplace(values[:tokens], positions[:tokens], cache)
 
 
-def test_global_rope_scatter_warmup_covers_warps_and_strides():
-    """Warmup covers global RoPE scatter warp counts and strided inputs.
+def test_global_rope_scatter_warmup_covers_token_counts_and_strides():
+    """Warmup covers global RoPE scatter token counts and strided inputs.
 
-    Verifies that warming up once covers token counts across warp-count
-    buckets and strided input/cache views without Triton recompilation.
+    Verifies that warming up once covers token counts from 1 through 1024 and
+    strided input/cache views without Triton recompilation.
     """
     from tokenspeed_kernel.ops.attention.dsv41._triton import rope
     from tokenspeed_kernel.ops.tuning import kernel_warmup
