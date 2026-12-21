@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -46,6 +47,12 @@ namespace tokenspeed {
 // block's page id; and records an admission's pages on a plan as the plan
 // build does.
 struct SchedulerTestAccess {
+    static void ExhaustPeerLeases(Scheduler& scheduler) {
+        scheduler.next_peer_lease_ = std::numeric_limits<std::uint32_t>::max();
+    }
+    static void FreezePeerTarget(Scheduler& scheduler, const PeerLeaseId& lease) {
+        scheduler.peer_frozen_targets_.insert(lease);
+    }
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
     static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
     static const BlockPool& Pool(const Scheduler& scheduler) { return scheduler.block_pool_; }

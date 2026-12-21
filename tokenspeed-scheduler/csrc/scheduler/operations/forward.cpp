@@ -764,6 +764,35 @@ bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& pl
     return true;
 }
 
+// An asynchronous Host landing skips Device-resident blocks, which may be
+// evicted before admission. Try once under a new lease. KV reach alone does
+// not imply that a full-page checkpoint or its sliding window survived.
+bool Scheduler::repairLostDeviceCoverage(Request& request, const AdmissionMatch& match, std::int32_t hit_tokens) {
+    auto& waiting = request.GetIf<fsm::Submitted>()->admission;
+    const auto& landed = waiting.peer_landing;
+    if (!landed || waiting.peer_repair_attempted || landed->cache_cleared || landed->ready_hold_expired ||
+        !waiting.storage_hold || !peer_host_landings_ || !waiting.storage_hold->lease.IssuedBy(*peer_host_landings_) ||
+        !peer_frozen_targets_.empty() || match.max_cacheable_tokens < landed->end_tokens ||
+        hit_tokens >= landed->end_tokens || landed->end_tokens - hit_tokens < config_.peer_config->min_fetch_tokens) {
+        return false;
+    }
+    if (landed->has_tail && landed->end_tokens % coordinator_.PrefixGranularity() != 0 &&
+        coordinator_.Prober().CoversHistoryPages(match.probe, landed->end_tokens)) {
+        return false;
+    }
+
+    // Keep both holds until a lookup actually starts. A local hit or an
+    // exhausted lease space must allow this same plan to admit the request.
+    waiting.peer_repair_attempted = true;
+    waiting.peer_prepared = false;
+    preparePeer(request, /*planning_forward=*/true);
+    auto* looking = request.GetIf<fsm::PeerLooking>();
+    if (!looking) return false;
+    auto& admission = looking->admission;
+    admission.storage_hold = std::exchange(admission.storage_base_hold, std::nullopt);
+    return true;
+}
+
 Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                                   Request* request, std::int32_t remaining,
                                                                   std::int32_t decode_input_tokens,
@@ -790,21 +819,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // junction: the first chunk is cut there so its natural checkpoint lands
     // where the KV is already cached.
     const std::int32_t kv_tokens = std::max(match.probe.device.kv_tokens, match.probe.host.kv_tokens);
-    // A Host landing may have skipped Device-resident KV. Those pages
-    // must remain evictable while the READ is in flight. Repair an actual
-    // full-page gap once under a new lease, never a displaced tail, an
-    // expired hold, or a deliberate clamp. No pages are owned by a forward yet.
-    auto& waiting = request->GetIf<fsm::Submitted>()->admission;
-    if (const auto& landed = waiting.peer_landing;
-        landed && !waiting.peer_repair_attempted && !landed->cache_cleared && !landed->ready_hold_expired &&
-        waiting.storage_hold && peer_host_landings_ && waiting.storage_hold->lease.IssuedBy(*peer_host_landings_) &&
-        match.max_cacheable_tokens >= landed->end_tokens && hit_tokens < landed->end_tokens &&
-        kv_tokens / prefix_granularity < landed->end_tokens / prefix_granularity &&
-        landed->end_tokens - hit_tokens >= config_.peer_config->min_fetch_tokens) {
-        waiting.peer_repair_attempted = true;
-        waiting.storage_hold = std::exchange(waiting.storage_base_hold, std::nullopt);
-        waiting.peer_prepared = false;
-        preparePeer(*request, /*planning_forward=*/true);
+    if (repairLostDeviceCoverage(*request, match, hit_tokens)) {
         return FirstChunkOutcome{};
     }
     std::int32_t junction_tokens = kv_tokens > hit_tokens ? kv_tokens : 0;
