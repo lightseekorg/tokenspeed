@@ -1018,7 +1018,7 @@ class TestGroupAwareWireTest:
             device_rows=None,
         )
         workspace.load_block_transfers.return_value = (2, (0, 2))
-        load_events = SimpleNamespace(start_event=Mock(), layer_done_events=[None])
+        load_events = _LoadEvents(start_event=Mock(), layer_done_events=[Mock()])
         tracker = Mock()
         tracker.begin_load.return_value = 0
         tracker.event_sets = [load_events]
