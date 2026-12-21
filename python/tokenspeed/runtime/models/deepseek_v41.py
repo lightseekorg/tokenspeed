@@ -3979,7 +3979,7 @@ class V41HCJoined:
 _MHC_ATTN_MAX_ROWS = 16
 # SM103 decode crossover where MegaMHC FP8 + DeepGEMM wq_a_wkv beats the
 # overlapped Triton mHC + FlashInfer projection path.
-_MHC_ATTN_MEGA_MIN_ROWS = 32
+_MHC_ATTN_MEGA_MIN_ROWS = 385
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
 
