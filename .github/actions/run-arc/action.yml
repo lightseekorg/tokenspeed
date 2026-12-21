@@ -49,7 +49,7 @@ runs:
   using: composite
   steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         ref: ${{ inputs.checkout-ref || github.sha }}
         fetch-depth: ${{ inputs.workflow-stage == 'kernel-benchmark' && '0' || '1' }}
@@ -71,48 +71,62 @@ runs:
         MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
         # Cross-repository PRs cannot receive repository secrets.
         FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-      run: |
-        work_dir="$GITHUB_WORKSPACE/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${TASK_NAME}-${TASK_RUNNER}"
-        {
-          echo "WORK_DIR=$work_dir"
-          echo "PIP_BREAK_SYSTEM_PACKAGES=1"
-          echo "CUDA_VERSION=13.0.1"
-          echo "TOKENSPEED_B200_RUNNER_LABEL=$B200_RUNNER_LABEL"
-          echo "INSTALL_TOKENSPEED_MLA_FROM_SOURCE=$INSTALL_TOKENSPEED_MLA_FROM_SOURCE"
-          echo "BASE_REF=$BASE_REF"
-          echo "CANDIDATE_REF=$CANDIDATE_REF"
-          echo "PR_NUMBER=$PR_NUMBER"
-          echo "MERGE_SHA=$MERGE_SHA"
-          echo "TOKENSPEED_CI_FORK_PR=$FORK_PR"
-        } >> "$GITHUB_ENV"
+      run: | # zizmor: ignore[github-env] every value is checked for CR/LF before writing
+        python3 - <<'PY'
+        import os
+        from pathlib import Path
+
+        work_dir = (
+            f"{os.environ['GITHUB_WORKSPACE']}/run-{os.environ['GITHUB_RUN_ID']}-"
+            f"{os.environ['GITHUB_RUN_ATTEMPT']}-{os.environ['TASK_NAME']}-{os.environ['TASK_RUNNER']}"
+        )
+        values = {
+            "WORK_DIR": work_dir,
+            "PIP_BREAK_SYSTEM_PACKAGES": "1",
+            "CUDA_VERSION": "13.0.1",
+            "TOKENSPEED_B200_RUNNER_LABEL": os.environ["B200_RUNNER_LABEL"],
+            "INSTALL_TOKENSPEED_MLA_FROM_SOURCE": os.environ["INSTALL_TOKENSPEED_MLA_FROM_SOURCE"],
+            "BASE_REF": os.environ["BASE_REF"],
+            "CANDIDATE_REF": os.environ["CANDIDATE_REF"],
+            "PR_NUMBER": os.environ["PR_NUMBER"],
+            "MERGE_SHA": os.environ["MERGE_SHA"],
+            "TOKENSPEED_CI_FORK_PR": os.environ["FORK_PR"],
+        }
         # Correctness jobs must be able to compile on full shared volumes.
-        # Performance jobs retain their established warm kernel cache.
-        # AMD kernel unit tests keep the shared warm cache to speed up CI.
-        use_job_triton_cache=false
-        case "$TASK_TYPE:$TASK_RUNNER:$TASK_NAME" in
-          eval:*) use_job_triton_cache=true ;;
-          ut:amd-*:*tokenspeed-kernel*) ;;
-          ut:*) use_job_triton_cache=true ;;
-        esac
-        if [ "$use_job_triton_cache" = true ]; then
-          echo "TRITON_CACHE_DIR=$work_dir/.triton-cache" >> "$GITHUB_ENV"
-        fi
+        # Performance jobs and AMD kernel unit tests retain their warm cache.
+        use_job_triton_cache = os.environ["TASK_TYPE"] == "eval" or (
+            os.environ["TASK_TYPE"] == "ut"
+            and not (
+                os.environ["TASK_RUNNER"].startswith("amd-")
+                and "tokenspeed-kernel" in os.environ["TASK_NAME"]
+            )
+        )
+        if use_job_triton_cache:
+            values["TRITON_CACHE_DIR"] = f"{work_dir}/.triton-cache"
         # Keep project dependencies job-local, but reuse EvalScope downloads
         # from the model cache when the runner provides one.
-        if [ "$WORKFLOW_STAGE" = "model-test" ] || [ "$WORKFLOW_STAGE" = "perf-test" ]; then
-          evalscope_uv_cache_dir="${EVALSCOPE_UV_CACHE_DIR:-}"
-          if [ -z "$evalscope_uv_cache_dir" ] && [ -n "${HF_HOME:-}" ]; then
-            evalscope_uv_cache_dir="${HF_HOME%/}/.uv-cache/evalscope"
-          fi
-          if [ -n "$evalscope_uv_cache_dir" ]; then
-            echo "EVALSCOPE_UV_CACHE_DIR=$evalscope_uv_cache_dir" >> "$GITHUB_ENV"
-          fi
-          echo "UV_CACHE_DIR=$work_dir/.uv-cache" >> "$GITHUB_ENV"
-          # MIOpen's writable SQLite databases also need job-local storage.
-          mkdir -p "$work_dir/.miopen-db" "$work_dir/.miopen-kernels"
-          echo "MIOPEN_USER_DB_PATH=$work_dir/.miopen-db" >> "$GITHUB_ENV"
-          echo "MIOPEN_CUSTOM_CACHE_DIR=$work_dir/.miopen-kernels" >> "$GITHUB_ENV"
-        fi
+        if os.environ["WORKFLOW_STAGE"] == "model-test":
+            evalscope_uv_cache_dir = os.environ.get("EVALSCOPE_UV_CACHE_DIR", "")
+            if not evalscope_uv_cache_dir and os.environ.get("HF_HOME"):
+                evalscope_uv_cache_dir = f"{os.environ['HF_HOME'].rstrip('/')}/.uv-cache/evalscope"
+            if evalscope_uv_cache_dir:
+                values["EVALSCOPE_UV_CACHE_DIR"] = evalscope_uv_cache_dir
+            values.update(
+                {
+                    "UV_CACHE_DIR": f"{work_dir}/.uv-cache",
+                    "MIOPEN_USER_DB_PATH": f"{work_dir}/.miopen-db",
+                    "MIOPEN_CUSTOM_CACHE_DIR": f"{work_dir}/.miopen-kernels",
+                }
+            )
+            Path(values["MIOPEN_USER_DB_PATH"]).mkdir(parents=True, exist_ok=True)
+            Path(values["MIOPEN_CUSTOM_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+        for name, value in values.items():
+            if "\n" in value or "\r" in value:
+                raise ValueError(f"{name} must be a single-line environment value")
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as output:
+            for name, value in values.items():
+                output.write(f"{name}={value}\n")
+        PY
 
     - name: Install pipeline dependency
       shell: bash
@@ -172,7 +186,7 @@ runs:
 
     - name: Checkout source reporter
       if: always()
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         ref: ${{ github.workflow_sha }}
         path: ${{ env.WORK_DIR }}-source
@@ -194,7 +208,7 @@ runs:
 
     - name: Upload task result
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: pr-test-${{ inputs.name }}-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: |
@@ -205,7 +219,7 @@ runs:
 
     - name: Upload task logs on failure
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: pr-test-${{ inputs.name }}-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}-logs
         path: ${{ env.WORK_DIR }}/.ci-artifacts/

@@ -108,6 +108,7 @@ __all__ = [
     "scatter_attention_output_fp8",
     "prepare_fused_decode_weights",
     "selected_attention_rope",
+    "selected_attention_rope_mxfp8",
     "selected_prefill_attention_rope",
     "new_attention_schedule",
     "index_score",
@@ -904,6 +905,61 @@ def selected_attention_rope(
             lse=None,
         )
         return rope_inplace(out, positions, cos_sin_cache, None)
+    return kernel(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+        schedule,
+        positions,
+        cos_sin_cache,
+        query_cos_sin,
+    )
+
+
+def selected_attention_rope_mxfp8(
+    q: torch.Tensor,
+    swa_cache: torch.Tensor,
+    swa_slots: torch.Tensor,
+    swa_lens: torch.Tensor,
+    global_cache: torch.Tensor | None,
+    global_slots: torch.Tensor | None,
+    global_lens: torch.Tensor | None,
+    attn_sink: torch.Tensor,
+    softmax_scale: float,
+    schedule: object | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    query_cos_sin: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``selected_attention_rope`` with group-32 MXFP8 output.
+
+    Arguments follow ``selected_attention_rope``.
+
+    Returns:
+        E4M3 codes ``[T, H, 512]`` and uint8 UE8M0 scales ``[T, H * 16]`` of
+        the BF16 output, as ``quantize_fp8(granularity="token_group",
+        group_size=32, scale_encoding="ue8m0")`` rounds them, or None when no
+        kernel serves the call (nothing has run then).
+    """
+    try:
+        kernel = select_kernel(
+            "attention",
+            "dsv41_selected_attention_rope_mxfp8",
+            dense_format_signature(("x",), (q.dtype,)),
+            features=None,
+            platform=None,
+            traits={},
+            solution=None,
+            override=None,
+        )
+    except NoKernelFoundError:
+        return None
     return kernel(
         q,
         swa_cache,
@@ -2825,6 +2881,7 @@ def history_pack(cache, table, visible_rows, *, virtual_block_count, degree, ran
 # Backend registration (side-effect imports)
 # isort: off
 import tokenspeed_kernel.ops.attention.dsv41.triton  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsv41.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.kvp  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.dense_prefill  # noqa: E402,F401

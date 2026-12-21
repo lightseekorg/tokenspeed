@@ -171,9 +171,6 @@ def _launch_kernel(
         scale_block=32,
         has_x_scale=has_x_block_scale,
         has_w_scale=has_w_block_scale,
-        k=K,
-        x_format=x_format,
-        num_buffers=num_buffers,
     )
 
     if w.ndim == 3:
@@ -485,7 +482,6 @@ def _launch_kernel(
         BLOCKS_PER_EXPERT=blocks_per_expert,
         X_FORMAT=x_format,
         W_FORMAT=w_format,
-        UPCAST_INDICES=False,
         HAS_X_BLOCK_SCALE=has_x_block_scale,
         HAS_W_BLOCK_SCALE=has_w_block_scale,
         HAS_BIAS=bias is not None,

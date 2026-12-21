@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -34,6 +35,7 @@ from tokenspeed_kernel.ops.moe import (
     moe_topk,
 )
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
+from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 from transformers import PretrainedConfig
@@ -61,7 +63,7 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.moe.expert_location import get_global_expert_location_metadata
 from tokenspeed.runtime.utils import add_prefix
-from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -217,6 +219,35 @@ class DeepseekV4TopK(TopK):
         return StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
 
+def _takes_shared_rows(out: torch.Tensor | None, *inputs: torch.Tensor) -> bool:
+    """Whether the shared expert can write its rows into out first.
+
+    The routed kernel's BF16 output and the shared expert's down projection
+    need a contiguous destination, and out must overlap none of the experts'
+    inputs (the rows, and the shared expert's FP8 codes and scales), since the
+    routed rows can land before the shared expert reads them.
+    """
+    if out is None or out.dtype != torch.bfloat16 or not out.is_contiguous():
+        return False
+    out_start, out_end = _byte_span(out)
+    for tensor in inputs:
+        start, end = _byte_span(tensor)
+        if start < out_end and out_start < end:
+            return False
+    return True
+
+
+def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    """The device byte range a strided tensor covers; empty for no elements."""
+    start = tensor.data_ptr()
+    if tensor.numel() == 0:
+        return start, start
+    last = sum(
+        (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+    )
+    return start, start + (last + 1) * tensor.element_size()
+
+
 def _is_group32_fp8_projection(proj: nn.Module) -> bool:
     """Whether a projection holds E4M3 weights with UE8M0 [N, K / 32] scales."""
     method = proj.quant_method
@@ -281,9 +312,7 @@ class DeepseekV4MoE(nn.Module):
         self.use_mega_moe = moe_backend.is_mega_moe()
         self.use_gluon_petit = moe_backend.is_gluon_petit()
         self.owns_ep_communication = self.use_mega_moe or self.use_gluon_petit
-        # Petit's VMM-backed collective and auxiliary-stream shared experts do
-        # not replay safely together. Keep both branches on the main stream.
-        self.stream_fork = StreamFork(None if self.use_gluon_petit else aux_stream)
+        self.stream_fork = StreamFork(aux_stream)
         placement = get_global_expert_location_metadata()
         self.eplb_routing: tuple[EplbDispatch, ExpertLoadRowMask] | None = None
         self.static_dispatch: ExpertLocationDispatchInfo | None = None
@@ -568,11 +597,14 @@ class DeepseekV4MoE(nn.Module):
         low_latency: bool | None,
         x_quantized: tuple[torch.Tensor, ...] | None,
         routing_staged: bool,
+        out: torch.Tensor | None = None,
+        out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the routed experts with optional pre-staged MegaMoE inputs.
 
         See ``forward_mega_moe`` for the ``x_quantized`` and ``routing_staged``
-        staging contract.
+        staging contract, and ``MoELayer.forward`` for ``out`` and
+        ``out_addend``.
         """
         routing_prepared = None
         if self.eplb_routing is not None:
@@ -595,6 +627,8 @@ class DeepseekV4MoE(nn.Module):
             routing_prepared=routing_prepared,
             x_quantized=x_quantized,
             routing_staged=routing_staged,
+            **({"out": out} if out is not None else {}),
+            **({"out_addend": out_addend} if out_addend is not None else {}),
         )
 
     def _forward_shared_experts(
@@ -603,11 +637,15 @@ class DeepseekV4MoE(nn.Module):
         ctx: ForwardContext | None = None,
         comm_manager: CommManager | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Run the shared expert, from producer-quantized rows when supplied.
 
         ``x_quantized`` is the gate/up projection's input when the producer
         quantized ``hidden_states`` (E4M3 codes and their block scales).
+        ``out`` is a destination for the shared expert's rows; it then
+        quantizes ``hidden_states`` itself when the projections take group-32
+        FP8 rows, so its gate/up GEMM applies SwiGLU in the epilogue.
         """
         if self.shared_experts is None:
             return None
@@ -616,39 +654,66 @@ class DeepseekV4MoE(nn.Module):
         if hidden_states.shape[0] == 0:
             return None
         with nvtx_range("moe_shared_experts"):
+            if (
+                out is not None
+                and x_quantized is None
+                and comm_manager is None
+                and self._shared_takes_group32_fp8(hidden_states)
+            ):
+                x_quantized = quantize_fp8(
+                    hidden_states,
+                    granularity="token_group",
+                    group_size=32,
+                    scale_encoding="ue8m0",
+                )
             if x_quantized is None or comm_manager is not None:
                 shared = self.shared_experts(hidden_states)
             else:
-                shared = self._forward_shared_experts_fp8(x_quantized, hidden_states)
+                shared = self._forward_shared_experts_fp8(
+                    x_quantized, hidden_states, out
+                )
         if comm_manager is not None:
             shared, _ = comm_manager.post_dense_comm(shared, None, ctx)
+        if out is not None and shared is not out:
+            shared = out.copy_(shared)
         return shared
 
+    def _shared_takes_group32_fp8(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the shared expert's fused SwiGLU path serves these rows."""
+        return (
+            isinstance(self.shared_experts.act_fn, SiluAndMul)
+            and hidden_states.dtype == torch.bfloat16
+            and _is_group32_fp8_projection(self.shared_experts.gate_up_proj)
+            and _is_group32_fp8_projection(self.shared_experts.down_proj)
+        )
+
     def _forward_shared_experts_fp8(
-        self, x_quantized: tuple[torch.Tensor, torch.Tensor], hidden_states
+        self,
+        x_quantized: tuple[torch.Tensor, torch.Tensor],
+        hidden_states,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The shared expert from its input's group-32 FP8 rows.
 
         The gate/up GEMM applies SwiGLU and quantizes for the down projection
-        in its epilogue when a kernel serves the shape.
+        in its epilogue when a kernel serves the shape. The down projection
+        writes ``out`` when given.
         """
         gate_up_proj = self.shared_experts.gate_up_proj
         down_proj = self.shared_experts.down_proj
         activated = None
-        if (
-            isinstance(self.shared_experts.act_fn, SiluAndMul)
-            and hidden_states.dtype == torch.bfloat16
-            and _is_group32_fp8_projection(gate_up_proj)
-            and _is_group32_fp8_projection(down_proj)
-        ):
+        if self._shared_takes_group32_fp8(hidden_states):
             activated = mm_mxfp8_swiglu_quantize_fp8(
                 *x_quantized,
                 gate_up_proj.weight,
                 gate_up_proj.weight_scale_inv,
                 self.shared_experts.act_fn.swiglu_limit,
+                gate_up_proj.quant_method.decode_weight,
             )
         if activated is not None:
-            shared, _ = down_proj(*activated)
+            shared, _ = down_proj(
+                *activated, **({"out": out} if out is not None else {})
+            )
             return shared
         gate_up, _ = gate_up_proj(*x_quantized, hidden_states.dtype)
         shared, _ = down_proj.forward_with_activation(
@@ -828,8 +893,19 @@ class DeepseekV4MoE(nn.Module):
         """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return (hidden_states if out is None else out.copy_(hidden_states)), None
-        with nvtx_range("moe_select_experts"):
-            topk_output = self._compute_topk_output(hidden_states, input_ids)
+        # On ROCm, a kernel that does not overlap shared experts opens the fork
+        # before the router. In a CUDA graph the shared expert then runs beside
+        # the router, top-k and sorting, whose small grids leave CUs idle.
+        # Captured after the routed experts, it leaves them and the join on the
+        # capturing stream's queue. Eager forwards take the same path inline.
+        router_fork = (
+            not graph_branches_overlap()
+            and self.shared_experts is not None
+            and not self.experts.overlaps_shared_experts
+        )
+        if not router_fork:
+            with nvtx_range("moe_select_experts"):
+                topk_output = self._compute_topk_output(hidden_states, input_ids)
         # The deferred finalize adds the shared expert, which split_shared keeps apart.
         deferred_finalize = (
             not split_shared
@@ -837,7 +913,59 @@ class DeepseekV4MoE(nn.Module):
             and self.experts.supports_deferred_cuda_finalize
         )
         shared = None
-        with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
+        # A routed-expert kernel that overlaps shared experts (Gluon Petit)
+        # leaves this rank waiting for its EP peers: issue the shared expert on
+        # the auxiliary stream before it in every forward, eager and captured
+        # (HIP graphs included). Such a kernel runs with dense TP1, so the
+        # branch has no collective, and it reads nothing the kernel writes; the
+        # scope joins it once, before the sum. Other kernels fork under capture
+        # only, after the routed experts.
+        early_fork = self.experts.overlaps_shared_experts
+        with self.stream_fork.scope(
+            enable=early_fork or get_is_capture_mode(),
+            fork_in_hip_graph=early_fork or router_fork,
+        ) as fork:
+            if router_fork:
+                with nvtx_range("moe_select_experts"):
+                    topk_output = self._compute_topk_output(hidden_states, input_ids)
+            if early_fork:
+                with fork.branch():
+                    shared = self._forward_shared_experts(
+                        hidden_states, None, None, shared_x_quantized
+                    )
+            if (
+                router_fork
+                and _takes_shared_rows(out, hidden_states, *(shared_x_quantized or ()))
+                and not split_shared
+                and not deferred_finalize
+                and self.experts.supports_out_addend
+            ):
+                # The routed experts add onto the shared expert's rows in out,
+                # so no separate add runs. The shared expert is captured and
+                # joined between the routed GEMMs.
+
+                def shared_addend(dst: torch.Tensor | None) -> torch.Tensor:
+                    with fork.branch():
+                        addend = self._forward_shared_experts(
+                            hidden_states, None, None, shared_x_quantized, dst
+                        )
+                    fork.join()
+                    return addend
+
+                with nvtx_range("moe_experts"):
+                    routed = self._forward_routed_experts(
+                        hidden_states,
+                        topk_output,
+                        num_global_tokens,
+                        max_num_tokens_per_gpu,
+                        do_finalize=True,
+                        low_latency=None,
+                        x_quantized=None,
+                        routing_staged=False,
+                        out=out,
+                        out_addend=shared_addend,
+                    )
+                return (routed if routed is out else out.copy_(routed)), None
             with nvtx_range("moe_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,
@@ -849,10 +977,11 @@ class DeepseekV4MoE(nn.Module):
                     x_quantized=None,
                     routing_staged=False,
                 )
-            with fork.branch():
-                shared = self._forward_shared_experts(
-                    hidden_states, None, None, shared_x_quantized
-                )
+            if not early_fork:
+                with fork.branch():
+                    shared = self._forward_shared_experts(
+                        hidden_states, None, None, shared_x_quantized
+                    )
         if deferred_finalize:
             # Reduce routed rows and add the shared expert in one finalize.
             gemm2_out, expert_weights, expanded_idx = routed

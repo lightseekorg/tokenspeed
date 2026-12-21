@@ -39,9 +39,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     gumbel_sample_min_p_from_pools,
     gumbel_sample_min_p_from_pools_parallel,
     gumbel_sample_top_k_top_p_from_pools,
-    gumbel_sample_top_k_top_p_qrita_from_pools,
     gumbel_sample_top_p_parallel_from_pools,
-    verify_chain_target_sampled,
 )
 
 from tokenspeed.runtime.sampling.backends.base import (
@@ -60,7 +58,6 @@ from tokenspeed.runtime.sampling.backends.triton import (
     _TOP_K_TOP_P_SMALL_BLOCK_SIZE,
     _TOP_P_PARALLEL_SAMPLE_ATTEMPTS,
     _TOP_P_PARALLEL_SAMPLE_BLOCK_SIZE,
-    _TOP_P_PARALLEL_VERIFY_ATTEMPTS,
     TritonSamplingBackend,
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
@@ -85,7 +82,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
     supports_tree_verify = False
 
     def reads_sparse_draft_q(self) -> bool:
-        # Its verify is a target-sampled exact match and reads no recorded q.
+        # Full verification uses dense q after applying the target processors.
         return False
 
     def _init_vocab_shard_buffers(self, config: SamplingBackendConfig) -> None:
@@ -295,16 +292,6 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             and self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER
         ):
             if logits.shape[1] > _COMPACT_GUMBEL_VOCAB_MAX:
-                local_ids = (
-                    self._gumbel_local_ids
-                    if num_tokens_per_req == 1
-                    else self._gumbel_verify_local_ids
-                )
-                local_scores = (
-                    self._gumbel_local_scores
-                    if num_tokens_per_req == 1
-                    else self._gumbel_verify_local_scores
-                )
                 return gumbel_sample_min_p_from_pools_parallel(
                     logits,
                     req_pool_indices,
@@ -312,8 +299,8 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                     self._min_p_pool,
                     self._seed_pool,
                     offsets_pool,
-                    local_ids[:rows],
-                    local_scores[:rows],
+                    self._gumbel_local_ids[:rows],
+                    self._gumbel_local_scores[:rows],
                     self._min_p_row_max[:rows],
                     out[:rows],
                     num_tokens_per_req=num_tokens_per_req,
@@ -333,35 +320,6 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             _SAMPLE_ROUTE_GUMBEL_TOP_K,
             _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P,
         ):
-            if (
-                not self._full_has_min_p
-                and num_tokens_per_req > 1
-                and self._use_qrita_verify_top_k_route(rows, logits.shape[1])
-            ):
-                return gumbel_sample_top_k_top_p_qrita_from_pools(
-                    logits,
-                    req_pool_indices,
-                    self._temperature_pool,
-                    self._top_k_pool,
-                    self._top_p_pool,
-                    self._seed_pool,
-                    offsets_pool,
-                    self._qrita_verify_buffer,
-                    self._qrita_percentile_to_std_table,
-                    out[:rows],
-                    num_tokens_per_req=num_tokens_per_req,
-                    num_programs=min(self._qrita_verify_num_programs, rows),
-                )
-            candidate_ids = (
-                self._topk_candidate_ids
-                if num_tokens_per_req == 1
-                else self._topk_verify_candidate_ids
-            )
-            candidate_logits = (
-                self._topk_candidate_logits
-                if num_tokens_per_req == 1
-                else self._topk_verify_candidate_logits
-            )
             return gumbel_sample_top_k_top_p_from_pools(
                 logits,
                 req_pool_indices,
@@ -370,8 +328,8 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                 self._top_p_pool,
                 self._seed_pool,
                 offsets_pool,
-                candidate_ids[:rows],
-                candidate_logits[:rows],
+                self._topk_candidate_ids[:rows],
+                self._topk_candidate_logits[:rows],
                 out[:rows],
                 min_p_pool=self._min_p_pool if self._full_has_min_p else None,
                 block_size=_TOP_K_TOP_P_SMALL_BLOCK_SIZE,
@@ -392,24 +350,14 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                         block_size=_COMPACT_GUMBEL_BLOCK_SIZE,
                         num_tokens_per_req=num_tokens_per_req,
                     )
-                local_ids = (
-                    self._gumbel_local_ids
-                    if num_tokens_per_req == 1
-                    else self._gumbel_verify_local_ids
-                )
-                local_scores = (
-                    self._gumbel_local_scores
-                    if num_tokens_per_req == 1
-                    else self._gumbel_verify_local_scores
-                )
                 return gumbel_sample_from_pools(
                     logits,
                     req_pool_indices,
                     self._temperature_pool,
                     self._seed_pool,
                     offsets_pool,
-                    local_ids[:rows],
-                    local_scores[:rows],
+                    self._gumbel_local_ids[:rows],
+                    self._gumbel_local_scores[:rows],
                     out[:rows],
                     num_tokens_per_req=num_tokens_per_req,
                 )
@@ -435,11 +383,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                     self._top_p_accepted[:rows],
                     out[:rows],
                     block_size=_TOP_P_PARALLEL_SAMPLE_BLOCK_SIZE,
-                    num_attempts=(
-                        _TOP_P_PARALLEL_SAMPLE_ATTEMPTS
-                        if num_tokens_per_req == 1
-                        else _TOP_P_PARALLEL_VERIFY_ATTEMPTS
-                    ),
+                    num_attempts=_TOP_P_PARALLEL_SAMPLE_ATTEMPTS,
                     num_tokens_per_req=num_tokens_per_req,
                 )
 
@@ -507,6 +451,26 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
 
         return sampled, self._ones_buf[: logits.shape[0]]
 
+    def _verify_target_probs(
+        self,
+        logits: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        num_tokens_per_req: int,
+    ) -> torch.Tensor:
+        probs = super()._verify_target_probs(
+            logits, req_pool_indices, num_tokens_per_req
+        )
+        if self._full_has_min_p:
+            min_p = self._min_p_pool[req_pool_indices].repeat_interleave(
+                num_tokens_per_req
+            )
+            cutoff = probs.amax(dim=-1, keepdim=True) * min_p[:, None]
+            filtered = probs.masked_fill(probs < cutoff, 0.0)
+            return torch.where(
+                min_p[:, None] > 0, filtered / filtered.sum(dim=-1, keepdim=True), probs
+            )
+        return probs
+
     @nvtx_range("sampling:verify", color="yellow")
     def verify(
         self,
@@ -522,6 +486,9 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             )
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        if num_tokens_per_req == 1:
+            return self._verify_single(logits_output, sampling_info)
+        self._validate_draft_probs(sampling_info.draft_probs, num_tokens_per_req)
 
         predict = self._predict_buf[: bs * num_tokens_per_req]
         accept_index = (
@@ -555,24 +522,16 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         )
 
         offsets_pool = self._prepare_sampling_offsets(sampling_info)
-        target_sampled = self._gumbel_sample_full_logits(
+        self._verify_dense_chain(
             logits,
+            sampling_info.draft_probs,
             req_pool_indices,
             offsets_pool,
-            self._gumbel_verify_out[: bs * num_tokens_per_req],
-            num_tokens_per_req=num_tokens_per_req,
+            candidates,
+            predict,
+            accept_index,
+            accept_length,
         )
-        verify_chain_target_sampled(
-            predicts=predict,
-            accept_index=accept_index,
-            accept_token_num=accept_length,
-            candidates=candidates.to(torch.int32),
-            target_sampled=target_sampled,
-            write_rejected_targets=False,
-        )
-
-        accept_length += 1
-
         self.broadcast_verify_outputs()
 
         valid = accept_index >= 0
@@ -593,9 +552,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             self._write_logprob_outputs(
                 logits_output,
                 logits_for_logprobs,
-                # Accepted rows use the TP-agreed token. Rejected tails in
-                # predict are unwritten, but the scorer needs a valid ID per row.
-                torch.where(valid.reshape(-1), predict, target_sampled),
+                predict,
             )
 
         return predict, accept_length

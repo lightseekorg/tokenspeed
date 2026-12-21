@@ -209,6 +209,8 @@ fn pending_first_lookup_keeps_one_worker_and_cancellation_reaps_it() {
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     peer.register("first", &bootstrap(port, 1)).unwrap();
+    assert!(peer.connect.is_empty());
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
     let mut held = None;
     until(|| match listener.accept() {
         Ok((stream, _)) => {
@@ -221,6 +223,7 @@ fn pending_first_lookup_keeps_one_worker_and_cancellation_reaps_it() {
     assert!(peer.shared.state().routes.is_empty());
     assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
     peer.register("second", &bootstrap(port, 2)).unwrap();
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
     assert_eq!(Arc::strong_count(&peer.shared), owners + 1);
     assert_eq!(peer.connect.len(), 1);
     for rid in ["first", "second"] {
@@ -281,6 +284,7 @@ fn an_announced_room_is_admitted_by_its_notice_and_repeats_its_announcement_unti
         setup(&native, Duration::from_millis(100), Duration::from_secs(60));
     let (prefill, received, server) = prefill_node(Some("deferred"));
     peer.register("r", &bootstrap(server.port(), 5)).unwrap();
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
     // Connected, the room is announced, again with every heartbeat, and the
     // scheduler does not see the request.
     let mut announcements = 0;
@@ -353,6 +357,7 @@ fn an_announced_room_times_out_from_registration_and_again_from_its_notice() {
     // notice.
     peer.register("noticed", &bootstrap(server.port(), 7))
         .unwrap();
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
     thread::sleep(Duration::from_millis(350));
     prefill
         .send(
@@ -637,9 +642,11 @@ fn a_timeout_release_allows_the_drained_cache_to_sleep_and_wake() {
         ],
     );
     assert_eq!(peer.cache_id(), cache_id);
+    assert!(peer.shared.state().retiring.contains_key(&42));
     outbox.release_registration().unwrap();
     outbox.restore_registration().unwrap();
     assert_ne!(peer.cache_id(), cache_id);
+    assert!(peer.shared.state().retiring.is_empty());
     peer.register("next", &bootstrap(server.port(), 43))
         .unwrap();
     event(
@@ -725,6 +732,70 @@ fn one_ranks_cancel_deadline_leaves_healthy_receives_running() {
                     [PdEvent::Stopped("retiring".into())]
                 );
                 assert!(!peer.has_in_flight());
+
+                // Only one rank has received the late ACK. Both must reject reuse.
+                if rank == 0 {
+                    peer.shared
+                        .state()
+                        .acknowledge_cancellation(42, &cache_id, 0);
+                }
+                assert_eq!(peer.shared.state().retiring.contains_key(&42), rank == 1);
+                let (_other, messages, deferred) = prefill_node(Some("deferred"));
+                let endpoint = format!("127.0.0.1:{}", deferred.port());
+                peer.register("reuse", &bootstrap(deferred.port(), 42))
+                    .unwrap();
+                assert!(!peer.shared.state().tracked.contains(&42));
+                assert!(!peer.connect.contains_key(&endpoint));
+                if rank == 0 {
+                    peer.cancel("reuse");
+                }
+                assert_eq!(
+                    peer.poll(&mut mesh, &group).unwrap(),
+                    [
+                        PdEvent::BootstrapFailed {
+                            rid: "reuse".into(),
+                            room: 42
+                        },
+                        PdEvent::Stopped("reuse".into()),
+                    ]
+                );
+                assert!(!peer.has_in_flight());
+                assert!(!peer.has_room(42));
+                assert!(!peer.connect.contains_key(&endpoint));
+                assert!(messages.try_recv().is_err());
+                {
+                    let state = peer.shared.state();
+                    assert_eq!(state.retiring.contains_key(&42), rank == 1);
+                    assert!(!state.cancellations.contains_key(&42));
+                    assert!(!state.admissions.contains_key(&42));
+                    assert!(state.rooms_by_rid.is_empty());
+                }
+
+                // A unilateral abort before connection must not affect another
+                // room's bootstrap in the same collective.
+                peer.register("abort", &bootstrap(deferred.port(), 44))
+                    .unwrap();
+                peer.register("next", &bootstrap(live.port(), 45)).unwrap();
+                if rank == 1 {
+                    peer.cancel("abort");
+                }
+                assert_eq!(
+                    peer.poll(&mut mesh, &group).unwrap(),
+                    [
+                        PdEvent::Failed("abort".into()),
+                        PdEvent::Stopped("abort".into())
+                    ]
+                );
+                assert!(!peer.connect.contains_key(&endpoint));
+                assert!(messages.try_recv().is_err());
+                assert!(!peer.shared.state().tracked.contains(&44));
+                assert!(peer.shared.state().tracked.contains(&45));
+                event(
+                    &mut peer,
+                    &mut mesh,
+                    &group,
+                    PdEvent::Bootstrapped("next".into()),
+                );
             });
         }
     });
@@ -839,4 +910,426 @@ fn cancellation_ack_prevents_retirement_timeout_and_next_request_can_start() {
         &group,
         PdEvent::Stopped("next".into()),
     );
+}
+
+/// Poll `peer` for `span`, every few milliseconds, running `beat` before
+/// each poll; returns every event seen.
+fn poll_for(
+    peer: &mut DecodePeer,
+    mesh: &mut Mesh,
+    group: &Group,
+    span: Duration,
+    mut beat: impl FnMut(),
+) -> Vec<PdEvent> {
+    let deadline = Instant::now() + span;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        beat();
+        events.extend(peer.poll(mesh, group).unwrap());
+        thread::sleep(Duration::from_millis(5));
+    }
+    events
+}
+
+/// A Prefill rank's progress reports on `room`, at most every 100 ms.
+fn progress_beat(prefill: &Sockets, decode_port: u16, room: u64) -> impl FnMut() + '_ {
+    let mut sent: Option<Instant> = None;
+    move || {
+        if sent.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            sent = Some(Instant::now());
+            prefill
+                .send(
+                    "127.0.0.1",
+                    decode_port,
+                    wire::prefill_progress_frames(0, &[room]),
+                )
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_prefill_that_reports_progress_keeps_an_announced_room_waiting_past_the_timeout() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_millis(600));
+    let (prefill, _received, server) = prefill_node(Some("deferred"));
+    peer.register("long", &bootstrap(server.port(), 5)).unwrap();
+    // A long queue or prompt on the Prefill node: no notice for three
+    // timeouts, but a progress report every 100 ms.
+    let port = peer.port();
+    let events = poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1800),
+        progress_beat(&prefill, port, 5),
+    );
+    assert_eq!(events, []);
+    // The reports stop (the Prefill node stopped or forgot the request):
+    // the room fails one timeout after the last.
+    let silent = Instant::now();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("long".to_owned()),
+    );
+    assert!(silent.elapsed() >= Duration::from_millis(400));
+}
+
+#[test]
+fn progress_reports_keep_a_published_room_waiting_for_its_kv_only_from_its_own_prefill_ranks() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_millis(600));
+    let (prefill, _received, server) = prefill_node(None);
+    for (rid, room) in [("reported", 6), ("stranger", 7)] {
+        peer.register(rid, &bootstrap(server.port(), room)).unwrap();
+        event(
+            &mut peer,
+            &mut mesh,
+            &group,
+            PdEvent::Bootstrapped(rid.to_owned()),
+        );
+        receive_manifest(&peer.shared, rid, room, 1, b"{}");
+        assert_eq!(
+            peer.shared.state().rooms.get(room),
+            Some(TransferPoll::WaitingForInput)
+        );
+    }
+    // Room 6 hears from its Prefill rank (0); room 7 only from a rank that
+    // is not one of its own, which does not count.
+    let port = peer.port();
+    let mut own = progress_beat(&prefill, port, 6);
+    let mut stranger_sent: Option<Instant> = None;
+    let events = poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1800),
+        || {
+            own();
+            if stranger_sent.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+                stranger_sent = Some(Instant::now());
+                prefill
+                    .send("127.0.0.1", port, wire::prefill_progress_frames(9, &[7]))
+                    .unwrap();
+            }
+        },
+    );
+    assert!(events.contains(&PdEvent::Failed("stranger".to_owned())));
+    assert!(!events.contains(&PdEvent::Failed("reported".to_owned())));
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("reported".to_owned()),
+    );
+}
+
+/// The rooms of the decode waiting reports in `frames`, with the cache they name.
+fn waiting_reports(frames: impl IntoIterator<Item = Vec<bytes::Bytes>>) -> Vec<(String, Vec<u64>)> {
+    frames
+        .into_iter()
+        .filter(|frames| wire::is_decode_waiting(frames))
+        .map(|frames| wire::decode_waiting(&frames).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_room_waiting_for_admission_is_reported_to_its_prefill_until_its_manifest_goes_out() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let (_prefill, received, server) = prefill_node(None);
+    peer.register("queued", &bootstrap(server.port(), 8))
+        .unwrap();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Bootstrapped("queued".to_owned()),
+    );
+    // Connected and not admitted: reported about once a second.
+    poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(2300),
+        || {},
+    );
+    let reports = waiting_reports(received.try_iter());
+    assert!(reports.len() >= 2, "{reports:?}");
+    assert!(reports
+        .iter()
+        .all(|report| *report == (peer.cache_id(), vec![8])));
+    // Its manifest went out: it waits for the Prefill node now, not for this one.
+    receive_manifest(&peer.shared, "queued", 8, 1, b"{}");
+    thread::sleep(Duration::from_millis(100));
+    while received.try_recv().is_ok() {}
+    poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1300),
+        || {},
+    );
+    assert_eq!(waiting_reports(received.try_iter()), []);
+}
+
+#[test]
+fn an_announced_room_is_reported_waiting_only_once_its_prefill_noticed_it() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_millis(100), Duration::from_secs(60));
+    let (prefill, received, server) = prefill_node(Some("deferred"));
+    peer.register("announced", &bootstrap(server.port(), 9))
+        .unwrap();
+    // Before its notice the Prefill node waits for nothing from here.
+    poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1300),
+        || {},
+    );
+    assert_eq!(waiting_reports(received.try_iter()), []);
+    prefill
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            StatusMessage::bare(9, TransferPoll::Bootstrapped, 0).to_frames(),
+        )
+        .unwrap();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Bootstrapped("announced".to_owned()),
+    );
+    poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1300),
+        || {},
+    );
+    assert!(waiting_reports(received.try_iter()).contains(&(peer.cache_id(), vec![9])));
+}
+
+#[test]
+fn timed_out_receive_retries_only_missing_targets_until_their_ack() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(Duration::from_secs(60)),
+        "tcp",
+    );
+    let (writer, received, server) = prefill_node(None);
+    let (other, other_received) = answering_prefill(acknowledge);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    {
+        let mut state = peer.shared.state();
+        let mut targets = state.targets[&42].as_ref().clone();
+        targets.push(Target {
+            host: "127.0.0.1".into(),
+            port: other.port(),
+            rank: 1,
+            is_dummy: true,
+        });
+        state.targets.insert(42, Arc::new(targets));
+    }
+    peer.cancel("retiring");
+    until(|| {
+        received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    until(|| {
+        other_received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    let cache = peer.cache_id();
+    writer
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            wire::cancellation_ack_frames(42, &cache, 0),
+        )
+        .unwrap();
+    until(|| {
+        peer.shared.state().cancellations[&42]
+            .acknowledged
+            .contains(&0)
+    });
+    peer.shared
+        .state()
+        .cancellations
+        .get_mut(&42)
+        .unwrap()
+        .last_send_at = None;
+    peer.poll(&mut mesh, &group).unwrap();
+    until(|| {
+        other_received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    assert!(
+        received.recv_timeout(Duration::from_millis(100)).is_err(),
+        "already acknowledged rank was retried"
+    );
+
+    peer.shared
+        .state()
+        .cancellations
+        .get_mut(&42)
+        .unwrap()
+        .first_send_at = Some(Instant::now() - Duration::from_secs(61));
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Stopped("retiring".into()),
+    );
+    assert!(!peer.has_in_flight());
+    assert!(peer.shared.state().admissions.is_empty());
+    assert!(peer.shared.state().retiring.contains_key(&42));
+    peer.register("reuse", &bootstrap(server.port(), 42))
+        .unwrap();
+    assert!(peer.has_room(42));
+    assert_eq!(
+        peer.poll(&mut mesh, &group).unwrap(),
+        [
+            PdEvent::BootstrapFailed {
+                rid: "reuse".into(),
+                room: 42
+            },
+            PdEvent::Stopped("reuse".into()),
+        ]
+    );
+    assert!(!peer.has_room(42));
+    assert!(!peer.has_in_flight());
+    assert!(peer.shared.state().cancellations.is_empty());
+    outbox.release_registration().unwrap();
+    // No scheduler poll: the background control receiver owns further delivery.
+    peer.shared
+        .state()
+        .retiring
+        .get_mut(&42)
+        .unwrap()
+        .cancellation
+        .last_send_at = None;
+    until(|| {
+        other_received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    assert!(received.recv_timeout(Duration::from_millis(100)).is_err());
+    other
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            wire::cancellation_ack_frames(42, &cache, 1),
+        )
+        .unwrap();
+    until(|| peer.shared.state().retiring.is_empty());
+    writer
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            StatusMessage::bare(42, TransferPoll::Success, 0).to_frames(),
+        )
+        .unwrap();
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+}
+
+#[test]
+fn retired_cancellation_counts_only_due_rounds_and_stops_at_the_limit() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(Duration::from_millis(1)),
+        "tcp",
+    );
+    let (_writer, received, server) = prefill_node(None);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    peer.cancel("retiring");
+    until_stopped(
+        &mut peer,
+        &mut mesh,
+        &group,
+        "retiring",
+        Duration::from_secs(3),
+    );
+    until(|| {
+        received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    {
+        let mut state = peer.shared.state();
+        let record = state.retiring.get_mut(&42).unwrap();
+        assert_eq!(record.retries_left, MAX_RETIREMENT_RETRIES);
+        record.retries_left = 2;
+        record.cancellation.last_send_at = Some(Instant::now());
+    }
+    peer.shared.retry_cancellations();
+    assert_eq!(peer.shared.state().retiring[&42].retries_left, 2);
+
+    for remaining in [1, 0] {
+        peer.shared
+            .state()
+            .retiring
+            .get_mut(&42)
+            .unwrap()
+            .cancellation
+            .last_send_at = None;
+        peer.shared.retry_cancellations();
+        until(|| {
+            received
+                .try_iter()
+                .any(|frame| wire::is_cancellation(&frame))
+        });
+        let state = peer.shared.state();
+        assert_eq!(
+            state.retiring.get(&42).map(|r| r.retries_left),
+            (remaining > 0).then_some(remaining)
+        );
+    }
+    peer.shared.retry_cancellations();
+    assert!(received.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn losing_a_node_discards_only_its_slotless_cancellations() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(Duration::from_millis(1)),
+        "tcp",
+    );
+    let (_writer, _received, server) = prefill_node(None);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    peer.cancel("retiring");
+    until_stopped(
+        &mut peer,
+        &mut mesh,
+        &group,
+        "retiring",
+        Duration::from_secs(3),
+    );
+    assert!(peer.shared.state().retiring.contains_key(&42));
+    peer.shared.lose_node("127.0.0.1:1");
+    assert!(peer.shared.state().retiring.contains_key(&42));
+    peer.shared
+        .lose_node(&format!("127.0.0.1:{}", server.port()));
+    assert!(peer.shared.state().retiring.is_empty());
 }

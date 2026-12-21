@@ -24,7 +24,9 @@ Its output equals the records all-to-all, ``combine_dcp_attention_partials``
 and ``mla_value``, and its merge alone the first two (more rows than the
 mailbox holds merged in rounds of it, in one launch), call after call and under
 CUDA graph replay with new inputs; a peer that never calls traps the kernel at
-the timeout, and every refusal is voted on.
+the timeout, and every refusal is voted on. Projecting every source first
+(``project_partials``) stays within 2^-7 of the output's maximum of the FP64
+merge and projection, and within 2^-6 of merging first.
 """
 
 import os
@@ -344,6 +346,152 @@ def _init(rank, degree, port):
     return device
 
 
+def _finite_partials(batch, degree, rank, device, seed):
+    """Partials and LSEs without NaNs or +inf: empty sources only (-inf)."""
+    gen = torch.Generator(device=device).manual_seed(1000 * seed + rank)
+    gathered = degree * HEADS
+    rows = torch.randn((batch, gathered, LATENT), device=device, generator=gen)
+    lse = torch.randn((batch, gathered), device=device, generator=gen) * 4
+    lse.view(-1)[::7] = -float("inf")
+    # A row whose every rank is empty, beside others.
+    lse[batch // 2 : batch // 2 + (batch > 1)] = -float("inf")
+    return rows.to(torch.bfloat16), lse
+
+
+def _exact(rows, lse, weight, gate, degree, rank):
+    """FP64 merge then W_UV and gate of this rank's heads, from every rank's partials."""
+    mine = slice(rank * HEADS, (rank + 1) * HEADS)
+    every = [torch.empty_like(rows) for _ in range(degree)]
+    every_lse = [torch.empty_like(lse) for _ in range(degree)]
+    dist.all_gather(every, rows.contiguous())
+    dist.all_gather(every_lse, lse.contiguous())
+    x = torch.stack([r[:, mine] for r in every]).double()
+    s = torch.stack([v[:, mine] for v in every_lse]).double()
+    top = s.max(0).values.nan_to_num(neginf=0.0)
+    w = torch.exp(s - top)
+    w = w / w.sum(0).clamp_min(torch.finfo(torch.float32).tiny)
+    merged = (w[..., None] * x).sum(0)
+    out = torch.einsum("bhl,hvl->bhv", merged, weight[mine].double())
+    out = out.reshape(rows.shape[0], HEADS * VALUE)
+    return out if gate is None else out * torch.sigmoid(gate.double())
+
+
+def _close(got, want, bound, cosine):
+    err = float((got.double() - want.double()).abs().max())
+    scale = float(want.double().abs().max())
+    cos = float(
+        torch.nn.functional.cosine_similarity(
+            got.double().flatten(), want.double().flatten(), dim=0
+        )
+    )
+    return err <= bound * scale and cos > cosine, err / scale, cos
+
+
+def _project_first_worker(rank, degree, port):
+    """``project_partials`` against the FP64 reference and the merge-first chain,
+    eager, past the capacity in rounds, under graph replay, and with no compile at
+    serving row counts; a NaN partial makes NaN exactly where merging first does."""
+    device = _init(rank, degree, port)
+    try:
+        from tokenspeed_kernel.ops.attention.mla import mla_project_value
+        from tokenspeed_kernel.ops.attention.mla.cute_dsl import create_dcp_value_tail
+
+        group = dist.new_group(backend="gloo")
+        tail = create_dcp_value_tail(
+            group, device, heads=HEADS, rows=CAP, timeout_ns=TIMEOUT_NS, eligible=True
+        )
+        gen = torch.Generator(device=device).manual_seed(5)
+        weight = (
+            torch.randn((degree * HEADS, VALUE, LATENT), device=device, generator=gen)
+            / 16
+        ).to(torch.bfloat16)
+        mine = weight[rank * HEADS : (rank + 1) * HEADS].transpose(1, 2)
+
+        def call(rows, lse, gate):
+            out = torch.empty(
+                (rows.shape[0], HEADS * VALUE), dtype=torch.bfloat16, device=device
+            )
+            assert tail.serves_partials(rows, lse, weight, gate, out)
+            return tail.project_partials(rows, lse, weight, gate, out)
+
+        def merged_first(rows, lse, gate):
+            latent = _merged(rows, lse, degree)
+            return mla_project_value(latent, mine, gate=gate)
+
+        failures = []
+        for seed, batch in enumerate((1, 8, 64, CAP, CAP + 1, 3 * CAP + 5, 24)):
+            rows, lse = _finite_partials(batch, degree, rank, device, 200 + seed)
+            gate = None
+            if seed % 2:
+                # A column slice of a wider projection, as the model's packed rows carry it.
+                packed = torch.randn(
+                    (batch, HEADS * VALUE + 70), device=device, generator=gen
+                )
+                gate = packed.to(torch.bfloat16)[:, 6 : 6 + HEADS * VALUE]
+            got = call(rows, lse, gate)
+            torch.cuda.synchronize()
+            ok, err, cos = _close(got, _exact(rows, lse, weight, gate, degree, rank), 2**-7, 0.9999)  # fmt: skip
+            if not ok:
+                failures.append(("exact", batch, seed, err, cos))
+            ok, err, cos = _close(got, merged_first(rows, lse, gate), 2**-6, 0.99999)
+            if not ok:
+                failures.append(("merge first", batch, seed, err, cos))
+        # NaN partials and LSEs poison the rows that merging first poisons.
+        rows, lse = _partials(40, degree, rank, device, 220)
+        got, want = call(rows, lse, None), merged_first(rows, lse, None)
+        if not torch.equal(got.isnan(), want.isnan()):
+            failures.append(("nan", 40, 220))
+        # Serving row counts reuse the compiled kernels.
+        with assert_no_cute_compile():
+            for batch in (3, 40, CAP):
+                call(*_finite_partials(batch, degree, rank, device, 230), None)
+        torch.cuda.synchronize()
+        # Graph replays with new inputs, after a latent merge through the same slots.
+        batch = 24
+        rows, lse = _finite_partials(batch, degree, rank, device, 240)
+        gate = torch.randn((batch, HEADS * VALUE), device=device, generator=gen)
+        gate = gate.to(torch.bfloat16)
+        side = torch.cuda.Stream(device)
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            call(rows, lse, gate)
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            latent = tail.merge(rows, lse)
+            got = call(rows, lse, gate)
+        for seed in (250, 251):
+            fresh_rows, fresh_lse = _finite_partials(batch, degree, rank, device, seed)
+            rows.copy_(fresh_rows)
+            lse.copy_(fresh_lse)
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            ok, err, cos = _close(got, merged_first(rows, lse, gate), 2**-6, 0.99999)
+            if not ok:
+                failures.append(("graph", batch, seed, err, cos))
+            if not _same_bits(latent, _merged(rows, lse, degree)):
+                failures.append(("graph merge", batch, seed))
+        graph.reset()
+        flag = torch.tensor([len(failures)], device=device)
+        dist.all_reduce(flag)
+        assert int(flag) == 0, f"rank {rank}: {failures}"
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("degree", [2, 4])
+def test_dcp_value_projected_first_is_close_to_merging_first(degree):
+    if torch.cuda.device_count() < degree:
+        pytest.skip(f"needs {degree} GPUs")
+    if torch.cuda.get_device_capability() not in ARCHES:
+        pytest.skip("DcpValue needs SM100, SM103 or SM107")
+    mp.spawn(_project_first_worker, args=(degree, _port()), nprocs=degree, join=True)
+
+
 def _refusal_worker(rank, degree, port):
     device = _init(rank, degree, port)
     try:
@@ -373,7 +521,7 @@ def _refusal_worker(rank, degree, port):
             group, device, heads=heads, cap=CAP, timeout_ns=TIMEOUT_NS
         )
         with pytest.raises(ValueError, match="push plane"):
-            box.grid(CAP + 1)
+            box.grid(CAP + 1, LATENT)
         dist.barrier()
     finally:
         dist.destroy_process_group()

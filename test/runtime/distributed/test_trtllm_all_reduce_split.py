@@ -21,8 +21,8 @@
 """Plain all-reduces past the trtllm workspace's row capacity on a real
 4-rank group: two workspace calls up to twice the capacity, NCCL beyond."""
 
-import socket
 import traceback
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -30,12 +30,6 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 HIDDEN = 2048
-
-
-def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
 
 
 def ill_conditioned_payload(
@@ -55,14 +49,14 @@ def ill_conditioned_payload(
     return mine.to(torch.bfloat16)
 
 
-def worker_fn(rank, world_size, port, error_dict):
+def worker_fn(rank, world_size, rendezvous, error_dict):
     try:
-        worker_main(rank, world_size, port)
+        worker_main(rank, world_size, rendezvous)
     except Exception:
         error_dict[rank] = traceback.format_exc()
 
 
-def worker_main(rank: int, world_size: int, port: int) -> None:
+def worker_main(rank: int, world_size: int, rendezvous: str) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
 
@@ -84,7 +78,7 @@ def worker_main(rank: int, world_size: int, port: int) -> None:
     )
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
     for group in (
@@ -153,11 +147,11 @@ def test_split_all_reduce_world4():
         pytest.skip("CUDA is required for the multi-GPU all-reduce")
     if world_size > torch.cuda.device_count():
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    port = get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
     mp.spawn(
         worker_fn,
-        args=(world_size, port, error_dict),
+        args=(world_size, rendezvous, error_dict),
         nprocs=world_size,
         join=True,
     )

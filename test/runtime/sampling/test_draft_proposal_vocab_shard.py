@@ -20,7 +20,7 @@
 
 """A drafter sampling from its head's vocabulary shard draws and records what whole rows do.
 
-Under ``--enable-speculative-sampling`` with the target's rows vocab-sharded
+With the target's rows vocabulary-sharded
 and a verifier reading q per shard, each rank samples its shard of the draft
 logits and records q over its own columns
 (``DraftProposalSampler.propose_vocab_shard``). One GPU plays every rank: the
@@ -201,6 +201,7 @@ def test_each_rank_draws_the_whole_row_token_and_records_its_columns(monkeypatch
         tokens = sampler.propose_vocab_shard(_shard(logits, rank), step=STEP)
 
         assert torch.equal(tokens, expected), rank
+        assert torch.equal(states.draft_sample_ids[slots, STEP], expected)
         columns = slice(rank * COLUMNS, (rank + 1) * COLUMNS)
         torch.testing.assert_close(
             states.draft_probs[slots, STEP],
@@ -233,6 +234,7 @@ def test_a_hot_token_head_draws_what_whole_rows_draw_and_records_its_columns():
         tokens = sampler.propose(logits, step=STEP)
 
         assert torch.equal(tokens, expected), rank
+        assert torch.equal(states.draft_sample_ids[slots, STEP], hot[expected])
         columns = slice(rank * COLUMNS, (rank + 1) * COLUMNS)
         assert torch.equal(
             states.draft_probs[slots, STEP], expected_q[slots, columns]

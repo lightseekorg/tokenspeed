@@ -97,6 +97,14 @@ def _config(
     # A Host tier states what feeds it; Validate refuses what it cannot run.
     cfg.disable_l2_cache = host_pages == 0
     cfg.host_write_policy = policy
+    if (
+        host_pages > 0
+        and policy == ts.SchedulerConfig.HostWritePolicy.WriteThrough
+        and role != ts.SchedulerConfig.Role.D
+    ):
+        # Write-through streaming states its Host store hold; 0 holds none.
+        cfg.host_store_hold_max_plans = 0
+        cfg.host_store_hold_max_blocks = 0
     cfg.disable_prefix_cache = False
     cfg.decode_input_tokens = 1
     cfg.overlap_schedule_depth = 1

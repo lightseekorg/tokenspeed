@@ -79,6 +79,9 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a registration not yet acknowledged by every target is resent.
 const REGISTRATION_RESEND: Duration = Duration::from_secs(1);
 
+/// A restarted Prefill can pass health checks but never acknowledge old rooms.
+const MAX_RETIREMENT_RETRIES: u32 = 60;
+
 /// A Decode rank's settings.
 #[derive(Debug, Clone)]
 pub struct DecodeConfig {
@@ -128,6 +131,7 @@ struct Target {
 struct Landed {
     bootstrap_token: Option<i32>,
     spec_candidate_ids: Option<Vec<i32>>,
+    draft_bootstrap: Option<bytes::Bytes>,
     bootstrap_logprob: Option<f64>,
     bootstrap_topk_row: Option<Vec<u8>>,
 }
@@ -147,16 +151,23 @@ struct Cancellation {
     last_send_at: Option<Instant>,
 }
 
+/// Cancellation delivery can outlive the request and its landing pages.
+struct Retiring {
+    cancellation: Cancellation,
+    targets: Arc<Vec<Target>>,
+    addr: String,
+    retries_left: u32,
+}
+
 #[derive(Default)]
 struct State {
     /// Changes whenever the cache is restored, even if its address is reused.
     cache_id: String,
     rooms: RoomTable,
-    /// The rooms of the requests the scheduling loop tracks. Only these
-    /// keep state: a late report, connection or admission of a room the
-    /// loop forgot must not bring it back.
+    /// Only rooms approved by the replica can accept reports, connections
+    /// or admissions. Late messages cannot bring a forgotten room back.
     tracked: HashSet<u64>,
-    /// The tracked requests' rooms, by request.
+    /// All registered requests, including those awaiting their first poll.
     rooms_by_rid: HashMap<String, u64>,
     expected: HashMap<u64, BTreeSet<i64>>,
     responses: HashMap<u64, BTreeSet<i64>>,
@@ -169,7 +180,12 @@ struct State {
     /// manifest names that cache, and so the transfer engine of that time.
     attached_caches: HashMap<u64, String>,
     waiting_since: HashMap<u64, Instant>,
+    /// When one of the room's Prefill ranks last reported that it still
+    /// works toward the room's KV (`wire::prefill_progress_frames`): the
+    /// waits for the Prefill node restart there.
+    prefill_progress_at: HashMap<u64, Instant>,
     cancellations: HashMap<u64, Cancellation>,
+    retiring: HashMap<u64, Retiring>,
     /// Bootstrap address -> the rooms reading from it.
     addr_rooms: HashMap<String, HashSet<u64>>,
     /// Bootstrap address -> its route; the addresses the heartbeat watches.
@@ -210,6 +226,31 @@ impl State {
                     .get(&room)
                     .is_some_and(|notices| expected.is_subset(notices))
             })
+    }
+
+    /// Prefill rank `rank` still works toward `rooms`' KV: restart the waits
+    /// for it. Only a room's own Prefill ranks count, and only for a room
+    /// the loop still tracks.
+    fn note_prefill_progress(&mut self, rank: i64, rooms: &[u64], now: Instant) {
+        for &room in rooms {
+            if self.tracked.contains(&room)
+                && !self.cancellations.contains_key(&room)
+                && self
+                    .expected
+                    .get(&room)
+                    .is_some_and(|expected| expected.contains(&rank))
+            {
+                self.prefill_progress_at.insert(room, now);
+            }
+        }
+    }
+
+    /// When a wait for the Prefill node on `room` that began at `since`
+    /// last restarted: at the room's latest progress report, if later.
+    fn prefill_wait_start(&self, room: u64, since: Instant) -> Instant {
+        self.prefill_progress_at
+            .get(&room)
+            .map_or(since, |&at| at.max(since))
     }
 
     /// Apply one Prefill rank's report.
@@ -269,7 +310,12 @@ impl State {
                     pending.bootstrap_token.get_or_insert(token);
                 }
                 if let Some(ids) = message.spec_candidate_ids {
-                    pending.spec_candidate_ids.get_or_insert(ids);
+                    if pending.spec_candidate_ids.is_none()
+                        || (pending.draft_bootstrap.is_none() && message.draft_bootstrap.is_some())
+                    {
+                        pending.spec_candidate_ids = Some(ids);
+                        pending.draft_bootstrap = message.draft_bootstrap;
+                    }
                 }
                 if let Some(logprob) = message.bootstrap_logprob {
                     pending.bootstrap_logprob.get_or_insert(logprob);
@@ -347,6 +393,21 @@ impl State {
     }
 
     fn acknowledge_cancellation(&mut self, room: u64, cache_id: &str, rank: i64) {
+        if let Some(retiring) = self.retiring.get_mut(&room) {
+            if retiring.cancellation.cache_id == cache_id
+                && retiring.targets.iter().any(|target| target.rank == rank)
+            {
+                retiring.cancellation.acknowledged.insert(rank);
+                if retiring
+                    .targets
+                    .iter()
+                    .all(|target| retiring.cancellation.acknowledged.contains(&target.rank))
+                {
+                    self.retiring.remove(&room);
+                }
+            }
+            return;
+        }
         if !self
             .targets
             .get(&room)
@@ -384,6 +445,7 @@ impl State {
         self.connections
             .retain(|(connected, _, _), _| connected != addr);
         self.routes.remove(addr);
+        self.retiring.retain(|_, retiring| retiring.addr != addr);
         let rooms = self.addr_rooms.remove(addr).unwrap_or_default();
         let mut affected = 0;
         for room in rooms {
@@ -404,6 +466,26 @@ impl State {
     }
 
     fn clear(&mut self, room: u64, addr: &str) {
+        if let (Some(cancellation), Some(targets)) =
+            (self.cancellations.remove(&room), self.targets.remove(&room))
+        {
+            if cancellation.cache_id == self.cache_id
+                && self.routes.contains_key(addr)
+                && targets
+                    .iter()
+                    .any(|target| !cancellation.acknowledged.contains(&target.rank))
+            {
+                self.retiring.insert(
+                    room,
+                    Retiring {
+                        cancellation,
+                        targets,
+                        addr: addr.to_owned(),
+                        retries_left: MAX_RETIREMENT_RETRIES,
+                    },
+                );
+            }
+        }
         self.rooms.remove(room);
         self.tracked.remove(&room);
         self.expected.remove(&room);
@@ -415,7 +497,7 @@ impl State {
         self.attached_caches.remove(&room);
         self.admissions.remove(&room);
         self.waiting_since.remove(&room);
-        self.cancellations.remove(&room);
+        self.prefill_progress_at.remove(&room);
         self.announced.remove(&room);
         self.notices.remove(&room);
         if let Some(rooms) = self.addr_rooms.get_mut(addr) {
@@ -639,18 +721,40 @@ impl Shared {
                 ..Cancellation::default()
             });
         let Some(targets) = targets else { return };
+        self.send_cancellation(room, cancellation, &targets);
+    }
+
+    fn retry_cancellations(&self) {
+        self.state().retiring.retain(|&room, retiring| {
+            if self.send_cancellation(room, &mut retiring.cancellation, &retiring.targets) {
+                retiring.retries_left -= 1;
+            }
+            retiring.retries_left > 0
+        });
+    }
+
+    /// Count one attempt per due round, even if the send queue is full.
+    fn send_cancellation(
+        &self,
+        room: u64,
+        cancellation: &mut Cancellation,
+        targets: &[Target],
+    ) -> bool {
         if cancellation
             .last_send_at
             .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
-            return;
+            return false;
         }
         let now = Instant::now();
         cancellation.first_send_at.get_or_insert(now);
         cancellation.last_send_at = Some(now);
         let acknowledged = cancellation.acknowledged.len();
         let frames = wire::cancellation_frames(room, &cancellation.cache_id);
-        for target in targets.iter() {
+        for target in targets
+            .iter()
+            .filter(|target| !cancellation.acknowledged.contains(&target.rank))
+        {
             // A full queue is retried on the next cancellation poll.
             let _ =
                 self.transport
@@ -658,13 +762,13 @@ impl Shared {
                     .send_coalesced(&target.host, target.port, frames.clone());
         }
         let target_count = targets.len();
-        drop(state);
         tracing::debug!(
             room,
             acknowledged,
             targets = target_count,
             "attempted KV cancellation"
         );
+        true
     }
 
     /// Revalidate before attaching a new room: a healthy address may be a new P.
@@ -946,7 +1050,7 @@ impl DecodeOutbox {
     /// refused while a tracked request's KV may still land.
     pub fn release_registration(&self) -> Result<(), String> {
         let state = self.shared.state();
-        let mut receiving: Vec<u64> = state.tracked.iter().copied().collect();
+        let mut receiving: Vec<u64> = state.rooms_by_rid.values().copied().collect();
         if !receiving.is_empty() {
             receiving.sort_unstable();
             return Err(format!(
@@ -966,6 +1070,7 @@ impl DecodeOutbox {
         let mut state = self.shared.state();
         self.shared.transport.restore_regions(true)?;
         state.cache_id = cache_id;
+        state.retiring.clear();
         state.connections.clear();
         Ok(())
     }
@@ -1219,9 +1324,24 @@ fn receive_manifest(
     );
 }
 
+/// The first poll uses the same replica MIN as transfer progress. These
+/// votes never go on the wire. A conflict wins even over a concurrent abort.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootstrapVote {
+    RoomConflict = -3,
+    Cancelled = -2,
+    Connect = -1,
+}
+
+struct PendingConnection {
+    vote: BootstrapVote,
+    version: Option<String>,
+}
+
 /// One request's transfer as the scheduling loop tracks it.
 struct Receiver {
     room: u64,
+    pending: Option<PendingConnection>,
     addr: String,
     started: Instant,
     /// When every Prefill rank's notice had arrived for an announced room:
@@ -1256,12 +1376,73 @@ pub struct DecodePeer {
     active_rooms: HashMap<u64, String>,
     timeout_logged: bool,
     drain_logged_at: Option<Instant>,
+    /// When the scheduling loop last reported its rooms waiting for
+    /// admission to their Prefill ranks ([`DecodePeer::report_waiting`]).
+    waiting_reported_at: Option<Instant>,
 }
 
 impl DecodePeer {
+    /// Tell each room's Prefill ranks, at most every
+    /// [`crate::PROGRESS_REPORT_INTERVAL`], that this rank still holds the
+    /// rooms connected to them whose destination it has not allocated yet:
+    /// their requests wait in this node's admission queue, and the Prefill
+    /// ranks' bootstrap clocks restart at the report. A room announced to a
+    /// deferring Prefill node is reported only once its notices arrived:
+    /// before that the Prefill node waits for nothing from here. The report
+    /// goes out from the scheduling loop, so it stops when the loop does.
+    fn report_waiting(&mut self, now: Instant) {
+        if self
+            .waiting_reported_at
+            .is_some_and(|at| now - at < crate::PROGRESS_REPORT_INTERVAL)
+        {
+            return;
+        }
+        self.waiting_reported_at = Some(now);
+        let mut reports: BTreeMap<(String, u16, String), Vec<u64>> = BTreeMap::new();
+        {
+            let state = self.shared.state();
+            for rid in &self.order {
+                let receiver = &self.receivers[rid];
+                let room = receiver.room;
+                if receiver.concluded.is_some()
+                    || state.rooms.get(room) != Some(TransferPoll::Bootstrapped)
+                    || state.cancellations.contains_key(&room)
+                    || state.awaiting_notice(room)
+                {
+                    continue;
+                }
+                let (Some(targets), Some(cache_id)) =
+                    (state.targets.get(&room), state.attached_caches.get(&room))
+                else {
+                    continue;
+                };
+                for target in targets.iter() {
+                    reports
+                        .entry((target.host.clone(), target.port, cache_id.clone()))
+                        .or_default()
+                        .push(room);
+                }
+            }
+        }
+        for ((host, port, cache_id), rooms) in reports {
+            for rooms in rooms.chunks(wire::MAX_REPORT_ROOMS) {
+                // A full queue drops this report; the next one repeats it.
+                let _ = self.shared.transport.sockets.send_coalesced(
+                    &host,
+                    port,
+                    wire::decode_waiting_frames(&cache_id, rooms),
+                );
+            }
+        }
+    }
+
     /// Start the transfer engine, register the cache, open the status
     /// socket and start the threads.
     pub fn start(config: DecodeConfig) -> Result<(Self, DecodeOutbox), StartError> {
+        crate::warn_if_shorter_than_reports(
+            "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT",
+            config.waiting_timeout,
+        );
         let cancel_ack_timeout = config
             .retirement_timeout
             .unwrap_or(DEFAULT_CANCEL_ACK_TIMEOUT);
@@ -1317,6 +1498,12 @@ impl DecodePeer {
                                 Err(error) => tracing::error!(%error, "rejecting a malformed cancellation acknowledgment"),
                             }
                         }
+                        Ok(frames) if wire::is_prefill_progress(&frames) => {
+                            match wire::prefill_progress(&frames) {
+                                Ok((rank, rooms)) => shared.state().note_prefill_progress(rank, &rooms, Instant::now()),
+                                Err(error) => tracing::error!(%error, "rejecting a malformed Prefill progress report"),
+                            }
+                        }
                         Ok(frames) => match StatusMessage::from_frames(&frames) {
                             Ok(message) => {
                                 tracing::debug!(room = message.room, status = ?message.status, "status");
@@ -1329,6 +1516,7 @@ impl DecodePeer {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
+                    shared.retry_cancellations();
                 })?;
         }
         let (heartbeat_stop, stopped) = mpsc::channel();
@@ -1358,6 +1546,7 @@ impl DecodePeer {
                 active_rooms: HashMap::new(),
                 timeout_logged: false,
                 drain_logged_at: None,
+                waiting_reported_at: None,
             },
             outbox,
         ))
@@ -1402,6 +1591,38 @@ impl DecodePeer {
             .retain(|addr, _| state.routes.contains_key(addr) || pending.contains(addr.as_str()));
     }
 
+    fn start_connection(&mut self, index: usize) -> Result<(), PdError> {
+        let rid = &self.order[index];
+        let receiver = self.receivers.get_mut(rid).expect("tracked");
+        let PendingConnection { version, .. } = receiver.pending.take().expect("first poll");
+        let room = receiver.room;
+        let addr = &receiver.addr;
+        {
+            let mut state = self.shared.state();
+            state.tracked.insert(room);
+            state.rooms.update(room, TransferPoll::Bootstrapping);
+        }
+        if !self.connect.contains_key(addr) {
+            let (sender, rooms) = mpsc::channel::<(u64, Option<String>)>();
+            let shared = self.shared.clone();
+            let endpoint = addr.clone();
+            thread::Builder::new()
+                .name("ts-pd-connect".to_owned())
+                .spawn(move || {
+                    while let Ok((room, version)) = rooms.recv() {
+                        if let Err(reason) = shared.connect(room, &endpoint, version.as_deref()) {
+                            shared.state().fail(room, reason);
+                        }
+                    }
+                })
+                .map_err(|error| PdError::Peer(error.to_string()))?;
+            self.connect.insert(addr.clone(), sender);
+        }
+        self.connect[addr]
+            .send((room, version))
+            .map_err(|_| PdError::Peer("the PD connect thread stopped".to_owned()))
+    }
+
     fn forget(&mut self, rid: &str) {
         let Some(receiver) = self.receivers.remove(rid) else {
             return;
@@ -1409,20 +1630,24 @@ impl DecodePeer {
         self.active_rooms.remove(&receiver.room);
         self.order.retain(|tracked| tracked != rid);
         let mut state = self.shared.state();
-        state.clear(receiver.room, &receiver.addr);
         state.rooms_by_rid.remove(rid);
+        if receiver.pending.is_none() {
+            state.clear(receiver.room, &receiver.addr);
+        }
     }
 }
 
 impl Drop for DecodePeer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.shared
+        let mut state = self
+            .shared
             .state
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .tracked
-            .clear();
+            .unwrap_or_else(|error| error.into_inner());
+        state.tracked.clear();
+        state.rooms_by_rid.clear();
+        drop(state);
         self.shared.registration_replied.notify_all();
     }
 }
@@ -1460,17 +1685,23 @@ impl TransferPeer for DecodePeer {
         }
         self.reap_connect_workers();
         let addr = join_host_port(&bootstrap.host, bootstrap.port);
-        {
+        let vote = {
             let mut state = self.shared.state();
-            state.tracked.insert(room);
+            // Block cache release immediately, but leave the room inactive
+            // until the first poll agrees to connect on every rank.
             state.rooms_by_rid.insert(rid.to_owned(), room);
-            state.rooms.update(room, TransferPoll::Bootstrapping);
-        }
+            if state.retiring.contains_key(&room) {
+                BootstrapVote::RoomConflict
+            } else {
+                BootstrapVote::Connect
+            }
+        };
         self.receivers.insert(
             rid.to_owned(),
             Receiver {
                 room,
-                addr: addr.clone(),
+                pending: Some(PendingConnection { vote, version }),
+                addr,
                 started: Instant::now(),
                 noticed: None,
                 local: TransferPoll::Bootstrapping,
@@ -1480,25 +1711,7 @@ impl TransferPeer for DecodePeer {
         );
         self.order.push(rid.to_owned());
         self.active_rooms.insert(room, rid.to_owned());
-        if !self.connect.contains_key(&addr) {
-            let (sender, rooms) = mpsc::channel::<(u64, Option<String>)>();
-            let shared = self.shared.clone();
-            let endpoint = addr.clone();
-            thread::Builder::new()
-                .name("ts-pd-connect".to_owned())
-                .spawn(move || {
-                    while let Ok((room, version)) = rooms.recv() {
-                        if let Err(reason) = shared.connect(room, &endpoint, version.as_deref()) {
-                            shared.state().fail(room, reason);
-                        }
-                    }
-                })
-                .map_err(|error| PdError::Peer(error.to_string()))?;
-            self.connect.insert(addr.clone(), sender);
-        }
-        self.connect[&addr]
-            .send((room, version))
-            .map_err(|_| PdError::Peer("the PD connect thread stopped".to_owned()))
+        Ok(())
     }
 
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
@@ -1512,12 +1725,25 @@ impl TransferPeer for DecodePeer {
             let mut state = self.shared.state();
             for rid in &self.order {
                 let receiver = self.receivers.get_mut(rid).expect("tracked");
+                if let Some(pending) = &receiver.pending {
+                    polls.push(pending.vote as i64);
+                    continue;
+                }
                 // An announced room is reported connecting until its
                 // Prefill ranks' notices arrived; they restart its wait.
                 let awaiting_notice = state.awaiting_notice(receiver.room);
                 if !awaiting_notice && state.announced.contains(&receiver.room) {
                     receiver.noticed.get_or_insert(now);
                 }
+                // Until its notices arrive, an announced room waits for the
+                // Prefill node's queue and computation, restarted by its
+                // progress reports. After them, and from registration under
+                // early allocation, it waits for this node's own admission.
+                let admission_since = if awaiting_notice {
+                    state.prefill_wait_start(receiver.room, receiver.started)
+                } else {
+                    receiver.noticed.unwrap_or(receiver.started)
+                };
                 let poll = match receiver.concluded {
                     Some(TransferPoll::Success)
                         if state.rooms.get(receiver.room) == Some(TransferPoll::Failed) =>
@@ -1535,8 +1761,7 @@ impl TransferPeer for DecodePeer {
                             status
                         }
                         TransferPoll::Bootstrapping | TransferPoll::Bootstrapped
-                            if now - receiver.noticed.unwrap_or(receiver.started)
-                                >= self.waiting_timeout =>
+                            if now - admission_since >= self.waiting_timeout =>
                         {
                             state.rooms.record_failure(
                                 receiver.room,
@@ -1549,19 +1774,23 @@ impl TransferPeer for DecodePeer {
                             TransferPoll::Failed
                         }
                         TransferPoll::WaitingForInput => {
+                            // The Prefill node's queue, computation and
+                            // transfer: restarted by its progress reports,
+                            // which stop once the transfer starts.
                             let waited = state
                                 .waiting_since
                                 .get(&receiver.room)
-                                .map(|since| now - *since);
+                                .map(|&since| now - state.prefill_wait_start(receiver.room, since));
                             match waited {
                                 Some(waited) if waited >= self.waiting_timeout => {
                                     if !self.timeout_logged {
                                         self.timeout_logged = true;
                                         tracing::warn!(
                                             "Some requests never received their KV after \
-                                             bootstrapping. Raise \
-                                             TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT if a \
-                                             longer TTFT is acceptable."
+                                             bootstrapping, and their Prefill ranks stopped \
+                                             reporting progress on them. \
+                                             TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT bounds \
+                                             that silence and the transfer itself."
                                         );
                                     }
                                     state.rooms.record_failure(
@@ -1628,9 +1857,31 @@ impl TransferPeer for DecodePeer {
 
         let mut events = Vec::new();
         let mut ended = Vec::new();
-        for ((rid, &poll), &retired) in self.order.iter().zip(&agreed).zip(&retired) {
+        for (index, (&poll, &retired)) in agreed.iter().zip(&retired).enumerate() {
+            let rid = &self.order[index];
             let receiver = self.receivers.get_mut(rid).expect("tracked");
-            let poll = TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed);
+            if poll == BootstrapVote::Connect as i64 {
+                self.start_connection(index)?;
+                continue;
+            }
+            if poll == BootstrapVote::RoomConflict as i64 {
+                let room = receiver.room;
+                tracing::warn!(rid, room, "PD bootstrap failed on a retiring room");
+                events.push(PdEvent::BootstrapFailed {
+                    rid: rid.clone(),
+                    room,
+                });
+                events.push(PdEvent::Stopped(rid.clone()));
+                ended.push(rid.clone());
+                continue;
+            }
+            // A pre-connect abort has no remote work to retire. Report the
+            // ordinary failure and stop in this poll without sending Cancel.
+            let poll = if poll == BootstrapVote::Cancelled as i64 {
+                TransferPoll::Failed
+            } else {
+                TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed)
+            };
             if receiver.local == TransferPoll::Bootstrapping && poll == TransferPoll::Bootstrapped {
                 receiver.local = TransferPoll::Bootstrapped;
                 events.push(PdEvent::Bootstrapped(rid.clone()));
@@ -1708,6 +1959,7 @@ impl TransferPeer for DecodePeer {
                     bootstrap_logprob: landed.bootstrap_logprob,
                     bootstrap_topk_row: landed.bootstrap_topk_row,
                     spec_candidate_ids: landed.spec_candidate_ids,
+                    draft_bootstrap: landed.draft_bootstrap,
                     request_pool_index,
                     kv_ready_at,
                 }));
@@ -1730,6 +1982,7 @@ impl TransferPeer for DecodePeer {
                 .transport
                 .report_retirement_stall("pd_receive", &stalled);
         }
+        self.report_waiting(now);
         Ok(events)
     }
 
@@ -1752,6 +2005,12 @@ impl TransferPeer for DecodePeer {
 
     fn cancel(&mut self, rid: &str) {
         if let Some(receiver) = self.receivers.get_mut(rid) {
+            if let Some(pending) = &mut receiver.pending {
+                if pending.vote == BootstrapVote::Connect {
+                    pending.vote = BootstrapVote::Cancelled;
+                }
+                return;
+            }
             receiver.concluded = Some(TransferPoll::Failed);
             self.shared.cancel(receiver.room);
         }
@@ -1775,6 +2034,7 @@ mod tests {
             cached_tokens: 0,
             bootstrap_logprob: None,
             bootstrap_topk_row: None,
+            draft_bootstrap: None,
         }
     }
 
@@ -1856,6 +2116,22 @@ mod tests {
         state.apply(success(1, 1, -1));
         assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
         assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+    }
+
+    #[test]
+    fn a_later_rank_can_supply_the_proposals_with_their_probabilities() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        let mut first = success(1, 0, 7);
+        first.spec_candidate_ids = Some(vec![7, 8]);
+        state.apply(first);
+        let mut last = success(1, 1, 7);
+        last.spec_candidate_ids = Some(vec![7, 9]);
+        last.draft_bootstrap = Some(bytes::Bytes::from_static(&[0; 41]));
+        state.apply(last.clone());
+        let landed = &state.landed[&1];
+        assert_eq!(landed.spec_candidate_ids, last.spec_candidate_ids);
+        assert_eq!(landed.draft_bootstrap, last.draft_bootstrap);
     }
 
     #[test]

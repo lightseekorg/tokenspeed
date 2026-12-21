@@ -1373,7 +1373,9 @@ def index_candidates(index_q, weights, index_cache, table, visible, candidates, 
         )
 
         requests = torch.arange(table.shape[0], device=table.device, dtype=torch.int64)
-        pages, positions, lengths = compact_index_pages(table, requests, visible, 64)
+        pages, positions, lengths = compact_index_pages(
+            table, requests, visible, 64, query_group_size=1
+        )
         scores = _hopper_paged_scores(
             (queries,),
             index_cache,

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 from collections import deque
@@ -405,3 +425,35 @@ def test_first_chunk_prepays_prompt_headroom_only_in_full_history_groups():
     assert scheduler.cache_group_available_pages("history") == 7
     assert scheduler.waiting_size() == 0
     assert scheduler.prefilling_size() == 1
+
+
+def test_l1_mapped_host_pool_config_binding():
+    host_group = CacheGroupConfig(
+        group_id="full_attention",
+        block_granularity=64,
+        total_pages=17,
+        attn_kind=AttnKind.Full,
+        l1_mapped_host_pool=True,
+    )
+    assert host_group.l1_mapped_host_pool is True
+    gpu_group = CacheGroupConfig(
+        group_id="dsa_index_k",
+        block_granularity=64,
+        total_pages=65,
+        attn_kind=AttnKind.Full,
+    )
+    assert gpu_group.l1_mapped_host_pool is False
+
+    cfg = _base_config(num_device_pages=65)
+    cfg.cache_groups = [host_group, gpu_group]
+    scheduler = Scheduler(cfg)
+    assert scheduler.cache_group_available_pages("full_attention") == 16
+    assert scheduler.cache_group_available_pages("dsa_index_k") == 64
+
+    bad_cfg = _base_config(num_device_pages=65)
+    bad_cfg.disable_l2_cache = False
+    bad_cfg.num_host_pages = 33
+    bad_cfg.host_group_packing = [1, 1]
+    bad_cfg.cache_groups = [host_group, gpu_group]
+    with pytest.raises(ValueError, match="l1_mapped_host_pool"):
+        Scheduler(bad_cfg)

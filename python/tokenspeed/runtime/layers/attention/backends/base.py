@@ -42,9 +42,9 @@ from __future__ import annotations
 
 from abc import ABC
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import torch
 
@@ -231,6 +231,11 @@ class CachePoolBinding:
     def child_backends(self) -> tuple[CachePoolBinding, ...]:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
+
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        """Route unavailable MTP history rows to the padding slot in every cache group."""
+        for backend in self.child_backends():
+            backend.mask_draft_write_locations(missing)
 
     def replay_retirement_enabled(self) -> bool:
         """Whether the host must order request-exit replay before cache reuse."""
@@ -503,6 +508,11 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.invalidate_cache_residency(request_slots, stream=stream)
 
+    def prepare_kv_release(self) -> None:
+        """Drop transient per-step KV offload references before sleep."""
+        for child in self.child_backends():
+            child.prepare_kv_release()
+
     def prefetch_sparse_kv(
         self,
         layer: PagedAttention,
@@ -517,6 +527,22 @@ class CachePoolBinding:
         Each consumer must still call prepare_sparse_kv_access to join its
         ready event and publish compute slots before projection/attention.
         """
+
+
+class GraphStateCommit(Protocol):
+    """A target state commit owned by one captured decode graph."""
+
+    def during_draft(
+        self, accepted_lengths: torch.Tensor
+    ) -> AbstractContextManager[None]:
+        """Record publication from final, unclamped counts. Join before exit.
+
+        The graph covers the whole bucket. Zero counts and padding must not
+        publish state. Nothing may read or reuse the records before the join.
+        """
+
+    def prepare_replay(self) -> None:
+        """Take ownership of refreshed metadata and reject stale graph bindings."""
 
 
 class AttentionBackend(CachePoolBinding, ABC):
@@ -569,10 +595,7 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
-    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
-    # a draft's rows independently of the batch. Left False, the flag is
-    # never read: the launch would look right while the draft's decode
-    # attention stays batch-dependent, so a drafter refuses the pairing.
+    # Bitwise DFLASH requires batch-invariant decode on every attention path.
     supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
@@ -1058,6 +1081,18 @@ class AttentionBackend(CachePoolBinding, ABC):
 
     def register_step_counter(self, step_counter: StepCounter) -> None:
         self.step_counter = step_counter
+
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Optionally take over the entire post-acceptance step for this graph.
+
+        Called for fixed-width chain verification with an independent drafter.
+        This runs after the warmup forwards and before capture. Finish any
+        lazy setup here so the first ``during_draft`` is safe to record.
+        A binding replaces both ``prepare_recurrent_state_acceptance`` and
+        ``commit_state_after_acceptance`` for the whole target. Return ``None``
+        if any child still needs either call, including for deferred state.
+        """
+        return None
 
     def commit_state_after_acceptance(
         self,

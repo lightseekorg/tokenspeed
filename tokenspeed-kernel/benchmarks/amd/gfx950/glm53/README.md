@@ -52,7 +52,7 @@ Each case names how the generator fills the rows' top-2048 (`selection`):
 
 ## Coverage
 
-GLM-5.3-Flash (`glm53_flash`) already times the kernels both models run at the
+GLM-5.3-Flash (`glm53_flash`) times the kernels both models run at the
 same specialization: the FP8 block-scaled attention projections
 (`gluon_mm_fp8_blockscale_gfx950`, through both its decode and general
 launchers) and the router's biased sigmoid top-k
@@ -68,13 +68,19 @@ This directory adds what GLM-5.3-Flash does not run:
   are FP8.
 - Shared expert: its MXFP4 gate/up and down projections
   (`gluon_mxfp4_linear_gfx950`).
+- FP8 block-scaled attention projections at GLM-5.3's widths: fused q_a/kv_a
+  (2688 x 6144), o_proj (6144 x 4096 at TP4, 6144 x 2048 at TP8), q_b and the
+  indexer wq_b (4096 x 2048 at TP4) and q_b at TP8 (2048 x 2048). Their
+  launches are tuned per shape (the moderate-M kernel's table, and K-split
+  256x256 tiles and whole-wave row bands of the general kernel), which
+  GLM-5.3-Flash's widths never select.
 - DSA: the sparse decode and prefill cores over the FP8 cache with the 64-dim
   RoPE tail, which compiles other kernels than GLM-5.3-Flash's RoPE-free
   latent; and the indexer's decode top-k over `fp8_scaled` Index-K pages with
   BF16 queries (`gluon_dsa_decode_topk_standard_gfx950`), where GLM-5.3-Flash
   scores KPool-pooled keys.
 
-Not covered yet: the indexer's prefill top-k and Index-K write, the MLA RoPE
+The suite doesn't cover the indexer's prefill top-k and Index-K write, the MLA RoPE
 and KV write, the three dense MLP layers (the same MXFP4 linear at a larger
 width), and the residual all-reduce and RMSNorm, which TP serving fuses into a
 multi-rank collective that this single-GPU suite does not time.
