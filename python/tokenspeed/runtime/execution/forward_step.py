@@ -1272,16 +1272,28 @@ class ForwardStepRunner:
         batch_sizes: tuple[int, ...],
         *,
         graph_phase: bool,
+        rows_per_request: int | None = None,
     ) -> None:
-        """Run dummy decode with the requested graph/eager phase."""
+        """Run dummy decode with the requested graph/eager phase. A
+        speculative verify forwards ``rows_per_request`` rows of each
+        request's window (None: all of them), laid out as a decode graph of
+        that many rows is captured."""
         if self._forward_func is None:
             return
 
         global _is_cuda_graph_phase
         old_cuda_graph_phase = _is_cuda_graph_phase
         _is_cuda_graph_phase = graph_phase
+        narrows = self.drafter is not None and rows_per_request is not None
         try:
             for bs in batch_sizes:
+                query_tokens = None
+                if narrows:
+                    query_tokens = bs * rows_per_request
+                    self.drafter.prepare_decode_graph_token_capture_layout(
+                        bs=bs, query_tokens=query_tokens
+                    )
+                    self.drafter.set_decode_graph_query_extent(query_tokens)
                 self._prepare_request_token_history_graph_inputs(
                     active_bs=0, padded_bs=bs
                 )
@@ -1352,7 +1364,9 @@ class ForwardStepRunner:
                     variant=CUDA_GRAPH_VARIANT_DEFAULT,
                 )
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
-                self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
+                self._init_capture_metadata(
+                    bs, variant=CUDA_GRAPH_VARIANT_DEFAULT, query_tokens=query_tokens
+                )
                 self._capture_forward(bs, ctx, sampling_info)
                 self.device_module.synchronize()
                 self._capture_barrier()
@@ -1363,6 +1377,17 @@ class ForwardStepRunner:
                     self.sampling_backend.reset_capture_state()
         finally:
             _is_cuda_graph_phase = old_cuda_graph_phase
+            if narrows:
+                self.drafter.set_decode_graph_query_extent(None)
+
+    def replays_graph(self, bs: int) -> bool:
+        """Whether a decode of ``bs`` requests replays a captured graph (on
+        one DP rank; ``_can_use_graph``): else it runs eagerly."""
+        if self.disable:
+            return False
+        if self.disable_padding:
+            return bs in self.capture_bs
+        return bs <= self.max_capture_bs
 
     def placeholder_block_tables(self, bs: int) -> dict[str, torch.Tensor]:
         """Per-group placeholder tables for capture / idle / warmup forwards.

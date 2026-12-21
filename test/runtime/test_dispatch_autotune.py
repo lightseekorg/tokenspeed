@@ -37,6 +37,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Literal
 
 import pytest
@@ -293,14 +294,23 @@ class _PrefillGraphDouble:
 
 class _ForwardStepDouble:
     def __init__(
-        self, *, warmup_decode_path=None, max_decode_bs=None, max_tokens_per_req=None
+        self,
+        *,
+        warmup_decode_path=None,
+        max_decode_bs=None,
+        max_tokens_per_req=None,
+        max_capture_bs=None,
     ):
         self.warmup_decode_path = warmup_decode_path
         self.max_decode_bs = max_decode_bs
         self.max_tokens_per_req = max_tokens_per_req
+        self.max_capture_bs = max_capture_bs
 
     def capture_query_sizes(self):
         return ()
+
+    def replays_graph(self, bs):
+        return self.max_capture_bs is not None and bs <= self.max_capture_bs
 
 
 class _AutotuneExecutor:
@@ -338,6 +348,7 @@ class _AutotuneExecutor:
     # autotune() and warm_kernels() both run the real traversal.
     _warm_kernels = ModelExecutor._warm_kernels
     _warm_extend = ModelExecutor._warm_extend
+    _warm_eager_root_verify = ModelExecutor._warm_eager_root_verify
 
     def _model_input_kwargs(self, num_tokens, bs, rows):
         return self._model_input_kwargs_hook(num_tokens, bs, rows)
@@ -355,12 +366,30 @@ class _DrafterDouble:
     """Records the startup's extend warmup (``BaseDrafter.warmup_extend``); a
     real drafter needs a draft model and its runner."""
 
+    # No one-row verify (EAGLE-Harness W=0 rounds).
+    root_verify_decodes = False
+
     def __init__(self, events):
         self._events = events
 
     def warmup_extend(self, num_tokens):
         assert tuning_module.is_warming_up()
         self._events.append(("draft_extend", num_tokens))
+
+
+class _RootVerifyDrafterDouble(_DrafterDouble):
+    """A drafter whose batches from ``w0_from`` requests may verify each
+    request's root alone, one row each (EAGLE-Harness W=0 rounds), of a
+    4-token window."""
+
+    root_verify_decodes = True
+
+    def __init__(self, events, *, w0_from):
+        super().__init__(events)
+        self.w0_from = w0_from
+
+    def decode_graph_query_capacities(self, bs):
+        return ((bs,) if bs >= self.w0_from else ()) + (bs * 4,)
 
 
 class _ProcessGroupManagerDouble:
@@ -593,6 +622,124 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         ("runtime_kernels",),
     ]
     assert not tuning_module.is_warming_up()
+
+
+@pytest.mark.parametrize(
+    ("w0_from", "max_capture_bs", "warmed_bs"),
+    [(3, 4, 5), (6, 4, 6), (3, 8, None), (9, 4, None)],
+)
+def test_startup_warms_the_one_row_verify_of_a_batch_no_graph_replays(
+    w0_from, max_capture_bs, warmed_bs
+):
+    """A W=0 round's one-row verify of a batch above the decode graphs runs
+    eagerly through kernels the full-window decode warmup never reaches
+    (linear attention's single-token decode step): startup warms it once at
+    the smallest such batch, eagerly. A batch a graph replays warms it in the
+    graph's capture; a batch past the server's reads no W=0 row."""
+    events = []
+
+    def decode(*, batch_sizes, graph_phase, rows_per_request=None):
+        assert graph_phase is False
+        assert tuning_module.is_warming_up()
+        events.append(("decode", batch_sizes, rows_per_request))
+
+    executor = _AutotuneExecutor(
+        config=_AutotuneConfig(chunked_prefill_size=16, attention_tp_size=1),
+        forward=lambda **kwargs: events.append(("target", kwargs["input_ids"].numel())),
+        input_buffers=_InputBuffersDouble(
+            input_ids_buf=torch.ones(32),
+            positions_buf=torch.arange(32),
+            max_bs=8,
+            max_num_tokens=32,
+            on_fill_dummy=lambda **_: events.append("scrub"),
+        ),
+        prefill_graph=_PrefillGraphDouble(
+            make_dummy_batch=lambda n, bs: _DummyBatch(bs=bs, query_shard=None)
+        ),
+        forward_step=_ForwardStepDouble(
+            warmup_decode_path=decode, max_decode_bs=8, max_capture_bs=max_capture_bs
+        ),
+        drafter=_RootVerifyDrafterDouble(events, w0_from=w0_from),
+        model_input_kwargs=lambda n, bs, rows: {},
+        events=events,
+    )
+
+    ModelExecutor.warm_kernels(executor)
+
+    decodes = [event for event in events if event[0] == "decode"]
+    assert decodes == [
+        ("decode", (1,), None),
+        *([] if warmed_bs is None else [("decode", (warmed_bs,), 1)]),
+    ]
+    assert events[-1] == ("runtime_kernels",)
+
+
+class _NarrowingDrafterDouble:
+    """The drafter hooks a decode graph's capture lays its rows out with."""
+
+    def __init__(self):
+        self.extent = None
+        self.layouts = []
+
+    def prepare_decode_graph_token_capture_layout(self, *, bs, query_tokens):
+        self.layouts.append((bs, query_tokens))
+
+    def set_decode_graph_query_extent(self, num_tokens):
+        self.extent = num_tokens
+
+
+@pytest.mark.parametrize("rows_per_request", [None, 1])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_decode_warmup_forwards_the_rows_a_graph_of_its_width_captures(
+    rows_per_request, fails
+):
+    """A narrowed decode warmup lays its rows out as a decode graph of that
+    width is captured (the drafter's extent, the metadata's query rows) and
+    clears the drafter's extent after, failed or not; the full-window one
+    leaves the drafter's extent alone."""
+    from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+
+    seen = []
+    drafter = _NarrowingDrafterDouble()
+
+    def forward(*, bs, ctx, sampling_info):
+        seen.append(("forward", bs, ctx.input_num_tokens, drafter.extent))
+        if fails:
+            raise RuntimeError("warmup failed")
+
+    runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner._forward_func = forward
+    runner.drafter = drafter
+    runner.max_tokens_per_req = 4
+    runner.attn_backend = runner.token_to_kv_pool = None
+    runner.dp_size = 1
+    runner.input_buffers = SimpleNamespace(
+        req_pool_indices_buf=torch.zeros(8, dtype=torch.int64),
+        seq_lens_buf=torch.zeros(8, dtype=torch.int32),
+    )
+    runner.runtime_states = None
+    runner.vocab_size = 16
+    runner.device = "cpu"
+    runner.eager_grammar_buffers = runner.capturable_grammar = None
+    runner.grammar_backend = None
+    runner.sampling_backend = None
+    runner.device_module = SimpleNamespace(synchronize=lambda: None)
+    runner._prepare_request_token_history_graph_inputs = lambda **_: None
+    runner._capture_barrier = lambda: None
+    runner._prepare_sampling_capture = lambda **_: None
+    runner._init_capture_metadata = lambda bs, *, variant, query_tokens=None: (
+        seen.append(("metadata", bs, query_tokens))
+    )
+
+    with pytest.raises(RuntimeError) if fails else nullcontext():
+        runner.warmup_decode_path(
+            batch_sizes=(5,), graph_phase=False, rows_per_request=rows_per_request
+        )
+
+    query_tokens = None if rows_per_request is None else 5 * rows_per_request
+    assert seen == [("metadata", 5, query_tokens), ("forward", 5, 20, query_tokens)]
+    assert drafter.layouts == ([] if query_tokens is None else [(5, query_tokens)])
+    assert drafter.extent is None
 
 
 def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
