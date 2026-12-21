@@ -43,6 +43,17 @@ pub(crate) enum CacheWait {
     Execute = 1,
     DataParallel = 2,
     Complete = 3,
+    // A page copy is still unconfirmed. Never acquire pins or touch DMA here.
+    LookupOnly = 4,
+}
+impl CacheWait {
+    pub(crate) fn completion(copies_pending: bool) -> Self {
+        if copies_pending {
+            Self::LookupOnly
+        } else {
+            Self::Complete
+        }
+    }
 }
 
 type Point = [i64; 3];
@@ -109,7 +120,15 @@ impl Progress {
                             if stopped.load(Ordering::Acquire) {
                                 break;
                             }
-                            if point_worker.lock().is_none() || !control.lock().has_work() {
+                            let pending = *point_worker.lock();
+                            if pending.is_none_or(|p| {
+                                let c = control.lock();
+                                if p[1] == CacheWait::LookupOnly as i64 {
+                                    !c.has_query()
+                                } else {
+                                    !c.has_work()
+                                }
+                            }) {
                                 thread::park();
                                 continue;
                             }
@@ -134,7 +153,12 @@ impl Progress {
                             continue;
                         };
                         let mut c = control.lock();
-                        let report = c.report();
+                        let only_queries = row[1] == CacheWait::LookupOnly as i64;
+                        let report = if only_queries {
+                            c.query_report()
+                        } else {
+                            c.report()
+                        };
                         let reports = if let Some((m, g)) = mesh.as_mut() {
                             m.all_gather(g, &report)?
                         } else {
@@ -145,15 +169,21 @@ impl Progress {
                             now_us: now,
                             ..PeerRound::default()
                         };
-                        let reads = reads.as_ref().map(|r| r.lock());
-                        c.advance(
-                            reports,
-                            cache.as_deref_mut().unwrap(),
-                            reads.as_deref(),
-                            &mut round,
-                        )?;
+                        let scheduler = cache.as_deref_mut().unwrap();
+                        if only_queries {
+                            c.advance_queries(reports, scheduler, &mut round)?;
+                        } else {
+                            let reads = reads.as_ref().map(|r| r.lock());
+                            c.advance(reports, scheduler, reads.as_deref(), &mut round)?;
+                        }
                         if round.has_feedback() && tx.send(Ok(round)).is_err() {
                             break;
+                        }
+                        // A vote produced by this pass is input to the
+                        // next one. Skip the polling delay once, but reacquire the
+                        // scheduler and agree on the window as usual.
+                        if leader && c.has_pending_votes() {
+                            thread::current().unpark();
                         }
                     }
                     Ok(())

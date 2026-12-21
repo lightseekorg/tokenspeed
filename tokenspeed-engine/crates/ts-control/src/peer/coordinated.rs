@@ -275,9 +275,12 @@ impl Control {
     pub fn has_work(&self) -> bool {
         self.len() != 0
             || !self.pending_releases.holders.is_empty()
-            || !self.votes.is_empty()
+            || self.has_pending_votes()
             || !self.proposals.is_empty()
             || self.ch.as_ref().is_some_and(|c| !c.inbox.lock().is_empty())
+    }
+    pub fn has_pending_votes(&self) -> bool {
+        !self.votes.is_empty()
     }
     pub fn len(&self) -> usize {
         self.attempts.len() + self.offers.active_count()
@@ -423,12 +426,51 @@ impl Control {
             self.attempts.insert(id, a);
         }
     }
+    // Soft offers only consult metadata. A subsequent PIN must still recheck
+    // the complete manifest after device copies have retired.
+    fn query(m: &Message) -> bool {
+        matches!(m, Message::Lookup(..) | Message::LayoutReply(..))
+    }
+
+    pub fn has_query(&self) -> bool {
+        self.ch
+            .as_ref()
+            .is_some_and(|ch| ch.inbox.lock().front().is_some_and(|(_, m)| Self::query(m)))
+    }
+
+    pub fn query_report(&mut self) -> Vec<u8> {
+        // Stop at the first non-query. Never overtake an earlier lease operation.
+        let messages = self
+            .ch
+            .as_ref()
+            .map(|ch| {
+                let mut q = ch.inbox.lock();
+                let n = q.iter().take_while(|(_, m)| Self::query(m)).count();
+                q.drain(..n).collect()
+            })
+            .unwrap_or_default();
+        // Both reports carry pending deadlines. A layout reply can send
+        // a lookup here, so members still need the leader's clock rebase.
+        self.encode_report(messages, Vec::new(), Vec::new())
+    }
+
     pub fn report(&mut self) -> Vec<u8> {
         let inbox = self
             .ch
             .as_ref()
             .map(|c| std::mem::take(&mut *c.inbox.lock()))
             .unwrap_or_default();
+        let votes = std::mem::take(&mut self.votes);
+        let proposals = std::mem::take(&mut self.proposals);
+        self.encode_report(inbox, votes, proposals)
+    }
+
+    fn encode_report(
+        &mut self,
+        inbox: VecDeque<(Instant, Message)>,
+        votes: Vec<Vote>,
+        proposals: Vec<(i64, Message, Message)>,
+    ) -> Vec<u8> {
         let messages = inbox
             .into_iter()
             .map(|(at, m)| {
@@ -442,9 +484,9 @@ impl Control {
             quarantine_us: self.quarantine_us,
             can_serve_disk: self.pusher.can_serve_disk(),
             messages,
-            votes: std::mem::take(&mut self.votes),
+            votes,
             deadlines: std::mem::take(&mut self.deadlines),
-            proposals: std::mem::take(&mut self.proposals),
+            proposals,
         }
         .encode()
     }
@@ -460,7 +502,10 @@ impl Control {
         }
         if let Some(meter) = self.logical_meter.as_ref().or(self.meter.as_ref()) {
             for (_, reason) in &round.decisions[before..] {
-                meter.decision(reason);
+                // A dispatch closes a stage, not a second lookup decision.
+                if *reason != "landing" {
+                    meter.decision(reason);
+                }
             }
         }
     }
@@ -648,16 +693,29 @@ impl Control {
             _ => (),
         }
     }
-    pub fn advance(
+    pub fn advance_queries(
         &mut self,
         mut reports: Vec<Report>,
         s: &mut Scheduler,
-        reads: Option<&Reads>,
         round: &mut PeerRound,
     ) -> Result<(), PeerError> {
-        if reports.len() != self.layout.members.len() {
+        if reports.len() != self.layout.members.len()
+            || reports.iter().any(|r| {
+                !r.votes.is_empty()
+                    || !r.proposals.is_empty()
+                    || r.messages.iter().any(|(_, m)| !Self::query(m))
+            })
+        {
             return Err(PeerError::Report);
         }
+        self.update_disk_availability(&reports);
+        self.receive_messages(&mut reports[0], s, round);
+        Ok(())
+    }
+
+    // Even a read-only lookup must omit a Disk tail that a follower can
+    // no longer serve. Otherwise the next pin loses the entire prefix.
+    fn update_disk_availability(&mut self, reports: &[Report]) {
         let all_can_serve_disk = reports.iter().all(|r| r.can_serve_disk);
         if self.layout.can_push_disk()
             && self.replica_can_serve_disk
@@ -678,6 +736,30 @@ impl Control {
                 );
             }
         }
+    }
+
+    fn receive_messages(&mut self, first: &mut Report, s: &mut Scheduler, round: &mut PeerRound) {
+        for (lease, deadline) in first.deadlines.drain(..) {
+            if let Some(a) = self.attempts.get_mut(&lease) {
+                a.set_lookup_deadline(deadline);
+            }
+        }
+        for (received, m) in first.messages.drain(..) {
+            self.receive(received, m, s, round);
+        }
+    }
+
+    pub fn advance(
+        &mut self,
+        mut reports: Vec<Report>,
+        s: &mut Scheduler,
+        reads: Option<&Reads>,
+        round: &mut PeerRound,
+    ) -> Result<(), PeerError> {
+        if reports.len() != self.layout.members.len() {
+            return Err(PeerError::Report);
+        }
+        self.update_disk_availability(&reports);
         let first = &mut reports[0];
         let retirement_bound_ms = first.retirement_bound_ms;
         let quarantine_us = first.quarantine_us.max(0);
@@ -696,14 +778,7 @@ impl Control {
                 issued_at,
             );
         }
-        for (lease, deadline) in first.deadlines.drain(..) {
-            if let Some(a) = self.attempts.get_mut(&lease) {
-                a.set_lookup_deadline(deadline);
-            }
-        }
-        for (received, m) in first.messages.drain(..) {
-            self.receive(received, m, s, round);
-        }
+        self.receive_messages(first, s, round);
         for (i, r) in reports.iter().enumerate() {
             for v in &r.votes {
                 let reply = match v.stage {

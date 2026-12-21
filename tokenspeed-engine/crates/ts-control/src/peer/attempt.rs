@@ -481,6 +481,9 @@ impl Attempt {
             .reserve_peer_host(&self.lookup.lease, end, &mut retry)
             .map_err(|e| super::PeerError::Worker(e.to_string()))?;
         if let Some(fetch) = fetches.into_iter().next() {
+            // Async Host reservations bypass the execution plan and its
+            // dispatch callback. Report the same transition to the owner.
+            round.decisions.push((fetch.request_id.clone(), "landing"));
             return Ok(self.reserve(fetch, local, 0, now));
         }
         if !retry || now >= self.deadline {

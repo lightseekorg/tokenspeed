@@ -1679,13 +1679,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         timeout: Duration,
         read_ahead: ReadAhead<'_>,
     ) -> Result<ForwardWaitAction, LoopError> {
-        let window = self
-            .peer
-            .as_ref()
-            .filter(|_| self.copies_confirmed_at.is_none())
-            .and_then(|peer| {
-                peer.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
-            });
+        let window = self.peer.as_ref().and_then(|peer| {
+            peer.cache_window(
+                crate::peer::CacheWait::completion(self.copies_confirmed_at.is_some()),
+                self.forwards_completed,
+            )
+        });
         if !self.owns_frontend() {
             let ranks = &mut self.ranks;
             let payload = ArcMutexGuard::unlocked(&mut self.scheduler, || {
@@ -4645,11 +4644,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if let Some(metrics) = &self.metrics {
             for (rid, result) in round.decisions {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
+                    if result == "landing" {
+                        usage.begin_landing(Instant::now(), &metrics.peer);
+                        continue;
+                    }
                     usage.disposition = result;
                     if result == "admission" {
                         usage.admission_at = Some(Instant::now());
-                    } else if result == "landing" {
-                        usage.admission_at = None;
                     } else if let Some(start) = usage.lookup_at.take() {
                         metrics.peer.stage(
                             "lookup_to_ready",
@@ -4713,14 +4714,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
                 for fetch in &fetches {
                     if let Some(usage) = self.outputs.peer_usage(&fetch.request_id) {
-                        if let Some(start) = usage.admission_at.take() {
-                            metrics.peer.stage(
-                                "admission",
-                                "ok",
-                                now.duration_since(start).as_secs_f64(),
-                            );
-                        }
-                        usage.disposition = "landing";
+                        usage.begin_landing(now, &metrics.peer);
                     }
                 }
             }
@@ -5119,20 +5113,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Yield briefly while waiting for the head in-flight prefill forward to
     /// finish, releasing `self.scheduler` and opening a peer progress window
-    /// when no unconfirmed device copies are pending.
+    /// for queries only if device copies are pending.
     ///
     /// Only reached on `Role::Prefill` under `async_complete()` (where a 500 us
     /// backoff avoids spinning the control loop and replica mesh while keeping
     /// overhead negligible relative to prefill step times, without imposing
     /// 500 us scheduling latency on decode steps).
     fn wait_for_head_forward(&mut self) {
-        let _window = self
-            .peer
-            .as_ref()
-            .filter(|_| self.copies_confirmed_at.is_none())
-            .and_then(|p| {
-                p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
-            });
+        let _window = self.peer.as_ref().and_then(|p| {
+            p.cache_window(
+                crate::peer::CacheWait::completion(self.copies_confirmed_at.is_some()),
+                self.forwards_completed,
+            )
+        });
         ArcMutexGuard::unlocked(&mut self.scheduler, || {
             std::thread::sleep(Duration::from_micros(500));
         });
@@ -5157,13 +5150,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
             let result = {
-                let _window = self
-                    .peer
-                    .as_ref()
-                    .filter(|_| self.copies_confirmed_at.is_none())
-                    .and_then(|p| {
-                        p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
-                    });
+                let _window = self.peer.as_ref().and_then(|p| {
+                    p.cache_window(
+                        crate::peer::CacheWait::completion(self.copies_confirmed_at.is_some()),
+                        self.forwards_completed,
+                    )
+                });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
             if let Some(estimator) = &mut self.prefill_estimator {

@@ -153,6 +153,7 @@ fn layout_for(base: u64, disk: bool, width: usize) -> Arc<Replica> {
 #[derive(Debug, Clone, Copy)]
 enum Delivery {
     DuringForward,
+    CopyPending,
     DelayedAgreement,
     Late,
 }
@@ -231,8 +232,12 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             5_000_000,
             Duration::from_secs(1),
         );
-        c.known
-            .insert(source.name.clone(), (source.clone(), layout.clone()));
+        if matches!(delivery, Delivery::CopyPending) {
+            c.require_retirement = true;
+        } else {
+            c.known
+                .insert(source.name.clone(), (source.clone(), layout.clone()));
+        }
         let control = Arc::new(Mutex::new(c));
         workers.push(
             Progress::start(
@@ -288,7 +293,11 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         .map(|(rank, w)| {
             w.open(
                 1,
-                super::super::CacheWait::Execute,
+                if matches!(delivery, Delivery::CopyPending) {
+                    super::super::CacheWait::completion(true)
+                } else {
+                    super::super::CacheWait::Execute
+                },
                 if rank == 7 && matches!(delivery, Delivery::DelayedAgreement) {
                     1
                 } else {
@@ -298,6 +307,24 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         })
         .collect::<Vec<_>>();
     start();
+    if matches!(delivery, Delivery::CopyPending) {
+        let frames = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let Some(Message::LayoutReq(id, _)) = Message::decode(&frames[1], false) else {
+            panic!("expected discovery");
+        };
+        holder
+            .versioned(
+                &name,
+                &Message::LayoutReply(
+                    id,
+                    source.clone(),
+                    layout.semantic,
+                    layout.digest,
+                    layout.descriptor.clone(),
+                ),
+            )
+            .unwrap();
+    }
     let frames = rx.recv_timeout(Duration::from_secs(3)).unwrap();
     let Some(Message::Lookup(k, _, _, _, prompt)) = Message::decode(&frames[1], false) else {
         panic!("expected lookup")
@@ -356,7 +383,10 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         w.drain(&mut round).unwrap();
         assert_eq!(
             round.events.len(),
-            usize::from(!matches!(delivery, Delivery::DelayedAgreement)),
+            usize::from(!matches!(
+                delivery,
+                Delivery::DelayedAgreement | Delivery::CopyPending
+            )),
             "background rank {rank}, {delivery:?}"
         );
         c.lock()
@@ -380,6 +410,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
 fn eight_schedulers_keep_timely_sharded_answers_across_a_long_forward() {
     for delivery in [
         Delivery::DuringForward,
+        Delivery::CopyPending,
         Delivery::DelayedAgreement,
         Delivery::Late,
     ] {
@@ -937,6 +968,113 @@ fn tiered_offer(
 }
 
 #[test]
+fn pending_copies_allow_queries_only_up_to_the_first_pin() {
+    let layout = layout();
+    let (attempt, key, offer, _, reply) = tiered_offer(&layout, [PeerTier::Device; 2], 0);
+    let query = Attempt::new(attempt.lookup)
+        .query(&key.reader, &layout, &key.holder, layout.clone())
+        .unwrap();
+    let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let origin = Instant::now();
+    let (mut c, _) = Control::new(
+        origin,
+        layout.clone(),
+        0,
+        key.holder.clone(),
+        Some(listener.versioned_channel()),
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    c.deadlines.push((key.lease, 123));
+    let pin = Message::Pin(key, offer);
+    c.proposals.push((0, query.clone(), reply));
+    c.ch.as_ref().unwrap().inbox.lock().extend([
+        (origin, query.clone()),
+        (origin, pin),
+        (origin, query),
+    ]);
+    assert!(c.has_query());
+    let report = Report::decode(&c.query_report()).unwrap();
+    assert!(matches!(
+        report.messages.as_slice(),
+        [(_, Message::Lookup(..))]
+    ));
+    assert!(report.proposals.is_empty());
+    assert_eq!(report.deadlines, vec![(2, 123)]);
+    assert!(!c.has_query());
+    assert!(Report::decode(&c.query_report())
+        .unwrap()
+        .messages
+        .is_empty());
+    let blocked = c.report();
+    let ordinary = Report::decode(&blocked).unwrap();
+    assert!(ordinary.deadlines.is_empty());
+    assert_eq!(ordinary.proposals.len(), 1);
+    assert!(matches!(
+        ordinary.messages.as_slice(),
+        [(_, Message::Pin(..)), (_, Message::Lookup(..))]
+    ));
+
+    let cache = scheduler(&c.gen.name, Duration::from_secs(1));
+    let mut round = PeerRound::default();
+    let invalid = Control::unpack(&vec![blocked; layout.members.len()]).unwrap();
+    assert!(matches!(
+        c.advance_queries(invalid, &mut cache.lock(), &mut round),
+        Err(PeerError::Report)
+    ));
+    assert!(round.events.is_empty());
+    assert!(c.votes.is_empty());
+}
+
+#[test]
+fn query_window_updates_disk_availability_before_the_next_full_round() {
+    let layout = layout_at(4096, true);
+    let (_, key, ..) = tiered_offer(&layout, [PeerTier::Device, PeerTier::Disk], 0);
+    let (mut control, _) = Control::new(
+        Instant::now(),
+        layout.clone(),
+        0,
+        key.holder.clone(),
+        None,
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    let cache = scheduler(&key.holder.name, Duration::from_secs(1));
+    let mut round = PeerRound::default();
+    let reports = vec![control.query_report(); layout.members.len()];
+    assert!(control.replica_can_serve_disk);
+
+    // A follower can lose Disk serving while device copies remain pending.
+    let mut disabled = Control::unpack(&reports).unwrap();
+    disabled[1].can_serve_disk = false;
+    control
+        .advance_queries(disabled, &mut cache.lock(), &mut round)
+        .unwrap();
+    assert!(!control.replica_can_serve_disk);
+
+    // A partial report must not re-enable Disk offers.
+    let incomplete = Control::unpack(&reports[1..]).unwrap();
+    assert!(matches!(
+        control.advance_queries(incomplete, &mut cache.lock(), &mut round),
+        Err(PeerError::Report)
+    ));
+    assert!(!control.replica_can_serve_disk);
+
+    let restored = Control::unpack(&reports).unwrap();
+    control
+        .advance_queries(restored, &mut cache.lock(), &mut round)
+        .unwrap();
+    assert!(control.replica_can_serve_disk);
+    assert!(round.events.is_empty());
+}
+
+#[test]
 fn layout_replies_are_scoped_to_one_live_discovery_and_its_deadline() {
     let layout = layout();
     let (query, key, _, _, _) = tiered_offer(&layout, [PeerTier::Device; 2], 0);
@@ -998,6 +1136,44 @@ fn layout_replies_are_scoped_to_one_live_discovery_and_its_deadline() {
         &mut round,
     );
     assert_eq!(control.known[&holder.name].0, current);
+}
+
+#[test]
+fn only_uncollected_votes_need_an_immediate_pass() {
+    let layout = layout();
+    let (attempt, key, offer, _, reply) = tiered_offer(&layout, [PeerTier::Device; 2], 0);
+    let query = Attempt::new(attempt.lookup)
+        .query(&key.reader, &layout, &key.holder, layout.clone())
+        .unwrap();
+    let (mut c, _) = Control::new(
+        Instant::now(),
+        layout,
+        0,
+        key.holder.clone(),
+        None,
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    assert!(!c.has_pending_votes());
+    c.proposals.push((0, query, reply));
+    assert!(c.has_work());
+    assert!(!c.has_pending_votes());
+    assert_eq!(Report::decode(&c.report()).unwrap().proposals.len(), 1);
+    assert!(!c.has_pending_votes());
+    c.votes.push(Vote {
+        key,
+        offer: offer.id,
+        stage: PINNED,
+        value: 1,
+    });
+    assert!(c.has_work());
+    assert!(c.has_pending_votes());
+    assert_eq!(Report::decode(&c.report()).unwrap().votes.len(), 1);
+    assert!(!c.has_pending_votes());
+    assert!(!c.has_work());
 }
 
 #[test]
