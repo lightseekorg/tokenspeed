@@ -3038,6 +3038,13 @@ class DeepseekV41Attention(nn.Module):
             if canonical_attention
             else self._q_scale_layout(rows.keep_rows, fused_decode)
         )
+        can_overlap_index = (
+            self.is_index_source
+            and hidden_states.is_cuda
+            and hidden_states.numel() > 0
+            and self.stream_fork.aux_stream is not None
+            and self.stream_fork.aux_stream.device == hidden_states.device
+        )
         need_normalized = (
             (rows.keep_rows is not None)
             or (partition is not None and scale_layout != "canonical")
@@ -3069,16 +3076,16 @@ class DeepseekV41Attention(nn.Module):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
             q_norm_result = None
-            # Only architectures whose decode attention rotates queries in the
-            # attention kernel itself (Blackwell fused decode and CDNA4/gfx950)
-            # fold SWA scatter into q-norm; CDNA5 keeps query RoPE inside the
-            # stream_fork overlapped with the aux-stream indexer.
+            # CDNA5 keeps query RoPE inside the stream fork.
             rotates_decode_query = fused_decode or (
                 not canonical_attention and current_platform().is_cdna4
             )
             if (
                 mode.is_decode()
                 and rotates_decode_query
+                # With the indexer on the auxiliary stream, keep the SWA
+                # write after the Q projection so the two can overlap.
+                and not (fused_decode and can_overlap_index)
                 and rows.keep_rows is None
                 and query_gather is None
             ):
@@ -3099,9 +3106,8 @@ class DeepseekV41Attention(nn.Module):
                     swa_norm_eps=self.kv_norm.variance_epsilon,
                 )
             swa_written_with_q_norm = q_norm_result is not None
-            # Blackwell fused decode rotates queries inside FlashMLA; setting
-            # decode_query_rope would pass query_rope_cache into forward_v41
-            # and double-rotate the query.
+            # FlashMLA already rotates Q in fused decode. Only the other
+            # path needs a separate query RoPE table in forward_v41.
             decode_query_rope = swa_written_with_q_norm and not fused_decode
             if swa_written_with_q_norm:
                 qr, q_input, q_scale = q_norm_result
@@ -3144,14 +3150,7 @@ class DeepseekV41Attention(nn.Module):
             and rows.keep_rows is None
             and partition is None
         )
-        overlap = (
-            (mode.is_decode() or prefill_overlap)
-            and self.is_index_source
-            and hidden_states.is_cuda
-            and hidden_states.numel() > 0
-            and self.stream_fork.aux_stream is not None
-            and self.stream_fork.aux_stream.device == hidden_states.device
-        )
+        overlap = (mode.is_decode() or prefill_overlap) and can_overlap_index
         consumer = torch.cuda.current_stream() if overlap else None
         if overlap:
             for tensor in (hidden_states, qr, positions, requests):

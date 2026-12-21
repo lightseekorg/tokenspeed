@@ -291,6 +291,74 @@ def _require_fused_cuda():
         pytest.skip("requires the native V4.1 fused-decode kernel")
 
 
+@torch.inference_mode()
+def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
+    """Fusing the write and overlapping it must apply query RoPE exactly once."""
+    from torch.profiler import ProfilerActivity, profile
+
+    _require_fused_cuda()
+    if not current_platform().is_blackwell:
+        pytest.skip("requires Blackwell fused decode")
+
+    torch.manual_seed(4977)
+    config = _supported_config(q_rank=1280)
+    config.hidden_size = 512
+    config.index_head_dim = 128
+    config.index_n_heads = 32
+    config.index_topk = 512
+    with torch.device("cuda"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.2.attn",
+            aux_stream=None,
+        )
+    _initialize(attn)
+    _load_decode_projections(attn, seed=4978)
+    attn.prepare_fused_decode()
+    backend, tables = _real_backend(index_topk=config.index_topk)
+    hidden = torch.randn(1, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+    mode = ForwardMode.DECODE
+    ctx = _ctx(backend, 1, mode)
+    assert attn._uses_fused_attention(ctx)
+
+    def decode():
+        backend.cache_pool.arena.buffer.zero_()
+        # A nonzero position makes an extra query rotation observable.
+        backend.refresh_decode_metadata(
+            1,
+            1,
+            torch.tensor([0], device="cuda"),
+            torch.tensor([70], device="cuda"),
+            forward_mode=mode,
+            block_tables=tables,
+            for_graph_replay=False,
+        )
+        positions = backend.query_metadata(mode).positions
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            output = attn(positions, hidden, ctx, reduce_output=True)
+            torch.cuda.synchronize()
+        fused_write = any(
+            "_rmsnorm_fp8_group32_swa_insert" in event.name
+            for event in prof.events()
+            if event.device_type == torch.autograd.DeviceType.CUDA
+        )
+        return output, backend.cache_pool.swa(2).clone(), fused_write
+
+    expected, cache, fused = decode()
+    assert fused
+    attn.stream_fork = v41_model.StreamFork(torch.cuda.Stream())
+    actual, written, fused = decode()
+    assert not fused
+    assert torch.isfinite(expected).all() and expected.count_nonzero() > 0
+    assert cache.count_nonzero() > 0
+    _assert_bitwise(actual, expected)
+    _assert_bitwise(written, cache)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
 def test_kvp_keeps_canonical_weights_without_unused_fused_copies(pdl_for_fp8_gemm):
