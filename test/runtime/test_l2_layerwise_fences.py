@@ -299,6 +299,7 @@ def host_cache(request, io_backend):
         ),
         slot_state_exporters=None,
         io_backend=io_backend,
+        huffman_config=None,
         attn_tp_rank=0,
         kvp_rank=0,
         nprocs_per_node=1,

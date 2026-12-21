@@ -50,7 +50,7 @@ from tokenspeed_kernel.ops.gemm._triton.kimi3 import (
     kimi3_shared_situ_projection_gemv,
 )
 from tokenspeed_kernel.ops.gemm.triton_router_gemv import fp32_router_gemv_counters
-from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.quantization import mxfp8_swizzled_scale_count, quantize_fp8
 from tokenspeed_kernel.ops.quantization.triton import _quantize_fp8_group32_swizzled
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
@@ -451,11 +451,6 @@ def _validate_gemm_out(
         raise ValueError(f"{op} out must have stride(-1) == 1")
 
 
-def _mxfp8_swizzled_scale_count(rows: int, k: int) -> int:
-    # The F8_128x4 layout pads rows to 128 and scale columns to 4 (K to 128).
-    return -(-rows // 128) * 128 * -(-k // 128) * 4
-
-
 def _check_mxfp8_weight_scales(
     weight: torch.Tensor, weight_scales: torch.Tensor
 ) -> None:
@@ -593,7 +588,7 @@ def _mm_mxfp8_prepacked(
         or tuple(A_scales.shape)
         not in (
             (A.shape[0], k // 32),
-            (_mxfp8_swizzled_scale_count(A.shape[0], k),),
+            (mxfp8_swizzled_scale_count(A.shape[0], k),),
         )
         or (A_scales.ndim == 1 and A_scales.stride(0) != 1)
     ):
@@ -604,7 +599,7 @@ def _mm_mxfp8_prepacked(
     if (
         B_scales is None
         or B_scales.dtype != torch.uint8
-        or tuple(B_scales.shape) != (_mxfp8_swizzled_scale_count(n, k),)
+        or tuple(B_scales.shape) != (mxfp8_swizzled_scale_count(n, k),)
     ):
         raise ValueError(
             "mm(prepacked_scales=True) with block_size [1, 32] requires weight "

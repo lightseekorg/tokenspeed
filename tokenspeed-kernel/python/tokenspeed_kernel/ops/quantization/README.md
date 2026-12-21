@@ -61,6 +61,11 @@ With `return_normalized=False`, the function omits allocating and writing
 the BF16 normalized tensor and returns `None` in its slot when callers read
 only FP8 outputs.
 
+`MXFP8Rows` carries activation codes, scales and their layout across a
+graph break. Use `leading(rows)` to take matching prefixes of codes and
+row-addressable scales. An F8_128x4 tile interleaves four bands of 32 rows.
+Its swizzled scale buffer must travel intact with the exact decode bucket.
+
 ## MN-major FP32 token-group scales
 
 Explicitly selecting `override="trtllm_quantize_fp8_mn_major"` with

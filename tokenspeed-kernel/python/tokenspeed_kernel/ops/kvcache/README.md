@@ -242,3 +242,64 @@ On Ascend 950, monolithic arena clears across groups share one launch.
 A step uploads validated page IDs and per-group field-table addresses, then
 tiles over just those pages on the clearing stream. All offsets are in bytes.
 The arena owns the field tables for the lifetime of its backing allocation.
+
+## Huffman coding for byte pages
+
+`kvcache.huffman` provides three registered operations for packed KV batches.
+The caller owns all device buffers, including table storage. Each operation
+uses the current stream. Complete a write before publishing its slot and
+retain the writer's table and any raw tail until the last reader finishes.
+
+* `kv_byte_histogram` **adds** one count per byte to an `int64` tensor shaped
+  `[2, layers, channels, 256]`. Zero the counts before the first batch.
+* `huffman_lookups` builds CPU `int32` tables from right-aligned `uint16` codes and
+  `uint8` widths, with one complete prefix code per group. Each encoding entry
+  stores the length above bit 15 and the code below it. Each 11-bit lookup
+  yields the length above bit 7 and the symbol below it.
+* `huffman_encode` writes a slot and, on overflow, a raw tail.
+  `huffman_decode` restores both keys and values in the requested layer range.
+  It leaves the other layers untouched.
+
+A `uint8` page has shape `[2, layers, tokens, channels]` in contiguous K then V
+order. The leading batch dimension may have a larger stride. Channel groups
+have shape `[2, layers, channels]`. The group IDs, tables and stored pages are
+trusted inputs and must belong to the same pool. All buffers are disjoint.
+Pages and slots use 64-bit base offsets. The kernels allocate no GPU tensors.
+
+Each layer of keys or values forms an independent field. A field of B bytes
+uses W = ceil(B / 512) streams. Stream j codes positions j, j + W, ... in
+most-significant-bit order with zero padding to a 32-bit word. The encoder
+appends up to two symbols per stream at a time. An unpaired final symbol
+contributes only its own bits. The decoder checks for a refill once per pair,
+then advances by the actual code length after each lookup. The first
+`int32` in a slot is the total number of used words, followed by the start
+word of each stream relative to the slot base. The directory doubles as
+temporary space for the length scan. The slot must hold the directory, and
+one page must fit a single scan with at most 65,535 streams.
+
+A zero first word marks raw storage. All bytes after that word hold the
+beginning of the page, up to the page size. For slots shaped `[pages, words]`,
+reserve contiguous `uint8` tails of shape
+`[pages, max(0, page_bytes - 4 * (words - 1))]`. Only raw pages use them.
+This representation has no embedded pointers or device-specific addresses.
+
+### Moving Huffman pages
+
+`huffman_fields` gathers one cache group's byte fields by Device block ID.
+Its input descriptor lists each field's block-zero offset and stride in bytes
+in K then V order. The inverse operation scatters only the requested layers.
+A Device block holds the same number of codec pages as a Host block.
+Wide fields use larger tiles to share each field address lookup across
+more bytes. The tile size depends only on the field layout.
+
+`huffman_host` copies the used words of each slot and accesses a separate
+tail only for a raw page. A write program copies the same tile index in
+the slot and, for a raw page, the tail. The larger region determines the
+number of tiles per page. Reads use the stream directory to fetch just
+the selected layers. Keep slot-relative offsets intact through decoding.
+Parent rows and tails can have trailing padding. The tail ID slice can start
+at any block boundary without specializing on its pointer alignment.
+The Host block ID is one-based and the tail index is zero-based. The pool
+owner validates and pins the mappings for the lifetime of the transfer.
+Do not read the marker as a completion flag. Wait for stream completion
+before consuming a slot or recycling its tail.

@@ -658,7 +658,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     }
     ShadowOccupancy shadow{*store_.HostPool(), store_.Groups()};
     // Nothing is evicted while free capacity fits every segment.
-    std::int64_t removals_until_fit = shadow.ParentShortfall(block_demands);
+    std::int64_t removals_until_fit = shadow.RemovalShortfall(block_demands);
     if (removals_until_fit == 0) {
         return HostPlacementPlan{.num_placed = segments.size()};
     }
@@ -1072,13 +1072,12 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     bool unheld_duplicates_deferred = false;
     const auto fits_after_removals = [&] {
         if (removals_until_fit == 0) {
-            removals_until_fit = shadow.ParentShortfall(block_demands);
+            removals_until_fit = shadow.RemovalShortfall(block_demands);
         }
         return removals_until_fit == 0;
     };
     const auto take_location = [&](std::uint32_t group_id, CacheBlockLocation location) {
         shadow.Remove(group_id, location);
-        // A single removal can lower the parent shortfall by at most one.
         if (removals_until_fit > 0) {
             --removals_until_fit;
         }
