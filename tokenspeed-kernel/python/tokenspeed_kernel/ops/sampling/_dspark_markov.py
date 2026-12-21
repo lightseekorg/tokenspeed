@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -84,9 +84,6 @@ class DsparkMarkovSampleWorkspace:
     partial_max: torch.Tensor
     partial_sum: torch.Tensor
     partial_idx: torch.Tensor
-    row_max: torch.Tensor
-    row_inv_sum: torch.Tensor
-    row_win_idx: torch.Tensor
     temperatures: torch.Tensor
     top_ks: torch.Tensor
     top_ps: torch.Tensor
@@ -95,6 +92,28 @@ class DsparkMarkovSampleWorkspace:
     rank: int
     block_size_v: int
     block_p: int
+    row_max: torch.Tensor = field(init=False)
+    row_inv_sum: torch.Tensor = field(init=False)
+    row_win_idx: torch.Tensor = field(init=False)
+
+    def __post_init__(self) -> None:
+        max_rows = self.probs.shape[0]
+        device = self.probs.device
+        object.__setattr__(
+            self,
+            "row_max",
+            torch.empty((max_rows,), dtype=torch.float32, device=device),
+        )
+        object.__setattr__(
+            self,
+            "row_inv_sum",
+            torch.empty((max_rows,), dtype=torch.float32, device=device),
+        )
+        object.__setattr__(
+            self,
+            "row_win_idx",
+            torch.empty((max_rows,), dtype=torch.int32, device=device),
+        )
 
 
 def dspark_markov_sample_workspace(
@@ -136,9 +155,6 @@ def dspark_markov_sample_workspace(
             (max_rows, block_p), dtype=torch.float32, device=device
         ),
         partial_idx=torch.empty((max_rows, block_p), dtype=torch.int32, device=device),
-        row_max=torch.empty((max_rows,), dtype=torch.float32, device=device),
-        row_inv_sum=torch.empty((max_rows,), dtype=torch.float32, device=device),
-        row_win_idx=torch.empty((max_rows,), dtype=torch.int32, device=device),
         temperatures=torch.empty((max_rows,), dtype=torch.float32, device=device),
         top_ks=torch.empty((max_rows,), dtype=torch.int32, device=device),
         top_ps=torch.empty((max_rows,), dtype=torch.float32, device=device),

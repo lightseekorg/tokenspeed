@@ -25,6 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling import (
+    DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
     dspark_probs_scatter_and_sample,
@@ -479,3 +480,57 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
     expected[3] = 0.0
     expected[3, int(torch.argmax(logits[3]).item())] = 1.0
     torch.testing.assert_close(probs, expected, atol=2e-6, rtol=2e-6)
+
+
+def test_dspark_markov_workspace_direct_construction_populates_row_buffers():
+    """Direct workspace construction preserves the 13-argument constructor signature."""
+    rows, block, vocab, local_vocab, rank, pool_rows = 5, 2, 4150, 4224, 128, 8
+    (
+        base_logits,
+        embedding,
+        projection,
+        t_pool,
+        k_pool,
+        p_pool,
+        s_pool,
+        factory_ws,
+    ) = _setup(rows, block, vocab, local_vocab, rank, pool_rows=pool_rows, seed=131)
+    direct_ws = DsparkMarkovSampleWorkspace(
+        factory_ws.markov_embed,
+        factory_ws.probs,
+        factory_ws.partial_max,
+        factory_ws.partial_sum,
+        factory_ws.partial_idx,
+        factory_ws.temperatures,
+        factory_ws.top_ks,
+        factory_ws.top_ps,
+        factory_ws.seeds,
+        factory_ws.vocab_size,
+        factory_ws.rank,
+        factory_ws.block_size_v,
+        factory_ws.block_p,
+    )
+    slots = torch.arange(rows, device="cuda", dtype=torch.int32)
+    anchors = torch.arange(rows, device="cuda", dtype=torch.int32) * 5 % vocab
+    probs = dspark_markov_softmax(
+        base_logits,
+        0,
+        anchors,
+        embedding,
+        projection,
+        slots,
+        t_pool,
+        k_pool,
+        p_pool,
+        s_pool,
+        direct_ws,
+        vocab,
+        prepare_step_inputs=True,
+    )
+    assert probs.shape == (rows, vocab)
+    assert direct_ws.row_max.shape == (rows,)
+    assert direct_ws.row_inv_sum.shape == (rows,)
+    assert direct_ws.row_win_idx.shape == (rows,)
+    torch.testing.assert_close(
+        probs.sum(dim=-1), torch.ones(rows, device="cuda"), atol=1e-4, rtol=1e-4
+    )

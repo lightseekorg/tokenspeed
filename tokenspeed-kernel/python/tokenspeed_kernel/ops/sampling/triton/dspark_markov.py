@@ -399,13 +399,13 @@ def _dspark_markov_reduce_kernel(
     vocab_size,
     num_blocks,
     partial_stride,
-    block_p: tl.constexpr,
+    BLOCK_P: tl.constexpr,
 ):
     """Reduce stage-1 per-block softmax statistics once per batch row."""
     row = tl.program_id(0).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
 
-    p = tl.arange(0, block_p)
+    p = tl.arange(0, BLOCK_P)
     p_mask = p < num_blocks
     p_base = row * (zero64 + partial_stride) + p
     p_max = tl.load(partial_max_ptr + p_base, mask=p_mask, other=float("-inf"))
@@ -449,7 +449,7 @@ def _dspark_markov_stage2_norm_kernel(
     row_win_idx_ptr,
     vocab_size,
     probs_row_stride,
-    block_v: tl.constexpr,
+    BLOCK_V: tl.constexpr,
 ):
     """Normalize logits in place using pre-reduced per-row softmax stats."""
     block_id = tl.program_id(0)
@@ -457,7 +457,7 @@ def _dspark_markov_stage2_norm_kernel(
     zero64 = tl.zeros((), dtype=tl.int64)
 
     top_k = tl.load(top_ks_ptr + row)
-    offs = block_id * block_v + tl.arange(0, block_v)
+    offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
     n_mask = offs < vocab_size
     dst = probs_ptr + row * (zero64 + probs_row_stride) + offs
 
@@ -824,7 +824,7 @@ def triton_dspark_markov_softmax(
         vocab_size,
         num_blocks,
         workspace.partial_max.stride(0),
-        block_p=workspace.block_p,
+        BLOCK_P=workspace.block_p,
         num_warps=2,
     )
     _dspark_markov_stage2_norm_kernel[(num_blocks, rows)](
@@ -836,7 +836,7 @@ def triton_dspark_markov_softmax(
         workspace.row_win_idx,
         vocab_size,
         workspace.probs.stride(0),
-        block_v=workspace.block_size_v,
+        BLOCK_V=workspace.block_size_v,
         num_warps=8,
     )
     return workspace.probs[:rows]
