@@ -31,7 +31,6 @@ import functools
 import torch
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.attention.dsa import (
-    _PREQUANTIZED_FP8_SIGNATURE,
     MXFP4_INDEX_QUERY_FORMAT,
     SLOT_ORDERS,
     DSADecodeTopKConfig,
@@ -98,11 +97,12 @@ _TRTLLM_FP8_ROW_BYTES = 132
 
 _FP8_DECODE_SIGNATURES = frozenset(
     format_signature(
-        q=dense_tensor_format(torch.bfloat16),
+        q=dense_tensor_format(q_dtype),
         weights=dense_tensor_format(weights_dtype),
     )
+    for q_dtype in (torch.bfloat16, torch.float8_e4m3fn)
     for weights_dtype in (torch.float32, torch.bfloat16)
-) | {_PREQUANTIZED_FP8_SIGNATURE}
+)
 
 
 def _validate_fp8_inputs(
@@ -111,14 +111,14 @@ def _validate_fp8_inputs(
     if q.dtype == torch.float8_e4m3fn:
         if (
             softmax_scale != 1.0
-            or weights.dtype != torch.float32
+            or weights.dtype not in (torch.float32, torch.bfloat16)
             or weights.shape != q.shape[:2]
             or weights.device != q.device
             or not (q.is_contiguous() and weights.is_contiguous())
         ):
             raise ValueError(
                 "E4M3 queries take unit scales: contiguous queries and folded "
-                "FP32 weights [tokens, heads] on the same device, softmax_scale=1"
+                "FP32 or BF16 weights [tokens, heads] on the same device, softmax_scale=1"
             )
     elif q.dtype != torch.bfloat16:
         raise TypeError(f"Expected BF16 or E4M3 index queries, got {q.dtype}")
@@ -133,8 +133,8 @@ def _prepare_fp8_decode_inputs(
     """Return E4M3 queries and scaled head weights in the scorer's precision."""
     _validate_fp8_inputs(q, weights, softmax_scale)
     if q.dtype == torch.float8_e4m3fn:
-        # The writer always folds into FP32. TMA reads the same element type
-        # as the epilogue, so only BF16 logits require a weight cast.
+        # The fused writer already emits the TMA element type. Only callers
+        # supplying a different weight precision need a conversion.
         return q, weights.to(logits_dtype)
     return quantize_index_query_weights(
         q,

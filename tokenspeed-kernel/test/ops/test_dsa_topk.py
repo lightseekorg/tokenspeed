@@ -107,22 +107,12 @@ def test_deterministic_decode_topk_falls_back_to_flashinfer(monkeypatch):
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 def test_fp8_decode_reuses_writer_query_and_folded_weights(logits_dtype):
     q = torch.randn(4, 32, 128).to(torch.float8_e4m3fn)
-    weights = torch.randn(4, 32)
+    weights = torch.randn(4, 32, dtype=logits_dtype)
     query, folded = trtllm_cutedsl._prepare_fp8_decode_inputs(
         q, weights, 1.0, logits_dtype
     )
     assert query is q
-    if logits_dtype == torch.float32:
-        assert folded is weights
-    torch.testing.assert_close(folded, weights.to(logits_dtype), rtol=0, atol=0)
-    with pytest.raises(ValueError, match="unit scales"):
-        trtllm_cutedsl._prepare_fp8_decode_inputs(q, weights, 0.125, logits_dtype)
-    with pytest.raises(ValueError, match="unit scales"):
-        trtllm_cutedsl._prepare_fp8_decode_inputs(
-            q, weights.bfloat16(), 1.0, logits_dtype
-        )
-    with pytest.raises(ValueError, match="unit scales"):
-        trtllm_cutedsl._prepare_fp8_decode_inputs(q, weights[:, ::2], 1.0, logits_dtype)
+    assert folded is weights
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

@@ -1102,6 +1102,7 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
     group_size: int,
     write_mask: torch.Tensor | None,
     softmax_scale: float,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Write index keys and quantize the same rows' index queries in one launch.
 
@@ -1128,11 +1129,12 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
         write_mask: Optional bool ``[tokens]`` ownership mask; False rows'
             keys are not written. None writes every row.
         softmax_scale: Score scale folded into the head weights.
+        weights_out: Optional contiguous BF16 or FP32 output for the scaled weights.
 
     Returns:
         ``[tokens, heads, 128]`` contiguous E4M3 queries and ``[tokens,
-        heads]`` contiguous FP32 head weights carrying each query's scale and
-        ``softmax_scale``; ``buf`` is written in place.
+        heads]`` folded weights in ``weights_out``'s dtype, or FP32 when omitted.
+        The index keys are written to ``buf`` in place.
     """
     key_args, key_constexprs = _index_k_layernorm_fp8_scatter_args(
         buf,
@@ -1145,8 +1147,17 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
         group_size=group_size,
         write_mask=write_mask,
     )
+    if weights_out is not None and (
+        weights_out.shape != q.shape[:2]
+        or weights_out.device != q.device
+        or weights_out.dtype not in (torch.bfloat16, torch.float32)
+        or not weights_out.is_contiguous()
+    ):
+        raise ValueError(
+            "weights_out must be contiguous BF16 or FP32 [tokens, heads] on the query device"
+        )
     query_args, q_fp8, folded = _quantize_index_query_weights_args(
-        q, head_weights, softmax_scale
+        q, head_weights, softmax_scale, weights_out
     )
     tokens, heads = q.shape[:2]
     if index_k.shape[0] != tokens:

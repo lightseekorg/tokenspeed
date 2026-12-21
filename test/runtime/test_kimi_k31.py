@@ -649,7 +649,10 @@ def test_the_index_k_write_applies_the_deferred_key_norm(index_k_format, width) 
 
 @requires_gpu
 @_KEY_PROJECTION_WIDTHS
-def test_the_index_k_write_can_quantize_the_index_query_in_its_launch(width) -> None:
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+def test_the_index_k_write_can_quantize_the_index_query_in_its_launch(
+    width, weights_dtype
+) -> None:
     """The fused write matches the separate write and query quantization.
 
     It leaves the plane as the separate deferred-norm write does, foreign slots
@@ -686,6 +689,9 @@ def test_the_index_k_write_can_quantize_the_index_query_in_its_launch(width) -> 
         key_norm=norm,
         query=query,
         query_weights=weights,
+        weights_out=(
+            torch.empty_like(weights) if weights_dtype == torch.bfloat16 else None
+        ),
         softmax_scale=128**-0.5 * 32**-0.5,
     )
     separate.set_index_k_buffer(3, slots, keys, write_mask=owned, key_norm=norm)
@@ -695,7 +701,10 @@ def test_the_index_k_write_can_quantize_the_index_query_in_its_launch(width) -> 
 
     assert torch.equal(fused.get_index_k_buffer(3), separate.get_index_k_buffer(3))
     assert torch.equal(q_fp8.view(torch.uint8), expected_q.view(torch.uint8))
-    assert torch.equal(folded, expected_w)
+    assert folded.dtype == weights_dtype
+    assert torch.equal(
+        folded.view(torch.uint8), expected_w.to(weights_dtype).view(torch.uint8)
+    )
     assert not fused.get_index_k_buffer(7).any()
 
 

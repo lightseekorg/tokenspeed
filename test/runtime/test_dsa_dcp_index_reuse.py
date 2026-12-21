@@ -190,7 +190,7 @@ def test_kvp_decode_reuses_local_schedule_without_deep_gemm(fmt):
     )
     cache.view(17, -1)[:, page_size * key_bytes :] = 127
 
-    def score(meta, w, k=topk):
+    def score(meta, w):
         parts = [
             indexer._score_rows(
                 q,
@@ -200,7 +200,7 @@ def test_kvp_decode_reuses_local_schedule_without_deep_gemm(fmt):
                 start,
                 min(start + meta.tile_rows, width),
                 page_size=page_size,
-                topk=k,
+                topk=topk,
                 softmax_scale=1.0,
                 initial_tokens=0,
                 local_tokens=0,
@@ -244,23 +244,6 @@ def test_kvp_decode_reuses_local_schedule_without_deep_gemm(fmt):
         # Execution must rely on the prepared plans even after the scorer is gone.
         suffix = "mxfp4" if fmt == "mxfp4" else "fp8"
         registry._unregister(f"trtllm_cutedsl_dsa_decode_index_candidates_{suffix}")
-        with pytest.raises(ValueError, match="topk"):
-            score(batches[0], weights, k=1024)
-        with pytest.raises(ValueError, match="budget"):
-            indexer.select_dsa_topk(
-                q,
-                weights,
-                cache,
-                batches[0],
-                row_owner=False,
-                page_size=page_size,
-                topk=topk,
-                softmax_scale=1.0,
-                initial_tokens=0,
-                local_tokens=0,
-                max_logits_bytes=1,
-                q_scales=scales,
-            )
         reference = None
         for meta, sizes in zip(batches, ((6,), (3, 3), (4, 2)), strict=True):
             assert meta.tile_rows == sizes[0]

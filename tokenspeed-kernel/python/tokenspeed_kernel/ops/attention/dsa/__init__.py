@@ -2810,9 +2810,6 @@ class DSADecodeTopKConfig:
         return traits, frozenset(features)
 
 
-_PREQUANTIZED_FP8_SIGNATURE = _index_query_signature(torch.float8_e4m3fn, torch.float32)
-
-
 @dataclass
 class DSADecodePlan:
     """The selected scorer, decode configuration and optional GPU schedule."""
@@ -2966,7 +2963,7 @@ def dsa_decode_topk(
     if config.forced_initial_local != bool(initial_tokens or local_tokens):
         raise ValueError("forced_initial_local conflicts with the DSA decode plan")
     if (
-        signature == _PREQUANTIZED_FP8_SIGNATURE
+        q.dtype == torch.float8_e4m3fn
         and q_scales is None
         and not plan.accepts_folded_fp8
     ):
@@ -3183,10 +3180,11 @@ def dsa_plan(
     # A fixed numerical plan pins the exact input format, including the
     # writer's choice of whether to fold query scales into the weights.
     pinned_signature = None if kernel_plan is None else kernel_plan.signature
+    folded_signature = _index_query_signature(torch.float8_e4m3fn, config.logits_dtype)
     folded = (
-        pinned_signature in (None, _PREQUANTIZED_FP8_SIGNATURE)
+        pinned_signature in (None, folded_signature)
         and "folded_query_weights" in spec.features
-        and spec.supports_format_signature(_PREQUANTIZED_FP8_SIGNATURE)
+        and spec.supports_format_signature(folded_signature)
     )
     if out is None:
         return DSADecodePlan(

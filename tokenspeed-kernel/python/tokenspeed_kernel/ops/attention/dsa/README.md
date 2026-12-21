@@ -238,9 +238,10 @@ also avoids repeating the query projection.
 
 Kimi-K3.1 uses the same paged FP8 scorer for writer-quantized queries
 and for decode rows of mixed batches. The FP8 scorer accepts either BF16
-queries or contiguous E4M3 queries with unit scales and folded FP32
-weights. It reuses the E4M3 bytes directly and casts only the weights
-when BF16 logits are requested.
+queries or contiguous E4M3 queries with unit scales and folded FP32 or BF16
+weights. Both the index-key write and the fused decode front multiply the
+scales in FP32 and store the weights in the logits dtype. The scorer reuses
+the E4M3 bytes and folded weights directly.
 
 The MXFP4 scorer adapts the [TensorRT-LLM Kimi K3.1 kernel](https://github.com/NVIDIA/TensorRT-LLM/blob/a06f7f7d86547238a5f2c5da627146d6034a0f66/tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kernels/attention/fp4_paged_mqa_logits.py)
 for both BF16 and FP32 logits. At 32 heads, widths 1–7 use a single MMA
@@ -462,10 +463,10 @@ prefill scorer, which never materializes logits, is unchanged.
 
 For FP32 logits on these architectures, batch-invariant and sorted decode
 use GVR with `deterministic=True` and `sorting="ascending"`. The first flag
-breaks ties toward lower logical positions. Before selection, deterministic
-decode normalizes signed zeros in the FP32 logits in place so the radix keys
-for both zeros compare equal. Sorting fixes the order across batch sizes
-and kernel routes before the page lookup. Deterministic GVR
+breaks ties toward lower logical positions. GVR maps both FP32 zeros to the
+same radix key as it reads each score, leaving the logits unchanged.
+Sorting fixes the order across batch sizes and kernel routes before the
+page lookup. Deterministic GVR
 disables PDL for selection only, including warmup and the prefill plans used
 by eager decode. The scorer, slot mapping and ordinary GVR calls keep the
 process PDL setting. Deterministic BF16 decode and deterministic decode on
@@ -721,7 +722,7 @@ policy.
 
 For each forward or draft step, `dsa_plan` selects a scorer for the current
 width or uses the scorer pinned at initialization. Kimi-K3.1 can fold E4M3 query
-scales into FP32 weights during the index-key write when the selected
+scales into the head weights during the index-key write when the selected
 scorer accepts that format. Both query formats use the same schedule.
 
 On SM100, SM103 and SM107, ordinary FP8 decode uses TRT-LLM paged MQA logits,
@@ -891,7 +892,8 @@ at 8-32 rows, while at 64 rows the stacked GEMM path is faster.
   barrier the owner of a row adds the four K quarters in rank order, rounds to
   BF16, writes the projection and quantizes the head (`quantize_index_query_weights`
   for `fp8_scaled`, or per-32 E2M1 + UE8M0 matching `dsa_quantize_index_query_mxfp4`
-  plus `head_weights * softmax_scale` in `weights_dtype` for `mxfp4`).
+  plus `head_weights * softmax_scale` for `mxfp4`). Both formats store the
+  folded weights in `weights_dtype`.
 - A ninth warp writes token `4 h + p`'s index key with the Triton write's
   instruction sequence (132 B/slot for `fp8_scaled`, 68 B/slot for `mxfp4`) and
   normalizes its kv_a row in place.

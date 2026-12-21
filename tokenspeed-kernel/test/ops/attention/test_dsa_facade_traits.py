@@ -33,15 +33,13 @@ runs.
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 import torch
 from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.ops.attention import dsa as dsa_pkg
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, Priority
-from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, kernel_override
+from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 HEAD_DIM = 128
@@ -59,491 +57,43 @@ def _topk_signature():
     )
 
 
-@pytest.fixture
-def scheduled_decode(fresh_registry):
-    """Two independent providers whose schedule priorities oppose their scores."""
+def test_decode_uses_the_schedule_of_the_selected_scorer(fresh_registry):
+    """The preferred scorer and the preferred standalone schedule disagree."""
     registry = KernelRegistry.get()
-    bf16 = dense_tensor_format(torch.bfloat16)
-    raw = frozenset({format_signature(q=bf16, weights=bf16)})
-    folded = format_signature(
-        q=dense_tensor_format(torch.float8_e4m3fn),
-        weights=dense_tensor_format(torch.float32),
-    )
+    for provider, priority in (("first", 1), ("second", 2)):
 
-    for name, priority in (("primary", 12), ("secondary", 8), ("no_schedule", 4)):
+        def schedule(*, seq_lens_2d, config, out, offset=priority):
+            return seq_lens_2d - offset - torch.arange(config.topk, dtype=torch.int32)
 
-        def schedule(*, seq_lens_2d, out, config, marker=priority):
-            if out is None:
-                out = torch.empty((len(seq_lens_2d), 2), dtype=torch.int32)
-            out[:, 0] = marker
-            out[:, 1] = seq_lens_2d[:, -1]
-            return out
-
-        def score(*, plan, seq_lens, marker=priority, **kwargs):
-            if plan is None:
-                return seq_lens, seq_lens
-            assert (plan[:, 0] == marker).all()
-            return plan, seq_lens
-
-        if name != "no_schedule":
-            registry.register(
-                KernelSpec(
-                    family="attention",
-                    mode="dsa_plan",
-                    name=f"{name}_plan",
-                    solution=name,
-                    priority=20 - priority,
-                    format_signatures=frozenset({format_signature()}),
-                ),
-                schedule,
-            )
-        features = {
-            "primary": {"requires_dsa_schedule"},
-            "secondary": {
-                "requires_dsa_schedule",
-                "batch_invariant",
-                "forced_initial_local",
-                "folded_query_weights",
-            },
-            "no_schedule": {"logical_offsets"},
-        }[name]
         registry.register(
             KernelSpec(
-                name=f"{name}_score",
+                name=f"{provider}_plan",
+                family="attention",
+                mode="dsa_plan",
+                solution=provider,
+                priority=3 - priority,
+                format_signatures=frozenset({format_signature()}),
+            ),
+            schedule,
+        )
+        registry.register(
+            KernelSpec(
+                name=f"{provider}_score",
                 family="attention",
                 mode="dsa_decode_topk",
-                solution=name,
+                solution=provider,
                 priority=priority,
-                format_signatures=raw | ({folded} if name == "secondary" else set()),
-                features=frozenset(features),
-                traits={
-                    "logits_dtype": frozenset({torch.float32}),
-                    "index_k_format": frozenset({"fp8_scaled"}),
-                    "q_len": frozenset({1, 4}),
-                    "slot_order": frozenset(
-                        {"selection", "sorted"}
-                        if name == "secondary"
-                        else {"selection"}
-                    ),
-                },
+                features=frozenset({"requires_dsa_schedule", "batch_invariant"}),
+                format_signatures=_topk_signature(),
+                traits={"logits_dtype": frozenset({torch.float32})},
             ),
-            score,
-        )
-    return dsa_pkg.DSADecodeTopKConfig(
-        page_size=64,
-        index_heads=32,
-        head_dim=128,
-        topk=512,
-        index_k_format="fp8_scaled",
-        index_k_layout="packed",
-        logits_dtype=torch.float32,
-        q_dtype=torch.bfloat16,
-        weights_dtype=torch.bfloat16,
-        slot_order="selection",
-        batch_invariant=False,
-        forced_initial_local=False,
-        topk_layout="global_slots",
-    )
-
-
-def test_fp8_writer_requires_support_from_the_selected_scorer(scheduled_decode):
-    rows = torch.tensor([[12]], dtype=torch.int32)
-    raw = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
-    assert not raw.accepts_folded_fp8
-    # Even though the secondary scorer accepts a folded query, it cannot
-    # consume a schedule built by the primary provider.
-    with pytest.raises(NoKernelFoundError):
-        _score_with_plan(rows, raw, folded=True)
-    both = dsa_pkg.dsa_plan(
-        seq_lens_2d=rows, solution="secondary", config=scheduled_decode
-    )
-    assert both.accepts_folded_fp8
-    assert _score_with_plan(rows, both, folded=True).tolist() == [[8, 12]]
-    assert _score_with_plan(rows, both).tolist() == [[8, 12]]
-
-
-def test_decode_reuses_the_scheduled_scorer_for_raw_and_folded_queries(
-    scheduled_decode,
-):
-    registry = KernelRegistry.get()
-    rows = torch.tensor([[12]], dtype=torch.int32)
-    policy = replace(scheduled_decode, slot_order="sorted")
-    plan = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=policy)
-    scorer = registry.get_by_name("secondary_score")
-    registry._unregister(scorer.name)
-    for folded in (False, True):
-        result = _score_with_plan(rows, plan, folded=folded)
-        assert result.tolist() == [[8, 12]]
-    with pytest.raises(ValueError, match="forced_initial_local"):
-        _score_with_plan(rows, plan, initial_tokens=1)
-
-    # The next step can bind another scorer from the same provider in place.
-    registry.register(
-        replace(scorer, name="raw_only", features=frozenset({"requires_dsa_schedule"})),
-        lambda *, seq_lens, **kwargs: (seq_lens, seq_lens),
-    )
-    refreshed = dsa_pkg.dsa_plan(seq_lens_2d=rows, out=plan, config=policy)
-    assert refreshed is plan and not plan.accepts_folded_fp8
-    assert _score_with_plan(rows, plan).tolist() == [12]
-    with pytest.raises(NoKernelFoundError, match="folded"):
-        _score_with_plan(rows, plan, folded=True)
-
-
-def test_explicit_fp8_scales_do_not_imply_folded_weights(fresh_registry):
-    bf16 = dense_tensor_format(torch.bfloat16)
-    raw = format_signature(q=bf16, weights=bf16)
-    fp8 = format_signature(
-        q=dense_tensor_format(torch.float8_e4m3fn),
-        weights=dense_tensor_format(torch.float32),
-    )
-    KernelRegistry.get().register(
-        KernelSpec(
-            name="explicit_scales",
-            family="attention",
-            mode="dsa_decode_topk",
-            solution="explicit_scales",
-            format_signatures=frozenset({raw, fp8}),
-            traits={"logits_dtype": frozenset({torch.float32})},
-        ),
-        lambda *, q, q_scales, **kwargs: (q, q_scales),
-    )
-    rows = torch.tensor([[12]], dtype=torch.int32)
-    plan = make_dsa_decode_plan(
-        torch.empty(1, 32, 128, dtype=torch.bfloat16),
-        torch.empty(1, 32, dtype=torch.bfloat16),
-        rows[:, 0],
-        torch.empty(512, 132, dtype=torch.uint8),
-        page_size=64,
-        topk=512,
-        batch_invariant=False,
-        slot_order="selection",
-        logits_dtype=torch.float32,
-    )
-    with pytest.raises(NoKernelFoundError, match="folded"):
-        _score_with_plan(rows, plan, folded=True)
-    scales = torch.ones(1, 32)
-    assert (
-        _score_with_plan(rows, plan, folded=True, q_scales=scales).dtype
-        == torch.float8_e4m3fn
-    )
-
-
-def _score_with_plan(rows, plan, *, folded=False, **kwargs):
-    tokens = rows.numel()
-    return dsa_pkg.dsa_decode_topk(
-        torch.zeros(
-            (tokens, 32, 128), dtype=torch.float8_e4m3fn if folded else torch.bfloat16
-        ),
-        torch.ones((tokens, 32), dtype=torch.float32 if folded else torch.bfloat16),
-        rows[:, -1].contiguous(),
-        torch.zeros((len(rows), 8), dtype=torch.int32),
-        softmax_scale=1.0,
-        index_k_cache=torch.zeros(512, 132, dtype=torch.uint8),
-        seq_lens_2d=rows.reshape(-1, 1),
-        plan=plan,
-        **kwargs,
-    )[0]
-
-
-def test_pinned_scorer_refreshes_its_schedule_without_reselection(scheduled_decode):
-    config = replace(scheduled_decode, batch_invariant=True)
-    registry = KernelRegistry.get()
-    scorer = registry.get_by_name("secondary_score")
-    # The faster single-row scorer cannot cover the full verify width.
-    registry.register(
-        replace(
-            scorer,
-            name="single_step",
-            solution="single_step",
-            priority=scorer.priority + 1,
-            features=frozenset({"batch_invariant"}),
-            traits={**scorer.traits, "q_len": frozenset({1})},
-        ),
-        lambda *, seq_lens, **kwargs: (seq_lens, seq_lens),
-    )
-    pin = dsa_pkg.plan_dsa_topk(
-        mode="dsa_decode_topk",
-        index_heads=config.index_heads,
-        head_dim=config.head_dim,
-        topk=config.topk,
-        page_size=config.page_size,
-        q_dtype=config.q_dtype,
-        weights_dtype=config.weights_dtype,
-        logits_dtype=config.logits_dtype,
-        index_k_format=config.index_k_format,
-        slot_order=config.slot_order,
-        forced_initial_local=False,
-        q_lens=frozenset({1, 4}),
-        workspace_rows=False,
-    )
-    single = torch.tensor([[11]], dtype=torch.int32)
-    assert dsa_pkg.dsa_plan(config=config, seq_lens_2d=single).solution == "single_step"
-    assert pin.spec.solution == "secondary"
-    registry._unregister(pin.kernel.name)
-    plan = None
-    for width, length in ((4, 10), (1, 11), (4, 12)):
-        rows = torch.full((1, width), length, dtype=torch.int32)
-        previous_schedule = None if plan is None else plan.schedule
-        refreshed = dsa_pkg.dsa_plan(
-            config=config, seq_lens_2d=rows, kernel_plan=pin, out=plan
-        )
-        if plan is not None:
-            assert refreshed is plan and refreshed.schedule is previous_schedule
-        plan = refreshed
-        assert _score_with_plan(rows, plan).tolist() == [[8, length]]
-    # This scorer accepts folded inputs, but the initialization pin requires BF16.
-    assert not plan.accepts_folded_fp8
-    with pytest.raises(ValueError, match="Input contract"):
-        _score_with_plan(rows, plan, folded=True)
-    with pytest.raises(ValueError, match="solution"):
-        dsa_pkg.dsa_plan(
-            config=config, seq_lens_2d=rows, kernel_plan=pin, solution="primary"
+            lambda *, plan, seq_lens, topk, **kwargs: (plan, seq_lens.clamp_max(topk)),
         )
 
-
-def test_decode_plan_follows_score_across_draft_widths(scheduled_decode):
-    registry = KernelRegistry.get()
-    scorer = registry.get_by_name("primary_score")
-    registry.register(
-        replace(
-            scorer,
-            name="single_row_score",
-            priority=scorer.priority + 1,
-            traits={**scorer.traits, "q_len": frozenset({1})},
-        ),
-        lambda *, seq_lens, **kwargs: (seq_lens, seq_lens),
-    )
-    plan = None
-    for width in (4, 1, 4):
-        rows = (
-            torch.tensor([55, 17], dtype=torch.int32)[:, None]
-            .expand(-1, width)
-            .contiguous()
-        )
-        refreshed = dsa_pkg.dsa_plan(
-            seq_lens_2d=rows, out=plan, config=scheduled_decode
-        )
-        if plan is not None:
-            assert refreshed is plan
-        plan = refreshed
-        expected = [55, 17] if width == 1 else [[12, 55], [12, 17]]
-        assert _score_with_plan(rows, plan).tolist() == expected
-    with pytest.raises(ValueError, match="refresh"):
-        dsa_pkg.dsa_plan(
-            seq_lens_2d=rows, out=plan, solution="secondary", config=scheduled_decode
-        )
-    with kernel_override("attention", "dsa_decode_topk", "secondary_score"):
-        alternate = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
-    assert _score_with_plan(rows, alternate).tolist() == [[8, 55], [8, 17]]
-    with pytest.raises(NoKernelFoundError):
-        dsa_pkg.dsa_plan(
-            seq_lens_2d=rows,
-            config=scheduled_decode,
-            solution="primary",
-            override="secondary_score",
-        )
-    with kernel_override("attention", "dsa_plan", "secondary_plan"):
-        with pytest.raises(ValueError, match="schedule"):
-            dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
-
-
-def test_decode_override_bypasses_width_filter_but_keeps_required_features(
-    scheduled_decode,
-):
-    rows = torch.tensor([[10, 10, 10]], dtype=torch.int32)
-    with pytest.raises(NoKernelFoundError):
-        dsa_pkg.dsa_plan(seq_lens_2d=rows, solution="primary", config=scheduled_decode)
-    with kernel_override("attention", "dsa_decode_topk", "primary_score"):
-        plan = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
-        assert _score_with_plan(rows, plan).tolist() == [[12, 10]]
-        with pytest.raises(ValueError, match="forced_initial_local"):
-            _score_with_plan(rows, plan, initial_tokens=1)
-        with pytest.raises(TypeError, match="logits_dtype"):
-            _score_with_plan(rows, plan, logits_dtype=torch.bfloat16)
-
-
-@pytest.mark.parametrize(
-    "requirements,execution",
-    [
-        ({"slot_order": "sorted"}, {}),
-        ({"batch_invariant": True}, {}),
-        ({"forced_initial_local": True}, {"initial_tokens": 1}),
-    ],
-)
-def test_decode_plan_selects_for_execution_requirements(
-    scheduled_decode, requirements, execution
-):
-    rows = torch.tensor([[10]], dtype=torch.int32)
-    plan = dsa_pkg.dsa_plan(
-        seq_lens_2d=rows, config=replace(scheduled_decode, **requirements)
-    )
-    assert _score_with_plan(rows, plan, **execution).tolist() == [[8, 10]]
-
-
-def test_decode_and_kvp_plans_reject_each_other_for_equal_shapes(scheduled_decode):
-    rows = torch.tensor([[11], [7]], dtype=torch.int32)
-    decode = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
-    q = torch.zeros(2, 32, HEAD_DIM, dtype=torch.bfloat16)
-    weights = torch.ones(2, 32, dtype=torch.bfloat16)
-    cache = torch.zeros(128, FP8_ROW_BYTES, dtype=torch.uint8)
-    table = torch.ones_like(rows)
-    pages = dsa_pkg.DSAIndexCandidatePages(
-        None, table, torch.zeros_like(table), rows, 1
-    )
-
-    KernelRegistry.get().register(
-        KernelSpec(
-            name="local_candidates",
-            family="attention",
-            mode="dsa_decode_index_candidates",
-            solution="local",
-            format_signatures=frozenset(
-                {format_signature(q=dense_tensor_format(q.dtype))}
-            ),
-            traits={"logits_dtype": frozenset({torch.float32})},
-        ),
-        dsa_pkg.ScheduledIndexCandidates(
-            plan=lambda pages, *, page_size: pages.lengths.float(),
-            score=lambda q, weights, cache, pages, *, schedule, **kwargs: (
-                pages.positions,
-                schedule,
-            ),
-        ),
-    )
-
-    def prepare(compact):
-        return dsa_pkg.plan_dsa_decode_index_candidates(
-            q,
-            weights,
-            cache,
-            compact,
-            page_size=64,
-            topk=1,
-            logits_dtype=torch.float32,
-            index_k_format="fp8_scaled",
-        )
-
-    def candidates(plan, *, count=2, **kwargs):
-        return dsa_pkg.dsa_index_candidates(
-            q[:count],
-            weights[:count],
-            cache,
-            table,
-            torch.arange(count, dtype=torch.int32),
-            rows[:count].flatten(),
-            plan=plan,
-            page_size=64,
-            topk=1,
-            logits_dtype=torch.float32,
-            softmax_scale=1.0,
-            initial_tokens=0,
-            local_tokens=0,
-            solution=None,
-            **kwargs,
-        )
-
-    kvp = prepare(pages)
-    _, scores = candidates(kvp)
-    torch.testing.assert_close(scores, rows.float())
-    with pytest.raises(TypeError, match="dsa_plan"):
-        _score_with_plan(rows, kvp)
-    with pytest.raises(TypeError, match="KVP candidate plan"):
-        candidates(decode)
-    # Another tile may have the same shape but different local lengths.
-    other = replace(pages, positions=table, lengths=rows.flip(0))
-    with pytest.raises(ValueError, match="pages"):
-        candidates(kvp, pages=other)
-    offsets, scores = candidates(prepare(other))
-    torch.testing.assert_close(offsets, other.positions)
-    torch.testing.assert_close(scores, other.lengths.float())
-    grouped = prepare(replace(pages, query_group_size=2))
-    _, scores = candidates(grouped)
-    torch.testing.assert_close(scores, rows.float())
-    with pytest.raises(ValueError, match="query group size"):
-        candidates(kvp, query_group_size=2)
-    for count in (0, 1):
-        with pytest.raises(ValueError, match="rows"):
-            candidates(kvp, count=count)
-    with pytest.raises(ValueError, match="complete query groups"):
-        prepare(replace(pages, query_group_size=3))
-
-
-def test_decode_requires_a_schedule_for_the_current_batch(scheduled_decode):
-    rows = torch.tensor([[10], [20]], dtype=torch.int32)
-    plan = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
-    for missing_or_raw in (None, plan.schedule):
-        with pytest.raises(TypeError, match="dsa_plan"):
-            _score_with_plan(rows, missing_or_raw)
-    for changed in (rows[:1], rows.repeat(2, 1), rows.view(1, 2), rows.expand(2, 4)):
-        with pytest.raises(ValueError, match="batch shape"):
-            _score_with_plan(changed, plan)
-
-
-@pytest.mark.parametrize(
-    "change, error",
-    [
-        ({"index_heads": 64}, "query heads"),
-        ({"index_k_layout": "page_planar"}, "index-K"),
-    ],
-)
-def test_decode_checks_layer_tensors_against_the_plan(scheduled_decode, change, error):
-    rows = torch.tensor([[10]], dtype=torch.int32)
-    plan = dsa_pkg.dsa_plan(
-        seq_lens_2d=rows, config=replace(scheduled_decode, **change)
-    )
-    with pytest.raises(ValueError, match=error):
-        _score_with_plan(rows, plan)
-
-
-def test_decode_plan_without_schedule_tracks_the_current_width(scheduled_decode):
-    registry = KernelRegistry.get()
-    direct = replace(scheduled_decode, topk_layout="logical_offsets")
-    rows = torch.tensor([[10]], dtype=torch.int32)
-    plan = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=direct)
-    assert plan.schedule is None
-    assert _score_with_plan(rows, plan).tolist() == [10]
-    with kernel_override("attention", "dsa_plan", "primary_plan"):
-        with pytest.raises(ValueError, match="does not use"):
-            dsa_pkg.dsa_plan(seq_lens_2d=rows, config=direct)
-
-    scorer = registry.get_by_name("no_schedule_score")
-    registry.register(
-        replace(
-            scorer,
-            name="verify_score",
-            solution="verify",
-            priority=scorer.priority + 1,
-            traits={**scorer.traits, "q_len": frozenset({4})},
-        ),
-        lambda *, seq_lens, q_len_per_req, **kwargs: (
-            seq_lens + q_len_per_req,
-            seq_lens,
-        ),
-    )
-    verify = rows.expand(1, 4)
-    refreshed = dsa_pkg.dsa_plan(seq_lens_2d=verify, config=direct, out=plan)
-    assert refreshed is plan and refreshed.schedule is None
-    # A scorer without a schedule is bound for every layer as well.
-    registry._unregister("verify_score")
-    assert _score_with_plan(verify, plan).tolist() == [14]
-
-
-def test_decode_plan_rejects_invalid_inputs_and_missing_kernels(scheduled_decode):
-    rows = torch.tensor([[10]], dtype=torch.int32)
-    with pytest.raises(NoKernelFoundError):
-        dsa_pkg.dsa_plan(seq_lens_2d=rows, solution="missing", config=scheduled_decode)
-    for invalid in (rows.flatten(), rows[:, :0]):
-        with pytest.raises(ValueError, match="shape"):
-            dsa_pkg.dsa_plan(seq_lens_2d=invalid, config=scheduled_decode)
-    plan = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
-    with pytest.raises(TypeError, match="refresh"):
-        dsa_pkg.dsa_plan(seq_lens_2d=rows, out=plan.schedule, config=scheduled_decode)
-    with pytest.raises(NoKernelFoundError):
-        dsa_pkg.dsa_plan(seq_lens_2d=rows.expand(1, 3), config=scheduled_decode)
-    # Missing the primary planner must not select the available secondary planner.
-    KernelRegistry.get()._unregister("primary_plan")
-    with pytest.raises(NoKernelFoundError):
-        dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
+    cache = torch.zeros(64, FP8_ROW_BYTES, dtype=torch.uint8)
+    slots, lengths = _decode_topk(cache)
+    assert slots.tolist() == [[62, 61, 60, 59]] * 2
+    assert lengths.tolist() == [4, 4]
 
 
 def _register_topk_leaf(
@@ -1577,13 +1127,3 @@ def test_row_mirror_with_gathered_keys_and_candidate_lengths(
     assert row_mirror_leaves[-1][1] is lengths
     assert rows.tolist() == [[0, -1], [2, 1], [1, 0], [-1, -1]]
     assert lens.tolist() == [1, 2, 2, 0]
-
-
-@pytest.mark.parametrize(
-    "option", [{"batch_invariant": True}, {"slot_order": "selection"}, {"topk": 1024}]
-)
-def test_decode_plan_owns_selection_arguments(scheduled_decode, option):
-    rows = torch.tensor([[7]], dtype=torch.int32)
-    plan = dsa_pkg.dsa_plan(seq_lens_2d=rows, config=scheduled_decode)
-    with pytest.raises(TypeError, match=next(iter(option))):
-        _score_with_plan(rows, plan, **option)

@@ -803,8 +803,8 @@ def test_dsa_persistent_decode_preserves_global_pdl(
 ):
     for package in ("deep_gemm", "deep_ep"):
         pytest.importorskip(package)
-    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa
-    from tokenspeed_kernel.ops.attention.dsa import paged_topk
+    from dsa_helpers import make_dsa_decode_plan
+    from tokenspeed_kernel.ops.attention.dsa import dsa_decode_topk, paged_topk
 
     if not has_ragged_decode_topk():
         pytest.skip("CUDA persistent top-k is unavailable")
@@ -821,29 +821,33 @@ def test_dsa_persistent_decode_preserves_global_pdl(
     # belong to the request and be distinct, under either PDL setting.
     cache = torch.zeros(rows * columns, dim + 4, device="cuda", dtype=torch.uint8)
     lengths_2d = lengths[:, None].contiguous()
-    plan = dsa.deep_gemm_dsa_plan(page_size=page, seq_lens_2d=lengths_2d)
+    plan = make_dsa_decode_plan(
+        query,
+        weights,
+        lengths,
+        cache,
+        page_size=page,
+        topk=topk,
+        batch_invariant=False,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+        solution="deep_gemm",
+    )
     output = torch.empty(rows, topk, device="cuda", dtype=torch.int32)
     counts = torch.empty(rows, device="cuda", dtype=torch.int32)
 
     def forward():
-        return dsa.deep_gemm_dsa_decode_topk(
+        return dsa_decode_topk(
             query,
             weights,
             lengths,
             table,
-            page_size=page,
-            topk=topk,
             softmax_scale=1.0,
-            q_len_per_req=1,
             index_k_cache=cache,
             seq_lens_2d=lengths_2d,
             plan=plan,
             out=output,
             lens_out=counts,
-            initial_tokens=0,
-            local_tokens=0,
-            batch_invariant=False,
-            logits_dtype=torch.float32,
         )
 
     pdl_enabled(enabled)

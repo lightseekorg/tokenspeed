@@ -331,7 +331,8 @@ def i32_of_f32(v):
 # Monotone over all finite floats and +-inf; min identity 0xffffffff, max 0.
 # ---------------------------------------------------------------------------
 def fkey_bits(u):
-    """fkey on raw fp32 bits already held as Uint32."""
+    """Give both FP32 zeros the same key so ties use the logical index."""
+    u = Uint32(cutlass.select_(u == Uint32(0x80000000), Uint32(0), u))
     neg = Uint32(0) - (u >> Uint32(31))
     return u ^ (neg | cutlass.Uint32(0x80000000))
 

@@ -973,9 +973,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             page_size=pool.index_k_page_size,
             softmax_scale=indexer.weights_softmax_scale,
             index_k_format="mxfp4" if self.index_query_mxfp4 else "fp8_scaled",
-            weights_dtype=(
-                self.indexer_logits_dtype if self.index_query_mxfp4 else torch.float32
-            ),
+            weights_dtype=self.indexer_logits_dtype,
         )
         projected_q, index_query = projected.split(
             (q_b_rows, self.indexer.wq_b.weight.shape[0]), dim=-1

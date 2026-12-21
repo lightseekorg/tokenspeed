@@ -535,7 +535,7 @@ class GlmDsaSparseAttentionMixin:
     ``index_k_write_quantizes_query`` (default off) quantizes a decode round's
     index query in the launch of its index-K write (an ``fp8_scaled`` plane,
     keys with ``key_norm``) and hands the decode top-k E4M3 queries with unit
-    scales and folded FP32 weights where the scorer supports them.
+    scales and folded weights in the scorer's precision where supported.
 
     A host that hands ``forward_dsa_core`` the index keys and head weights it
     projected itself (``index_key_weights``) gives its indexer
@@ -1968,7 +1968,7 @@ class GlmDsaSparseAttentionMixin:
             written_index_query: Optional decode-round quantized index query
                 triple ``(q_quant, q_scales, folded_weights)`` from a launch
                 that also wrote the round's index keys: E4M3 queries, ``None``
-                scales, and FP32 folded weights under
+                scales, and folded weights in the logits dtype under
                 ``index_k_write_quantizes_query``, or MXFP4 codes, int32 UE8M0
                 scale words, and folded weights under ``index_query_mxfp4``.
                 The core then skips its index-K write. Every row must decode,
@@ -2203,6 +2203,10 @@ class GlmDsaSparseAttentionMixin:
                         key_norm=indexer_output.key_norm,
                         query=indexer_output.query_rows(0, num_attn_tokens),
                         query_weights=indexer_output.weights,
+                        weights_out=indexer_output.weights.new_empty(
+                            indexer_output.weights.shape,
+                            dtype=self.indexer_logits_dtype,
+                        ),
                         softmax_scale=self.indexer.weights_softmax_scale,
                     )
                 )

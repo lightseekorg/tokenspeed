@@ -268,6 +268,7 @@ def test_deterministic_decode_across_batches_and_graph_replay(pdl_mode) -> None:
         compile_monitor.mark_serving()
         try:
             assert torch.equal(select(9), expected)
+            assert logits[6 * q_len, : 8192 - q_len : 2].signbit().all()
         finally:
             compile_monitor.reopen_startup(())
 

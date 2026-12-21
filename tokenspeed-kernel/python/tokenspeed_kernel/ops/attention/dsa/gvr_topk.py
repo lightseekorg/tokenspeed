@@ -98,7 +98,6 @@ def gvr_decode_topk(
         out: Contiguous, 16-byte aligned int32 ``[rows, topk]`` output.
         deterministic: For FP32, break ties by lowest position and return
             positions in ascending order across batch sizes and kernel routes.
-            Normalizes signed zeros in the logits in place.
 
     Returns:
         ``out``: each row's selected columns. A row of at
@@ -109,10 +108,6 @@ def gvr_decode_topk(
             allocated the device's workspace or compiled this batch's decode
             plan; run one eager call (kernel warmup) before capture.
     """
-    if deterministic:
-        # GVR ranks raw float keys. Canonicalize -0 to +0 so equal zeros
-        # at the cutoff also select the lowest logical positions.
-        logits.add_(0.0)
     workspace = gvr_workspace(logits.device)
     # Deterministic GVR requires PDL off. The plan key must match the launch,
     # including the prefill plans used for uncaptured serving batches.

@@ -694,7 +694,9 @@ def test_fp8_decode_topk_matches_deep_gemm(
     # K3.1 supplies this signature directly from the write. Use deterministic
     # selection so ties cannot hide or mimic a second quantization.
     assert plan_trt.accepts_folded_fp8
-    q_fp8, folded = quantize_index_query_weights(q, weights, _SCALE)
+    q_fp8, folded = quantize_index_query_weights(
+        q, weights, _SCALE, weights_out=torch.empty_like(weights, dtype=logits_dtype)
+    )
     writer_slots, writer_lens = dsa_ops.dsa_decode_topk(
         q_fp8,
         folded,
@@ -727,11 +729,10 @@ def test_fp8_decode_topk_matches_deep_gemm(
             local_tokens=8,
         )
         _assert_same_selection(got_slots, got_lens, want_slots, want_lens)
-    score_weights = folded.to(logits_dtype)
     scores = paged_mqa.fp8_paged_mqa_logits(
         q_fp8,
         cache.view(-1, _PAGE * 132),
-        score_weights,
+        folded,
         table,
         seq_lens,
         page_size=_PAGE,
@@ -747,7 +748,7 @@ def test_fp8_decode_topk_matches_deep_gemm(
     scales = torch.full(
         (reqs * q_len, heads), UNIT_UE8M0_X4, dtype=torch.int32, device="cuda"
     )
-    _assert_deep_gemm_scores(scores, q_fp8, scales, cache, score_weights, sl2, table)
+    _assert_deep_gemm_scores(scores, q_fp8, scales, cache, folded, sl2, table)
     # BF16 logits use FlashInfer. Compare its selection order before page lookup.
     if logits_dtype == torch.bfloat16:
         from tokenspeed_kernel.ops.attention.dsa.flashinfer import row_invariant_topk

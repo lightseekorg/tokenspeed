@@ -254,8 +254,7 @@ if _decode_front is not None:
             page_size: Slots per plane page (64).
             softmax_scale: Score scale folded into the head weights.
             index_k_format: ``"fp8_scaled"`` or ``"mxfp4"``.
-            weights_dtype: Output dtype of the folded head weights (``float32``
-                for ``fp8_scaled``; ``float32`` or ``bfloat16`` for ``mxfp4``).
+            weights_dtype: Output dtype of the folded head weights, FP32 or BF16.
 
         Returns:
             ``(q_norm, projected, q_quant, q_scales, weights)``: ``[rows,
@@ -272,14 +271,9 @@ if _decode_front is not None:
                 f"{index_k_format!r}"
             )
         mxfp4 = index_k_format == "mxfp4"
-        if mxfp4:
-            if weights_dtype not in (torch.float32, torch.bfloat16):
-                raise ValueError(
-                    f"mxfp4 weights_dtype must be float32 or bfloat16, got {weights_dtype}"
-                )
-        elif weights_dtype != torch.float32:
+        if weights_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError(
-                f"fp8_scaled weights_dtype must be float32, got {weights_dtype}"
+                f"weights_dtype must be float32 or bfloat16, got {weights_dtype}"
             )
         expected_row_bytes = _FRONT_MXFP4_ROW_BYTES if mxfp4 else _FUSED_ROW_BYTES
         if not decode_front_rows_supported(q_a, kv_a, index_key, head_weights):
