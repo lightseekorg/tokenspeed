@@ -1300,6 +1300,23 @@ def test_host_tail_checkpoint_eviction_starts_hybrid_scheduler(enabled):
     ts.Scheduler(cfg)
 
 
+def test_huffman_option_is_opt_in_and_requires_local_kernel_write_back():
+    base = ["--model", "x", "--kvstore-write-policy", "write_back"]
+    value = '{"packing":3,"table_path":"table.npz"}'
+    option = ["--kvstore-huffman-config", value]
+    assert prepare_server_args(base).kvstore_huffman_config is None
+    assert prepare_server_args([*base, *option]).kvstore_huffman_config == value
+    for invalid in (
+        ["--model", "x"],
+        [*base, "--kvstore-io-backend", "direct"],
+        [*base, "--attn-tp-size", "2"],
+    ):
+        with pytest.raises(ValueError, match="--kvstore-huffman-config"):
+            prepare_server_args([*invalid, *option])
+    with pytest.raises(ValueError, match="--kvstore-huffman-config"):
+        prepare_server_args([*base, "--kvstore-huffman-config", "{}"])
+
+
 @pytest.mark.parametrize("watermark, fraction", [(None, None), (0.95, 0.5), (0.8, 1.0)])
 def test_device_eviction_watermark_reaches_scheduler(watermark, fraction):
     flags = ["--model", "x", "--disable-kvstore"]

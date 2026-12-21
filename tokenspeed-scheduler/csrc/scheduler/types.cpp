@@ -87,6 +87,18 @@ PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
 
 void SchedulerConfig::Validate() const {
     const auto eviction = ResolveEvictionConfig();
+    if (host_tails) {
+        const auto& tails = *host_tails;
+        if (tails.group >= cache_groups.size() || tails.parts <= 0 || tails.tail_slots_per_parent <= 0)
+            throw std::invalid_argument("Scheduler: invalid Host tail group or packing");
+        // Remote writers and joint GDS placements do not carry tail reservations.
+        if (host_write_policy != HostWritePolicy::kWriteBack || HasDiskCache() || peer_config || shared_l2_config ||
+            eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || cache_groups[tails.group].shard_count != 1 ||
+            cache_groups[tails.group].attn_kind != AttnKind::kFull)
+            throw std::invalid_argument("Scheduler: Host tails require local unsharded full KV with LRU write-back");
+        if (HasSnapshotPool() && snapshot_group_packing.empty())
+            throw std::invalid_argument("Scheduler: Host tails require explicit raw snapshot packing");
+    }
     if (evict_host_tail_checkpoints_first && host_write_policy != HostWritePolicy::kWriteBack) {
         throw std::invalid_argument("--kvstore-evict-tail-checkpoints-first requires write_back");
     }
@@ -495,22 +507,26 @@ void SchedulerConfig::Validate() const {
             "Scheduler: prefill_interval_min_decoding (--prefill-interval-min-decoding) requires "
             "max_consecutive_prefill_rounds (--max-consecutive-prefill-rounds) > 0");
     }
-    if (HasHostCache() || HasSnapshotPool()) {
-        if (host_group_packing.size() != cache_groups.size()) {
+    if (!snapshot_group_packing.empty() && !HasSnapshotPool()) {
+        throw std::invalid_argument("Scheduler: snapshot packing requires a snapshot pool");
+    }
+    const auto validate_packing = [&](const auto& packing, std::int64_t parents) {
+        if (packing.size() != cache_groups.size()) {
             throw std::invalid_argument("Scheduler: Host pools require explicit packing for every cache group");
         }
         for (std::size_t i = 0; i < cache_groups.size(); ++i) {
-            const std::int32_t packing = host_group_packing[i];
-            if (packing <= 0 || packing % cache_groups[i].shard_count != 0) {
+            if (packing[i] <= 0 || packing[i] % cache_groups[i].shard_count != 0) {
                 throw std::invalid_argument("Scheduler: Host packing must be positive and divisible by shard_count");
             }
-            const std::int64_t parents =
-                std::max({host_allocator.NumUsableBlocks(), snapshot_allocator.NumUsableBlocks(),
-                          disk_allocator.NumUsableBlocks()});
-            if (parents * packing > std::numeric_limits<std::int32_t>::max()) {
+            if (parents * packing[i] > std::numeric_limits<std::int32_t>::max()) {
                 throw std::invalid_argument("Scheduler: Host cache block ids exceed int32 range");
             }
         }
+    };
+    if (HasHostCache() || HasSnapshotPool()) {
+        validate_packing(host_group_packing,
+                         std::max(host_allocator.NumUsableBlocks(), disk_allocator.NumUsableBlocks()));
+        if (HasSnapshotPool()) validate_packing(SnapshotGroupPacking(), snapshot_allocator.NumUsableBlocks());
     } else if (!host_group_packing.empty()) {
         throw std::invalid_argument("Scheduler: Host packing requires an L2 or snapshot pool");
     }

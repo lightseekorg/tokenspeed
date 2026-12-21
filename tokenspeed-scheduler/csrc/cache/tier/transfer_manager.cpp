@@ -287,6 +287,15 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     if (it == write_backs_.end()) {
         return {};
     }
+    if (const auto* host = coordinator_.Store().HostPool(); host && host->HostTails()) {
+        const auto& tails = host->HostTails();
+        std::vector<std::int32_t> blocks;
+        for (const StoreTicket& ticket : it->second.tickets) {
+            if (ticket.key.group_id == tails->Config().group)
+                blocks.push_back(host->ResolveCacheBlockId(ticket.key.group_id, ticket.host_block_ref->Location()));
+        }
+        tails->Commit(blocks);
+    }
     // An eviction write-back's tickets publish through their segments: they
     // go with the op, and the segments hold the same Host blocks. Erasing the
     // record lands every StoreWait on the op.
