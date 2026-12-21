@@ -856,36 +856,71 @@ def zero_page_fields(
     )
 
 
-@triton.jit(do_not_specialize=["GROUPS", "WORK"])
-def _zero_page_groups_kernel(Arena, Plan, GROUPS, WORK, TILE: tl.constexpr):
-    lane = tl.arange(0, TILE)
+@triton.jit(do_not_specialize=["num_groups", "total_work"])
+def _zero_page_groups_kernel(
+    arena,
+    plan,
+    num_groups,
+    total_work,
+    tile: tl.constexpr,
+    vectorize: tl.constexpr,
+):
+    lane = tl.arange(0, tile)
+    if vectorize:
+        tile_words: tl.constexpr = tile // 4
+        w_lane = tl.arange(0, tile_words)
+        arena_i32 = arena.to(tl.pointer_type(tl.int32))
     pid = tl.program_id(0).to(tl.int64)
     # A work item is a tile of one field on one page. Adjacent groups can
     # have different physical page sizes and different numbers of fields.
-    for item in range(pid, WORK, tl.num_programs(0)):
+    for item in range(pid, total_work, tl.num_programs(0)):
         lo = 0
-        hi = GROUPS
+        hi = num_groups
         while lo < hi:
             mid = (lo + hi) // 2
-            end = tl.load(Plan + mid.to(tl.int64) * 5)
+            end = tl.load(plan + mid.to(tl.int64) * 5)
             if item >= end:
                 lo = mid + 1
             else:
                 hi = mid
         base = lo.to(tl.int64) * 5
-        start = tl.load(Plan + base - 5, lo > 0, 0)
-        page_begin = tl.load(Plan + base + 1)
-        nf = tl.load(Plan + base + 2)
-        tiles = tl.load(Plan + base + 3)
-        fields = tl.cast(tl.load(Plan + base + 4), tl.pointer_type(tl.int64))
+        start = tl.load(plan + base - 5, lo > 0, 0)
+        page_begin = tl.load(plan + base + 1)
+        nf = tl.load(plan + base + 2)
+        tiles = tl.load(plan + base + 3)
+        fields = tl.cast(tl.load(plan + base + 4), tl.pointer_type(tl.int64))
         local = item - start
         field_entry = local // tiles
-        page = tl.load(Plan + page_begin + field_entry // nf)
+        page = tl.load(plan + page_begin + field_entry // nf)
         field = fields + (field_entry % nf) * 3
         offset = tl.load(field) + page * tl.load(field + 1)
         size = tl.load(field + 2)
-        byte = (local % tiles) * TILE + lane
-        tl.store(Arena + offset + byte, tl.full((TILE,), 0, tl.uint8), byte < size)
+        tile_byte = (local % tiles) * tile
+        if tile_byte < size:
+            rem = size - tile_byte
+            if vectorize:
+                if ((offset | size) & 15) == 0:
+                    # 16-byte aligned base and byte count enable 128-bit stores.
+                    base_vec = (offset + tile_byte) >> 4
+                    dst = arena_i32 + base_vec * 4
+                    rem_words = rem >> 2
+                    tl.store(
+                        dst + w_lane,
+                        tl.zeros((tile_words,), dtype=tl.int32),
+                        w_lane < rem_words,
+                    )
+                else:
+                    tl.store(
+                        arena + offset + tile_byte + lane,
+                        tl.zeros((tile,), dtype=tl.uint8),
+                        lane < rem,
+                    )
+            else:
+                tl.store(
+                    arena + offset + tile_byte + lane,
+                    tl.zeros((tile,), dtype=tl.uint8),
+                    lane < rem,
+                )
 
 
 @register_kernel(
@@ -909,6 +944,8 @@ def ascend_triton_zero_page_groups(backing, groups):
         groups,
         tile=16384,
         programs=_npu_vector_core_count(backing.device.index or 0),
+        vectorize=False,
+        num_warps=4,
     )
 
 
@@ -929,8 +966,10 @@ def triton_zero_page_groups(
     _launch_zero_page_groups(
         backing,
         groups,
-        tile=1024,
+        tile=4096,
         programs=8 * current_platform().sm_count,
+        vectorize=backing.data_ptr() % 16 == 0,
+        num_warps=2,
     )
 
 
@@ -940,9 +979,29 @@ def _launch_zero_page_groups(
     *,
     tile: int,
     programs: int,
+    vectorize: bool,
+    num_warps: int,
 ) -> None:
-    """Pack ``groups`` into one pinned descriptor and clear them in one launch
-    of at most ``programs`` programs, each zeroing ``tile`` bytes at a time."""
+    """Pack ``groups`` into one pinned descriptor and clear them in one launch.
+
+    Args:
+        backing: Contiguous 1-D uint8 KV-cache arena tensor on the target
+            device.
+        groups: Sequence of ``(page_ids, fields, max_bytes)`` tuples describing
+            each group's host page IDs, int64 ``[num_fields, 3]`` descriptors
+            ``(base, stride, size)``, and largest field byte size.
+        tile: Byte width cleared per work item; must be divisible by 16 when
+            ``vectorize`` is True.
+        programs: Maximum number of Triton programs to launch.
+        vectorize: When True, emit 32-bit vectorized stores for fields whose
+            starting offset and byte size are 16-byte aligned. Requires
+            ``backing.data_ptr() % 16 == 0``.
+        num_warps: Warp count per Triton program.
+    """
+    if vectorize and (tile % 16 != 0 or backing.data_ptr() % 16 != 0):
+        raise ValueError(
+            "vectorize requires 16-byte aligned backing and tile divisible by 16"
+        )
     n = len(groups)
     if not n:
         return
@@ -970,7 +1029,15 @@ def _launch_zero_page_groups(
     device_plan = host.to(backing.device, non_blocking=True)
     if work:
         grid = min(work, programs)
-        _zero_page_groups_kernel[(grid,)](backing, device_plan, n, work, tile)
+        _zero_page_groups_kernel[(grid,)](
+            backing,
+            device_plan,
+            n,
+            work,
+            tile,
+            vectorize=vectorize,
+            num_warps=num_warps,
+        )
 
 
 @triton.jit(do_not_specialize=["num_fields"])
