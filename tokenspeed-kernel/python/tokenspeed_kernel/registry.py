@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -30,7 +31,7 @@ from enum import IntEnum
 from functools import partial
 from threading import Condition, get_ident
 from types import FrameType
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import torch
@@ -65,6 +66,14 @@ def _is_deferred_ref(impl: Any) -> bool:
     return False
 
 
+def _is_builtin_registration(spec: KernelSpec, impl: Callable) -> bool:
+    prefix = f"{__package__}."
+    if spec.registration_module:
+        return spec.registration_module.startswith(prefix)
+    module = getattr(impl, "__module__", "")
+    return isinstance(module, str) and module.startswith(prefix)
+
+
 def _apply_profiling(
     spec: KernelSpec, impl: Callable, profile: OpProfile | None
 ) -> Callable:
@@ -75,12 +84,22 @@ def _apply_profiling(
         wrap_op_for_profiling,
     )
 
-    contract = default_engine_contract(spec)
-    if contract is not None:
-        impl = profile_engine_contract(
-            compute_type=contract[0], contract_id=contract[1]
-        )(impl)
-    resolved_profile = profile if profile is not None else default_op_profile(spec)
+    is_builtin = _is_builtin_registration(spec, impl)
+    if is_builtin and not isinstance(impl, type):
+        contract = default_engine_contract(spec)
+        if contract is not None:
+            impl = profile_engine_contract(
+                compute_type=contract[0], contract_id=contract[1]
+            )(impl)
+    resolved_profile = (
+        profile
+        if profile is not None
+        else (
+            default_op_profile(spec)
+            if is_builtin and not isinstance(impl, type)
+            else None
+        )
+    )
     if resolved_profile is not None:
         impl = wrap_op_for_profiling(impl, spec=spec, profile=resolved_profile)
     return impl
@@ -332,6 +351,7 @@ class RegistrySnapshot:
     by_name: dict[str, KernelSpec]
     impls: dict[str, Callable | ImportRef[Callable]]
     resolved_impls: dict[str, Callable]
+    deferred_profiles: dict[str, OpProfile | None] = field(default_factory=dict)
 
 
 class KernelRegistry:
@@ -395,9 +415,10 @@ class KernelRegistry:
         profile: OpProfile | None = None,
     ) -> None:
         """Register a kernel and optionally profile a synchronous function."""
+        deferred_profile: OpProfile | None = None
         if profile is not None:
             if _is_deferred_ref(impl):
-                self._deferred_profiles[spec.name] = profile
+                deferred_profile = profile
             else:
                 from tokenspeed_kernel.op_profile import wrap_op_for_profiling
 
@@ -434,6 +455,8 @@ class KernelRegistry:
 
             self._by_name[spec.name] = spec
             self._impls[spec.name] = impl
+            if deferred_profile is not None:
+                self._deferred_profiles[spec.name] = deferred_profile
             self._revision += 1
             self._resolved_impls.pop(spec.name, None)
             self._resolved_specs.pop(spec.name, None)
@@ -452,6 +475,7 @@ class KernelRegistry:
                 by_name=dict(self._by_name),
                 impls=dict(self._impls),
                 resolved_impls=dict(self._resolved_impls),
+                deferred_profiles=dict(self._deferred_profiles),
             )
 
     def restore(self, snapshot: RegistrySnapshot) -> None:
@@ -463,6 +487,7 @@ class KernelRegistry:
             self._by_name = dict(snapshot.by_name)
             self._impls = dict(snapshot.impls)
             self._resolved_impls = dict(snapshot.resolved_impls)
+            self._deferred_profiles = dict(snapshot.deferred_profiles)
             self._revision += 1
             self._resolved_specs.clear()
             self._selection_cache.clear()

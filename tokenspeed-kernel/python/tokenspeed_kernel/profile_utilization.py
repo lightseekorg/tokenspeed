@@ -1320,7 +1320,11 @@ def format_scope_nvtx_label(
 
 
 def analyze_utilization(
-    report: dict[str, Any], timings: list[ScopeTiming], hardware: HardwareProfile
+    report: dict[str, Any],
+    timings: list[ScopeTiming],
+    hardware: HardwareProfile,
+    *,
+    descendant_ops: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
     by_label = {t.trace_label: t for t in timings}
     if len(by_label) != len(timings):
@@ -1338,12 +1342,19 @@ def analyze_utilization(
         if kind == "op":
             entries = [op_costs[record["trace_label"]]]
         else:
-            children = [
-                lbl
-                for lbl in op_costs
-                if timing.start_timestamp <= by_label[lbl].start_timestamp
-                and by_label[lbl].end_timestamp <= timing.end_timestamp
-            ]
+            if descendant_ops is not None and record["trace_label"] in descendant_ops:
+                children = [
+                    lbl
+                    for lbl in descendant_ops[record["trace_label"]]
+                    if lbl in op_costs
+                ]
+            else:
+                children = [
+                    lbl
+                    for lbl in op_costs
+                    if timing.start_timestamp <= by_label[lbl].start_timestamp
+                    and by_label[lbl].end_timestamp <= timing.end_timestamp
+                ]
             entries = [op_costs[lbl] for lbl in children]
         metrics = scope_row(kind, record, entries, timing.gpu_duration_ns, hardware)
         if kind == "op":

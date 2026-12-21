@@ -46,7 +46,7 @@ communication_capacities:
       conversion_reason: "Eighteen verified NVLink 4.0 links at 25 GB/s each per direction (450 GB/s uni / 900 GB/s bi).",
       normalization_reason: "NCCL-tests equivalent bytes per rank over the full op span."}
   - {<<: *ipc, id: nvlink4-eighteen-link-trtllm-ipc-twoshot, algorithm: twoshot}
-  - {<<: *ipc, id: nvlink4-eighteen-link-triton-rsag-multimem, backend: triton, algorithm: rsag, protocol: multimem, link_version: 7, link_generation: "5.0"}
+  - {<<: *ipc, id: nvlink4-eighteen-link-triton-rsag-multimem, backend: triton, algorithm: rsag, protocol: multimem}
   - {<<: *ipc, id: nvlink4-eighteen-link-trtllm-mnnvl-oneshot, protocol: mnnvl,
      normalization: trtllm_mnnvl_oneshot_remote_payload,
      normalization_source_id: nvidia-cuda-multicast, addressing_source_id: nvidia-cuda-multicast,

@@ -1023,12 +1023,11 @@ class DeviceHandle:
                     finally:
                         unregister_comm_lifecycle_owner(owner)
 
-        if self._executor.utilization_profile is not None:
+        utilization_profile = getattr(self._executor, "utilization_profile", None)
+        if utilization_profile is not None:
             with allow_host_sync("close utilization profile"):
                 _collect_lifecycle_error(self.synchronize, close_errors)
-                _collect_lifecycle_error(
-                    self._executor.utilization_profile.close, close_errors
-                )
+                _collect_lifecycle_error(utilization_profile.close, close_errors)
 
         model = self._executor.model_runner.model
         if isinstance(model, PeerWeightOwner):
@@ -1403,28 +1402,34 @@ class DeviceHandle:
             executor.mark_remote_cache_ready(remote_cache_slot)
 
     def utilization_backend(self) -> str | None:
-        """Return the configured utilization profiling backend ('torch' or 'nvtx'), if any."""
-        profile = self._executor.utilization_profile
+        """Return the configured utilization profiling backend ('torch', 'nvtx', or 'cupti'), if any."""
+        profile = getattr(self._executor, "utilization_profile", None)
         if profile is not None:
             return profile.config.backend
         return None
 
     def start_utilization_window(self) -> bool:
         """Start the profiling window and report whether CUDA collection is running."""
-        profile = self._executor.utilization_profile
+        profile = getattr(self._executor, "utilization_profile", None)
         if profile is not None:
             return profile.start_window()
         return False
 
     def stop_utilization_window(self) -> None:
         """Flush CPU-ready profile records only, without querying GPU events."""
-        profile = self._executor.utilization_profile
+        profile = getattr(self._executor, "utilization_profile", None)
         if profile is not None:
             profile.stop_window()
 
+    def abort_utilization_window(self) -> None:
+        """Idempotently unwind a started utilization window after a peer startup failure."""
+        profile = getattr(self._executor, "utilization_profile", None)
+        if profile is not None:
+            profile.abort_window()
+
     def annotate_utilization_torch_trace(self, trace_path: str) -> str | None:
         """Annotate an exported torch.profiler Chrome trace with Op/Layer MFU and MBU."""
-        profile = self._executor.utilization_profile
+        profile = getattr(self._executor, "utilization_profile", None)
         if profile is not None:
             summary = profile.annotate_torch_trace_file(trace_path)
             return str(summary) if summary is not None else None

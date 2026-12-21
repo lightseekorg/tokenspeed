@@ -33,7 +33,8 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from functools import lru_cache, partial, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+from collections.abc import Callable, Iterator
 from urllib.parse import quote
 
 import torch
@@ -892,6 +893,9 @@ def prepare_torch_dense_gemm_metadata(
         dtype = torch.float32
     else:
         return
+    out_dtype = arguments.get("out_dtype")
+    if isinstance(out_dtype, torch.dtype) and out_dtype not in (dtype, torch.float32):
+        return
     compute_type = {torch.bfloat16: "bf16_tensor", torch.float16: "fp16_tensor"}.get(
         dtype
     )
@@ -978,7 +982,7 @@ def _prepare_dsa_prefill_metadata(arguments: dict[str, Any]) -> None:
         return
     num_kv_rows = 1
     if isinstance(cache, torch.Tensor) and cache.ndim >= 2:
-        for d in cache.shape[:-2]:
+        for d in cache.shape[:-1]:
             num_kv_rows *= d
     else:
         num_kv_rows = 0
@@ -1003,7 +1007,25 @@ def _prepare_dsa_prefill_metadata(arguments: dict[str, Any]) -> None:
 
 
 def _prepare_mha_decode_metadata(arguments: dict[str, Any]) -> None:
-    """Record effective attended KV tokens for MHA decode without host sync."""
+    """Record causal visible pairs, touched KV rows, and engine contract for MHA decode."""
+    metadata = current_op_metadata()
+    q = arguments.get("q")
+    v_cache = arguments.get("v_cache")
+    if (
+        metadata is not None
+        and torch.version.hip is None
+        and not torch.is_autocast_enabled("cuda")
+        and isinstance(q, torch.Tensor)
+        and isinstance(v_cache, torch.Tensor)
+        and q.is_cuda
+        and v_cache.is_cuda
+        and q.dtype == v_cache.dtype
+    ):
+        ct = {torch.bfloat16: "bf16_tensor", torch.float16: "fp16_tensor"}.get(q.dtype)
+        if ct is not None:
+            metadata["compute_type"] = ct
+            metadata["compute_type_source"] = f"mha.triton_mha_decode.{ct}.v1"
+
     cache_seqlens = arguments.get("cache_seqlens")
     if not isinstance(cache_seqlens, torch.Tensor) or not cache_seqlens.is_cuda:
         return
@@ -1012,13 +1034,19 @@ def _prepare_mha_decode_metadata(arguments: dict[str, Any]) -> None:
     max_seqlen_q = arguments.get("max_seqlen_q", 1)
     wl = int(window_left) if window_left is not None else -1
     ws = int(window_sink) if window_sink is not None else 0
-    mq = int(max_seqlen_q) if max_seqlen_q is not None else 1
+    mq = max(int(max_seqlen_q) if max_seqlen_q is not None else 1, 1)
 
     def _summarize_mha_kv() -> torch.Tensor:
         lens = cache_seqlens.clamp(min=0).to(torch.int64)
+        q_idx = torch.arange(mq, device=lens.device, dtype=torch.int64)
+        causal_ends = (lens.unsqueeze(1) - mq + 1 + q_idx.unsqueeze(0)).clamp(min=0)
         if wl >= 0:
-            lens = lens.clamp(max=wl + max(ws, 0) + max(mq, 1))
-        return lens.sum().view(1)
+            visible = causal_ends.clamp(max=wl + 1 + max(ws, 0))
+            touched = lens.clamp(max=wl + mq + max(ws, 0))
+        else:
+            visible = causal_ends
+            touched = lens
+        return torch.stack((visible.sum(), touched.sum()))
 
     record_integer_selection("mha_decode_kv_sum", _summarize_mha_kv)
 
@@ -1181,10 +1209,6 @@ _BUILTIN_ENGINE_CONTRACTS: dict[tuple[str, str, str], tuple[str, str]] = {
     ("attention", "dsa_decode", "triton_dsa_decode"): (
         "bf16_tensor",
         "dsa.triton_dsa_decode.bf16_tensor.v1",
-    ),
-    ("attention", "mha_decode_with_kvcache", "triton_mha_decode_with_kvcache"): (
-        "bf16_tensor",
-        "mha.triton_mha_decode.bf16_tensor.v1",
     ),
     ("moe", "apply", "flashinfer_cutlass_fp8_moe_apply"): (
         "fp8_e4m3_tensor",

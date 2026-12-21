@@ -276,7 +276,11 @@ def _fused_qkv_split_l2norm_kernel(  # noqa: E501
     "attention",
     "qkv_split",
     implementation="triton_fused_qkv_split_gdn_prefill",
-    profile=OpProfile("qkv_split.v1", scalar_args=("fuse_l2norm",)),
+    profile=OpProfile(
+        "qkv_split.v1",
+        scalar_args=("fuse_l2norm",),
+        integer_tensor_args=("valid_tokens",),
+    ),
 )
 def fused_qkv_split_gdn_prefill(
     mixed_qkv: torch.Tensor,

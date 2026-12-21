@@ -72,7 +72,7 @@ def _eager_host_control_input(op_name, implementation, source_sha256, name, tens
         op_name == "conv.causal_conv1d_prefill"
         and implementation == "triton_causal_conv1d_prefill"
         and source_sha256
-        == "3690fc37b35570010b4492cafcd90f8295e6926c30a20b42537857d1210ec3fa"
+        == "ea8392048dfbf8111f5e99f99b9ecf08f8fa9842d5fb6cb85ebd48837146d6d7"
         and name == "prefill_metadata.cu_seqlens_cpu"
         and tensor["device"] == "cpu"
         and tensor["dtype"] == "torch.int64"
@@ -750,7 +750,14 @@ def _mla_cache_copy(op: OpRecord, *, hbm_policy: str, scatter: bool) -> OpCost:
         raise ValueError("MLA cache copy requires colocated tensors")
     active_rows = rows if written_rows is None else written_rows
     cache_bytes = active_rows * (cache.logical_bytes // prod(cache.shape[:-2]))
-    split_bytes = nope.logical_bytes + rope.logical_bytes
+    if scatter and written_rows is not None:
+        split_bytes = (
+            0
+            if rows == 0
+            else active_rows * ((nope.logical_bytes + rope.logical_bytes) // rows)
+        )
+    else:
+        split_bytes = nope.logical_bytes + rope.logical_bytes
     reads, writes = (
         (split_bytes + _read_bytes(op, "write_mask"), cache_bytes)
         if scatter
@@ -1094,21 +1101,35 @@ def _dsa_prefill(op: OpRecord, *, hbm_policy: str) -> OpCost:
         raise ValueError("DSA prefill query/output geometry mismatch")
     heads, kdim = q.shape[1], latent + rope
     flops = 2 * valid_kv * heads * (kdim + latent)
-    num_cache_rows = prod(cache.shape[:-2])
+    if len(cache.shape) < 2:
+        raise ValueError("DSA prefill requires >=2D KV cache tensor")
+    num_cache_rows = prod(cache.shape[:-1])
+    if num_cache_rows < 1:
+        raise ValueError("DSA prefill KV cache row count must be positive")
     row_bytes = cache.logical_bytes // num_cache_rows
-    if unique_rows >= 0:
-        kv_rows = unique_rows
-    else:
-        max_k = op.scalar_args.get("max_seqlen_k")
-        kv_rows = min(valid_kv, max_k) if type(max_k) is int and max_k > 0 else valid_kv
+    compute_type = _matmul_compute_type(op, q, cache)
+    writes = out.logical_bytes + (
+        op.outputs["return[1]"].logical_bytes if "return[1]" in op.outputs else 0
+    )
+    if unique_rows < 0:
+        return OpCost(
+            flops,
+            compute_type,
+            None,
+            None,
+            None,
+            "dsa_prefill.v1",
+            (
+                "useful sparse QK^T and PV matmuls over actual valid selected KV tokens",
+                "softmax, scaling and masked padding slots excluded from useful FLOPs",
+                "unique referenced KV row count unavailable past snapshot threshold; HBM traffic unavailable",
+            ),
+        )
     reads = (
         q.logical_bytes
         + topk_slots.logical_bytes
         + _read_bytes(op, "topk_lens")
-        + kv_rows * row_bytes
-    )
-    writes = out.logical_bytes + (
-        op.outputs["return[1]"].logical_bytes if "return[1]" in op.outputs else 0
+        + unique_rows * row_bytes
     )
     return _logical_cost(
         hbm_policy,
@@ -1121,7 +1142,7 @@ def _dsa_prefill(op: OpRecord, *, hbm_policy: str) -> OpCost:
             "softmax, scaling and masked padding slots excluded from useful FLOPs",
             "unique referenced KV rows read once under logical_io_once; tile reloads excluded",
         ),
-        compute_type=_matmul_compute_type(op, q, cache),
+        compute_type=compute_type,
     )
 
 
@@ -1155,17 +1176,35 @@ def _dsa_decode(op: OpRecord, *, hbm_policy: str) -> OpCost:
     if kdim != latent + rope or out.shape not in (expected_out, (tokens, heads, latent)):
         raise ValueError("DSA decode query/output geometry mismatch")
     flops = 2 * valid_kv * heads * (kdim + latent)
-    elem_bytes = cache.logical_bytes // prod(cache.shape)
-    row_bytes = cache.shape[-1] * elem_bytes
-    kv_rows = unique_rows if unique_rows >= 0 else valid_kv
+    if len(cache.shape) < 2:
+        raise ValueError("DSA decode requires >=2D KV cache tensor")
+    num_cache_rows = prod(cache.shape[:-1])
+    if num_cache_rows < 1:
+        raise ValueError("DSA decode KV cache row count must be positive")
+    row_bytes = cache.logical_bytes // num_cache_rows
+    compute_type = _matmul_compute_type(op, q, cache)
+    writes = out.logical_bytes + (
+        op.outputs["return[1]"].logical_bytes if "return[1]" in op.outputs else 0
+    )
+    if unique_rows < 0:
+        return OpCost(
+            flops,
+            compute_type,
+            None,
+            None,
+            None,
+            "dsa_decode.v1",
+            (
+                "useful sparse QK^T and PV matmuls over actual valid selected KV tokens",
+                "softmax, scaling and masked padding slots excluded from useful FLOPs",
+                "unique referenced KV row count unavailable past snapshot threshold; HBM traffic unavailable",
+            ),
+        )
     reads = (
         q.logical_bytes
         + topk_slots.logical_bytes
         + _read_bytes(op, "topk_lens")
-        + kv_rows * row_bytes
-    )
-    writes = out.logical_bytes + (
-        op.outputs["return[1]"].logical_bytes if "return[1]" in op.outputs else 0
+        + unique_rows * row_bytes
     )
     return _logical_cost(
         hbm_policy,
@@ -1176,9 +1215,9 @@ def _dsa_decode(op: OpRecord, *, hbm_policy: str) -> OpCost:
         assumptions=(
             "useful sparse QK^T and PV matmuls over actual valid selected KV tokens",
             "softmax, scaling and masked padding slots excluded from useful FLOPs",
-            "selected KV rows read once under logical_io_once; tile reloads excluded",
+            "unique referenced KV rows read once under logical_io_once; tile reloads excluded",
         ),
-        compute_type=_matmul_compute_type(op, q, cache),
+        compute_type=compute_type,
     )
 
 
@@ -1192,22 +1231,26 @@ def _mha_decode_with_kvcache(op: OpRecord, *, hbm_policy: str) -> OpCost:
     kv_sum_vals = op.tensor_values.get("mha_decode_kv_sum")
     if (
         kv_sum_vals is None
-        or len(kv_sum_vals) != 1
-        or type(kv_sum_vals[0]) is not int
-        or kv_sum_vals[0] < 0
+        or len(kv_sum_vals) not in (1, 2)
+        or any(type(v) is not int or v < 0 for v in kv_sum_vals)
     ):
         raise ValueError("MHA decode attended KV length summary unavailable")
-    total_kv = kv_sum_vals[0]
     max_seqlen_q = op.scalar_args.get("max_seqlen_q", 1)
     if type(max_seqlen_q) is not int or max_seqlen_q < 1:
         max_seqlen_q = 1
+    if len(kv_sum_vals) == 2:
+        visible_pairs, total_kv = kv_sum_vals
+    else:
+        if max_seqlen_q > 1:
+            raise ValueError("MHA decode causal pair summary unavailable for max_seqlen_q > 1")
+        visible_pairs = total_kv = kv_sum_vals[0]
     if len(q.shape) != 3 or len(k_cache.shape) < 3 or len(v_cache.shape) < 3:
         raise ValueError("MHA decode expects 3D q and >=3D KV cache tensors")
     _, hq, lk = q.shape
     hkv, lv = k_cache.shape[-2], v_cache.shape[-1]
     if k_cache.shape[-1] != lk or v_cache.shape[-2] != hkv:
         raise ValueError("MHA decode KV head/dim geometry mismatch")
-    flops = 2 * total_kv * max_seqlen_q * hq * (lk + lv)
+    flops = 2 * visible_pairs * hq * (lk + lv)
     k_elem = k_cache.logical_bytes // prod(k_cache.shape)
     v_elem = v_cache.logical_bytes // prod(v_cache.shape)
     # When block-draft expands query_width rows per request into cache_seqlens,
@@ -1254,9 +1297,25 @@ def _qkv_split(op: OpRecord, *, hbm_policy: str) -> OpCost:
     if op.scalar_args.get("fuse_l2norm") is True:
         raise ValueError("Fused L2Norm QKV split is not modeled")
     mixed = op.inputs.get("mixed_qkv")
-    if mixed is None or not op.outputs:
+    if mixed is None or not op.outputs or len(mixed.shape) < 1:
         raise ValueError("QKV split input/output metadata unavailable")
-    reads = mixed.logical_bytes + _read_bytes(op, "replay[1]", "replay[2]", "valid_tokens")
+    total_rows = mixed.shape[0]
+    if "valid_tokens" in op.inputs:
+        vt_vals = op.tensor_values.get("valid_tokens")
+        if (
+            vt_vals is None
+            or len(vt_vals) != 1
+            or type(vt_vals[0]) is not int
+            or vt_vals[0] < 0
+        ):
+            raise ValueError("QKV split valid_tokens snapshot unavailable")
+        live_rows = min(vt_vals[0], total_rows)
+        mixed_read_bytes = (
+            0 if total_rows == 0 else (mixed.logical_bytes // total_rows) * live_rows
+        )
+    else:
+        mixed_read_bytes = mixed.logical_bytes
+    reads = mixed_read_bytes + _read_bytes(op, "replay[1]", "replay[2]", "valid_tokens")
     writes = sum(t.logical_bytes for t in op.outputs.values()) + _read_bytes(
         op, "replay[0]"
     )
@@ -1268,7 +1327,7 @@ def _qkv_split(op: OpRecord, *, hbm_policy: str) -> OpCost:
         rule="qkv_split.v1",
         assumptions=(
             "pure QKV split/pack copy; zero model FLOPs",
-            "logical boundary input read once and split outputs written once",
+            "live mixed_qkv rows read once and full split output buffers written once",
         ),
     )
 
@@ -1781,36 +1840,6 @@ def _small_op(op: OpRecord, *, hbm_policy: str) -> OpCost:
                 word.logical_bytes + invalid.logical_bytes,
                 word.logical_bytes,
             )
-        elif rule == "longcat_residual_add.v1":
-            x, shared, y = _tensors(op, "residual tensor", "output", "shared")
-            if (
-                len(x.shape) != 2
-                or not (x.shape == shared.shape == y.shape)
-                or not (x.dtype == shared.dtype == y.dtype == "torch.bfloat16")
-                or not _same_device(x, shared, y)
-                or a.get("output_aliases")
-                or a.get("combine_order") not in {"rank", "slot"}
-                or op.autocast_enabled
-            ):
-                raise ValueError(
-                    "Routed/shared add requires matching BF16 partial tensors and no alias"
-                )
-            f, reads, writes = (
-                prod(x.shape),
-                x.logical_bytes + shared.logical_bytes,
-                y.logical_bytes,
-            )
-            contract = a.get("pytorch_add_engine_contract")
-            components = _simt_component(
-                f,
-                contract,
-                contract == "torch.bf16_add.sm90.vector8.b2.v1"
-                and x.shape == (1, 4096),
-                "BF16 add exact loaded SM90 vector8 source/artifact proof unavailable",
-            )
-            assumptions += (
-                "one add per actual local element; PyTorch BF16 storage does not establish arithmetic engine",
-            )
         elif rule == "sampling_broadcast.v1":
             tensor, ranks = op.inputs["tensor"], a["ranks"]
             if len(set(ranks)) != len(ranks) or a["src"] not in ranks:
@@ -1899,7 +1928,6 @@ def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
         "integer_mask_ids",
         "integer_special_mask",
         "mask_word",
-        "longcat_residual_add",
         "sampling_support",
         "sampling_broadcast",
     ):

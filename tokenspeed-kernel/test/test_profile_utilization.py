@@ -2611,3 +2611,143 @@ def test_prepare_torch_dense_gemm_and_half_tensor_metadata(monkeypatch):
         assert (meta.get("compute_type") if expected else meta) == (
             expected if expected else {}
         )
+
+
+def test_pr2588_review_regressions():
+    from pathlib import Path
+
+    from tokenspeed_kernel.import_ref import ImportRef
+    from tokenspeed_kernel.op_profile import OpProfile, OpRecord, TensorDescription
+    from tokenspeed_kernel.profile_costs import default_cost_registry
+    from tokenspeed_kernel.profile_utilization import HardwareProfile
+    from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+
+    def td(shape, dtype="torch.bfloat16", bpe=2, dev="cuda:0"):
+        n = 1
+        for d in shape:
+            n *= d
+        return TensorDescription(
+            device=dev,
+            dtype=dtype,
+            shape=shape,
+            stride=tuple(1 for _ in shape),
+            storage_offset=0,
+            logical_bytes=n * bpe,
+        )
+
+    def make_op(rule, inputs, outputs, scalar_args=None, tensor_values=None):
+        return OpRecord(
+            iter_id=0,
+            layer_id=0,
+            occurrence=0,
+            inner_id=0,
+            op_name="test.op",
+            implementation="test_impl",
+            cost_rule=rule,
+            inputs=inputs,
+            outputs=outputs,
+            cpu_start_ns=0,
+            cpu_duration_ns=1,
+            error=None,
+            trace_label="L0/op0",
+            autocast_enabled=False,
+            scalar_args=scalar_args or {},
+            tensor_values=tensor_values or {},
+        )
+
+    def eval_cost(op):
+        return costs._rules[op.cost_rule](op)
+
+    # 1. MHA decode causal pairs (mq=2, L=2 -> 3 visible pairs, 2 touched KV rows)
+    mha = make_op(
+        "mha_decode_with_kvcache.v1",
+        {
+            "q": td((2, 4, 64)),
+            "k_cache": td((4, 2, 64)),
+            "v_cache": td((4, 2, 64)),
+            "cache_seqlens": td((1,), "torch.int32", 4),
+        },
+        {"return": td((2, 4, 64))},
+        scalar_args={"max_seqlen_q": 2},
+        tensor_values={"mha_decode_kv_sum": (3, 2)},
+    )
+    mha_cost = eval_cost(mha)
+    assert mha_cost.useful_flops == 2 * 3 * 4 * (64 + 64)
+
+    # 2. DSA flat 2D cache & unavailable HBM when unique_rows < 0
+    dsa = make_op(
+        "dsa_prefill.v1",
+        {
+            "q": td((2, 4, 576)),
+            "kv_cache": td((128, 576)),
+            "topk_slots": td((2, 4), "torch.int32", 4),
+        },
+        {"return": td((2, 4, 512))},
+        scalar_args={"kv_lora_rank": 512, "qk_rope_head_dim": 64, "max_seqlen_k": 4},
+        tensor_values={"dsa_kv_summary": (8, -1)},
+    )
+    dsa_cost = eval_cost(dsa)
+    assert dsa_cost.useful_flops == 2 * 8 * 4 * (576 + 512)
+    assert dsa_cost.estimated_hbm_bytes is None
+
+    # 3. Masked MLA scatter scales source reads by active written_rows
+    scatter = make_op(
+        "mla_cache_scatter.v1",
+        {
+            "kv_buffer": td((8, 1, 576)),
+            "loc": td((4,), "torch.int32", 4),
+            "cache_k_nope": td((4, 512)),
+            "cache_k_rope": td((4, 64)),
+            "write_mask": td((4,), "torch.bool", 1),
+        },
+        {},
+        tensor_values={"write_mask_count": (0,)},
+    )
+    sc_cost = eval_cost(scatter)
+    assert sc_cost.logical_write_bytes == 0
+    assert (
+        sc_cost.logical_read_bytes
+        == scatter.inputs["loc"].logical_bytes
+        + scatter.inputs["write_mask"].logical_bytes
+    )
+
+    # 4. QKV split uses live valid_tokens for mixed_qkv reads
+    qkv = make_op(
+        "qkv_split.v1",
+        {
+            "mixed_qkv": td((8, 64)),
+            "valid_tokens": td((1,), "torch.int32", 4),
+        },
+        {"return[0]": td((1, 8, 2, 32))},
+        tensor_values={"valid_tokens": (2,)},
+    )
+    qkv_cost = eval_cost(qkv)
+    assert qkv_cost.logical_read_bytes == 2 * 64 * 2 + 4
+
+    # 5. H200 RSAG inherits NVLink 4.0 / version 6
+    h200_path = (
+        Path(__file__).resolve().parents[2]
+        / "docs/hardware-profiles/nvidia-h200-sxm-141gb.yaml"
+    )
+    h200 = HardwareProfile.from_file(h200_path)
+    rsag = [c for c in h200.communication_capacities if c["algorithm"] == "rsag"]
+    assert (
+        len(rsag) == 1
+        and rsag[0]["link_version"] == 6
+        and rsag[0]["link_generation"] == "4.0"
+    )
+
+    # 6. Registry deferred profile re-registration & snapshot/restore
+    reg = KernelRegistry()
+    spec = KernelSpec(name="plugin_ref", family="gemm", mode="mm", registration_module="ext_plugin.mod")
+    ref = ImportRef("tokenspeed_kernel.op_profile", "OpProfile")
+    p1 = OpProfile("torch_mm.v1")
+    p2 = OpProfile("fp8_block_mm.v1")
+    reg.register(spec, ref, profile=p1)
+    snap = reg.snapshot()
+    reg.register(spec, ref, profile=p2)
+    assert reg._deferred_profiles["plugin_ref"] is p2
+    reg.restore(snap)
+    assert reg._deferred_profiles["plugin_ref"] is p1

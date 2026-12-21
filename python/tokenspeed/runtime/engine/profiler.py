@@ -282,7 +282,7 @@ class Profiler:
             return None
         if isinstance(data, dict):
             backend = data.get("backend")
-            if backend in {"torch", "nvtx"}:
+            if backend in {"torch", "nvtx", "cupti"}:
                 return backend
         return None
 
@@ -329,6 +329,11 @@ class Profiler:
         # All validation must precede any state mutation: the event loop runs
         # _profile_batch_predicate on every batch, so a rejected request that
         # left partial profiler state behind would crash the scheduler.
+        if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and not activities:
+            return ProfileReqOutput(
+                success=False,
+                message="Utilization timelines require at least one profiling activity.",
+            )
         if self._configured_utilization_backend() == "torch" and not (
             "CPU" in activities and "GPU" in activities
         ):
@@ -478,6 +483,7 @@ class Profiler:
                 activity_map[a] for a in activities if a in activity_map
             ]
 
+        host_spans_started = False
         if torchprof_activities:
             try:
                 experimental_config = _all_thread_profile_config()
@@ -495,23 +501,50 @@ class Profiler:
             self.torch_profiler.start()
             if self._host_spans is not None:
                 self._host_spans.start()
+                host_spans_started = True
 
         early_collection = False
-        if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and self._device is not None:
+        if os.environ.get("TOKENSPEED_TIMELINE_CONFIG"):
             # Start the window after torch.profiler is armed (so every torch
             # scope falls inside the trace) and before cudaProfilerStart().
             self._timeline_window_started = True
-            try:
-                early_collection = self._device.start_utilization_window()
-            except Exception as exc:
-                logger.exception("Failed to start utilization window")
+            local_util_error: Exception | None = None
+            if self._device is not None:
+                try:
+                    early_collection = self._device.start_utilization_window()
+                except Exception as exc:
+                    logger.exception("Failed to start utilization window")
+                    local_util_error = exc
+            any_util_error = self._profile_sync(
+                local_error=local_util_error is not None
+            )
+            if any_util_error:
+                if local_util_error is None and self._device is not None:
+                    try:
+                        self._device.abort_utilization_window()
+                    except Exception:
+                        logger.exception("Failed to unwind utilization window")
                 if self.torch_profiler is not None:
-                    self.torch_profiler.stop()
-                    self.torch_profiler = None
+                    try:
+                        self.torch_profiler.stop()
+                    except Exception:
+                        logger.exception("Failed to stop torch profiler on unwind")
+                    finally:
+                        self.torch_profiler = None
+                if host_spans_started and self._host_spans is not None:
+                    try:
+                        self._host_spans.stop()
+                    except Exception:
+                        logger.exception("Failed to stop host spans on unwind")
                 self.init_profiler()
+                detail = (
+                    f"{local_util_error}"
+                    if local_util_error is not None
+                    else "a peer rank failed to start the utilization window"
+                )
                 return ProfileReqOutput(
                     success=False,
-                    message=f"Failed to start utilization window: {exc}. "
+                    message=f"Failed to start utilization window: {detail}. "
                     "Start a fresh engine/run to retry.",
                 )
 

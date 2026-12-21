@@ -1041,7 +1041,10 @@ def test_non_layer_submodules_are_not_labeled_as_model(tmp_path):
     profile.close()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Requires NVIDIA CUDA",
+)
 def test_cupti_backend_profiles_multibatch_cuda_graph_and_eager_perfetto(tmp_path):
     # Run in a fresh process because earlier torch.profiler tests retain Kineto's
     # single process-wide CUPTI subscriber.

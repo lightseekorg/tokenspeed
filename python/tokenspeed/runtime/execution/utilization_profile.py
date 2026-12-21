@@ -169,6 +169,8 @@ class RuntimeUtilizationProfile:
                 rank=rank,
                 hardware=self.hardware,
                 costs=self.costs,
+                max_metadata_bytes=config.max_metadata_bytes,
+                metadata_slots=config.metadata_slots,
             )
             self._nodes = self._cupti.nodes
         self._replays: GraphReplayCollector | None = None
@@ -180,6 +182,8 @@ class RuntimeUtilizationProfile:
         self._eager_stack: ExitStack | None = None
         self._eager_stream: torch.cuda.Stream | None = None
         self._torch_report: dict | None = None
+        self._deferred_finish_error: BaseException | None = None
+        self._eager_unavailable: str | None = None
         self._finished = self._capture_collection_started = False
         directory = Path(config.output_dir)
         directory.mkdir(parents=True, exist_ok=True)
@@ -364,14 +368,16 @@ class RuntimeUtilizationProfile:
             and torch.cuda.is_initialized()
         ):
             self._validated_hardware_for(torch.cuda.current_device())
-        if self._cupti is not None:
-            self._cupti.start()
+        self._deferred_finish_error = None
+        self._eager_unavailable = None
         if self._window.selected >= self.config.num_steps:
             self._window = ProfileWindow(
                 start_step=self.config.start_step, num_steps=self.config.num_steps
             )
             self._finished = False
         collector = self._collector()
+        if self._cupti is not None:
+            self._cupti.start()
         self._window.start()
         try:
             collector.emit(
@@ -385,12 +391,32 @@ class RuntimeUtilizationProfile:
             )
         except Exception:
             self._window.stop()
+            if self._cupti is not None:
+                self._cupti.abort()
             raise
         return self._capture_collection_started
 
+    def abort_window(self) -> None:
+        """Idempotently unwind a started profiling window without exporting reports."""
+        self._window.stop()
+        if self._cupti is not None:
+            self._cupti.abort()
+        if self._eager_stack is not None:
+            try:
+                self._finish_eager(RuntimeError("profiling window aborted"))
+            except Exception:
+                pass
+
     def stop_window(self, *, suffix: str | None = None):
         self._window.stop()
-        self._finish_eager(None)
+        try:
+            self._finish_eager(None)
+        finally:
+            if self._deferred_finish_error is not None:
+                err, self._deferred_finish_error = self._deferred_finish_error, None
+                if self._cupti is not None:
+                    self._cupti.abort()
+                raise err
         tag = f"rank-{self.rank}.{suffix}" if suffix else f"rank-{self.rank}"
         if self._cupti is not None:
             out_dir = Path(self.config.output_dir)
@@ -514,6 +540,11 @@ class RuntimeUtilizationProfile:
                 )
             except Exception as exc:
                 errors.append(exc)
+        if self._cupti is not None:
+            try:
+                self._cupti.abort()
+            except Exception as exc:
+                errors.append(exc)
         self.release_graphs()
         if self._replays is not None:
             try:
@@ -554,9 +585,11 @@ class RuntimeUtilizationProfile:
                 stack.enter_context(session.observe(observer))
                 with session.iteration(iter_id=step.serving_step, metadata=metadata):
                     yield
-            self._cupti.register_pending_eager(session, observer)
             if step.unavailable_reason is None:
+                self._cupti.register_pending_eager(session, observer)
                 step.bind_shared_eager("cupti")
+            else:
+                observer.discard()
             return
         if not self.graph_enabled:
             with self.session.batch_metadata(metadata):
@@ -615,18 +648,22 @@ class RuntimeUtilizationProfile:
         with ExitStack() as stack:
             self._watch_modules(stack, self.session)
             if not is_torch:
-                stack.enter_context(
-                    NvtxTimeline(
-                        self.session,
-                        costs=self.costs,
-                        hardware=hardware,
-                        stream=stream,
-                        max_scopes=self.config.max_scopes,
-                        output=self.output,
-                        max_metadata_bytes=self.config.max_metadata_bytes,
-                        serving=True,
+                try:
+                    stack.enter_context(
+                        NvtxTimeline(
+                            self.session,
+                            costs=self.costs,
+                            hardware=hardware,
+                            stream=stream,
+                            max_scopes=self.config.max_scopes,
+                            output=self.output,
+                            max_metadata_bytes=self.config.max_metadata_bytes,
+                            serving=True,
+                        )
                     )
-                )
+                except NvtxUnavailableError as error:
+                    self._eager_unavailable = f"eager_native_nvtx_unavailable: {error}"
+                    return
             self._eager_stream = stream
             self._eager_stack = stack.pop_all()
 
@@ -715,16 +752,26 @@ class RuntimeUtilizationProfile:
             if identity is None or self.graph_enabled or self._cupti is not None or self._finished:
                 yield
                 return
-            if self._eager_stack is None:
+            if self._eager_stack is None and self._eager_unavailable is None:
                 self._start_eager()
+            if self._eager_unavailable is not None:
+                identity.unavailable(self._eager_unavailable)
+                yield
+                return
             with self.session.iteration(iter_id=step, metadata=self.static_metadata):
                 yield
             if identity.unavailable_reason is None:
                 identity.bind_shared_eager(self.config.backend)
             if self._window.selected >= self.config.num_steps:
-                self._finish_eager(None)
+                try:
+                    self._finish_eager(None)
+                except OSError as exc:
+                    self._deferred_finish_error = exc
         except BaseException as error:
-            self._finish_eager(error)
+            try:
+                self._finish_eager(error)
+            except OSError as exc:
+                self._deferred_finish_error = exc
             raise
         finally:
             self.current_step = previous

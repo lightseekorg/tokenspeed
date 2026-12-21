@@ -34,7 +34,8 @@ from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from itertools import count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator
 
 import torch
 from tokenspeed_kernel.op_profile import (
@@ -335,7 +336,8 @@ class NvtxTimeline:
                 "schema": "tokenspeed.profile_eager_step/v1",
             }
         self.output.parent.mkdir(parents=True, exist_ok=True)
-        with self.output.open("x" if self.eager_step is not None else "w") as out:
+        mode = "x" if (self.serving or self.eager_step is not None) else "w"
+        with self.output.open(mode) as out:
             out.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
         self._finished = True
 

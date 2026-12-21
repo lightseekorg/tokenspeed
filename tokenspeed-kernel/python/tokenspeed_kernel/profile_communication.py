@@ -57,7 +57,7 @@ _MNNVL_FUSION_HEADER = (
     "thirdparty/cuda/csrc/include/flashinfer/comm/trtllm_mnnvl_allreduce_fusion.cuh"
 )
 _MNNVL_TWOSHOT_SOURCE_SHA256 = (
-    "e18ef6e6482ddc4d9660e4ee05bd0d1fc5b5162593b1191442783aa5695388bf"
+    "d71b43216bb08f28522fa260b8e0633fe44a8d3df4fcddf72a3c8f01da75ca01"
 )
 _MNNVL_ROUTE_SOURCES = (
     "thirdparty/cuda/trtllm.py",
