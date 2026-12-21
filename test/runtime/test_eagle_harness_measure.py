@@ -458,5 +458,48 @@ def test_speculative_serving_graphs_batches_up_to_its_capture_size(
     assert max(padded) == min(capture_size, 32)
 
 
+def test_measure_run_engine_runs_at_the_given_capture_size(monkeypatch) -> None:
+    """measure_run's engine graphs batches up to --max-cudagraph-capture-size,
+    as serving does; without it, up to the server's default."""
+    import transformers
+
+    from tokenspeed.runtime.configs import model_config
+    from tokenspeed.runtime.entrypoints import wire_driver
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.utils import hf_transformers_utils
+
+    engines = []
+
+    class Engine:
+        def __init__(self, args, **_) -> None:
+            engines.append(args)
+
+        def shutdown(self) -> None:
+            pass
+
+    def tokenizer(*_, **__):
+        return lambda text, add_special_tokens: {"input_ids": [1, 2, 3]}
+
+    monkeypatch.setattr(wire_driver, "WireDriver", Engine)
+    monkeypatch.setattr(hf_transformers_utils, "get_config", lambda *_, **__: None)
+    monkeypatch.setattr(model_config, "get_hf_text_config", lambda config: config)
+    monkeypatch.setattr(
+        transformers.AutoConfig, "from_pretrained", lambda *_, **__: None
+    )
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", tokenizer)
+    monkeypatch.setattr(measure_run, "measure_batch", lambda *_: True)
+    argv = [
+        "--model", "target", "--draft-model", "draft", "--run-dir", "run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "4", "--num-steps", "12",
+        "--num-draft-tokens", "16", "--start-bs", "8", "--max-bs", "8",
+        "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    measure_run.main(argv)
+    measure_run.main(argv + ["--max-cudagraph-capture-size", "256"])
+    assert "--max-cudagraph-capture-size" not in engines[0]
+    assert engines[1][-2:] == ["--max-cudagraph-capture-size", "256"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

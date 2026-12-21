@@ -210,7 +210,9 @@ run directory that serving reads (`--speculative-data-path RUN`):
 
    `--num-draft-tokens` is the widest verify the cost data serves: 16, the
    trees' default window; measure 32 to serve
-   `--speculative-num-draft-tokens 32`. On MI355X, 192 and 256 requests run
+   `--speculative-num-draft-tokens 32`. `--max-cudagraph-capture-size` is
+   the capture size you serve (default: the server's); batches past it
+   measure eager rounds. On MI355X, 192 and 256 requests run
    out of memory at 16k context: measure them into the same `RUN` in a second
    run with
    `--start-bs 192 --max-bs 256 --context-stop 8192 --gpu-memory-utilization 0.75`.
