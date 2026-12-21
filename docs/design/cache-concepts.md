@@ -15,6 +15,12 @@ Compute precision, fusion, and parallelism are local choices. The transfer plann
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+Peer readers validate the offered pages against each group's transfer policy.
+Aggregated engines publish missing policies in the peer descriptor even when
+memory saving is disabled. Full-history and sliding-window groups transfer
+their retained pages (`full_suffix`), and state groups transfer one checkpoint
+(`latest_snapshot`). The local cache recipe stays unchanged.
+
 The registered descriptor declares whether the replica reads as well as holds.
 A single-member reader uses the same offer, grant and close as a sharded one.
 Reader and holder count their own members. A one-member vote is local.
