@@ -1351,5 +1351,104 @@ def test_cdna5_moe_join_lane_spans_the_captured_k3_decode_rows(
     assert mod._amd_moe_join_lane(like, 3584 + 7168) is lane
 
 
+@pytest.mark.parametrize(
+    "rows,eligible",
+    [
+        (288, False),
+        (8063, False),
+        (8064, True),
+        (8119, True),
+        (8192, True),
+        (8193, False),
+    ],
+)
+def test_cdna5_moe_packed_prefill_window(monkeypatch, rows, eligible):
+    platform = SimpleNamespace(is_cdna5=True)
+    monkeypatch.setattr(kimi_k3, "current_platform", lambda: platform)
+    flags = dict(force_deterministic_rsag=False, batch_invariant_collectives=False)
+    monkeypatch.setattr(kimi_k3, "global_server_args_dict", flags)
+    moe = _make_moe(_SpyFork(), num_tokens=1)
+    moe.mapping.world_size = 8
+    moe.mapping.nnodes = 2
+    moe.mapping.moe.tp_size = 8
+    moe.mapping.moe.ep_size = 1
+    moe.execution_plan.use_native = True
+    moe.routed_hidden = 3584
+    like = torch.empty(rows, 7168, dtype=torch.bfloat16, device="meta")
+    assert kimi_k3._pack_moe_prefill(moe, like) is eligible
+    if eligible:
+        for flag in flags:
+            flags[flag] = True
+            assert not kimi_k3._pack_moe_prefill(moe, like)
+            flags[flag] = False
+        for obj, name, value in (
+            (platform, "is_cdna5", False),
+            (moe.mapping, "nnodes", 1),
+            (moe.mapping.moe, "ep_size", 8),
+            (moe.experts, "supports_out", False),
+        ):
+            with mock.patch.object(obj, name, value):
+                assert not kimi_k3._pack_moe_prefill(moe, like)
+
+
+@pytest.mark.parametrize(
+    "direct", [(True, True), (False, True), (True, False), (False, False)]
+)
+def test_packed_moe_reduction_uses_both_producers(monkeypatch, direct):
+    # Exercise the join with small inputs, including producers that return
+    # separate storage and an all-reduce that returns a new buffer.
+    rows = 5
+    hidden = torch.zeros(rows, 4)
+    routed = torch.arange(rows * 2).reshape(rows, 2).float()
+    shared = torch.arange(rows * 4).reshape(rows, 4).float() + 100
+    projection = mock.Mock(narrowed=True)
+    projection.forward_add3.return_value = hidden
+    group = object()
+    moe = _make_amd_moe(
+        _SpyFork(),
+        routed=routed,
+        shared=shared,
+        projection=projection,
+        norm=None,
+        mapping=SimpleNamespace(moe=SimpleNamespace(tp_ep_group=group)),
+    )
+    monkeypatch.setattr(kimi_k3, "can_acquire_all_reduce_outputs", lambda *args: False)
+    monkeypatch.setattr(kimi_k3, "_amd_moe_join_lane", lambda *args: None)
+    monkeypatch.setattr(kimi_k3, "_pack_moe_prefill", lambda *args: True)
+
+    def produce(x, s, fmt, count, cap, r, defer, **kwargs):
+        assert not defer and not kwargs.get("allow_weighted_slots")
+        assert r.is_contiguous() and s.is_contiguous()
+        return (
+            r.copy_(routed) if direct[0] else routed,
+            s.copy_(shared) if direct[1] else shared,
+        )
+
+    def reduce_pair(buf, process_group):
+        assert process_group is group and buf.shape == (3 * rows, 2)
+        assert torch.equal(buf[:rows], routed)
+        assert torch.equal(buf[rows:].view(rows, 4), shared)
+        return buf * 2
+
+    moe._replicated_moe_experts = produce
+    reduce = mock.Mock(side_effect=reduce_pair)
+    monkeypatch.setattr(kimi_k3, "all_reduce", reduce)
+    moe._forward_amd(
+        hidden,
+        hidden,
+        rows,
+        rows,
+        None,
+        prefix_is_sharded=False,
+        next_mix=None,
+        attention_gather=None,
+    )
+    reduce.assert_called_once()
+    projection.forward_add3.assert_called_once()
+    r, residual, s = projection.forward_add3.call_args.args
+    assert residual is hidden
+    assert torch.equal(r, routed * 2) and torch.equal(s, shared * 2)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

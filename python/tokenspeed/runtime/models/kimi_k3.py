@@ -2722,6 +2722,37 @@ _AMD_MOE_JOIN_LANE_EAGER_MAX_ROWS = 64
 _AMD_MOE_JOIN_LANE_MAX_ROWS = 288
 
 
+def _packed_moe_views(
+    buffer: torch.Tensor, rows: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split at a row boundary so both producers have contiguous destinations."""
+    return buffer[:rows], buffer[rows:].view(rows, -1)
+
+
+def _pack_moe_prefill(moe: KimiLinearMoE, like: torch.Tensor) -> bool:
+    """Combine the two BF16 sums within one page of an 8K prefill chunk."""
+    if (
+        len(like.shape) != 2
+        or like.shape[1] != 7168
+        or not 8064 <= like.shape[0] <= 8192
+        or like.dtype != torch.bfloat16
+    ):
+        return False
+    mapping = moe.mapping
+    return (
+        current_platform().is_cdna5
+        and moe.routed_hidden == 3584
+        and moe.execution_plan.use_native
+        and moe.experts.supports_out
+        and mapping.world_size == 8
+        and mapping.nnodes == 2
+        and mapping.moe.tp_size == 8
+        and mapping.moe.ep_size == 1
+        and not global_server_args_dict["force_deterministic_rsag"]
+        and not global_server_args_dict["batch_invariant_collectives"]
+    )
+
+
 def _amd_moe_join_lane(like: torch.Tensor, width: int) -> torch.Tensor | None:
     """Reuse a single-row lane or a CDNA5 strided-output buffer through M288."""
     lane = allreduce_fusion_lane(like, width, enabled=True)
@@ -3601,6 +3632,11 @@ class KimiLinearMoE(nn.Module):
             if lane is not None:
                 outputs = (lane[:, : self.routed_hidden], lane[:, self.routed_hidden :])
         routed_out, shared_out = outputs if outputs is not None else (None, None)
+        packed = None
+        if outputs is None and _pack_moe_prefill(self, hidden_states):
+            # Keep the Iris, row-sharded and decode output contracts separate.
+            packed = hidden_states.new_empty((3 * num_tokens, self.routed_hidden))
+            routed_out, shared_out = _packed_moe_views(packed, num_tokens)
         experts_out = routed_out if self.experts.supports_out else None
         # The Lamport reduction sums the decode MoE's top-k slot rows itself.
         defer_topk_reduce = (
@@ -3861,6 +3897,14 @@ class KimiLinearMoE(nn.Module):
                 routed_partials=routed,
                 shared_owned_columns=shared_owned_columns,
             )
+        elif packed is not None:
+            # A producer can decline its destination. Every rank still reduces
+            # the same flat layout after the two producer streams have joined.
+            if routed.data_ptr() != routed_out.data_ptr():
+                routed_out.copy_(routed)
+            if shared_partial.data_ptr() != shared_out.data_ptr():
+                shared_out.copy_(shared_partial)
+            joined = packed
         # A producer may return its own tensor instead of filling its destination.
         elif outputs is not None and all(
             partial.shape == output.shape and partial.data_ptr() == output.data_ptr()
@@ -3881,7 +3925,9 @@ class KimiLinearMoE(nn.Module):
                 and self.iris_state.all_reduce.owns_outputs(joined)
                 else all_reduce(joined, group)
             )
-        if isinstance(reduced, torch.Tensor):
+        if packed is not None:
+            routed, shared = _packed_moe_views(reduced, num_tokens)
+        elif isinstance(reduced, torch.Tensor):
             routed, shared = reduced.split((self.routed_hidden, hidden_size), dim=-1)
         else:
             routed, shared = reduced
