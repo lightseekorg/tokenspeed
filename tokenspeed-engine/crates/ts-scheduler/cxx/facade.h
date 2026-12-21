@@ -89,6 +89,7 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
                   rust::Slice<const StorageDoneView> done, rust::Slice<const DiskDoneView> disk_done,
                   bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
                   rust::Slice<const CacheEvent> cache_events);
+void publish_peer_landings(tokenspeed::Scheduler& scheduler, rust::Slice<const PeerEventView> events);
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events);
 bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle);
 std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);

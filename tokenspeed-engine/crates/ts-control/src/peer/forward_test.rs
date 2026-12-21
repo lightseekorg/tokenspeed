@@ -385,10 +385,15 @@ fn eight_schedulers_keep_timely_sharded_answers_across_a_long_forward() {
 
 #[test]
 fn four_seconds_after_lookup_repin_requires_every_original_shard() {
-    delayed_checkpoint_reads(|| 4_000_001);
+    delayed_checkpoint_reads(|| 4_000_001, false);
 }
 
-fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
+#[test]
+fn gate_publishes_only_successful_checkpoint_reads() {
+    delayed_checkpoint_reads(|| 4_000_001, true);
+}
+
+fn delayed_checkpoint_reads(wait: impl Fn() -> i64, gate: bool) {
     use super::super::{offers::Offers, v1::Disposition, wire::Prompt};
     use ts_scheduler::{ForwardEvent, ForwardEventKind};
     let layout = layout();
@@ -658,7 +663,17 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             let mut result = PeerRound::default();
             a.ack(&k, id, d, c, &mut result);
             if rank == 0 {
-                sched.advance_peer(now + 1, &result.events).unwrap();
+                if gate {
+                    assert_eq!(result.only_landings(), ok);
+                    if ok {
+                        sched.publish_peer_landings(&result.events).unwrap();
+                    } else {
+                        assert!(sched.publish_peer_landings(&result.events).is_err());
+                        sched.advance_peer(now + 1, &result.events).unwrap();
+                    }
+                } else {
+                    sched.advance_peer(now + 1, &result.events).unwrap();
+                }
                 assert_eq!(
                     sched.peer_stats().landed_tokens,
                     if ok {

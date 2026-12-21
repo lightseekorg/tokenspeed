@@ -3107,7 +3107,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     self.forwards_dispatched,
                 )
             });
-            let reduced = if window.is_some()
+            let had_peer_window = window.is_some();
+            let reduced = if had_peer_window
                 || (self.ranks.replica.size() == 1
                     && self.in_flight.is_empty()
                     && self.copies_confirmed_at.is_none())
@@ -3133,6 +3134,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 memory_timed_out = reduced[14] != 0;
             }
             want_flush = reduced[0] > 0;
+            // Finish only confirmations already agreed while the scheduler
+            // was unlocked. The ordinary control flow owns all other feedback.
+            if had_peer_window
+                && memory_resident
+                && !release_pending
+                && !memory_ready
+                && !cancel_memory
+                && !memory_timed_out
+                && !want_flush
+                && reduced[2..=3] == [0, 0]
+                && reduced[5..=6] == [0, 0]
+            {
+                let now_us = self.peer_now_us;
+                if let Some(peer) = self.peer.as_mut() {
+                    if let Some(batch) = peer.gate_landings(now_us)? {
+                        self.scheduler
+                            .publish_peer_landings(&batch.events)
+                            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+                        self.record_peer_progress(batch);
+                    }
+                }
+            }
             all_have_head = reduced[1] == -1;
             let reload_heads = reduced[2] == RELOAD_GATE_CODE || -reduced[3] == RELOAD_GATE_CODE;
             if reload_heads {
@@ -4582,6 +4605,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         let round = peer.agree_with_scheduler(reports, &mut self.scheduler)?;
         self.peer_now_us = round.now_us;
+        peer.sample_scheduler(&mut self.scheduler, round.now_us);
+        self.scheduler
+            .advance_peer(round.now_us, &round.events)
+            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        let changed = !round.events.is_empty();
+        self.record_peer_progress(round);
+        Ok(changed)
+    }
+
+    fn record_peer_progress(&mut self, round: crate::peer::PeerRound) {
         if let Some(metrics) = &self.metrics {
             for (rid, result) in round.decisions {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
@@ -4614,11 +4647,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        peer.sample_scheduler(&mut self.scheduler, round.now_us);
-        self.scheduler
-            .advance_peer(round.now_us, &round.events)
-            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        Ok(!round.events.is_empty())
     }
 
     /// Submit a plan's Host/I/O prefetch operations (L3, Disk, and Peer) along

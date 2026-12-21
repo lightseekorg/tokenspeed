@@ -27,6 +27,9 @@ pub struct Peer {
     control: Arc<Mutex<super::coordinated::Control>>,
     window: Option<super::progress::Progress>,
     scheduler: Arc<Mutex<Scheduler>>,
+    // Only an independent Host reader may publish outside a replica round.
+    async_host: bool,
+    gate_backlog: Option<PeerRound>,
     epoch: u64,
     device_pin_gate: Arc<servicer::DevicePinGate>,
     port: Option<u16>,
@@ -86,7 +89,8 @@ impl Peer {
             settings.timeouts.quarantine_us.max(0),
             Duration::from_micros(settings.timeouts.push_us.max(0) as u64),
         );
-        if control.reader() && control.layout.members.len() == 1 {
+        let async_host = control.reader() && control.layout.members.len() == 1;
+        if async_host {
             let mut sched = scheduler.lock();
             if !sched.enable_async_host_peer() {
                 return Err(PeerError::Configuration(
@@ -106,6 +110,8 @@ impl Peer {
             control: Arc::new(Mutex::new(control)),
             window: None,
             scheduler,
+            async_host,
+            gate_backlog: None,
             epoch: 0,
             device_pin_gate,
             port,
@@ -172,10 +178,8 @@ impl Peer {
             .checked_add(1)
             .expect("peer round counter exhausted");
         let reports = coordinated::Control::unpack(reports)?;
-        let mut round = PeerRound {
-            now_us: reports.first().ok_or(PeerError::Report)?.now_us,
-            ..PeerRound::default()
-        };
+        let mut round = self.gate_backlog.take().unwrap_or_default();
+        round.now_us = reports.first().ok_or(PeerError::Report)?.now_us;
         if let Some(w) = &self.window {
             w.drain(&mut round)?;
         }
@@ -184,6 +188,32 @@ impl Peer {
             .advance(reports, scheduler, Some(&self.reads.lock()), &mut round)?;
         Ok(round)
     }
+    /// Called with the scheduler guard reacquired after the control window.
+    /// Only publish a complete batch of already agreed successful reader
+    /// completions. Do not split a batch, tick protocol time or vote again.
+    pub(crate) fn gate_landings(&mut self, now_us: i64) -> Result<Option<PeerRound>, PeerError> {
+        let Some(w) = &self.window else {
+            return Ok(None);
+        };
+        // Never pass feedback deferred by a previous window.
+        if !self.async_host || self.gate_backlog.is_some() {
+            return Ok(None);
+        }
+        let mut batch = PeerRound {
+            now_us,
+            ..PeerRound::default()
+        };
+        w.drain(&mut batch)?;
+        if !batch.has_feedback() {
+            return Ok(None);
+        }
+        if batch.only_landings() {
+            return Ok(Some(batch));
+        }
+        self.gate_backlog = Some(batch);
+        Ok(None)
+    }
+
     /// Hand off outgoing lookup attempts once.
     pub fn dispatch(
         &mut self,

@@ -263,6 +263,21 @@ rust::Vec<rust::String> ToRustStrings(const std::vector<std::string>& values) {
 
 }  // namespace
 
+void publish_peer_landings(tokenspeed::Scheduler& scheduler, rust::Slice<const PeerEventView> events) {
+    // No peer clock tick or lease expiry. Reject an invalid batch before Advance.
+    tokenspeed::ExecutionEvent execution_event;
+    for (const PeerEventView& event : events) {
+        if (event.kind != PeerEventKind::FetchDone || event.num_tokens <= 0) {
+            throw std::invalid_argument("expected successful peer landing");
+        }
+        execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
+                                                              .num_tokens = event.num_tokens,
+                                                              .lease = FromView(event.lease),
+                                                              .frozen = false});
+    }
+    scheduler.Advance(execution_event);
+}
+
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events) {
     // Advance peer_now_us_ first (without expiring) so holder events answered
     // against the pre-tick state (Lookup, Pin, Release) stamp against now_us

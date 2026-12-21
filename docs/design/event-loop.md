@@ -2502,8 +2502,15 @@ all-reduce at a distinct wait site. This lets a rank waiting on slower DP
 workers answer peer requests. The extra window is closed during pending
 page copies, cache clear, locally requested weight operations and memory
 transitions. The foreground reacquires the scheduler and closes the window
-before interpreting the collective result. The next foreground peer round
-still consumes the feedback, and device fences and lease checks are unchanged.
+before interpreting the collective result. Device fences and lease checks
+remain in force.
+
+An independent asynchronous Host reader can apply a batch of confirmed,
+successful landings after control agreement and before planning. This only
+changes when the scheduler sees the pages. It does not advance the peer
+clock or change prefill eligibility. A mixed batch stays intact for the next
+foreground peer round. Multi-member readers still deliver feedback together
+at that round, regardless of the attention-DP width.
 
 ### Sharded peer lookups during a forward
 
