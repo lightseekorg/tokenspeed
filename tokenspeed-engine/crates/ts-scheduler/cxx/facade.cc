@@ -353,6 +353,10 @@ std::int64_t plan_calls(const tokenspeed::Scheduler& scheduler) {
     return scheduler.PlanCalls();
 }
 
+bool has_unplanned_write_backs(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.HasUnplannedWriteBacks();
+}
+
 rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler) {
     rust::Vec<PeerLookupView> out;
     for (const tokenspeed::PeerLookupRequest& lookup : scheduler.TakePeerLookups()) {

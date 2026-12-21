@@ -132,6 +132,7 @@ class CpuConfig:
     multimodal: bool = False
     stream_interval: int = 1
     spec_num_tokens: object = None
+    require_remote_draft_probs: bool = False
     ngram_context_len: int = 0
     request_token_history: bool = False
     request_token_history_lookback: object = None
@@ -195,7 +196,7 @@ class CpuDevice:
         return rows
     def complete(self, rows):
         stamp = synchronize_forward_result(self)
-        return (stamp, ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None))
+        return (stamp, ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None, None))
     def sync(self): pass
     def note_committed(self, result): pass
     def release(self, rids): pass

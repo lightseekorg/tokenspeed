@@ -23,17 +23,9 @@
 The candidate selector scores, for every draft step, ``K`` candidate tokens
 against each of the previous step's ``K`` candidates; the walk then picks one
 candidate per step. Greedy requests take the best edge (lowest index on ties).
-Under ``--enable-speculative-sampling`` a sampling request instead draws each
-step's candidate from ``q = softmax(scores / T)`` over the ``K`` edges out of
-the previously drawn one, and the walk records ``q`` per step in
-``RuntimeStates.future_draft_q`` (a sparse q: ``K`` entries per step, not the
-vocabulary) so the next round's verify can run rejection sampling against it.
-Under block verification the verifier reads a dense q instead: each step's
-draw goes through the shared proposal sampler, over a vocabulary row holding
-the edges' scores at their candidates and -inf elsewhere, which records q as
-a whole-vocabulary row, zero off the candidates. Block verification checks it
-against the exact top-k / top-p target law, so requests served by top-p alone
-sample too, where the sparse verify falls back to exact match.
+A stochastic row draws from the conditional softmax over those edges.
+Triton can verify the sparse walk directly. Dense verifiers use the shared
+proposal sampler with -inf outside the candidate set, recording a full row.
 """
 
 from __future__ import annotations
@@ -51,7 +43,6 @@ from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
 from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import takes_head
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
-from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -66,10 +57,11 @@ class DFlash2(DFlash):
     # The walk samples each step from the selector's q and records it.
     supports_speculative_sampling = True
 
-    @property
-    def records_sparse_draft_q(self) -> bool:
-        """The walk's sparse q, unless block verification reads a dense one."""
-        return global_server_args_dict["speculative_rejection_sample_method"] != "block"
+    supports_sparse_draft_q = True
+    # Recomputed from each live batch before the walk, including after a restore.
+    token_derived_slot_state = ("_walk_positions",)
+    # The selector always uses the full support of its candidate set.
+    constant_slot_state = ("_walk_pools.top_p",)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -92,30 +84,9 @@ class DFlash2(DFlash):
         self.candidate_logits_processor: LogitsProcessor | None = None
         self.candidate_topk: VocabParallelTopK | None = None
 
-        # The walk's per-request sampling parameters. Until the flag binds the
-        # verifier's pools (bind_sampling_backend), every row reads row 0 of
-        # one greedy pool (top_k 1), so the walk is the plain best-edge walk.
-        device = self.device
-        self._walk_pools = SpeculativeSamplingPools(
-            temperature=torch.ones((1,), dtype=torch.float32, device=device),
-            top_k=torch.ones((1,), dtype=torch.int32, device=device),
-            top_p=torch.ones((1,), dtype=torch.float32, device=device),
-            seed=torch.zeros((1,), dtype=torch.int64, device=device),
-        )
-        # Where the walk records q for verify; None while drafting greedily.
+        self._walk_pools: SpeculativeSamplingPools | None = None
+        self._walk_positions: torch.Tensor | None = None
         self._draft_q: DraftTreeQ | None = None
-        max_bs = self.input_buffers.max_bs
-        num_steps = self.spec_num_tokens - 1
-        top_k = self.selector_top_k
-        # While greedy, every row reads the greedy pool's row 0 and writes its
-        # chain to a scratch table row of its own; the chain is not published.
-        self._greedy_pool_indices = torch.zeros(
-            (max_bs,), dtype=torch.int64, device=device
-        )
-        self._greedy_table_rows = torch.arange(max_bs, dtype=torch.int64, device=device)
-        self._greedy_q = DraftTreeQ.zeros(
-            max_bs, num_steps, top_k, num_steps + 1, device
-        )
         # Each dense draw's logits over the whole vocabulary, -inf off the
         # step's candidates; allocated by bind_sampling_backend under block
         # verification.
@@ -123,15 +94,11 @@ class DFlash2(DFlash):
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
-        """Arm the sampled walk under --enable-speculative-sampling.
+        """Arm the sampled walk for rejection sampling.
 
-        The walk reads the verifier's per-request temperature / top-k / top-p
-        / seed and records each step's q over the selector's candidates in
-        ``RuntimeStates.future_draft_q`` (allocated here). No dense per-vocab
-        ``draft_probs``: the selector only reads its top-K head, so the draft
-        head keeps its shard-local top-K and needs no full-vocab logits.
-        Under block verification the executor allocated ``draft_probs``
-        instead, and the steps draw through the shared proposal sampler.
+        The executor allocates dense rows for verifiers that require them.
+        Otherwise the selector records its K conditional probabilities and
+        global token IDs per step in the request slot.
 
         Args:
             sampling_backend: The executor's verifier, owner of the
@@ -143,9 +110,8 @@ class DFlash2(DFlash):
                 candidates.
         """
         super().bind_sampling_backend(sampling_backend)
-        if not sampling_backend.config.enable_speculative_sampling:
-            return
-        if not self.records_sparse_draft_q:
+        self._walk_positions = None
+        if self.runtime_states.draft_probs is not None:
             width = self.runtime_states.draft_probs.shape[2]
             if width != self.runtime_states.vocab_size or width < self.draft_vocab_size:
                 raise ValueError(
@@ -158,23 +124,60 @@ class DFlash2(DFlash):
                 device=self.device,
             )
             return
-        self._walk_pools = sampling_backend.speculative_sampling_pools()
+        if not sampling_backend.reads_sparse_draft_q():
+            raise ValueError(
+                "DFlash2 requires a dense proposal table for this verifier"
+            )
+        if not 0 < self.selector_top_k <= self.runtime_states.vocab_size:
+            raise ValueError("DFlash2 selector width must fit the target vocabulary")
+        pools = sampling_backend.speculative_sampling_pools()
+        if sampling_backend.config.sampling_stream == "per-request":
+            self._walk_positions = torch.zeros_like(
+                self.runtime_states.valid_cache_lengths
+            )
+        # Only the target is nucleus-filtered. Passing its top-p here would
+        # make the selector take the best lane on top-p-only requests.
+        self._walk_pools = SpeculativeSamplingPools(
+            temperature=pools.temperature,
+            top_k=pools.top_k,
+            top_p=torch.ones_like(pools.top_p),
+            seed=pools.seed,
+        )
         self.runtime_states.init_draft_tree_q(
             num_nodes=self.spec_num_tokens,
             num_slots=self.spec_num_tokens - 1,
             num_candidates=self.selector_top_k,
         )
         self._draft_q = self.runtime_states.future_draft_q
+        self.runtime_states.init_draft_sample_ids(self.spec_num_tokens)
 
     @override
-    def prepare_communication(self) -> None:
-        """The walk exchanges its own candidates; no distributed argmax runs."""
+    def _prepare_proposal_sampling(
+        self, accept_lengths: torch.Tensor, *, num_extends: int
+    ) -> None:
+        positions = self._walk_positions
+        if positions is None:
+            super()._prepare_proposal_sampling(accept_lengths, num_extends=num_extends)
+            return
+        # The walk reads positions by request slot. Stage the committed frontier
+        # before replay without changing the cache lengths used by attention.
+        bs = accept_lengths.numel()
+        buffers = self.input_buffers
+        write = buffers.state_write_req_pool_indices_buf[:bs]
+        if num_extends:
+            positions.index_copy_(
+                0, write[:num_extends], buffers.seq_lens_buf[:num_extends]
+            )
+        if num_extends < bs:
+            slots = buffers.req_pool_indices_buf[num_extends:bs]
+            frontier = self.runtime_states.valid_cache_lengths.index_select(0, slots)
+            frontier.add_(accept_lengths[num_extends:])
+            positions.index_copy_(0, write[num_extends:], frontier)
 
     @override
     def _configure_target_head(self) -> None:
         """The candidate selector consumes local full-vocabulary rows."""
         self._shares_dp_head = False
-        self._head_max_bs = int(self.input_buffers.max_bs)
         self._replicate_head_over_attention_dp()
 
     @override
@@ -350,37 +353,15 @@ class DFlash2(DFlash):
         anchor_token_ids: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        """Walk the lattice into ``out`` (clamped to the vocabulary) and,
-        when sampling, record its q for the next round's verify.
-
-        One kernel for every row: greedy rows (and every row while the flag
-        is off) take the best edge; sampling rows draw from q, with noise
-        keyed by the request's seed, this round's position and the drawn
-        token id, so every TP rank draws the same token from the same
-        replicated scores. With the flag on, the kernel writes each request's
-        chain straight into ``RuntimeStates.future_draft_q`` (a request that
-        proposes nothing gets slot -1 on every node); with it off, into a
-        private scratch table nothing reads. Tensor-only, so it records into
-        the draft graph.
-        """
+        """Sample conditional edges and publish probabilities at the write slots."""
         bs = candidate_ids.shape[0]
-        draft_q = self._draft_q
-        if draft_q is None:
-            pool_indices = self._greedy_pool_indices[:bs]
-            table_rows = self._greedy_table_rows[:bs]
-            tables = self._greedy_q
-        else:
-            # Parameters are read at the request's pool slot; the chain is
-            # recorded at its state-write slot, which graph padding rows point
-            # at the reserved slot verify never reads.
-            pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
-            table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
-            tables = draft_q
-        pools = self._walk_pools
-        # The sparse walk keys its noise by the pre-round valid cache length
-        # times the draft width, plus DRAFT_SAMPLE_OFFSET_SALT + step. The step
-        # sampler uses this base for the batch stream and the post-round
-        # committed frontier for the per-request stream.
+        tables, pools = self._draft_q, self._walk_pools
+        if tables is None or pools is None:
+            raise RuntimeError("The DFlash2 selector requires bound proposal tables")
+        pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
+        table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
+        # The batch stream retains its pre-round position. Per-request draws
+        # use the same frontier as DraftProposalSampler.prepare_round.
         dflash2_sample_path(
             candidate_ids,
             scores,
@@ -390,7 +371,11 @@ class DFlash2(DFlash):
             pools.top_k,
             pools.top_p,
             pools.seed,
-            self.runtime_states.valid_cache_lengths,
+            (
+                self.runtime_states.valid_cache_lengths
+                if self._walk_positions is None
+                else self._walk_positions
+            ),
             self.spec_num_tokens,
             self.draft_vocab_size,
             out,
@@ -400,3 +385,13 @@ class DFlash2(DFlash):
             tables.pos,
             tables.slot,
         )
+        # A greedy selector reports -1 slots but does write one-hot q.
+        # Preserve -1 for stochastic rows with non-finite proposal scores.
+        steps = torch.arange(
+            self.spec_num_tokens - 1, device=out.device, dtype=torch.int32
+        )
+        greedy = pools.top_k.index_select(0, pool_indices) == 1
+        tables.slot[table_rows, 1:] = torch.where(
+            greedy[:, None], steps, tables.slot[table_rows, 1:]
+        )
+        self.runtime_states.record_draft_samples(table_rows, out[:, 1:], step=0)

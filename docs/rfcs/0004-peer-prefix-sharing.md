@@ -1,4 +1,4 @@
-# RFC 0004: Sharing cached prefixes between engines
+# RFC 0004: Cached prefix sharing between engines
 
 Historical proposal. The original same-layout wire protocol and its independent
 Host and Device drivers have been retired. Current deployments use registered

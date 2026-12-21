@@ -81,7 +81,8 @@ std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional
     return hash;
 }
 
-KvEventPrefixView::KvEventPrefixView(KvEventPrefixView&& other)
+// Moving std::deque<Node> allocates a replacement map in libstdc++ 13.
+KvEventPrefixView::KvEventPrefixView(KvEventPrefixView&& other) noexcept(false)
     : node_storage_{std::move(other.node_storage_)},
       free_nodes_{std::exchange(other.free_nodes_, nullptr)},
       nodes_{std::move(other.nodes_)},
@@ -95,7 +96,7 @@ KvEventPrefixView::KvEventPrefixView(KvEventPrefixView&& other)
       bucket_scratch_{std::move(other.bucket_scratch_)},
       bucket_counts_{std::move(other.bucket_counts_)} {}
 
-KvEventPrefixView& KvEventPrefixView::operator=(KvEventPrefixView&& other) {
+KvEventPrefixView& KvEventPrefixView::operator=(KvEventPrefixView&& other) noexcept {
     if (this != &other) {
         nodes_ = FlatPointerIndex<Node*, std::uint64_t, NodeHashOf, HashU64>{nullptr};
         node_storage_ = std::move(other.node_storage_);

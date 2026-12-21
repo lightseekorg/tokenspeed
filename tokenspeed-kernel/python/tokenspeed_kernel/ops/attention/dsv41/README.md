@@ -59,7 +59,7 @@ and a NaN remains a NaN. The Ascend reducer schedules 16K-key tiles from
 the current per-row lengths on the device. It writes a BF16 maximum for
 each live block into aligned rows. DeepSelect consumes these rows up to
 their exclusive block counts on each graph replay. The full-width
-cleaner and generic score-preparation helpers retain their existing contracts.
+cleaner and generic score-preparation helpers retain their contracts.
 Paged Full without prepared blocks skips that copy, as dense Full does: it
 sets invalid table pages inside [0, end) to -inf in DeepGEMM's own rows
 (`mask_invalid_table_pages`) and selects from them at the cleaned copy's
@@ -93,7 +93,7 @@ its NaN check on rows that short, so their uninitialized logits are never
 inspected. Rows, lengths, candidate blocks and slots stay bit-identical to
 the separate finish, write and slot passes.
 
-Candidate block maxima remain FP32, with the existing newest-block pinning and
+Candidate block maxima remain FP32, with the newest-block pinning and
 logical-position mapping. Converting BF16 scores to FP32 for this reduction
 does not recover precision lost when the producer wrote BF16. Equal BF16
 scores may select different valid boundary ties from an FP32-score Top-K.
@@ -190,7 +190,7 @@ returned in full without using its scores. The fused FlashMLA prefill kernel
 can read the main Q view straight from a joint main/index projection when
 each token's heads are contiguous.
 
-## Device verification budget selector (`select_verify_budget`)
+## Device verification budget selection
 
 `dsv41.select_verify_budget` evaluates `VerifyBudgetPolicy` directly on GPU for a
 decode batch (`request_slots`, `seq_lens`, `latest_scores`) against the bucket's
@@ -230,7 +230,7 @@ before reusing its sliding-window slots. It normalizes BF16 rows, rotates
 the tail using the shared position table, and encodes each row in the page's
 KV and scale planes. Attention reads BF16 values restored from those same
 codes. When all current rows fit in a single workspace batch, the fused
-writer uses the batch's source and destination row maps to fill the existing
+writer uses the batch's source and destination row maps to fill the
 workspace directly. The other batches gather from restored rows in source
 order.
 
@@ -271,9 +271,9 @@ For mapped SWA prefill, Ascend's TileLang solution uses the four-accumulator
 FP32 RMSNorm and FP8 round trip from DeepInfer. The projection and norm
 weight are BF16 with contiguous channels. RoPE operates on the last 64
 channels. The kernel writes each mapped BF16 workspace row and copies the
-retained payload and scales to separate planes in the existing LCM page.
-The 584-byte format preserves the final 64 channels in BF16. Projections with a non-unit channel
-stride are packed before the vector transfer. Other norm-weight types use
+retained payload and scales to separate planes in the LCM page.
+The 584-byte format preserves the final 64 channels in BF16. Projections with
+non-unit channel stride are packed before the vector transfer. Other norm-weight types use
 the Triton implementation.
 
 On Ascend 950, the TileLang decode writer reads the 512 BF16 channels of a

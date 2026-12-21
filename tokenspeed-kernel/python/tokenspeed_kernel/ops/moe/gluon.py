@@ -1630,6 +1630,7 @@ def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4 import (
         preshuffle_mxfp4_weight as _preshuffle_dense_mxfp4_weight,
     )
@@ -1684,6 +1685,8 @@ if platform.is_amd:
     )
 
     add_state_region_setter(set_sorted_ready_region)
+    # The SiTU intermediate scale and the latent-input projections' counters.
+    add_state_region_setter(set_scratch_region)
 
     def gluon_mxfp4_gfx950_moe_weights(plan: dict, w: torch.nn.Module):
         return preprocess_gluon_mxfp4_gfx950_moe_weights(plan, w, preshuffle=True)

@@ -2944,10 +2944,51 @@ fn decode_liveness_after_peer_pause() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn draft_health_padding_neither_trips_nor_clears_decode_faults() {
+    for depth in 0..=2 {
+        let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(2));
+        setup.row_flags = Some(|rid| match rid {
+            "invalid" | "invalid-again" | "invalid-between" => 2,
+            "padding-nan" | "padding-after-fault" => 3,
+            "recovered" => 0,
+            _ => 1,
+        });
+        let engine = start_ranks_with(Layout::Single, depth, Tiers::DeviceOnly, setup).await;
+        for (room, rid, healthy) in [
+            (1, "invalid", true),
+            (2, "padding-nan", true),
+            (3, "invalid-again", true),
+            (4, "nan-1", true),
+            (5, "nan-2", true),
+            (6, "invalid-between", true),
+            (7, "nan-3", false),
+            (8, "padding-after-fault", false),
+            (9, "recovered", true),
+        ] {
+            let chunks = run(&engine.client, ready_dp_decode(&wire, rid, room, 0, 3)).await;
+            let reason = if rid == "recovered" {
+                "length"
+            } else {
+                "abort"
+            };
+            assert_eq!(
+                chunks.last().unwrap().finish_reason.as_deref(),
+                Some(reason)
+            );
+            assert_eq!(
+                check_health(&engine).await,
+                [healthy],
+                "depth {depth}, {rid}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reliability_decode_repeated_nan_batches_need_real_recovery() {
     for depth in 0..=2 {
         let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(2));
-        setup.nan_request = Some(|rid| rid.starts_with("nan-"));
+        setup.row_flags = Some(|rid| i32::from(rid.starts_with("nan-")));
         let engine = start_ranks_with(Layout::Single, depth, Tiers::DeviceOnly, setup).await;
         for room in 1..=3 {
             let rid = format!("nan-{room}");
@@ -3066,7 +3107,7 @@ async fn reliability_idle_checks_do_not_consume_eplb_windows() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reliability_decode_success_resets_the_numerical_streak_per_dp() {
     let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(3));
-    setup.nan_request = Some(|rid| rid.starts_with("nan-"));
+    setup.row_flags = Some(|rid| i32::from(rid.starts_with("nan-")));
     let engine = start_ranks_with(Layout::Dp(2), 1, Tiers::DeviceOnly, setup).await;
     for (room, rid, dp) in [
         (1, "nan-1", 0),

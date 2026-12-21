@@ -14,14 +14,14 @@ Beam calls two of its norm kernels directly (`tokenspeed/runtime/models/beam.py`
 The NoPE layers' Q/K norm is a registered operator because its selection
 chooses by shape.
 
-## `layernorm.qk_rmsnorm_ssmax` operator
+## QK RMSNorm SSMax operator
 
 `qk_rmsnorm_ssmax.qk_rmsnorm_ssmax(q, k, q_weight, k_weight, eps, positions, *,
 solution, override) -> (q_out, k_out)` is the NoPE branch of Beam's
 `BeamAttention.prepare_qkv`: `BeamRMSNorm` on the query heads and on the key
-heads -- the shared kernel `triton.rmsnorm(x, weight, eps,
+heads—the shared kernel `triton.rmsnorm(x, weight, eps,
 residual=None, out=None, enable_pdl=None)` on `[tokens, heads,
-128]` views -- followed by `apply_ssmax_root10(q, positions, 1, 2048.0)`, the
+128]` views—followed by `apply_ssmax_root10(q, positions, 1, 2048.0)`, the
 FP32 scale `exp(0.1 * log1p((p + 1) / 2048))` per token applied to the widened
 BF16 query and rounded once. `solution` and `override` are keyword-only without
 defaults. The facade validates only what the statements already required (a
@@ -37,7 +37,7 @@ CUDA-graph capture).
 
 | kernel | solution / band | admits | body |
 | --- | --- | --- | --- |
-| `torch_qk_rmsnorm_ssmax` | `torch`, PORTABLE | every shape of the BF16 q/k/weights x int32/int64 positions signatures, any device the shared kernel runs on | `BeamRMSNorm.forward` for `residual=None, out=None` on the q heads and on the k heads (the same `rmsnorm(...)` call with the module's weight and eps), then the three statements of `apply_ssmax_root10` with Beam's constants -- the NoPE branch transcribed; 2-D views of the fresh 3-D tensors |
+| `torch_qk_rmsnorm_ssmax` | `torch`, PORTABLE | every shape of the BF16 q/k/weights x int32/int64 positions signatures, any device the shared kernel runs on | `BeamRMSNorm.forward` for `residual=None, out=None` on the q heads and on the k heads (the same `rmsnorm(...)` call with the module's weight and eps), then the three statements of `apply_ssmax_root10` with Beam's constants—the NoPE branch transcribed; 2-D views of the fresh 3-D tensors |
 | `triton_fused_qk_rmsnorm_ssmax` | `triton`, SPECIALIZED, NVIDIA SM90 and newer | traits `tokens_min {1}`, `head_dim {128}`, `heads {(48, 8), (24, 4), (12, 2), (6, 1)}`, `ndim {2}`, `unit_stride`, `rows_disjoint`, `weights_contiguous`, `positions_contiguous`, `eps_ok`, `is_cuda`: BF16 rank-2 `q`/`k` with a contiguous last axis and token strides covering the row (Beam's `qkv.split` column views or contiguous), the pair `(48, 8)`, `(24, 4)`, `(12, 2)`, or `(6, 1)`, contiguous BF16 `[128]` weights, contiguous int32/int64 `[tokens]` positions, a finite positive `eps`, `tokens > 0`, every tensor on one CUDA device; a by-name call outside them raises (`qk_rmsnorm_ssmax_rejection`) | `qk_rmsnorm(q, k, q_weight, k_weight, eps, weight_offset=0.0, ssmax_positions=positions)`: one launch of `_fused_qk_rmsnorm_kernel` with `ROUND_AFTER_AFFINE=True, SSMAX_INKERNEL=True` |
 
 The keyword `ssmax_positions` of `triton.qk_rmsnorm` (default `None`) maps to
@@ -50,9 +50,9 @@ exact form of the division by 2048) through one inline `mul.rn.f32` (IEEE round
 to nearest, no FTZ, no contraction) and stored once as BF16; the K rows are
 stored unchanged. The constants (offset 1, denominator 2048, exponent 0.1) are
 Beam's and fixed in the kernel. A `False` constexpr emits no code for its
-block, so the default specialization of every existing launch -- the
-`qk_rmsnorm` callers of the other models --
-is unchanged (only the Triton cache key gains the two constexprs). The host
+block, so the default specialization of every launch—the
+`qk_rmsnorm` callers of the other models—is unchanged (only the Triton cache
+key gains the two constexprs). The host
 checks the positions vector's shape, layout, dtype, and device (the memory
 safety of the in-kernel load); the operator guard states the full admission.
 
@@ -67,8 +67,7 @@ of `[0, 2^20]` for int32 and int64 positions (measured, zero mismatches), and th
 two kernels agree byte for byte on `q_out` and `k_out`. Tests:
 `test/ops/layernorm/test_beam_norms.py` (CPU: the selection) and
 `test/nvidia/ops/layernorm/test_beam_norms_cuda.py` (NVIDIA SM90 and newer: the
-bytes). No
-timing claim is made for the fused kernel in this record.
+bytes).
 
 ## Explicit output precision and L2 clipping
 
@@ -80,11 +79,12 @@ same GPU: the approximate instruction on CUDA, correctly rounded on ROCm.
 
 `precision.l2_clip` keeps vectors below the threshold and rounds the clipped
 result to the input dtype before the optional FP32 token multiplier, which
-rounds again; one unrounded fused expression differs. It is a Torch equation:
-on GPUs, `attention.rmha.rel_mha_head_norms` clips the attention heads in its
-fused kernel.
+rounds again. A fused expression that rounds only once produces different
+results. This is a Torch equation; on GPUs,
+`attention.rmha.rel_mha_head_norms` clips the attention heads in its fused
+kernel.
 
-## `layernorm.gemma_rmsnorm` operator
+## Gemma RMSNorm operator
 
 `gemma_rmsnorm(x, weight, eps, residual=None)` is `GemmaRMSNorm.forward`: the
 norm scaled by `1 + weight` in FP32, and with `residual` the fused add that
@@ -100,7 +100,7 @@ the kernel with `(x, weight, eps, residual)`.
 Tests: `test/ops/test_layernorm.py` (both kernels, and no recompilation of the
 Triton kernels across batch sizes).
 
-## `nextn_input_rmsnorm`
+## NextN input RMSNorm
 
 `nextn_input_rmsnorm(embed_weight, input_ids, positions, hidden_states,
 enorm_weight, hnorm_weight, eps, *, column_start, width)` builds a column

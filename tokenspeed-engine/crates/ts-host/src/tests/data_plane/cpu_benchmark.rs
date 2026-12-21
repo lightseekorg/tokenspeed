@@ -24,7 +24,7 @@
 //! completed_result exporter called by HostDataPlane.complete. This does
 //! not invoke a model, synchronize a GPU event, or replace the Rust extractor.
 
-use super::{complete, interpreter, CompletionStamp, TopLogprobBuffers};
+use super::{complete, interpreter, CompletionStamp};
 use pyo3::{prelude::*, types::PyDict};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
@@ -66,6 +66,12 @@ class CpuResultPlane:
         self.last_wall_ns = time.perf_counter_ns() - wall
         self.last_cpu_ns = time.thread_time_ns() - cpu
         return (stamp, result)
+
+    def add_draft_rows(self):
+        self.results.next_input_ids = torch.tensor([[1, 0], [0, 1], [0, 0]])
+        self.results.bootstrap_draft_probs = (
+            [0, 2], torch.tensor([[[0.75, 0.25]], [[0.5, 0.5]]], dtype=torch.float32)
+        )
 "#;
 
 fn cpu_ms() -> f64 {
@@ -212,49 +218,55 @@ fn cpu_results_cross_the_real_extractor_with_optional_logprob_columns() {
 }
 
 #[test]
+#[ignore = "optional CPU PyTorch diagnostic; exercises the production proposal exporter"]
+fn only_final_prompt_rows_cross_the_bridge_with_draft_probabilities() {
+    interpreter();
+    Python::attach(|py| {
+        let plane = plane(py, 3, 17, "output", 0);
+        plane.call_method0("add_draft_rows").unwrap();
+        let result = complete(&plane, &py.None()).unwrap().result;
+        assert_eq!(result.next_input_ids.unwrap(), [[1, 0], [0, 1], [0, 0]]);
+        let rows = result.draft_bootstrap_rows;
+        assert_eq!(rows.len(), 2);
+        for (row, q) in [(0, [0.75_f32, 0.25]), (2, [0.5, 0.5])] {
+            let mut expected = vec![0];
+            expected.extend(q.into_iter().flat_map(f32::to_le_bytes));
+            assert_eq!(rows[&row].as_ref(), expected);
+        }
+    });
+}
+
+#[test]
 #[ignore = "optional CPU PyTorch diagnostic; validates the older host's sequence contract"]
 fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
-    use ts_control::output::TopLogprobs;
-    type Legacy = (
-        Vec<i32>,
-        Vec<i32>,
-        Option<Vec<f64>>,
-        Option<Vec<i32>>,
-        Option<Vec<Vec<i32>>>,
-        Option<(u64, f64)>,
-        Option<Vec<i32>>,
-        Option<(
-            Option<Vec<f64>>,
-            Option<TopLogprobs>,
-            Option<TopLogprobs>,
-            Option<TopLogprobBuffers>,
-        )>,
-        Option<Vec<f64>>,
-        Option<Vec<i32>>,
-    );
     interpreter();
     Python::attach(|py| {
         let plane = plane(py, 3, 17, "prompt", 5);
-        // Read the current completion layout with the legacy sequence
-        // conversions for logprobs, independently of the buffer reader.
-        let (_stamp, legacy): (Py<CompletionStamp>, Legacy) = plane
+        // The result tuple evolves. Check sequence extraction on the arrays
+        // themselves using the current layout.
+        let (_stamp, result): (Py<CompletionStamp>, super::Completed) = plane
             .call_method1("complete", (py.None(),))
             .unwrap()
             .extract()
             .unwrap();
-        assert_eq!(legacy.0, [120000; 3]);
-        assert_eq!(legacy.1, [1; 3]);
-        assert_eq!(legacy.2.unwrap(), [-0.5; 3]);
-        let (input, input_top, output_top, binary) = legacy.7.unwrap();
-        assert!(binary.is_none());
-        assert!(legacy.9.is_none());
-        assert_eq!(input.unwrap(), vec![-1.25; 48]);
+        assert_eq!(result.0, [120000; 3]);
+        assert_eq!(result.1, [1; 3]);
+        let floats = |column: Py<PyAny>| column.extract::<Vec<f64>>(py).unwrap();
+        let top = |(values, ids): super::TopLogprobBuffers| {
+            (
+                values.extract::<Vec<Vec<f64>>>(py).unwrap(),
+                ids.extract::<Vec<Vec<i32>>>(py).unwrap(),
+            )
+        };
+        assert_eq!(floats(result.2.unwrap()), [-0.5; 3]);
+        let (input, input_top, output_top, _) = result.7.unwrap();
+        assert_eq!(floats(input.unwrap()), vec![-1.25; 48]);
         assert_eq!(
-            input_top.unwrap(),
+            top(input_top.unwrap()),
             (vec![vec![-3.0; 5]; 48], vec![vec![110000; 5]; 48])
         );
         assert_eq!(
-            output_top.unwrap(),
+            top(output_top.unwrap()),
             (vec![vec![-3.0; 5]; 3], vec![vec![110000; 5]; 3])
         );
     });

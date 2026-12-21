@@ -10,7 +10,7 @@ Qwen4-35B-A3B checkpoints). Each model has its own
 `tokenspeed_kernel/ops/model/<model>/monokernel/`. This file gives the ops,
 how a model's runtime seam calls them, and the steps to add a model.
 
-## The ops
+## Operations
 
 A model's monokernel has two ops for each layer kind. The caller selects them
 through `select_kernel("monokernel", ...)` with the trait `rows`:
@@ -49,7 +49,7 @@ input (two Gemma RMSNorms, two BF16 linears and the stream add) for a decode
 step's rows in one launch instead of six: the same math as the MTP head's
 `_fuse_inputs`.
 
-## How a model uses the ops
+## Runtime integration
 
 A model calls the ops from its runtime seam,
 `python/tokenspeed/runtime/models/<model>_monokernel.py` (see
@@ -93,7 +93,7 @@ A model calls the ops from its runtime seam,
   head. After other launches, `finish_step()` moves the step counter. A step
   without launches adds no kernel.
 
-## Adding a model
+## Add a model
 
 1. **List the handoffs.** Write the layer's decode step with the regular
    path's numerics (the activation quantization, and where the regular
@@ -108,10 +108,10 @@ A model calls the ops from its runtime seam,
 3. **Register the ops** in `tokenspeed_kernel/ops/model/<model>/monokernel/`,
    as this directory does: `gluon.py` registers the gfx950 kernels, and
    `__init__.py` holds the public functions.
-4. **Add the monokernel layer classes** as in "How a model uses the ops".
+4. **Add the monokernel layer classes** as in [Runtime integration](#runtime-integration).
    Pass the per-step operands by name.
 
-## Tests
+## Test coverage
 
 | What | How |
 |---|---|
@@ -126,5 +126,5 @@ A model calls the ops from its runtime seam,
 
 GSM8K at concurrency above 1 changes between runs because of the batching
 order. If the score changes after a refactor, compare the kernel outputs bit
-for bit before and after it (run the old commit from a git worktree on
-`PYTHONPATH`, with the same seeded inputs).
+for bit before and after it. Run the earlier commit from a Git worktree on
+`PYTHONPATH` with the same seeded inputs.

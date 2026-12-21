@@ -120,6 +120,9 @@ def test_the_observer_tells_default_pool_blocks_from_graph_memory() -> None:
 
     # A capture's own pool is graph memory: the driver sees it, the default pool does not.
     graph = torch.cuda.CUDAGraph()
+    # The generator's seed and offset live in the default pool. Register them
+    # before measuring the private pool, as the memory saver does at capture.
+    graph.register_generator_state(torch.cuda.default_generators[device])
     with observer.measure("graph"):
         with torch.cuda.graph(graph, pool=torch.cuda.graph_pool_handle()):
             torch.empty(64 * MIB, dtype=torch.uint8, device="cuda").fill_(1)

@@ -25,6 +25,8 @@ For `Amazon-FMR/Ergo` and `Amazon-FMR/Ergo-bf16`, `ts serve` selects Symphony's 
 
 ## Thinking budget
 
+The following sections describe how to bound the tokens in a reasoning block.
+
 ### Requirements
 
 A request's `thinking_budget` bounds how many tokens its reasoning block may hold. The engine reads the budget from the request's sampling parameters. The Dynamo frontend carries it as `thinking_budget` or `nvext.max_thinking_tokens`. If a gateway's request schema has neither field, the gateway cannot pass on the budget, and the reasoning block remains unbounded.

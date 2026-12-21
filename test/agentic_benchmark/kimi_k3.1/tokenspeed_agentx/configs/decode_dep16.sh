@@ -66,7 +66,8 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --moe-tp-size 1 \
     --moe-backend mega_moe \
     --kv-cache-dtype fp8 \
-    --mamba-ssm-dtype bfloat16 \
+    --mamba-ssm-dtype float32 \
+    --linear-attn-history-capacity 16 \
     --dsa-index-k-format mxfp4 \
     --indexer-logits-dtype bfloat16 \
     --max-model-len 1048576 \
@@ -99,7 +100,7 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --max-prefill-tokens 4096 \
     --chunked-prefill-size 4096 \
     --disable-kvstore \
-    --retraction-snapshot-host-gb 20 \
+    --retraction-snapshot-host-gb 8 \
     --synthetic-acceptance-length 3.671 \
     --lm-head-tp-size 4 \
     --checkpoint-retention-leaf-distance 1 \
@@ -107,7 +108,6 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --cudagraph-capture-sizes {1..40} \
     --speculative-num-steps 5 \
     --speculative-eagle-topk 1 \
-    --enable-speculative-sampling \
     --speculative-rejection-sample-method synthetic \
     --nnodes 4 \
     --node-rank "$SLURM_NODEID" \

@@ -72,6 +72,11 @@ LightSeek's work is advanced by the support of [sponsors and partners](https://l
 For hardware prerequisites, nightly wheels, source installation, and runtime
 verification, follow the [getting started guide](https://lightseek.org/tokenspeed/guides/getting-started).
 
+## Open research
+
+Everyone can use, study, modify, and share TokenSpeed under the same
+[MIT License](https://github.com/lightseekorg/tokenspeed/blob/main/LICENSE), regardless of affiliation.
+
 ## Citation
 
 ```bibtex

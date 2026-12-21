@@ -1122,6 +1122,7 @@ mod ffi {
         fn peer_lease_can_pin(scheduler: &Scheduler, lease: &PeerLeaseView) -> bool;
         fn peer_lease_held(scheduler: &Scheduler, lease: &PeerLeaseView) -> bool;
         fn plan_calls(scheduler: &Scheduler) -> i64;
+        fn has_unplanned_write_backs(scheduler: &Scheduler) -> bool;
         fn take_peer_pin_samples(scheduler: Pin<&mut Scheduler>) -> Vec<PinSampleView>;
         fn peer_stats(scheduler: &Scheduler) -> PeerStatsView;
         fn demote_sessions(
@@ -1643,6 +1644,13 @@ impl Scheduler {
     /// Plans built so far: no cache entry leaves between two plans.
     pub fn plan_calls(&self) -> i64 {
         ffi::plan_calls(self.get())
+    }
+
+    /// Whether the scheduler holds a pinned Host store that no plan has
+    /// emitted yet (the Host store hold): the next plan without a forward
+    /// emits it, so the engine is not idle until then.
+    pub fn has_unplanned_write_backs(&self) -> bool {
+        ffi::has_unplanned_write_backs(self.get())
     }
 
     /// Drain hard pins released or expired since the last sample.

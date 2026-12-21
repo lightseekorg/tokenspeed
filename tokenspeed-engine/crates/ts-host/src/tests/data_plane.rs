@@ -643,7 +643,7 @@ class Plane:
                 raise RuntimeError("the post-sync result delay was not released")
         from array import array
         cumulative = None if self.cumulative_probs is None else array('d', self.cumulative_probs)
-        return (stamp, ([launched], [1], None, None, None, None, None, None, cumulative, [0]))
+        return (stamp, ([launched], [1], None, None, None, None, None, None, cumulative, [0], None))
 
     def note_committed(self, launched):
         self.note("note_committed")
@@ -870,7 +870,7 @@ fn completion_requires_a_native_sync_stamp() {
     Python::attach(|py| {
         let globals = PyDict::new(py);
         py.run(
-            c"payload = ([7], [1], None, None, None, None, None, None, None, None)\nclass UnstampedPlane:\n    def __init__(self, result): self.result = result\n    def complete(self, launched): return self.result\ninvalid_results = [payload, (None, payload), (123, payload), ('late', payload)]",
+            c"payload = ([7], [1]) + (None,) * 9\nclass UnstampedPlane:\n    def __init__(self, result): self.result = result\n    def complete(self, launched): return self.result\ninvalid_results = [payload, (None, payload), (123, payload), ('late', payload)]",
             Some(&globals),
             None,
         )

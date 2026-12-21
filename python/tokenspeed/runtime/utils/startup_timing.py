@@ -50,6 +50,8 @@ _ids = itertools.count()
 
 
 def _emit(record: dict) -> None:
+    # CI parses these lines back out of server output by the "startup_timing "
+    # marker (test/ci_system/serving_startup.py); keep the two in step.
     # Diagnostics must not replace a model-loading exception or fail startup.
     try:
         logger.info(f"startup_timing {json.dumps(record, separators=(',', ':'))}")

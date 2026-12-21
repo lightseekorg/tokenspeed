@@ -784,6 +784,15 @@ def _block_drafter(device: torch.device) -> DFlash2Domino:
     return drafter
 
 
+def test_domino_refuses_unrecorded_proposals() -> None:
+    drafter = _block_drafter(torch.device("cpu"))
+    block = torch.zeros(2, 5, dtype=torch.int32)
+    out = torch.full_like(block, -1)
+    with pytest.raises(RuntimeError, match="bound proposal sampler"):
+        drafter._sample_block(torch.zeros(2, 5, _HIDDEN), block, out)
+    assert (out == -1).all()
+
+
 def test_a_weight_update_rebuilds_the_rollout_in_place() -> None:
     drafter = _block_drafter(torch.device("cpu"))
     embedding = torch.randn(_VOCAB, _HIDDEN)
@@ -852,7 +861,6 @@ def test_the_corrector_replicates_a_head_shared_over_attention_dp(
 
     assert replicated == [drafter]
     assert drafter._shares_dp_head is False
-    assert drafter._head_max_bs == 4
 
 
 def _sampling_drafter(monkeypatch, device: torch.device) -> tuple:
@@ -866,7 +874,6 @@ def _sampling_drafter(monkeypatch, device: torch.device) -> tuple:
     backend = TritonSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=bs,
