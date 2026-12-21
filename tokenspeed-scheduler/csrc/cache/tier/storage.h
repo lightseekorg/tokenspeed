@@ -62,7 +62,7 @@ struct StorageConfig {
 
 struct StorageQueryOperation {
     static constexpr StorageKind kKind = StorageKind::kQuery;
-    std::uint64_t op_id;
+    std::uint64_t op_id{0};
     std::vector<CacheKey> keys;
 
     bool operator==(const StorageQueryOperation&) const = default;
@@ -70,7 +70,7 @@ struct StorageQueryOperation {
 
 struct StorageGetOperation {
     static constexpr StorageKind kKind = StorageKind::kGet;
-    std::uint64_t op_id;
+    std::uint64_t op_id{0};
     std::vector<CacheKey> keys;
     std::vector<std::int32_t> host_blocks;  // Destinations held until native retirement.
 
@@ -79,7 +79,7 @@ struct StorageGetOperation {
 
 struct StoragePutOperation {
     static constexpr StorageKind kKind = StorageKind::kPut;
-    std::uint64_t op_id;
+    std::uint64_t op_id{0};
     std::vector<CacheKey> keys;
     std::vector<std::int32_t> host_blocks;  // Sources held until native retirement.
 
@@ -88,7 +88,7 @@ struct StoragePutOperation {
 
 struct StorageCancelOperation {
     static constexpr StorageKind kKind = StorageKind::kCancel;
-    std::uint64_t op_id;  // The original operation; no new ticket or completion.
+    std::uint64_t op_id{0};  // The original operation; no new ticket or completion.
 
     bool operator==(const StorageCancelOperation&) const = default;
 };
