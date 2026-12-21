@@ -22,6 +22,7 @@
 
 import os
 import sys
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -41,7 +42,7 @@ register_cuda_ci(
 MAX_COMMUNICATOR_BYTES = 1 << 30
 
 
-def _single_rank_world(port: int, result) -> None:
+def _single_rank_world(rendezvous: str, result) -> None:
     import torch.distributed as dist
 
     from tokenspeed.runtime.distributed.process_group_manager import (
@@ -59,7 +60,7 @@ def _single_rank_world(port: int, result) -> None:
     manager._init_world(
         world_size=1,
         rank=0,
-        distributed_init_method=f"tcp://127.0.0.1:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
         timeout=60,
         device_id=device,
@@ -78,11 +79,9 @@ def _single_rank_world(port: int, result) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_single_rank_communicators_skip_peer_staging_buffers():
-    from tokenspeed.runtime.utils.network import get_free_port
-
     ctx = mp.get_context("spawn")
     result = ctx.Queue()
-    process = ctx.Process(target=_single_rank_world, args=(get_free_port(), result))
+    process = ctx.Process(target=_single_rank_world, args=(file_rendezvous(), result))
     process.start()
     used, values = result.get(timeout=120)
     process.join(timeout=60)

@@ -37,7 +37,6 @@ plan maps the row to.
 
 from __future__ import annotations
 
-import socket
 import sys
 from pathlib import Path
 from test.runtime.dsa_index_k_test_utils import (
@@ -45,6 +44,7 @@ from test.runtime.dsa_index_k_test_utils import (
     index_k_pool,
     write_index_k_plane,
 )
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 
 import pytest
@@ -136,15 +136,9 @@ def _local_plane(rank: int) -> torch.Tensor:
     return plane
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
-def _worker(rank: int, run, port: int, errors, *args) -> None:
+def _worker(rank: int, run, rendezvous: str, errors, *args) -> None:
     try:
-        run(rank, port, *args)
+        run(rank, rendezvous, *args)
     except Exception:  # pragma: no cover - reported to the parent
         import traceback
 
@@ -152,15 +146,15 @@ def _worker(rank: int, run, port: int, errors, *args) -> None:
 
 
 def _spawn(run, *args) -> None:
-    """``run(rank, port, *args)`` on every rank, raising the ranks' errors."""
-    port = _get_open_port()
+    """``run(rank, rendezvous, *args)`` on every rank, raising the ranks' errors."""
+    rendezvous = file_rendezvous()
     errors = mp.Manager().dict()
-    mp.spawn(_worker, args=(run, port, errors, *args), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(run, rendezvous, errors, *args), nprocs=WORLD, join=True)
     if errors:
         raise RuntimeError("\n".join(f"rank {r}: {e}" for r, e in errors.items()))
 
 
-def _join_kvp_group(rank: int, port: int, wrap=lambda backend: backend):
+def _join_kvp_group(rank: int, rendezvous: str, wrap=lambda backend: backend):
     """Join the KVP group over gloo, whose process group also stands in for
     its NCCL one, and register ``wrap`` of the NCCL backend."""
     from tokenspeed.runtime.distributed.comm_backend import registry
@@ -175,7 +169,7 @@ def _join_kvp_group(rank: int, port: int, wrap=lambda backend: backend):
         rank=rank, world_size=WORLD, attn_tp_size=WORLD, attn_kvp_size=WORLD
     )
     pg_manager.init_distributed(
-        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+        mapping, distributed_init_method=rendezvous, backend="gloo"
     )
     group = mapping.attn.kvp_group
     pg_manager.init_process_group(group, backend="gloo")
@@ -210,8 +204,8 @@ class _RecordingBackend:
         return getattr(self.delegate, name)
 
 
-def _run(rank: int, port: int) -> None:
-    backend = _join_kvp_group(rank, port, _RecordingBackend)
+def _run(rank: int, rendezvous: str) -> None:
+    backend = _join_kvp_group(rank, rendezvous, _RecordingBackend)
     placement = _placement(rank)
     table = _page_table()
     owned = owned_history_rows(table, SEQ_LENS, page_size=PAGE, placement=placement)
@@ -421,7 +415,7 @@ def _dsa_leaf(rank: int, index_k_format: str, *, max_model_len: int):
 
 def _run_index_k(
     rank: int,
-    port: int,
+    rendezvous: str,
     index_k_format: str,
     planes: list[torch.Tensor],
     expected: tuple[torch.Tensor, torch.Tensor | None],
@@ -430,7 +424,7 @@ def _run_index_k(
         QueryShardHistoryGroup,
     )
 
-    backend_comm = _join_kvp_group(rank, port, _RecordingBackend)
+    backend_comm = _join_kvp_group(rank, rendezvous, _RecordingBackend)
     leaf = _dsa_leaf(rank, index_k_format, max_model_len=int(SEQ_LENS.sum()))
     pool = index_k_pool(planes[rank], head_dim=INDEX_HEAD_DIM, page_size=GRANULARITY)
     expected_keys, expected_scale = expected
@@ -500,11 +494,11 @@ EXTEND = torch.tensor([3, 2, 7], dtype=torch.int64)
 
 def _run_history_pages(
     rank: int,
-    port: int,
+    rendezvous: str,
     planes: list[torch.Tensor],
     expected: tuple[torch.Tensor, torch.Tensor],
 ) -> None:
-    _join_kvp_group(rank, port)
+    _join_kvp_group(rank, rendezvous)
     # 16 pages: requests 0 and 1 share a group (the busiest owner sends 4 of
     # their pages, 16 gathered); request 2 gathers alone.
     leaf = _dsa_leaf(rank, "fp8_scaled", max_model_len=32)
