@@ -176,7 +176,9 @@ def _make_gdp_decode_inputs(
     )
     dt_bias = randn(H, dtype=torch.float32) * 0.5
     if extreme_decay:
-        # Drive half the entries well below -20 so decay_lower_bound is actively exercised.
+        # Drive half the entries well below -20 so decay_lower_bound is actively
+        # exercised; at -20 the clamp changes the state by ~exp(-20), so tests
+        # also run a weak -0.5 floor whose effect is far above tolerance.
         a = randn(B, T, H) * 8.0 + 4.0
     else:
         a = randn(B, T, H) * 0.5
@@ -186,7 +188,7 @@ def _make_gdp_decode_inputs(
 
 
 @pytest.mark.parametrize("H", [5, 24, 40])
-@pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
+@pytest.mark.parametrize("decay_lower_bound", [None, -20.0, -0.5])
 def test_gdp_decode_step_matches_reference(
     device: str, H: int, decay_lower_bound: float | None
 ):
@@ -286,15 +288,17 @@ def test_gdp_replay_tree_verify_is_rejected(device: str, with_node_states: bool)
 
 @pytest.mark.parametrize("n", [1, 3])
 def test_replay_verify_requires_qk_l2norm(device: str, n: int):
-    """Replay commit always L2-normalizes the recorded keys, so a ReplaySSM
-    verify that skips normalization is refused instead of committing a state
-    different from the one verified."""
+    """gdn_replay_commit always L2-normalizes the payload's raw keys, so a
+    replay_payload verify that skips normalization is refused instead of
+    committing a state different from the one verified."""
     B, T, H, K, V = 2, 4, 5, 128, 64
     q, k, v, A_log, a, dt_bias, b = _make_gdp_decode_inputs(
         device, B=B, T=T, H=H, K=K, V=V, n=n, seed=11
     )
     width = H * n * K + H * n * V + (1 + n) * H
-    with pytest.raises(ValueError, match="requires use_qk_l2norm=True"):
+    with pytest.raises(
+        ValueError, match="replay_payload verify requires use_qk_l2norm"
+    ):
         gdn_decode_mtp(
             q,
             k,
@@ -318,7 +322,7 @@ def test_replay_verify_requires_qk_l2norm(device: str, n: int):
 
 
 @pytest.mark.parametrize("H", [5, 24, 40])
-@pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
+@pytest.mark.parametrize("decay_lower_bound", [None, -20.0, -0.5])
 @pytest.mark.parametrize("mode", ["output_only", "per_token_scatter", "separate_pool"])
 def test_gdp_decode_mtp_matches_reference(
     device: str, H: int, decay_lower_bound: float | None, mode: str
@@ -541,7 +545,7 @@ def test_gdp_decode_and_mtp_no_recompile(device: str):
 
 
 @pytest.mark.parametrize("H", [5, 24])
-@pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
+@pytest.mark.parametrize("decay_lower_bound", [None, -20.0, -0.5])
 def test_gdp_conv_replay_payload_and_replay_commit(
     device: str, H: int, decay_lower_bound: float | None
 ):
@@ -860,7 +864,7 @@ def _make_gdp_prefill_inputs(
 
 
 @pytest.mark.parametrize("H", [5, 24, 40])
-@pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
+@pytest.mark.parametrize("decay_lower_bound", [None, -20.0, -0.5])
 def test_gdp_chunk_prefill_varlen_matches_reference(
     device: str, H: int, decay_lower_bound: float | None
 ):
@@ -903,7 +907,7 @@ def test_gdp_chunk_prefill_varlen_matches_reference(
 
 
 @pytest.mark.parametrize("every_n_tokens", [64, 128])
-@pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
+@pytest.mark.parametrize("decay_lower_bound", [None, -20.0, -0.5])
 def test_gdp_chunk_prefill_state_checkpoints(
     device: str, every_n_tokens: int, decay_lower_bound: float | None
 ):

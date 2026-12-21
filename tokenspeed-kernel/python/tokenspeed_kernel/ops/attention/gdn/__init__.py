@@ -1268,7 +1268,9 @@ def gdn_decode_mtp(
             num_v_heads * n * head_v_dim + (1 + n) * num_v_heads]`` ReplaySSM
             payload, in the inputs' dtype, that a chunked ReplaySSM tree verify
             fills with each token's ``[k | v | a | b]`` as read. The CuTe DSL
-            solution also fills this payload for a chain.
+            solution also fills this payload for a chain. Requires
+            ``use_qk_l2norm=True``: ``gdn_replay_commit`` normalizes the raw
+            keys it reads back.
         output_norm: The layer's gated output RMSNorm (``rmsnorm(o) * weight *
             sigmoid(gate)`` per head over ``head_v_dim``, gate rows ``[B * T,
             num_v_heads * head_v_dim]``) for the kernel to apply, or None for
@@ -1288,10 +1290,10 @@ def gdn_decode_mtp(
         q, k, v, b, num_householder
     )
     k, v, b = _classic_householder_layout(q, k, v, b, num_householder)
-    if not use_qk_l2norm and (replay_payload is not None or pending_replay is not None):
-        # Replay commit always L2-normalizes the recorded keys, so it would
-        # commit a different recurrent state from the one verified here.
-        raise ValueError("ReplaySSM verify requires use_qk_l2norm=True")
+    if not use_qk_l2norm and replay_payload is not None:
+        # gdn_replay_commit always L2-normalizes the payload's raw keys, so it
+        # would commit a different recurrent state from the one verified here.
+        raise ValueError("a replay_payload verify requires use_qk_l2norm=True")
     if output_state_indices is not None:
         if output_state_indices.shape != q.shape[:2]:
             raise ValueError(
