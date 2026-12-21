@@ -1343,6 +1343,15 @@ class ServerArgs:
             ):
                 raise ValueError("adaptive verification requires real acceptance")
         if self.enable_adaptive_verify and self.speculative_algorithm == "DFLASH":
+            if (
+                self.sampling_backend == "flashinfer"
+                and self.numerics in BITWISE_ENVELOPES
+            ):
+                raise ValueError(
+                    "adaptive DFlash with --sampling-backend flashinfer does not "
+                    f"support --numerics {self.numerics}: packed and native verification "
+                    "use different random streams"
+                )
             if self.linear_attn_history_capacity is not None:
                 raise ValueError(
                     "adaptive DFlash does not support --linear-attn-history-capacity"

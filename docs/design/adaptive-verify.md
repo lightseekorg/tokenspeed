@@ -142,6 +142,12 @@ the captured graph. Sparse packed and native rows share position-keyed random
 streams. Dense block and packed chain trajectories may differ, so compare
 their distributions.
 
+Adaptive DFlash rejects FlashInfer under bitwise numerics envelopes. A peer
+can force the batch onto native verification, which draws acceptance coins
+from a different random stream than packed verification. The same request
+seed can then produce different tokens across batches. Disable adaptive
+verification to keep FlashInfer with `--numerics rl-bitwise`.
+
 The distributed device state keeps one common veto collective even when no
 measured tier can win. A packed tier's reward cannot exceed native reward, so
 if all its costs exceed the native cost divided by the required gain, score

@@ -159,6 +159,42 @@ def test_refit_guards_and_window_reset():
     assert model.info.sum() == 0
 
 
+def _assert_round_feedback(controller, logits, lengths):
+    _, receipt = controller.pending[-1]
+    scores, context_lengths = receipt.read()
+    torch.testing.assert_close(torch.tensor(scores), logits.cpu())
+    assert context_lengths == lengths
+
+
+def test_finish_round_copies_scores_and_context_lengths():
+    from test.runtime import test_dflash_adaptive_verify as dflash_tests
+
+    state = DFlashVerifyState(width=4, max_bs=4, device="cpu", single_rank=True)
+    dflash_tests._attach_cpu_feedback_ring(state)
+    controller = dflash_tests.controller_for(state)
+    controller.prepare_requests(["a", "b"], [0, 1], num_extends=0)
+    states = dflash_tests._dense_proposal_states(4)
+    buffers = dflash_tests._StepBuffers(
+        req_pool_indices_buf=torch.arange(2),
+        input_ids_buf=torch.zeros(8, dtype=torch.int32),
+        seq_lens_buf=torch.tensor([64, 91], dtype=torch.int32),
+    )
+    pools = dflash_tests._StepPools(
+        top_k=torch.tensor([2, 2]), temperature=torch.ones(2)
+    )
+    state.prepare_requests(2)
+    state.prepare_step(states, buffers, pools, bs=2, layout=None)
+    state.finish_round(
+        controller,
+        states,
+        buffers,
+        actual_bs=2,
+        outcomes=(torch.tensor([1, 2]), torch.tensor([False, False])),
+        qlens=torch.tensor([4, 4]),
+    )
+    _assert_round_feedback(controller, state.online.logits[:2], [64, 91])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_graph_replay_uses_current_distribution(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_JIT_COMPILE_CHECK", "error")
@@ -252,10 +288,7 @@ def test_graph_replay_uses_current_distribution(monkeypatch):
         torch.cuda.set_sync_debug_mode(old)
     torch.cuda.synchronize()
     torch.testing.assert_close(state.online.params, initial_params)
-    _, receipt = controller.pending[-1]
-    torch.testing.assert_close(
-        torch.tensor(receipt.read().scores), state.online.logits[:2].cpu()
-    )
+    _assert_round_feedback(controller, state.online.logits[:2], [64, 64])
     assert first.tolist() != second.tolist()
     assert first[-1] == 6 and second[-1] == 6
 

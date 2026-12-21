@@ -79,6 +79,42 @@ def test_executor_factory_preserves_adaptive_verify(adaptive):
     assert config.enable_adaptive_verify is adaptive
 
 
+@pytest.mark.parametrize(
+    "algorithm,adaptive,numerics",
+    [
+        ("DFLASH", True, "auto"),
+        ("DFLASH", False, "rl-bitwise"),
+        ("DSPARK", True, "rl-bitwise"),
+    ],
+)
+def test_flashinfer_verify_supported_modes(algorithm, adaptive, numerics):
+    args = ServerArgs(
+        model="unused",
+        device="cuda",
+        speculative_algorithm=algorithm,
+        speculative_draft_model_path="draft",
+        sampling_backend="flashinfer",
+        disable_prefill_graph=True,
+        enable_adaptive_verify=adaptive,
+        numerics=numerics,
+    )
+    assert args.enable_adaptive_verify is adaptive
+    assert args.sampling_backend == "flashinfer"
+
+
+def test_flashinfer_adaptive_dflash_rejects_bitwise():
+    with pytest.raises(ValueError, match="adaptive DFlash.*flashinfer.*rl-bitwise"):
+        ServerArgs(
+            model="unused",
+            device="cuda",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            sampling_backend="flashinfer",
+            enable_adaptive_verify=True,
+            numerics="rl-bitwise",
+        )
+
+
 class WeightlessAttention:
     def init_cuda_graph_state(self, max_bs, **kwargs):
         pass
