@@ -1367,6 +1367,14 @@ def initialize_dummy_weights(
         ):
             continue
         if torch.is_floating_point(param):
+            if param.data.device.type == "npu":
+                import torch_npu
+
+                if torch_npu.get_npu_format(param.data) != 2:
+                    # Ascend 950DT aclnn uniform_ rejects internal formats (e.g.
+                    # FRACTAL_NZ produced by post-load weight packing); the
+                    # underlying weight was already initialized before packing.
+                    continue
             generator = torch.Generator(device=param.data.device)
             generator.manual_seed(seed)
             if torch.finfo(param.data.dtype).bits < 16:

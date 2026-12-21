@@ -98,6 +98,39 @@ if current_platform().is_npu:
             weight_preprocessor=ImportRef(module, "process_weights"),
         )(ImportRef(module, "ascend_deep_gemm_mxfp4_mega_moe_apply"))
 
+    if current_platform().is_ascend_950:
+        from tokenspeed_kernel_npu.ops.mxfp8 import (
+            ascend_mxfp8_precomputed_moe_apply as _mxfp8_moe_apply,
+        )
+        from tokenspeed_kernel_npu.ops.mxfp8 import (
+            ascend_mxfp8_process_moe_weights as _mxfp8_process_weights,
+        )
+
+        @register_kernel(
+            "moe",
+            "apply",
+            name="ascend_mxfp8_precomputed_moe_apply",
+            solution="torch_npu",
+            capability=_CAPABILITY,
+            signatures=format_signatures("x", "dense", {torch.bfloat16}),
+            traits={
+                "weight_dtype": frozenset({"mxfp8"}),
+                "activation": frozenset({"silu", "swiglu"}),
+                "routing_mode": frozenset({"precomputed_topk"}),
+                "supports_deferred_finalize": frozenset({False}),
+                "supports_ep": frozenset({True}),
+                "supports_all_to_all_ep": frozenset({False}),
+                "ispp_alignment": frozenset({64}),
+                "internal_activation_dtype": frozenset({"mxfp8"}),
+                "supports_bias": frozenset({False}),
+            },
+            priority=Priority.SPECIALIZED,
+            features={"ascend", "npu_graph", "mxfp8"},
+            weight_preprocessor=_mxfp8_process_weights,
+        )
+        def mxfp8_moe_apply(**kwargs):
+            return _mxfp8_moe_apply(**kwargs)
+
     @register_kernel(
         "moe",
         "softmax_bias_topk",

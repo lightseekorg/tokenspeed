@@ -173,6 +173,17 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
                 if scale_dtype == torch.uint8:
                     scale.zero_()
+                    if (
+                        current_platform().is_ascend_950
+                        and list(self.quant_config.weight_block_size) == [1, 32]
+                    ):
+                        from tokenspeed_kernel_npu.ops.mxfp8 import (
+                            initialize_mxfp8_dummy_codes,
+                            initialize_mxfp8_dummy_scales,
+                        )
+
+                        weight.dummy_initializer = initialize_mxfp8_dummy_codes
+                        scale.dummy_initializer = initialize_mxfp8_dummy_scales
                 else:
                     scale[:] = torch.finfo(torch.float32).min
                 layer.register_parameter("weight_scale_inv", scale)
@@ -297,7 +308,8 @@ class Fp8LinearMethod(LinearMethodBase):
         weights' release and resume policy.
         """
         if (
-            not self.block_quant
+            current_platform().is_ascend_950
+            or not self.block_quant
             or list(self.quant_config.weight_block_size) != [1, 32]
             or layer.weight.dtype != torch.float8_e4m3fn
             or layer.weight_scale_inv.dtype != torch.uint8
@@ -331,8 +343,27 @@ class Fp8LinearMethod(LinearMethodBase):
     def _apply_block(self, layer, x, bias, block_scale, output_dtype, out):
         input_2d = x.view(-1, x.shape[-1])
         output_shape = [*x.shape[:-1], layer.weight.shape[0]]
-        output_dtype = output_dtype or x.dtype
+        output_dtype = output_dtype or (
+            layer.orig_dtype if x.dtype == torch.float8_e4m3fn else x.dtype
+        )
         out_2d = out.view(-1, layer.weight.shape[0]) if out is not None else None
+        if (
+            current_platform().is_ascend_950
+            and list(self.quant_config.weight_block_size) == [1, 32]
+            and layer.weight_scale_inv.dtype == torch.uint8
+        ):
+            from tokenspeed_kernel_npu.ops.mxfp8 import ascend_mxfp8_linear
+
+            output = ascend_mxfp8_linear(
+                input_2d,
+                layer.weight,
+                layer.weight_scale_inv,
+                bias=bias,
+                block_scale=block_scale,
+                output_dtype=output_dtype,
+                out=out_2d,
+            )
+            return out if out is not None else output.view(*output_shape)
         if self.prepared_weight_scales is not None and (
             block_scale is not None or x.dtype in (torch.bfloat16, torch.float16)
         ):
@@ -417,6 +448,20 @@ class Fp8LinearMethod(LinearMethodBase):
         """SwiGLU before this linear; where the layer takes producer-quantized
         rows (``takes_group_fp8_rows``), one kernel computes the activation and
         its group-128 codes, the bits the separate kernels produce."""
+        if (
+            current_platform().is_ascend_950
+            and isinstance(activation, SiluAndMul)
+            and activation.swiglu_limit is None
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and self.block_quant
+            and list(self.quant_config.weight_block_size) == [1, 32]
+            and layer.weight_scale_inv.dtype == torch.uint8
+        ):
+            from tokenspeed_kernel_npu.ops.mxfp8 import ascend_mxfp8_swiglu_quant
+
+            codes, scales = ascend_mxfp8_swiglu_quant(x)
+            return self._apply_block(layer, codes, bias, scales, x.dtype, None)
         if (
             isinstance(activation, SiluAndMul)
             and x.ndim == 2

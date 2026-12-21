@@ -55,6 +55,7 @@ global_server_args_dict: dict = {
     "monokernel_stuck_record_dir": ServerArgs.monokernel_stuck_record_dir,
     "disable_overlap_schedule": ServerArgs.disable_overlap_schedule,
     "speculative_algorithm": ServerArgs.speculative_algorithm,
+    "enable_draft_forward_batch_invariant": False,
     "drafter_attention_backend": ServerArgs.drafter_attention_backend,
     "kv_cache_dtype": ServerArgs.kv_cache_dtype,
     "enable_nan_detection": ServerArgs.enable_nan_detection,
@@ -185,6 +186,9 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "draft_model_path_use_base": server_args.draft_model_path_use_base,
             "disable_overlap_schedule": server_args.disable_overlap_schedule,
             "speculative_algorithm": server_args.speculative_algorithm,
+            "enable_draft_forward_batch_invariant": getattr(
+                server_args, "enable_draft_forward_batch_invariant", False
+            ),
             "drafter_attention_backend": server_args.drafter_attention_backend,
             "speculative_num_draft_tokens": server_args.speculative_num_draft_tokens,
             "disable_pdl": server_args.disable_pdl,
