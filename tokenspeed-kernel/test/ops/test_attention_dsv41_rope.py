@@ -545,10 +545,11 @@ def test_index_query_rope_reuses_compilation_across_weight_strides():
     with assert_no_triton_compile(
         rope._index_query_rope_quant, rope._index_query_rope_weights
     ):
-        for tokens in (1, 33, 257):
+        for tokens in (1, 33, 257, 383, 384, 385):
             q = torch.randn(tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
             pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
-            for layout in ("fused", "unaligned", "broadcast"):
+            pos.remainder_(table.shape[0])
+            for layout in ("contiguous", "fused", "unaligned", "broadcast"):
                 weights = make_weights(tokens, layout)
                 for output_dtype in (torch.bfloat16, torch.float32):
                     packed_q, actual_w = dsv41.index_query_rope_quant(
@@ -621,7 +622,7 @@ def test_rope_inplace_rotates_every_head_tail_exactly(heads, dim, strided):
 def test_global_rope_scatter_warmup_covers_token_counts_and_strides():
     """Warmup covers global RoPE scatter token counts and strided inputs.
 
-    Verifies that warming up once covers token counts from 1 through 1024 and
+    One warmup covers both sides of the Blackwell warp threshold and
     strided input/cache views without Triton recompilation.
     """
     from tokenspeed_kernel.ops.attention.dsv41._triton import rope
@@ -634,7 +635,7 @@ def test_global_rope_scatter_warmup_covers_token_counts_and_strides():
         dsv41.global_rope_scatter(values, positions, rope_cache, warm_cache, slots)
 
     with assert_no_triton_compile(rope._global_rope_scatter):
-        for tokens in (1, 17, 500, 513, 1024):
+        for tokens in (1, 17, 500, 513, 1024, 4095, 4096, 4097):
             torch.manual_seed(400 + tokens)
             val_storage = torch.randn(tokens, 768, device="cuda", dtype=torch.bfloat16)
             vals = val_storage[:, :512]

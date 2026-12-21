@@ -615,6 +615,10 @@ def _index_query_rope_quant(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+def _use_query_warp_buckets(heads: int) -> bool:
+    return heads == 32 and current_platform().is_blackwell
+
+
 @register_kernel(
     "attention",
     "dsv41_index_query_rope_quant",
@@ -637,6 +641,8 @@ def triton_dsv41_index_query_rope_quant(
 
     Args and returns match dsv41.index_query_rope_quant. Head weights are
     rounded to BF16 and written in the requested scorer dtype.
+    Blackwell warms both warp counts for 32 heads so a change in batch
+    size can switch launches without compiling during decode.
     """
     _validate_index_query_inputs(query, head_weights, positions, cos_sin_cache)
     if output_dtype not in (torch.bfloat16, torch.float32):
@@ -654,6 +660,8 @@ def triton_dsv41_index_query_rope_quant(
     if tokens:
         enable_pdl = pdl_enabled()
         block_heads = min(triton.next_power_of_2(heads), 8)
+        # Small Blackwell batches benefit from more warps per group of heads.
+        four_warps = tokens <= 384 and _use_query_warp_buckets(heads)
         kernel_launcher(
             _index_query_rope_quant, (tokens, triton.cdiv(heads, block_heads))
         )(
@@ -679,7 +687,7 @@ def triton_dsv41_index_query_rope_quant(
             positions.stride(0) == 1,
             cos_sin_cache.stride(0) == 64,
             enable_pdl=enable_pdl,
-            num_warps=2,
+            num_warps=4 if four_warps else 2,
             enable_fp_fusion=False,
             debug=True,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -689,7 +697,12 @@ def triton_dsv41_index_query_rope_quant(
 
 register_triton_warmup(
     _index_query_rope_quant,
-    variants=({"DENSE_WEIGHTS": (False, True)},),
+    variants=lambda args: (
+        {
+            "DENSE_WEIGHTS": (False, True),
+            "num_warps": (2, 4) if _use_query_warp_buckets(args["H"]) else (2,),
+        },
+    ),
 )
 
 
@@ -788,6 +801,9 @@ def triton_dsv41_global_rope_scatter(
 ) -> None:
     """Rotate global keys, quantize to FP4, and write their page-planar cache.
 
+    Blackwell selects the warp count from the input row count, including
+    rows whose slots are masked, so dispatch needs no device readback.
+
     Args:
         values: BF16 [tokens, 512] keys before RoPE, preserved by the kernel.
         positions: Integer [tokens] positions; negative values select table row 0.
@@ -848,6 +864,8 @@ def triton_dsv41_global_rope_scatter(
             kernel(values, positions, cos_sin_cache, slots, flat_cache)
             return
         enable_pdl = pdl_enabled()
+        # Four warps help shorter writes. Large prefill batches favor two.
+        four_warps = values.shape[0] <= 4096 and current_platform().is_blackwell
         kernel_launcher(_global_rope_scatter, (values.shape[0],))(
             values,
             positions,
@@ -864,7 +882,7 @@ def triton_dsv41_global_rope_scatter(
             cache.stride(1) == 288 * cache.stride(2),
             ASCEND=values.device.type == "npu",
             enable_pdl=enable_pdl,
-            num_warps=2,
+            num_warps=4 if four_warps else 2,
             enable_fp_fusion=False,
             debug=True,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -873,5 +891,10 @@ def triton_dsv41_global_rope_scatter(
 
 register_triton_warmup(
     _global_rope_scatter,
-    variants=({"CONTIGUOUS_ROW": (False, True)},),
+    variants=lambda _: (
+        {
+            "CONTIGUOUS_ROW": (False, True),
+            "num_warps": (2, 4) if current_platform().is_blackwell else (2,),
+        },
+    ),
 )
