@@ -75,6 +75,7 @@ def test_packed_gdn_verify_state_and_replay(counts):
             conv_state_indices=bases,
             output_state_indices=grid,
             parent_indices=None,
+            ready_history_row_step=None,
         )
         .transpose(1, 2)
         .reshape(-1, channels)
@@ -267,6 +268,7 @@ def test_packed_gdn_verify_state_and_replay(counts):
                 "silu",
                 conv_state_indices=reads,
                 parent_indices=None,
+                ready_history_row_step=None,
             ).squeeze(-1)
             return gdn_decode_step(
                 *qkv(conv, (bs, 1)),
