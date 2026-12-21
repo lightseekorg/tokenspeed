@@ -278,6 +278,9 @@ def minimax_biased_grouped_topk(
         return topk_weights, topk_ids
 
     block_e = triton.next_power_of_2(num_experts)
+    # The kernel reads the bias with unit stride; a strided view (reachable
+    # when a solution pin skips the contiguity check) is copied first.
+    correction_bias = correction_bias.contiguous()
     static_map = (
         logical_to_physical_map
         if logical_to_physical_map is not None

@@ -266,3 +266,23 @@ def test_reference_zeroes_padded_weights_with_their_ids():
     )
     assert (ids[1:] == -1).all() and (weights[1:] == 0).all()
     assert (ids[0] >= 0).all() and (weights[0] > 0).all()
+
+
+def test_strided_correction_bias_is_read_by_element():
+    """A strided bias view is read element by element: with bias
+    [0, 10, 0, 0][::2] = [0, 0] and logits [1, 0], top-1 is expert 0."""
+    bias = torch.tensor([0.0, 10.0, 0.0, 0.0], device="cuda")[::2]
+    logits = torch.tensor([[1.0, 0.0]], device="cuda")
+    _, ids = minimax_biased_grouped_topk(
+        torch.empty(1, 8, device="cuda"),
+        logits,
+        bias,
+        topk=1,
+        renormalize=True,
+        num_expert_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+        num_token_non_padded=torch.ones(1, device="cuda", dtype=torch.int32),
+        bias_space="score",
+    )
+    assert ids.tolist() == [[0]]
