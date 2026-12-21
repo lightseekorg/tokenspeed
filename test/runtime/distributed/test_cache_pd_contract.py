@@ -228,11 +228,13 @@ def test_aggregated_peer_contract_publishes_kv_and_state_policies():
         _group_spec("kv", "full_history", None),
         _group_spec("draft", "sliding_window", None, sliding_window_tokens=16),
         _group_spec("state", "state", None),
+        _group_spec("explicit", "full_history", "latest_snapshot"),
     )
     local = _contract(
         specs,
         tuple(_field(s.group_id, s.group_id, offset=i) for i, s in enumerate(specs)),
     )
+    local_bytes = local.to_wire_bytes()
     peer = build_peer_cache_transfer_contract(
         local.plan, local.group_specs, local.transfer_schema, disaggregation_mode="null"
     )
@@ -241,9 +243,10 @@ def test_aggregated_peer_contract_publishes_kv_and_state_policies():
         ("kv", "full_suffix"),
         ("draft", "full_suffix"),
         ("state", "latest_snapshot"),
+        ("explicit", "latest_snapshot"),
     ]
     assert groups[1]["sliding_window_tokens"] == 16
-    assert all(spec.transfer_policy is None for spec in local.group_specs)
+    assert local.to_wire_bytes() == local_bytes
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
