@@ -230,4 +230,5 @@ __all__ = [
     "build_cache_fields_by_producer_step",
     "build_cache_transfer_schema",
     "build_arena_cache_transfer_contract",
+    "build_peer_cache_transfer_contract",
 ]
