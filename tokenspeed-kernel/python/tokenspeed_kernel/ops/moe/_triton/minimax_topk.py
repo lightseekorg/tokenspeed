@@ -153,16 +153,16 @@ def _biased_grouped_topk_reference(
     ), "routed_scaling_factor is required for biased_grouped_topk"
     bias_on_logits = _validate_bias_space(bias_space)
 
-    logits = gating_output.float()
-    scores = logits.sigmoid()
-    num_token = scores.shape[0]
-    num_experts = scores.shape[1]
-    bias = correction_bias.float().unsqueeze(0)
-    scores_for_choice = (
-        logits.view(num_token, -1) + bias
-        if bias_on_logits
-        else scores.view(num_token, -1) + bias
-    )
+    num_token, num_experts = gating_output.shape
+    if bias_on_logits:
+        logits = gating_output.float()
+        scores = logits.sigmoid()
+        scores_for_choice = logits + correction_bias.float().unsqueeze(0)
+    else:
+        # Score space keeps the established precision: the sigmoid runs in the
+        # logits' dtype and the bias promotes the sum.
+        scores = gating_output.sigmoid()
+        scores_for_choice = scores + correction_bias.unsqueeze(0)
     group_scores = (
         scores_for_choice.view(num_token, num_expert_group, -1)
         .topk(2, dim=-1)[0]

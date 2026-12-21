@@ -220,3 +220,60 @@ def test_bf16_weights_output(renormalize):
     assert w16.dtype == torch.bfloat16
     assert torch.equal(i32, i16)
     torch.testing.assert_close(w16, w32.to(torch.bfloat16))
+
+
+def test_score_space_multi_group_keeps_the_logits_precision():
+    """Score-space routing runs the sigmoid in the logits' dtype: with BF16
+    logits both leading scores round to 0.5, so the bias picks expert 0. A
+    FP32 sigmoid would separate them and pick expert 1. Logit space adds the
+    bias to the FP32 logits."""
+    logits = torch.tensor([[0.0, 0.00390625, -4.0, -4.0]], dtype=torch.bfloat16)
+    bias = torch.tensor([0.0005, 0.0, 0.0, 0.0])
+    kw = dict(
+        topk=1,
+        renormalize=False,
+        num_expert_group=2,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+    )
+    hidden = torch.empty(1, 8)
+    _, score_ids = _biased_grouped_topk_reference(
+        hidden, logits, bias, bias_space="score", **kw
+    )
+    _, logit_ids = _biased_grouped_topk_reference(
+        hidden, logits, bias, bias_space="logit", **kw
+    )
+    assert score_ids.tolist() == [[0]]
+    assert logit_ids.tolist() == [[1]]
+
+
+@pytest.mark.parametrize("bias_space", ["score", "logit"])
+def test_sigmoid_bias_topk_masks_padded_rows_in_both_bias_spaces(bias_space):
+    """The portable sigmoid top-k (also AMD's padded and logit-space route)
+    gives padded rows ids -1 and weights 0, and routes live rows as an
+    unpadded call does, in either bias space."""
+    from tokenspeed_kernel.ops.moe.triton import triton_minimax_sigmoid_bias_topk
+
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    logits = torch.randn(6, 64, device="cuda", generator=gen)
+    bias = torch.randn(64, device="cuda", generator=gen) * 0.1
+    kw = dict(
+        correction_bias=bias,
+        topk=4,
+        routed_scaling_factor=2.5,
+        normalize_topk_weights=True,
+        bias_space=bias_space,
+    )
+    live = torch.tensor([4], device="cuda", dtype=torch.int32)
+    weights, ids = triton_minimax_sigmoid_bias_topk(
+        router_logits=logits, num_token_non_padded=live, **kw
+    )
+    ref_weights, ref_ids = triton_minimax_sigmoid_bias_topk(
+        router_logits=logits[:4], **kw
+    )
+    assert (ids[4:] == -1).all()
+    assert (weights[4:] == 0).all()
+    assert torch.equal(ids[:4].sort(dim=1).values, ref_ids.sort(dim=1).values)
+    torch.testing.assert_close(
+        weights[:4].sort(dim=1).values, ref_weights.sort(dim=1).values
+    )

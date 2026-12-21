@@ -125,7 +125,8 @@ class ShortcutLatentMoE(nn.Module):
         shared_tp_group: Process group for shared-expert TP reduction.
         reduce_routed_results: Whether :meth:`forward_routed` all-reduces the
             routed latent partial across ``moe_tp_ep_group`` before
-            ``routed_expert_norm``.
+            ``routed_expert_norm``. Sharded experts need it or
+            ``latent_reduce``.
         reduce_shared_results: Whether ``shared_experts.w2`` all-reduces its
             TP partial output.
         quant_config: Quantization config (e.g. :class:`Mxfp8Mxfp4Config` or
@@ -184,6 +185,17 @@ class ShortcutLatentMoE(nn.Module):
         if shared_intermediate_size < 0:
             raise ValueError(
                 f"shared_intermediate_size must be >= 0, got {shared_intermediate_size}"
+            )
+        if (
+            moe_tp_size * moe_ep_size > 1
+            and not reduce_routed_results
+            and latent_reduce is None
+        ):
+            # routed_expert_norm needs the summed latent; RMSNorm of each
+            # rank's partial cannot be recovered by summing outputs later.
+            raise ValueError(
+                "sharded routed experts (moe_tp_size * moe_ep_size > 1) need "
+                "reduce_routed_results or latent_reduce before routed_expert_norm"
             )
         if (
             reduce_routed_results

@@ -271,6 +271,54 @@ def test_shortcut_latent_moe_requires_router_biases() -> None:
         )
 
 
+def test_shortcut_latent_moe_requires_a_latent_reducer_when_sharded() -> None:
+    """routed_expert_norm needs the summed latent, so sharded experts without
+    reduce_routed_results or latent_reduce are refused."""
+    with pytest.raises(ValueError, match="need reduce_routed_results or latent_reduce"):
+        ShortcutLatentMoE(
+            hidden_size=64,
+            latent_size=32,
+            moe_intermediate_size=32,
+            shared_intermediate_size=0,
+            num_experts=8,
+            top_k=2,
+            routed_scaling_factor=1.0,
+            router_bias_space="score",
+            use_load_balancing_bias=True,
+            clamp_scale=16.0,
+            rms_norm_eps=1e-5,
+            layer_index=0,
+            moe_tp_rank=0,
+            moe_tp_size=1,
+            moe_ep_rank=0,
+            moe_ep_size=2,
+            moe_tp_ep_group=None,
+            shared_tp_rank=0,
+            shared_tp_size=1,
+            shared_tp_group=None,
+            reduce_routed_results=False,
+            reduce_shared_results=False,
+            quant_config=None,
+            prefix="layers.0.mlp",
+        )
+
+
+def test_mxfp8_e8m0_byte_zero_decodes_to_two_to_the_minus_127() -> None:
+    """E8M0 byte 0 is the scale 2**-127, not zero: an all-zero block quantizes
+    and dequantizes to zeros instead of NaN, next to an ordinary block."""
+    weight = torch.zeros(1, 64, dtype=torch.bfloat16)
+    weight[0, 32:] = torch.linspace(-1.0, 1.0, 32, dtype=torch.bfloat16)
+    e8m0 = torch.tensor([[0, 127]], dtype=torch.uint8)  # 2**-127 and 1.0
+    qweight, scale = quantize_weight_to_mxfp8(weight, e8m0)
+    assert torch.equal(scale, e8m0)
+    assert torch.isfinite(qweight.float()).all()
+    assert torch.equal(qweight[0, :32].float(), torch.zeros(32))
+    dequant = dequantize_mxfp8_weight_to_bf16(qweight, e8m0)
+    assert torch.isfinite(dequant.float()).all()
+    assert torch.equal(dequant[0, :32], weight[0, :32])
+    torch.testing.assert_close(dequant[0, 32:], weight[0, 32:], atol=0.07, rtol=0.07)
+
+
 def test_mxfp8_mxfp4_config_and_registry() -> None:
     assert get_quantization_config("mxfp8_mxfp4") is Mxfp8Mxfp4Config
     assert (
@@ -540,6 +588,8 @@ def test_shortcut_latent_moe_end_to_end(
             quant_config=quant_config,
             prefix="layers.5.mlp",
             params_dtype=torch.bfloat16,
+            # Replaced per batch below by the simulated EP all-reduce.
+            latent_reduce=(lambda partial: partial) if ep_size > 1 else None,
         ).cuda()
 
         # Verify latent projections stay BF16 while shared_experts follows linear_quant.
@@ -664,8 +714,9 @@ def test_shortcut_latent_moe_end_to_end(
                     max_num_tokens_per_gpu=tokens,
                     routing_staged=False,
                 ).float()
-            normed = ranks[0].routed_expert_norm(latent_sum.to(torch.bfloat16))
-            actual_routed, _ = ranks[0].routed_expert_up_proj(normed)
+            # forward_routed reduces through latent_reduce before the norm.
+            ranks[0].latent_reduce = lambda partial: latent_sum.to(partial.dtype)
+            actual_routed = ranks[0].forward_routed(routed_x)
             actual_shared = ranks[0].forward_shared(shared_x)
 
         assert _rel_l2(actual_routed, ref_routed) < 0.06

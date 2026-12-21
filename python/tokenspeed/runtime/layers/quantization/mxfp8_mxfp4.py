@@ -188,6 +188,22 @@ class Mxfp8Mxfp4Config(Mxfp8Config):
         return self.mxfp4_config.moe_weight_dtype(prefix)
 
 
+def _e8m0_power_of_two(e8m0: torch.Tensor, *, inverse: bool = False) -> torch.Tensor:
+    """Decode E8M0 ``uint8`` exponents to their FP32 scale ``2**(e - 127)``.
+
+    Byte 0 is ``2**-127`` (a subnormal), not zero, so an all-zero block stays
+    finite. ``inverse`` returns the exact reciprocal ``2**(127 - e)``, which is
+    finite for every byte below 255 and avoids dividing by a subnormal.
+    """
+    biased = e8m0.to(torch.int32)
+    if inverse:
+        # 2**(127 - e) has biased exponent 254 - e; e = 254 gives 2**-127.
+        biased = 254 - biased
+    # Biased exponent 0 is the subnormal 2**-127 (mantissa MSB only).
+    bits = torch.where(biased == 0, 1 << 22, biased << 23)
+    return bits.view(torch.float32)
+
+
 def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
     """Convert positive power-of-two FP32 MXFP8 scales to E8M0 ``uint8`` exponents.
 
@@ -275,13 +291,13 @@ def quantize_weight_to_mxfp8(
 
     if scale.dtype == torch.uint8:
         e8m0 = scale
-        scale_f32 = (scale.to(torch.int32) << 23).view(torch.float32)
+        inv_scale = _e8m0_power_of_two(e8m0, inverse=True)
     else:
         e8m0 = mxfp8_scale_exponents(scale)
-        scale_f32 = scale.float()
+        inv_scale = scale.float().reciprocal()
 
     bm, bn = weight.shape[0] // m, weight.shape[1] // n
-    scaled = (weight.view(m, bm, n, bn) / scale_f32.view(m, 1, n, 1)).reshape_as(weight)
+    scaled = (weight.view(m, bm, n, bn) * inv_scale.view(m, 1, n, 1)).reshape_as(weight)
     finfo = torch.finfo(_MXFP8_VALUE_DTYPE)
     qweight = scaled.clamp(finfo.min, finfo.max).to(_MXFP8_VALUE_DTYPE)
     return qweight, e8m0
@@ -294,7 +310,7 @@ def dequantize_mxfp8_weight_to_bf16(
     if scale.device != weight.device:
         scale = scale.to(weight.device, non_blocking=True)
     if scale.dtype == torch.uint8:
-        scale_f32 = (scale.to(torch.int32) << 23).view(torch.float32)
+        scale_f32 = _e8m0_power_of_two(scale)
     else:
         scale_f32 = scale.float()
     if scale_f32.ndim == 0 or scale_f32.numel() == 1:

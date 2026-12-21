@@ -129,10 +129,26 @@ register_kernel(
 )(triton_sqrt_softplus_topk)
 
 # ===-----------------------------------------------------------------------===#
-# Routing: sigmoid-bias top-k (NVIDIA)
+# Routing: sigmoid-bias top-k (NVIDIA; portable fallback on AMD)
 # ===-----------------------------------------------------------------------===#
 
 
+# AMD's Gluon routes declare neither feature; this portable entry serves the
+# padded (num_token_non_padded) and logit-space calls they cannot, and loses to
+# them everywhere else.
+@register_kernel(
+    "moe",
+    "sigmoid_bias_topk",
+    name="triton_minimax_sigmoid_bias_topk_amd",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd"})),
+    signatures=format_signatures(
+        "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+    features=frozenset({"num_token_non_padded", "logit_bias_space"}),
+    traits={"supports_output_buffers": frozenset({True})},
+)
 @register_kernel(
     "moe",
     "sigmoid_bias_topk",
