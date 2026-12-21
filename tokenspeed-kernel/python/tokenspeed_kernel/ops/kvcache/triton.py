@@ -903,7 +903,7 @@ def _zero_page_groups_kernel(
                     # 16-byte aligned base and byte count enable 128-bit stores.
                     base_vec = (offset + tile_byte) >> 4
                     dst = arena_i32 + base_vec * 4
-                    rem_words = rem >> 2
+                    rem_words = tl.multiple_of(rem >> 2, 4)
                     tl.store(
                         dst + w_lane,
                         tl.zeros((tile_words,), dtype=tl.int32),
