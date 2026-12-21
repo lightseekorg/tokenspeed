@@ -1136,10 +1136,13 @@ as raw prefixes. The codec itself requires mapped Host access.
 binds each LCM parent to one group at a time, including a Host-only group
 for overflow slots. This group has no prefix keys and no Device counterpart.
 Allocation and eviction use the same calculation of required parents, with
-live or simulated holes respectively. Placement updates the indexes for the
-primary blocks before placing the reserved slots in the same pool. Only the
-transfer layer interprets codec headers. The allocator sees slot references
-and the subset retained by each block.
+live or simulated holes respectively. Removing one KV block can free its
+primary parent and up to one parent per retained spill. The eviction planner
+uses this upper bound to decide when to recheck capacity.
+Placement updates the indexes for the primary blocks before placing the
+reserved slots in the same pool. Only the transfer layer interprets codec
+headers. The allocator sees slot references and the subset retained by each
+block.
 Flat overflow rows that straddle a parent boundary are left unused.
 The selected full-history group uses denser slots. Other groups and
 retraction snapshots keep raw packing. The [scheduler](scheduler.md)

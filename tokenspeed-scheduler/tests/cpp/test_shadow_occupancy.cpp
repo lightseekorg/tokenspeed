@@ -997,8 +997,14 @@ TEST(ShadowOccupancy, RemovingOneKvCanReleaseSeveralParentsAndUndoAllOfThem) {
     const auto& tails = host.HostTails();
     tails->Report(tails->BeginWrite(ids), std::vector<std::uint8_t>(40, 1));
     tails->Commit(ids);
-    CacheEvictionPlan plan{host, groups};
     std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {1}}};
+    ShadowOccupancy shadow{host, groups};
+    EXPECT_EQ(shadow.ParentShortfall(demand), 3);
+    EXPECT_EQ(shadow.RemovalShortfall(demand), 1);
+    shadow.Remove(0, live.front()->Location());
+    EXPECT_TRUE(shadow.Fits(demand));
+
+    CacheEvictionPlan plan{host, groups};
     std::size_t next = 0;
     ASSERT_TRUE(plan.SelectUntilFits(demand, [&] {
         if (next == live.size()) return false;

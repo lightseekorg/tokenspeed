@@ -32,7 +32,7 @@ import torch
 _BLOCK_TOKENS = 128
 
 
-def _mixed_store(executor):
+def _make_scheduler(executor):
     from tokenspeed_engine import scheduler as ts
 
     cfg = ts.SchedulerConfig()
@@ -70,6 +70,12 @@ def _mixed_store(executor):
     scheduler = ts.Scheduler(cfg)
     if executor.host_tails is not None:
         executor.host_tails.bind(scheduler.host_tails)
+    return scheduler
+
+
+def _mixed_store(scheduler):
+    from tokenspeed_engine import scheduler as ts
+
     request = ts.RequestSpec()
     request.request_id = "a"
     request.tokens = list(range(3 * _BLOCK_TOKENS - 1))
@@ -80,8 +86,7 @@ def _mixed_store(executor):
         event.request_id = "a"
         event.tokens = [token]
         _advance(scheduler, event)
-    plan = scheduler.next_execution_plan()
-    return scheduler, plan
+    return scheduler.next_execution_plan()
 
 
 def _advance(scheduler, event):
@@ -92,11 +97,16 @@ def _advance(scheduler, event):
     scheduler.advance(batch)
 
 
-def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents: int):
+def _exercise(
+    *,
+    compressed_prefix: bool,
+    chunk_blocks: int | None,
+    host_parents: int,
+    release_host_cache_on_sleep: bool,
+):
     from tempfile import TemporaryDirectory
 
     import numpy as np
-    from tokenspeed_engine import scheduler as ts
 
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
@@ -108,12 +118,6 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents
         CacheTransferLayout,
         combine_cache_transfer_layouts,
     )
-    from tokenspeed.runtime.cache.transfer.ops import (
-        CacheTransfer,
-        PrefixLoadOp,
-        PrefixLoadTelemetry,
-    )
-    from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
     from tokenspeed.runtime.execution.device import DeviceHandle
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
         CacheRuntimeContract,
@@ -223,9 +227,9 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents
         l2_tier=True,
         host_ratio=host_parents / layout_parents,
         host_size_gb=0,
-        host_register_chunk_bytes=0,
+        host_register_chunk_bytes=1 << 20 if release_host_cache_on_sleep else 0,
         host_register_serialize=False,
-        release_host_cache_on_sleep=False,
+        release_host_cache_on_sleep=release_host_cache_on_sleep,
         release_snapshot_on_sleep=False,
         host_headroom_bytes=0,
         snapshot_pool=RetractionPoolRequest(
@@ -253,7 +257,41 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents
     assert executor.num_host_pages == host_parents + 1
     assert executor.host_group_packing == ((3, 1) if compressed_prefix else (2, 1))
     assert executor.snapshot_storage.group_packing == (2, 1)
-    scheduler, plan = _mixed_store(executor)
+    scheduler = _make_scheduler(executor)
+    _round_trip(scheduler, executor, pool, draft_pool, kv, aux, cycle=0)
+    if release_host_cache_on_sleep:
+        host = executor.host_storage.host_buffer
+        address = host.data_ptr()
+        for cycle in (1, 2):
+            torch.cuda.synchronize()
+            executor.sleep_buffers.release()
+            try:
+                assert not host.is_pinned()
+            finally:
+                executor.sleep_buffers.restore()
+            assert host.is_pinned() and host.data_ptr() == address
+            assert not host.any()
+            aux.copy_(state)
+            _round_trip(scheduler, executor, pool, draft_pool, kv, aux, cycle=cycle)
+    executor.shutdown()
+
+
+def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
+    from tokenspeed_engine import scheduler as ts
+
+    from tokenspeed.runtime.cache.transfer.ops import (
+        CacheTransfer,
+        PrefixLoadOp,
+        PrefixLoadTelemetry,
+    )
+    from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
+
+    compressed_prefix = executor.host_tails is not None
+    host_parents = executor.num_host_pages - 1
+    saver = pool.memory_saver_adapter
+    source = torch.empty_like(kv, device="cpu")
+    state = aux.cpu()
+    plan = _mixed_store(scheduler)
     [store] = [op for op in plan.cache if isinstance(op, ts.Cache.WriteBackOp)]
     [snapshot] = [op for op in plan.cache if isinstance(op, ts.Cache.SnapshotOp)]
     if host_parents == 2:
@@ -273,9 +311,10 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents
     source.fill_(42)
     source[first, :4096].fill_(8)
     source[first, 4096:].fill_(17)
+    source[first, :cycle].fill_(17)
     if len(kv_hosts) == 3:
         source[store.src_pages[0][2]].copy_(source[first])
-    source[second] = torch.arange(256, dtype=torch.uint8).repeat(32)
+    source[second] = torch.arange(256, dtype=torch.uint8).roll(cycle).repeat(32)
     kv.copy_(source)
     expected = {
         (tier, group, host): (source, state)[group][dev]
@@ -407,6 +446,8 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents
     done.request_id = "a"
     _advance(scheduler, done)
     assert scheduler.clear_cache()
+    # The next plan retires the finished request before the next cycle reuses its ID.
+    assert not scheduler.next_execution_plan().cache
     if compressed_prefix:
         assert tails.occupied == 0
     events, _ = executor.poll_cache_observations()
@@ -414,7 +455,6 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents
     assert len(hits) == 5
     expected_backend = "huffman" if compressed_prefix else "triton"
     assert all(row["h2d_batch_timing"]["backend"] == expected_backend for row in hits)
-    executor.shutdown()
 
 
 @pytest.mark.skipif(
@@ -423,7 +463,13 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents
 )
 @pytest.mark.parametrize(
     "storage,host_parents",
-    [("raw", 3), ("huffman", 3), ("huffman_chunked", 3), ("huffman", 2)],
+    [
+        ("raw", 3),
+        ("huffman", 3),
+        ("huffman_chunked", 3),
+        ("huffman_sleep", 3),
+        ("huffman", 2),
+    ],
 )
 def test_mixed_prefix_release_and_resume(storage, host_parents):
     import torch_memory_saver
@@ -438,6 +484,7 @@ def test_mixed_prefix_release_and_resume(storage, host_parents):
 if __name__ == "__main__":
     # With one block of scratch the two-block copy must reuse it on both streams.
     _exercise(
+        release_host_cache_on_sleep=sys.argv[1] == "huffman_sleep",
         compressed_prefix=sys.argv[1] != "raw",
         host_parents=int(sys.argv[2]),
         chunk_blocks=1 if sys.argv[1] == "huffman_chunked" else None,

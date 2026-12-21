@@ -229,9 +229,7 @@ public:
         return {.first = 1, .count = num_lcm_blocks_};
     }
     std::int32_t NumAvailableSlots(std::uint32_t group_id) const {
-        const auto& group = placement(group_id);
-        const std::size_t available =
-            group.l1_mapped_host ? group.FreeSlots() : availableBlocks(group_id, group.packing);
+        const std::size_t available = availableBlocks(group_id);
         _assert(available <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
                 "available slot count exceeds int32 range");
         return static_cast<std::int32_t>(available);
@@ -348,11 +346,10 @@ public:
     }
 
     CacheBlockRef AcquireBlock(std::uint32_t group_id) {
-        std::vector<CacheBlockRef> blocks = AcquireBlocks(group_id, 1);
-        if (blocks.empty()) {
-            return {};
-        }
-        return std::move(blocks.front());
+        if (availableBlocks(group_id) == 0) return {};
+        CacheBlockRef block;
+        acquireAvailableBlocks(group_id, std::span{&block, 1}, {});
+        return block;
     }
 
     std::vector<CacheBlockRef> AcquireBlocks(std::uint32_t group_id, std::int32_t num) {
@@ -364,25 +361,18 @@ public:
         if (num <= 0) {
             return {};
         }
-        if (IsL1MappedHostGroup(group_id)) [[unlikely]] {
-            _assert(bucket_loads.size() <= 1, "L1 mapped host blocks use a single bucket");
-            if (placement(group_id).FreeSlots() < static_cast<std::size_t>(num)) {
-                return {};
-            }
-            return acquireL1MappedHostBlocks(group_id, num);
-        }
-        const auto cache_blocks_per_lcm_block = placement(group_id).packing;
         if (bucket_loads.size() > 1) {
+            _assert(!IsL1MappedHostGroup(group_id), "L1 mapped host blocks use a single bucket");
             _assert(placement(group_id).parents_by_bucket.size() == bucket_loads.size(),
                     "allocation loads must match the registered shard_count");
             for (std::int32_t load : bucket_loads) {
                 _assert(load >= 0, "allocation bucket loads must be non-negative");
             }
         }
-        if (availableBlocks(group_id, cache_blocks_per_lcm_block) < static_cast<std::size_t>(num)) {
-            return {};
-        }
-        return acquireAvailableBlocks(group_id, cache_blocks_per_lcm_block, num, bucket_loads);
+        if (availableBlocks(group_id) < static_cast<std::size_t>(num)) return {};
+        std::vector<CacheBlockRef> blocks(static_cast<std::size_t>(num));
+        acquireAvailableBlocks(group_id, blocks, bucket_loads);
+        return blocks;
     }
 
     // Retraction and restore must preserve each block's shard (slot % shard_count)
@@ -397,7 +387,9 @@ public:
             if (buckets.size() > placement(group_id).FreeSlots()) {
                 return {};
             }
-            return acquireL1MappedHostBlocks(group_id, static_cast<std::int32_t>(buckets.size()));
+            std::vector<CacheBlockRef> blocks(buckets.size());
+            acquireL1MappedHostBlocks(group_id, blocks);
+            return blocks;
         }
         const auto packing = placement(group_id).packing;
         GroupAvailability& group = prepareAvailability(group_id, packing);
@@ -440,16 +432,11 @@ public:
         if (max_num <= 0) {
             return {};
         }
-        if (IsL1MappedHostGroup(group_id)) [[unlikely]] {
-            const auto take =
-                static_cast<std::int32_t>(std::min(static_cast<std::size_t>(max_num), placement(group_id).FreeSlots()));
-            return take > 0 ? acquireL1MappedHostBlocks(group_id, take) : std::vector<CacheBlockRef>{};
-        }
-        const auto cache_blocks_per_lcm_block = placement(group_id).packing;
-        const auto take = static_cast<std::int32_t>(
-            std::min(static_cast<std::size_t>(max_num), availableBlocks(group_id, cache_blocks_per_lcm_block)));
-        return take > 0 ? acquireAvailableBlocks(group_id, cache_blocks_per_lcm_block, take, {})
-                        : std::vector<CacheBlockRef>{};
+        const auto take = std::min(static_cast<std::size_t>(max_num), availableBlocks(group_id));
+        if (take == 0) return {};
+        std::vector<CacheBlockRef> blocks(take);
+        acquireAvailableBlocks(group_id, blocks, {});
+        return blocks;
     }
 
     std::optional<std::uint32_t> BoundGroup(std::int32_t lcm_block_id) const {
@@ -635,11 +622,11 @@ private:
         return group_availability_[group_id];
     }
 
-    std::size_t availableBlocks(std::uint32_t group_id, std::int32_t packing) const {
+    std::size_t availableBlocks(std::uint32_t group_id) const {
         const auto& group = placement(group_id);
-        _assert(!group.l1_mapped_host, "L1 mapped host groups do not share LCM blocks");
-        _assert(group.packing == packing, "cache group packing changed after construction");
-        const auto slots = group.FreeSlots() + free_parent_ids_.size() * static_cast<std::size_t>(packing);
+        if (group.l1_mapped_host) [[unlikely]]
+            return group.FreeSlots();
+        const auto slots = group.FreeSlots() + free_parent_ids_.size() * static_cast<std::size_t>(group.packing);
         if (!tails_ || !tails_->Owns(group_id)) return slots;
         const std::int64_t holes[] = {NumFreeSlots(group_id)};
         const auto spill_holes = NumFreeSlots(tails_->SpillGroupId());
@@ -800,21 +787,23 @@ private:
         return CacheBlockLocation{free_parent_ids_.front(), static_cast<std::int32_t>(bucket)};
     }
 
-    std::vector<CacheBlockRef> acquireAvailableBlocks(std::uint32_t group_id, std::int32_t packing, std::int32_t count,
-                                                      std::span<const std::int32_t> bucket_loads) {
+    void acquireAvailableBlocks(std::uint32_t group_id, std::span<CacheBlockRef> blocks,
+                                std::span<const std::int32_t> bucket_loads) {
+        if (IsL1MappedHostGroup(group_id)) [[unlikely]] {
+            acquireL1MappedHostBlocks(group_id, blocks);
+            return;
+        }
         const bool balanced = bucket_loads.size() > 1;
-        GroupAvailability& group = prepareAvailability(group_id, packing);
+        GroupAvailability& group = prepareAvailability(group_id, placement(group_id).packing);
         std::vector<std::int64_t> loads;
         if (balanced) {
             loads.assign(bucket_loads.begin(), bucket_loads.end());
         }
-        std::vector<CacheBlockRef> blocks(static_cast<std::size_t>(count));
         acquirePlacedBlocks(group_id, blocks, [&](std::size_t, std::int32_t pending) {
             const auto location = nextLocation(group, loads, pending);
             if (balanced) ++loads[static_cast<std::size_t>(location.slot_index) % loads.size()];
             return location;
         });
-        return blocks;
     }
 
     // Flush this group's indexes before another group can take the remaining parents.
@@ -834,12 +823,10 @@ private:
         if (tails_ && tails_->Owns(group_id)) reserveSpills(group_id, blocks);
     }
 
-    std::vector<CacheBlockRef> acquireL1MappedHostBlocks(std::uint32_t group_id, std::int32_t count) {
+    void acquireL1MappedHostBlocks(std::uint32_t group_id, std::span<CacheBlockRef> blocks) {
         GroupAvailability& group = placement(group_id);
         L1MappedHostSlots& slots = *group.l1_mapped_host;
-        std::vector<CacheBlockRef> out;
-        out.reserve(static_cast<std::size_t>(count));
-        for (std::int32_t i = 0; i < count; ++i) {
+        for (auto& block : blocks) {
             const bool recycled = !slots.recycled.empty();
             const std::int32_t slot = recycled ? slots.recycled.back() : slots.next_fresh;
             FatalCheck(slot >= 0 && slot < slots.usable_blocks && !slots.SlotOccupied(static_cast<std::size_t>(slot)),
@@ -853,9 +840,8 @@ private:
             slots.SetSlotOccupied(static_cast<std::size_t>(slot), true);
             ++slots.occupied_count;
             --group.free_slots_by_bucket.front();
-            out.emplace_back(CacheBlockRef{*control});
+            block = CacheBlockRef{*control};
         }
-        return out;
     }
 
     static std::size_t checkedLcmBlockCount(std::int32_t num_lcm_blocks) {
