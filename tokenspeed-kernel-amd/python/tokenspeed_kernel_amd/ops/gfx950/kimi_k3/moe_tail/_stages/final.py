@@ -163,8 +163,66 @@ def stage_final(
     NEXT_MIX: gl.constexpr,
 ):
     tid = thread_ids()
-    live = tid < S * 64
-    token, pair = sent_item(gl.minimum(tid, S * 64 - 1), S)
+    if S > 8:
+        # Past 8 rows the S * 64 items take rounds of 512.
+        for part in gl.static_range(gl.cdiv(S * 64, 512)):
+            _final_items(
+                tid + 512 * part,
+                final_own,
+                prefix,
+                output,
+                group,
+                epoch,
+                own,
+                peers,
+                rank,
+                S,
+                FLAGS_OFFSET,
+                mixrow,
+                NEXT_MIX,
+            )
+    else:
+        _final_items(
+            tid,
+            final_own,
+            prefix,
+            output,
+            group,
+            epoch,
+            own,
+            peers,
+            rank,
+            S,
+            FLAGS_OFFSET,
+            mixrow,
+            NEXT_MIX,
+        )
+    if NEXT_MIX:
+        # Every producing wave drains its stores before thread zero publishes.
+        release_wait_vmem()
+    gl.barrier()
+    if NEXT_MIX:
+        put_pair(mixrdy, tid * 0 + group, tid * 0 + 1, tag, tid == 0, "sys")
+
+
+@gluon.jit
+def _final_items(
+    item,
+    final_own,
+    prefix,
+    output,
+    group,
+    epoch,
+    own,
+    peers,
+    rank,
+    S: gl.constexpr,
+    FLAGS_OFFSET: gl.constexpr,
+    mixrow,
+    NEXT_MIX: gl.constexpr,
+):
+    live = item < S * 64
+    token, pair = sent_item(gl.minimum(item, S * 64 - 1), S)
     col = group * 128 + pair * 2
     # The prefix this launch's slices wrote is in flight across the wait.
     pw = gl.amd.cdna3.buffer.load(
@@ -210,9 +268,3 @@ def stage_final(
     for src in gl.static_range(8):
         indices += (sent_ix(src, col, token, S, 7168),)
     rearm_sent(final_own, indices, live)
-    if NEXT_MIX:
-        # Every producing wave drains its stores before thread zero publishes.
-        release_wait_vmem()
-    gl.barrier()
-    if NEXT_MIX:
-        put_pair(mixrdy, tid * 0 + group, tid * 0 + 1, tag, tid == 0, "sys")

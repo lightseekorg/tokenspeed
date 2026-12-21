@@ -33,7 +33,7 @@
 //! transfer contract ([`crate::layout`]).
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -188,6 +188,13 @@ impl Destination {
     }
 }
 
+/// The final Prefill chunk's decode inputs, shared by both transfer modes.
+struct PrefillBootstrap {
+    token: i64,
+    spec_candidate_ids: Option<Vec<i32>>,
+    draft_bootstrap: Option<Bytes>,
+}
+
 /// Work for a transfer worker.
 enum Chunk {
     /// A room's whole KV is written: send it.
@@ -196,8 +203,7 @@ enum Chunk {
         /// This rank's manifest of the request's blocks; `None` when every
         /// destination is a dummy.
         source: Option<Arc<Manifest>>,
-        bootstrap_token: i64,
-        spec_candidate_ids: Option<Vec<i32>>,
+        bootstrap: PrefillBootstrap,
     },
     /// Layerwise: one prefill chunk's KV, sent an interval at a time as the
     /// forward writes it; the last chunk then reports the room done, once
@@ -305,7 +311,7 @@ struct State {
     /// Rooms whose KV streams layerwise.
     layerwise_rooms: HashSet<u64>,
     /// Layerwise rooms' bootstrap payloads, from their remote decode.
-    prefill_metadata: HashMap<u64, (i64, Option<Vec<i32>>)>,
+    prefill_metadata: HashMap<u64, PrefillBootstrap>,
     /// Deferred decode allocation: the Decode sessions that announced
     /// each room. Together they are the request's destination.
     announced: HashMap<u64, BTreeSet<String>>,
@@ -315,6 +321,10 @@ struct State {
     /// agree on them, and deferred allocation requires single-member
     /// replicas today.
     pages_held: HashMap<u64, Instant>,
+    /// When a Decode rank last reported that it still holds the room's
+    /// request and will allocate its destination
+    /// (`wire::decode_waiting_frames`): the bootstrap clock restarts there.
+    decode_waiting_at: HashMap<u64, Instant>,
     /// Start of the final handoff (layerwise writes may already be in flight).
     handoff_started: HashMap<u64, Instant>,
     /// Explicit bootstrap rejection or bootstrap timeout on this rank.
@@ -449,8 +459,43 @@ impl State {
         self.prefill_metadata.remove(&room);
         self.announced.remove(&room);
         self.pages_held.remove(&room);
+        self.decode_waiting_at.remove(&room);
         self.handoff_started.remove(&room);
         self.handshake_failures.remove(&room);
+    }
+
+    /// A Decode rank of cache `cache_id` still holds `rooms`' requests and
+    /// will allocate their destinations: restart the bootstrap clock of
+    /// each room a request here tracks, and the unclaimed clock of each
+    /// room none does yet. Returns the rooms this rank already failed,
+    /// which the Decode rank must be told of again; a room unknown here
+    /// keeps no state.
+    fn note_decode_waiting(&mut self, cache_id: &str, rooms: &[u64], now: Instant) -> Vec<u64> {
+        let mut failed = Vec::new();
+        for &room in rooms {
+            let cancelled = self.cancelled.contains_key(&room);
+            if cancelled || self.rooms.get(room) == Some(TransferPoll::Failed) {
+                if cancelled && self.registrations.contains_key(cache_id) {
+                    // The room's tombstone lives as long as the caches it
+                    // is bound to, as for an announcement.
+                    self.cancel_room(room, Some(cache_id));
+                }
+                failed.push(room);
+            } else if self.tracked.contains(&room) {
+                self.decode_waiting_at.insert(room, now);
+            } else if let Some(since) = self.unclaimed.get_mut(&room) {
+                *since = now;
+            }
+        }
+        failed
+    }
+
+    /// When the wait for a room's destination that began at `since` last
+    /// restarted: at its Decode rank's latest waiting report, if later.
+    fn destination_wait_start(&self, room: u64, since: Instant) -> Instant {
+        self.decode_waiting_at
+            .get(&room)
+            .map_or(since, |&at| at.max(since))
     }
 
     /// One complete, unique Decode-rank set.
@@ -592,8 +637,43 @@ impl Shared {
             self.handle_cancellation(frames);
         } else if wire::is_announce(frames) {
             self.handle_announcement(frames);
+        } else if wire::is_decode_waiting(frames) {
+            self.handle_decode_waiting(frames);
         } else {
             self.handle_preallocation(frames);
+        }
+    }
+
+    /// A Decode rank's report of the rooms waiting in its admission queue
+    /// (`wire::decode_waiting_frames`). The rooms this rank already failed
+    /// are reported failed to it again.
+    fn handle_decode_waiting(&self, frames: &[Bytes]) {
+        let (cache_id, rooms) = match wire::decode_waiting(frames) {
+            Ok(report) => report,
+            Err(error) => {
+                tracing::error!(%error, "rejecting a malformed CachePD decode waiting report");
+                return;
+            }
+        };
+        let (failed, route) = {
+            let mut state = self.state();
+            let failed = state.note_decode_waiting(&cache_id, &rooms, Instant::now());
+            let route = state.route_of(&cache_id);
+            (failed, route)
+        };
+        match route {
+            Some(route) => {
+                for room in failed {
+                    self.notify_failed(route.clone(), room);
+                }
+            }
+            None if !failed.is_empty() => {
+                tracing::error!(
+                    cache_id,
+                    "decode waiting report names an unregistered cache"
+                );
+            }
+            None => {}
         }
     }
 
@@ -1084,14 +1164,8 @@ impl Shared {
             Chunk::Full {
                 room,
                 source,
-                bootstrap_token,
-                spec_candidate_ids,
-            } => self.transfer_full(
-                *room,
-                source.as_deref(),
-                *bootstrap_token,
-                spec_candidate_ids,
-            ),
+                bootstrap,
+            } => self.transfer_full(*room, source.as_deref(), bootstrap),
             Chunk::Layerwise {
                 room,
                 selection,
@@ -1195,31 +1269,64 @@ impl Shared {
         Ok(())
     }
 
+    /// Write each destination's copies at once. A prefill rank with fewer
+    /// attention TP ranks than its decode node (a TP1 rank of an
+    /// attention-DP prefill node writing a TP4 decode node) writes the same
+    /// blocks to every decode rank, and one destination's write need not
+    /// wait for another's. Returns the first destination's error, once every
+    /// write returned: no write still reads the source pages then.
+    fn write_destinations(
+        &self,
+        room: u64,
+        prepared: &[(Registration, Vec<Copy>)],
+    ) -> Result<(), String> {
+        thread::scope(|scope| {
+            let writes: Vec<_> = prepared
+                .iter()
+                .map(|(registration, copies)| {
+                    scope.spawn(move || self.write_copies(room, registration, copies))
+                })
+                .collect();
+            writes
+                .into_iter()
+                .map(|write| {
+                    write
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Result<Vec<()>, String>>()
+                .map(|_| ())
+        })
+    }
+
     /// Tell every destination the room's KV arrived, with its bootstrap
     /// payload, and mark it done.
     fn report_success(
         &self,
         room: u64,
         registrations: &[Registration],
-        bootstrap_token: i64,
-        spec_candidate_ids: &Option<Vec<i32>>,
+        bootstrap: &PrefillBootstrap,
     ) {
         let mut state = self.state();
         if state.ended(room) {
             return;
         }
-        // Publish to the local outbound queues under the same lock as
-        // cancellation. The socket workers perform network I/O separately.
         let message = StatusMessage {
             room,
             status: TransferPoll::Success,
             prefill_rank: self.status_rank,
-            bootstrap_token,
-            spec_candidate_ids: spec_candidate_ids.clone(),
+            bootstrap_token: bootstrap.token,
+            draft_bootstrap: bootstrap
+                .spec_candidate_ids
+                .as_ref()
+                .and(bootstrap.draft_bootstrap.clone()),
+            spec_candidate_ids: bootstrap.spec_candidate_ids.clone(),
             cached_tokens: state.cached_tokens.get(&room).copied().unwrap_or(0),
             bootstrap_logprob: state.bootstrap_logprobs.get(&room).copied(),
             bootstrap_topk_row: state.bootstrap_topk_rows.get(&room).cloned(),
         };
+        // Publish to the local outbound queues under the same lock as
+        // cancellation. The socket workers perform network I/O separately.
         for registration in registrations {
             self.notify((registration.endpoint.clone(), registration.port), &message);
         }
@@ -1305,7 +1412,7 @@ impl Shared {
             return Ok(());
         }
         // The final chunk's bootstrap payload comes with the remote decode.
-        let (bootstrap_token, spec_candidate_ids) = loop {
+        let bootstrap = loop {
             let mut state = self.state();
             if state.ended(room) {
                 return Ok(());
@@ -1318,7 +1425,7 @@ impl Shared {
                 .wait_timeout(state, Duration::from_millis(100))
                 .expect("the PD state lock is poisoned");
         };
-        self.report_success(room, &registrations, bootstrap_token, &spec_candidate_ids);
+        self.report_success(room, &registrations, &bootstrap);
         Ok(())
     }
 
@@ -1327,8 +1434,7 @@ impl Shared {
         &self,
         room: u64,
         source: Option<&Manifest>,
-        bootstrap_token: i64,
-        spec_candidate_ids: &Option<Vec<i32>>,
+        bootstrap: &PrefillBootstrap,
     ) -> Result<(), String> {
         let destinations = self
             .state()
@@ -1361,14 +1467,12 @@ impl Shared {
                 .unwrap_or_default();
             prepared.push((registration, copies));
         }
-        for (registration, copies) in &prepared {
-            self.write_copies(room, registration, copies)?;
-        }
+        self.write_destinations(room, &prepared)?;
         let registrations: Vec<Registration> = prepared
             .into_iter()
             .map(|(registration, _)| registration)
             .collect();
-        self.report_success(room, &registrations, bootstrap_token, spec_candidate_ids);
+        self.report_success(room, &registrations, bootstrap);
         Ok(())
     }
 
@@ -1719,6 +1823,10 @@ struct Sender {
     local: TransferPoll,
     concluded: Option<TransferPoll>,
     draining: Option<Draining>,
+    draft_bootstrap: Option<Bytes>,
+    /// The prompt is computed and its remote decode went out: its transfer
+    /// owns the rest, so no more progress is reported for it.
+    computed: bool,
 }
 
 /// A Prefill rank's PD transfer peer.
@@ -1737,12 +1845,79 @@ pub struct PrefillPeer {
     stall_logged_at: Option<Instant>,
     drain_logged_at: Option<Instant>,
     timeout_logged: bool,
+    /// When the scheduling loop last reported its rooms' progress to their
+    /// Decode ranks ([`PrefillPeer::report_progress`]).
+    progress_reported_at: Option<Instant>,
 }
 
 impl PrefillPeer {
+    /// Tell each room's Decode ranks, at most every
+    /// [`crate::PROGRESS_REPORT_INTERVAL`], that this rank still works
+    /// toward the rooms whose prompts it has not finished: queued or
+    /// computing here, their Decode ranks' waits restart at the report.
+    /// The rooms that wait for their destinations instead (a deferring
+    /// rank's prompts that hold every page) and the rooms whose transfer
+    /// started are left out: a Decode rank waits for nothing from here on
+    /// those but the transfer, which its own timeout bounds. The report
+    /// goes out from the scheduling loop, so it stops when the loop does.
+    fn report_progress(&mut self, now: Instant) {
+        if self
+            .progress_reported_at
+            .is_some_and(|at| now - at < crate::PROGRESS_REPORT_INTERVAL)
+        {
+            return;
+        }
+        self.progress_reported_at = Some(now);
+        let mut reports: BTreeMap<(String, u16), BTreeSet<u64>> = BTreeMap::new();
+        {
+            let state = self.shared.state();
+            for rid in &self.order {
+                let sender = &self.senders[rid];
+                let room = sender.room;
+                if sender.concluded.is_some()
+                    || sender.computed
+                    || state.ended(room)
+                    || state.pages_held.contains_key(&room)
+                {
+                    continue;
+                }
+                let sessions: BTreeSet<&String> = state
+                    .destinations
+                    .get(&room)
+                    .into_iter()
+                    .flatten()
+                    .map(|destination| &destination.cache_id)
+                    .chain(state.announced.get(&room).into_iter().flatten())
+                    .collect();
+                for route in sessions
+                    .into_iter()
+                    .filter_map(|session| state.route_of(session))
+                {
+                    reports.entry(route).or_default().insert(room);
+                }
+            }
+        }
+        let rank = self.shared.status_rank;
+        for ((endpoint, port), rooms) in reports {
+            let rooms: Vec<u64> = rooms.into_iter().collect();
+            for rooms in rooms.chunks(wire::MAX_REPORT_ROOMS) {
+                // A full queue drops this report; the next one repeats it.
+                let _ = self.shared.transport.sockets.send_coalesced(
+                    &endpoint,
+                    port,
+                    wire::prefill_progress_frames(rank, rooms),
+                );
+            }
+        }
+    }
+
     /// Start the transfer engine, register the cache, open the control
     /// socket, start the threads and register with the bootstrap server.
     pub fn start(config: PrefillConfig) -> Result<(Self, PrefillOutbox), StartError> {
+        crate::warn_if_shorter_than_reports(
+            "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT",
+            config.bootstrap_timeout,
+        );
         let starting;
         let (incoming, messages) = mpsc::channel();
         let transport = Transport::start(&config.peer, incoming)?;
@@ -1847,6 +2022,7 @@ impl PrefillPeer {
                 stall_logged_at: None,
                 drain_logged_at: None,
                 timeout_logged: false,
+                progress_reported_at: None,
             },
             outbox,
         ))
@@ -1980,6 +2156,8 @@ impl TransferPeer for PrefillPeer {
                 local: TransferPoll::Bootstrapping,
                 concluded: None,
                 draining: None,
+                draft_bootstrap: None,
+                computed: false,
             },
         );
         self.order.push(rid.to_owned());
@@ -1999,11 +2177,13 @@ impl TransferPeer for PrefillPeer {
             let mut state = self.shared.state();
             for rid in &self.order {
                 let sender = self.senders.get_mut(rid).expect("tracked");
+                // Restarted by the Decode rank's waiting reports.
                 let since = if deferred {
                     state.pages_held.get(&sender.room).copied()
                 } else {
                     Some(sender.started)
-                };
+                }
+                .map(|since| state.destination_wait_start(sender.room, since));
                 let poll = match state.sender_status(sender.room, sender.concluded) {
                     status @ (TransferPoll::Success | TransferPoll::Failed) => {
                         sender.concluded = Some(status);
@@ -2017,8 +2197,9 @@ impl TransferPeer for PrefillPeer {
                             self.timeout_logged = true;
                             tracing::warn!(
                                 "Some requests timed out waiting for their decode cache \
-                                     manifest. Raise TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT \
-                                     if a longer TTFT is acceptable."
+                                     manifest, and their decode ranks stopped reporting them \
+                                     waiting. TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT bounds \
+                                     that silence."
                             );
                         }
                         // The room's abort below replaces this reason.
@@ -2189,6 +2370,7 @@ impl TransferPeer for PrefillPeer {
                 .transport
                 .report_retirement_stall("pd_send", &stalled);
         }
+        self.report_progress(now);
         Ok(events)
     }
 
@@ -2231,7 +2413,12 @@ impl TransferPeer for PrefillPeer {
 
     fn send_remote_decode(&mut self, rows: BatchRows) -> Result<(), PdError> {
         for (index, rid) in rows.request_ids.iter().enumerate() {
-            let (room, bootstrap_token, spec_candidate_ids, source) = {
+            let Some(sender) = self.senders.get_mut(rid) else {
+                continue;
+            };
+            sender.computed = true;
+            let draft_bootstrap = sender.draft_bootstrap.take();
+            let (room, bootstrap, source) = {
                 let mut state = self.shared.state();
                 let Some(room) = state.rooms_by_rid.get(rid).copied() else {
                     continue;
@@ -2244,12 +2431,16 @@ impl TransferPeer for PrefillPeer {
                         "Cache-transfer bootstrap token is unavailable".to_owned(),
                     ));
                 }
-                let bootstrap_token = i64::from(token);
                 let spec_candidate_ids = rows
                     .spec_candidate_ids
                     .get(index)
                     .filter(|ids| !ids.is_empty())
                     .cloned();
+                let bootstrap = PrefillBootstrap {
+                    token: i64::from(token),
+                    spec_candidate_ids,
+                    draft_bootstrap,
+                };
                 if self.shared.metrics.is_some() {
                     state
                         .handoff_started
@@ -2267,9 +2458,7 @@ impl TransferPeer for PrefillPeer {
                 if state.layerwise_rooms.contains(&room) {
                     // Its KV already streams: only its final report waits on this.
                     if !state.ended(room) {
-                        state
-                            .prefill_metadata
-                            .insert(room, (bootstrap_token, spec_candidate_ids));
+                        state.prefill_metadata.insert(room, bootstrap);
                         drop(state);
                         self.shared.metadata_ready.notify_all();
                         tracing::debug!(
@@ -2304,7 +2493,7 @@ impl TransferPeer for PrefillPeer {
                     }
                     None => None,
                 };
-                (room, bootstrap_token, spec_candidate_ids, source)
+                (room, bootstrap, source)
             };
             tracing::debug!(
                 rid,
@@ -2320,8 +2509,7 @@ impl TransferPeer for PrefillPeer {
                 Chunk::Full {
                     room,
                     source,
-                    bootstrap_token,
-                    spec_candidate_ids,
+                    bootstrap,
                 },
             );
         }
@@ -2348,6 +2536,16 @@ impl TransferPeer for PrefillPeer {
         }
         if let Some(row) = bootstrap_topk_row {
             state.bootstrap_topk_rows.insert(sender.room, row.to_vec());
+        }
+    }
+
+    fn record_draft_bootstrap(&mut self, rid: &str, payload: Bytes) {
+        let Some(sender) = self.senders.get_mut(rid) else {
+            return;
+        };
+        let state = self.shared.state();
+        if !state.ended(sender.room) {
+            sender.draft_bootstrap = Some(payload);
         }
     }
 }

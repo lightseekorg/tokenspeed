@@ -318,6 +318,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd_available",
         "boundary_gathers_mailbox",
         "gated_residual_combine",
+        "gated_residual_finalize_combine_norm",
         "gated_residual_mix",
         "gated_residual_prefill_packed_rows",
         "mhc_apply_pre",
@@ -351,6 +352,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd",
         "gated_residual_prefill",
         "hyperconnection_combine",
+        "hyperconnection_finalize_combine_norm",
         "hyperconnection_mix",
         "mhc_apply_pre",
         *({"mhc_apply_pre_fp8_group32"} if Platform.get().is_amd else set()),
@@ -4779,7 +4781,8 @@ _KIMI_K3_MOE_TAIL = KimiK3MoeTailShape(
     "platform_fixture,change,layout",
     [
         ("mi350_platform", {}, "n16"),
-        ("mi350_platform", {"rows": 9}, None),
+        ("mi350_platform", {"rows": 16}, "n16"),
+        ("mi350_platform", {"rows": 17}, None),
         ("mi350_platform", {"tp_size": 4}, None),
         ("mi350_platform", {"weight_dtype": "unquant"}, None),
         ("h100_platform", {}, None),
@@ -7623,7 +7626,8 @@ _CASES = [
         for tokens, expected in (
             (1, "gluon_sqrt_softplus_topk_gfx950"),
             (2, "gluon_sqrt_softplus_topk_gfx950"),
-            (17, "triton_sqrt_softplus_topk"),
+            (17, "gluon_sqrt_softplus_topk_gfx950"),
+            (8192, "gluon_sqrt_softplus_topk_gfx950"),
         )
     ],
     _case(

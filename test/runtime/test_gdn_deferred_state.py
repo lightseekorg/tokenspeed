@@ -274,7 +274,10 @@ def test_ordinary_decode_without_history_uses_no_verify_workspace():
     assert plain.backend.preallocate_verify_workspace(2, 4) == 0
 
 
-def test_startup_sizes_ordinary_history_with_the_effective_width(tmp_path):
+@pytest.mark.parametrize("history_capacity", [16, None])
+def test_startup_sizes_ordinary_history_with_the_effective_width(
+    tmp_path, history_capacity
+):
     from transformers import Qwen3_5Config, Qwen3_5TextConfig
 
     from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -306,6 +309,8 @@ def test_startup_sizes_ordinary_history_with_the_effective_width(tmp_path):
         max_model_len=256,
         max_num_seqs=2,
         mamba_ssm_dtype="bfloat16",
+        # Ordinary decode retains history only when the capacity is set.
+        linear_attn_history_capacity=history_capacity,
         speculative_algorithm=None,
         speculative_num_draft_tokens=4,
     )
@@ -331,7 +336,8 @@ def test_startup_sizes_ordinary_history_with_the_effective_width(tmp_path):
         reuse_draft_backend=None,
     )
     assert build.attn_backend.spec_num_tokens == 1
-    assert build.attn_backend.preallocate_verify_workspace(2, 1) > 0
+    workspace = build.attn_backend.preallocate_verify_workspace(2, 1)
+    assert (workspace > 0) == (history_capacity is not None)
 
 
 def test_ordinary_decode_retains_history_until_the_slot_is_folded():
@@ -652,6 +658,7 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot():
     "single_round, configured_capacity, width, enable_replay",
     [
         (True, None, 4, True),
+        (False, None, 4, True),
         (False, 9, 4, True),
         (True, 9, 4, True),
         (False, None, 1, True),
@@ -678,7 +685,10 @@ def test_deferred_workspace_budget_matches_owned_storage(
 
     history_capacity = (
         16
-        if configured_capacity is None and not single_round and enable_replay
+        if configured_capacity is None
+        and not single_round
+        and enable_replay
+        and width > 1
         else configured_capacity
     )
     deferred = case(single_round, history_capacity, tokens=width)

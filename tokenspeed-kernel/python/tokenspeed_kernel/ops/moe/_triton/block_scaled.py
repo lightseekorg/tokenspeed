@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 import torch
@@ -1135,10 +1136,12 @@ def _launch_expert_mm(
     fmt: str,
     routes_before_wait: bool,
     bf16_x: bool,
+    matmul_options: Mapping[str, object],
 ) -> None:
     """Launch ``matmul`` over the routes. With ``bf16_x``, ``x`` holds the BF16
     values of the quantized input (``x_scale`` is unused) and the kernel takes
-    a ``BF16_X`` flag; only kernels with ``_expert_mm``'s tile arguments do."""
+    a ``BF16_X`` flag; only kernels with ``_expert_mm``'s tile arguments do.
+    ``matmul_options`` are further compile options for ``matmul``."""
     nvfp4 = fmt == "nvfp4"
     experts = w.shape[0]
     extra = ()
@@ -1197,6 +1200,7 @@ def _launch_expert_mm(
         num_stages=stages,
         enable_fp_fusion=False,
         **({"launch_pdl": True} if pdl else {}),
+        **matmul_options,
     )
 
 
@@ -1488,6 +1492,7 @@ def _block_scaled_moe_routes(
     matmul: triton.JITFunction,
     tiles: tuple[int, int, int] | None,
     bf16_activations: bool,
+    matmul_options: Mapping[str, object],
 ) -> torch.Tensor | None:
     """Share quantization and BF16 boundaries across expert GEMM solutions.
 
@@ -1496,7 +1501,8 @@ def _block_scaled_moe_routes(
     ``tiles = (BM, BN, BK)``. With ``bf16_activations`` (a kernel that takes
     ``BF16_X``) the quantizers also store the exact BF16 values of both
     quantized inputs, and ``matmul`` reads those instead of decoding the
-    codes for every output tile.
+    codes for every output tile. ``matmul_options`` are further compile
+    options for ``matmul``'s launches.
     """
     if not x.is_cuda:
         raise ValueError("Triton block-scaled experts require GPU tensors")
@@ -1538,6 +1544,7 @@ def _block_scaled_moe_routes(
         formats[0],
         False,
         bf16_activations,
+        matmul_options,
     )
     second, second_scale, second_amax = _quantized_buffers(
         route_count, intermediate, formats[1] == "nvfp4", x.device
@@ -1590,6 +1597,7 @@ def _block_scaled_moe_routes(
         # The first projection waits before it releases the SwiGLU kernels.
         True,
         bf16_activations,
+        matmul_options,
     )
     if fold_slots:
         return _fold_routes(
@@ -1664,6 +1672,7 @@ def triton_block_scaled_moe_routes(
         matmul=_expert_mm,
         tiles=(16, 64, 64),
         bf16_activations=False,
+        matmul_options={},
     )
 
 
@@ -1727,6 +1736,7 @@ def triton_scaled_dot_block_scaled_moe_routes(
         matmul=_expert_mm_scaled,
         tiles=None,
         bf16_activations=False,
+        matmul_options={},
     )
 
 

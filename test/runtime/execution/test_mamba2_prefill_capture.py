@@ -289,6 +289,7 @@ def test_outer_graph_replays_mamba2_lengths_pages_and_states(batch_size):
         max_num_seqs=4,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=[batch_size],
+        prefill_graph_ordinary_only=False,
     )
     owner.disable = False
     owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None

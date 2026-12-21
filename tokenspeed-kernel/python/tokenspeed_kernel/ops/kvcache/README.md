@@ -94,7 +94,7 @@ The final Top-K read mapping remains int32 for attention's read ABI, so the
 bound configuration rejects hot partitions whose row addresses exceed int32.
 This does not limit authoritative Host history addresses. Page IDs, logical
 positions, request IDs, counts, and per-request LRU slot indices retain their
-existing types. Runtime-scaled address products widen before multiplication.
+types. Runtime-scaled address products widen before multiplication.
 The allocator and budget planner share per-entry widths, including int64
 `entry_dest` scratch and int32 final read mappings.
 
@@ -129,10 +129,9 @@ Compiled executors are cached by device, static geometry, and pointer element
 types. Batch size, pointers, table width/stride, and sequence/accept counts remain
 runtime values. Warmup precedes graph capture; an unwarmed capture fails explicitly.
 The runtime also warms admission's int64 request reset before serving.
-The residency path uses only CuTe DSL. The former resident/selection sorting,
-binary-search lookup, and adjacent-entry miss deduplication have been removed.
-Hash ownership merges duplicate loads while preserving all attention references;
-upstream top-k ordering remains part of the attention numerical contract.
+The residency path uses only CuTe DSL. Hash ownership merges duplicate loads
+while preserving all attention references; upstream top-k ordering remains part
+of the attention numerical contract.
 
 ## KVP page tables
 
@@ -175,7 +174,7 @@ stride and payload-tile stride, including partial tiles and unselected pages.
 split along logical rows while retaining global layer indices and physical row
 strides. CUDA keeps one launch. The start row is a runtime argument.
 
-### Ascend recurrent Prefill state
+### Ascend recurrent prefill state
 
 The common `prepare_prefill_state_inputs` and `store_state_rows` entry points
 use Triton on Ascend as well as CUDA. They honor strided convolution and
@@ -203,7 +202,7 @@ a slot resolves to its page at the field's page stride, then its row at the
 row stride. K and V keep separate pointers and strides so sibling fields
 and padding remain untouched.
 
-## Ascend NPU Host cache transfers
+## Ascend NPU host cache transfers
 
 `host_transfer.transfer_cache_blocks` supports compact Host L2 and retraction
 snapshot transfers on Ascend NPU without mapped-Host zero-copy kernels:

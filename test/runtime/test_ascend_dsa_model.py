@@ -307,6 +307,7 @@ def test_model_router_leaves_cache_readiness_to_the_index_writer(
         # Substitute only device/pinned allocation, retaining record_cache's
         # arithmetic and host publication.
         def __init__(self):
+            self._suspended = False
             self.d_ready_cache_step = torch.tensor(0, dtype=torch.int64)
             self.h_ready_cache_step = torch.tensor(0, dtype=torch.int64)
 

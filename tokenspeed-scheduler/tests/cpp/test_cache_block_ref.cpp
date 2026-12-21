@@ -545,6 +545,7 @@ TEST(CacheBlockRefTest, PinnedCounterBindingStaysConsistentAcrossPeerReleaseAndC
 
     // Retaining while kPending is set must not double-count.
     {
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): holds a scoped pin reference
         CacheBlockRef local = owner;
         EXPECT_EQ(primary, 1);
         EXPECT_EQ(secondary, 1);
@@ -604,6 +605,7 @@ TEST(CacheBlockRefTest, PinnedCounterBindingHandlesConcurrentRetainAndReleaseWit
         PeerPinRelease ticket(held);
         std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
         {
+            // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): holds a scoped pin reference
             CacheBlockRef local = owner;
             EXPECT_EQ(primary, 1);
             EXPECT_EQ(secondary, 1);
@@ -631,6 +633,7 @@ TEST(CacheBlockRefTest, PinnedCounterBindingCompactLayoutAndRebind) {
     EXPECT_TRUE(first.HasPinnedCounterBinding());
     EXPECT_FALSE(second.HasPinnedCounterBinding());
     {
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): holds a scoped pin reference
         CacheBlockRef first_pin = first;
         EXPECT_EQ(c1, 1);
         EXPECT_EQ(c2, 1);
@@ -640,6 +643,7 @@ TEST(CacheBlockRefTest, PinnedCounterBindingCompactLayoutAndRebind) {
         EXPECT_TRUE(second.HasPinnedCounterBinding());
         EXPECT_EQ(c1, 0);
         EXPECT_EQ(c2, 0);
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): holds a scoped pin reference
         CacheBlockRef second_pin = second;
         EXPECT_EQ(c1, 1);
         EXPECT_EQ(c2, 1);

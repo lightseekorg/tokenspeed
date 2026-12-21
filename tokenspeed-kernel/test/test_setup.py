@@ -1,9 +1,31 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
+import importlib.util
 import runpy
 import shutil
 import subprocess
 import tarfile
+import tomllib
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -168,11 +190,12 @@ def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None
         "tokenspeed-mooncake-rocm",
         "tokenspeed-torch-memory-saver-rocm",
         "torch-memory-saver",
+        "torch-npu-memory-saver",
+        "tokenspeed-torch-memory-saver-npu",
     }.isdisjoint(requirements)
-    assert "torch-npu-memory-saver" not in requirements
     assert "tokenspeed-triton-kernels" not in requirements
     assert requirements["nvidia-cutlass-dsl"].extras == {"cu13"}
-    assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.33.0"
+    assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.34.0"
 
 
 def test_cuda_thirdparty_requirements_are_exactly_pinned() -> None:
@@ -215,6 +238,7 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
         "tokenspeed-torch-memory-saver",
         "torch-memory-saver",
         "torch-npu-memory-saver",
+        "tokenspeed-torch-memory-saver-npu",
         "nvidia-cutlass-dsl",
         "nvidia-cutlass-dsl-libs-cu13",
         "nvidia-ml-py",
@@ -236,7 +260,11 @@ def test_npu_install_requires_use_ascend_provider(monkeypatch) -> None:
     requirements = _requirements_by_name(install_requires)
     assert {"torch", "triton-ascend", "apache-tvm-ffi"} <= requirements.keys()
     assert str(requirements["triton-ascend"].specifier) == "==3.2.1"
-    assert str(requirements["torch-npu-memory-saver"].specifier) == "==0.1.7"
+    assert "torch-npu-memory-saver" not in requirements
+    assert (
+        str(requirements["tokenspeed-torch-memory-saver-npu"].specifier)
+        == "==0.1.7.post20261203"
+    )
     # Ascend PD needs an Ascend build of Mooncake; neither GPU build loads there.
     assert {"tokenspeed-mooncake", "tokenspeed-mooncake-rocm"}.isdisjoint(requirements)
     assert not any(
@@ -320,7 +348,8 @@ def test_sdist_includes_requirements_and_python_sources(
             name.split("/", maxsplit=1)[1] for name in archive.getnames() if "/" in name
         }
     expected_files = {
-        f"requirements/{path.name}" for path in REQUIREMENTS_DIR.glob("*.txt")
+        "_build_backend.py",
+        *(f"requirements/{path.name}" for path in REQUIREMENTS_DIR.glob("*.txt")),
     }
     expected_files.update(
         path.relative_to(source).as_posix()
@@ -488,3 +517,85 @@ def test_cuda_compile_command_preserves_optional_launcher(
             "source.o",
         ]
     ]
+
+
+def _load_build_backend():
+    backend_path = SETUP_PY.parent / "_build_backend.py"
+    spec = importlib.util.spec_from_file_location(
+        "_test_tokenspeed_kernel_build_backend", backend_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_pep517_backend_declares_cuda_build_requires_without_pip(monkeypatch) -> None:
+    monkeypatch.chdir(SETUP_PY.parent)
+    pyproject = tomllib.loads((SETUP_PY.parent / "pyproject.toml").read_text())
+    build_system = pyproject["build-system"]
+    assert build_system["build-backend"] == "_build_backend"
+    assert build_system["backend-path"] == ["."]
+    assert not any(
+        canonicalize_name(Requirement(req).name) == "pip"
+        for req in build_system["requires"]
+    )
+
+    backend = _load_build_backend()
+    cuda_reqs = set(_direct_requirements(REQUIREMENTS_DIR / "cuda.txt"))
+
+    monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", "cuda")
+    monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
+    for hook in (
+        backend.get_requires_for_build_wheel,
+        backend.get_requires_for_build_editable,
+    ):
+        assert cuda_reqs <= set(hook())
+
+    monkeypatch.setenv("TOKENSPEED_KERNEL_CUDA_VARIANT", "cu129")
+    for hook in (
+        backend.get_requires_for_build_wheel,
+        backend.get_requires_for_build_editable,
+    ):
+        names = {canonicalize_name(Requirement(req).name) for req in hook()}
+        assert {"torch", "flashinfer-python"}.isdisjoint(names)
+
+    monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
+    for target in ("rocm", "npu"):
+        monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", target)
+        for hook in (
+            backend.get_requires_for_build_wheel,
+            backend.get_requires_for_build_editable,
+        ):
+            names = {canonicalize_name(Requirement(req).name) for req in hook()}
+            assert {"torch", "flashinfer-python"}.isdisjoint(names)
+
+
+def test_pep517_wheel_and_editable_builds_skip_nested_pip(
+    tmp_path, monkeypatch
+) -> None:
+    backend = _load_build_backend()
+    monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", "cuda")
+    monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
+
+    setup_kwargs = _capture_setup_kwargs(monkeypatch, "cuda")
+    distribution = setuptools.Distribution(setup_kwargs)
+    build_native = setup_kwargs["cmdclass"]["build_native"](distribution)
+    built_ext = []
+    monkeypatch.setattr(build_native, "run_command", built_ext.append)
+    monkeypatch.setattr(
+        subprocess,
+        "check_call",
+        lambda *args, **kwargs: pytest.fail(f"unexpected subprocess call: {args}"),
+    )
+
+    def fake_build(wheel_directory, config_settings=None, metadata_directory=None):
+        build_native.run()
+        return "tokenspeed_kernel.whl"
+
+    monkeypatch.setattr(backend._orig, "build_wheel", fake_build)
+    monkeypatch.setattr(backend._orig, "build_editable", fake_build)
+
+    assert backend.build_wheel(str(tmp_path)) == "tokenspeed_kernel.whl"
+    assert backend.build_editable(str(tmp_path)) == "tokenspeed_kernel.whl"
+    assert built_ext == ["build_ext", "build_ext"]

@@ -591,7 +591,6 @@ def ring_dot(
     x_at,
     x_mask,
     K: gl.constexpr,
-    BM: gl.constexpr,
     BN: gl.constexpr,
     BK: gl.constexpr,
     depth: gl.constexpr,
@@ -637,6 +636,14 @@ def ring_dot(
 @gluon.constexpr_function
 def _next_power_of_2(value):
     return 1 << (value - 1).bit_length()
+
+
+# Launch options for gluon_block_scaled_moe_routes_mm_gfx950. Its BF16
+# activation variants run at two waves per SIMD (one when LDS allows no
+# more). Left to aim for three, LLVM's default scheduler miscompiles the NVFP4
+# masked loop at prefill tiles (wrong routes); capping the target at the
+# occupancy the kernel reaches anyway avoids it.
+GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS = {"waves_per_eu": 2}
 
 
 @gluon.jit(
@@ -743,7 +750,6 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
                 x_at,
                 x_mask,
                 K,
-                BM,
                 BN,
                 BK,
                 DEPTH,

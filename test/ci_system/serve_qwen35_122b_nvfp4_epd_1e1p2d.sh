@@ -1,4 +1,24 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 # EPD (encode-prefill-decode) 1E-1P-2D smoke/eval topology on a single node.
 #
 # Serves nvidia/Qwen3.5-122B-A10B-NVFP4 (override via MODEL): headless
@@ -36,7 +56,9 @@ PREFILL_BOOTSTRAP_PORT=${PREFILL_BOOTSTRAP_PORT:-19311}
 ENCODE_DIST_PORT=${ENCODE_DIST_PORT:-25000}
 PREFILL_DIST_PORT=${PREFILL_DIST_PORT:-26000}
 DECODE0_DIST_PORT=${DECODE0_DIST_PORT:-32000}
-DECODE1_DIST_PORT=${DECODE1_DIST_PORT:-33000}
+# Below Linux's default ephemeral range (32768+), like the ports above: an
+# outbound connection can otherwise claim it before the worker binds it.
+DECODE1_DIST_PORT=${DECODE1_DIST_PORT:-31000}
 LB_HOST=${LB_HOST:-0.0.0.0}
 LB_PORT=${LB_PORT:-19345}
 PROMETHEUS_PORT=${PROMETHEUS_PORT:-29080}
@@ -169,7 +191,7 @@ python3 -m smg launch \
   --model-path "$MODEL_PATH" \
   --tokenizer-path "$MODEL_PATH" \
   "${ALIAS_ARGS[@]}" \
-  --reasoning-parser passthrough \
+  --reasoning-parser plain \
   --encode-policy "$ENCODE_ROUTING_POLICY" \
   --prefill-policy round_robin \
   --decode-policy round_robin \

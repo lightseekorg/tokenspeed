@@ -225,6 +225,8 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents
         host_size_gb=0,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         host_headroom_bytes=0,
         snapshot_pool=RetractionPoolRequest(
             host_gb=0,

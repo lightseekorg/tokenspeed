@@ -532,7 +532,6 @@ def _store_decode_tile(
 @gluon.jit(launch_metadata=_decode_launch_metadata)
 def _matmul_decode(
     Y,
-    stride_y_k,
     stride_y_z,
     stride_y_m,
     stride_y_n,
@@ -561,8 +560,7 @@ def _matmul_decode(
     stride_b_e,  # Bias
     M,
     N,
-    K,
-    KW,  # shapes
+    K,  # shapes
     GatherIndx,
     WriteBackIndx,
     writeback_size,
@@ -571,13 +569,8 @@ def _matmul_decode(
     XSliceOffs,
     XBlockOffs,
     XBlockSchedule,
-    X_EXPECTED_SLICE_SIZE: gl.constexpr,
     X_SLICE_SIZES_DIVISIBILITY: gl.constexpr,  #
-    WSliceSizes,
     WSliceOffs,
-    WBlockOffs,
-    WBlockSchedule,
-    W_EXPECTED_SLICE_SIZE: gl.constexpr,
     _W_SLICE_SIZES_DIVISIBILITY: gl.constexpr,  #
     # true grid size
     batch_size,

@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
     from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
     from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
@@ -297,11 +298,11 @@ class HostCacheStorage:
         register_chunk_bytes: int,
         register_serialize: bool,
         numa_node: int | None,
+        sleep_buffers: HostCacheSleep | None = None,
         plan: HostCachePlan | None = None,
     ):
         """
         Args:
-            plan: Reuse geometry resolved for this layout at startup.
             layout: The transfer layout whose payloads the Host packs.
             group_specs: The scheduler's group specs, which size the shared
                 parent (``compute_host_lcm_block_bytes``).
@@ -314,6 +315,8 @@ class HostCacheStorage:
             register_serialize: Whether to serialize registration across workers.
             numa_node: Host NUMA node the buffer's pages are bound to, the one
                 of the GPU that copies it; None keeps the thread's policy.
+            sleep_buffers: Owner of this mapping across weight sleep, when enabled.
+            plan: Reuse geometry resolved for this layout at startup.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
@@ -371,6 +374,7 @@ class HostCacheStorage:
             serialize=register_serialize,
             numa_node=numa_node,
             chunk_alignment_bytes=unit,
+            sleep_buffers=sleep_buffers,
         )
         if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
             raise RuntimeError(

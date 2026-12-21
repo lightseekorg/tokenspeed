@@ -335,7 +335,10 @@ def _build(
         executor = HostCacheExecutor(
             _Pool(layout, shard_counts),
             host_register_chunk_bytes=0,
+            host_headroom_bytes=0,
             host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=None,
             l2_tier=l2_tier,
             host_ratio=1.5,  # 3 L2 LCM blocks over a 2-block device layout
@@ -379,6 +382,8 @@ def test_native_image_plan_preserves_transfer_rows_and_restore_identity(
     cfg.overlap_schedule_depth = 0
     cfg.disable_l2_cache = cfg.disable_prefix_cache = cfg.enable_l3_storage = False
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.host_group_packing = [1, 1]
     cfg.debug_force_retraction_interval = 3
     cfg.cache_groups = [
@@ -517,6 +522,8 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
             _Pool(layout, [1]),
             host_register_chunk_bytes=0,
             host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             l2_tier=True,
             host_ratio=1.0,
             host_size_gb=0,
@@ -535,6 +542,8 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
             _Pool(layout, [1]),
             host_register_chunk_bytes=0,
             host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             l2_tier=True,
             host_ratio=1.0,
             host_size_gb=0,
@@ -1222,6 +1231,8 @@ def _round_trip_two_ranks(io_backend, executors):
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                release_host_cache_on_sleep=False,
+                release_snapshot_on_sleep=False,
                 draft_pool=None,
                 l2_tier=True,
                 host_ratio=1.5,  # 3 L2 LCM blocks

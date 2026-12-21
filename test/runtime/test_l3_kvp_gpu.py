@@ -115,6 +115,8 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         Pool(),
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         l2_tier=True,
         host_ratio=1,
         host_size_gb=0,
@@ -146,7 +148,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         rank=rank,
         deployment_id=namespace,
         mooncake=MooncakeStoreSettings.resolve(
-            config, library=store_library(), tp_size=2, pp_size=1
+            config, library=store_library(), tp_size=2, pp_size=1, gpu_id=rank
         ),
     )
     expected = torch.arange(size, dtype=torch.int32).remainder(251).to(torch.uint8)

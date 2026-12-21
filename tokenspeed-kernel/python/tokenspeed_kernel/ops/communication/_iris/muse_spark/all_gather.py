@@ -120,6 +120,7 @@ def iris_pull_allgather_moe_inputs(
     rows,
     RANK: gl.constexpr,
     QUANTIZED: gl.constexpr,
+    EXIT_BARRIER: gl.constexpr,
     FLAG_ROWS: gl.constexpr,
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
@@ -130,7 +131,9 @@ def iris_pull_allgather_moe_inputs(
     Each rank supplies ceil(rows / WORLD_SIZE) packet rows. Unpack the 4096-feature
     activations and eight route IDs/weights into data, scales, ids and weights,
     ignoring the last owner's padding. Restore CDNA4 scales without requantization.
-    ready_flags coordinate publication and finish peer reads before packet reuse.
+    ready_flags coordinate publication; EXIT_BARRIER also finishes peer reads
+    before packet reuse. Without it the caller must not write packet before the
+    group's next collective has passed its entry wait.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
     DATA_BYTES: gl.constexpr = 2048 if QUANTIZED else 8192
@@ -192,17 +195,18 @@ def iris_pull_allgather_moe_inputs(
                 row * 32 + route_byte - 32,
                 valid & (route_byte >= 32) & (route_byte < 64),
             )
-    WAIT_VMEM()
-    gl.barrier()
-    _iris_rendezvous(
-        ready_flags + FLAG_ROWS * WORLD_SIZE,
-        heaps,
-        program,
-        epoch,
-        RANK,
-        NUM_WARPS,
-        False,
-    )
+    if EXIT_BARRIER:
+        WAIT_VMEM()
+        gl.barrier()
+        _iris_rendezvous(
+            ready_flags + FLAG_ROWS * WORLD_SIZE,
+            heaps,
+            program,
+            epoch,
+            RANK,
+            NUM_WARPS,
+            False,
+        )
 
 
 @gluon.jit(do_not_specialize=["rows"])

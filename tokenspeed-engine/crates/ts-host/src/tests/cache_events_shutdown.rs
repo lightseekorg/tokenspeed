@@ -129,9 +129,9 @@ class CpuConfig:
     max_model_len: int = 256
     max_req_input_len: int = 128
     multimodal: bool = False
-    lm_head_tp_under_dp: bool = False
     stream_interval: int = 1
     spec_num_tokens: object = None
+    require_remote_draft_probs: bool = False
     ngram_context_len: int = 0
     request_token_history: bool = False
     request_token_history_lookback: object = None
@@ -142,6 +142,8 @@ class CpuConfig:
     memory_saver: bool = False
     memory_regions: tuple = ()
     backup_device_kv: bool = False
+    release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     allow_reload_forward: bool = False
     l3: object = None
     disk: object = None
@@ -182,6 +184,7 @@ class CpuDevice:
     def set_signal_poller(self, handle): pass
     def check_device_health(self): pass
     def enter_forward_thread(self): pass
+    def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def admit(self, rows): pass
     def execute(self, plan, dp, ngram, grammar, logprobs, history):
@@ -192,7 +195,7 @@ class CpuDevice:
             time.sleep(0.02)
         return rows
     def complete(self, rows):
-        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None)
+        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None, None)
     def note_committed(self, result): pass
     def release(self, rids): pass
     def replay_retirement_enabled(self): return False

@@ -20,9 +20,14 @@
 
 """Communication capacity is resolved before a first prefill can use it."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
+import torch
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.distributed_initializer import (
@@ -154,3 +159,164 @@ def test_workspace_groups_arm_in_the_same_role_order_on_every_rank(
     # Ranks of different attention replicas own different attention-TP
     # groups, yet every rank arms the same sequence of group roles.
     assert orders == [expected_sizes] * 16
+
+
+def _check_the_pin_precedes_the_cuda_context() -> None:
+    """In a fresh process, initialize rank 0 on the real GPU driver with the
+    network stood in for, and record whether this device's primary CUDA
+    context exists when the worker pins its NUMA-local CPUs, and the memory
+    policy the pin leaves on the thread."""
+    import ctypes
+    import ctypes.util
+
+    import tokenspeed_kernel.ops.communication.fabric as fabric
+    import tokenspeed_kernel.ops.communication.iris as kernel_iris
+    from tokenspeed_kernel.host_memory import host_numa_node
+
+    import tokenspeed.runtime.distributed.comm_backend as comm_backend
+    import tokenspeed.runtime.execution.distributed_initializer as initializer
+    from tokenspeed.runtime.cache.host_allocation import numa_binding_available
+
+    driver = ctypes.CDLL("libcuda.so.1")
+    assert driver.cuInit(0) == 0
+
+    def context_active() -> bool:
+        device, flags, active = ctypes.c_int(), ctypes.c_uint(), ctypes.c_int()
+        assert driver.cuDeviceGet(ctypes.byref(device), 0) == 0
+        assert (
+            driver.cuDevicePrimaryCtxGetState(
+                device, ctypes.byref(flags), ctypes.byref(active)
+            )
+            == 0
+        )
+        return bool(active.value)
+
+    args = ServerArgs(model="x", device="cuda", world_size=1, nprocs_per_node=1)
+    args.mapping.rank = 0
+    ports = PortArgs(
+        tokenizer_ipc_name="tcp://127.0.0.1:8295",
+        scheduler_input_ipc_name="tcp://127.0.0.1:8299",
+        nccl_port=8551,
+        rpc_ipc_name="tcp://127.0.0.1:8297",
+        metrics_ipc_name="tcp://127.0.0.1:8298",
+        tokenizer_worker_ipc_name=None,
+        dist_init_addr="127.0.0.1:8294",
+    )
+    config = DistributedConfig.from_server_args(
+        args, ports, gpu_id=0, global_rank=0, hidden_size=8192, max_num_tokens=8192
+    )
+    pinned_with_context = []
+    pin = initializer.maybe_bind_worker_memory
+
+    def recording_pin(gpu_id: int) -> None:
+        pinned_with_context.append(context_active())
+        pin(gpu_id)
+        pinned_with_context.append(context_active())
+
+    initializer.maybe_bind_worker_memory = recording_pin
+    query = initializer.get_available_gpu_memory
+    # This rank's own query: the cross-rank minimum would need the network.
+    initializer.get_available_gpu_memory = lambda device, gpu_id, **_: query(
+        device, gpu_id
+    )
+    for name in ("init_distributed", "init_process_group", "get_process_group"):
+        setattr(initializer.pg_manager, name, lambda *a, **k: None)
+    fabric.gather_fabric_map = lambda: None
+    kernel_iris.discover_iris_world = lambda: True
+    comm_backend.get_global_backend = lambda: _Backend()
+    unconstrained = os.sched_getaffinity(0) == set(range(os.cpu_count()))
+    assert not context_active()
+    DistributedInitializer.initialize(config)
+    assert pinned_with_context == [False, False]
+    assert context_active()
+    print("pinned before the CUDA context", flush=True)
+    node = host_numa_node(0)
+    if not (unconstrained and node is not None and numa_binding_available()):
+        print("pin skipped: no unconstrained NUMA pin and libnuma here", flush=True)
+        return
+    numa = ctypes.CDLL(ctypes.util.find_library("numa"), use_errno=True)
+    mode, mask = ctypes.c_int(), (ctypes.c_ulong * 16)()
+    assert numa.get_mempolicy(ctypes.byref(mode), mask, 16 * 64 + 1, None, 0) == 0
+    nodes = [n for n in range(16 * 64) if mask[n // 64] >> (n % 64) & 1]
+    assert (mode.value, nodes) == (2, [node]), (mode.value, nodes)
+    print(f"memory bound to host node {node}", flush=True)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="reads the CUDA driver's primary-context state",
+)
+def test_the_worker_pins_its_numa_node_before_creating_its_cuda_context() -> None:
+    """A worker pins its CPUs and binds its memory to its GPU's host NUMA
+    node before it creates its CUDA context, so the driver's host-side
+    memory, the context's and every CUDA graph's later, stays on that node:
+    graphs launched over the other node's memory launch about 2.6x slower.
+    Bound, a node whose page cache filled up reclaims it instead of handing
+    the worker's allocations to the other node."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from test.runtime.test_distributed_startup import "
+            + "_check_the_pin_precedes_the_cuda_context as check; check()",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY": "true"},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-4000:]
+    assert "pinned before the CUDA context" in result.stdout
+    if "pin skipped" in result.stdout:
+        pytest.skip("the worker pin or its memory bind is a no-op on this host")
+    assert "memory bound to host node" in result.stdout
+
+
+# Run with ``python -S``: the child reports where it starts before importing anything.
+_CHILD_PLACEMENT = "\n".join(
+    [
+        "import ctypes, ctypes.util, json, os",
+        "numa = ctypes.CDLL(ctypes.util.find_library('numa'))",
+        "mode, mask = ctypes.c_int(), (ctypes.c_ulong * 16)()",
+        "numa.get_mempolicy(ctypes.byref(mode), mask, 16 * 64 + 1, None, 0)",
+        "nodes = [n for n in range(16 * 64) if mask[n // 64] >> (n % 64) & 1]",
+        "print(json.dumps([sorted(os.sched_getaffinity(0)), mode.value, nodes]))",
+    ]
+)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="reads the CUDA driver's host NUMA node of a GPU",
+)
+def test_a_worker_child_starts_bound(monkeypatch) -> None:
+    """A child created inside ``numa_bound_worker_start`` has its memory bound
+    to the device's host node from its first instruction, before any import."""
+    import json
+
+    from tokenspeed_kernel.host_memory import host_numa_node
+
+    from tokenspeed.runtime.cache.host_allocation import numa_binding_available
+    from tokenspeed.runtime.utils.common import numa_bound_worker_start
+
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
+    node = host_numa_node(0)
+    if not (
+        os.sched_getaffinity(0) == set(range(os.cpu_count()))
+        and node is not None
+        and numa_binding_available()
+    ):
+        pytest.skip("needs an unconstrained process, a GPU host node and libnuma")
+    with numa_bound_worker_start(0, node):
+        child = subprocess.run(
+            [sys.executable, "-S", "-c", _CHILD_PLACEMENT],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    assert child.returncode == 0, child.stderr[-2000:]
+    _, mode, nodes = json.loads(child.stdout)
+    # MPOL_BIND to the device's host node.
+    assert (mode, nodes) == (2, [node])
+    assert os.sched_getaffinity(0) == set(range(os.cpu_count()))

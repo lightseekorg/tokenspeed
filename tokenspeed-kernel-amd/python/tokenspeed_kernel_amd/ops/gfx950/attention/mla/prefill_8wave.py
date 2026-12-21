@@ -36,7 +36,9 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _keep_in_cluster,
     _split_columns,
     _wave_maxima_unchanged,
+    async_copy_layout,
     attention_layouts,
+    kv_shared_layout,
     max,
     padded_shared_layout,
 )
@@ -87,7 +89,8 @@ class Prefill8WaveConfig:
     k_pe_layout: gl.constexpr
     p_layout: gl.constexpr
     v_layout: gl.constexpr
-    load_layout: gl.constexpr
+    k_load_layout: gl.constexpr
+    v_load_layout: gl.constexpr
     load_pe_layout: gl.constexpr
     store_layout: gl.constexpr
     k_smem_layout: gl.constexpr
@@ -152,14 +155,34 @@ class Prefill8WaveConfig:
         # leave half the waves issuing duplicate copies; 32-bit copies give
         # every wave its own rows instead.
         pe_vec = 32 // KV_DTYPE.primitive_bitwidth
-        pe_threads = ROPE_DIM // pe_vec
-        load_pe_layout = gl.BlockedLayout(
-            [1, pe_vec], [64 // pe_threads, pe_threads], [NUM_WARPS, 1], [1, 0]
-        )
-        # The RoPE K dot operand reuses the NoPE k_layout, so pass it here too.
-        k_pe_smem_layout = padded_shared_layout(
-            k_layout, [BLOCK_N, ROPE_DIM], KV_DTYPE, is_k_contig=True
-        )
+        # The RoPE K dot operand reuses the NoPE k_layout.
+        if IS_FP8:
+            # K, RoPE K and V copies follow their tiles' permuted row order.
+            k_smem_layout = kv_shared_layout(
+                k_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=True
+            )
+            k_load_layout = async_copy_layout(k_smem_layout, 16, NUM_WARPS)
+            k_pe_smem_layout = kv_shared_layout(
+                k_layout, BLOCK_N, ROPE_DIM, KV_DTYPE, is_key=True
+            )
+            load_pe_layout = async_copy_layout(k_pe_smem_layout, pe_vec, NUM_WARPS)
+            v_smem_layout = kv_shared_layout(
+                v_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=False
+            )
+            v_load_layout = async_copy_layout(v_smem_layout, 16, NUM_WARPS)
+        else:
+            # 32-key 16-bit tiles have no bank-conflict-free padded layout
+            # (the built-in has none), so they keep padding alone. This
+            # kernel is registered for FP8 only.
+            k_load_layout = load_layout
+            v_load_layout = load_layout
+            pe_threads = ROPE_DIM // pe_vec
+            load_pe_layout = gl.BlockedLayout(
+                [1, pe_vec], [64 // pe_threads, pe_threads], [NUM_WARPS, 1], [1, 0]
+            )
+            k_pe_smem_layout = padded_shared_layout(
+                k_layout, [BLOCK_N, ROPE_DIM], KV_DTYPE, is_k_contig=True
+            )
 
         self.N_HEADS = gl.constexpr(N_HEADS)
         self.N_KV_HEADS = gl.constexpr(N_KV_HEADS)
@@ -193,7 +216,8 @@ class Prefill8WaveConfig:
         self.k_pe_layout = gl.constexpr(k_layout)
         self.p_layout = gl.constexpr(p_layout)
         self.v_layout = gl.constexpr(v_layout)
-        self.load_layout = gl.constexpr(load_layout)
+        self.k_load_layout = gl.constexpr(k_load_layout)
+        self.v_load_layout = gl.constexpr(v_load_layout)
         self.load_pe_layout = gl.constexpr(load_pe_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)

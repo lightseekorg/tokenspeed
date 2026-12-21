@@ -41,7 +41,7 @@ use ts_control::{
     eplb::SlotMoves,
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, Ranks, Subsystems,
+        LoopError, Ranks, SpeculativeLanding, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
@@ -178,6 +178,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
     let kv = (PAGES - 1) as i64;
     LoopConfig {
         in_flight_depth,
+        required_draft_width: None,
         limits: IngressLimits {
             vocab_size: 100_000,
             eos_token_ids: Vec::new(),
@@ -197,7 +198,6 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
                 full_vocab_top_k: 0,
                 pipeline_parallel: false,
                 disaggregated: false,
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
         },
@@ -208,6 +208,8 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
         request_token_history_lookback: None,
         controls: ControlConfig {
             backup_device_kv: false,
+            release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_saver: true,
             replica_memory_transitions: false,
             memory_regions: vec!["kv_cache".into(), "weights".into()],
@@ -447,6 +449,13 @@ impl DataPlane for HookedDevice {
         res.output_logprobs = Some(vec![-1.0; res.output_tokens.len()]);
         Ok(Some(res))
     }
+    fn wait_for_completion(
+        &self,
+        _p: &ForwardResult,
+        _timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
     fn supports_async_complete(&self) -> bool {
         self.hooks.async_complete
     }
@@ -489,7 +498,11 @@ impl DataPlane for HookedDevice {
         }
         Ok(())
     }
-    fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
+    fn land(
+        &mut self,
+        _: Option<SpeculativeLanding>,
+        _: Option<i32>,
+    ) -> Result<(), DataPlaneError> {
         Ok(())
     }
     fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {

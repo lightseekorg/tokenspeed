@@ -45,6 +45,8 @@ def _make_config() -> ts.SchedulerConfig:
     cfg.num_device_pages = DEVICE_PAGES
     cfg.num_host_pages = 33
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.num_snapshot_pages = 9
     cfg.max_retracted_requests = 2
     cfg.max_scheduled_tokens = 64
@@ -290,6 +292,8 @@ def test_under_write_back_the_image_copies_every_published_slot() -> None:
     listed ahead of the restore."""
     cfg = _make_config()
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
+    cfg.host_store_hold_max_plans = None
+    cfg.host_store_hold_max_blocks = None
     scheduler = ts.Scheduler(cfg)
     request_ids = ("a", "b", "c", "d")
     scheduler.submit_requests(

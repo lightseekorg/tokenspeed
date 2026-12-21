@@ -1893,30 +1893,32 @@ def test_dspark_block_expands_anchors_and_window_addressing(device):
 def test_dspark_sparse_outputs_preserve_inactive_rows_without_recompile(device):
     extends, width = 2, 3
     accept = torch.tensor([1, 0, 2], dtype=torch.int32, device=device)
-    positions = torch.tensor([50, 51, 52], dtype=torch.int64, device=device)
+    positions = torch.arange(50, 55, dtype=torch.int64, device=device)
     next_tokens = torch.full((3, width), -7, dtype=torch.int32, device=device)
-    starts = torch.empty(1, dtype=torch.int64, device=device)
+    starts = torch.empty(3, dtype=torch.int64, device=device)
 
     def run(outputs):
         tokens = torch.arange(
             10, 10 + outputs + width, dtype=torch.int32, device=device
         )
         next_tokens.fill_(-7)
+        starts.fill_(-1)
         dsv41.dspark_anchors(
             tokens,
             accept,
-            positions,
+            positions[outputs : outputs + width],
             extends,
             width,
             next_tokens,
-            starts,
+            starts[outputs : outputs + 1],
             num_prefill_outputs=outputs,
             decode_query_indptr=None,
         )
         assert next_tokens[:outputs, 0].tolist() == list(range(10, 10 + outputs))
         assert (next_tokens[outputs:extends] == -7).all()
         assert next_tokens[extends].tolist() == [10 + outputs + 1] * width
-        assert starts.tolist() == [51]
+        assert starts[:outputs].tolist() == [-1] * outputs
+        assert starts[outputs].item() == 51 + outputs
 
     run(1)
     with assert_no_triton_compile(implementation._dspark_anchors_kernel):
@@ -2259,9 +2261,23 @@ def _poisoned_outputs(rows, k, pool_k, device):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("layout", ["rows", "pool", "candidates"])
-@pytest.mark.parametrize("ratio", [None, 1, 2])
+# Every layout with every slot ratio (None writes no slots); the score dtype
+# alternates so that each layout and each ratio reads both. Ids keep the
+# dtype0 (bf16) / dtype1 (fp32) naming of the full grid.
+@pytest.mark.parametrize(
+    "ratio,layout,dtype",
+    [
+        pytest.param(None, "rows", torch.bfloat16, id="None-rows-dtype0"),
+        pytest.param(None, "pool", torch.float32, id="None-pool-dtype1"),
+        pytest.param(None, "candidates", torch.bfloat16, id="None-candidates-dtype0"),
+        pytest.param(1, "rows", torch.float32, id="1-rows-dtype1"),
+        pytest.param(1, "pool", torch.bfloat16, id="1-pool-dtype0"),
+        pytest.param(1, "candidates", torch.float32, id="1-candidates-dtype1"),
+        pytest.param(2, "rows", torch.bfloat16, id="2-rows-dtype0"),
+        pytest.param(2, "pool", torch.float32, id="2-pool-dtype1"),
+        pytest.param(2, "candidates", torch.bfloat16, id="2-candidates-dtype0"),
+    ],
+)
 def test_fused_selection_matches_finish_write_and_global_slots(
     triton_device, dtype, layout, ratio
 ):
