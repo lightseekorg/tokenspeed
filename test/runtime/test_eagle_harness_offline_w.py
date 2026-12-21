@@ -454,13 +454,17 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     assert written["meta"]["accept_logs"] == ["acc_c16.log"]
     assert written["meta"]["verify_num"] == 16
     assert written["meta"]["full_window_batch_sizes"] == []
+    # No timed root decode: W=0's context cost comes from width 1, as logged.
+    assert written["meta"]["width1_root_batch_sizes"] == [1, 16]
+    printed = capsys.readouterr().out
+    assert "width-1 verify at batch sizes [1, 16]" in printed
     # The served table reads the same file.
     table = parse_w_table(str(run / run_dir_w_table(16)))
     assert table == WTable(step=1024, rows=((16, (8,)),), window=16)
     for name in ("W_TABLE", "ACCEPT_STATS"):
         monkeypatch.delenv(f"TOKENSPEED_EAGLE_HARNESS_{name}", raising=False)
     assert resolve_verify_caps((), 16, "", str(run)) == VerifyCaps(table, "run_dir")
-    assert "bs16" in capsys.readouterr().out
+    assert "bs16" in printed
     # -: stdout only.
     (run / run_dir_w_table(16)).unlink()
     offline_w.main(

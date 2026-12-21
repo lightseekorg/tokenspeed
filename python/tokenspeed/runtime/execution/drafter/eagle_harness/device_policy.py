@@ -796,11 +796,6 @@ class DevicePolicy:
         )
         # The cost data's batch sizes, ascending.
         self.cost_batch_sizes = tuple(sorted(cost_data))
-        # Each live batch size's cost data batch size (the tables' nearest).
-        self.cost_batch_size = [0] + [
-            min(cost_data, key=lambda m: (abs(m - bs), -m))
-            for bs in range(1, max_bs + 1)
-        ]
         # The verify width table's (``w_table``, None: no cap) caps per (live
         # batch size, context bucket): each batch size's widest is its verify
         # cap (the tables hold a tree's), which bounds its verify floor and

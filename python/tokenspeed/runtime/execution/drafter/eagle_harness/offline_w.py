@@ -438,6 +438,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     print(f"verify window {verify_num}; per batch size and context bucket:")
     _report(report, sys.stdout)
+    # Cost data without a timed root decode (measure_run times it only under
+    # --attention-backend mha) prices W=0's context cost from width 1.
+    width1_root = sorted(bs for bs, cost in cost_data.items() if not cost.root_decode)
+    if width1_root:
+        print(f"W=0 context cost from the width-1 verify at batch sizes {width1_root}")
     data = compact_w_table(table, verify_num).to_json()
     # Served only at this verify window.
     data["window"] = verify_num
@@ -448,6 +453,8 @@ def main(argv: list[str] | None = None) -> None:
         "min_rounds": a.min_rounds,
         # The cost data batch sizes costed as full-window verifies.
         "full_window_batch_sizes": sorted(full_window),
+        # The cost data batch sizes without a timed root decode.
+        "width1_root_batch_sizes": width1_root,
     }
     print(json.dumps(data))
     if a.out != "-":

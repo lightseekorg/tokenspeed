@@ -190,10 +190,10 @@ class EagleHarnessConfig:
     # (padded batch, floor) per decode graph: it serves floor + 1 to padded batch live requests.
     decode_graph_floors: tuple[tuple[int, int], ...]
     # The target's (model_type, hidden size, layers), keying its default verify caps.
-    target: tuple = ()
+    target: tuple
     # No decode graph (--enforce-eager, or a backend without decode graphs):
     # every verify forwards the full window.
-    eager_decode: bool = False
+    eager_decode: bool
 
     @classmethod
     def from_server_args(
