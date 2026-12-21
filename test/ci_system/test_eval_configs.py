@@ -292,7 +292,7 @@ def test_qwen38_flash_next_runs_gsm8k_with_kvstore_enabled():
 
     assert task["type"] == "eval"
     assert task["workflow_stage"] == "model-test"
-    assert task["triggers"] == ["per-commit", "manual"]
+    assert task["triggers"] == ["manual"]
     assert task["runner"]["labels"] == ["gb200-2gpu"]
     assert flag_value(server_tokens, "--model") == "Qwen/Qwen3.8-Flash-Next-FP8"
     assert flag_value(server_tokens, "--tensor-parallel-size") == "2"

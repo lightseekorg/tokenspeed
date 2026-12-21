@@ -3,6 +3,7 @@ name: eval-qwen4-35b-a3b-nvfp4-mtp-gsm8k-gb200-slurm
 type: eval
 workflow_stage: model-test
 triggers:
+  - per-commit
   - manual
 # The model modules this task serves; pull requests changing only other models skip it.
 model_sources:
