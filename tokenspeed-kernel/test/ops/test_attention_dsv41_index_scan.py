@@ -41,7 +41,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     prepare_candidate_scores,
 )
 from torch.utils._python_dispatch import TorchDispatchMode
-from utils import assert_no_triton_compile, recorded_triton_launches
+from utils import assert_warmup_covers, recorded_triton_launches
 
 
 class _TorchOps(TorchDispatchMode):
@@ -1007,13 +1007,19 @@ def test_prefill_gather_3d_aligned_and_fallback_views():
         0, 256, (6, 64, 136), device="cuda", dtype=torch.uint8
     )[..., ::2]
 
-    for cache, flat in (
-        (cache_3d, cache_3d.reshape(6, 4352)),
-        (cache_16b, cache_16b),
-        (cache_unaligned, cache_unaligned),
-        (cache_strided_3d, cache_strided_3d.contiguous().reshape(6, 4352)),
+    for cache, flat, expected_kernel in (
+        (cache_3d, cache_3d.reshape(6, 4352), "_gather_index_pages_i32"),
+        (cache_16b, cache_16b, "_gather_index_pages_i32"),
+        (cache_unaligned, cache_unaligned, "_gather_index_pages"),
+        (
+            cache_strided_3d,
+            cache_strided_3d.contiguous().reshape(6, 4352),
+            "_gather_index_pages",
+        ),
     ):
-        actual = gather_index_pages(cache, pages, 64)
+        with recorded_triton_launches() as names:
+            actual = gather_index_pages(cache, pages, 64)
+        assert names == [expected_kernel]
         expected = torch_dsv41_index_cache_gather(flat, pages)
         for got, want in zip(actual, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
@@ -1027,30 +1033,36 @@ def test_prefill_gather_does_not_recompile_across_runtime_shapes():
         :, :4352
     ]
     warm_pages = torch.tensor([0, -1, 15, 1], device="cuda", dtype=torch.int32)
-    gather_index_pages(warm_cache, warm_pages, 64)
+    # Cross 16B-not-64B pointer alignment, non-multiple-of-16 vector stride,
+    # unaligned strided page table, 3D contiguous cache, and odd sizes.
+    cache_16b = torch.randint(0, 256, (31, 4384), device="cuda", dtype=torch.uint8)[
+        :, 16:4368
+    ]
+    backing = torch.tensor(
+        [7, 0, 7, 30, 7, -1, 7, 5, 7, 1], device="cuda", dtype=torch.int32
+    )
+    strided_pages = backing[1::2]
+    cache_3d = torch.randint(0, 256, (19, 64, 68), device="cuda", dtype=torch.uint8)
+    cases = (
+        (cache_16b, cache_16b, strided_pages),
+        (cache_3d, cache_3d.reshape(19, 4352), strided_pages[:3]),
+    )
 
-    with assert_no_triton_compile(dsv41_indexer._gather_index_pages_i32):
-        # Cross 16B-not-64B pointer alignment, non-multiple-of-16 vector stride,
-        # unaligned strided page table, 3D contiguous cache, and odd sizes.
-        cache_16b = torch.randint(0, 256, (31, 4384), device="cuda", dtype=torch.uint8)[
-            :, 16:4368
-        ]
-        backing = torch.tensor(
-            [7, 0, 7, 30, 7, -1, 7, 5, 7, 1], device="cuda", dtype=torch.int32
-        )
-        strided_pages = backing[1::2]
-        actual = gather_index_pages(cache_16b, strided_pages, 64)
-        expected = torch_dsv41_index_cache_gather(cache_16b, strided_pages)
+    def _run_case(case):
+        cache, flat, page_ids = case
+        with recorded_triton_launches() as names:
+            actual = gather_index_pages(cache, page_ids, 64)
+        assert names == ["_gather_index_pages_i32"]
+        expected = torch_dsv41_index_cache_gather(flat, page_ids)
         for got, want in zip(actual, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
 
-        cache_3d = torch.randint(0, 256, (19, 64, 68), device="cuda", dtype=torch.uint8)
-        actual_3d = gather_index_pages(cache_3d, strided_pages[:3], 64)
-        expected_3d = torch_dsv41_index_cache_gather(
-            cache_3d.reshape(19, 4352), strided_pages[:3]
-        )
-        for got, want in zip(actual_3d, expected_3d, strict=True):
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    assert_warmup_covers(
+        (dsv41_indexer._gather_index_pages_i32,),
+        warm=lambda: gather_index_pages(warm_cache, warm_pages, 64),
+        run=_run_case,
+        sweep=cases,
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -1077,7 +1089,9 @@ def test_prefill_gather_addresses_past_int32_word_offset():
             device="cuda",
             dtype=torch.int64,
         )
-        data, scales = gather_index_pages(cache, pages, 64)
+        with recorded_triton_launches() as names:
+            data, scales = gather_index_pages(cache, pages, 64)
+        assert names == ["_gather_index_pages_i32"]
         expected_data = torch.zeros((320, 64), device="cuda", dtype=torch.uint8)
         expected_scales = torch.full(
             (320,), 0x7F7F7F7F, device="cuda", dtype=torch.int32
