@@ -448,44 +448,53 @@ remaining-tile loop for arenas of at most 16 records. The live record count
 is a device input, so batches with different history lengths within an arena
 use the same compiled kernel and CUDA graph.
 
-For aligned BF16 checkpoints with one history tile and a four-row verify
-bucket, the Blackwell kernel reads the checkpoint through a TMA descriptor.
-The descriptor carries the runtime page count and stride.
+For FP32 checkpoints, the Blackwell retained chain uses the four-row solve
+for two to four tokens with dense rows and equal power-of-two head dimensions
+from 64. Splitting each normalization scale into a power of two and an FP32
+gain keeps the scaled 16-bit Q/K significands exact in TF32. Only the FP32
+checkpoint and history keys need a residual term for these projections.
+The history correction uses residuals for both operands. All products
+accumulate in FP32. Other FP32 shapes use the general chunked verify.
 
-The Gluon kernel issues the first checkpoint transfer before computing the
-Gram matrix, history and gates for normalized Q/K with head dimensions from
-64 to 256.
-
-For K128 and value dimensions divisible by 64, the wide launch tier uses one
-warp per value tile and keeps Q/K in registers. Full V128 tiles share Q/K
-preparation and Gram across both value halves. On SM103, for a resident
-wave of full V128 tiles, two K32 transfers overlap current Q/K loads and
-a K64 transfer overlaps the retained Gram.
-
-The higher-capacity V64 tier reuses a single shared checkpoint buffer for
-both value panels, refilling it after the first panel's checkpoint products.
-The first four retained deltas and decays load while the kernel forms Gram.
-A 16-byte-aligned arena with aligned record rows uses vector key loads and
-vector async delta loads. Unaligned record views use scalar loads.
-
-On SM103, the K128 full-V128 launch reuses V64 checkpoint and retained-delta
-buffers when the head grid exceeds one full-panel wave and fits in one wave
-of the rolling tile. It starts the second transfers during the first half's
-replay and output. For 16-byte-aligned BF16 value rows, the rolling kernel
-prefetches the first V64 values before reading the retained metadata. The
-copy shares the first retained-delta wait. Startup warmup covers both layouts.
-For the rolling tile, a BF16 pair multiply applies exactly representable
-power-of-two scales to the raw Q/K pairs before the MMA. The normalization
-and the remaining gain stay in FP32.
+For Blackwell BF16 and FP32 checkpoints with `K = V = 128`, `2 <= T <= 8`,
+history capacity at most 32, dense chain rows, 16-byte-aligned state rows, and
+8-byte-aligned Q/K rows, `cute_dsl_gdn_decode_mtp_retained` handles the
+retained verify path through the registry. Compile-time static buckets
+`max_tokens in {4, 8}` (`T <= 4` vs `5 <= T <= 8`) and `max_hist in {16, 32}`
+(`cap <= 16` vs `17 <= cap <= 32`) specialize the MMA column groups, shared
+memory buffers, history tile count, and causal WY solve without specializing on
+runtime `T` or `length`. Both state dtypes prefetch Q/K in parallel with
+request metadata and stream `BV = 128` checkpoint slabs through a 32 KiB
+shared-memory TMA ring buffer (`<= 44 KiB` total shared memory for `bk = 32`,
+zero local spills) so occupancy is not capped by a monolithic 64 KiB FP32 tile:
+- For BF16 checkpoints, up to six CTAs/SM of work (`B * HV <= 6 * sm_count`
+  for `max_tokens = 4, max_hist = 16`, or `5 * sm_count` for larger static buckets)
+  uses `heads_per_cta = 1` with four 8 KiB `K = 32` (`K_SW64`) stages; larger
+  batches use `heads_per_cta = HV // H` with a two-stage 16 KiB `K = 64`
+  (`K_SW128`) ring that overlaps the next value head's checkpoint TMA with the
+  current head's remaining products and WY solve while reusing normalized Q/K,
+  Gram, and split-K prior-key projections.
+- For FP32 checkpoints, up to three CTAs/SM of work (`B * HV <= 3 * sm_count`)
+  uses `heads_per_cta = 1` with two 32 KiB `K = 64` stages; between three and
+  five CTAs/SM (`B * HV <= 5 * sm_count`) uses `heads_per_cta = 1` with the
+  two-stage 16 KiB `K = 32` (`K_SW128`) ring at five resident CTAs/SM; larger
+  batches use `heads_per_cta = HV // H` on the same 16 KiB `K = 32` TF32×2
+  ring (vs three CTAs/SM for a 64 KiB full-head tile).
+Startup warmup compiles every reachable launch tier for the active `(max_tokens, max_hist)`
+bucket so serving batch or runtime token/history changes within the bucket
+trigger no recompilation. Other head dimensions, capacities above 32, and
+non-dense/unaligned layouts fall back to the portable Triton chain kernel
+(`triton_gdn_decode_mtp_retained`).
 
 Power-of-two scales combine the query and key projections into a packed BF16
 product. The remaining gains and the direct causal solve use FP32. The wide
-T4 launch tier packs the first four retained keys with the current Gram
-projection and accumulates later records in groups of four. Each group adds
+four-row launch tier packs the first four retained keys with the current
+Gram projection. Subsequent groups pack eight keys and their residuals into
+one 16-row MMA operand, masking the final partial group. Each group adds
 its weighted corrections to the checkpoint projection with compensated BF16
 contractions and FP32 accumulation. With up to four live records, smaller
 launch tiers apply the weighted corrections directly in FP32. Multi-tile
-histories use the general causal solve.
+BF16 histories use the general causal solve.
 
 `gdn_retained_commit` uses the same replay arithmetic when the runtime
 folds a prefix. It writes the final state directly to the selected destination

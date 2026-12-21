@@ -1221,7 +1221,24 @@ def gdn_decode_mtp(
         if output_norm is not None:
             raise ValueError("the retained GDN kernel returns unnormalized outputs")
         op = "gdn_decode_mtp_retained"
-        traits = {"state_dtype": initial_state.dtype, "verify_tokens": q.shape[1]}
+        traits = {
+            "state_dtype": initial_state.dtype,
+            "verify_tokens": q.shape[1],
+            "head_dim": head_dim,
+            "value_head_dim": v.shape[-1],
+            "history_capacity_32": pending_replay.records.shape[1] <= 32,
+            "dense_chain_rows": _chain_rows_dense(q, k, v, a, b),
+            "aligned_tma_state": (
+                initial_state.data_ptr() % 16 == 0
+                and initial_state.stride(0) * initial_state.element_size() % 16 == 0
+            ),
+            "aligned_qk": (
+                q.data_ptr() % 8 == 0
+                and k.data_ptr() % 8 == 0
+                and q.stride(1) * q.element_size() % 8 == 0
+                and k.stride(1) * k.element_size() % 8 == 0
+            ),
+        }
     kernel = select_kernel(
         "attention",
         op,
