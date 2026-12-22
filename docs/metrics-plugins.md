@@ -272,6 +272,18 @@ first token, end-to-end latency) are the frontend's, not the engine's. For metri
 definitions and engine roles, see
 [server observability](configuration/server.md#observability).
 
+### Output token latency
+
+For `tokenspeed:time_per_output_token_seconds` and
+`tokenspeed:classified_tpot_seconds`, the engine sends one event per nonempty
+chunk after the first. Its value is the elapsed seconds divided by the number
+of tokens in that chunk, and its weight is that token count. To compute a
+fleet mean, divide the sum of histogram sum rates by the sum of count rates
+over the same series and time range. Earlier releases counted chunks, so
+keep rollout windows separate when comparing counts, means or percentiles.
+`tokenspeed:e2e_time_per_output_token_seconds` keeps one sample per eligible
+request. See [engine timing boundaries](design/event-loop.md#per-token-tpot-and-request-e2e-tpot).
+
 ### Gauge updates
 
 For each metric and label set, plugins receive the first gauge value and every

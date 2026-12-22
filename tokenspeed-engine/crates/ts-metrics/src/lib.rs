@@ -39,10 +39,20 @@
 pub enum RequestMetricKind {
     /// Role-local first-token latency.
     Ttft,
-    /// Output chunk gap per new token.
-    Tpot,
     /// Input length of an ended request.
     PromptTokens,
+}
+
+/// A noninitial output chunk. Keep the elapsed time and token count together
+/// so both histograms use the same numerator and denominator.
+#[derive(Debug, PartialEq)]
+pub struct TpotSample {
+    /// Time since the previous nonempty output of this request.
+    pub interval_seconds: f64,
+    /// Tokens actually emitted in this chunk.
+    pub num_tokens: i64,
+    /// Request classification, when available.
+    pub media: Option<RequestMedia>,
 }
 
 const TTFT_BUCKETS: &[f64] = &[
@@ -695,7 +705,9 @@ pub struct EngineMetrics {
     prefill_execution_time: Metric,
     prefill_execution_time_by_new_tokens: Metric,
     prefill_new_tokens_buckets: Vec<u64>,
-    classified_request: [Metric; 3],
+    classified_ttft: Metric,
+    classified_tpot: Metric,
+    classified_prompt_tokens: Metric,
     request_time: Metric,
     decode_time: Metric,
     time_per_output_token: Metric,
@@ -1069,30 +1081,28 @@ impl EngineMetrics {
                 "Prompt tokens of finished requests served from the prefix cache.",
                 names,
             ),
-            classified_request: [
-                Metric::histogram(
-                    exporter,
-                    "tokenspeed:classified_ttft_seconds",
-                    "Role-local TTFT by request media presence.",
-                    &["model_name", "app_key", "dp_rank", "request_type"],
-                    TTFT_BUCKETS,
-                ),
-                Metric::histogram(
-                    exporter,
-                    "tokenspeed:classified_tpot_seconds",
-                    "Output chunk TPOT by request media presence.",
-                    &["model_name", "app_key", "dp_rank", "request_type"],
-                    TPOT_BUCKETS,
-                ),
-                Metric::histogram(
-                    exporter,
-                    "tokenspeed:classified_prompt_tokens",
-                    "Prompt tokens per ended request by media presence, \
-                     including aborted requests.",
-                    &["model_name", "app_key", "dp_rank", "request_type"],
-                    &[128.0, 1024.0, 8192.0, 65536.0],
-                ),
-            ],
+            classified_ttft: Metric::histogram(
+                exporter,
+                "tokenspeed:classified_ttft_seconds",
+                "Role-local TTFT by request media presence.",
+                &["model_name", "app_key", "dp_rank", "request_type"],
+                TTFT_BUCKETS,
+            ),
+            classified_tpot: Metric::histogram(
+                exporter,
+                "tokenspeed:classified_tpot_seconds",
+                "Time per output token weighted by emitted tokens, by request media presence.",
+                &["model_name", "app_key", "dp_rank", "request_type"],
+                TPOT_BUCKETS,
+            ),
+            classified_prompt_tokens: Metric::histogram(
+                exporter,
+                "tokenspeed:classified_prompt_tokens",
+                "Prompt tokens per ended request by media presence, \
+                 including aborted requests.",
+                &["model_name", "app_key", "dp_rank", "request_type"],
+                &[128.0, 1024.0, 8192.0, 65536.0],
+            ),
             time_to_first_token: Metric::histogram(
                 exporter,
                 "tokenspeed:time_to_first_token_seconds",
@@ -1152,7 +1162,7 @@ impl EngineMetrics {
             time_per_output_token: Metric::histogram(
                 exporter,
                 "tokenspeed:time_per_output_token_seconds",
-                "Time between nonempty emitted chunks divided by tokens in the later chunk.",
+                "Time per output token between nonempty chunks, weighted by tokens in the later chunk.",
                 names,
                 TPOT_BUCKETS,
             ),
@@ -1497,6 +1507,11 @@ impl EngineMetrics {
         }
     }
 
+    fn classified_labels(&self, media: RequestMedia) -> [&str; 4] {
+        let [model, app_key, rank] = self.labels();
+        [model, app_key, rank, media.label()]
+    }
+
     /// Observe one request sample with a bounded media-type label.
     pub fn observe_classified_request(
         &self,
@@ -1505,18 +1520,11 @@ impl EngineMetrics {
         media: RequestMedia,
     ) {
         if value.is_finite() && value >= 0.0 {
-            let labels = [
-                &self.labels[0][..],
-                &self.labels[1][..],
-                &self.labels[2][..],
-                media.label(),
-            ];
-            self.classified_request[match kind {
-                RequestMetricKind::Ttft => 0,
-                RequestMetricKind::Tpot => 1,
-                RequestMetricKind::PromptTokens => 2,
-            }]
-            .observe(&labels, value);
+            let metric = match kind {
+                RequestMetricKind::Ttft => &self.classified_ttft,
+                RequestMetricKind::PromptTokens => &self.classified_prompt_tokens,
+            };
+            metric.observe(&self.classified_labels(media), value);
         }
     }
 
@@ -1581,10 +1589,24 @@ impl EngineMetrics {
         }
     }
 
-    /// One nonempty output chunk's interval per newly emitted token.
-    pub fn observe_time_per_output_token(&self, seconds: f64) {
-        if seconds >= 0.0 && seconds.is_finite() {
-            self.time_per_output_token.observe(&self.labels(), seconds);
+    /// Count each emitted token at its chunk's mean, preserving the full gap once.
+    pub fn observe_time_per_output_token(&self, sample: TpotSample) {
+        let TpotSample {
+            interval_seconds,
+            num_tokens,
+            media,
+        } = sample;
+        if !interval_seconds.is_finite() || interval_seconds < 0.0 {
+            return;
+        }
+        self.time_per_output_token
+            .observe_batched(&self.labels(), interval_seconds, num_tokens);
+        if let Some(media) = media {
+            self.classified_tpot.observe_batched(
+                &self.classified_labels(media),
+                interval_seconds,
+                num_tokens,
+            );
         }
     }
 
