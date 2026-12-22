@@ -43,6 +43,7 @@ from tokenspeed_kernel.ops.sampling.flashinfer import (
     top_k_renorm_prob,
     top_k_top_p_sampling_from_probs,
     top_p_renorm_prob,
+    try_verify_softmax,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
     gather_and_expand_scalars,
@@ -464,6 +465,30 @@ class FlashInferSamplingBackend(SamplingBackend):
             else softmax
         )
         return normalize(logits, temperature=temperature)
+
+    def _native_verify_probabilities(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+    ) -> torch.Tensor:
+        """Build the target law for a fixed-width verify window."""
+        # Standard chain rejection draws from max(p - q, 0) without a
+        # target fallback. Preserve its original FP32 renormalization.
+        synthetic = self.config.synthetic_acceptance_length is not None
+        if (
+            (synthetic or self._block_verify)
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+            and self._uses_fused_filter(logits)
+        ):
+            probs = try_verify_softmax(logits, temperatures, top_ks)
+            if probs is not None:
+                # The softmax already wrote one-hot greedy rows. The filter
+                # leaves those and unfiltered stochastic rows untouched.
+                return fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
+        probs = self._verify_softmax(logits, temperature=temperatures)
+        return self._filter_target_probs(logits, probs, top_ks, top_ps)
 
     def _sample_per_request(
         self,
@@ -891,14 +916,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                 n=n,
             )
 
-            target_probs = self._verify_softmax(
-                logits,
-                temperature=temperatures,
-            )
-            target_probs = self._filter_target_probs(
-                logits, target_probs, top_ks, top_ps
-            )
-            target_probs = target_probs.reshape(bs, n, -1)
+            target_probs = self._native_verify_probabilities(
+                logits, temperatures, top_ks, top_ps
+            ).reshape(bs, n, -1)
 
             if self.config.enable_output_logprobs and n > 1:
                 # The verifier writes the prefix and bonus; seed the unscored tail.
