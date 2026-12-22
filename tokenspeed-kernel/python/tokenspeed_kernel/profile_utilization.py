@@ -1247,9 +1247,7 @@ def _nvlink_capacity_missing_reason(
     exact_fields: list[tuple[str, str, Any]] = [
         ("active link count", "comm_rank_active_link_counts", link_count)
     ]
-    rate_fields: list[str] = []
-    if "comm_rank_min_link_rate_bytes_per_second" in obs:
-        rate_fields.append("comm_rank_min_link_rate_bytes_per_second")
+    rate_fields: list[str] = ["comm_rank_min_link_rate_bytes_per_second"]
     board = capacity.get("nvlink_board")
     if board is None:
         exact_fields.append(
@@ -1282,8 +1280,7 @@ def _nvlink_capacity_missing_reason(
             or len({a.lower() for a in switches}) != len(switches)
         ):
             return "observed NVLink switch endpoints do not match capacity"
-        if "comm_rank_max_link_rate_bytes_per_second" in obs:
-            rate_fields.append("comm_rank_max_link_rate_bytes_per_second")
+        rate_fields.append("comm_rank_max_link_rate_bytes_per_second")
 
     for label, key, expected in exact_fields:
         vals = obs.get(key)
@@ -2086,6 +2083,7 @@ class ProfileStep:
         serving_step: int,
         request_ids: tuple[str, ...],
         pool_indices: tuple[int, ...],
+        on_ready: Any | None = None,
     ):
         self.owner, self.run_id, self.rank, self.serving_step = (
             owner,
@@ -2095,6 +2093,7 @@ class ProfileStep:
         )
         self.step_id = f"{run_id}:r{rank}:s{serving_step}"
         self.request_ids, self.pool_indices = request_ids, pool_indices
+        self._on_ready = on_ready
         self.capture = self.shared_eager_backend = self.unavailable_reason = None
         self._event = self.device_ready_sequence = None
         self._ready, self.geometry = False, {}
@@ -2136,6 +2135,8 @@ class ProfileStep:
             )
         self._ready = True
         self.owner.persist_ready(self)
+        if self._on_ready is not None:
+            self._on_ready(self)
 
     def ready_record(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -2185,6 +2186,11 @@ class GraphReplayCollector:
             "writer_flushed": True,
             "writer_error": None,
         }
+
+    def drain_records(self) -> list[dict[str, Any]]:
+        drained = list(self.records)
+        self.records.clear()
+        return drained
 
     def close(self) -> None:
         self.records.clear()

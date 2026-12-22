@@ -242,6 +242,7 @@ def _draft_executor(events):
     )
     executor.grammar_runtime = None
     executor.drafter = _Drafter(spec_num_tokens=4)
+    executor.utilization_profile = None
     executor.tree_spec = None
     executor.dspark_context_producer = None
     executor.config = SimpleNamespace(
@@ -367,6 +368,7 @@ def test_non_spec_decode_routes_through_verify():
     executor.attn_backend = CachePoolBinding()
     executor.device_module = SimpleNamespace(current_stream=lambda: None)
     executor.drafter = None
+    executor.utilization_profile = None
     executor.tree_spec = None
     executor.config = SimpleNamespace(output_length=1)
     executor._simulated_accept_length = None
@@ -460,6 +462,9 @@ def test_input_allocation_covers_decode(
     monkeypatch.setattr(module, "InputBuffers", check_allocation)
     config = SimpleNamespace(
         device="cpu",
+        global_rank=0,
+        enforce_eager=False,
+        disable_prefill_graph=False,
         max_num_seqs=160,
         enable_memory_saver=False,
         full_vocab_top_k=0,
@@ -474,7 +479,11 @@ def test_input_allocation_covers_decode(
     with pytest.raises(AllocationChecked):
         ModelExecutor(
             config=config,
-            model_runner=None,
+            model_runner=SimpleNamespace(
+                model=None,
+                model_config=SimpleNamespace(model_path="test"),
+                mapping=None,
+            ),
             attn_backend=None,
             token_to_kv_pool=SimpleNamespace(
                 arena=SimpleNamespace(runtime_contract=None)
@@ -508,6 +517,7 @@ def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatc
     executor.default_stream = object()
     executor.execution_stream = _ExecutionStream()
     executor.log_step = 0
+    executor.utilization_profile = None
     executor.forward_step = SimpleNamespace(draft_overlap=None)
     executor.nan_guard = SimpleNamespace(reset=lambda _bs: None)
     executor.attn_backend = _Backend()

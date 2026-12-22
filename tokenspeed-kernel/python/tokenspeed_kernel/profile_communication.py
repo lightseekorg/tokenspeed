@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import socket
 import uuid
 
@@ -69,6 +71,23 @@ def _cuda_uuid(device) -> str:
     return text if text.startswith("GPU-") else f"GPU-{text}"
 
 
+def _nvml_field_uint(field_value, pynvml) -> int | None:
+    if field_value.nvmlReturn != pynvml.NVML_SUCCESS:
+        return None
+    vtype = field_value.valueType
+    if vtype == pynvml.NVML_VALUE_TYPE_UNSIGNED_INT:
+        return int(field_value.value.uiVal)
+    if vtype == pynvml.NVML_VALUE_TYPE_UNSIGNED_LONG:
+        return int(field_value.value.ulVal)
+    if vtype == pynvml.NVML_VALUE_TYPE_UNSIGNED_LONG_LONG:
+        return int(field_value.value.ullVal)
+    if vtype == pynvml.NVML_VALUE_TYPE_SIGNED_LONG_LONG:
+        return int(field_value.value.sllVal)
+    if vtype == pynvml.NVML_VALUE_TYPE_DOUBLE:
+        return int(field_value.value.dVal)
+    return None
+
+
 def _probe(device) -> dict:
     """Capture lightweight in-memory rank and NVML link info once at startup."""
     result: dict = {"host": socket.gethostname(), "uuid": _cuda_uuid(device)}
@@ -80,11 +99,25 @@ def _probe(device) -> dict:
         sw_type = int(pynvml.NVML_NVLINK_DEVICE_TYPE_SWITCH)
         links: list[dict] = []
         result.update(switch_device_type=sw_type, links=links)
+        try:
+            pci = pynvml.nvmlDeviceGetPciInfo(handle)
+            cur_mig, pend_mig = pynvml.nvmlDeviceGetMigMode(handle)
+            result.update(
+                pci_device_id=int(pci.pciDeviceId),
+                pci_subsystem_id=int(pci.pciSubSystemId),
+                mig_mode=int(cur_mig),
+                pending_mig_mode=int(pend_mig),
+                full_device=result["uuid"].startswith("GPU-")
+                and cur_mig == pynvml.NVML_DEVICE_MIG_DISABLE,
+            )
+        except (AttributeError, pynvml.NVMLError):
+            pass
         for link in range(pynvml.NVML_NVLINK_MAX_LINKS):
             try:
                 if not pynvml.nvmlDeviceGetNvLinkState(handle, link):
                     continue
                 row: dict = {
+                    "link": link,
                     "active": True,
                     "version": int(pynvml.nvmlDeviceGetNvLinkVersion(handle, link)),
                     "remote_device_type": int(
@@ -97,31 +130,70 @@ def _probe(device) -> dict:
                 links.append(row)
             except pynvml.NVMLError:
                 continue
+        if links:
+            try:
+                speed_field = pynvml.NVML_FI_DEV_NVLINK_GET_SPEED
+                vals = pynvml.nvmlDeviceGetFieldValues(
+                    handle, [(speed_field, row["link"]) for row in links]
+                )
+                for row, fv in zip(links, vals, strict=True):
+                    speed_mbps = _nvml_field_uint(fv, pynvml)
+                    if speed_mbps is not None and speed_mbps > 0:
+                        row["rate_bytes_per_second"] = float(speed_mbps) * 1e6
+            except (AttributeError, pynvml.NVMLError):
+                pass
     finally:
         pynvml.nvmlShutdown()
     return result
+
+
+def _config_digest(config: dict | None) -> str | None:
+    if config is None:
+        return None
+    raw = json.dumps(config, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def bind_communication_profile(
     *, run_id: str, config: dict | None = None, rank: int, device, cpu_group
 ) -> None:
     """Gather lightweight per-rank host/device/NVLink metadata in memory once."""
-    del config
     global _binding
+    config_sha = _config_digest(config)
     if _binding is not None:
-        if (_binding["run_id"], _binding["rank"]) != (run_id, rank):
+        if (
+            _binding["run_id"],
+            _binding.get("config_sha256"),
+            _binding["rank"],
+        ) != (run_id, config_sha, rank):
             raise ValueError(
-                "Communication profiling already bound to another run/rank"
+                "Communication profiling already bound to another run/config/rank"
             )
         return
-    local: dict = {"run_id": run_id, "rank": rank}
+    local: dict = {"run_id": run_id, "config_sha256": config_sha, "rank": rank}
     try:
         local.update(_probe(device))
     except Exception as error:
         local["unavailable"] = f"{type(error).__name__}: {error}"
-    gathered = [None] * dist.get_world_size(cpu_group)
+    world_size = dist.get_world_size(cpu_group)
+    gathered: list[dict | None] = [None] * world_size
     dist.all_gather_object(gathered, local, group=cpu_group)
-    _binding = {"run_id": run_id, "rank": rank, "rank_evidence": gathered}
+    expected_ranks = tuple(dist.get_process_group_ranks(cpu_group))
+    if len(gathered) != len(expected_ranks) or not all(
+        isinstance(item, dict)
+        and (item.get("run_id"), item.get("config_sha256"), item.get("rank"))
+        == (run_id, config_sha, exp_rank)
+        for exp_rank, item in zip(expected_ranks, gathered, strict=True)
+    ):
+        raise ValueError(
+            "Communication profiling configuration, run ID, or rank order mismatch across peers"
+        )
+    _binding = {
+        "run_id": run_id,
+        "config_sha256": config_sha,
+        "rank": rank,
+        "rank_evidence": gathered,
+    }
     _group_observations.clear()
 
 
@@ -154,12 +226,41 @@ def _group_observation(ranks: tuple[int, ...], group_name) -> dict:
     active = [[lnk for lnk in r.get("links", ()) if lnk.get("active")] for r in rows]
     if all(active):
         obs["comm_rank_active_link_counts"] = tuple(len(ls) for ls in active)
+        rates = [
+            [
+                lnk.get("rate_bytes_per_second", lnk.get("raw_status_bytes_per_second"))
+                for lnk in ls
+            ]
+            for ls in active
+        ]
+        if all(
+            type(v) in (int, float) and v > 0
+            for rank_rates in rates
+            for v in rank_rates
+        ):
+            obs["comm_rank_min_link_rate_bytes_per_second"] = tuple(
+                min(rank_rates) for rank_rates in rates
+            )
+            obs["comm_rank_max_link_rate_bytes_per_second"] = tuple(
+                max(rank_rates) for rank_rates in rates
+            )
         if all(
             len({lnk.get("version") for lnk in ls}) == 1
             and type(ls[0].get("version")) is int
             for ls in active
         ):
             obs["comm_rank_link_versions"] = tuple(ls[0]["version"] for ls in active)
+        if all(
+            type(r.get("pci_device_id")) is int
+            and type(r.get("pci_subsystem_id")) is int
+            and type(r.get("full_device")) is bool
+            for r in rows
+        ):
+            obs["comm_rank_pci_device_ids"] = tuple(r["pci_device_id"] for r in rows)
+            obs["comm_rank_pci_subsystem_ids"] = tuple(
+                r["pci_subsystem_id"] for r in rows
+            )
+            obs["comm_rank_full_devices"] = tuple(r["full_device"] for r in rows)
         switches = [
             {lnk["remote_pci"] for lnk in ls}
             for r, ls in zip(rows, active, strict=True)

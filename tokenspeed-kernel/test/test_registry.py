@@ -635,3 +635,68 @@ def test_register_kernel_defers_profiling_for_import_ref_and_partial():
     assert out.shape == (2, 3)
     assert len(session.ops) == 1
     assert session.ops[0].implementation == "test_deferred_partial_mm"
+
+
+def _sample_deferred_mm_v2(a, b):
+    return a @ b.T
+
+
+def _sample_factory_mm():
+    return _sample_deferred_mm_v2
+
+
+def test_reregister_deferred_profile_preserved_and_snapshotted():
+    from tokenspeed_kernel.import_ref import FactoryRef, ImportRef
+    from tokenspeed_kernel.op_profile import OpProfile, ProfileSession
+
+    registry = KernelRegistry.get()
+    spec_v1 = KernelSpec(
+        name="test_reregister_deferred_mm",
+        family="gemm",
+        mode="mm",
+        solution="triton",
+        format_signatures=frozenset(),
+    )
+    registry.register(
+        spec_v1,
+        ImportRef(__name__, "_sample_deferred_mm"),
+        profile=OpProfile("rule_v1.v1"),
+    )
+    assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
+        "rule_v1.v1"
+    )
+    snap = registry.snapshot()
+
+    # Re-registering the same name with a new deferred FactoryRef & profile must
+    # keep the new deferred profile after _unregister removes the old one.
+    spec_v2 = replace(spec_v1, solution="cutlass")
+    registry.register(
+        spec_v2,
+        FactoryRef(ImportRef(__name__, "_sample_factory_mm"), (), ()),
+        profile=OpProfile("rule_v2.v1"),
+    )
+    assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
+        "rule_v2.v1"
+    )
+    resolved_v2 = registry.get_impl("test_reregister_deferred_mm")
+    assert resolved_v2 is not None
+    session_v2 = ProfileSession(run_id="rereg-v2", model_id="m", rank=0, backend="none")
+    with session_v2.iteration(iter_id=0):
+        out_v2 = resolved_v2(torch.ones(2, 4), torch.ones(3, 4))
+    assert out_v2.shape == (2, 3)
+    assert len(session_v2.ops) == 1
+    assert session_v2.ops[0].cost_rule == "rule_v2.v1"
+
+    # Restoring the snapshot must restore the original deferred profile.
+    registry.restore(snap)
+    assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
+        "rule_v1.v1"
+    )
+    resolved_v1 = registry.get_impl("test_reregister_deferred_mm")
+    assert resolved_v1 is not None
+    session_v1 = ProfileSession(run_id="rereg-v1", model_id="m", rank=0, backend="none")
+    with session_v1.iteration(iter_id=0):
+        out_v1 = resolved_v1(torch.ones(2, 4), torch.ones(3, 4))
+    assert out_v1.shape == (2, 3)
+    assert len(session_v1.ops) == 1
+    assert session_v1.ops[0].cost_rule == "rule_v1.v1"

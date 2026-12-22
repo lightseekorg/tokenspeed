@@ -207,6 +207,13 @@ def test_runtime_window_stop_manifest_and_config_snapshot(
         and state["dropped_metadata"] == 1
     )
     assert state["writer_flushed"] and state["unresolved_result_metadata"] == 0
+    assert any(
+        rec.get("event") == "device_results_ready"
+        and rec.get("request_ids") == ["measured"]
+        and rec.get("unavailable_reason") == "prefill_graph_capture_not_observed"
+        for rec in state["records"]
+    )
+    assert profile._collector().records == []
     assert json.loads((tmp_path / "profile/rank-0.window.json").read_text()) == state
     saved = json.loads((tmp_path / "profile/rank-0.config.json").read_text())
     assert hashlib.sha256(saved["contents"].encode()).hexdigest() == saved["sha256"]
@@ -815,3 +822,243 @@ finally:
         timeout=120,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [("cupti", "cupti"), ("torch", "torch"), ("unknown", None)],
+)
+def test_configured_utilization_backend_json_fallback(
+    tmp_path, monkeypatch, backend, expected
+):
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "timeline-config.json"
+    cfg_path.write_text(json.dumps({"backend": backend}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    prof = object.__new__(Profiler)
+    prof._device = None
+    assert prof._configured_utilization_backend() == expected
+
+
+def test_stop_profile_catches_cupti_stop_window_error_and_cleans_up(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "timeline-config.json"
+    cfg_path.write_text(json.dumps({"backend": "cupti"}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+
+    sync_calls: list[bool] = []
+
+    class _FailingDevice:
+        def utilization_backend(self):
+            return "cupti"
+
+        def stop_utilization_window(self):
+            raise OSError("disk full during CUPTI export")
+
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=_FailingDevice(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=1,
+        sync_group=None,
+        host_spans=None,
+    )
+    prof.profiler_output_dir = str(tmp_path)
+    prof.profiler_activities = ["CPU", "GPU"]
+    prof.profile_id = "p0"
+    prof.profile_in_progress = True
+    prof.profiler_start_forward_ct = 1
+    monkeypatch.setattr(
+        prof,
+        "_profile_sync",
+        lambda *, local_error=False: (sync_calls.append(local_error), local_error)[1],
+    )
+    out = prof.stop_profile()
+    assert out is not None
+    assert out.success is False
+    assert "disk full during CUPTI export" in out.message
+    assert prof.profile_in_progress is False
+    assert prof.profiler_start_forward_ct is None
+    assert sync_calls == [True]
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "padded_batch_size", "query_shard", "expect_invalidated"),
+    [
+        (1, 8, None, True),
+        (8, 8, object(), True),
+        (8, 8, None, False),
+    ],
+)
+def test_runtime_replay_padded_and_query_sharded_bucket_invalidates_costs(
+    tmp_path,
+    monkeypatch,
+    batch_size,
+    padded_batch_size,
+    query_shard,
+    expect_invalidated,
+):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel import profile_cupti
+    from tokenspeed_kernel.op_profile import OpRecord, TensorDescription
+
+    class _FakeExt:
+        def __init__(self):
+            self._ts = 1_000_000
+
+        def start_activity(self):
+            pass
+
+        def get_timestamp(self):
+            self._ts += 1000
+            return self._ts
+
+        def push_external_id(self, _eid):
+            pass
+
+        def pop_external_id(self):
+            return 0
+
+        def stop_and_flush(self):
+            return {
+                "kernels": [
+                    (
+                        "gemm_k",
+                        0,
+                        7,
+                        10_000,
+                        20_000,
+                        101,
+                        1,
+                        77,
+                        1,
+                        1,
+                        1,
+                        128,
+                        1,
+                        1,
+                        32,
+                        0,
+                        0,
+                    )
+                ],
+                "memcpys": [],
+                "memsets": [],
+                "external_corrs": {101: 1},
+                "clone_map": {},
+                "dropped_records": 0,
+                "parse_errors": 0,
+            }
+
+    monkeypatch.setattr(
+        profile_cupti,
+        "load_cupti_extension",
+        lambda: (_FakeExt(), "fake_cupti.so", "fake_cudart.so"),
+    )
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    hardware = _hardware(tmp_path, compute={"bf16_tensor": 1e15}, hbm=1e12)
+    config = UtilizationProfileConfig(
+        **_profile_config(
+            tmp_path / "cupti-pad",
+            hardware,
+            run_id="pad-run",
+            window=(1, 1, 16),
+            policy="logical_io_once",
+            backend="cupti",
+        )
+    )
+    profile = RuntimeUtilizationProfile(
+        config, model=model, model_id="fixture", rank=0, graph_enabled=True
+    )
+    op_rec = OpRecord(
+        iter_id=0,
+        layer_id=0,
+        occurrence=0,
+        inner_id=0,
+        op_name="gemm.mm",
+        implementation="torch_mm",
+        cost_rule="torch_mm.v1",
+        trace_label="op0",
+        cpu_start_ns=0,
+        cpu_duration_ns=100,
+        error=None,
+        inputs={
+            "A": TensorDescription((8, 16), "torch.bfloat16", (16, 1), "cuda:0", 256),
+            "B": TensorDescription((16, 16), "torch.bfloat16", (16, 1), "cuda:0", 512),
+        },
+        outputs={
+            "return": TensorDescription(
+                (8, 16), "torch.bfloat16", (16, 1), "cuda:0", 256
+            )
+        },
+        scalar_args={"compute_type": "bf16_tensor"},
+        tensor_values={},
+        autocast_enabled=False,
+    )
+    cap_report = {
+        "run_id": "pad-run:r0:c1",
+        "model_id": "fixture",
+        "rank": 0,
+        "ops": [asdict(op_rec)],
+        "layers": [],
+        "graph_scopes": [
+            {
+                "scope_id": 0,
+                "parent_scope_id": None,
+                "trace_label": "op0",
+                "display_name": "op0",
+                "graph_id": 1,
+                "graph_node_ids": [77],
+            }
+        ],
+        "graph_node_types": [
+            {
+                "graph_node_id": 77,
+                "graph_id": 1,
+                "cuda_graph_node_type": 0,
+                "unavailable_reason": None,
+            }
+        ],
+        "observer_graph_node_ids": [],
+        "integer_snapshots": [],
+        "static_metadata": {"logical_batch": padded_batch_size},
+    }
+    graph_key = ("default", padded_batch_size)
+    profile._captures[graph_key] = SimpleNamespace(
+        capture_id="pad-run:r0:c1",
+        used=0,
+        storage=torch.empty(0, dtype=torch.uint8),
+        report=cap_report,
+    )
+    profile.start_window()
+    step = profile.begin_step(step=1, request_ids=("r0",), pool_indices=(0,))
+    with profile.iteration(step=1, identity=step):
+        with profile.replay(
+            graph_key=graph_key,
+            batch_size=batch_size,
+            padded_batch_size=padded_batch_size,
+            query_width=1,
+            query_shard=query_shard,
+        ):
+            pass
+    profile.stop_window()
+    summary = profile._cupti_summary
+    assert summary is not None and len(summary["scopes"]) == 1
+    row = summary["scopes"][0]
+    if expect_invalidated:
+        assert row["useful_flops"] is None
+        assert row["mfu_total"] is None
+        assert "padded or query-sharded" in (row["mfu_missing_reason"] or "")
+    else:
+        assert row["useful_flops"] == 2 * 8 * 16 * 16
+        assert row["mfu_total"] is not None
+    profile.close()

@@ -1155,6 +1155,7 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
         model_is_mrope=False, pp_size=1, data_parallel_size=1
     )
     executor.attn_backend = SimpleNamespace(prepare_prefill_metadata=Mock())
+    executor.utilization_profile = None
     executor._active_positions_override = None
     executor._active_multimodal_context = None
     executor.prefill_graph = SimpleNamespace(
@@ -1420,6 +1421,7 @@ def test_execute_idle_forward_passes_empty_engram_views(buffers, staged, monkeyp
     executor.model_runner = SimpleNamespace(forward=forward)
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = None
+    executor.utilization_profile = None
     if staged:
         monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
         with torch.inference_mode():

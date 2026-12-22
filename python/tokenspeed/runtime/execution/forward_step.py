@@ -469,8 +469,6 @@ class ForwardStepRunner:
         )
     """
 
-    utilization_profile = None
-
     def __init__(
         self,
         forward_func: Callable,

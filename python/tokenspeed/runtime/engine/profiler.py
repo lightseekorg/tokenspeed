@@ -638,19 +638,17 @@ class Profiler:
         stage_suffix = f"-{stage.name}" if stage else ""
         logger.info(f"Stop profiling{stage_suffix!s}...")
 
-        utilization_backend = (
-            self._device.utilization_backend()
-            if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and self._device is not None
-            else None
-        )
+        utilization_backend = self._configured_utilization_backend()
         utilization_stopped = False
         torch_util_error: Exception | None = None
         peer_torch_util_error = False
+        util_error: Exception | None = None
+        peer_util_error = False
 
         if self.torch_profiler is not None:
             try:
                 self.torch_profiler.stop()
-                if utilization_backend == "torch":
+                if utilization_backend == "torch" and self._device is not None:
                     utilization_stopped = True
                     try:
                         self._device.stop_utilization_window()
@@ -668,7 +666,11 @@ class Profiler:
                     _export_with_host_spans(
                         self.torch_profiler, trace_path, spans, threads, os.getpid()
                     )
-                if utilization_backend == "torch" and torch_util_error is None:
+                if (
+                    utilization_backend == "torch"
+                    and self._device is not None
+                    and torch_util_error is None
+                ):
                     try:
                         summary_path = self._device.annotate_utilization_torch_trace(
                             trace_path
@@ -696,12 +698,15 @@ class Profiler:
             torch.cuda.memory._dump_snapshot(memory_profile_path)
             torch.cuda.memory._record_memory_history(enabled=None)
 
-        if (
-            not utilization_stopped
-            and os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
-            and self._device is not None
-        ):
-            self._device.stop_utilization_window()
+        if not utilization_stopped and os.environ.get("TOKENSPEED_TIMELINE_CONFIG"):
+            try:
+                if self._device is not None:
+                    self._device.stop_utilization_window()
+            except Exception as exc:
+                logger.exception("Failed to stop utilization window")
+                util_error = exc
+            finally:
+                peer_util_error = self._profile_sync(local_error=util_error is not None)
 
         if "CUDA_PROFILER" in self.profiler_activities:
             torch.cuda.cudart().cudaProfilerStop()
@@ -757,6 +762,16 @@ class Profiler:
             return ProfileReqOutput(
                 success=False,
                 message="Failed to finalize Torch utilization profiling on a peer rank.",
+            )
+        if util_error is not None:
+            return ProfileReqOutput(
+                success=False,
+                message=f"Failed to finalize utilization profiling: {util_error}",
+            )
+        if peer_util_error:
+            return ProfileReqOutput(
+                success=False,
+                message="Failed to finalize utilization profiling on a peer rank.",
             )
         if proton_error is not None:
             return ProfileReqOutput(

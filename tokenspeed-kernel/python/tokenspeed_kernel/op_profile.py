@@ -969,6 +969,42 @@ def prepare_half_tensor_metadata(
         metadata["compute_type_source"] = "flash_cuda_tensor_contract.v1"
 
 
+_BITMAP_UNIQUE_MAX_DOMAIN = 1_048_576
+
+
+def count_unique_valid_gpu(
+    indices: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    max_domain: int,
+) -> torch.Tensor:
+    """Count unique valid non-negative integer indices on GPU without host sync.
+
+    CUDA Graph capture-safe: uses a bounded bitmap scatter when
+    ``0 < max_domain <= 1_048_576`` and falls back to static-shape ``torch.sort``
+    transition counting for larger domains (e.g. >1M KV-pool rows).
+    """
+    flat = indices.reshape(-1)
+    if flat.numel() == 0:
+        return torch.zeros((), dtype=torch.int64, device=flat.device)
+    mask = valid_mask.reshape(-1)
+    if 0 < max_domain <= _BITMAP_UNIQUE_MAX_DOMAIN:
+        seen = torch.zeros(max_domain + 1, dtype=torch.uint8, device=flat.device)
+        safe = torch.where(mask, flat, max_domain).to(torch.int64)
+        seen.scatter_(0, safe, 1)
+        return seen[:max_domain].sum(dtype=torch.int64)
+    sort_dtype = torch.int32 if 0 < max_domain <= 0x7FFF_FFFF else torch.int64
+    masked = torch.where(mask, flat.to(sort_dtype), -1)
+    ordered = torch.sort(masked).values
+    is_valid = ordered >= 0
+    if ordered.numel() == 1:
+        return is_valid.sum(dtype=torch.int64)
+    is_new = torch.empty_like(is_valid)
+    is_new[0] = is_valid[0]
+    is_new[1:] = is_valid[1:] & (ordered[1:] != ordered[:-1])
+    return is_new.sum(dtype=torch.int64)
+
+
 def _prepare_vocab_shard_embedding_metadata(arguments: dict[str, Any]) -> None:
     """Record exact unique local row count for large embedding lookups without host sync."""
     weight = arguments.get("weight")
@@ -994,15 +1030,13 @@ def _prepare_vocab_shard_embedding_metadata(arguments: dict[str, Any]) -> None:
     rows = weight.shape[0]
 
     def _count_unique_local_rows() -> torch.Tensor:
-        ids = indices.to(torch.int64)
-        is_org = (ids >= org_start) & (ids < org_end)
-        is_added = (ids >= added_start) & (ids < added_end)
-        local = torch.where(is_org, ids - org_start, ids - offset)
-        valid = (is_org | is_added) & (local >= 0) & (local < rows)
-        safe = torch.where(valid, local, rows)
-        seen = torch.zeros(rows + 1, dtype=torch.uint8, device=ids.device)
-        seen.scatter_(0, safe, 1)
-        return seen[:rows].sum(dtype=torch.int64).view(1)
+        with observer_scope():
+            ids = indices.to(torch.int64)
+            is_org = (ids >= org_start) & (ids < org_end)
+            is_added = (ids >= added_start) & (ids < added_end)
+            local = torch.where(is_org, ids - org_start, ids - offset)
+            valid = (is_org | is_added) & (local >= 0) & (local < rows)
+            return count_unique_valid_gpu(local, valid, max_domain=rows).view(1)
 
     record_integer_selection("unique_local_rows", _count_unique_local_rows)
 
@@ -1050,14 +1084,9 @@ def _prepare_dsa_prefill_metadata(arguments: dict[str, Any]) -> None:
                     valid = valid & (cols.unsqueeze(0) < topk_lens.unsqueeze(1)).view(
                         -1
                     )
-                sentinel = slots.new_full((), -1)
-                norm = torch.where(valid, slots, sentinel)
-                sorted_slots = torch.sort(norm).values
-                first_valid = (sorted_slots[0] >= 0).to(torch.int64)
-                transitions = (
-                    (sorted_slots[1:] != sorted_slots[:-1]) & (sorted_slots[1:] >= 0)
-                ).sum(dtype=torch.int64)
-                unique_rows = first_valid + transitions
+                unique_rows = count_unique_valid_gpu(
+                    slots, valid, max_domain=num_kv_rows
+                )
             return torch.stack((valid_kv, unique_rows))
 
     record_integer_selection("dsa_kv_summary", _summarize_dsa_kv)

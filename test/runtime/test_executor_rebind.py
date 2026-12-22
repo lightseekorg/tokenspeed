@@ -90,6 +90,7 @@ def _executor(monkeypatch, log, *, with_draft: bool):
         state_checkpoint_in_forward=False,
     )
     executor.model_runner = SimpleNamespace(model="target model")
+    executor.utilization_profile = None
     executor.attn_backend = _Holder("target", log)
     executor.token_to_kv_pool = _pool("probe")
     executor._cache_runtime_contract = "probe contract"

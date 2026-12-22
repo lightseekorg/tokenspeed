@@ -2046,6 +2046,7 @@ class _SleepExecutor:
         self.draft_model_runner = None
         self.attn_backend = None
         self.draft_attn_backend = None
+        self.utilization_profile = None
 
     def complete_pending_drafting(self) -> None:
         # No drafter.

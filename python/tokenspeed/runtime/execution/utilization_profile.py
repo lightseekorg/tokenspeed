@@ -412,6 +412,10 @@ class RuntimeUtilizationProfile:
                     trace_path=trace_path, summary_path=summary_path
                 )
             self._cupti_trace_path = trace_path
+        collector = self._collector()
+        step_records = json.loads(
+            json.dumps(collector.drain_records(), allow_nan=False)
+        )
         report = {
             "schema": "tokenspeed.profile_window/v1",
             "run_id": self.config.run_id,
@@ -419,7 +423,8 @@ class RuntimeUtilizationProfile:
             "start_step": self.config.start_step,
             "num_steps": self.config.num_steps,
             "observed_serving_steps": self._window.observed,
-            **self._collector().flush_ready(),
+            **collector.flush_ready(),
+            "records": step_records,
         }
         if self._cupti_trace_path is not None:
             report["cupti_trace_path"] = str(self._cupti_trace_path)
@@ -430,6 +435,15 @@ class RuntimeUtilizationProfile:
     def begin_step(self, *, step, request_ids, pool_indices):
         if not self._window.select():
             return None
+        on_ready = (
+            (
+                lambda ready_step: self._cupti.finalize_replay_metadata(
+                    ready_step.step_id
+                )
+            )
+            if self._cupti is not None
+            else None
+        )
         return ProfileStep(
             owner=self._collector(),
             run_id=self.config.run_id,
@@ -437,6 +451,7 @@ class RuntimeUtilizationProfile:
             serving_step=step,
             request_ids=tuple(request_ids),
             pool_indices=tuple(pool_indices),
+            on_ready=on_ready,
         )
 
     @contextmanager

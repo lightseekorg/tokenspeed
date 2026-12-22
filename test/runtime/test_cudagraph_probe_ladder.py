@@ -93,6 +93,7 @@ def _decode_runner(capture_bs, variants=None):
     runner.max_tokens_per_req = 1
     runner.drafter = None
     runner.draft_overlap = None
+    runner.utilization_profile = None
     runner.attn_backend = object.__new__(AttentionBackend)
     runner._reported_query_graphs = set()
     runner.graphs = {}

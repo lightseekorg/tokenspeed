@@ -1470,6 +1470,7 @@ def kimi_host_cache():
     model_executor._cache_runtime_contract = pool.arena.runtime_contract
     model_executor._cache_kvp_rank = 0
     model_executor.drafter = None
+    model_executor.utilization_profile = None
     handle = DeviceHandle(
         model_executor,
         host_cache_executor=executor,

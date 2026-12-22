@@ -94,6 +94,7 @@ struct CuptiApi {
     CUptiResult (*actDisable)(CUpti_ActivityKind) = nullptr;
     CUptiResult (*actFlushAll)(uint32_t) = nullptr;
     CUptiResult (*actGetNextRecord)(uint8_t*, size_t, CUpti_Activity**) = nullptr;
+    CUptiResult (*actGetNumDroppedRecords)(CUcontext, uint32_t, size_t*) = nullptr;
     CUptiResult (*actPushExtCorr)(CUpti_ExternalCorrelationKind, uint64_t) = nullptr;
     CUptiResult (*actPopExtCorr)(CUpti_ExternalCorrelationKind, uint64_t*) = nullptr;
     CUptiResult (*getResultString)(CUptiResult, const char**) = nullptr;
@@ -161,6 +162,7 @@ std::vector<MemcpyRec> g_memcpys;
 std::vector<MemsetRec> g_memsets;
 std::unordered_map<uint32_t, uint64_t> g_ext_corr;
 uint64_t g_dropped_records = 0;
+uint64_t g_parse_errors = 0;
 
 template <typename Fn>
 bool load_sym(void* handle, const char* name, Fn& out, std::string& err) {
@@ -212,6 +214,7 @@ bool ensure_api_loaded(const char* cupti_path, const char* cudart_path, std::str
     if (!load_sym(ch, "cuptiActivityDisable", g_api.actDisable, err)) return false;
     if (!load_sym(ch, "cuptiActivityFlushAll", g_api.actFlushAll, err)) return false;
     if (!load_sym(ch, "cuptiActivityGetNextRecord", g_api.actGetNextRecord, err)) return false;
+    if (!load_sym(ch, "cuptiActivityGetNumDroppedRecords", g_api.actGetNumDroppedRecords, err)) return false;
     if (!load_sym(ch, "cuptiActivityPushExternalCorrelationId", g_api.actPushExtCorr, err)) return false;
     if (!load_sym(ch, "cuptiActivityPopExternalCorrelationId", g_api.actPopExtCorr, err)) return false;
     if (!load_sym(ch, "cuptiGetResultString", g_api.getResultString, err)) return false;
@@ -272,19 +275,31 @@ void CUPTIAPI buffer_requested(uint8_t** buffer, size_t* size, size_t* maxNumRec
 }
 
 void CUPTIAPI buffer_completed(
-    CUcontext /*ctx*/,
-    uint32_t /*streamId*/,
+    CUcontext ctx,
+    uint32_t streamId,
     uint8_t* buffer,
     size_t /*size*/,
     size_t validSize) {
+    uint64_t local_parse_errors = 0;
+    size_t dropped = 0;
+    if (g_api.actGetNumDroppedRecords) {
+        if (g_api.actGetNumDroppedRecords(ctx, streamId, &dropped) != CUPTI_SUCCESS) {
+            ++local_parse_errors;
+        }
+    }
     if (!buffer) {
+        if (dropped > 0 || local_parse_errors > 0) {
+            std::lock_guard<std::mutex> lk(g_act_mu);
+            g_dropped_records += static_cast<uint64_t>(dropped);
+            g_parse_errors += local_parse_errors;
+        }
         return;
     }
+    std::vector<KernelRec> local_kernels;
+    std::vector<MemcpyRec> local_memcpys;
+    std::vector<MemsetRec> local_memsets;
+    std::vector<std::pair<uint32_t, uint64_t>> local_ext;
     if (validSize > 0) {
-        std::vector<KernelRec> local_kernels;
-        std::vector<MemcpyRec> local_memcpys;
-        std::vector<MemsetRec> local_memsets;
-        std::vector<std::pair<uint32_t, uint64_t>> local_ext;
         CUpti_Activity* record = nullptr;
         while (true) {
             CUptiResult st = g_api.actGetNextRecord(buffer, validSize, &record);
@@ -292,6 +307,7 @@ void CUPTIAPI buffer_completed(
                 break;
             }
             if (st != CUPTI_SUCCESS || !record) {
+                ++local_parse_errors;
                 break;
             }
             switch (record->kind) {
@@ -363,6 +379,9 @@ void CUPTIAPI buffer_completed(
                     break;
             }
         }
+    }
+    if (!local_kernels.empty() || !local_memcpys.empty() || !local_memsets.empty() ||
+        !local_ext.empty() || dropped > 0 || local_parse_errors > 0) {
         std::lock_guard<std::mutex> lk(g_act_mu);
         g_kernels.insert(g_kernels.end(),
                          std::make_move_iterator(local_kernels.begin()),
@@ -372,6 +391,8 @@ void CUPTIAPI buffer_completed(
         for (const auto& kv : local_ext) {
             g_ext_corr[kv.first] = kv.second;
         }
+        g_dropped_records += static_cast<uint64_t>(dropped);
+        g_parse_errors += local_parse_errors;
     }
     free(buffer);
 }
@@ -436,6 +457,7 @@ static PyObject* py_start_activity(PyObject* /*self*/, PyObject* /*args*/) {
         g_memsets.clear();
         g_ext_corr.clear();
         g_dropped_records = 0;
+        g_parse_errors = 0;
     }
     const CUpti_ActivityKind kinds[] = {
         CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
@@ -445,12 +467,29 @@ static PyObject* py_start_activity(PyObject* /*self*/, PyObject* /*args*/) {
         CUPTI_ACTIVITY_KIND_DRIVER,
         CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION,
     };
+    size_t enabled_count = 0;
     for (CUpti_ActivityKind kind : kinds) {
         CUptiResult st = g_api.actEnable(kind);
         if (st != CUPTI_SUCCESS) {
+            Py_BEGIN_ALLOW_THREADS
+            for (size_t i = enabled_count; i > 0; --i) {
+                g_api.actDisable(kinds[i - 1]);
+            }
+            g_api.actFlushAll(1);
+            Py_END_ALLOW_THREADS
+            {
+                std::lock_guard<std::mutex> alk(g_act_mu);
+                g_kernels.clear();
+                g_memcpys.clear();
+                g_memsets.clear();
+                g_ext_corr.clear();
+                g_dropped_records = 0;
+                g_parse_errors = 0;
+            }
             PyErr_SetString(PyExc_RuntimeError, ("cuptiActivityEnable failed: " + cupti_err_str(st)).c_str());
             return nullptr;
         }
+        ++enabled_count;
     }
     g_activity_active = true;
     Py_RETURN_NONE;
@@ -511,12 +550,18 @@ static PyObject* py_stop_and_flush(PyObject* /*self*/, PyObject* /*args*/) {
     std::vector<MemsetRec> memsets;
     std::unordered_map<uint32_t, uint64_t> ext_corr;
     std::unordered_map<uint64_t, uint64_t> clone_map;
+    uint64_t dropped_records = 0;
+    uint64_t parse_errors = 0;
     {
         std::lock_guard<std::mutex> alk(g_act_mu);
         kernels.swap(g_kernels);
         memcpys.swap(g_memcpys);
         memsets.swap(g_memsets);
         ext_corr.swap(g_ext_corr);
+        dropped_records = g_dropped_records;
+        parse_errors = g_parse_errors;
+        g_dropped_records = 0;
+        g_parse_errors = 0;
     }
     {
         std::lock_guard<std::mutex> clk(g_clone_mu);
@@ -524,6 +569,26 @@ static PyObject* py_stop_and_flush(PyObject* /*self*/, PyObject* /*args*/) {
     }
 
     PyObject* py_kernels = PyList_New(kernels.size());
+    PyObject* py_memcpys = PyList_New(memcpys.size());
+    PyObject* py_memsets = PyList_New(memsets.size());
+    PyObject* py_ext = PyDict_New();
+    PyObject* py_clones = PyDict_New();
+    PyObject* py_dropped = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(dropped_records));
+    PyObject* py_parse_err = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(parse_errors));
+    PyObject* out = PyDict_New();
+    if (!py_kernels || !py_memcpys || !py_memsets || !py_ext || !py_clones || !py_dropped || !py_parse_err || !out) {
+        Py_XDECREF(py_kernels);
+        Py_XDECREF(py_memcpys);
+        Py_XDECREF(py_memsets);
+        Py_XDECREF(py_ext);
+        Py_XDECREF(py_clones);
+        Py_XDECREF(py_dropped);
+        Py_XDECREF(py_parse_err);
+        Py_XDECREF(out);
+        return nullptr;
+    }
+
+    bool ok = true;
     for (size_t i = 0; i < kernels.size(); ++i) {
         const auto& k = kernels[i];
         PyObject* tup = Py_BuildValue(
@@ -541,11 +606,14 @@ static PyObject* py_stop_and_flush(PyObject* /*self*/, PyObject* /*args*/) {
             k.regs,
             k.static_smem,
             k.dyn_smem);
+        if (!tup) {
+            ok = false;
+            break;
+        }
         PyList_SET_ITEM(py_kernels, i, tup);
     }
 
-    PyObject* py_memcpys = PyList_New(memcpys.size());
-    for (size_t i = 0; i < memcpys.size(); ++i) {
+    for (size_t i = 0; ok && i < memcpys.size(); ++i) {
         const auto& m = memcpys[i];
         PyObject* tup = Py_BuildValue(
             "(BKIIKKIIK)",
@@ -558,11 +626,14 @@ static PyObject* py_stop_and_flush(PyObject* /*self*/, PyObject* /*args*/) {
             m.corr_id,
             m.graph_id,
             static_cast<unsigned long long>(m.graph_node_id));
+        if (!tup) {
+            ok = false;
+            break;
+        }
         PyList_SET_ITEM(py_memcpys, i, tup);
     }
 
-    PyObject* py_memsets = PyList_New(memsets.size());
-    for (size_t i = 0; i < memsets.size(); ++i) {
+    for (size_t i = 0; ok && i < memsets.size(); ++i) {
         const auto& ms = memsets[i];
         PyObject* tup = Py_BuildValue(
             "(KIIKKIIK)",
@@ -574,38 +645,61 @@ static PyObject* py_stop_and_flush(PyObject* /*self*/, PyObject* /*args*/) {
             ms.corr_id,
             ms.graph_id,
             static_cast<unsigned long long>(ms.graph_node_id));
+        if (!tup) {
+            ok = false;
+            break;
+        }
         PyList_SET_ITEM(py_memsets, i, tup);
     }
 
-    PyObject* py_ext = PyDict_New();
     for (const auto& kv : ext_corr) {
+        if (!ok) break;
         PyObject* k = PyLong_FromUnsignedLong(kv.first);
         PyObject* v = PyLong_FromUnsignedLongLong(kv.second);
-        PyDict_SetItem(py_ext, k, v);
+        if (!k || !v || PyDict_SetItem(py_ext, k, v) != 0) {
+            Py_XDECREF(k);
+            Py_XDECREF(v);
+            ok = false;
+            break;
+        }
         Py_DECREF(k);
         Py_DECREF(v);
     }
 
-    PyObject* py_clones = PyDict_New();
     for (const auto& kv : clone_map) {
+        if (!ok) break;
         PyObject* k = PyLong_FromUnsignedLongLong(kv.first);
         PyObject* v = PyLong_FromUnsignedLongLong(kv.second);
-        PyDict_SetItem(py_clones, k, v);
+        if (!k || !v || PyDict_SetItem(py_clones, k, v) != 0) {
+            Py_XDECREF(k);
+            Py_XDECREF(v);
+            ok = false;
+            break;
+        }
         Py_DECREF(k);
         Py_DECREF(v);
     }
 
-    PyObject* out = PyDict_New();
-    PyDict_SetItemString(out, "kernels", py_kernels);
-    PyDict_SetItemString(out, "memcpys", py_memcpys);
-    PyDict_SetItemString(out, "memsets", py_memsets);
-    PyDict_SetItemString(out, "external_corrs", py_ext);
-    PyDict_SetItemString(out, "clone_map", py_clones);
+    if (ok) {
+        ok = PyDict_SetItemString(out, "kernels", py_kernels) == 0 &&
+             PyDict_SetItemString(out, "memcpys", py_memcpys) == 0 &&
+             PyDict_SetItemString(out, "memsets", py_memsets) == 0 &&
+             PyDict_SetItemString(out, "external_corrs", py_ext) == 0 &&
+             PyDict_SetItemString(out, "clone_map", py_clones) == 0 &&
+             PyDict_SetItemString(out, "dropped_records", py_dropped) == 0 &&
+             PyDict_SetItemString(out, "parse_errors", py_parse_err) == 0;
+    }
     Py_DECREF(py_kernels);
     Py_DECREF(py_memcpys);
     Py_DECREF(py_memsets);
     Py_DECREF(py_ext);
     Py_DECREF(py_clones);
+    Py_DECREF(py_dropped);
+    Py_DECREF(py_parse_err);
+    if (!ok) {
+        Py_DECREF(out);
+        return nullptr;
+    }
     return out;
 }
 
@@ -640,6 +734,9 @@ static PyObject* py_capture_snapshot(PyObject* /*self*/, PyObject* args) {
         return nullptr;
     }
     PyObject* py_nodes = PyList_New(count);
+    if (!py_nodes) {
+        return nullptr;
+    }
     if (count > 0) {
         std::vector<cudaGraphNode_t> handles(count);
         ce = g_api.graphGetNodes(graph, handles.data(), &count);
@@ -660,7 +757,12 @@ static PyObject* py_capture_snapshot(PyObject* /*self*/, PyObject* args) {
             int type_code = (g_api.graphNodeGetType(handles[i], &ntype) == cudaSuccess)
                 ? static_cast<int>(ntype)
                 : -1;
-            PyList_SET_ITEM(py_nodes, i, Py_BuildValue("(Ki)", static_cast<unsigned long long>(nid), type_code));
+            PyObject* item = Py_BuildValue("(Ki)", static_cast<unsigned long long>(nid), type_code);
+            if (!item) {
+                Py_DECREF(py_nodes);
+                return nullptr;
+            }
+            PyList_SET_ITEM(py_nodes, i, item);
         }
     }
     PyObject* res = Py_BuildValue("(IO)", graph_id, py_nodes);
@@ -833,29 +935,35 @@ def load_cupti_extension():
     ).hexdigest()[:16]
     so_path = cache_root / f"_tokenspeed_cupti_ext_{key}.so"
     if not so_path.is_file():
-        src_path = cache_root / f"_tokenspeed_cupti_ext_{key}.cpp"
-        tmp_so = cache_root / f"_tokenspeed_cupti_ext_{key}.{os.getpid()}.tmp.so"
-        src_path.write_text(_CPP_SOURCE)
-        cmd = [
-            "g++",
-            "-O2",
-            "-shared",
-            "-fPIC",
-            "-std=c++17",
-            f"-I{py_inc}",
-            f"-I{cupti_inc}",
-            f"-I{cuda_inc}",
-            str(src_path),
-            "-o",
-            str(tmp_so),
-            "-ldl",
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Failed to compile TokenSpeed CUPTI extension:\n{proc.stderr}"
-            )
-        os.replace(tmp_so, so_path)
+        pid = os.getpid()
+        tid = threading.get_ident()
+        src_path = cache_root / f"_tokenspeed_cupti_ext_{key}.{pid}.{tid}.tmp.cpp"
+        tmp_so = cache_root / f"_tokenspeed_cupti_ext_{key}.{pid}.{tid}.tmp.so"
+        try:
+            src_path.write_text(_CPP_SOURCE)
+            cmd = [
+                "g++",
+                "-O2",
+                "-shared",
+                "-fPIC",
+                "-std=c++17",
+                f"-I{py_inc}",
+                f"-I{cupti_inc}",
+                f"-I{cuda_inc}",
+                str(src_path),
+                "-o",
+                str(tmp_so),
+                "-ldl",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to compile TokenSpeed CUPTI extension:\n{proc.stderr}"
+                )
+            os.replace(tmp_so, so_path)
+        finally:
+            src_path.unlink(missing_ok=True)
+            tmp_so.unlink(missing_ok=True)
     spec = importlib.util.spec_from_file_location("_tokenspeed_cupti_ext", str(so_path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Failed to load compiled CUPTI extension from {so_path}")
@@ -1270,11 +1378,13 @@ class CuptiTimelineSession:
     def _reserve_pinned_bytes(self, nbytes: int, *, replay_slot: bool = False) -> bool:
         if replay_slot and self._outstanding_replay_slots + 1 > self.metadata_slots:
             return False
-        if (
-            self.max_metadata_bytes > 0
-            and self._outstanding_pinned_bytes + nbytes > self.max_metadata_bytes
-        ):
-            return False
+        if self.max_metadata_bytes > 0:
+            total_budget = self.max_metadata_bytes * self.metadata_slots
+            if (
+                nbytes > self.max_metadata_bytes
+                or self._outstanding_pinned_bytes + nbytes > total_budget
+            ):
+                return False
         self._outstanding_pinned_bytes += nbytes
         if replay_slot:
             self._outstanding_replay_slots += 1
@@ -1284,6 +1394,39 @@ class CuptiTimelineSession:
         self._outstanding_pinned_bytes = max(0, self._outstanding_pinned_bytes - nbytes)
         if replay_slot:
             self._outstanding_replay_slots = max(0, self._outstanding_replay_slots - 1)
+
+    def _decode_and_release_replay(
+        self, replay: dict[str, Any], *, sync_event: bool
+    ) -> bool:
+        host_buf = replay.get("host_buf")
+        if host_buf is None:
+            return True
+        copy_event = replay.get("copy_event")
+        if copy_event is not None:
+            if sync_event:
+                copy_event.synchronize()
+            elif not copy_event.query():
+                return False
+        cap = replay.get("capture_report") or {}
+        replay["decoded_snaps"] = _decode_snapshot_values(
+            host_buf, cap.get("integer_snapshots", [])
+        )
+        replay["host_buf"] = None
+        replay["copy_event"] = None
+        self._release_pinned_bytes(replay.get("pinned_bytes", 0), replay_slot=True)
+        return True
+
+    def _drain_completed_replays(self) -> None:
+        for replay in self._replays:
+            if replay.get("host_buf") is not None:
+                self._decode_and_release_replay(replay, sync_event=False)
+
+    def finalize_replay_metadata(self, step_id: str) -> None:
+        """Decode and recycle pinned metadata for a completed replay step."""
+        for replay in reversed(self._replays):
+            if replay.get("step_id") == step_id and replay.get("host_buf") is not None:
+                self._decode_and_release_replay(replay, sync_event=True)
+                break
 
     @contextmanager
     def observer_scope(self) -> Iterator[None]:
@@ -1377,9 +1520,11 @@ class CuptiTimelineSession:
             self._ext.pop_external_id()
         cpu_end_ns = self._ext.get_timestamp()
         host_buf = None
+        copy_event = None
         pinned_bytes = 0
         metadata_overflow = False
         if capture.used > 0:
+            self._drain_completed_replays()
             if self._reserve_pinned_bytes(capture.used, replay_slot=True):
                 pinned_bytes = capture.used
                 with self.observer_scope():
@@ -1387,6 +1532,11 @@ class CuptiTimelineSession:
                         capture.used, dtype=torch.uint8, pin_memory=True
                     )
                     host_buf.copy_(capture.storage[: capture.used], non_blocking=True)
+                    if capture.storage.is_cuda:
+                        stream = torch.cuda.current_stream(capture.storage.device)
+                        capture.storage.record_stream(stream)
+                        copy_event = torch.cuda.Event()
+                        copy_event.record(stream)
             else:
                 metadata_overflow = True
         self._replays.append(
@@ -1397,6 +1547,8 @@ class CuptiTimelineSession:
                 "capture_report": capture.report,
                 "geometry": dict(geometry or {}),
                 "host_buf": host_buf,
+                "copy_event": copy_event,
+                "decoded_snaps": None,
                 "pinned_bytes": pinned_bytes,
                 "metadata_overflow": metadata_overflow,
                 "cpu_start_ns": cpu_start_ns,
@@ -1443,6 +1595,28 @@ class CuptiTimelineSession:
         summary_path: str | Path | None = None,
     ) -> dict[str, Any]:
         """Flush CUPTI activity, compute MFU/MBU for all replays/eager scopes, and export Perfetto JSON."""
+        try:
+            return self._stop_and_export_impl(
+                trace_path=trace_path, summary_path=summary_path
+            )
+        finally:
+            for _, observer in self._pending_eager:
+                observer.discard()
+            self._pending_eager.clear()
+            self._replays.clear()
+            self._eager_scopes.clear()
+            self._eager_scope_stack.clear()
+            self._observer_ext_ids.clear()
+            self._eager_sessions.clear()
+            self._outstanding_pinned_bytes = 0
+            self._outstanding_replay_slots = 0
+
+    def _stop_and_export_impl(
+        self,
+        *,
+        trace_path: str | Path,
+        summary_path: str | Path | None = None,
+    ) -> dict[str, Any]:
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         for session, observer in self._pending_eager:
@@ -1459,11 +1633,15 @@ class CuptiTimelineSession:
                 "memsets": [],
                 "external_corrs": {},
                 "clone_map": {},
+                "dropped_records": 0,
+                "parse_errors": 0,
             }
         )
         self._active = False
         ext_corr: dict[int, int] = raw["external_corrs"]
         clone_map: dict[int, int] = raw["clone_map"]
+        dropped_records = int(raw.get("dropped_records", 0))
+        parse_errors = int(raw.get("parse_errors", 0))
 
         # Normalize GPU events into one list keyed by external_id.
         by_ext: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -1657,26 +1835,28 @@ class CuptiTimelineSession:
             )
 
             # Build per-replay concrete report with this step's live integer snapshots.
-            host_buf = replay.get("host_buf")
-            snap_vals = (
-                _decode_snapshot_values(host_buf, cap.get("integer_snapshots", []))
-                if host_buf is not None
-                else {}
-            )
-            if host_buf is not None:
-                replay["host_buf"] = None
-                self._release_pinned_bytes(
-                    replay.get("pinned_bytes", 0), replay_slot=True
-                )
+            if (
+                replay.get("decoded_snaps") is None
+                and replay.get("host_buf") is not None
+            ):
+                self._decode_and_release_replay(replay, sync_event=True)
+            snap_vals = replay.get("decoded_snaps") or {}
             replay_geom = replay.get("geometry") or {}
-            cap_geom = cap.get("graph_capture") or {}
-            cap_batch = cap_geom.get("batch_size")
+            padded_batch = replay_geom.get("padded_batch_size")
+            if type(padded_batch) is not int:
+                padded_batch = (cap.get("graph_capture") or {}).get("batch_size")
+            if type(padded_batch) is not int:
+                padded_batch = (cap.get("static_metadata") or {}).get("logical_batch")
             live_batch = replay_geom.get("batch_size")
             padded_replay = (
-                type(cap_batch) is int
-                and type(live_batch) is int
-                and live_batch != cap_batch
-            ) or bool(replay_geom.get("query_sharded"))
+                (
+                    type(padded_batch) is int
+                    and type(live_batch) is int
+                    and live_batch != padded_batch
+                )
+                or bool(replay_geom.get("query_shard"))
+                or bool(replay_geom.get("query_sharded"))
+            )
             step_ops = []
             for op in cap["ops"]:
                 op_copy = dict(op)
@@ -1902,6 +2082,11 @@ class CuptiTimelineSession:
                 }
                 timings = []
                 scope_spans = {}
+                cupti_loss_reason = (
+                    f"CUPTI activity incomplete (dropped_records={dropped_records}, parse_errors={parse_errors})"
+                    if (dropped_records > 0 or parse_errors > 0)
+                    else None
+                )
                 for rec in erep["ops"] + erep["layers"]:
                     lbl = rec["trace_label"]
                     eid = label_to_ext.get(lbl)
@@ -1910,7 +2095,20 @@ class CuptiTimelineSession:
                         covered_event_ids.update(id(e) for e in evs_for_scope)
                     ivs = [(e["start_ns"], e["end_ns"]) for e in evs_for_scope]
                     merged = _merged_span(ivs)
-                    if merged is not None:
+                    if cupti_loss_reason is not None:
+                        s_ns, e_ns = (
+                            (merged[0], merged[1]) if merged is not None else (0, 0)
+                        )
+                        timings.append(
+                            ScopeTiming(
+                                lbl,
+                                s_ns,
+                                e_ns,
+                                0,
+                                unavailable_reason=cupti_loss_reason,
+                            )
+                        )
+                    elif merged is not None:
                         s_ns, e_ns, active_ns = merged
                         scope_spans[lbl] = (s_ns, e_ns, active_ns)
                         obs_overhead = subtract_observer_overhead_ns(
@@ -2014,6 +2212,9 @@ class CuptiTimelineSession:
         payload = json.dumps(trace_obj, separators=(",", ":"), allow_nan=False).encode(
             "utf-8"
         )
+        metadata_overflow_replays = sum(
+            1 for r in self._replays if r.get("metadata_overflow")
+        )
         summary = {
             "schema": "tokenspeed.cupti_utilization/v1",
             "run_id": self.run_id,
@@ -2021,6 +2222,9 @@ class CuptiTimelineSession:
             "hardware": asdict(self.hardware),
             "trace": str(out_trace),
             "replays": len(self._replays),
+            "metadata_overflow_replays": metadata_overflow_replays,
+            "dropped_records": dropped_records,
+            "parse_errors": parse_errors,
             "gpu_events": len(all_gpu_events),
             "clone_map_size": len(clone_map),
             "observer_overhead_count": observer_overhead_count,

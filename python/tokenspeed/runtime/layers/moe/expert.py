@@ -29,6 +29,7 @@ from typing import Any
 import torch
 from tokenspeed_kernel.op_profile import (
     OpProfile,
+    count_unique_valid_gpu,
     current_op_metadata,
     observer_scope,
     profile_function,
@@ -190,12 +191,9 @@ def _summarize_local_routes_tensor(
         local_idx = topk_ids - first_local
         local_mask = (local_idx >= 0) & (local_idx < num_local)
         local_count = local_mask.sum(dtype=torch.int64)
-        seen = torch.zeros(num_local + 1, dtype=torch.uint8, device=topk_ids.device)
-        safe_idx = (
-            torch.where(local_mask, local_idx, num_local).to(torch.int64).view(-1)
+        unique_local = count_unique_valid_gpu(
+            local_idx, local_mask, max_domain=num_local
         )
-        seen.scatter_(0, safe_idx, 1)
-        unique_local = seen[:num_local].sum(dtype=torch.int64)
         return torch.stack((local_count, unique_local))
 
 
