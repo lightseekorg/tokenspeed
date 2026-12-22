@@ -1753,14 +1753,18 @@ class TestLayerwiseLoadEventReuse:
         )
         load_lanes = []
         for _ in range(len(tracker.event_sets)):
-            ws = MagicMock()
+            with patch.object(lanes_module, "HostTransferWorkspace", MagicMock):
+                lane = lanes_module.HostTransferLane(
+                    executor._memory_saver_adapter, num_slots=1
+                )
+            ws = lane.workspace
             ws.load_block_transfers.return_value = (1, (0, 1))
             ws.prepare_backend.return_value = SimpleNamespace(
                 backend="dma",
                 uses_device_tables=False,
                 layer_ready=False,
             )
-            load_lanes.append(SimpleNamespace(workspace=ws))
+            load_lanes.append(lane)
         executor._load_lanes = tuple(load_lanes)
         executor._prefix = executor_module.RawPrefix(
             executor.layout,
@@ -2033,7 +2037,7 @@ class TestMultiBufferedLaneAndAsyncRetirement:
         assert lane.workspace is workspaces[0]
 
         meta_events = [self._FakeEvent(ready=False) for _ in range(3)]
-        finish_events = [self._FakeEvent(ready=False) for _ in range(5)]
+        finish_events = [self._FakeEvent(ready=False) for _ in range(7)]
         event_stream = iter(
             [
                 meta_events[0],
@@ -2044,6 +2048,8 @@ class TestMultiBufferedLaneAndAsyncRetirement:
                 finish_events[2],
                 finish_events[3],
                 finish_events[4],
+                finish_events[5],
+                finish_events[6],
             ]
         )
         stream = Mock(name="write_stream")
@@ -2089,6 +2095,23 @@ class TestMultiBufferedLaneAndAsyncRetirement:
             lane.start_d2h([(0, 5, 5)], **launch)
             assert lane.workspace is workspaces[1]
             assert [ev.sync_calls for ev in meta_events] == [0, 1, 0]
+
+            # Sixth submission: slot 0 becomes ready out of order while slot 2
+            # (the oldest) stays busy; pick slot 0 without syncing.
+            meta_events[0].ready = True
+            lane.start_d2h([(0, 6, 6)], **launch)
+            assert lane.workspace is workspaces[0]
+            assert [ev.sync_calls for ev in meta_events] == [0, 1, 0]
+
+            # Seventh submission: all 3 slots busy again (stage order: slot 2
+            # oldest, then slot 1, then slot 0); fallback must sync true oldest
+            # slot 2, not _next_slot (slot 1).
+            meta_events[0].ready = False
+            meta_events[1].ready = False
+            meta_events[2].ready = False
+            lane.start_d2h([(0, 7, 7)], **launch)
+            assert lane.workspace is workspaces[2]
+            assert [ev.sync_calls for ev in meta_events] == [0, 1, 1]
 
     def test_pinned_writeback_recycles_events_and_leaves_fence_stream_untouched(self):
         executor_module = _load_executor_module_without_triton(force_isolated=True)
@@ -2260,6 +2283,22 @@ class TestMultiBufferedLaneAndAsyncRetirement:
         assert ev_obs_fail not in queue._free_events
         assert ev_obs_1 in queue._free_events
         assert ev_obs_2 in queue._free_events
+
+        # Exception rollback preserves strict oldest-first FIFO order even when
+        # an earlier entry is not yet ready and a later entry is already ready.
+        ev_a = self._FakeEvent(ready=False)
+        ev_b = self._FakeEvent(ready=True)
+        ev_c = self._FakeEvent(ready=True, error=RuntimeError("transient query fault"))
+        queue.push(ev_a, "A", recycle=True)
+        queue.push(ev_b, "B", recycle=True)
+        queue.push(ev_c, "C", recycle=True)
+        with pytest.raises(RuntimeError, match="transient query fault"):
+            queue.pop_ready()
+        assert [payload for _ev, payload in queue._pending] == ["A", "B", "C"]
+        ev_a.ready = True
+        ev_c.error = None
+        assert queue.pop_ready() == ["A", "B", "C"]
+        assert ev_c not in queue._free_events
 
 
 class TestHostMemoryShareTest:

@@ -423,6 +423,8 @@ class HostTransferLane:
         "_memory_saver_adapter",
         "_metadata_done",
         "_next_slot",
+        "_slot_stage_seq",
+        "_stage_seq",
         "_workspaces",
     )
 
@@ -443,6 +445,8 @@ class HostTransferLane:
                 workspace.bind_staging_buffer(staging_buffer)
         self._workspaces = workspaces
         self._metadata_done: list[Any | None] = [None] * num_slots
+        self._slot_stage_seq: list[int] = [0] * num_slots
+        self._stage_seq = 0
         self._active_slot = 0
         self._next_slot = 0
         self._memory_saver_adapter = memory_saver_adapter
@@ -478,12 +482,16 @@ class HostTransferLane:
             idx = (start + offset) % num_slots
             done = self._metadata_done[idx]
             if done is None or done.query():
+                self._stage_seq += 1
+                self._slot_stage_seq[idx] = self._stage_seq
                 self._active_slot = idx
                 self._next_slot = (idx + 1) % num_slots
                 return idx
-        # Every slot's metadata H2D is still in flight; retire the oldest one.
-        oldest = start
+        # Every slot's metadata H2D is still in flight; retire the least-recently-staged slot.
+        oldest = min(range(num_slots), key=self._slot_stage_seq.__getitem__)
         self._metadata_done[oldest].synchronize()
+        self._stage_seq += 1
+        self._slot_stage_seq[oldest] = self._stage_seq
         self._active_slot = oldest
         self._next_slot = (oldest + 1) % num_slots
         return oldest
@@ -674,28 +682,26 @@ class CompletionQueue:
 
         An optional, CPU-only observer freezes metadata immediately after each
         successful query, before later queries or the caller processes any ACKs.
-        If a fence query or observer raises, the failing entry is marked
-        non-recyclable and kept pending alongside earlier unreturned entries so
-        no ACK is dropped and no live or faulted event is recycled.
+        If a fence query or observer raises, ``_pending`` is left untouched in
+        its original FIFO order and only the failing event's recyclability is
+        cleared so no ACK is dropped or reordered and no faulted event is
+        recycled.
         """
         ready: list[Any] = []
         ready_entries: list[tuple[Any, Any]] = []
         with self._lock:
-            pending = self._pending
             still: list[tuple[Any, Any]] = []
-            for index, (finish_event, payload) in enumerate(pending):
+            for finish_event, payload in self._pending:
                 try:
                     is_ready = bool(finish_event.query())
                 except BaseException:
                     self._recyclable.discard(id(finish_event))
-                    self._pending = ready_entries + still + pending[index:]
                     raise
                 if is_ready:
                     try:
                         observed = payload if on_ready is None else on_ready(payload)
                     except BaseException:
                         self._recyclable.discard(id(finish_event))
-                        self._pending = ready_entries + still + pending[index:]
                         raise
                     ready.append(observed)
                     ready_entries.append((finish_event, payload))

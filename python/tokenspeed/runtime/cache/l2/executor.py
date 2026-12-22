@@ -853,10 +853,10 @@ class HostCacheExecutor:
             self._memory_saver_adapter, **write_lane_kwargs
         )
         self._restore_l2_lane = HostTransferLane(
-            self._memory_saver_adapter, **load_lane_kwargs
+            self._memory_saver_adapter, num_slots=1, **load_lane_kwargs
         )
         self._restore_pool_lane = HostTransferLane(
-            self._memory_saver_adapter, **load_lane_kwargs
+            self._memory_saver_adapter, num_slots=1, **load_lane_kwargs
         )
         # The tracker retires the final layer before reusing an index, so
         # each in-flight load keeps its own pinned and Device block-ID tables.
@@ -1124,6 +1124,7 @@ class HostCacheExecutor:
                 ordered_batch,
                 lane=self._ordered_write_lane,
                 prerequisite_stream=prerequisite_stream,
+                recycle_finish=False,
             )
             if snapshot_ops:
                 # Recorded after the ordered L2 rows on the same stream, so
@@ -1990,7 +1991,6 @@ class HostCacheExecutor:
                 timing.finish.record(self.load_stream)
                 finish = timing.finish
                 unretired_event = finish
-                recycle_completion = False
             if self._use_host_signal_poller():
                 from tokenspeed.runtime.engine.host_signal_emitter import (
                     LANE_L2_LOAD,
