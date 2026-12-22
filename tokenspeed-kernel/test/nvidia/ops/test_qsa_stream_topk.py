@@ -297,6 +297,7 @@ def test_stream_topk_request_tails_and_ragged_graph_replay(
     assert (
         query.device.index,
         request_dtype,
+        keys.dtype,
         enable_pdl,
         config,
     ) in stream_topk._COMPILED
@@ -2066,6 +2067,7 @@ def test_stream_topk_split_request_tails(device: str, remainder: int) -> None:
     assert (
         query.device.index,
         requests.dtype,
+        keys.dtype,
         True,
         config,
     ) in stream_topk._COMPILED

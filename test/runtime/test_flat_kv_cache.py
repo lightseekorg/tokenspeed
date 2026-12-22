@@ -1033,9 +1033,36 @@ def test_flat_kv_groups_gdn_layers_on_one_plane(kv_dtype):
             assert view.stride(0) * view.element_size() == field.page_stride_bytes
 
 
+@pytest.mark.parametrize(
+    ("flat", "monokernel", "numerics"),
+    [(False, False, None), (True, True, None), (True, False, "rl-bitwise")],
+)
+def test_fp8_qsa_index_rejects_incompatible_modes(
+    monkeypatch, flat, monokernel, numerics
+):
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", "1")
+    recipe = _qwen4_exp_recipe(
+        flat=flat,
+        device="cpu",
+        kv_dtype=torch.bfloat16,
+        state_layers=7,
+        draft_num_kv_heads=1,
+    )
+    recipe.server_args.decode_monokernel = monokernel
+    recipe.server_args.numerics = numerics
+    with pytest.raises(ValueError, match="FP8 QSA indexing"):
+        recipe.setup()
+
+
 @requires_cuda
 @pytest.mark.parametrize("graph", [False, True])
-def test_shared_plane_qsa_compression_and_recent_write(graph):
+@pytest.mark.parametrize("fp8", [False, True])
+def test_shared_plane_qsa_compression_and_recent_write(graph, fp8, monkeypatch):
+    if fp8 and (
+        torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 9
+    ):
+        pytest.skip("E4M3 scoring requires SM90+")
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(int(fp8)))
     from tokenspeed_kernel.ops.attention.qsa.triton import (
         qwen4_exp_qsa_compress_and_store,
         qwen4_exp_qsa_recent_write,
@@ -1163,8 +1190,14 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
         compressed_id = qsa_compressed_field(layer)
         block = raw_tables[QWEN4_EXP_QSA_CACHE_GROUP].item()
         offset = arena.plan.field_page_byte_offset(compressed_id, block)
-        actual = arena.buffer[offset : offset + 256].view(torch.bfloat16).view(1, 128)
-        torch.testing.assert_close(actual, expected[1, 0], atol=0, rtol=0)
+        dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+        assert arena.field(compressed_id).dtype == dtype
+        size = 128 if fp8 else 256
+        assert arena.plan.field(compressed_id).payload_bytes == 64 * size
+        actual = arena.buffer[offset : offset + size].view(dtype).view(1, 128)
+        torch.testing.assert_close(
+            actual.float(), expected[1, 0].to(dtype).float(), atol=0, rtol=0
+        )
         recent_block = raw_tables[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].item()
         torch.testing.assert_close(
             arena.field(qsa_raw_key_field(layer))[recent_block], keys, atol=0, rtol=0

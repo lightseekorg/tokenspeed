@@ -131,6 +131,7 @@ class OverlapPrefillTopK(PrefillTopK):
         query_group: int,
         k_stages: int,
         stream_tile: int,
+        fp8: bool,
     ):
         self.enable_pdl = enable_pdl
         self.group_layout = group_layout
@@ -141,6 +142,14 @@ class OverlapPrefillTopK(PrefillTopK):
         assert k_stages >= 2
         self.query_group = query_group
         self.k_stages = k_stages
+        # Adapt the E4M3 tile from SGLang's prefill_stream_topk (c2f1df56e)
+        # to our paged TMA loads. Each swizzle band is 128 bytes per key.
+        self.elem_dtype = cutlass.Float8E4M3FN if fp8 else cutlass.BFloat16
+        self.elem_bytes = 1 if fp8 else 2
+        self.band_cols = 128 // self.elem_bytes
+        self.dim_bands = _HEAD_DIM // self.band_cols
+        self.stage_bytes = _MMA_M * _HEAD_DIM * self.elem_bytes
+        self.vectors_per_head = _HEAD_DIM * self.elem_bytes // 16
         self.query_band_bytes = query_group * _HEADS * 128
         self.selector_end_warp = (
             _TOPK_FIRST_WARP + query_group * _SELECTOR_WARPS_PER_ROW
@@ -153,7 +162,7 @@ class OverlapPrefillTopK(PrefillTopK):
         self.histogram_items_per_thread = 512 // self.selector_threads_per_row
         self.exact_items_per_thread = 256 // self.selector_threads_per_row
         self.mma_n = self.query_group * _HEADS
-        query_vectors = self.query_group * _HEADS * (_HEAD_DIM // 8)
+        query_vectors = self.query_group * _HEADS * self.vectors_per_head
         self.query_copy_iterations = query_vectors // _K_COPY_THREADS
         self.mma_warp = _MMA_WARP
         self.topk_first_warp = _TOPK_FIRST_WARP
@@ -217,7 +226,7 @@ class OverlapPrefillTopK(PrefillTopK):
         page_size: cutlass.Constexpr[int],
         stream: cuda.CUstream,
     ):
-        mma_dtype = cutlass.BFloat16
+        mma_dtype = self.elem_dtype
         acc_dtype = cutlass.Float32
         mma_tile_mnk = (_MMA_M, self.mma_n, _HEAD_DIM)
         tiled_mma = sm100_utils.make_trivial_tiled_mma(
@@ -240,21 +249,21 @@ class OverlapPrefillTopK(PrefillTopK):
             1,
         )
         k_source = cute.make_tensor(
-            keys.iterator,
+            cute.recast_ptr(keys.iterator, dtype=mma_dtype),
             cute.make_layout((keys.shape[0], _HEAD_DIM), stride=(_HEAD_DIM, 1)),
         )
         k_page_layout = cute.tile_to_shape(
             tcgen05.make_smem_layout_atom(
                 tcgen05.SmemLayoutAtomKind.K_SW128, mma_dtype
             ),
-            (64, 64),
+            (64, self.band_cols),
             order=(1, 0),
         )
         k_tma_atom, k_tma_tensor = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(),
             k_source,
             k_page_layout,
-            (64, 64),
+            (64, self.band_cols),
         )
         load_mma = sm100_utils.make_trivial_tiled_mma(
             mma_dtype,
@@ -1571,10 +1580,10 @@ class OverlapPrefillTopK(PrefillTopK):
             _SCORE_STAGES * 4,
         )
         sK = smem.allocate_tensor(
-            cutlass.BFloat16, smem_layout_k.outer, 1024, smem_layout_k.inner
+            self.elem_dtype, smem_layout_k.outer, 1024, smem_layout_k.inner
         )
         sQ = smem.allocate_tensor(
-            cutlass.BFloat16, smem_layout_q.outer, 128, smem_layout_q.inner
+            self.elem_dtype, smem_layout_q.outer, 128, smem_layout_q.inner
         )
         score_buffers = smem.allocate_tensor(
             cutlass.Float32,
@@ -1850,7 +1859,7 @@ class OverlapPrefillTopK(PrefillTopK):
             num_stages=self.k_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-            tx_count=32768,
+            tx_count=self.stage_bytes,
             barrier_storage=k_pipeline_ptr,
             defer_sync=True,
         ).make_participants()
@@ -1916,15 +1925,17 @@ class OverlapPrefillTopK(PrefillTopK):
         ):
             q_base_addr = cute.recast_ptr(
                 sQ.iterator,
-                dtype=cutlass.BFloat16,
+                dtype=self.elem_dtype,
             ).toint()
             for iteration in cutlass.range_constexpr(
                 self.query_copy_iterations,
             ):
                 copy_thread = tidx - _K_COPY_FIRST_WARP * 32
                 vector = copy_thread + iteration * _K_COPY_THREADS
-                q_head = vector // 16
-                col = (vector - q_head * 16) * 8
+                q_head = vector // self.vectors_per_head
+                col = (vector - q_head * self.vectors_per_head) * (
+                    16 // self.elem_bytes
+                )
                 q_row = q_head // _HEADS
                 head = q_head - q_row * _HEADS
                 # Runtime strides scale in int64; the in-row column stays int32.
@@ -1934,13 +1945,15 @@ class OverlapPrefillTopK(PrefillTopK):
                     + cutlass.Int64(head) * q_stride_head
                     + col
                 )
-                head_offset = q_head * 128 + (col % 64) * 2
-                logical_byte = head_offset + (col // 64) * self.query_band_bytes
+                head_offset = q_head * 128 + (col % self.band_cols) * self.elem_bytes
+                logical_byte = (
+                    head_offset + (col // self.band_cols) * self.query_band_bytes
+                )
                 logical_address = q_base_addr + logical_byte
                 swizzle_bits = (logical_address >> 3) & 0x70
                 swizzled_address = logical_address ^ swizzle_bits
                 destination = cute.make_ptr(
-                    cutlass.BFloat16,
+                    self.elem_dtype,
                     swizzled_address,
                     cute.AddressSpace.smem,
                     assumed_align=16,
@@ -2010,7 +2023,7 @@ class OverlapPrefillTopK(PrefillTopK):
         )
         k_base_addr = cute.recast_ptr(
             sK.iterator,
-            dtype=cutlass.BFloat16,
+            dtype=self.elem_dtype,
         ).toint()
 
         if warp_idx == _K_COPY_FIRST_WARP:
@@ -2029,30 +2042,31 @@ class OverlapPrefillTopK(PrefillTopK):
                             cutlass.Int64(request), page_column
                         ]
                 k_handle = k_producer.acquire_and_advance()
-                # Two physical pages, each split into the two 64-feature bands
-                # of the existing MMA swizzle. All four transactions complete
-                # the stage barrier; the next slot can be issued independently.
+                # Each 64-key page needs one E4M3 band or two BF16 bands.
+                # The stage barrier counts the bytes from both physical pages.
                 for row_half in cutlass.range_constexpr(2):
                     logical_start = tile_idx * _MMA_M + row_half * 64
                     physical_page = cute.arch.shuffle_sync(
                         prefetched_page, (tile_idx % 16) * 2 + row_half
                     )
-                    for dim_half in cutlass.range_constexpr(2):
+                    for dim_half in cutlass.range_constexpr(self.dim_bands):
                         address = (
                             k_base_addr
-                            + k_handle.index * 32768
+                            + k_handle.index * self.stage_bytes
                             + row_half * 8192
                             + dim_half * 16384
                         )
                         pointer = cute.make_ptr(
-                            cutlass.BFloat16,
+                            self.elem_dtype,
                             address,
                             cute.AddressSpace.smem,
                             assumed_align=128,
                         )
                         destination = cute.make_tensor(pointer, k_page_layout)
                         source = cute.local_tile(
-                            k_tma_tensor, (64, 64), (physical_page, dim_half)
+                            k_tma_tensor,
+                            (64, self.band_cols),
+                            (physical_page, dim_half),
                         )
                         tS, tG = cpasync.tma_partition(
                             k_tma_atom,

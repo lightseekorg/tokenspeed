@@ -437,7 +437,10 @@ def _supported_stream_topk_tensors(
         return False
     if page_size != 64 or block_topk != 512 or not 0 < page_table.shape[1] <= 2048:
         return False
-    if query.dtype is not torch.bfloat16 or key_cache.dtype is not torch.bfloat16:
+    if query.dtype is not torch.bfloat16 or key_cache.dtype not in (
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+    ):
         return False
     if page_table.dtype is not torch.int32:
         return False
@@ -652,8 +655,9 @@ if _IS_NVIDIA_BLACKWELL:
             {
                 format_signature(
                     query=dense_tensor_format(torch.bfloat16),
-                    key_cache=dense_tensor_format(torch.bfloat16),
-                ),
+                    key_cache=dense_tensor_format(dtype),
+                )
+                for dtype in (torch.bfloat16, torch.float8_e4m3fn)
             }
         ),
         traits={

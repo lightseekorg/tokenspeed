@@ -148,6 +148,29 @@ def _configuration(
         algorithm = "dense"
     else:
         algorithm = "overlap"
+    return _grouped_config(
+        rows, capacity, queries_per_request, sm_count, group_layout, algorithm
+    )
+
+
+def _stream_config(rows, capacity, width, budget, sm_count, key_dtype):
+    if key_dtype is torch.bfloat16:
+        return _configuration(rows, capacity, width, budget, sm_count)
+    # Only the overlap kernel implements E4M3. Small inputs usually use
+    # materialized scores, but explicit stream or a zero budget must work.
+    if rows < 1 or not 0 < capacity <= 131072:
+        return None
+    layout = (
+        "ragged"
+        if width is None
+        else "aligned" if width % _QUERY_GROUP == 0 else "uniform"
+    )
+    return _grouped_config(rows, capacity, width, sm_count, layout, "overlap")
+
+
+def _grouped_config(
+    rows, capacity, queries_per_request, sm_count, group_layout, algorithm
+):
     query_group = _QUERY_GROUP
     if algorithm == "overlap" and queries_per_request is not None:
         # A four-query tile has twice the K lookahead. Wider requests may
@@ -268,6 +291,7 @@ def _compile(
                 config.query_group,
                 k_stages,
                 stream_tile,
+                fp8=keys.dtype is torch.uint8,
             )
         target = selected
     score = cute.compile(
@@ -312,7 +336,7 @@ def _get_compiled(
     enable_pdl,
 ):
     """Cache one static geometry for both startup and serving calls."""
-    key = (query.device.index, request_indices.dtype, enable_pdl, config)
+    key = (query.device.index, request_indices.dtype, keys.dtype, enable_pdl, config)
     compiled = _COMPILED.get(key)
     if compiled is None:
         compiled = _compile(
@@ -351,6 +375,7 @@ def warmup(
     key = (
         query.device.index,
         request_indices.dtype,
+        keys.dtype,
         max_capacity,
         max_partial_bytes,
         enable_pdl,
@@ -376,12 +401,13 @@ def warmup(
             for width in (None, 1, 8, rows):
                 if width is not None and rows % width:
                     continue
-                config = _configuration(
+                config = _stream_config(
                     rows,
                     capacity,
                     width,
                     max_partial_bytes,
                     current_platform().sm_count,
+                    keys.dtype,
                 )
                 if config is not None:
                     configurations.setdefault(config, (rows, capacity, width))
@@ -422,12 +448,18 @@ def warmup(
             max_partial_bytes=max_partial_bytes,
             enable_pdl=enable_pdl,
         )
-        if config != _configuration(
-            rows, capacity, width, max_partial_bytes, current_platform().sm_count
+        if config != _stream_config(
+            rows,
+            capacity,
+            width,
+            max_partial_bytes,
+            current_platform().sm_count,
+            keys.dtype,
         ):
+            q, k = _operands(sample[:rows], keys)
             compiled = _get_compiled(
-                sample[:rows],
-                keys,
+                q,
+                k,
                 table[:, : capacity // 64],
                 requests[:rows],
                 complete[:rows],
@@ -438,18 +470,26 @@ def warmup(
                 enable_pdl,
             )
             compiled[0](
-                sample[:rows],
-                keys,
+                q,
+                k,
                 table[:, : capacity // 64],
                 requests[:rows],
                 complete[:rows],
                 selected,
-                sample.stride(0),
-                sample.stride(1),
+                q.stride(0),
+                q.stride(1),
                 int(width or 0),
             )
         del selected
     _WARMED.add(key)
+
+
+def _operands(query, keys):
+    # Byte views keep DLPack independent of FP8 support. The kernel
+    # interprets the bytes as E4M3. Only Q needs conversion.
+    if keys.dtype is torch.float8_e4m3fn:
+        return query.to(keys.dtype).view(torch.uint8), keys.view(torch.uint8)
+    return query, keys
 
 
 def kernel(
@@ -528,10 +568,11 @@ def kernel(
         raise ValueError(
             "CuTe QSA stream kernel requires fewer than 2**31 K slots",
         )
-    bf16_inputs = key_cache.dtype is torch.bfloat16
-    bf16_inputs = bf16_inputs and query.dtype is torch.bfloat16
-    if not bf16_inputs:
-        raise TypeError("CuTe QSA stream kernel requires BF16 Q/K")
+    if query.dtype is not torch.bfloat16 or key_cache.dtype not in (
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+    ):
+        raise TypeError("CuTe QSA stream kernel requires BF16 Q and BF16 or E4M3 K")
     if page_table.dtype is not torch.int32:
         raise TypeError("CuTe QSA stream kernel requires an int32 page table")
     if request_indices.dtype not in (torch.int32, torch.int64):
@@ -577,12 +618,13 @@ def kernel(
     if rows == 0:
         return selected
     capacity = page_table.shape[1] * page_size
-    config = _configuration(
+    config = _stream_config(
         rows,
         capacity,
         queries_per_request,
         max_partial_bytes,
         current_platform().sm_count,
+        key_cache.dtype,
     )
     if config is None:
         raise ValueError(
@@ -625,6 +667,7 @@ def kernel(
                 device=query.device,
             )
             scratch.extend((candidates, candidate_ids, discarded))
+    query, key_cache = _operands(query, key_cache)
     compiled = _get_compiled(
         query,
         key_cache,
