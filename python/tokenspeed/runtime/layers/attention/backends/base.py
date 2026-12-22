@@ -513,6 +513,12 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.prepare_kv_release()
 
+    def release_forward_caches(self) -> None:
+        """Drop host-side caches of ordinary device allocations built for past
+        forwards, before any memory release (weights-only included)."""
+        for child in self.child_backends():
+            child.release_forward_caches()
+
     def prefetch_sparse_kv(
         self,
         layer: PagedAttention,
@@ -617,6 +623,12 @@ class AttentionBackend(CachePoolBinding, ABC):
         super()._init_pool_binding()
         self._sparse_topk = SparseTopKShare()
         self._prefill_request_layout: PrefillRequestLayout | None = None
+
+    def release_forward_caches(self) -> None:
+        # KVP-local write slots resolved by past rounds (and their ownership
+        # masks) would pin an ordinary allocator segment through the sleep.
+        self._sparse_topk.clear()
+        super().release_forward_caches()
 
     def prefill_request_layout(self) -> PrefillRequestLayout | None:
         """Return this forward's extend request layout, or None outside an extend.

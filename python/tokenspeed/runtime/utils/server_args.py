@@ -219,6 +219,9 @@ def _checkpoint_architectures(
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
     "DeepseekV41ForCausalLM",
+    # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
+    "Glm53FlashForConditionalGeneration",
+    "Glm5NextForConditionalGeneration",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",

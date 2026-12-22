@@ -128,7 +128,11 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
     offsets,
 ):
     if not gdn_retained_replay_supported(
-        torch.bfloat16, state_dtype=state_dtype, verify_width=verify_width
+        torch.bfloat16,
+        state_dtype=state_dtype,
+        verify_width=verify_width,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
         pytest.skip(f"no retained verify of {verify_width} tokens on this platform")
     batch_size, heads, value_heads, key_dim, value_dim = geometry
@@ -238,6 +242,8 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
             pending_replay=GdnRetainedReplay(
                 records[0], slots[:batch], replay_rows, previous_lengths
             ),
+            num_householder=1,
+            decay_lower_bound=None,
         )
         default_scale = key_dim**-0.5
         expected_scale = default_scale if scale is None else scale
@@ -348,6 +354,68 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
             expected = torch.where(actual == neighbor, neighbor, expected)
         torch.testing.assert_close(actual, expected, atol=1e-4, rtol=6e-3)
     torch.testing.assert_close(base[2:], before[2:], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_retained_verify_takes_explicit_singleton_householder_axes():
+    """num_householder=1 accepts k, v and b with an explicit size-1
+    Householder axis; retained verify reads them as the classic layout."""
+    width, capacity, heads, dim = 4, 16, 2, 128
+    if not gdn_retained_replay_supported(
+        torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        verify_width=width,
+        num_householder=1,
+        decay_lower_bound=None,
+    ):
+        pytest.skip(f"no retained verify of {width} tokens on this platform")
+    generator = torch.Generator(device="cuda").manual_seed(31)
+
+    def randn(*shape):
+        return (
+            torch.randn(shape, device="cuda", generator=generator).to(torch.bfloat16)
+            * 0.2
+        )
+
+    q, k, v = (
+        randn(1, width, heads, dim),
+        randn(1, width, heads, dim),
+        randn(1, width, heads, dim),
+    )
+    a, b = randn(1, width, heads), randn(1, width, heads)
+    base = randn(2, heads, dim, dim) * 0.1
+    records = torch.zeros((2, capacity, heads * dim + heads * (dim + 1)), device="cuda")
+    A_log = torch.full((heads,), -3.0, device="cuda")
+
+    def verify(k, v, b):
+        state, arena = base.clone(), records.clone()
+        out = gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=torch.zeros_like(A_log),
+            b=b,
+            initial_state=state,
+            initial_state_indices=torch.ones(1, device="cuda", dtype=torch.int32),
+            scale=None,
+            tree_ancestors=None,
+            pending_replay=GdnRetainedReplay(
+                arena,
+                torch.ones(1, device="cuda", dtype=torch.int64),
+                torch.zeros(1, device="cuda", dtype=torch.int32),
+                torch.zeros((2, 1), device="cuda", dtype=torch.int32),
+            ),
+            num_householder=1,
+            decay_lower_bound=None,
+        )
+        return out, arena
+
+    classic = verify(k, v, b)
+    explicit = verify(k.unsqueeze(-2), v.unsqueeze(-2), b.unsqueeze(-1))
+    for got, want in zip(explicit, classic, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
@@ -728,6 +796,8 @@ def _replay(
         rows_aligned=rows_aligned,
         request_mask=None,
         selected_requests=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
 
@@ -1036,6 +1106,8 @@ def test_gdn_replay_commit_batch_window_and_capacity_do_not_recompile(
                 torch.ones(batch, device=device, dtype=torch.bool) if masked else None
             ),
             selected_requests=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
         torch.cuda.synchronize()
 
@@ -1118,6 +1190,8 @@ def test_gdn_replay_commit_tp4_graph_refresh(
             rows_aligned=rows_aligned,
             request_mask=None,
             selected_requests=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     commit()
@@ -1295,6 +1369,8 @@ def test_gdn_replay_commit_matches_flashinfer_qwen_geometry(device: str, require
         solution="flashinfer",
         tree_ancestors=None,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     _replay(
         k,
@@ -1428,6 +1504,8 @@ def test_gdn_replay_commit_replays_disjoint_layer_pools_in_one_launch(
         rows_aligned=False,
         request_mask=None,
         selected_requests=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     for layer_pool, layer_write, layer_expected in zip(pools, writes, expected):
@@ -1511,6 +1589,8 @@ def test_gdn_replay_commit_layer_offsets_beyond_int32(device: str, require):
             rows_aligned=False,
             request_mask=None,
             selected_requests=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     commit(payload, parameters, pools)
@@ -1566,6 +1646,8 @@ def test_selected_replay_skips_unselected_state_reads(
             [state.data_ptr() for state in pools], device=device, dtype=torch.uint64
         ),
         **args,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     original[write[mask].long()] = expected[mask].bfloat16()
     for state in pools:
@@ -1578,6 +1660,8 @@ def test_selected_replay_skips_unselected_state_reads(
         parameters,
         state_addresses=torch.zeros(layers, device=device, dtype=torch.uint64),
         **args,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     for state in pools:
         torch.testing.assert_close(state, original, rtol=2e-2, atol=1e-3)

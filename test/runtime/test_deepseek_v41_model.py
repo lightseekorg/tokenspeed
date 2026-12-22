@@ -7221,3 +7221,27 @@ def test_dsv41_prefill_aux_overlap_and_capture_match_eager(monkeypatch):
         with active_forward(ctx), cap:
             captured = attn(capture_meta.positions, x, ctx, reduce_output=True)
     torch.testing.assert_close(captured, expected_serial, rtol=1e-2, atol=1e-2)
+
+
+def test_forward_mega_moe_defers_direct_routing_during_cuda_graph_capture(
+    monkeypatch,
+):
+    """Verify forward_mega_moe stages routing during CUDA-graph capture."""
+    calls = []
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
+    monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk(calls))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    moe = _router_moe()
+    rows = 3
+    staging = _cpu_staging(rows, 256, 2)
+    x = torch.randn(rows, 256, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    moe.forward_mega_moe(x, None, rows, rows, None, None, staging)
+
+    ((router_logits, router_kwargs),) = calls
+    assert router_logits is None
+    assert "out" not in router_kwargs
+    ((experts_kwargs),) = moe.experts.calls
+    assert all(
+        a is b for a, b in zip(experts_kwargs["x_quantized"], staging.x_quantized)
+    )
+    assert experts_kwargs["routing_staged"] is False
