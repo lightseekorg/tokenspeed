@@ -29,3 +29,5 @@ from tokenspeed._logging import suppress_noisy_third_party_logs  # noqa: E402
 _suppress_noisy_third_party_logs = suppress_noisy_third_party_logs
 
 _suppress_noisy_third_party_logs()
+
+# Verification marker for the structured review draft pipeline.
