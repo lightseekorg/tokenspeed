@@ -683,14 +683,6 @@ class EagleHarness(Eagle4):
 
     @property
     @override
-    def root_verify_decodes(self) -> bool:
-        """Whether W=0 rounds' one-row verifies decode the linear-attention
-        state in place: the root is always accepted, so the plain decode step
-        writes what its commit would."""
-        return self._w0_from > 0
-
-    @property
-    @override
     def reads_mean_context_len(self) -> bool:
         """W=0 rounds read the table's entry for the batch's mean context
         length (``_skip_round``), and a prefill-only round's verify cap the

@@ -938,7 +938,6 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(tmp_path, graphs) 
         reference = _rounds(root, late=True, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
     assert drafter._w0_from == 2 and reference.drafter._w0_from == 0
-    assert drafter.root_verify_decodes and not reference.drafter.root_verify_decodes
     assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
     assert drafter.decode_graph_query_capacities(2) == (2, 8, 16, 32, 2 * NODES)
     if graphs:
@@ -1081,7 +1080,7 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
         f'{{"step": 1024, "caps": {{"{MAX_BS + 1}": [0]}}}}'
     ):
         above = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
-    assert above.drafter._w0_from == 0 and not above.drafter.root_verify_decodes
+    assert above.drafter._w0_from == 0
     assert 1 not in above.drafter.decode_graph_query_capacities(1)
     # Nor on a target whose attention does not verify a root alone.
     with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
@@ -1102,7 +1101,7 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
             forward_cycles=0,
             shape=replace(_TREE, graph_floors=((2, 0),)),
         )
-    assert ungraphed.drafter._w0_from == 4 and ungraphed.drafter.root_verify_decodes
+    assert ungraphed.drafter._w0_from == 4
     # One row per request from the W=0 row alone.
     assert 3 not in ungraphed.drafter.decode_graph_query_capacities(3)
     assert 4 in ungraphed.drafter.decode_graph_query_capacities(4)
@@ -1334,7 +1333,7 @@ def test_served_sampled_trees_take_w0_rounds(tmp_path, graphs) -> None:
         )
     drafter, q = rounds.drafter, rounds.states.future_draft_q
     assert drafter.harness.sampled_trees
-    assert drafter._w0_from == 3 and drafter.root_verify_decodes
+    assert drafter._w0_from == 3
     if graphs:
         rounds.capture((MAX_BS,))
     runner = drafter.draft_model_runner

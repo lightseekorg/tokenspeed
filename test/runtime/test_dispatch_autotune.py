@@ -366,9 +366,6 @@ class _DrafterDouble:
     """Records the startup's extend warmup (``BaseDrafter.warmup_extend``); a
     real drafter needs a draft model and its runner."""
 
-    # No one-row verify (EAGLE-Harness W=0 rounds).
-    root_verify_decodes = False
-
     def __init__(self, events):
         self._events = events
 
@@ -376,13 +373,16 @@ class _DrafterDouble:
         assert tuning_module.is_warming_up()
         self._events.append(("draft_extend", num_tokens))
 
+    def decode_graph_query_capacities(self, bs):
+        # The full 4-token window alone: no one-row verify (EAGLE-Harness
+        # W=0 rounds).
+        return (bs * 4,)
+
 
 class _RootVerifyDrafterDouble(_DrafterDouble):
     """A drafter whose batches from ``w0_from`` requests may verify each
     request's root alone, one row each (EAGLE-Harness W=0 rounds), of a
     4-token window."""
-
-    root_verify_decodes = True
 
     def __init__(self, events, *, w0_from):
         super().__init__(events)

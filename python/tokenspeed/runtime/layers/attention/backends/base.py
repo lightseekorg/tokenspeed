@@ -277,14 +277,6 @@ class CachePoolBinding:
             backend.root_verify_decode_supported() for backend in self.child_backends()
         )
 
-    def set_root_verify_decode(self, enabled: bool) -> None:
-        """Whether a one-row tree verify (each request verifies its root
-        alone: an EAGLE-Harness W=0 round) decodes like a plain decode step:
-        state backends then update their recurrent state in place and commit
-        nothing after acceptance (the root is always accepted)."""
-        for backend in self.child_backends():
-            backend.set_root_verify_decode(enabled)
-
     def materialize_recurrent_state(self, slots: torch.Tensor | None) -> None:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():

@@ -666,14 +666,6 @@ def test_an_eagle_harness_tree_verifies_packed(overrides, packed):
     assert packed_tree_verify(server_args) is packed
 
 
-def _root_verify_decodes(backend):
-    """A one-row verify as served with W=0 rounds (the executor's
-    ``set_root_verify_decode``): the plain decode step writes the live state
-    pages and the commit has nothing left to write."""
-    backend.set_root_verify_decode(True)
-    assert backend._decodes_root_verify(1)
-
-
 def _verify_one_request(backend, pool, inputs, rows):
     """Verify the first ``rows`` nodes of request 0's window (four committed
     tokens ahead of a window of the backend's draft tokens)."""
@@ -741,8 +733,9 @@ def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
         )
         backend.bind_tree_verify(tree)
         backend.preallocate_verify_workspace(BATCH, nodes)
-        if width == 1:
-            _root_verify_decodes(backend)
+        # A one-row verify (W=0 rounds) runs the plain decode step, which
+        # writes the live state pages; its commit has nothing left to write.
+        assert backend._decodes_root_verify(1, width) is (width == 1)
         outputs.append(_verify_one_request(backend, pool, inputs, width)[:, :rows])
         # The accepted path never leaves the verified rows.
         accept = [n for n in (0, 1, 3, 7) if n < rows]
@@ -854,8 +847,9 @@ def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(
         )
         backend.bind_tree_verify(tree)
         backend.preallocate_verify_workspace(BATCH, nodes)
-        if width == 1:
-            _root_verify_decodes(backend)
+        # A one-row verify (W=0 rounds) runs the plain decode step, which
+        # writes the live state pages; its commit has nothing left to write.
+        assert backend._decodes_root_verify(1, width) is (width == 1)
         out = _verify_requests(backend, pool, inputs, width, nodes)
         outputs.append(out.reshape(BATCH, width, -1)[:, :rows])
         # The accepted paths never leave the verified rows.

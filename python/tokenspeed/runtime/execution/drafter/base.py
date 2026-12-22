@@ -135,13 +135,6 @@ class BaseDrafter:
     supports_block_vocab_projection = False
 
     @property
-    def root_verify_decodes(self) -> bool:
-        """Whether the target decodes a one-row verify's linear-attention
-        state in place, its root always accepted (EAGLE-Harness W=0
-        rounds)."""
-        return False
-
-    @property
     def reads_mean_context_len(self) -> bool:
         """Whether the drafter reads the batch's host context estimate
         (``InputBuffers.mean_context_len``), which the executor computes from
