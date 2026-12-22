@@ -127,6 +127,51 @@ def test_greedy_rows_are_one_hot_at_the_lowest_index_argmax(route):
     assert torch.equal(got, expected)
 
 
+def test_chunked_row_sort_is_the_whole_sort(monkeypatch):
+    # Rows sort independently: the chunked ranking is the one sort's, ties included.
+    monkeypatch.setattr(tb, "_SORT_ROWS_PER_CALL", 3)
+    gen = torch.Generator().manual_seed(1)
+    probs = torch.randint(0, 4, (8, VOCAB), generator=gen).float()
+    ranked, ids = tb._sort_rows_descending(probs)
+    want_ranked, want_ids = torch.sort(probs, dim=-1, descending=True, stable=True)
+    assert torch.equal(ranked, want_ranked)
+    assert torch.equal(ids, want_ids)
+
+
+@requires_gpu
+def test_whole_row_routes_capture_past_the_segmented_sort_threshold():
+    # rocPRIM's segmented sort synchronizes with the host from 3000 segments on;
+    # 3072 rows is 192 requests at verify window 16. The vocabulary must exceed
+    # 4096, or torch sorts the rows in place and never reaches that sort.
+    rows, vocab = 3072, 8192
+    logits = torch.randn(rows, vocab, device="cuda")
+    temperature = torch.ones(rows, device="cuda")
+    top_k = torch.full((rows,), TOP_K_DISABLED, dtype=torch.int32, device="cuda")
+    top_p = torch.full((rows,), 0.9, device="cuda")
+
+    def law():
+        return tb.block_target_probs(
+            logits,
+            temperature,
+            top_k,
+            top_p,
+            sample_route=ROUTES["generic"],
+            top_k_pad=32,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        want = law()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = law()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(got, want)
+
+
 def _config(device: str) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,

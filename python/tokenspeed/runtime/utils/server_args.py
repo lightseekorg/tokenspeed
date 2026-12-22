@@ -81,7 +81,7 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
-_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
+_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none", "wait-time")
 
 # Spec-decode overshoot spans the physical KV extent must absorb past the
 # logical context_len. The overlap scheduler steps a finished request at most
@@ -219,6 +219,9 @@ def _checkpoint_architectures(
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
     "DeepseekV41ForCausalLM",
+    # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
+    "Glm53FlashForConditionalGeneration",
+    "Glm5NextForConditionalGeneration",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -227,14 +230,22 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
 )
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
-# Target architectures whose MTP drafts take --speculative-draft-lm-head-
-# quantization and --speculative-draft-moe-quantization. Qwen4 MoE targets
-# run the Qwen4-Exp runtime and share its MTP draft.
-DRAFT_QUANTIZATION_ARCHITECTURES = (
+# Target architectures whose MTP drafts take --speculative-draft-moe-
+# quantization. Qwen4 MoE targets run the Qwen4-Exp runtime and share its MTP
+# draft.
+DRAFT_MOE_QUANTIZATION_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
     "Qwen4MoeForCausalLM",
     "Qwen4MoeForConditionalGeneration",
+)
+# Target architectures whose MTP drafts take --speculative-draft-lm-head-
+# quantization (their drafts implement quantize_lm_head).
+DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
+    *DRAFT_MOE_QUANTIZATION_ARCHITECTURES,
+    # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
+    "Glm53FlashForConditionalGeneration",
+    "Glm5NextForConditionalGeneration",
 )
 # Draft architectures with decode monokernels, and the target architectures
 # whose drafts they serve. Under --decode-monokernel such a draft of such a
@@ -276,19 +287,29 @@ def decode_monokernel_refusal(architectures: list[str]) -> str | None:
 
 
 def draft_quantization_refusal(
-    architectures: list[str], speculative_algorithm: str | None
+    architectures: list[str],
+    speculative_algorithm: str | None,
+    served_architectures: tuple[str, ...],
 ) -> str | None:
-    """Why the draft-only quantization options cannot serve a target of
+    """Why a draft-only quantization option cannot serve a target of
     ``architectures`` drafting with ``speculative_algorithm``, or None when
-    its MTP draft takes them."""
+    its MTP draft takes it.
+
+    Args:
+        architectures: The target checkpoint's architectures.
+        speculative_algorithm: The ``--speculative-algorithm`` value.
+        served_architectures: The target architectures whose MTP drafts take
+            the option (``DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES`` or
+            ``DRAFT_MOE_QUANTIZATION_ARCHITECTURES``).
+    """
     if speculative_algorithm == "MTP" and any(
-        a in DRAFT_QUANTIZATION_ARCHITECTURES for a in architectures
+        a in served_architectures for a in architectures
     ):
         return None
     return (
         f"no quantized draft for {architectures or 'this model'} with "
         f"--speculative-algorithm {speculative_algorithm} (MTP drafts of: "
-        f"{', '.join(DRAFT_QUANTIZATION_ARCHITECTURES)})"
+        f"{', '.join(served_architectures)})"
     )
 
 
@@ -522,6 +543,7 @@ class ServerArgs:
 
     # Memory and scheduling
     gpu_memory_utilization: float | None = None
+    gpu_memory_reserve_gib: float = dataclasses.field(default=0.0, kw_only=True)
     max_num_seqs: int | None = None
     # Additional resident requests per attention-DP rank; forwards still use
     # max_num_seqs. Omission adds one rank-local batch on decode; zero disables
@@ -555,6 +577,7 @@ class ServerArgs:
     prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
     short_prefill_aging: str = "bypass"
+    short_prefill_wait_seconds: int | None = None
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -718,8 +741,16 @@ class ServerArgs:
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
+    kvstore_huffman_config: str | None = None
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
+    # The Host store hold (--kvstore-store-hold-max-plans/-blocks,
+    # docs/design/scheduler.md section 2): how long a write-through store may
+    # wait for a plan that carries other cache work. Wherever such stores
+    # exist, None means 0 (no hold; see store_hold_caps); elsewhere only 0
+    # (no hold) is accepted.
+    kvstore_store_hold_max_plans: int | None = None
+    kvstore_store_hold_max_blocks: int | None = None
     kvstore_evict_tail_checkpoints_first: bool = False
     # Optional L3 storage beneath the compact Host cache.
     kvstore_storage_backend: str | None = None
@@ -889,6 +920,7 @@ class ServerArgs:
         "standard"
     )
     enable_replay_ssm: bool = True
+    gdn_verify_backend: str = "triton"
     enable_deferred_gdn_state: bool = False
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
@@ -1111,6 +1143,49 @@ class ServerArgs:
         if self.speculative_algorithm is None:
             return 0
         return _SPEC_OVERSHOOT_SPANS * int(self.speculative_num_draft_tokens)
+
+    def store_hold_caps(self) -> tuple[int, int] | tuple[None, None]:
+        """The Host store hold's (max plans, max blocks) for the scheduler:
+        None, None where no pinned Host store exists, else the flags, 0 and 0
+        (no hold) when they are not given."""
+        if not self.holds_pinned_host_stores:
+            return None, None
+        if self.kvstore_store_hold_max_plans is None:
+            return 0, 0
+        return self.kvstore_store_hold_max_plans, self.kvstore_store_hold_max_blocks
+
+    def validate_store_hold(self) -> None:
+        """Check the Host store hold's two caps: given together, not
+        negative, both 0 (no hold) or both positive, and positive only on a
+        fused server with pinned Host stores (every prefill-server step
+        carries a prefill chunk or no forward, so it holds nothing)."""
+        hold = (self.kvstore_store_hold_max_plans, self.kvstore_store_hold_max_blocks)
+        if hold == (None, None):
+            return
+        plans, blocks = hold
+        if plans is None or blocks is None:
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "must be given together"
+            )
+        if plans < 0 or blocks < 0:
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                f"must not be negative; got {plans} and {blocks}"
+            )
+        if (plans == 0) != (blocks == 0):
+            raise ValueError(
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                f"must both be 0 (no hold) or both positive; got {plans} and {blocks}"
+            )
+        if plans > 0 and (
+            not self.holds_pinned_host_stores or self.disaggregation_mode == "prefill"
+        ):
+            raise ValueError(
+                "positive --kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "apply only to --kvstore-write-policy write_through with the local "
+                "Host L2 on a fused server"
+            )
 
     def validate_prefix_cache_eviction(self) -> None:
         watermark = self.kv_cache_proactive_eviction_watermark
@@ -1471,11 +1546,11 @@ class ServerArgs:
             if refusal is not None:
                 raise ValueError(refusal)
         if architectures is not None:
-            for flag, value in self._draft_quantization_options():
+            for flag, value, served in self._draft_quantization_options():
                 if value == "none":
                     continue
                 refusal = draft_quantization_refusal(
-                    architectures, self.speculative_algorithm
+                    architectures, self.speculative_algorithm, served
                 )
                 if refusal is not None:
                     raise ValueError(f"{flag} {value}: {refusal}")
@@ -1653,6 +1728,11 @@ class ServerArgs:
         # Set GPU memory utilization.
         if self.gpu_memory_utilization is None:
             self.gpu_memory_utilization = 0.95
+        if (
+            not math.isfinite(self.gpu_memory_reserve_gib)
+            or self.gpu_memory_reserve_gib < 0
+        ):
+            raise ValueError("--gpu-memory-reserve-gib must be finite and non-negative")
 
         # Set CUDA graph max capture size.
         if self.max_cudagraph_capture_size is None:
@@ -2125,6 +2205,18 @@ class ServerArgs:
     def retracting_role(self) -> bool:
         """Whether this engine can retract at all: the fused and decode roles."""
         return self.disaggregation_mode not in ("prefill", "encode")
+
+    @property
+    def holds_pinned_host_stores(self) -> bool:
+        """Whether the scheduler streams write-through stores to a local Host
+        L2 (the fused and prefill roles), the stores the Host store hold
+        applies to; mirrors ``SchedulerConfig::HoldsPinnedHostStores``."""
+        return (
+            self.enable_kvstore
+            and self.kvstore_write_policy == "write_through"
+            and self.shared_l2_config is None
+            and self.disaggregation_mode != "decode"
+        )
 
     @property
     def streams_kv_layerwise(self) -> bool:
@@ -2765,7 +2857,7 @@ class ServerArgs:
             self.speculative_draft_moe_quantization,
             ("none", "mxfp4"),
         )
-        for flag, value in self._draft_quantization_options():
+        for flag, value, _ in self._draft_quantization_options():
             if value != "none" and self.numerics in BITWISE_ENVELOPES:
                 # The batch-invariant logits path plans the dense head only,
                 # and the draft GEMV's summation order follows its row count.
@@ -3413,6 +3505,7 @@ class ServerArgs:
             self.kvstore_write_policy,
             ("write_through", "write_back"),
         )
+        self.validate_store_hold()
         if self.kvstore_write_policy == "write_back":
             # L3 staging would split what is written back; pipeline stages and query context
             # parallelism have not run write-back. Attention TP and
@@ -3443,6 +3536,23 @@ class ServerArgs:
                 raise ValueError(
                     "--kvstore-write-policy write_back does not support "
                     f"{', '.join(unsupported)}"
+                )
+        if self.kvstore_huffman_config is not None:
+            from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
+
+            HuffmanSettings.from_json(self.kvstore_huffman_config)
+            if (
+                self.mapping.world_size != 1
+                or self.kvstore_io_backend != "kernel"
+                or self.kvstore_write_policy != "write_back"
+                or self.prefix_cache_evict_policy != "lru"
+                or not self.enable_prefix_caching
+                or self.disk_tier_paths is not None
+                or self.peer_prefix_port is not None
+            ):
+                raise ValueError(
+                    "--kvstore-huffman-config requires single-rank local L2 with prefix caching, "
+                    "kernel IO, LRU and write_back, without Disk or peer sharing"
                 )
         # The yield belongs to the prefill scheduler, which never retracts; a
         # decode server takes the flag as a no-op, so a PD launcher may pass
@@ -3545,16 +3655,21 @@ class ServerArgs:
                     "them after a discard"
                 )
 
-    def _draft_quantization_options(self) -> tuple[tuple[str, str], ...]:
-        """The draft-only quantization flags and their values."""
+    def _draft_quantization_options(
+        self,
+    ) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+        """The draft-only quantization flags, their values, and the target
+        architectures whose MTP drafts take each."""
         return (
             (
                 "--speculative-draft-lm-head-quantization",
                 self.speculative_draft_lm_head_quantization,
+                DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES,
             ),
             (
                 "--speculative-draft-moe-quantization",
                 self.speculative_draft_moe_quantization,
+                DRAFT_MOE_QUANTIZATION_ARCHITECTURES,
             ),
         )
 
@@ -3604,7 +3719,7 @@ class ServerArgs:
             raise ValueError(
                 "--model-update-draft-weights must be 'retain' or 'refresh'"
             )
-        for flag, value in self._draft_quantization_options():
+        for flag, value, _ in self._draft_quantization_options():
             if value != "none":
                 # The draft's quantized copies are made once at startup from
                 # the target's head and the checkpoint's BF16 experts; no
@@ -3969,6 +4084,21 @@ class ServerArgs:
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
         capacity = self.linear_attn_history_capacity
+        if self.gdn_verify_backend == "flashinfer":
+            if backend != "gdn" or self.disaggregation_mode == "prefill":
+                raise ValueError(
+                    "FlashInfer retained verify requires a GDN decode target"
+                )
+            if self.enable_deferred_gdn_state or not self.speculative_algorithm:
+                raise ValueError(
+                    "FlashInfer retained verify requires speculative chain verification"
+                )
+            capacity = 16 if capacity is None else capacity
+            width = self.speculative_num_draft_tokens or 1
+            if not 2 <= width <= 8 or not width <= capacity <= 16:
+                raise ValueError(
+                    "FlashInfer verify requires 2..8 tokens and at most 16 retained positions"
+                )
         legacy_capacity = self.kda_history_capacity
         if legacy_capacity is not None:
             if backend != "kda":
@@ -4020,6 +4150,14 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if (
+            self.gdn_verify_backend == "flashinfer"
+            and self.mamba_ssm_dtype != "bfloat16"
+        ):
+            raise ValueError(
+                "--gdn-verify-backend flashinfer requires --mamba-ssm-dtype bfloat16 "
+                f"(got {self.mamba_ssm_dtype})"
+            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -4046,6 +4184,25 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
+        if self.short_prefill_aging == "wait-time":
+            # Rank-local clocks can cross the threshold in different rounds.
+            if not self.emulate_rank_zero and (
+                self.mapping.has_pp or self.mapping.attn.tp_size > 1
+            ):
+                raise ValueError(
+                    "--short-prefill-aging wait-time requires a single rank per replica"
+                )
+            if (
+                self.short_prefill_wait_seconds is None
+                or not 0 < self.short_prefill_wait_seconds < 2**31
+            ):
+                raise ValueError(
+                    "wait-time requires positive int32 --short-prefill-wait-seconds"
+                )
+        elif self.short_prefill_wait_seconds is not None:
+            raise ValueError(
+                "--short-prefill-wait-seconds requires --short-prefill-aging wait-time"
+            )
         if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
             raise ValueError(
                 f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
@@ -4462,7 +4619,16 @@ class ServerArgs:
             metavar="GPU_MEMORY_UTILIZATION",
             type=float,
             default=ServerArgs.gpu_memory_utilization,
-            help="The fraction of GPU memory to use for model weights and KV cache. Use a smaller value if you see out-of-memory errors.",
+            help="Fraction of free GPU memory at distributed initialization to use "
+            "for weights and cache. Lower it to leave more runtime headroom.",
+        )
+        parser.add_argument(
+            "--gpu-memory-reserve-gib",
+            type=float,
+            default=ServerArgs.gpu_memory_reserve_gib,
+            help="Additional GiB per GPU to leave out of the cache budget for "
+            "growth of other processes, on top of --gpu-memory-utilization "
+            "headroom. Memory already in use is excluded automatically.",
         )
         parser.add_argument(
             "--max-num-seqs",
@@ -4540,13 +4706,20 @@ class ServerArgs:
             "Cannot be combined with --prefill-scheduling-policy.",
         )
         parser.add_argument(
+            "--short-prefill-wait-seconds",
+            type=int,
+            help="With wait-time aging, prioritize first chunks waiting this many seconds in arrival order.",
+        )
+        parser.add_argument(
             "--short-prefill-aging",
             choices=_SHORT_PREFILL_AGING_MODES,
             default=ServerArgs.short_prefill_aging,
             help="With short-prefill-first scheduling, bypass promotes the oldest "
             "prompt after eight later admissions. From its fourth eligible "
             "prefill round, wait-rounds ranks each waiting prompt at no more "
-            "than one chunk of work. With none, a long prompt can wait indefinitely "
+            "than one chunk of work. On single-rank replicas, wait-time promotes "
+            "prompts after --short-prefill-wait-seconds. "
+            "With none, a long prompt can wait indefinitely "
             "for its first chunk while shorter prompts keep arriving.",
         )
         parser.add_argument(
@@ -4771,6 +4944,14 @@ class ServerArgs:
             help="The IO backend for KVStore transfer between CPU and GPU.",
         )
         parser.add_argument(
+            "--kvstore-huffman-config",
+            type=str,
+            default=ServerArgs.kvstore_huffman_config,
+            help="Lossless Host KV compression for local single-rank write_back. "
+            "JSON with packing, optional group_id, and either table_path "
+            "or online (groups_per_kind and target_pages).",
+        )
+        parser.add_argument(
             "--kvstore-release-checkpoint-cache",
             action="store_true",
             help="Advise Linux to evict local safetensors checkpoint pages after loading, before pinning the Host cache.",
@@ -4799,6 +4980,27 @@ class ServerArgs:
             "--pipeline-parallel-size > 1 or --query-context-parallel-size > 1, "
             "and at startup for a model with more than 64 cache groups; see "
             "docs/configuration/server.md.",
+        )
+        parser.add_argument(
+            "--kvstore-store-hold-max-plans",
+            type=int,
+            default=ServerArgs.kvstore_store_hold_max_plans,
+            help="Under write_through, the most scheduling steps a Host store "
+            "may wait for a step that already carries other cache work (an "
+            "extend, a step without a forward, or another copy), so a "
+            "decode-only step launches no copy. Give it with "
+            "--kvstore-store-hold-max-blocks; both 0 (the default) hold "
+            "nothing. Positive values are refused without write_through to "
+            "the local Host L2 or on a prefill or decode server; see "
+            "docs/configuration/cache-tiers.md.",
+        )
+        parser.add_argument(
+            "--kvstore-store-hold-max-blocks",
+            type=int,
+            default=ServerArgs.kvstore_store_hold_max_blocks,
+            help="With --kvstore-store-hold-max-plans, the most block transfers "
+            "(GPU pages pinned) held stores may copy before the next step emits "
+            "them all.",
         )
         parser.add_argument(
             "--kvstore-evict-tail-checkpoints-first",
@@ -5405,9 +5607,10 @@ class ServerArgs:
             action=argparse.BooleanOptionalAction,
             default=ServerArgs.moe_cutlass_fused_finalize,
             help="Enable GEMM2 atomic expert combine for unquantized FP16/BF16 "
-            "MoE on flashinfer_cutlass, for target and draft models. On by "
-            "default; the fused reduction is not run-to-run reproducible. Forced "
-            "off by --numerics rl-bitwise.",
+            "MoE on flashinfer_cutlass, and NVFP4 SiTU and MXFP4 ClampedRelu2 MoE "
+            "on flashinfer_cutedsl, for target and draft models. On by default; "
+            "the fused reduction is not run-to-run reproducible. Forced off by "
+            "--numerics rl-bitwise.",
         )
         parser.add_argument(
             "--moe-mxfp4-fp8-activation",
@@ -5524,8 +5727,10 @@ class ServerArgs:
             type=int,
             default=ServerArgs.linear_attn_history_capacity,
             help="FP32 decode records per execution slot and GDN or KDA layer, "
-            "including the full verify window. Supported GDN and KDA targets "
-            f"default to {DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY}.",
+            "including the full verify window. Supported KDA targets and GDN "
+            "verify windows wider than one token default to "
+            f"{DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY}; GDN at verify width 1 "
+            "retains history only when set.",
         )
         legacy_history_args = parser.add_argument_group(
             "Deprecated linear-attention capacity options"
@@ -5963,8 +6168,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.speculative_draft_lm_head_quantization,
             choices=["none", "fp8_weight_only"],
-            help="Qwen3.8 and Qwen4 MoE MTP: the draft steps project through a "
-            "copy of the target's LM head with E4M3 rows and one FP32 scale per "
+            help="Qwen3.8, Qwen4 MoE and GLM-5.3-Flash MTP: the draft steps "
+            "project through a copy of the target's LM head with E4M3 rows and one FP32 scale per "
             "vocabulary row (fp8_weight_only), made at startup; the target's "
             "verify keeps its BF16 head. A draft numerics change. none shares "
             "the target's head.",
@@ -6056,6 +6261,13 @@ class ServerArgs:
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
             "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
+        )
+        parser.add_argument(
+            "--gdn-verify-backend",
+            choices=("triton", "flashinfer"),
+            default=ServerArgs.gdn_verify_backend,
+            help="Retained GDN chain verify implementation. FlashInfer on Rubin "
+            "requires BF16 activations and --mamba-ssm-dtype bfloat16.",
         )
         parser.add_argument(
             "--enable-deferred-gdn-state",

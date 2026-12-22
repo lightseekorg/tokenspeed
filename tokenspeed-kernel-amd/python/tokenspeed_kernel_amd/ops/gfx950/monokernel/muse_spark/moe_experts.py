@@ -340,7 +340,7 @@ def slot_table_stage(mb, STAGE: gl.constexpr):
 
 
 @gluon.constexpr_function
-def _table_layout(NP, RP, num_warps):
+def _table_layout(RP, num_warps):
     """``[pick, row]`` of the polled table: a pick's row a thread."""
     return gl.BlockedLayout([1, RP], [64, 1], [num_warps, 1], [1, 0])
 
@@ -802,7 +802,7 @@ def ex1_poll_routes(mb, task, task2, active, STAGE: gl.constexpr):
     NP: gl.constexpr = RP * TOP_K
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     pk = gl.arange(0, NP, lanes)
-    tl: gl.constexpr = _table_layout(NP, RP, nw)
+    tl: gl.constexpr = _table_layout(RP, nw)
     tp = gl.arange(0, NP, gl.SliceLayout(1, tl))[:, None]
     tr = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
     i = gl.arange(0, 2, lanes)
@@ -1818,7 +1818,6 @@ def ex2_finish(
     mb,
     task,
     loads,
-    expert,
     union,
     table,
     w2,

@@ -15,7 +15,7 @@ thread's role and ownership:
 
 | Thread | Runs | Holds |
 | --- | --- | --- |
-| control (`ts-host` main) | `ts_control::event_loop::EventLoop` handles the frontend wire, rank collectives, scheduling, commits, control operations, cache events and the blocking shared L2 admission lookup | the scheduler, every request's state and the collective mesh. It rarely takes the GIL during steady-state rounds: on CUDA/NPU with cache observations off, cache acknowledgments, replay retirements and EPD releases are polled via pinned host signal words. |
+| control (`ts-host` main) | `ts_control::event_loop::EventLoop` handles the frontend wire, rank collectives, scheduling, commits, control operations, cache events and the blocking shared L2 admission lookup | the scheduler, every request's state and the collective mesh. On CUDA/NPU, replay retirements and EPD releases use pinned host signal words. Cache acknowledgments do too unless Python must collect cache observations or report Host overflow slots. |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
 | completion (`ts-complete`) | `HostDataPlane.complete` (`results.sync()` and result extraction) for launched forwards in FIFO order | binds the rank's CUDA device, takes the GIL only while syncing/extracting completed results, and signals `ts-host` when a forward is ready to commit |
 
@@ -514,7 +514,11 @@ Consequences:
   work, one slot exported or imported, one ACK. The control plane counts the
   plan's Device ops from the same plan (`CacheOps::dispatched`) and
   `DeviceHandle.execute` consumes the same Device-op tuple, so what is
-  counted is what is submitted; the plan's per-request snapshot store count,
+  counted is what is submitted. The scheduler may hold a pinned Host store
+  between plans (the Host store hold, `scheduler.md` §2): no plan names it,
+  so nothing counts it, and `has_unplanned_write_backs` keeps the loop from
+  treating the engine as idle or drained until a plan emits it. The plan's
+  per-request snapshot store count,
   one per retraction victim, is the round's preemption count, exported as
   `tokenspeed:num_preemptions_total`.
   The `EXPERT_LOAD` profile activity adds two more named operations,
@@ -715,7 +719,12 @@ cache and decode metadata, the drafter's buffers, the kernel workspace and
 collective state. EAGLE-Harness chains a round's captured graphs on the GPU,
 behind the decode graph (`BaseDrafter.replay_decode_graph`), so what the
 forward queues after that graph (the verified-state commit, the outputs) runs
-beside the round too; an eager round polls a pinned flag to launch each depth.
+beside the round too; an eager round, and every round on ROCm (no device-side
+graph launch), polls a pinned flag to launch each depth. On ROCm a one-request
+decode also reads the round's `verify_num` from pinned memory after its
+settle, once the finalize's event (an event wait, unflagged) has passed, to
+replay the narrowest decode graph that holds the round's tree
+(`BaseDrafter.prepare_decode_graph_token_layout`).
 Draft graph overlap, on by default for eligible Eagle MTP decode graphs
 (`unified_path.md`), does the same within one captured decode graph: after its
 first draft step, the commit, outputs and next target metadata refresh run
@@ -1181,6 +1190,11 @@ scheduler's other counts (`sizes()`) are a pass over its requests per state:
 a round takes them for the load report, and as it planned only when the
 metrics or a batch line read them (they share that read); the idle check takes
 them only when the loop holds no request, in-flight forward or open cache op.
+A pinned Host store the scheduler still holds (`has_unplanned_write_backs`)
+also keeps the loop from idling, or from waiting for embeddings: the next
+plan, having no forward, emits it. A memory release's drain waits for it the
+same way; a Reload's clearability check already refuses it, since a held
+store's ticket is in flight.
 
 ## Subsystems in detail
 
@@ -1195,7 +1209,8 @@ weights are unmapped; idle forwards count toward the expert rebalance like
 real ones, so the ranks' rebalances stay in step). It plans like any round,
 but the scheduler, which learns the forward permission from the round's
 storage tick, plans only cache and storage work: write-backs and storage
-cancels still drain. With L3 every round carries a tick; without, the loop
+cancels still drain, and a frozen plan emits every pinned Host store the
+scheduler held back. With L3 every round carries a tick; without, the loop
 sends one when a freeze starts and when it ends. A memory release drains like
 `wait`, then frees its regions — one release/resume pair per tag, whose
 data-plane half (quiescing copies, the transfer engine's registration, the KV
@@ -2005,13 +2020,29 @@ A late announcement receives the pages-held notice immediately. On the decode
 side the waiting timeout runs from registration to the notice, restarted at
 the notice. A request that fails on the prefill side tells its announcing
 ranks as well as those that pre-allocated.
+The timeouts that wait on the other node bound its silence, not its queue,
+under either policy. Each peer's `poll`, from its scheduling loop and at most
+once a second (`PROGRESS_REPORT_INTERVAL`), reports the rooms it still works
+toward to the ranks that wait on them, one message per endpoint naming every
+room: a decode rank sends `["DecodeWaiting", cache, room...]` for its
+connected rooms whose manifest has not gone out (an announced room only once
+noticed), and a prefill rank sends `["PrefillProgress", rank, room...]` for
+its rooms whose remote decode has not gone out, leaving out a deferring
+rank's rooms past the pages-held mark. A prefill rank restarts a tracked
+room's bootstrap clock, or an unclaimed room's clock, at each report, and
+answers a room it already failed with `Failed`; a decode rank restarts the
+wait for the notice and the wait for the KV at each report from one of the
+room's own prefill ranks. Because the reports come from the loops, a loop
+that stops (a hung forward, a dead process) stops them, and the wait fails a
+timeout later. The decode's wait for its own admission and the transfer
+itself stay bounded from their start.
 A peer keeps state only
 for the rooms of requests the loop tracks (a sleep waits for those alone),
 with one exception on the prefill side: a room the decode node pre-allocated
 for before its request registered here, or one this rank failed first (an
 EPD embedding timeout), waits unclaimed; one still unclaimed after the
-bootstrap timeout is dropped, and the decode ranks that pre-allocated for it
-are told it failed.
+bootstrap timeout, with no waiting report from its decode rank meanwhile, is
+dropped, and the decode ranks that pre-allocated for it are told it failed.
 
 Each Decode receiver counts one success per expected Prefill rank. Replays
 from that rank cannot change pending metadata or replace a completed result
@@ -2444,26 +2475,38 @@ additive subqueues. The broad scheduler pending gauge continues to include
 restore, permit, and pause waits.
 
 
-## Output-chunk TPOT and request e2e_TPOT
+## Per-token TPOT and request e2e_TPOT
 
-TPOT observes each nonempty output chunk after the first: elapsed time
-since the previous nonempty emitted chunk divided by newly emitted tokens.
-The independent e2e_TPOT observes request end minus the first emitted chunk's
-time, divided by all output tokens minus the first chunk's token count. The
-first chunk may contain several tokens under speculation or stream batching;
-subtracting a fixed one is incorrect. Empty outputs do not advance the TPOT
-clock, and single-chunk requests have neither metric. These clocks are the
-engine's role-local output boundary; the native frontend exposes the same
-formulas at its client-facing output boundary, including transport overhead.
-Both observations preserve their distributions without window averaging.
-With `stream_interval=1`, the raw TPOT rate is the number of noninitial
-output chunks: approximately active decode requests times decode steps per
-second, summed across ranks. Do not replace a round's distinct samples with
-`observe_batched` of their mean: that preserves the sum but loses quantiles.
-Capacity checks must cover the relay and the chosen sink separately; a slow
-sink can fill the relay queue even when transport alone sustains the rate.
-Each output observation pairs its sample destination and timestamp together;
-disabled metrics and prefill output do not create an observation.
+Each request's first nonempty output starts the TPOT clock. For every later
+nonempty chunk, the engine measures the gap `dt` from the previous nonempty
+output and counts the `k` tokens actually emitted. The TPOT histogram records
+`k` observations of `dt / k`. Its sum grows by `dt` and its count by `k`,
+so the mean across chunks and ranks is `sum(dt) / sum(k)`. For example, two
+20 ms gaps that deliver one and seven tokens give 40 ms / 8 = 5 ms per token.
+Tokens in one chunk share a timestamp, so quantiles describe the distribution
+of these per-token estimates.
+
+The independent e2e_TPOT records one sample per ended request. It divides the
+time from first output to request end by the number of tokens emitted after
+the first chunk. Both metrics exclude the entire first chunk, even when
+speculation or stream batching delivers several tokens at once. Empty outputs
+do not advance the clock. Single-chunk requests have neither metric. These
+are role-local output times. Frontend measurements have their own delivery
+boundaries and can include transport overhead.
+
+Keep each chunk's gap and token count together. The relay carries one weighted
+event per chunk per series. Combining distinct chunks into one round average
+would lose their distribution. With `stream_interval=1`, the relay event rate
+per series is approximately active decode requests times decode steps per
+second, summed across ranks. A sink that expands weights must handle the
+higher output token rate. Disabled metrics and prefill output skip collection.
+
+The Rust event loop drains each TPOT chunk with its token count and calls
+`observe_tpot_sample` once for the overall and optional classified series.
+The public `take_request_metrics` drain still returns one mean per chunk in
+`tpot_seconds` and the corresponding classified samples. The scalar
+`observe_time_per_output_token` and `RequestMetricKind::Tpot` entry points
+each record one observation in their respective series.
 
 ## Request-level PD transfer metrics
 
@@ -2537,7 +2580,7 @@ Multimodal-enabled ingress snapshots the request media type before consuming the
 payload. Video takes precedence over other media in mixed requests. Request state
 retains this classification through remote
 encoding, cached execution and completion. The output processor emits additional
-classified TTFT, output-chunk TPOT and per-ended-request prompt length samples.
+classified TTFT, per-token TPOT and per-ended-request prompt length samples.
 They retain the original role boundaries; the unclassified series are unchanged.
 The metrics relay carries a bounded `request_type` of `text`, `multimodal` or `video`;
 reporter-specific names belong to the output plugin. Pre-extracted frames are video when the processor marks their item as video;
@@ -2559,8 +2602,8 @@ Classification is enabled only for multimodal engines: text-only requests to
 such engines receive `text`, whereas `--language-model-only` deployments keep
 only the existing unclassified series. This intentionally avoids adding a
 second set of observations to text-only engines.
-Classified TTFT and TPOT histograms share the unclassified series' bucket bounds;
-relay events retain each original sample value.
+Classified TTFT and TPOT histograms share the unclassified series' bucket bounds.
+The classified TPOT series uses the same chunk mean and token weight.
 
 ## Process replacement boundary
 

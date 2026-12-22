@@ -117,7 +117,7 @@ def test_dense_handoff_follows_loaded_drafter(algorithm, backend, method, role):
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_dspark_handoff_only_for_a_real_prefill_window(role):
+def test_dspark_variants_require_pd_draft_probs_on_both_roles(role):
     from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
         DeepseekV41DSpark,
     )
@@ -125,7 +125,7 @@ def test_dspark_handoff_only_for_a_real_prefill_window(role):
 
     args = _args(disaggregation_mode=role, speculative_algorithm="DSPARK")
     assert needs_pd_draft_probs(args, DSpark)
-    assert not needs_pd_draft_probs(args, DeepseekV41DSpark)
+    assert needs_pd_draft_probs(args, DeepseekV41DSpark)
 
 
 @pytest.mark.parametrize("role,tp", [("prefill", 8), ("decode", 1)])

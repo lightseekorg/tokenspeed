@@ -26,8 +26,7 @@ from dataclasses import dataclass
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
     DSAIndexCandidatePages,
-    dsa_decode_index_candidates,
-    dsa_decode_index_candidates_supported,
+    DSAIndexCandidatePlan,
     dsa_index_candidates,
     dsa_index_candidates_accepts_pages,
     dsa_merge_candidates,
@@ -36,6 +35,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_select_owned_topm,
     dsa_select_owned_topm_supported,
     dsa_send_owned_topm,
+    plan_dsa_decode_index_candidates,
     plan_dsa_index_candidates,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
@@ -77,6 +77,7 @@ def _tile_rows(
     max_logits_bytes: int | None,
     *,
     logits_dtype: torch.dtype,
+    query_group_size: int | None = None,
 ) -> int:
     """Query rows per candidate tile: the logits budget, else every row,
     never more than 32-bit logits offsets allow."""
@@ -87,6 +88,10 @@ def _tile_rows(
     limit = max(1, _MAX_TILE_LOGITS // padded_width)
     if max_logits_bytes is not None and max_logits_bytes > 0:
         limit = min(limit, max(1, max_logits_bytes // (width * element_bytes)))
+    # Cutting a verify window makes every row in the tile a separate request.
+    # Preserve complete windows whenever one fits in the tile.
+    if query_group_size is not None and 1 < query_group_size <= limit < rows:
+        limit -= limit % query_group_size
     return min(rows, limit)
 
 
@@ -293,17 +298,20 @@ def merge_index_candidates_row_owner(
 class DCPIndexMetadata:
     """Layer-invariant inputs of :func:`select_dsa_topk` for one forward's rows.
 
-    Every indexer layer of a forward scores the same rows against the same
-    page table, so the local table, the row geometry and the compact owned
-    pages are built once and read by every layer. ``pages`` is ``None`` when
-    the candidate leaf compacts per call, or when per-tile compaction bounds
-    memory (prefill). All tensors have fixed shapes, so a captured build
+    Every layer scores the same query rows against the same local table.
+    Decode plans share tile views of the compact pages. Prefill stores
+    compact pages only when the owned width is known and fits the budget.
+    All tensors have fixed shapes, so a captured build
     refreshes them from the live page table and lengths on replay.
 
     ``columns`` is the owned width the rows are tiled by: ``pages``, when
     planned, are that wide, and otherwise every tile plans its own pages at
     it. ``None`` tiles by the table's width (decode's static width, or a leaf
     that compacts the whole table per call).
+
+    Decode fixes ``tile_rows`` at preparation. Each entry in ``candidate_plans``
+    serves the corresponding slice of the compact pages for every layer.
+    The logits budget also bounds how many tiles one exchange can join.
 
     ``index_k_format`` names the plane's format for the candidate leaf where
     its dtype does not (``"mxfp4"``); ``None`` reads it off the dtype.
@@ -318,6 +326,9 @@ class DCPIndexMetadata:
     logits_dtype: torch.dtype
     columns: int | None = None
     index_k_format: str | None = None
+    tile_rows: int | None = None
+    candidate_plans: tuple[DSAIndexCandidatePlan, ...] = ()
+    max_logits_bytes: int | None = None
 
 
 # Above this, plan pages per tile: forward-wide pages stay live across MoE peaks.
@@ -381,21 +392,21 @@ def build_dcp_index_metadata(
     logits_dtype: torch.dtype,
     placement: CachePlacement,
     page_size: int,
+    topk: int | None = None,
+    max_logits_bytes: int | None = None,
     columns: int | None = None,
     index_k_format: str | None = None,
 ) -> DCPIndexMetadata:
-    """Resolve owned pages once for every indexer layer of a forward.
+    """Prepare the local page table and query rows for KVP selection.
 
-    ``q``, ``weights`` and ``index_k_cache`` select the candidate leaf the
-    pages are planned for; any indexer layer's tensors serve every layer.
-    ``query_group_size`` is the decode verify width, or None for prefill.
+    Decode supplies ``topk`` and ``query_group_size``. Each tile gets a scorer
+    and any required schedule after page compaction. ``max_logits_bytes``
+    bounds the tiles and exchanges, including the last partial tile.
 
-    ``columns`` (a prefill's) bounds the pages any row owns on any rank
-    (``placement.max_owned_index_pages``) and plans the pages that wide, so
-    tiles cover proportionally more rows. Pages that would exceed
-    ``_MAX_FORWARD_PAGES_BYTES`` are not planned here; :func:`select_dsa_topk`
-    plans each tile's at the same width. ``None`` plans the table's width
-    (decode's static width).
+    Prefill passes ``query_group_size=None``. When the per-rank page bound
+    (``columns``) is known, compact once up to ``_MAX_FORWARD_PAGES_BYTES``.
+    Otherwise each tile compacts its own pages. The logits budget can vary
+    by layer, so prefill supplies it at selection.
     """
     local_table = _local_index_table(page_table, placement, page_size)
     query_requests = query_requests.contiguous()
@@ -411,9 +422,48 @@ def build_dcp_index_metadata(
         logits_dtype,
     )
     pages = None
-    if (
-        columns is None
-        or q.shape[0] * columns * _PAGES_BYTES_PER_COLUMN <= _MAX_FORWARD_PAGES_BYTES
+    tile_rows = None
+    candidate_plans = ()
+    if query_group_size is not None and columns is None and q.shape[0]:
+        if topk is None:
+            raise ValueError("KVP decode planning requires topk")
+        if query_requests.shape != (q.shape[0],):
+            raise ValueError("KVP decode requests must match query rows")
+        decode_pages = DSAIndexCandidatePages.for_decode(
+            local_table,
+            query_requests,
+            causal_lens,
+            page_size=page_size,
+            query_group_size=query_group_size,
+        )
+        rows = q.shape[0]
+        tile_rows = _tile_rows(
+            rows,
+            local_table.shape[1],
+            page_size,
+            max_logits_bytes,
+            logits_dtype=logits_dtype,
+            query_group_size=query_group_size,
+        )
+        plans = []
+        for start in range(0, rows, tile_rows):
+            end = min(start + tile_rows, rows)
+            plans.append(
+                plan_dsa_decode_index_candidates(
+                    q[start:end],
+                    weights[start:end],
+                    index_k_cache,
+                    decode_pages.rows(start, end),
+                    page_size=page_size,
+                    topk=topk,
+                    logits_dtype=logits_dtype,
+                    index_k_format=index_k_format,
+                )
+            )
+        candidate_plans = tuple(plans)
+    elif (
+        columns is not None
+        and q.shape[0] * columns * _PAGES_BYTES_PER_COLUMN <= _MAX_FORWARD_PAGES_BYTES
     ):
         pages = plan_dsa_index_candidates(
             q,
@@ -436,8 +486,11 @@ def build_dcp_index_metadata(
         pages,
         placement,
         logits_dtype,
-        columns,
-        index_k_format,
+        columns=columns,
+        index_k_format=index_k_format,
+        tile_rows=tile_rows,
+        candidate_plans=candidate_plans,
+        max_logits_bytes=max_logits_bytes,
     )
 
 
@@ -445,107 +498,54 @@ def select_dsa_topk(
     q: torch.Tensor,
     weights: torch.Tensor,
     index_k_cache: torch.Tensor,
-    page_table: torch.Tensor,
-    query_requests: torch.Tensor,
-    causal_lens: torch.Tensor,
+    metadata: DCPIndexMetadata,
     *,
-    logits_dtype: torch.dtype,
-    placement: CachePlacement,
     page_size: int,
     topk: int,
     softmax_scale: float,
     initial_tokens: int,
     local_tokens: int,
     max_logits_bytes: int | None,
-    metadata: DCPIndexMetadata | None = None,
-    row_owner: bool = False,
-    columns: int | None = None,
+    row_owner: bool,
     q_scales: torch.Tensor | None = None,
-    query_group_size: int = 1,
-    index_k_format: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return request-relative global Top-K from local Index-K pages.
+    """Return global logical top-k positions and counts for the prepared rows.
 
-    Metadata has global positions throughout. Only cache addresses are local;
-    global Top-K precedes the attention-side ownership mask and LSE reduction.
-    Query tiling targets logical logits in the requested dtype;
-    kernel padding and selection scratch require additional memory.
-    A ``max_logits_bytes`` of ``None`` or ``0`` scores all rows in one tile,
-    up to the 2**31 logits elements that 32-bit row offsets address, and
-    exchanges every row's local candidates once for one global merge. A
-    positive budget also bounds an exchange: consecutive whole tiles join one
-    exchange while its gathered records and merge scores
-    (``degree * topk * 12`` bytes per row) fit, and a tile that alone exceeds
-    the budget is exchanged by itself.
-    ``metadata`` from :func:`build_dcp_index_metadata` for these rows replaces
-    the per-call table resolution; without it, tiles compact their own rows.
-    ``row_owner`` merges each row on one rank of a multi-rank group
-    (:func:`merge_index_candidates_row_owner`) instead of on every rank, with
-    the same selection; its exchange holds ``topk * 24`` bytes per row. It
-    needs the int32 positions and BF16 or FP32 scores CUDA candidate leaves emit.
-    ``columns`` tiles a call without ``metadata`` by that owned width, each
-    tile planning its pages at it, as ``build_dcp_index_metadata``'s
-    ``columns`` does (metadata carries its own). An owned-width tile also
-    stays within the rows one exchange of the call's kind (``row_owner`` or
-    not) fits, or the table-width tile where that is larger, so no exchange
-    outgrows the table-width plan's.
-    ``q_scales`` is the FP32 ``[rows, index_heads]`` scale of FP8 E4M3
-    queries, or the int32 UE8M0 scale words of mxfp4 (uint8) ones, its rows
-    aligned with ``q``'s and sliced to each tile like them; None for BF16
-    queries. ``query_group_size`` consecutive rows form one request's verify
-    window and share key tiles,
-    each row keeping its own causal length. A tile whose first or end row is
-    not a multiple of it scores its rows in groups of one.
-    ``index_k_format`` names the plane's format where its dtype does not
-    (``"mxfp4"``), as :class:`DCPIndexMetadata`'s does; ``metadata`` must
-    carry the same.
+    Decode reuses the tile and exchange budget from build_dcp_index_metadata.
+    Prefill tiles by the layer's max_logits_bytes. None or zero permits one
+    tile up to the 32-bit logits offset limit. Exchanges combine whole tiles
+    within the same budget, with at least one tile per exchange.
+
+    With row_owner, one rank merges each row and shares the result. Otherwise
+    every rank merges all rows. Query scales follow the rows of q and weights.
     """
-    if q.shape[0] == 0:
-        return (
-            torch.empty((0, topk), device=q.device, dtype=torch.int32),
-            torch.empty(0, device=q.device, dtype=torch.int32),
+    if metadata.query_requests.shape != (q.shape[0],):
+        raise ValueError("DCP index metadata was built for other rows")
+    if not q.shape[0]:
+        return q.new_empty((0, topk), dtype=torch.int32), q.new_empty(
+            (0,), dtype=torch.int32
         )
-    if metadata is None:
-        local_table = _local_index_table(page_table, placement, page_size)
-        metadata = DCPIndexMetadata(
-            page_table,
-            local_table,
-            query_requests,
-            causal_lens,
-            None,
-            placement,
-            logits_dtype,
-            _owned_columns(
-                columns,
-                q,
-                weights,
-                index_k_cache,
-                local_table,
-                page_size,
-                index_k_format,
-                logits_dtype,
-            ),
-            index_k_format,
-        )
-    elif columns is not None:
-        raise ValueError("DCP index metadata carries its own columns")
-    elif (
-        metadata.placement != placement
-        or metadata.page_table.shape != page_table.shape
-        or metadata.query_requests.shape != (q.shape[0],)
-        or metadata.index_k_format != index_k_format
-        or metadata.logits_dtype != logits_dtype
-    ):
-        raise ValueError(
-            "DCP index metadata was built for another placement, table or rows"
-        )
+    placement = metadata.placement
+    logits_dtype = metadata.logits_dtype
     rows, table_columns = q.shape[0], metadata.local_page_table.shape[1]
     degree = len(placement.group)
     # One rank merges its rows alone either way.
     row_owner = row_owner and degree > 1
-    tile_rows = _tile_rows(
-        rows, table_columns, page_size, max_logits_bytes, logits_dtype=logits_dtype
-    )
+    if metadata.tile_rows is not None:
+        if max_logits_bytes is not None and max_logits_bytes != (
+            metadata.max_logits_bytes or 0
+        ):
+            raise ValueError("Decode logits budget differs from the prepared metadata")
+        max_logits_bytes = metadata.max_logits_bytes
+        tile_rows = metadata.tile_rows
+    else:
+        tile_rows = _tile_rows(
+            rows,
+            table_columns,
+            page_size,
+            max_logits_bytes,
+            logits_dtype=logits_dtype,
+        )
     if metadata.columns is not None:
         tile_rows = _owned_tile_rows(
             rows,
@@ -559,7 +559,12 @@ def select_dsa_topk(
             logits_dtype=logits_dtype,
         )
     exchange_rows = _exchange_rows(
-        rows, tile_rows, degree, topk, max_logits_bytes, row_owner=row_owner
+        rows,
+        tile_rows,
+        degree,
+        topk,
+        max_logits_bytes,
+        row_owner=row_owner,
     )
 
     def score_tile(start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -576,7 +581,6 @@ def select_dsa_topk(
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
             q_scales=q_scales,
-            query_group_size=query_group_size,
         )
 
     def exchange(first: int, last: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -585,7 +589,10 @@ def select_dsa_topk(
         )
         if not row_owner:
             return merge_index_candidates(
-                offsets, scores, topk=topk, group=placement.group
+                offsets,
+                scores,
+                topk=topk,
+                group=placement.group,
             )
         if not _exchanges_packed_records(offsets, scores):
             raise ValueError(
@@ -613,27 +620,34 @@ def select_dsa_topk(
     return indices, lengths
 
 
-def _tile_pages(
+def _tile_inputs(
     q: torch.Tensor,
     weights: torch.Tensor,
     index_k_cache: torch.Tensor,
     metadata: DCPIndexMetadata,
     start: int,
     end: int,
+    *,
     page_size: int,
-) -> DSAIndexCandidatePages | None:
-    """Candidate pages for query rows ``[start, end)``: the forward's planned
-    pages sliced to them, None when tiles are not planned at an owned width,
-    else this tile's pages planned ``metadata.columns`` wide. Raises when the
-    candidate leaf cannot score planned pages."""
+    forced: bool,
+) -> tuple[DSAIndexCandidatePages | None, DSAIndexCandidatePlan | None]:
+    """Return either compact pages for general scoring or a bound decode plan."""
+    if metadata.tile_rows is not None:
+        tile = metadata.tile_rows
+        if start % tile or end != min(start + tile, metadata.query_requests.numel()):
+            raise ValueError("Candidate rows do not match the prepared decode tile")
+        plan = metadata.candidate_plans[start // tile]
+        # Forced windows use the general scorer on the same compact pages.
+        return (plan.pages, None) if forced else (None, plan)
     if metadata.pages is not None:
-        return metadata.pages.rows(start, end)
+        return metadata.pages.rows(start, end), None
+
     if metadata.columns is None:
-        return None
+        return None, None
     # Plan this tile's pages, or the leaf would size its logits by the whole table.
     pages = plan_dsa_index_candidates(
-        q[start:end],
-        weights[start:end],
+        q,
+        weights,
         index_k_cache,
         metadata.local_page_table,
         metadata.query_requests[start:end],
@@ -648,7 +662,7 @@ def _tile_pages(
         raise RuntimeError(
             "owned-width index tiles need a candidate leaf that scores planned pages"
         )
-    return pages
+    return pages, None
 
 
 def _score_rows(
@@ -665,13 +679,25 @@ def _score_rows(
     initial_tokens: int,
     local_tokens: int,
     q_scales: torch.Tensor | None,
-    query_group_size: int,
     scores_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Local candidates of rows ``[start, end)`` in one tile."""
+    """Score local candidates before either kind of cross-rank exchange."""
+    q = q[start:end]
+    weights = weights[start:end]
+    q_scales = None if q_scales is None else q_scales[start:end]
+    pages, plan = _tile_inputs(
+        q,
+        weights,
+        index_k_cache,
+        metadata,
+        start,
+        end,
+        page_size=page_size,
+        forced=bool(initial_tokens or local_tokens),
+    )
     return dsa_index_candidates(
-        q[start:end],
-        weights[start:end],
+        q,
+        weights,
         index_k_cache,
         metadata.local_page_table,
         metadata.query_requests[start:end],
@@ -682,93 +708,12 @@ def _score_rows(
         initial_tokens=initial_tokens,
         local_tokens=local_tokens,
         solution=None,
-        pages=_tile_pages(q, weights, index_k_cache, metadata, start, end, page_size),
+        pages=pages,
+        plan=plan,
         scores_out=scores_out,
-        q_scales=None if q_scales is None else q_scales[start:end],
-        query_group_size=(
-            query_group_size
-            if start % query_group_size == 0 and end % query_group_size == 0
-            else 1
-        ),
+        q_scales=q_scales,
         index_k_format=metadata.index_k_format,
         logits_dtype=metadata.logits_dtype,
-    )
-
-
-def _score_owned_rows(
-    q: torch.Tensor,
-    weights: torch.Tensor,
-    index_k_cache: torch.Tensor,
-    metadata: DCPIndexMetadata,
-    *,
-    page_size: int,
-    topk: int,
-    softmax_scale: float,
-    initial_tokens: int,
-    local_tokens: int,
-    q_scales: torch.Tensor | None,
-    query_group_size: int,
-    scores_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score the owned top-k's decode rows into their local candidates.
-
-    The KVP decode candidates op serves them where it can (BF16 queries, no
-    mandatory windows, planned pages), else :func:`_score_rows` in one tile.
-    Host values only, the same on every rank.
-    """
-    rows = q.shape[0]
-    pages = _tile_pages(q, weights, index_k_cache, metadata, 0, rows, page_size)
-    # A plane without a stated format holds its dtype's; mxfp4 is always stated.
-    index_k_format = metadata.index_k_format or (
-        "bf16" if index_k_cache.dtype == torch.bfloat16 else "fp8_scaled"
-    )
-    if (
-        pages is not None
-        and metadata.logits_dtype == torch.float32
-        and q_scales is None
-        and q.dtype == torch.bfloat16
-        and initial_tokens == 0
-        and local_tokens == 0
-        and dsa_decode_index_candidates_supported(
-            requests=rows // query_group_size,
-            index_heads=q.shape[1],
-            head_dim=q.shape[2],
-            page_size=page_size,
-            topk=topk,
-            query_group_size=query_group_size,
-            index_k_format=index_k_format,
-            solution=None,
-        )
-    ):
-        return dsa_decode_index_candidates(
-            q,
-            weights,
-            index_k_cache,
-            pages,
-            row_lengths=metadata.causal_lens,
-            query_group_size=query_group_size,
-            page_size=page_size,
-            topk=topk,
-            softmax_scale=softmax_scale,
-            index_k_format=index_k_format,
-            solution=None,
-            scores_out=scores_out,
-        )
-    return _score_rows(
-        q,
-        weights,
-        index_k_cache,
-        metadata,
-        0,
-        rows,
-        page_size=page_size,
-        topk=topk,
-        softmax_scale=softmax_scale,
-        initial_tokens=initial_tokens,
-        local_tokens=local_tokens,
-        q_scales=q_scales,
-        query_group_size=query_group_size,
-        scores_out=scores_out,
     )
 
 
@@ -783,11 +728,13 @@ def owned_dsa_topk_fits(
     """Whether :func:`select_owned_dsa_topk`, gathering ``rider_bytes`` per
     rank with the scores, serves ``metadata``'s rows in one tile. Host values
     only, the same on every rank."""
-    columns = metadata.columns or metadata.local_page_table.shape[1]
-    if (
-        _tile_rows(rows, columns, page_size, None, logits_dtype=metadata.logits_dtype)
-        < rows
-    ):
+    tile_rows = metadata.tile_rows
+    if tile_rows is None:
+        columns = metadata.columns or metadata.local_page_table.shape[1]
+        tile_rows = _tile_rows(
+            rows, columns, page_size, None, logits_dtype=metadata.logits_dtype
+        )
+    if tile_rows < rows:
         return False
     return dsa_select_owned_candidates_supported(
         ranks=len(metadata.placement.group),
@@ -851,7 +798,6 @@ def select_owned_dsa_topk(
     rider: torch.Tensor | None,
     rider_ready: Callable[[], None] | None,
     q_scales: torch.Tensor | None,
-    query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -888,8 +834,6 @@ def select_owned_dsa_topk(
             rider's producer; None when ``rider`` is already ordered.
         q_scales: FP32 ``[rows, index_heads]`` scales of FP8 queries, int32
             UE8M0 scale words of mxfp4 ones, or None.
-        query_group_size: Consecutive rows of one request's verify window,
-            as in :func:`select_dsa_topk`.
         out: Preallocated int32 ``[rows, topk]`` local slots.
         lens_out: Preallocated int32 ``[rows]`` counts.
 
@@ -904,6 +848,8 @@ def select_owned_dsa_topk(
     rows = q.shape[0]
     if metadata.query_requests.shape != (rows,):
         raise ValueError("DCP index metadata was built for other rows")
+    if metadata.tile_rows is not None and metadata.tile_rows < rows:
+        raise ValueError("Owned decode top-k requires one complete tile")
     if rider is not None and (
         rider.dtype != torch.uint8
         or rider.dim() != 2
@@ -931,7 +877,6 @@ def select_owned_dsa_topk(
             rider=rider,
             rider_ready=rider_ready,
             q_scales=q_scales,
-            query_group_size=query_group_size,
             out=out,
             lens_out=lens_out,
         )
@@ -949,7 +894,6 @@ def select_owned_dsa_topk(
             rider=rider,
             rider_ready=rider_ready,
             q_scales=q_scales,
-            query_group_size=query_group_size,
             out=out,
             lens_out=lens_out,
         )
@@ -958,18 +902,19 @@ def select_owned_dsa_topk(
         local, gather = prepare_score_gather((rows, topk), score_dtype, q, group, rider)
     else:
         local = torch.empty((rows, topk), device=q.device, dtype=score_dtype)
-    positions, _ = _score_owned_rows(
+    positions, _ = _score_rows(
         q,
         weights,
         index_k_cache,
         metadata,
+        0,
+        rows,
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
         initial_tokens=initial_tokens,
         local_tokens=local_tokens,
         q_scales=q_scales,
-        query_group_size=query_group_size,
         scores_out=local,
     )
     # The rider's producer may run beside the scoring until here.
@@ -1009,7 +954,6 @@ def _select_owned_topm(
     rider: torch.Tensor | None,
     rider_ready: Callable[[], None] | None,
     q_scales: torch.Tensor | None,
-    query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -1026,18 +970,19 @@ def _select_owned_topm(
     region = owned_scores(rows * topk * score_dtype.itemsize, group)
     # Peers read them until the value exchange, which each rank enters after its selection.
     scores = region.local.view(score_dtype).view(rows, topk)
-    positions, _ = _score_owned_rows(
+    positions, _ = _score_rows(
         q,
         weights,
         index_k_cache,
         metadata,
+        0,
+        rows,
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
         initial_tokens=initial_tokens,
         local_tokens=local_tokens,
         q_scales=q_scales,
-        query_group_size=query_group_size,
         scores_out=scores,
     )
     sent = _owned_topm_sent(topk)
@@ -1082,7 +1027,6 @@ def _merge_owned_dsa_topk(
     rider: torch.Tensor | None,
     rider_ready: Callable[[], None] | None,
     q_scales: torch.Tensor | None,
-    query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -1090,18 +1034,19 @@ def _merge_owned_dsa_topk(
     every rank's local candidates (:func:`gather_owned_topk`)."""
     group = metadata.placement.group
     scores = torch.empty((q.shape[0], topk), device=q.device, dtype=torch.float32)
-    positions, _ = _score_owned_rows(
+    positions, _ = _score_rows(
         q,
         weights,
         index_k_cache,
         metadata,
+        0,
+        q.shape[0],
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
         initial_tokens=initial_tokens,
         local_tokens=local_tokens,
         q_scales=q_scales,
-        query_group_size=query_group_size,
         scores_out=scores,
     )
     gathered_rider = None

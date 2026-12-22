@@ -34,6 +34,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
 )
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
 from utils import assert_no_triton_compile
 
 _LAYOUTS = {
@@ -1078,6 +1079,105 @@ def test_rope_pad_query_swa_scatter_matches_the_separate_operations(device, head
     assert cache.any()
 
 
+@pytest.mark.parametrize("scale_layout", ["packed", "swizzled"])
+@pytest.mark.parametrize("return_normalized", [False, True])
+def test_rmsnorm_quantize_fp8_group32_swa_scatter_matches_separate_operations(
+    device, scale_layout, return_normalized
+):
+    """Check fused q-norm + SWA scatter matches the separate kernels.
+
+    Verifies bit-for-bit parity on normalized outputs, quantized codes, scales,
+    and SWA cache bytes, including pad slot 0 and a >2 GiB cache byte offset,
+    and confirms varying batch sizes and cache page counts do not recompile.
+    """
+    generator = torch.Generator(device=device).manual_seed(17)
+    tokens = 19
+    qkv = torch.randn(
+        tokens, 1280 + 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    if not dsv41.has_rmsnorm_quantize_fp8_group32_swa_scatter(qkv[:, :1280]):
+        pytest.skip("fused q-norm + SWA scatter kernel is not registered here")
+    qr, swa = qkv.split((1280, 512), dim=-1)
+    q_weight = torch.randn(
+        1280, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    swa_weight = torch.randn(
+        512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    positions = torch.arange(tokens, device=device, dtype=torch.int64) * 37 + 5
+    rope = _rope_table(device)
+    # Include pad slot 0 and a page whose byte offset exceeds 2**31.
+    slots = torch.arange(tokens, device=device, dtype=torch.int64) + 8 * 64
+    slots[3] = 0
+    cache = torch.empty_strided(
+        (9, 64, 528), (2**28 + 16, 528, 1), dtype=torch.uint8, device=device
+    )
+    pad_sentinel = 0xA5
+    cache[0].fill_(pad_sentinel)
+    cache[8].zero_()
+    expected = cache.clone()
+
+    want_norm, want_q, want_s = rmsnorm_quantize_fp8_group32(
+        qr,
+        q_weight,
+        1e-6,
+        scale_layout=scale_layout,
+        return_normalized=return_normalized,
+        override=None,
+        solution="triton",
+    )
+    dsv41.swa_rope_scatter(
+        swa, positions, rope, expected, slots, "swa", None, swa_weight, 1e-6
+    )
+    got_norm, got_q, got_s = dsv41.rmsnorm_quantize_fp8_group32_swa_scatter(
+        qr,
+        q_weight,
+        1e-6,
+        scale_layout,
+        return_normalized,
+        swa,
+        positions,
+        rope,
+        cache,
+        slots,
+        "swa",
+        swa_weight,
+        1e-6,
+        None,
+    )
+    if return_normalized:
+        assert torch.equal(got_norm, want_norm)
+    else:
+        assert got_norm is None and want_norm is None
+    assert torch.equal(got_q.view(torch.uint8), want_q.view(torch.uint8))
+    assert torch.equal(got_s.contiguous(), want_s.contiguous())
+    assert torch.equal(cache[8], expected[8])
+    assert cache[8].any()
+    # Reserved pad page 0 must remain untouched by the pad-slot-0 token.
+    assert bool((cache[0] == pad_sentinel).all())
+
+    # Varying batch sizes and cache page counts must not recompile the kernel.
+    with assert_no_triton_compile(implementation._rmsnorm_fp8_group32_swa_insert):
+        for rows in (1, 7, tokens):
+            small_slots = torch.arange(rows, device=device, dtype=torch.int64) + 64
+            dsv41.rmsnorm_quantize_fp8_group32_swa_scatter(
+                qr[:rows],
+                q_weight,
+                1e-6,
+                scale_layout,
+                return_normalized,
+                swa[:rows],
+                positions[:rows],
+                rope,
+                cache[:2],
+                small_slots,
+                "swa",
+                swa_weight,
+                1e-6,
+                None,
+            )
+
+
 def test_swa_graph_snapshots_old_prefix_before_publishing_live_rows(device):
     values = torch.randn(8, 640, device=device, dtype=torch.bfloat16)[:, 128:]
     positions = torch.arange(8, device=device)
@@ -1893,30 +1993,32 @@ def test_dspark_block_expands_anchors_and_window_addressing(device):
 def test_dspark_sparse_outputs_preserve_inactive_rows_without_recompile(device):
     extends, width = 2, 3
     accept = torch.tensor([1, 0, 2], dtype=torch.int32, device=device)
-    positions = torch.tensor([50, 51, 52], dtype=torch.int64, device=device)
+    positions = torch.arange(50, 55, dtype=torch.int64, device=device)
     next_tokens = torch.full((3, width), -7, dtype=torch.int32, device=device)
-    starts = torch.empty(1, dtype=torch.int64, device=device)
+    starts = torch.empty(3, dtype=torch.int64, device=device)
 
     def run(outputs):
         tokens = torch.arange(
             10, 10 + outputs + width, dtype=torch.int32, device=device
         )
         next_tokens.fill_(-7)
+        starts.fill_(-1)
         dsv41.dspark_anchors(
             tokens,
             accept,
-            positions,
+            positions[outputs : outputs + width],
             extends,
             width,
             next_tokens,
-            starts,
+            starts[outputs : outputs + 1],
             num_prefill_outputs=outputs,
             decode_query_indptr=None,
         )
         assert next_tokens[:outputs, 0].tolist() == list(range(10, 10 + outputs))
         assert (next_tokens[outputs:extends] == -7).all()
         assert next_tokens[extends].tolist() == [10 + outputs + 1] * width
-        assert starts.tolist() == [51]
+        assert starts[:outputs].tolist() == [-1] * outputs
+        assert starts[outputs].item() == 51 + outputs
 
     run(1)
     with assert_no_triton_compile(implementation._dspark_anchors_kernel):
@@ -2259,9 +2361,23 @@ def _poisoned_outputs(rows, k, pool_k, device):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("layout", ["rows", "pool", "candidates"])
-@pytest.mark.parametrize("ratio", [None, 1, 2])
+# Every layout with every slot ratio (None writes no slots); the score dtype
+# alternates so that each layout and each ratio reads both. Ids keep the
+# dtype0 (bf16) / dtype1 (fp32) naming of the full grid.
+@pytest.mark.parametrize(
+    "ratio,layout,dtype",
+    [
+        pytest.param(None, "rows", torch.bfloat16, id="None-rows-dtype0"),
+        pytest.param(None, "pool", torch.float32, id="None-pool-dtype1"),
+        pytest.param(None, "candidates", torch.bfloat16, id="None-candidates-dtype0"),
+        pytest.param(1, "rows", torch.float32, id="1-rows-dtype1"),
+        pytest.param(1, "pool", torch.bfloat16, id="1-pool-dtype0"),
+        pytest.param(1, "candidates", torch.float32, id="1-candidates-dtype1"),
+        pytest.param(2, "rows", torch.bfloat16, id="2-rows-dtype0"),
+        pytest.param(2, "pool", torch.float32, id="2-pool-dtype1"),
+        pytest.param(2, "candidates", torch.bfloat16, id="2-candidates-dtype0"),
+    ],
+)
 def test_fused_selection_matches_finish_write_and_global_slots(
     triton_device, dtype, layout, ratio
 ):

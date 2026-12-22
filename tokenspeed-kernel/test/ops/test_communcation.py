@@ -91,8 +91,8 @@ def token_cases(world_size: int) -> List[List[int]]:
     if world_size >= 4:
         cases.append([1, 20, 3] + [0] * (world_size - 3))
         cases.append([64, 65, 63] + [0] * (world_size - 3))
-        # More than three 2 MiB chunks, with owners crossing chunk boundaries.
-        cases.append([367, 0, 732, 5] + [0] * (world_size - 4))
+        # Fills the workspace: eight slots of an eighth each, with owners crossing slot boundaries.
+        cases.append([1500, 0, 1600, 9] + [0] * (world_size - 4))
         cases.append([0] * world_size)
     else:
         cases.append([3] + [0] * (world_size - 1))

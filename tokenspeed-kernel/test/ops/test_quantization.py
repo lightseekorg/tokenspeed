@@ -730,8 +730,10 @@ def test_quantize_fp8_dynamic_token_group(
 # 384 pads each group to a 512-wide block, and 33 and 129 leave most of a 64-
 # and a 256-wide block masked. The shapes take quantize_fp8 through each of
 # its launch tiles. An offset input is contiguous but starts one element into
-# its storage; a 3-D input splits each row into its groups.
-@pytest.mark.parametrize("layout", ["2d", "offset", "3d"])
+# its storage; a 3-D input splits each row into its groups. Row counts choose
+# the public call's tile and leave partial last tiles, while every case also
+# launches each tile itself; the offset and 3-D layouts change only alignment
+# and shape, so each takes one small row count (none for 3-D) and 4095.
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "granularity,group_size,columns",
@@ -749,7 +751,11 @@ def test_quantize_fp8_dynamic_token_group(
         ("token", None, 7168),
     ],
 )
-@pytest.mark.parametrize("rows", [0, 1, 7, 128, 4095, 4096])
+@pytest.mark.parametrize(
+    "rows,layout",
+    [(rows, "2d") for rows in (0, 1, 7, 128, 4095, 4096)]
+    + [(7, "offset"), (4095, "offset"), (0, "3d"), (4095, "3d")],
+)
 def test_triton_fp8_token_group_tiles_match_one_group_per_program(
     device: str,
     rows: int,

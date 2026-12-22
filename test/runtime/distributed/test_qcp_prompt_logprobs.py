@@ -32,7 +32,7 @@ row, or without any row at all, join every collective.
 
 from __future__ import annotations
 
-import socket
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 
 import pytest
@@ -48,15 +48,9 @@ HIDDEN = 8
 VOCABS = {"torch": 64, "blockwise": 2 * 32768}
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
-def _worker(rank: int, port: int, logprob_order: str, errors) -> None:
+def _worker(rank: int, rendezvous: str, logprob_order: str, errors) -> None:
     try:
-        _run(rank, port, logprob_order)
+        _run(rank, rendezvous, logprob_order)
     except Exception:  # pragma: no cover - reported to the parent
         import traceback
 
@@ -163,7 +157,7 @@ def _forward(
     assert torch.equal(reference.next_token_logits, out.next_token_logits)
 
 
-def _run(rank: int, port: int, logprob_order: str) -> None:
+def _run(rank: int, rendezvous: str, logprob_order: str) -> None:
     from tokenspeed.runtime.distributed.comm_backend import registry
     from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -178,7 +172,7 @@ def _run(rank: int, port: int, logprob_order: str) -> None:
         rank=rank, world_size=WORLD, attn_tp_size=WORLD, attn_qcp_size=WORLD
     )
     pg_manager.init_distributed(
-        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+        mapping, distributed_init_method=rendezvous, backend="gloo"
     )
     group = mapping.attn.tp_group
     assert group == mapping.attn.qcp_group
@@ -253,9 +247,9 @@ def _run(rank: int, port: int, logprob_order: str) -> None:
 
 @pytest.mark.parametrize("logprob_order", ["torch", "blockwise"])
 def test_sharded_prompt_logprobs_equal_the_unsharded_forward(logprob_order):
-    port = _get_open_port()
+    rendezvous = file_rendezvous()
     errors = mp.Manager().dict()
-    mp.spawn(_worker, args=(port, logprob_order, errors), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(rendezvous, logprob_order, errors), nprocs=WORLD, join=True)
     if errors:
         raise RuntimeError("\n".join(f"rank {r}: {e}" for r, e in errors.items()))
 

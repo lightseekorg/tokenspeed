@@ -30,6 +30,9 @@ from tokenspeed_kernel.ops.attention.gdn._triton.chunk_scaled_dot_kkt import (
     chunk_scaled_dot_kkt_fwd,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.cumsum import chunk_local_cumsum
+from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    prepare_scaled_cu_seqlens,
+)
 from tokenspeed_kernel.ops.attention.gdn._triton.l2norm import l2norm_fwd
 from tokenspeed_kernel.ops.attention.gdn._triton.solve_tril import solve_tril
 from tokenspeed_kernel.ops.attention.gdn._triton.utils import (
@@ -52,20 +55,31 @@ def chunk_gated_delta_rule_fwd(
     cu_seqlens: torch.LongTensor | None = None,
     return_h: bool = False,
     state_checkpoints: GdnStateCheckpoints | None = None,
+    num_householder: int = 1,
+    decay_lower_bound: float | None = None,
+    cu_seqlens_sub: torch.LongTensor | None = None,
 ):
-    g = chunk_local_cumsum(g, chunk_size=64, cu_seqlens=cu_seqlens)
+    sub_bounds = cu_seqlens if num_householder == 1 else cu_seqlens_sub
+    g = chunk_local_cumsum(
+        g,
+        chunk_size=64,
+        cu_seqlens=cu_seqlens,
+        num_householder=num_householder,
+        decay_lower_bound=decay_lower_bound,
+        cu_seqlens_sub=sub_bounds,
+    )
     # obtain WY representation. u is actually the new v.
     A = chunk_scaled_dot_kkt_fwd(
-        k=k, beta=beta, g_cumsum=g, cu_seqlens=cu_seqlens, output_dtype=torch.float32
+        k=k, beta=beta, g_cumsum=g, cu_seqlens=sub_bounds, output_dtype=torch.float32
     )
-    A = solve_tril(A=A, cu_seqlens=cu_seqlens, output_dtype=k.dtype)
+    A = solve_tril(A=A, cu_seqlens=sub_bounds, output_dtype=k.dtype)
     w, u = recompute_w_u_fwd(
         k=k,
         v=v,
         beta=beta,
         A=A,
         g_cumsum=g,
-        cu_seqlens=cu_seqlens,
+        cu_seqlens=sub_bounds,
     )
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
@@ -74,8 +88,9 @@ def chunk_gated_delta_rule_fwd(
         g=g,
         initial_state=initial_state,
         output_final_state=output_final_state,
-        cu_seqlens=cu_seqlens,
+        cu_seqlens=sub_bounds,
         state_checkpoints=state_checkpoints,
+        num_householder=num_householder,
     )
     o = chunk_fwd_o(
         q=q,
@@ -85,6 +100,8 @@ def chunk_gated_delta_rule_fwd(
         g=g,
         scale=scale,
         cu_seqlens=cu_seqlens,
+        num_householder=num_householder,
+        cu_seqlens_sub=sub_bounds,
     )
     if SUPPRESS_LEVEL < 3 and not return_h:
         return g, o, A, final_state, None, None, None
@@ -112,6 +129,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         cu_seqlens: torch.LongTensor | None = None,
         use_qk_l2norm_in_kernel: bool = False,
         state_checkpoints: GdnStateCheckpoints | None = None,
+        num_householder: int = 1,
+        decay_lower_bound: float | None = None,
+        cu_seqlens_sub: torch.LongTensor | None = None,
     ):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
@@ -128,6 +148,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
             state_checkpoints=state_checkpoints,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
+            cu_seqlens_sub=cu_seqlens_sub,
         )
         return o.to(q.dtype), final_state
 
@@ -147,6 +170,9 @@ def chunk_gated_delta_rule(
     use_qk_l2norm_in_kernel: bool = False,
     output_h: bool = False,
     state_checkpoints: GdnStateCheckpoints | None = None,
+    *,
+    num_householder: int = 1,
+    decay_lower_bound: float | None = None,
 ):
     r"""
     Args:
@@ -217,15 +243,48 @@ def chunk_gated_delta_rule(
     assert (
         q.dtype != torch.float32
     ), "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
-    assert (
-        len(beta.shape) == 3
-    ), "beta must be of shape [B, T, H] if head_first=False, or [B, H, T] otherwise."
 
     if head_first:
         raise DeprecationWarning(
             "head_first is deprecated and will be removed in a future version. "
             "Please use head_first=False for now instead."
         )
+    if num_householder == 1:
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if beta.ndim == 4:
+            beta = beta.squeeze(3)
+        assert (
+            len(beta.shape) == 3
+        ), "beta must be of shape [B, T, H] if head_first=False, or [B, H, T] otherwise."
+        cu_seqlens_sub = cu_seqlens
+    else:
+        assert k.ndim == 5 and v.ndim == 5 and beta.ndim == 4, (
+            "GDP prefill expects head-major k [B, T, H, n, K], "
+            "v [B, T, HV, n, V], beta [B, T, HV, n]"
+        )
+        B, T_tok = q.shape[0], q.shape[1]
+        k = (
+            k.transpose(2, 3)
+            .contiguous()
+            .reshape(B, T_tok * num_householder, k.shape[2], k.shape[4])
+        )
+        v = (
+            v.transpose(2, 3)
+            .contiguous()
+            .reshape(B, T_tok * num_householder, v.shape[2], v.shape[4])
+        )
+        beta = (
+            beta.transpose(2, 3)
+            .contiguous()
+            .reshape(B, T_tok * num_householder, beta.shape[2])
+        )
+        if cu_seqlens is not None:
+            cu_seqlens_sub = prepare_scaled_cu_seqlens(cu_seqlens, num_householder)
+        else:
+            cu_seqlens_sub = None
     if cu_seqlens is not None:
         if q.shape[0] != 1:
             raise ValueError(
@@ -258,6 +317,9 @@ def chunk_gated_delta_rule(
             cu_seqlens=cu_seqlens,
             return_h=True,
             state_checkpoints=state_checkpoints,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
+            cu_seqlens_sub=cu_seqlens_sub,
         )
         o = o.to(q.dtype)
         return o, final_state, h
@@ -274,5 +336,8 @@ def chunk_gated_delta_rule(
             cu_seqlens,
             use_qk_l2norm_in_kernel,
             state_checkpoints,
+            num_householder,
+            decay_lower_bound,
+            cu_seqlens_sub,
         )
         return o, final_state

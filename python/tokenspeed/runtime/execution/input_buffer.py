@@ -26,11 +26,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from tokenspeed_kernel.ops.metadata import (
+    PrefillAdmission,
     PrefillTokenIds,
     PrepTape,
     Reg,
     prefill_input_rows,
-    uses_packed_prefill_metadata,
+    stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
@@ -79,6 +80,8 @@ class InputBuffers:
         self.state_write_padding_pool_index = state_write_padding_pool_index
         self.max_bs = max_bs
         self.all_extends_mid_chunk = False
+        # The last staged batch's request pool rows, on the host.
+        self.req_pool_indices_host: tuple[int, ...] = ()
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
@@ -495,6 +498,7 @@ class InputBuffers:
         # Request metadata still casts C++ vectors to lists on each read.
         # Cache repeated reads, especially inside the per-row all() below.
         req_pool_indices = forward_op.request_pool_indices
+        self.req_pool_indices_host = tuple(req_pool_indices)
         input_lengths = forward_op.input_lengths
 
         # CPU-side fast path: when the scheduler always emits a decode_input_ids
@@ -506,7 +510,7 @@ class InputBuffers:
         fresh_execution_slots = list(
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
-        packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
+        packed_extend = num_extends > 0 and stages_packed_prefill_inputs(self.device)
         if not packed_extend:
             row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
                 (3 * self.max_bs, torch.int64),
@@ -600,35 +604,20 @@ class InputBuffers:
         # directly, so the indexSelect + compute_position + seq_lens add are
         # all gone.
         if packed_extend:
-            rebound_slots = prefill_input_rows(
+            rebound_slots = self._stage_packed_prefill(
                 input_lengths,
                 req_pool_indices,
                 execution_slots,
                 fresh_execution_slots,
                 extend_prefix_lens,
                 prefill_lengths[:num_extends],
-                self._row_slots,
-                self.input_lengths_buf,
-                runtime_states.valid_cache_lengths,
-                self.extend_prefix_lens_buf,
-                self.extend_seq_lens_buf,
-                self.extend_prompt_lens_buf,
                 last_token_rows,
-                self.positions_buf,
-                self.seq_lens_buf,
-                self.input_ids_buf,
-                self.mrope_positions_buf,
-                self.state_write_req_pool_indices_buf,
+                runtime_states.valid_cache_lengths,
                 total_tokens,
-                self.state_write_padding_pool_index,
-                self.execution_slot_padding,
-                admission=admission,
-                token_ids=PrefillTokenIds(
-                    forward_op.input_ids,
-                    forward_op.shifted_input_ids,
-                    self.input_ids_buf if raw_ids is None else raw_ids,
-                    self.shifted_prefill_ids_buf,
-                ),
+                admission,
+                forward_op.input_ids,
+                forward_op.shifted_input_ids,
+                raw_ids,
             )
             self._fresh_execution_slots = self._row_slots[
                 0, : len(fresh_execution_slots)
@@ -705,7 +694,10 @@ class InputBuffers:
                     shifted_ids_cpu,
                     non_blocking=True,
                 )
-            elif self.mm_pad_substitute_ids:
+            elif (
+                self.mm_pad_substitute_ids
+                and is_mm_pad_value(forward_op.shifted_input_ids).any()
+            ):
                 # Media positions carry content-hash ids (prefix-cache keying);
                 # the draft embedding needs the modality's in-vocab token.
                 substitute_mm_pad_(
@@ -749,6 +741,109 @@ class InputBuffers:
                 self.seq_lens_buf[batch_size:].fill_(1)
             self.input_lengths_buf[batch_size:].zero_()
         return decode_input_ids, None
+
+    def _stage_packed_prefill(
+        self,
+        input_lengths,
+        request_slots,
+        execution_slots,
+        fresh_execution_slots,
+        extend_prefix_lens,
+        prompt_lengths,
+        last_token_rows: torch.Tensor,
+        valid_cache_lengths: torch.Tensor,
+        total_tokens: int,
+        admission: PrefillAdmission,
+        input_ids,
+        shifted_input_ids,
+        raw_ids: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Stage an extend or mixed batch into this buffer with one packed
+        upload and launch. Returns the device slots whose admission changed,
+        or None."""
+        return prefill_input_rows(
+            input_lengths,
+            request_slots,
+            execution_slots,
+            fresh_execution_slots,
+            extend_prefix_lens,
+            prompt_lengths,
+            self._row_slots,
+            self.input_lengths_buf,
+            valid_cache_lengths,
+            self.extend_prefix_lens_buf,
+            self.extend_seq_lens_buf,
+            self.extend_prompt_lens_buf,
+            last_token_rows,
+            self.positions_buf,
+            self.seq_lens_buf,
+            self.input_ids_buf,
+            self.mrope_positions_buf,
+            self.state_write_req_pool_indices_buf,
+            total_tokens,
+            self.state_write_padding_pool_index,
+            self.execution_slot_padding,
+            admission=admission,
+            token_ids=PrefillTokenIds(
+                input_ids,
+                shifted_input_ids,
+                self.input_ids_buf if raw_ids is None else raw_ids,
+                self.shifted_prefill_ids_buf,
+            ),
+        )
+
+    def warmup_packed_prefill(self, runtime_states: RuntimeStates) -> None:
+        """Compile the packed extend staging before serving.
+
+        Stages one prompt token for the padding slot, with the arguments a
+        served extend passes, then restores the padding row slots. The slot's
+        reset leaves its state at the values it starts with. With Engram,
+        prepares an empty batch's n-gram inputs the way a packed prefill does.
+        """
+        device = torch.device(self.device)
+        raw_ids = None
+        if self.ngram_previous_tokens_buf is not None:
+            raw_ids = torch.empty_like(self.input_ids_buf[:1])
+        self._stage_packed_prefill(
+            [1],
+            [self.state_write_padding_pool_index],
+            [self.execution_slot_padding],
+            [],
+            [0],
+            [1],
+            torch.empty(1, dtype=torch.int32, device=device),
+            runtime_states.valid_cache_lengths,
+            1,
+            runtime_states.prefill_admission([], [], []),
+            [1],
+            [1],
+            raw_ids,
+        )
+        self.reset_row_slots()
+        if raw_ids is not None:
+            # A packed Engram prefill's hash also writes the bounded model ids;
+            # its registered variants cover every tile size a prefill picks.
+            empty = self.ngram_seed_buf[:0]
+            prepare_ngram_inputs(
+                empty.view(0, self.ngram_previous_tokens_buf.shape[1] + 1),
+                empty,
+                empty,
+                self.req_pool_indices_buf[:0],
+                runtime_states.valid_cache_lengths,
+                empty,
+                runtime_states.ngram_accepted_tokens,
+                runtime_states.ngram_needs_seed,
+                raw_ids,
+                self.ngram_previous_tokens_buf[:1],
+                self.ngram_token_mask_buf[:1],
+                self.ngram_prefix_buf[:0],
+                self.ngram_hash_ids_buf[:1],
+                0,
+                runtime_states.input_vocab_size,
+                0,
+                self.ngram_hash_params,
+                bounded_ids=self.input_ids_buf[:0],
+            )
 
     def warmup_kernels(self, valid_cache_lengths: torch.Tensor) -> None:
         """Compile input-preparation kernels before serving.

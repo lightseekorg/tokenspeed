@@ -560,7 +560,9 @@ def gdn_retained_round_kernel(
         "ring_slot_stride",
         "ring_layer_stride",
         "page_stride",
-    ]
+    ],
+    # A single-layer writeback passes these tables from an odd 8-byte offset.
+    do_not_specialize_on_alignment=["conv_addresses", "conv_strides", "group_indices"],
 )
 def gdn_retained_conv_writeback_kernel(
     ring,

@@ -649,6 +649,7 @@ class NemotronHMoE(nn.Module):
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=self.experts.topk_output_format,
+            router_bias_space="score",
         )
         self.shared_experts = NemotronHSharedExpert(
             config, mapping, quant_config, f"{prefix}.shared_experts"

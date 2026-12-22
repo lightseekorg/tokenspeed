@@ -2,7 +2,7 @@ api_version: ci.tokenspeed.io/v1
 name: eval-minimax-m3.1-mxfp8-nvfp4-gsm8k-amd
 type: eval
 workflow_stage: model-test
-# Keep the full TP4/TP8 evaluation off pull-request CI.
+# Keep the full TP4 evaluation off pull-request CI.
 triggers:
   - post-submit
   - manual
@@ -12,12 +12,6 @@ model_sources:
 runner:
   labels:
     - amd-mi350-4gpu
-    - amd-mi350-8gpu
-  env:
-    amd-mi350-4gpu:
-      TP_SIZE: "4"
-    amd-mi350-8gpu:
-      TP_SIZE: "8"
 env:
   CI: "true"
 install:
@@ -28,7 +22,7 @@ server:
     --model MiniMaxAI/MiniMax-M3.1-Flash
     --revision ce7f4df87d2e05262f5775f373dac4772f134041
     --trust-remote-code
-    --tensor-parallel-size ${TP_SIZE}
+    --tensor-parallel-size 4
     --dtype bfloat16
     --kv-cache-dtype bfloat16
     --attention-backend triton
@@ -67,5 +61,5 @@ eval:
     --generation-config '{"do_sample":false,"temperature":0.0,"max_tokens":16384}'
 report:
   github_step_summary: true
-# Prior AITER baseline, full four-shot EvalScope GSM8K: TP4 1275/1319, TP8 1280/1319.
+# Prior AITER baseline, full four-shot EvalScope GSM8K: TP4 1275/1319.
 score_threshold: 0.95

@@ -1201,6 +1201,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             || self.cache_clear_started.is_some()
             || !self.in_flight.is_empty()
             || self.cache_ops.open() != 0
+            // A held pinned Host store: the next plan, having no forward,
+            // emits it, so the round must not wait first.
+            || self.scheduler.has_unplanned_write_backs()
             || self.replay_retirements_pending()
             // A handed slot's copy out is work: the next item leases it as
             // soon as the copy finishes, so the round polls instead of
@@ -1229,8 +1232,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn requests_idle(&self) -> bool {
         // The scheduler's counts are a pass over its requests per state: ask
         // for them only once the loop's own state says nothing runs.
+        // A held pinned Host store is cache work no plan has named yet: the
+        // next plan, having no forward, emits it.
         if !self.in_flight.is_empty()
             || self.cache_ops.open() != 0
+            || self.scheduler.has_unplanned_write_backs()
             || self.replay_retirements_pending()
             || self.outputs.num_running() != 0
             || self
@@ -2103,7 +2109,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             metrics.record_generation_tokens(self.outputs.take_generated_tokens());
             let (prompt_tokens, cache_hit_tokens) = self.outputs.take_request_tokens();
             metrics.record_request_tokens(prompt_tokens, cache_hit_tokens);
-            let request = self.outputs.take_request_metrics();
+            let (request, tpot_samples) = self.outputs.take_weighted_request_metrics();
             for (phase, seconds) in request.pd_phase_seconds {
                 metrics.observe_pd_phase(phase, seconds);
             }
@@ -2144,8 +2150,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             for seconds in request.decode_seconds {
                 metrics.observe_decode_time(seconds);
             }
-            for seconds in request.tpot_seconds {
-                metrics.observe_time_per_output_token(seconds);
+            for sample in tpot_samples {
+                metrics.observe_tpot_sample(sample);
             }
             for seconds in request.e2e_tpot_seconds {
                 metrics.observe_e2e_time_per_output_token(seconds);
@@ -4005,7 +4011,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && drained
                 && !self.controls.weights_busy()
                 && self.transfers_idle()
-                && self.cache_ops.open() == 0;
+                && self.cache_ops.open() == 0
+                && !self.scheduler.has_unplanned_write_backs();
             if checks_host {
                 // Start the cache budget after the last request, even if a
                 // write-back still holds pages. Vote on all three conditions
@@ -4066,7 +4073,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if matches!(drain, Drain::Reload)
             && (!self.transfers_idle() || !self.scheduler.storage_non_storage_clearable())
         {
-            // Capture writes KV pages a transfer or a Host write-back could still touch.
+            // Capture writes KV pages a transfer or a Host write-back could
+            // still touch. A held Host store no plan has emitted yet holds its
+            // ticket already, so storage_non_storage_clearable refuses it too.
             return Ok(());
         }
         if let Drain::Release(tags) = drain {

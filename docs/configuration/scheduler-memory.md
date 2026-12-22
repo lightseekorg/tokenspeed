@@ -31,15 +31,46 @@ cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
 L2 can hold startup for a long time. Setting any registration
 option, in either the `cuda` or `hip` spelling, keeps your choice.
 
-On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
-nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
-buffers are private anonymous memory that NUMA balancing migrates between NUMA
-nodes, and each migration makes the GPU driver suspend the process's queues
-while it revalidates the registered range, which stalls decoding requests;
-`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
-parallel registration on such a host, disable NUMA balancing
-(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
-on a host that keeps NUMA balancing brings the stalls back.
+Registered buffers are private anonymous memory that the GPU driver tracks
+without pinning it. Whenever the kernel moves one of their pages, the driver
+suspends all of the process's GPU queues while it revalidates the whole
+registered range, which stalls the forward pass. Two kernel mechanisms move
+such pages:
+
+- **Compaction** migrates movable 4 KiB pages whenever an allocation needs
+  contiguous memory the host lacks, which happens routinely on a host whose
+  memory the page cache fills. Compaction does not move transparent huge
+  pages, so the registration default backs the buffers with them where the
+  host allows it: it also sets `glibc.malloc.hugetlb=1` in `GLIBC_TUNABLES`
+  for the engine's processes, so glibc maps the buffers PyTorch registers
+  with transparent huge pages. This needs glibc 2.35 or later, a PMD-sized
+  THP policy of `always` or `madvise`, and Linux 6.1 or later (for
+  `MADV_COLLAPSE`, below); elsewhere ROCm keeps `hipHostMalloc`. Other glibc tunables are kept. An explicit
+  `glibc.malloc.hugetlb` is kept too; `0` keeps 4 KiB pages, so ROCm then
+  keeps `hipHostMalloc`. Registration options set explicitly get no tunable
+  from the launcher: add `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` yourself to
+  keep the huge pages. Pages faulted while the host had no free huge page
+  stay 4 KiB, so after allocating a Host L2 or snapshot pool the engine
+  collapses them into huge pages (`MADV_COLLAPSE`) and logs the coverage; it
+  warns about pages left in 4 KiB, which compaction can still move, and
+  about explicitly chosen registration on an older kernel, which cannot
+  collapse them.
+- **Kernel NUMA balancing** (`/proc/sys/kernel/numa_balancing` nonzero)
+  migrates pages between NUMA nodes, huge pages included, so ROCm keeps the
+  serial `hipHostMalloc` default on such hosts; `hipHostMalloc` memory is a
+  shared mapping that NUMA balancing skips. To keep parallel registration on
+  such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
+  setting the registration options explicitly on a host that keeps NUMA
+  balancing brings the stalls back.
+
+Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
+takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
+and the kernel never moves; registration would ignore the variable. The pool is
+about half the node's memory (`mem_info_gtt_total` under the GPU's sysfs
+device), shared by every process on the node, so keep the sum of the ranks'
+Host L2 and snapshot pools below it; for larger ones, unset the variable and
+keep the registration default.
+
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
@@ -83,14 +114,16 @@ The following table describes the parameters that control scheduling, prefix reu
 | Parameter | Purpose |
 | --- | --- |
 | `--max-model-len` | Maximum sequence length. If omitted, TokenSpeed uses the model config. |
-| `--gpu-memory-utilization` | Fraction of GPU memory used for model weights and KV cache. Lower it to leave headroom. |
+| `--gpu-memory-utilization` | Fraction of the minimum free GPU memory across ranks at distributed initialization to use for weights and cache. The remaining fraction provides runtime headroom. |
+| `--gpu-memory-reserve-gib` | Extra GiB per GPU to subtract from the cache budget for other processes. Accepts non-negative fractional values. Defaults to `0`. See [sharing GPUs with a trainer](weight-updates.md#sharing-gpus-with-a-trainer). |
 | `--max-num-seqs` | Maximum number of active sequences the scheduler may process concurrently. |
 | `--chunked-prefill-size` | Token budget the scheduler may issue in one iteration; it also bounds the multimodal placeholder tokens one encoder call produces (an item larger than that runs alone). Defaults to `8192`; with `--all2all-backend gluon_petit` the default is capped at the most tokens per rank Gluon Petit fits for the model and EP size, and a larger explicit value is refused. Set `-1` to disable chunked prefill. On Muse Spark with Iris owned-row prefill (gfx950, attention TP 4 or 8), chunks above 8192 tokens stay on the owned-row layout instead of replicated rows: their attention-output and expert sums are then taken in another order, and the owned-row buffers grow with the chunk size (three per-rank buffers of that many 8192-wide BF16 rows), up to 24576 rows: larger chunks replicate their rows; `--numerics rl-bitwise` keeps 8192. |
 | `--prefill-chunk-yield-tokens` | Prefill servers: the room, in tokens, a prefill chunk that cannot finish its prompt makes for bootstrapped prompts waiting behind it that fit whole (counted past their prefix hit), so they run complete in the same forward instead of waiting for the long prompt's chunk to pass. The chunk ends on an earlier page and gives up fewer than N plus one page, only while such prompts wait and only what they take, so the long prompt keeps about half of every round or more. `0` (default) is off: no chunk gives way; at most half of `--chunked-prefill-size`; a decode server ignores it. Whatever N, a prefill server fills the budget a chunk leaves on its own with bootstrapped prompts that fit whole in it; [scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue) describes both. |
 | `--max-prefill-tokens` | Prefill token budget used when chunked prefill is disabled. Defaults to `8192`. |
 | `--prefill-scheduling-policy` | Select local engine prefill admission order: fifo preserves submission order; short-prefill-first ranks remaining work after reusable Device/Host prefixes, including replay work, with stable ties and, by default, oldest-request protection after eight successful bypasses. Both policies keep resident chunks first. Unset preserves the default or the legacy short-prefill flag; cannot be combined with `--enable-short-prefill-first` ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
 | `--enable-short-prefill-first` | Legacy flag temporarily retained for backward compatibility. Use `--prefill-scheduling-policy short-prefill-first` for new configurations and migrate existing uses to that option. Selects the same short-prefill-first policy on prefill and aggregated servers. Cannot be combined with `--prefill-scheduling-policy`. Off by default, preserving submission order ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
-| `--short-prefill-aging {bypass,wait-rounds,none}` | With short-prefill-first enabled, `bypass` (default) gives the oldest waiting prompt priority after eight later prompts start. With `wait-rounds`, each waiting prompt counts local prefill scheduling opportunities, even if none of the prompts can be admitted. From its fourth opportunity, its ranking cost is capped at one full chunk. Prompts with less work still rank ahead. Use `none` for throughput-oriented workloads that can tolerate unbounded time to first token for long prompts. Shorter arrivals can repeatedly overtake a waiting prompt before its first chunk. See [scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue). |
+| `--short-prefill-aging {bypass,wait-rounds,none,wait-time}` | With short-prefill-first enabled, `bypass` (default) promotes the oldest waiting prompt after eight later prompts start. `wait-rounds` counts local prefill scheduling opportunities, even when no prompt can start. From the fourth opportunity, it caps the ranking cost of each waiting prompt at one chunk. Shorter prompts still rank ahead. `none` always favors less work, so long prompts can wait indefinitely. `wait-time` requires one scheduler rank per replica. It ranks prompts by remaining work until they have waited `--short-prefill-wait-seconds`. Eligible prompts that reach the threshold take priority in submission order. |
+| `--short-prefill-wait-seconds` | With `--short-prefill-aging wait-time`, you must set a positive integer from `1` to `2147483647`. Omit this flag for all other modes. The scheduler measures the wait from request creation. The threshold changes queue priority and does not guarantee a first-token deadline (see [scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
 | `--prefill-decode-interval` | After a round that runs a prefill chunk, run this many decode rounds before the next prefill round, unless no decode can run or `--prefill-interval-min-decoding` waives it. Every chunk starts a new interval, but no prompt is held back more than this many decode rounds in total (per chunk under `--max-consecutive-prefill-rounds`; below `--prefill-interval-min-decoding` the count may pass it), so running decodes stall less often and, while that threshold is met or unset, TTFT grows by at most this many decode steps; below it, one decode round follows each run of at most `--max-consecutive-prefill-rounds` prefill rounds that held decodes back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md) ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
 | `--prefill-decode-min-interval` | After every round that runs a prefill chunk, run at least this many decode rounds before the next prefill round, unless no decode can run or `--prefill-interval-min-decoding` waives it. Unlike `--prefill-decode-interval`, this floor still applies once a prompt has been held back for its full interval, so a long prompt's chunks alternate with decode rounds instead of stalling running decodes back to back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md). |
 | `--max-consecutive-prefill-rounds` | With `--prefill-decode-interval`: the most back-to-back prefill rounds that hold a decode back while an overdue prompt suspends the interval. The round that reaches it owes the decodes the whole interval again, and a prompt's held-back count restarts whenever one of its chunks runs, so the interval's bound applies to each chunk. Rounds with nothing to decode, and in mixed mode rounds that decode beside their prefill, end the run. Aggregated serving only. `0` (default) keeps the unbounded suspension ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
@@ -103,7 +136,7 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--enable-prefix-caching` / `--disable-prefix-caching` | Enable or disable prefix cache reuse. |
 | `--enforce-eager` | Disable device-graph execution (CUDA Graph on CUDA, ACL Graph on NPU). |
 | `--disable-prefill-graph` | Keep prefill eager while leaving decode device graphs enabled. |
-| `--decode-monokernel` | Run each decoder layer's small decode steps as one persistent monokernel launch on gfx950 ([decode monokernel design](../design/monokernel.md)). Off by default. Models: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`), Muse Spark (`MuseSparkForConditionalGeneration`, with its DFlash2 draft), Inkling 2 (`Inkling2ForConditionalGeneration`, and `Inkling2LoopForConditionalGeneration` for looped checkpoints), and DeepSeek V4.1 (`DeepseekV41ForCausalLM`, TP 2, 4, or 8 with attention TP equal to MoE TP and MoE EP 1, steps of up to 48 token rows, 32 at TP 2). Startup fails when a layer cannot be packed; larger steps keep the regular path. |
+| `--decode-monokernel` | Run each decoder layer's small decode steps as one persistent monokernel launch on gfx950 ([decode monokernel design](../design/monokernel.md)). Off by default. Models: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`), Muse Spark (`MuseSparkForConditionalGeneration`, with its DFlash2 draft), Inkling 2 (`Inkling2ForConditionalGeneration`, and `Inkling2LoopForConditionalGeneration` for looped checkpoints), DeepSeek V4.1 (`DeepseekV41ForCausalLM`, TP 2, 4, or 8 with attention TP equal to MoE TP and MoE EP 1, steps of up to 48 token rows, 32 at TP 2 and 12 at TP 4), and GLM-5.3-Flash with MXFP4 experts (`Glm53FlashForConditionalGeneration`, also named `Glm5NextForConditionalGeneration`: the FFN halves of MoE layers 3-44 and the attention front of each DSA layer after one, TP 2 or 4 with attention TP equal to MoE TP and MoE EP 1, steps of up to 12 token rows, such as one or two requests' MTP verifies). Startup fails when a layer cannot be packed; larger steps keep the regular path. |
 | `--dense-fp8-small-m {none,qkv}` | Muse Spark on gfx950: `qkv` runs decode and verify forwards' QKV projection at 33-128 rows as an FP8 GEMM (per-row FP8 activations, a per-channel FP8 weight copy made while the weights load; its memory is logged at startup, and releasing `weights` releases it (contents restored on resume)). Prefill and extend forwards stay BF16, so prompt K / V stays BF16. Startup refuses what it cannot serve (for example TP8, other GPUs, `--weight-memory-policy discard`, `--model-update-config`). A numerics change: refused under `--numerics rl-bitwise` and `--batch-invariant-collectives`. `none` (default) keeps BF16. |
 | `--monokernel-stuck-record-dir` | With `--decode-monokernel`: a directory on tmpfs (for example `/dev/shm`) where each rank keeps its stuck-poll record file; the file is GPU-registered host memory, and a disk filesystem's periodic writeback of it stalls decode. A launch poll that gives up writes what it waited for there before the launch traps, so the record outlives the process. Without it the records stay in pinned memory and are logged when the failure reaches Python. |
 | `--inkling2-loop-num-passes` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: run the looped core this many times (at least 1) instead of the checkpoint's `num_passes`. Each pass is 12 more layer visits, each with its own KV cache and convolution state unless `--inkling2-loop-share-cache` is set. DSpark drafts read hidden states at fixed visits, so with a draft model only the checkpoint's count is accepted; model-free `DUMMY` drafting serves any count. With `--decode-monokernel` each visit takes one of a step's 64 launch tags, so the 24-layer checkpoint serves at most 4 passes there. Unset by default; other checkpoints refuse it. |
@@ -130,8 +163,11 @@ workspace from the KV cache budget and reduces dense-state folds. Each
 execution slot also holds a convolution ring sized by the verify width and
 convolution window. Prefill-only workers skip the decode workspace.
 
-Supported GDN and KDA configurations default to capacity 16. GDN keeps its
-usual verify path when the default capacity cannot hold the full window.
+Supported KDA configurations and GDN verify windows wider than one token
+default to capacity 16. GDN at verify width 1 (ordinary decode, or MTP with
+`--speculative-num-steps 0`) retains history only when the option is set,
+since it never replays candidates. GDN keeps its usual verify path when the
+default capacity cannot hold the full window.
 Retaining history for a wider window requires an explicit capacity.
 GDN supports ordinary decode and ReplaySSM chain verification with one
 pipeline stage and a disabled decode monokernel. The
@@ -241,13 +277,15 @@ chunk size and preserves KV cache and OS page sizes. Different ranks register
 concurrently. Add `--kvstore-host-register-serialize` to serialize both
 pools' registrations with the same node-local, per-user lock. This requires a
 positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
-same `/tmp` when it is unset. The lock directory must belong to the current
-user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
-`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
-hard-linked files, and unsafe ownership or permissions are rejected. The
-lock file remains in place after release so workers keep using one inode.
-Use an umask that preserves owner access, such as `0077`. Permission validation
-errors also identify the process umask as a possible cause.
+same `/tmp` when it is unset or its parent directory does not exist (such as a
+host `XDG_RUNTIME_DIR` inherited into a container). The lock directory must
+belong to the current user with mode `0700`; when falling back to `/tmp`,
+TokenSpeed creates `/tmp/tokenspeed-host-register-<uid>`. Lock files use mode
+`0600`. Symlinks, hard-linked files, and unsafe ownership or permissions are
+rejected. The lock file remains in place after release so workers keep using
+one inode. Use an umask that preserves owner access, such as `0077`.
+Permission validation errors also identify the process umask as a possible
+cause.
 
 This path bypasses the PyTorch pinned allocator, including its registration
 thread setting and power-of-two reservation buckets. Each pool's reservation

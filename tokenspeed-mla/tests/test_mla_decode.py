@@ -1528,13 +1528,18 @@ def _check_sm107_mixed_schedules_gpu():
 
     # Change the number of direct and split requests within one binary.
     compiled = decode._get_compiled_sm107_mla_kernel
+    dtype = torch.float8_e4m3fn
+    seen = set()
     for batch, kv_len in ((16, 65536), (4, 65536), (15, 65536), (4, 65537)):
         before = compiled.cache_info().misses
-        _check_sm107_output_gpu(
-            _Case(batch, kv_len, 96, 8), True, True, 1, None, torch.float8_e4m3fn
-        )
-        if batch != 16:
+        _check_sm107_output_gpu(_Case(batch, kv_len, 96, 8), True, True, 1, None, dtype)
+        # A batch that fits whole clusters runs unsplit on some devices. That
+        # launch has no workspace, which selects a separate binary.
+        plan = decode._plan_sm107_decode(batch, 96 * 8, 512, kv_len, 1, dtype)
+        unsplit = plan.workspace_size == 0
+        if unsplit in seen:
             assert compiled.cache_info().misses == before
+        seen.add(unsplit)
 
 
 def _check_sm107_retained_max_gpu(min_split_kv, fp16_softmax, tile_scores):

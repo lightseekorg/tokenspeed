@@ -528,6 +528,7 @@ def triton_causal_conv1d_update(
     validate_data=False,
     *,
     parent_indices: torch.Tensor | None,
+    ready_history_row_step: int | None,
     out: torch.Tensor | None = None,
     replay_payload: (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor] | BankedConvReplayPayload | None
@@ -559,6 +560,15 @@ def triton_causal_conv1d_update(
         conv_state_indices and int32 output_state_indices. Draft trees: token t's
         window ends at token parent_indices[b, t] (the initial window when
         negative) instead of token t - 1.
+    ready_history_row_step: int | None; None selects the ordinary
+        conv_state_indices (or dense row i) history path. When set, request i
+        reads its history from conv_state row i * ready_history_row_step; all
+        such seeded rows must already be visible before the preceding
+        projection launches so the kernel may prefetch them before waiting.
+        Requires output_state_indices (indexed chain-output mode) and forbids
+        conv_state_indices, parent_indices, cache_seqlens,
+        num_accepted_tokens, intermediate_conv_window, and a custom
+        pad_slot_id.
     out: destination shaped and typed like x, not overlapping it; None writes over x.
     replay_payload: (payload, a, b), a BankedConvReplayPayload, or None;
         row i * seqlen + t saves [k/v channels | a | b]. A banked payload
@@ -566,6 +576,46 @@ def triton_causal_conv1d_update(
     returns: the output, (batch, dim) or (batch, dim, seqlen)
     """
     enable_pdl = pdl_enabled()
+    if ready_history_row_step is not None:
+        if ready_history_row_step < 1:
+            raise ValueError(
+                f"ready_history_row_step must be >= 1, got {ready_history_row_step}"
+            )
+        max_row = (x.shape[0] - 1) * ready_history_row_step
+        if max_row >= conv_state.shape[0]:
+            raise ValueError(
+                f"ready_history_row_step={ready_history_row_step} with "
+                f"batch={x.shape[0]} requires row {max_row}, but conv_state "
+                f"has only {conv_state.shape[0]} rows"
+            )
+        if output_state_indices is None:
+            raise ValueError("ready_history_row_step requires output_state_indices")
+        if conv_state_indices is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with conv_state_indices"
+            )
+        if parent_indices is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with parent_indices"
+            )
+        if cache_seqlens is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with cache_seqlens"
+            )
+        if num_accepted_tokens is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with num_accepted_tokens"
+            )
+        if intermediate_conv_window is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with "
+                "intermediate_conv_window"
+            )
+        if pad_slot_id not in (None, PAD_SLOT_ID):
+            raise ValueError(
+                f"ready_history_row_step requires pad_slot_id to be None or "
+                f"{PAD_SLOT_ID}, got {pad_slot_id}"
+            )
     if parent_indices is not None:
         tree_tables_ok = (
             conv_state_indices is not None
@@ -720,15 +770,16 @@ def triton_causal_conv1d_update(
         replay_payload = (replay_payload.payload, replay_payload.a, replay_payload.b)
     if replay_payload is not None:
         payload, replay_a, replay_b = replay_payload
-        gate_heads = replay_a.shape[-1]
+        gate_a_heads = replay_a.shape[-1]
+        gate_b_heads = replay_b.shape[-1]
         rows = batch * seqlen
         # The payload saves the channels from this one on.
-        replay_first_channel = dim + 2 * gate_heads - payload.shape[-1]
+        replay_first_channel = dim + gate_a_heads + gate_b_heads - payload.shape[-1]
         if (
             payload.shape[0] != rows
             or payload.stride(-1) != 1
-            or replay_a.shape != (rows, gate_heads)
-            or replay_b.shape != (rows, gate_heads)
+            or replay_a.shape != (rows, gate_a_heads)
+            or replay_b.shape != (rows, gate_b_heads)
             or replay_a.stride(-1) != 1
             or replay_b.stride(-1) != 1
             or not 0 <= replay_first_channel < dim
@@ -737,13 +788,14 @@ def triton_causal_conv1d_update(
         ):
             raise ValueError(
                 "replay_payload needs a [batch * seqlen, width] payload saving "
-                "1 to dim channels plus two [batch * seqlen, heads] gates, all of "
-                "x's dtype with unit inner strides"
+                "1 to dim channels plus [batch * seqlen, gate_a] and "
+                "[batch * seqlen, gate_b] gates, all of x's dtype with unit "
+                "inner strides"
             )
         replay_strides = (payload.stride(0), replay_a.stride(0), replay_b.stride(0))
     else:
         payload = replay_a = replay_b = out
-        gate_heads = replay_first_channel = 0
+        gate_a_heads = gate_b_heads = replay_first_channel = 0
         replay_strides = (0, 0, 0)
 
     _causal_conv1d_update_kernel[grid](
@@ -797,6 +849,7 @@ def triton_causal_conv1d_update(
         SILU_ACTIVATION=activation in ["silu", "swish"],
         IS_CONTINUOUS_BATCHING=conv_state_indices is not None,
         IS_SPEC_DECODING=num_accepted_tokens is not None,
+        ready_history_row_step=ready_history_row_step,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
         BLOCK_N=block_n,
@@ -805,8 +858,10 @@ def triton_causal_conv1d_update(
         HAS_OUTPUT_STATE_INDICES=output_state_indices is not None,
         HAS_REPLAY_PAYLOAD=replay_payload is not None,
         REPLAY_FIRST_CHANNEL=replay_first_channel,
-        GATE_HEADS=gate_heads,
-        GATE_BLOCK=triton.next_power_of_2(max(gate_heads, 1)),
+        GATE_A_HEADS=gate_a_heads,
+        GATE_B_HEADS=gate_b_heads,
+        GATE_A_BLOCK=triton.next_power_of_2(max(gate_a_heads, 1)),
+        GATE_B_BLOCK=triton.next_power_of_2(max(gate_b_heads, 1)),
         NP2_SEQLEN=triton.next_power_of_2(seqlen),
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),

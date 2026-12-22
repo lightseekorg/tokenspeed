@@ -227,6 +227,71 @@ def _fill(ib, runtime, op, snapshot):
     ib.load_round_inputs(op, runtime, total, ids, ngram_inputs=snapshot)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not torch.version.cuda,
+    reason="requires an NVIDIA GPU",
+)
+def test_packed_prefill_warmup_covers_engram_hash_tiles() -> None:
+    """After the packed-prefill warmup, Engram prefills on either side of the
+    512- and 2048-token tile boundaries compile no n-gram hash variant."""
+    import importlib.util
+
+    from tokenspeed_kernel.ops.metadata.ngram import _prepare_ngram_hash
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    helper_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "..",
+        "tokenspeed-kernel",
+        "test",
+        "utils.py",
+    )
+    spec = importlib.util.spec_from_file_location("engram_test_utils", helper_path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    ib = InputBuffers(
+        max_bs=4, max_num_tokens=4096, state_write_padding_pool_index=5, device="cuda"
+    )
+    ib.init_ngram_buffers(3, _hash_params(ib.device), VOCAB_SIZE)
+    runtime = RuntimeStates(
+        req_pool_size=5,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=VOCAB_SIZE,
+        output_length=1,
+        device="cuda",
+    )
+    runtime.init_ngram_state(3)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            ib.warmup_packed_prefill(runtime)
+
+    def serve(length):
+        rid = f"r{length}"
+        states = {rid: _state([i % 80 + 1 for i in range(length)], [])}
+        op = _op(states, [rid], [length % 4], [length], [0], [0], [])
+        raw_ids = torch.empty_like(ib.input_ids_buf[:length])
+        ib.stage_input_buffers(
+            op,
+            runtime,
+            length,
+            last_token_rows=torch.empty(1, dtype=torch.int32, device="cuda"),
+            admission=runtime.prefill_admission([], op.request_pool_indices, []),
+            raw_ids=raw_ids,
+        )
+        ib.load_round_inputs(
+            op,
+            runtime,
+            length,
+            None,
+            ngram_inputs=_ngram_inputs(op, states, 3),
+            raw_ids=raw_ids,
+        )
+
+    # One tile size each: up to 512 tokens, up to 2048, and past 2048.
+    helper.assert_warmup_covers((_prepare_ngram_hash,), warm, serve, (300, 1500, 3000))
+
+
 def test_decode_override_clears_only_consumed_flags_without_host_sync(buffers):
     ib, runtime = buffers
     runtime.valid_cache_lengths.fill_(2)
