@@ -34,23 +34,14 @@ class PublicationPreview {
 public:
     PublicationPreview(const CacheStore& store, std::span<const GroupDemand> demands,
                        const CheckpointPublication& publication);
-    std::vector<CheckpointTree::RecoveryPoint> Points(const CacheStore& store) const;
     void Apply(RecoveryIndex::View& view) const { view.Apply(publications_); }
-    bool Holds(const ContentHash& hash) const {
-        return std::ranges::find(points_, hash, &Point::hash) != points_.end();
-    }
+    bool Holds(const ContentHash& hash) const { return std::ranges::find(points_, hash) != points_.end(); }
     const auto& Protected() const { return protected_; }
 
 private:
-    struct Point {
-        ContentHash hash;
-        std::int32_t tokens{0};
-    };
     // At most the in-forward checkpoint and the endpoint, each with a complete recovery route.
-    std::vector<Point> points_;
+    std::vector<ContentHash> points_;
     std::vector<RecoveryIndex::View::Change> publications_;
     std::vector<std::pair<CacheTier, CacheBlockLocation>> protected_;
-    std::vector<std::int32_t> tokens_;
-    std::vector<ContentHash> hashes_;
 };
 }  // namespace tokenspeed

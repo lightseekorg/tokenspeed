@@ -481,15 +481,17 @@ TEST_F(GdsEviction, PublicationPreviewHandlesExactTailsWithoutClaimingIncomplete
     ASSERT_TRUE(location);
     const auto dependency = std::pair{CacheTier::kDevice, *location};
     EXPECT_NE(std::ranges::find(preview.Protected(), dependency), preview.Protected().end());
-    const auto points = preview.Points(store);
-    const auto existing = std::ranges::find(points, longer.Hash(), &CheckpointTree::RecoveryPoint::hash);
-    ASSERT_NE(existing, points.end());
-    EXPECT_EQ(existing->parent, middle.Hash());
     EXPECT_FALSE(Holds(middle));
     cache.Free(tables);
     const PublicationPreview missing{store, demands, publication};
     EXPECT_FALSE(missing.Holds(middle.Hash()));
-    EXPECT_EQ(missing.Points(store).size(), 1u);
+    EXPECT_EQ(store.Checkpoints().RecoveryPoints().size(), 1u);
+
+    Publish(middle);
+    const auto points = store.Checkpoints().RecoveryPoints();
+    const auto existing = std::ranges::find(points, longer.Hash(), &CheckpointTree::RecoveryPoint::hash);
+    ASSERT_NE(existing, points.end());
+    EXPECT_EQ(existing->parent, middle.Hash());
 }
 
 TEST(CheckpointMaterialization, OutputBecomesMaterializedOnlyAtItsComputedFrontier) {
@@ -819,6 +821,27 @@ protected:
         EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
     }
 };
+
+TEST_F(GdsWriteBack, PublicationPreviewProtectsHistoryAvailableOnlyOnHost) {
+    const Point point{kPage};
+    const auto& store = CacheCoordinatorTestAccess::Store(cache);
+    std::vector<BlockTable> tables(2);
+    ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
+    const CheckpointPublication publication{
+        .tokens = point.tokens, .prefix_hashes = point.hashes, .first_new_prefix_page = 1, .publish_state = true};
+    const std::array demands{GroupDemand{.table = &tables[0]}, GroupDemand{.table = &tables[1]}};
+    const PublicationPreview missing{store, demands, publication};
+    EXPECT_FALSE(missing.Holds(point.Hash()));
+
+    auto history = host.AcquireBlock(0);
+    ASSERT_TRUE(history);
+    cache.Host().CacheHostBlock(history, {.group_id = 0, .content_hash = point.Hash()}, std::nullopt);
+    const PublicationPreview preview{store, demands, publication};
+    EXPECT_TRUE(preview.Holds(point.Hash()));
+    const auto dependency = std::pair{CacheTier::kHost, history->Location()};
+    EXPECT_NE(std::ranges::find(preview.Protected(), dependency), preview.Protected().end());
+    cache.Free(tables);
+}
 
 TEST_F(GdsWriteBack, ZeroWatermarkDemandDoesNotCommitAnEmptyPlan) {
     const Point point{16};
