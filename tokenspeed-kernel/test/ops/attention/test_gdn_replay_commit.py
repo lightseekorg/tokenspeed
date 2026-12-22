@@ -1800,6 +1800,8 @@ def test_gdn_retained_cute_dsl_selection_and_edge_cases(state_dtype: torch.dtype
         use_qk_l2norm=False,
         tree_ancestors=None,
         pending_replay=rep0,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert out0.shape == (0, T, HV, D)
 
@@ -1821,6 +1823,8 @@ def test_gdn_retained_cute_dsl_selection_and_edge_cases(state_dtype: torch.dtype
                 use_qk_l2norm=norm_flag,
                 tree_ancestors=None,
                 pending_replay=repL,
+                num_householder=1,
+                decay_lower_bound=None,
             )
         assert out_large.shape == (large_batch, T, HV, D)
 
@@ -1850,6 +1854,8 @@ def test_gdn_retained_cute_dsl_selection_and_edge_cases(state_dtype: torch.dtype
                 use_qk_l2norm=norm_flag,
                 tree_ancestors=None,
                 pending_replay=reps,
+                num_householder=1,
+                decay_lower_bound=None,
             )
         out_triton = gdn_decode_mtp(
             qs,
@@ -1865,6 +1871,8 @@ def test_gdn_retained_cute_dsl_selection_and_edge_cases(state_dtype: torch.dtype
             tree_ancestors=None,
             pending_replay=reps_triton,
             solution="triton",
+            num_householder=1,
+            decay_lower_bound=None,
         )
         if hist_len == 0:
             q_ref = gdn_l2norm(qs.float(), 1e-6) if norm_flag else qs.float()
@@ -1986,6 +1994,8 @@ def test_gdn_retained_cute_dsl_wide_window_and_cap32_bucketing(
             use_qk_l2norm=norm_flag,
             tree_ancestors=None,
             pending_replay=rep_cute,
+            num_householder=1,
+            decay_lower_bound=None,
         )
         out_triton = gdn_decode_mtp(
             q,
@@ -2001,6 +2011,8 @@ def test_gdn_retained_cute_dsl_wide_window_and_cap32_bucketing(
             tree_ancestors=None,
             pending_replay=rep_triton,
             solution="triton",
+            num_householder=1,
+            decay_lower_bound=None,
         )
         return out_cute, out_triton, rep_cute.records, rep_triton.records
 
@@ -2086,6 +2098,8 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
         initial_state_indices=indices,
         tree_ancestors=None,
         pending_replay=rep_cute,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     out_triton = gdn_decode_mtp(
         q,
@@ -2100,6 +2114,8 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
         tree_ancestors=None,
         pending_replay=rep_triton,
         solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
     )
     torch.testing.assert_close(out_cute[0], out_triton[0], rtol=1e-2, atol=2e-4)
     assert out_cute[1].count_nonzero() == 0
@@ -2123,6 +2139,8 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
         initial_state_indices=live_indices,
         tree_ancestors=None,
         pending_replay=rep_exp,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     out_exp_ref = gdn_decode_mtp(
         q,
@@ -2137,6 +2155,8 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
         tree_ancestors=None,
         pending_replay=rep_exp_ref,
         solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
     )
     torch.testing.assert_close(out_exp, out_exp_ref, rtol=1e-2, atol=2e-4)
 
@@ -2158,6 +2178,8 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
         initial_state_indices=live_indices,
         tree_ancestors=None,
         pending_replay=rep_nan,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert torch.isfinite(out_nan).all()
     assert torch.isfinite(rep_nan.records[1, : 2 + T]).all()
@@ -2178,6 +2200,8 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
         initial_state_indices=live_indices,
         tree_ancestors=None,
         pending_replay=rep_fp64,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     out_fp64_ref = gdn_decode_mtp(
         q,
@@ -2192,6 +2216,8 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
         tree_ancestors=None,
         pending_replay=rep_fp64_ref,
         solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
     )
     torch.testing.assert_close(out_fp64, out_fp64_ref, rtol=1e-2, atol=2e-4)
 
@@ -2212,24 +2238,36 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
                 records.clone(), slots, prev_rows, prev_lens
             ),
             solution="cute_dsl",
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
-    # 7. Strided A_log or dt_bias must raise ValueError before dispatch.
+    # 7. Strided A_log or dt_bias must raise ValueError before dispatch,
+    #    including on the FP32 T=6 chunked Triton fallback that skips the chain launcher.
     strided_A_log = torch.repeat_interleave(A_log, 2)[::2]
     assert not strided_A_log.is_contiguous()
+    T6 = 6
+    q6 = torch.randn((B, T6, H, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    k6 = torch.randn((B, T6, H, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    v6 = torch.randn((B, T6, HV, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    a6 = torch.randn((B, T6, HV), device="cuda", dtype=torch.bfloat16, generator=gen)
+    b6 = torch.randn((B, T6, HV), device="cuda", dtype=torch.bfloat16, generator=gen)
     with pytest.raises(ValueError, match="contiguous"):
         gdn_decode_mtp(
-            q,
-            k,
-            v,
+            q6,
+            k6,
+            v6,
             A_log=strided_A_log,
-            a=a,
+            a=a6,
             dt_bias=dt_bias,
-            b=b,
-            initial_state=state,
+            b=b6,
+            initial_state=state.float(),
             initial_state_indices=live_indices,
             tree_ancestors=None,
             pending_replay=GdnRetainedReplay(
                 records.clone(), slots, prev_rows, prev_lens
             ),
+            solution="triton",
+            num_householder=1,
+            decay_lower_bound=None,
         )
