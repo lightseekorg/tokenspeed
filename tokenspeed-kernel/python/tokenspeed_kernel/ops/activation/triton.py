@@ -2357,7 +2357,7 @@ def clamped_relu2(
     store, matching the NemoChonk dense and shared-expert MLPs.
 
     Args:
-        x: Floating-point tensor with a contiguous last dimension.
+        x: Floating-point GPU tensor with a contiguous last dimension.
         clamp_scale: Positive tanh soft-clamp scale ``L`` (e.g. ``16.0``).
         out: Optional output tensor matching ``x``'s shape, dtype, and device
             with a contiguous last dimension.
