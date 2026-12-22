@@ -223,7 +223,10 @@ def rank_blocks(region: str, size: int) -> tuple[tuple[int, int], ...]:
     split in rank order: rank ``r`` writes the ``r``-th ``WORLD``-th of every
     block. ``ffz`` holds two such blocks (``p``, ``alpha h'``); the other
     regions are one block (``ffzs``: rank ``r``'s sums; ``rz``: source rank
-    ``r``'s partials)."""
+    ``r``'s partials). The draft layer's ``acpart`` and ``cpart`` hold one
+    block a K part (``draft_mlp``)."""
+    if region in ("acpart", "cpart"):
+        return ((0, size // 2), (size // 2, size // 2))
     if region != "ffz":
         return ((0, size),)
     hidden = int(HIDDEN)

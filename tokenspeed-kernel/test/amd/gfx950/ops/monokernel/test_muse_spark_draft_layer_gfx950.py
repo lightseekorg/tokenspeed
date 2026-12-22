@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     draft_attn,
     draft_layer,
+    draft_mlp,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
@@ -53,6 +54,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 
 WORLD, HIDDEN, OWNED, HEAD, HALF, Q_HEADS = 8, ref.HIDDEN, 1024, 128, 64, 8
 PAGE = int(draft_attn.PAGE)
+OWNED_COEFS = int(draft_mlp.OWNED_COEFS)
 ALL = tuple(range(WORLD))
 
 
@@ -82,6 +84,11 @@ def _inputs(prefix: int, rank: int, rows: int, device, present):
         part[:, absent] = 0
     host["parts"] = parts
     host["residual"][:, absent] = 0
+    # The coefficients those ranks compute are zero too.
+    absent_coefs = standins.absent_columns(ref.COEFFICIENTS, OWNED_COEFS, present)
+    for name in ("a_coef", "m_coef"):
+        host[name] = host[name].clone()
+        host[name][absent_coefs] = 0
     for name in ("o_w", "down_w"):
         host[name] = host[name].clone()
         host[name][absent] = 0  # the rows that write the absent columns
@@ -215,7 +222,7 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
         host["parts"], host["residual"], host["in_gain"], round_tp_sum=True
     )
     h = bf("ahin", HIDDEN // 2, copy=copy)
-    cpart = words("acpart", 2 * ref.COEFFICIENTS).view(torch.float32)
+    cpart = words("acpart", 2 * ref.COEFFICIENTS, copy=copy).view(torch.float32)
     adl = (cpart[:, : ref.COEFFICIENTS] + cpart[:, ref.COEFFICIENTS :]).to(
         torch.bfloat16
     )
@@ -244,7 +251,7 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
         assert not want_h[:, absent].float().any()
         assert not hin[:, absent].float().any()
     # The MLP half's stages on the kernel's own input.
-    mcp = words("cpart", 2 * ref.COEFFICIENTS).view(torch.float32)
+    mcp = words("cpart", 2 * ref.COEFFICIENTS, copy=copy).view(torch.float32)
     mdl = (mcp[:, : ref.COEFFICIENTS] + mcp[:, ref.COEFFICIENTS :]).to(torch.bfloat16)
     ref.assert_bf16_close(
         mdl, (hin.float() @ host["m_coef"].float().T).to(torch.bfloat16)

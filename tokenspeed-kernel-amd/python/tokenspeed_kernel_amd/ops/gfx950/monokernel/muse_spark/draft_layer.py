@@ -148,7 +148,9 @@ _MLP_NAMES = ("sum", "coef", "conv0", "gu", "act", "down", "fin")
 BASES = {
     "iscat": 0,
     "isum": 128,
-    "acoef": 0,
+    # acoef's CTAs host no earlier stage: its weights load from the launch's
+    # start.
+    "acoef": 192,
     "aconv0": 128,
     "qkv": 0,
     "head": 160,
@@ -157,11 +159,11 @@ BASES = {
     "oproj": 64,
     "afin": 0,
     "sum": 128,
-    # One CTA past acoef, so no CTA runs the same proj_task task in both
-    # stages: the compiler would otherwise keep acoef's weight-tile offsets
-    # and poll indices live across the attention half for coef, which
-    # spills registers.
-    "coef": 1,
+    # Off sum's CTAs. 16 CTAs past acoef, so no CTA runs the same task in
+    # both stages: the compiler would otherwise keep acoef's weight-tile
+    # offsets and poll indices live across the attention half for coef,
+    # which spills registers.
+    "coef": 208,
     "conv0": 128,
     "gu": 0,
     "act": 144,
@@ -218,7 +220,8 @@ def pack_draft_layer(tensors: dict[str, torch.Tensor], rank: int) -> DraftLayerW
     Args:
         tensors: BF16 by role: ``input_norm`` and ``post_norm`` ``[8192]``;
             ``attn_coef`` and ``mlp_coef`` ``[2048, 8192]`` (the replicated
-            convolution coefficient projections); ``attn_base`` and
+            convolution coefficient projections; the rank keeps its eighth of
+            the rows); ``attn_base`` and
             ``mlp_base`` ``[2, 2, 8192]`` (``base_kernel``); ``qkv``
             ``[1280, 8192]`` (the rank's q, k, v rows); ``q_norm`` and
             ``k_norm`` ``[128]``; ``o_proj`` ``[8192, 1024]`` (the rank's
@@ -248,17 +251,19 @@ def pack_draft_layer(tensors: dict[str, torch.Tensor], rank: int) -> DraftLayerW
         if t.dtype != torch.bfloat16 or tuple(t.shape) != shape:
             raise ValueError(f"{name}: BF16 {shape}, got {t.dtype} {tuple(t.shape)}")
     own = slice(rank * int(OWNED), (rank + 1) * int(OWNED))
+    share = int(draft_mlp.OWNED_COEFS)
+    own_coefs = slice(rank * share, (rank + 1) * share)
     return DraftLayerWeights(
         rank=rank,
         in_gain=tensors["input_norm"][own].float().contiguous(),
-        a_coef=bf16_tiles(tensors["attn_coef"]),
+        a_coef=bf16_tiles(tensors["attn_coef"][own_coefs]),
         a_base=tensors["attn_base"].contiguous(),
         qkv=bf16_tiles(tensors["qkv"]),
         q_norm=tensors["q_norm"].contiguous(),
         k_norm=tensors["k_norm"].contiguous(),
         o=bf16_tiles(tensors["o_proj"].contiguous()),
         post_gain=tensors["post_norm"][own].float().contiguous(),
-        m_coef=bf16_tiles(tensors["mlp_coef"]),
+        m_coef=bf16_tiles(tensors["mlp_coef"][own_coefs]),
         m_base=tensors["mlp_base"].contiguous(),
         gu=bf16_tiles(tensors["gate_up"]),
         down=bf16_tiles(tensors["down"].contiguous()),
@@ -367,18 +372,7 @@ def gluon_muse_spark_draft_layer_gfx950(
         )
     task, active = schedule.stage_task(PLAN, "acoef")
     if active:
-        draft_mlp.proj_task(
-            mb,
-            task,
-            a_coef,
-            "ahin",
-            "acpart",
-            draft_mlp.COEFS,
-            H,
-            draft_mlp.COEF_ROWS,
-            draft_mlp.COEF_KS,
-            "acoef",
-        )
+        draft_mlp.coef_task(mb, task, a_coef, "ahin", "acpart", RANK, "acoef")
     task, active = schedule.stage_task(PLAN, "aconv0")
     if active:
         draft_mlp.conv0_stage(mb, task, a_base, "ahin", "acpart", "ahc", "aconv0")
@@ -465,18 +459,7 @@ def gluon_muse_spark_draft_layer_gfx950(
         )
     task, active = schedule.stage_task(PLAN, "coef")
     if active:
-        draft_mlp.proj_task(
-            mb,
-            task,
-            m_coef,
-            "hin",
-            "cpart",
-            draft_mlp.COEFS,
-            H,
-            draft_mlp.COEF_ROWS,
-            draft_mlp.COEF_KS,
-            "coef",
-        )
+        draft_mlp.coef_task(mb, task, m_coef, "hin", "cpart", RANK, "coef")
     # The CTAs that host no conv0 task start their first gate/up task (its
     # weight loads) right after coef. vmcnt counts loads in order, so on the
     # CTAs that do host one, conv0's polls run first, with no weight loads in

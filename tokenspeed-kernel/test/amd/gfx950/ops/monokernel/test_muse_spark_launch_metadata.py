@@ -207,16 +207,16 @@ def test_draft_layer_reports_its_rows_and_the_weight_bytes_it_reads(rows, last):
         "PLAN": plan.key,
         "x": _meta(rows, 8192),
         "in_gain": _meta(1024, dtype=torch.float32),
-        "a_coef": _meta(2048, 8192),
+        "a_coef": _meta(256, 8192),
         "qkv_w": _meta(1280, 8192),
         "o_w": _meta(8192, 1024),
         "post_gain": _meta(1024, dtype=torch.float32),
-        "m_coef": _meta(2048, 8192),
+        "m_coef": _meta(256, 8192),
         "gu_w": _meta(7168, 8192),
         "down_w": _meta(8192, 3584),
     }
     metadata = fn.launch_metadata((plan.grid,), _kernel(fn), args)
     assert metadata == {
         "name": f"gluon_muse_spark_draft_layer_gfx950 (rows={rows})",
-        "bytes": ((2048 + 1280 + 2048 + 7168) * 8192 + 8192 * (1024 + 3584)) * BF16,
+        "bytes": ((256 + 1280 + 256 + 7168) * 8192 + 8192 * (1024 + 3584)) * BF16,
     }

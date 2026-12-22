@@ -59,6 +59,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
 )
 
 WORLD, HIDDEN, OWNED = 8, ref.HIDDEN, 1024
+OWNED_COEFS = int(draft_mlp.OWNED_COEFS)
 LAUNCHES = 2
 ALL = tuple(range(WORLD))
 
@@ -74,6 +75,8 @@ def _shared_inputs(launch: int, rows: int, present):
     for p in parts:
         p[:, absent] = 0
     residual[:, absent] = 0
+    # The coefficients those ranks compute are zero too.
+    coef_w[standins.absent_columns(ref.COEFFICIENTS, OWNED_COEFS, present)] = 0
     return parts, residual, gain, coef_w, base
 
 
@@ -120,18 +123,7 @@ def draft_mlp_kernel(
         )
     task, active = schedule.stage_task(PLAN, "coef")
     if active:
-        draft_mlp.proj_task(
-            mb,
-            task,
-            coef_w,
-            "hin",
-            "cpart",
-            draft_mlp.COEFS,
-            draft_mlp.HIDDEN,
-            draft_mlp.COEF_ROWS,
-            draft_mlp.COEF_KS,
-            "coef",
-        )
+        draft_mlp.coef_task(mb, task, coef_w, "hin", "cpart", RANK, "coef")
     # The CTAs that host no conv0 task start their first gate/up task (its
     # weight loads) right after coef. vmcnt counts loads in order, so on the
     # CTAs that do host one, conv0's polls run first, with no weight loads in
@@ -225,7 +217,7 @@ def draft_mlp_kernel(
 BASES = {
     "scat": 0,
     "sum": 128,
-    "coef": 0,
+    "coef": 208,
     "conv0": 128,
     "gu": 0,
     "act": 144,
@@ -272,6 +264,7 @@ def _worker(me: int, init_method: str, rows: int, present) -> None:
             ghost = torch.zeros_like(scratch)
             bases = standins.peer_bases(group.bases, present, me, scratch, ghost)
         own = slice(rank * OWNED, (rank + 1) * OWNED)
+        own_coefs = slice(rank * OWNED_COEFS, (rank + 1) * OWNED_COEFS)
         group.finish_prepare()
         # Each launch has new inputs and a new step (the peer regions'
         # copies alternate).
@@ -302,7 +295,7 @@ def _worker(me: int, init_method: str, rows: int, present) -> None:
                 residual.to(device),
                 residual_out,
                 gain[own].float().to(device),
-                bf16_tiles(coef_w).to(device),
+                bf16_tiles(coef_w[own_coefs]).to(device),
                 base.to(device),
                 bf16_tiles(gu_w).to(device),
                 bf16_tiles(down_w).to(device),
@@ -344,7 +337,9 @@ def _worker(me: int, init_method: str, rows: int, present) -> None:
                 assert not h[:, absent].float().any()
             # The convolutions read a coefficient as its two K parts' sum,
             # rounded to BF16.
-            cpart = words("cpart", 2 * ref.COEFFICIENTS).view(torch.float32)
+            cpart = words("cpart", 2 * ref.COEFFICIENTS, copy=step & 1).view(
+                torch.float32
+            )
             dl = (cpart[:, : ref.COEFFICIENTS] + cpart[:, ref.COEFFICIENTS :]).to(
                 torch.bfloat16
             )

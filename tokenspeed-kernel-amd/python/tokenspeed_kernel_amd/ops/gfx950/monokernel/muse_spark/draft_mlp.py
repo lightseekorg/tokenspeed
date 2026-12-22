@@ -44,11 +44,12 @@ norm, as in ``attn_tail``:
     1e-5) w)`` over all 8192 columns, put as BF16 into every rank's ``hin``
     (the MLP input, which the projections read whole).
 
-* coef, 256 tasks: the MLP convolution's coefficients ``h W_kp^T`` (2048 =
-  side x tap x 512 groups; the projection is replicated, 32 MiB): 128 groups
-  of 16 output rows x 2 K parts of 4096, 128 KiB of weight a task, FP32
-  partials into ``cpart``. The convolutions add a coefficient's two partials
-  and round to BF16 themselves (:func:`coefficient`): no reduce stage.
+* coef, 32 tasks: the rank's eighth of the MLP convolution's coefficients
+  ``h W_kp^T`` (2048 = side x tap x 512 groups; the ranks share the
+  projection's 32 MiB): 16 groups of 16 output rows x 2 K parts of 4096,
+  128 KiB of weight a task, FP32 partials into every rank's ``cpart``. The
+  convolutions add a coefficient's two partials and round to BF16 themselves
+  (:func:`coefficient`): no reduce stage.
 * conv0, 64 tasks of 128 channels: the convolution before the MLP,
   ``(base0 + delta0) h[t] + (base1 + delta1) h[t - 1]`` within each block of
   8 rows, rounded once to BF16, into ``hc``.
@@ -72,6 +73,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     DRAFT_BLOCK,
     HIDDEN,
@@ -104,6 +106,8 @@ COEFS = gl.constexpr(4 * GROUPS)  # side x tap x group of the MLP convolution
 COEF_KS = gl.constexpr(4096)  # K values of a coef task
 COEF_KPARTS = gl.constexpr(HIDDEN // COEF_KS)  # 2
 COEF_ROWS = gl.constexpr(16)  # output rows of a coef task
+OWNED_COEFS = gl.constexpr(COEFS // WORLD)  # coefficients a rank computes
+COEF_TASKS = gl.constexpr(COEF_KPARTS * OWNED_COEFS // COEF_ROWS)  # 32
 BLOCK = DRAFT_BLOCK  # the convolution's span
 CONV_COLS = gl.constexpr(128)
 CONV_TASKS = gl.constexpr(HIDDEN // CONV_COLS)  # 64
@@ -112,7 +116,7 @@ ACT_TASKS = gl.constexpr(INTER // ACT_COLS)  # 112
 FIN_TASKS = gl.constexpr(256)
 FIN_COLS = gl.constexpr(HIDDEN // FIN_TASKS)  # 32
 
-PEERS = ("red", "ss", "hin")
+PEERS = ("red", "ss", "hin", "cpart")
 
 
 def regions() -> tuple[tuple[str, int], ...]:
@@ -142,7 +146,7 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
         Stage("norm", tasks, tail, reads=("ss",), writes=("hin",)),
         Stage(
             "coef",
-            int(COEF_KPARTS) * int(COEFS) // int(COEF_ROWS),
+            int(COEF_TASKS),
             coef,
             reads=("hin",),
             writes=("cpart",),
@@ -468,6 +472,47 @@ def proj_task(
     tiles = proj_issue(task, w, K, NR, KS)
     x_smem = proj_poll(mb, task, SRC, K, KS, STAGE)
     proj_compute(mb, task, tiles, x_smem, DST, N, K, NR, KS, STAGE)
+
+
+@gluon.jit
+def coef_task(
+    mb,
+    task,
+    w,
+    SRC: gl.constexpr,
+    DST: gl.constexpr,
+    RANK: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """A coefficient task: as :func:`proj_task`, for the rank's
+    ``OWNED_COEFS`` rows of a coefficient projection, its partials put into
+    every rank's ``DST [K part][COEFS]``.
+
+    Args:
+        w: BF16 ``[OWNED_COEFS, 8192]`` in ``weights.bf16_tiles`` order: rows
+            ``OWNED_COEFS RANK ..`` of the projection.
+    """
+    R: gl.constexpr = schedule.rows(mb.plan)
+    tiles = proj_issue(task, w, HIDDEN, COEF_ROWS, COEF_KS)
+    x_smem = proj_poll(mb, task, SRC, HIDDEN, COEF_KS, STAGE)
+    out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, COEF_ROWS]
+    gl.static_assert(out.shape[0] == R)  # 8 or 16 rows: no padding row to put
+    mb.stamp(STAGE, trace.COMPUTED)
+    # [row, rank, coefficient] with one element a lane: every pair goes out
+    # once, 2 ranks a lane at 8 rows.
+    RP: gl.constexpr = out.shape[0]
+    nw: gl.constexpr = gl.num_warps()
+    ll: gl.constexpr = gl.BlockedLayout([1, 1, 1], [1, 4, 16], [nw, 1, 1], [2, 1, 0])
+    word = gl.convert_layout(out.to(gl.int32, bitcast=True), gl.SliceLayout(1, ll))
+    r = gl.arange(0, RP, gl.SliceLayout(1, gl.SliceLayout(2, ll)))[:, None, None]
+    p = gl.arange(0, WORLD, gl.SliceLayout(0, gl.SliceLayout(2, ll)))[None, :, None]
+    n = gl.arange(0, COEF_ROWS, gl.SliceLayout(0, gl.SliceLayout(1, ll)))[None, None, :]
+    first = RANK * OWNED_COEFS + (task // COEF_KPARTS) * COEF_ROWS
+    at = mb.row_offset(r) + (task % COEF_KPARTS) * COEFS + first + n + 0 * p
+    puts.put_ptrs(
+        mb, puts.peer_ptrs(mb, DST, p + 0 * at, at), word[:, None, :] + 0 * at
+    )
+    mb.stamp(STAGE, trace.END)
 
 
 @gluon.constexpr_function

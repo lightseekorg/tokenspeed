@@ -130,7 +130,7 @@ def regions(splits: int) -> tuple[tuple[str, int], ...]:
     )
 
 
-PEERS = ("ared", "ass", "ahin")
+PEERS = ("ared", "ass", "ahin", "acpart")
 # The regions that hold plain words (Plan.words).
 WORDS = ("apart", "alse")
 
@@ -154,9 +154,7 @@ def stages(bases: dict[str, int], splits: int, rows: int) -> tuple[Stage, ...]:
         bases, names
     )
     tasks = int(draft_mlp.SUM_TASKS) * rows
-    coefs = (
-        int(draft_mlp.COEF_KPARTS) * int(draft_mlp.COEFS) // int(draft_mlp.COEF_ROWS)
-    )
+    coefs = int(draft_mlp.COEF_TASKS)
     return (
         Stage("iscat", int(draft_mlp.SCAT_TASKS), iscat, writes=("ared",)),
         Stage("isum1", tasks, isum, reads=("ared",), writes=("ass",)),
