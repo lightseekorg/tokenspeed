@@ -40,7 +40,10 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use ts_scheduler::{profile, KvEvent, KvEventBatch, KvEventColumns, KvEventMedium};
+use ts_scheduler::{
+    profile, KvEvent, KvEventBatch, KvEventColumns, KvEventMedium, KvEventMutationBatch,
+    KvEventPrefixView,
+};
 use zeromq::{PubSocket, RouterSocket, Socket, SocketRecv, SocketSend, ZmqError, ZmqMessage};
 
 mod stats;
@@ -906,9 +909,14 @@ pub(crate) fn bind_address(endpoint: &str) -> String {
     endpoint.replace("://*:", "://0.0.0.0:")
 }
 
+enum PublicationPayload {
+    Events(KvEventBatch),
+    Mutations(KvEventMutationBatch),
+}
+
 struct Publication {
     timestamp: f64,
-    events: KvEventBatch,
+    payload: PublicationPayload,
 }
 
 struct ReplayRing {
@@ -1022,6 +1030,7 @@ impl KvEventPublisher {
             next_seq: 0,
             coalesce_max_blocks,
             scratch: CoalesceScratch::default(),
+            prefix_view: KvEventPrefixView::new(),
         };
         let worker = thread::Builder::new()
             .name("ts-kv-events".to_owned())
@@ -1072,11 +1081,38 @@ impl KvEventPublisher {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        let bytes = events.byte_size();
+        self.enqueue(
+            Publication {
+                timestamp,
+                payload: PublicationPayload::Events(events),
+            },
+            bytes,
+        );
+    }
+
+    /// Move one round's raw residency mutations to the publisher thread, where
+    /// prefix-view projection, encoding, and ZMQ send run off the event loop.
+    pub fn publish_mutations(&self, mutations: KvEventMutationBatch) {
+        if mutations.is_empty() {
+            return;
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        let bytes = mutations.byte_size();
+        self.enqueue(
+            Publication {
+                timestamp,
+                payload: PublicationPayload::Mutations(mutations),
+            },
+            bytes,
+        );
+    }
+
+    fn enqueue(&self, publication: Publication, bytes: usize) {
         if let Some(queue) = &self.queue {
-            let bytes = events.byte_size();
-            let pending = self
-                .progress
-                .track(Publication { timestamp, events }, bytes);
+            let pending = self.progress.track(publication, bytes);
             match queue.try_send(pending) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(pending)) => {
@@ -1188,6 +1224,7 @@ struct PublisherState {
     next_seq: u64,
     coalesce_max_blocks: usize,
     scratch: CoalesceScratch,
+    prefix_view: KvEventPrefixView,
 }
 
 impl PublisherState {
@@ -1196,16 +1233,62 @@ impl PublisherState {
         mut batches: tokio::sync::mpsc::Receiver<PendingBatch<Publication>>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
+        const MAX_COALESCED_MUTATION_BATCHES: usize = 16;
+        let mut deferred: Option<PendingBatch<Publication>> = None;
         loop {
-            let next = tokio::select! {
-                biased;
-                () = wait_shutdown(&mut shutdown) => break,
-                next = batches.recv() => next,
+            let next = if let Some(item) = deferred.take() {
+                Some(item)
+            } else {
+                tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut shutdown) => break,
+                    next = batches.recv() => next,
+                }
             };
             let Some(PendingBatch { payload, lease }) = next else {
                 break;
             };
-            let Publication { timestamp, events } = payload;
+            let mut extra_leases = Vec::new();
+            let (timestamp, events) = match payload.payload {
+                PublicationPayload::Events(events) => (payload.timestamp, events),
+                PublicationPayload::Mutations(mut mutations) => {
+                    let mut timestamp = payload.timestamp;
+                    for _ in 1..MAX_COALESCED_MUTATION_BATCHES {
+                        match batches.try_recv() {
+                            Ok(PendingBatch {
+                                payload:
+                                    Publication {
+                                        timestamp: next_ts,
+                                        payload: PublicationPayload::Mutations(next_muts),
+                                    },
+                                lease: next_lease,
+                            }) => {
+                                mutations.append(next_muts);
+                                timestamp = next_ts;
+                                extra_leases.push(next_lease);
+                            }
+                            Ok(other) => {
+                                deferred = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let events = {
+                        let _span = profile::span("KvEvents::project");
+                        self.prefix_view.apply_mutations(&mutations)
+                    };
+                    drop(mutations);
+                    (timestamp, events)
+                }
+            };
+            if events.is_empty() {
+                lease.complete();
+                for extra in extra_leases {
+                    extra.complete();
+                }
+                continue;
+            }
             let encoded = {
                 let _span = profile::span("KvEvents::encode");
                 encode_coalesced_batch_with_scratch(
@@ -1225,6 +1308,9 @@ impl PublisherState {
                 self.send(encoded, &mut shutdown).await
             };
             lease.complete();
+            for extra in extra_leases {
+                extra.complete();
+            }
             if flow.is_break() {
                 break;
             }
@@ -1533,16 +1619,16 @@ mod tests {
         }
         assert_eq!(returned_rx.try_recv(), Err(TryRecvError::Empty));
         let first = receiver.blocking_recv().unwrap();
-        assert_eq!(
-            first.payload.events.iter().next().unwrap().block_hashes,
-            [11]
-        );
+        let PublicationPayload::Events(first_events) = &first.payload.payload else {
+            panic!("expected pre-projected events");
+        };
+        assert_eq!(first_events.iter().next().unwrap().block_hashes, [11]);
         returned_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let second = receiver.blocking_recv().unwrap();
-        assert_eq!(
-            second.payload.events.iter().next().unwrap().block_hashes,
-            [29]
-        );
+        let PublicationPayload::Events(second_events) = &second.payload.payload else {
+            panic!("expected pre-projected events");
+        };
+        assert_eq!(second_events.iter().next().unwrap().block_hashes, [29]);
         drop(first);
         drop(second);
         assert_eq!(progress.snapshot().pending_batches, 0);
@@ -2121,6 +2207,7 @@ mod tests {
                 next_seq: 0,
                 coalesce_max_blocks: DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
                 scratch: CoalesceScratch::default(),
+                prefix_view: KvEventPrefixView::new(),
             };
             for i in 0..16u8 {
                 assert!(state
@@ -2341,6 +2428,7 @@ mod tests {
                 next_seq: 0,
                 coalesce_max_blocks: DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
                 scratch: CoalesceScratch::default(),
+                prefix_view: KvEventPrefixView::new(),
             };
 
             let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);

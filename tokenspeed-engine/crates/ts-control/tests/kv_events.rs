@@ -1843,3 +1843,179 @@ result = ts.Scheduler(cfg)
         "BENCH cold_first_chunk_16x128k_plan_ms={cold_plan_med:.4} drain_ms={cold_drain_med:.4}"
     );
 }
+
+#[test]
+fn off_thread_mutation_projection_and_coalescing_preserve_prefix_tree_equivalence() {
+    use std::collections::BTreeSet;
+    use ts_control::{
+        output::{ForwardResult, OutputProcessor, RequestLogConfig, Role},
+        request::RequestState,
+    };
+    use ts_scheduler::{
+        CacheEvent, CacheEventKind, CacheOpKind, KvEventPrefixView, RequestSpec, Scheduler,
+        StorageRound,
+    };
+
+    let make_l2_sched = || {
+        init_scheduler_from_python(
+            r#"
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.Fused
+cfg.prefix_granularity = 4
+cfg.prefix_replay_tokens = 0
+cfg.max_scheduled_tokens = 64
+cfg.max_batch_size = 4
+cfg.max_resident_requests = 4
+cfg.num_device_pages = 12
+cfg.num_host_pages = 32
+cfg.host_group_packing = [1]
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = False
+cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
+cfg.enable_l3_storage = False
+cfg.disable_prefix_cache = False
+cfg.enable_kv_cache_events = True
+cfg.overlap_schedule_depth = 0
+cfg.decode_input_tokens = 1
+cfg.cache_groups = [ts.CacheGroupConfig(
+    group_id="full_attention",
+    block_granularity=4,
+    total_pages=12,
+    attn_kind=ts.AttnKind.Full,
+)]
+result = ts.Scheduler(cfg)
+"#,
+        )
+    };
+
+    let mut sched_sync = make_l2_sched();
+    let mut sched_async = make_l2_sched();
+    let make_proc = || {
+        OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Plain,
+            false,
+            RequestLogConfig {
+                is_reporting_rank: false,
+                include_finish_stats: false,
+            },
+            false,
+            None,
+        )
+    };
+    let mut proc_sync = make_proc();
+    let mut proc_async = make_proc();
+    let mut tree_sync = ReferencePrefixTree::default();
+    let mut tree_async = ReferencePrefixTree::default();
+    let mut off_thread_view = KvEventPrefixView::new();
+
+    let mut specs = Vec::new();
+    for i in 0..16usize {
+        let tokens: Vec<i32> = (0..24).map(|t| (i as i32) * 100 + t).collect();
+        let rid = format!("mut-req-{i:02}");
+        for proc in [&mut proc_sync, &mut proc_async] {
+            let mut state =
+                RequestState::new(tokens.clone(), 1, BTreeSet::new(), true, None, false);
+            proc.assign_admission(&mut state);
+            proc.register(rid.clone(), state, &ts_wire::SamplingParams::default());
+        }
+        specs.push(RequestSpec {
+            admission_id: 0,
+            request_id: rid,
+            session_id: String::new(),
+            cache_group_id: String::new(),
+            shared_prefix_tokens: Vec::new(),
+            peer_holder: String::new(),
+            tokens,
+            max_new_tokens: 1,
+            max_cached_prefix_tokens: i32::MAX,
+        });
+    }
+
+    let step_one =
+        |sched: &mut Scheduler, proc: &mut OutputProcessor, acks: &mut Vec<CacheEvent>| -> bool {
+            if !acks.is_empty() {
+                let batch = std::mem::take(acks);
+                sched
+                    .advance_head(&StorageRound::default(), &batch)
+                    .unwrap();
+            }
+            let plan = sched.next_execution_plan(true, false);
+            acks.extend(plan.cache_ops().into_iter().map(|op| CacheEvent {
+                kind: match op.kind {
+                    CacheOpKind::WriteBack => CacheEventKind::WriteBackDone,
+                    CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
+                    CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
+                    CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                    _ => unreachable!(),
+                },
+                op_id: op.op_id,
+            }));
+            let mut batches = plan.forward_batches();
+            let had = !batches.is_empty();
+            if had {
+                let batch = batches.pop().unwrap();
+                let n = batch.request_ids.len();
+                let out = ForwardResult {
+                    output_tokens: vec![7; n],
+                    output_lengths: vec![1; n],
+                    ..ForwardResult::default()
+                };
+                let committed = proc.commit(&batch, None, &out).unwrap();
+                sched.advance(&committed.events).unwrap();
+            }
+            had
+        };
+
+    let mut acks_sync = Vec::new();
+    let mut acks_async = Vec::new();
+    let mut pending_muts: Option<ts_scheduler::KvEventMutationBatch> = None;
+    let mut cursor = 0usize;
+    let mut projected_batches = 0usize;
+    for round in 0..120 {
+        if cursor < specs.len() {
+            let take = 2.min(specs.len() - cursor);
+            sched_sync
+                .submit_requests(&specs[cursor..cursor + take])
+                .unwrap();
+            sched_async
+                .submit_requests(&specs[cursor..cursor + take])
+                .unwrap();
+            cursor += take;
+        }
+        let h1 = step_one(&mut sched_sync, &mut proc_sync, &mut acks_sync);
+        let h2 = step_one(&mut sched_async, &mut proc_async, &mut acks_async);
+        assert_eq!(h1, h2);
+
+        let kv = sched_sync.drain_kv_events();
+        if !kv.is_empty() {
+            let (_, evs, _) = decode_wire_batch(&encode_batch(round as f64, &kv, 0));
+            tree_sync.apply_batch(&evs);
+        }
+        let muts = sched_async.drain_kv_event_mutations();
+        if !muts.is_empty() {
+            match &mut pending_muts {
+                Some(acc) => acc.append(muts),
+                None => pending_muts = Some(muts),
+            }
+        }
+        if round % 3 == 2 || (cursor >= specs.len() && acks_async.is_empty() && !h2) {
+            if let Some(batch) = pending_muts.take() {
+                let projected = off_thread_view.apply_mutations(&batch);
+                if !projected.is_empty() {
+                    projected_batches += 1;
+                    let (_, evs, _) = decode_wire_batch(&encode_batch(round as f64, &projected, 0));
+                    tree_async.apply_batch(&evs);
+                }
+            }
+            assert_eq!(tree_async, tree_sync, "diverged at round {round}");
+        }
+        if cursor >= specs.len() && acks_sync.is_empty() && !h1 && kv.is_empty() {
+            break;
+        }
+    }
+    assert!(projected_batches > 0);
+    assert_eq!(tree_async, tree_sync);
+}

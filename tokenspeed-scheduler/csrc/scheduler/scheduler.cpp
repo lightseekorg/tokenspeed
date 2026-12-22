@@ -220,48 +220,61 @@ std::vector<KvCacheEvent> Scheduler::DrainKvEvents() {
     return DrainKvEventBatch().ToEvents();
 }
 
-KvEventBatch Scheduler::DrainKvEventBatch() {
-    ProfileSpan profile_span{"Scheduler::DrainKvEventBatch"};
+KvEventMutationBatch Scheduler::DrainKvEventMutations() {
+    ProfileSpan profile_span{"Scheduler::DrainKvEventMutations"};
     if (!config_.enable_kv_cache_events) return {};
-    for (const auto& hash : coordinator_.RefreshBoundaryRoutes(!disk_transfers_ || !disk_transfers_->Disabled())) {
-        if (KvEventBoundary* boundary = kv_event_boundaries_.Find(hash)) {
-            markKvEventBoundaryForReconcile(boundary);
+    {
+        ProfileSpan route_span{"Scheduler::DrainKvEventBatch::RefreshRoutes"};
+        for (const auto& hash : coordinator_.RefreshBoundaryRoutes(!disk_transfers_ || !disk_transfers_->Disabled())) {
+            if (KvEventBoundary* boundary = kv_event_boundaries_.Find(hash)) {
+                markKvEventBoundaryForReconcile(boundary);
+            }
         }
     }
     if (kv_event_boundaries_to_reconcile_.empty()) {
         return {};
     }
-    kv_event_mutations_.clear();
-    kv_event_mutations_.reserve(kv_event_boundaries_to_reconcile_.size());
-    // Sample final residency once per boundary after the round's mutations.
-    // Projection owns the only sort; its input need not put parents before children.
-    for (KvEventBoundary* event_boundary : kv_event_boundaries_to_reconcile_) {
-        event_boundary->needs_reconcile = false;
-        const auto descriptor_tokens = event_boundary->stored->token_ids.size();
-        const auto tail_tokens = descriptor_tokens < static_cast<std::size_t>(config_.prefix_granularity)
-                                     ? static_cast<std::int32_t>(descriptor_tokens)
-                                     : 0;
-        const CacheKey boundary_key{.content_hash = event_boundary->content_hash};
-        const auto status = coordinator_.BoundaryEventStatusFor(boundary_key, tail_tokens);
-        const std::array<bool, kNumKvEventMedia> publishable{status.device_publishable, status.host_publishable,
-                                                             status.disk_publishable};
-        if (publishable != event_boundary->published) {
-            const bool anywhere = status.device_publishable || status.host_publishable || status.disk_publishable;
-            kv_event_mutations_.push_back({.block_hash = event_boundary->stored->block_hash,
-                                           .stored = anywhere ? event_boundary->stored : KvEventDescriptorRef{},
-                                           .resident = publishable});
+    KvEventMutationBatch out;
+    {
+        ProfileSpan reconcile_span{"Scheduler::DrainKvEventBatch::Reconcile"};
+        out.mutations.reserve(kv_event_boundaries_to_reconcile_.size());
+        // Sample final residency once per boundary after the round's mutations.
+        // Projection owns the only sort; its input need not put parents before children.
+        for (KvEventBoundary* event_boundary : kv_event_boundaries_to_reconcile_) {
+            event_boundary->needs_reconcile = false;
+            const auto descriptor_tokens = event_boundary->stored->token_ids.size();
+            const auto tail_tokens = descriptor_tokens < static_cast<std::size_t>(config_.prefix_granularity)
+                                         ? static_cast<std::int32_t>(descriptor_tokens)
+                                         : 0;
+            const CacheKey boundary_key{.content_hash = event_boundary->content_hash};
+            const auto status = coordinator_.BoundaryEventStatusFor(boundary_key, tail_tokens);
+            const std::array<bool, kNumKvEventMedia> publishable{status.device_publishable, status.host_publishable,
+                                                                 status.disk_publishable};
+            if (publishable != event_boundary->published) {
+                const bool anywhere = status.device_publishable || status.host_publishable || status.disk_publishable;
+                out.mutations.push_back({.block_hash = event_boundary->stored->block_hash,
+                                         .stored = anywhere ? event_boundary->stored : KvEventDescriptorRef{},
+                                         .resident = publishable});
+            }
+            event_boundary->published = publishable;
+            if (!status.retains_descriptor) {
+                kv_event_boundaries_.ExtractObject(event_boundary->content_hash, *event_boundary);
+                releaseBoundarySlot(event_boundary);
+            }
         }
-        event_boundary->published = publishable;
-        if (!status.retains_descriptor) {
-            kv_event_boundaries_.ExtractObject(event_boundary->content_hash, *event_boundary);
-            releaseBoundarySlot(event_boundary);
-        }
+        kv_event_boundaries_to_reconcile_.clear();
     }
-    kv_event_boundaries_to_reconcile_.clear();
-    KvEventBatch batch = kv_event_prefix_view_.ApplyMutations(kv_event_mutations_);
-    // Release descriptor shared_ptrs so evicted descriptors are not kept alive until the next drain.
-    kv_event_mutations_.clear();
-    return batch;
+    return out;
+}
+
+KvEventBatch Scheduler::DrainKvEventBatch() {
+    ProfileSpan profile_span{"Scheduler::DrainKvEventBatch"};
+    KvEventMutationBatch drained = DrainKvEventMutations();
+    if (drained.Empty()) {
+        return {};
+    }
+    ProfileSpan apply_span{"Scheduler::DrainKvEventBatch::ApplyMutations"};
+    return kv_event_prefix_view_.ApplyMutations(drained.mutations);
 }
 
 bool Scheduler::ClearL1Cache() {

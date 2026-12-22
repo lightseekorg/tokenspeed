@@ -620,6 +620,35 @@ std::unique_ptr<tokenspeed::KvEventBatch> drain_kv_events(tokenspeed::Scheduler&
     return std::make_unique<tokenspeed::KvEventBatch>(std::move(batch));
 }
 
+std::unique_ptr<tokenspeed::KvEventMutationBatch> drain_kv_event_mutations(tokenspeed::Scheduler& scheduler) {
+    auto batch = scheduler.DrainKvEventMutations();
+    if (batch.Empty()) return nullptr;
+    return std::make_unique<tokenspeed::KvEventMutationBatch>(std::move(batch));
+}
+
+std::size_t kv_event_mutation_batch_size(const tokenspeed::KvEventMutationBatch& batch) {
+    return batch.Size();
+}
+
+std::size_t kv_event_mutation_batch_bytes(const tokenspeed::KvEventMutationBatch& batch) {
+    return batch.ByteSize();
+}
+
+void append_kv_event_mutations(tokenspeed::KvEventMutationBatch& dst, const tokenspeed::KvEventMutationBatch& src) {
+    dst.Append(src);
+}
+
+std::unique_ptr<tokenspeed::KvEventPrefixView> make_kv_event_prefix_view() {
+    return std::make_unique<tokenspeed::KvEventPrefixView>();
+}
+
+std::unique_ptr<tokenspeed::KvEventBatch> apply_kv_event_mutations(tokenspeed::KvEventPrefixView& view,
+                                                                   const tokenspeed::KvEventMutationBatch& batch) {
+    auto events = view.ApplyMutations(batch.mutations);
+    if (events.Empty()) return nullptr;
+    return std::make_unique<tokenspeed::KvEventBatch>(std::move(events));
+}
+
 std::unique_ptr<tokenspeed::KvEventBatch> make_kv_event_batch(rust::Slice<const KvEventView> events) {
     if (events.empty()) return nullptr;
     auto batch = std::make_unique<tokenspeed::KvEventBatch>();

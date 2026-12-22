@@ -836,6 +836,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     embeddings: Option<Box<dyn EmbeddingReceiver + Send>>,
     metrics: Option<EngineMetrics>,
     kv_events: Option<KvEventPublisher>,
+    last_kv_event_drain: Option<Instant>,
     eplb: Option<eplb::Controller>,
     grammars: Option<Grammars>,
     /// The L3 tier: this rank's executor and the replica's agreement.
@@ -1030,6 +1031,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             embeddings: subsystems.embeddings,
             metrics: subsystems.metrics,
             kv_events: subsystems.kv_events,
+            last_kv_event_drain: None,
             eplb: subsystems.eplb,
             grammars: subsystems.grammars,
             grammar_queue: Vec::new(),
@@ -1479,7 +1481,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
         }
         busy |= self.advance_tail_feedback(&mut events, &mut released)?;
-        busy |= self.publish_progress(&mut outputs);
+        busy |= self.publish_progress(&mut outputs, stop || !busy);
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
         let replies = self.controls.take_replies();
@@ -1601,13 +1603,31 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(true)
     }
 
-    fn publish_progress(&mut self, outputs: &mut Vec<StreamedOutput>) -> bool {
+    fn publish_progress(
+        &mut self,
+        outputs: &mut Vec<StreamedOutput>,
+        force_kv_drain: bool,
+    ) -> bool {
         let changed = !outputs.is_empty();
         // One drain per publication boundary, after the last scheduler mutation.
+        // With an async publisher attached, offload prefix-view projection to
+        // its worker thread and coalesce rapid busy micro-rounds within 20ms
+        // while flushing immediately when idle, stopping, or with no forward in flight.
         if self.config.kv_events {
-            let drained = self.scheduler.drain_kv_events();
             if let Some(publisher) = &self.kv_events {
-                publisher.publish(drained);
+                const KV_EVENT_DRAIN_COALESCE_WINDOW: Duration = Duration::from_millis(20);
+                let due = force_kv_drain
+                    || self.in_flight.is_empty()
+                    || self
+                        .last_kv_event_drain
+                        .is_none_or(|t| t.elapsed() >= KV_EVENT_DRAIN_COALESCE_WINDOW);
+                if due {
+                    let mutations = self.scheduler.drain_kv_event_mutations();
+                    self.last_kv_event_drain = Some(Instant::now());
+                    publisher.publish_mutations(mutations);
+                }
+            } else {
+                let _ = self.scheduler.drain_kv_events();
             }
         }
         self.send_outputs_and_load(std::mem::take(outputs));
@@ -1634,7 +1654,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.poll_transfers(events, outputs, released)?;
         progress.busy |= self.advance_tail_feedback(events, released)?;
         if progress.busy || !outputs.is_empty() {
-            progress.busy |= self.publish_progress(outputs);
+            progress.busy |= self.publish_progress(outputs, false);
         } else if self
             .last_load_report
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))

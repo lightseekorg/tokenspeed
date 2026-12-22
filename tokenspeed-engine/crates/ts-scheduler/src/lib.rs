@@ -1141,7 +1141,25 @@ mod ffi {
         fn cache_group_pages(scheduler: &Scheduler, group_id: &str) -> CacheGroupPages;
         #[namespace = "tokenspeed"]
         type KvEventBatch;
+        #[namespace = "tokenspeed"]
+        type KvEventMutationBatch;
+        #[namespace = "tokenspeed"]
+        type KvEventPrefixView;
         fn drain_kv_events(scheduler: Pin<&mut Scheduler>) -> UniquePtr<KvEventBatch>;
+        fn drain_kv_event_mutations(
+            scheduler: Pin<&mut Scheduler>,
+        ) -> UniquePtr<KvEventMutationBatch>;
+        fn kv_event_mutation_batch_size(batch: &KvEventMutationBatch) -> usize;
+        fn kv_event_mutation_batch_bytes(batch: &KvEventMutationBatch) -> usize;
+        fn append_kv_event_mutations(
+            dst: Pin<&mut KvEventMutationBatch>,
+            src: &KvEventMutationBatch,
+        );
+        fn make_kv_event_prefix_view() -> UniquePtr<KvEventPrefixView>;
+        fn apply_kv_event_mutations(
+            view: Pin<&mut KvEventPrefixView>,
+            batch: &KvEventMutationBatch,
+        ) -> UniquePtr<KvEventBatch>;
         fn make_kv_event_batch(events: &[KvEventView]) -> UniquePtr<KvEventBatch>;
         fn kv_event_batch_size(batch: &KvEventBatch) -> usize;
         fn kv_event_batch_bytes(batch: &KvEventBatch) -> usize;
@@ -1809,6 +1827,12 @@ impl Scheduler {
         KvEventBatch(ffi::drain_kv_events(self.pinned()))
     }
 
+    /// Reconcile dirty KV-event boundaries without running prefix-view projection.
+    pub fn drain_kv_event_mutations(&mut self) -> KvEventMutationBatch {
+        let _span = profile::span("Scheduler::drain_kv_events");
+        KvEventMutationBatch(ffi::drain_kv_event_mutations(self.pinned()))
+    }
+
     /// Drop the Device L1 and Host L2 prefix indexes (the public flush).
     /// Refused (`false`) while cache ops are in flight, entries are pinned or
     /// a request is suspended with an image.
@@ -2140,6 +2164,76 @@ impl KvEventBatch {
 impl std::fmt::Debug for KvEventBatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Raw residency mutations drained from the scheduler for off-thread projection.
+pub struct KvEventMutationBatch(cxx::UniquePtr<ffi::KvEventMutationBatch>);
+
+// SAFETY: `KvEventMutationBatch` holds plain hashes, flags, and immutable
+// `shared_ptr<const KvEventDescriptor>` references with no thread affinity.
+unsafe impl Send for KvEventMutationBatch {}
+
+impl KvEventMutationBatch {
+    /// Number of raw mutations in this batch.
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, ffi::kv_event_mutation_batch_size)
+    }
+
+    /// Whether this batch has no mutations.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Approximate byte size for publisher queue accounting.
+    pub fn byte_size(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, ffi::kv_event_mutation_batch_bytes)
+    }
+
+    /// Append another non-empty mutation batch into this one for coalesced projection.
+    pub fn append(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        if let (Some(dst), Some(src)) = (self.0.as_mut(), other.0.as_ref()) {
+            ffi::append_kv_event_mutations(dst, src);
+        }
+    }
+}
+
+/// Self-contained prefix-closed KV-event projector, owned by the publisher thread.
+pub struct KvEventPrefixView(cxx::UniquePtr<ffi::KvEventPrefixView>);
+
+// SAFETY: `KvEventPrefixView` owns only its own tree and scratch buffers and
+// is accessed exclusively by the owning thread.
+unsafe impl Send for KvEventPrefixView {}
+
+impl Default for KvEventPrefixView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KvEventPrefixView {
+    /// Create an empty routing prefix view.
+    pub fn new() -> Self {
+        Self(ffi::make_kv_event_prefix_view())
+    }
+
+    /// Project a batch of residency mutations into an ordered `KvEventBatch`.
+    pub fn apply_mutations(&mut self, batch: &KvEventMutationBatch) -> KvEventBatch {
+        match (self.0.as_mut(), batch.0.as_ref()) {
+            (Some(view), Some(mutations)) => {
+                KvEventBatch(ffi::apply_kv_event_mutations(view, mutations))
+            }
+            _ => KvEventBatch(cxx::UniquePtr::null()),
+        }
     }
 }
 

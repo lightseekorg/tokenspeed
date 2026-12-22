@@ -74,6 +74,20 @@ struct KvEventMutation {
     std::array<bool, kNumKvEventMedia> resident{};
 };
 
+// Owned raw residency mutations drained from the scheduler so prefix-view
+// projection (KvEventPrefixView::ApplyMutations) can run off the event loop.
+struct KvEventMutationBatch {
+    std::vector<KvEventMutation> mutations;
+
+    std::size_t Size() const noexcept { return mutations.size(); }
+    bool Empty() const noexcept { return mutations.empty(); }
+    std::size_t ByteSize() const noexcept { return mutations.size() * sizeof(KvEventMutation); }
+    void Append(const KvEventMutationBatch& other) {
+        mutations.reserve(mutations.size() + other.mutations.size());
+        mutations.insert(mutations.end(), other.mutations.begin(), other.mutations.end());
+    }
+};
+
 // An independent, owned snapshot. Offsets address contiguous columns, so moving
 // a batch across the engine bridge never allocates per-event vectors. It holds
 // no descriptor, cache block, request, or scheduler reference.

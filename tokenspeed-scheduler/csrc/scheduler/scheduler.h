@@ -200,6 +200,7 @@ public:
     std::vector<SharedL2ProxyBlock> ApplySharedL2Answers(const std::vector<SharedL2Answer>& answers);
 
     void Advance(const ExecutionEvent& event);
+    KvEventMutationBatch DrainKvEventMutations();
     KvEventBatch DrainKvEventBatch();
     std::vector<KvCacheEvent> DrainKvEvents();
     // Testing/control-plane operation. A successful return means the complete

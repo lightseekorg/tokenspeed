@@ -122,6 +122,13 @@ std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler);
 CacheGroupPages cache_group_pages(const tokenspeed::Scheduler& scheduler, rust::Str group_id);
 std::unique_ptr<tokenspeed::KvEventBatch> drain_kv_events(tokenspeed::Scheduler& scheduler);
+std::unique_ptr<tokenspeed::KvEventMutationBatch> drain_kv_event_mutations(tokenspeed::Scheduler& scheduler);
+std::size_t kv_event_mutation_batch_size(const tokenspeed::KvEventMutationBatch& batch);
+std::size_t kv_event_mutation_batch_bytes(const tokenspeed::KvEventMutationBatch& batch);
+void append_kv_event_mutations(tokenspeed::KvEventMutationBatch& dst, const tokenspeed::KvEventMutationBatch& src);
+std::unique_ptr<tokenspeed::KvEventPrefixView> make_kv_event_prefix_view();
+std::unique_ptr<tokenspeed::KvEventBatch> apply_kv_event_mutations(tokenspeed::KvEventPrefixView& view,
+                                                                   const tokenspeed::KvEventMutationBatch& batch);
 std::unique_ptr<tokenspeed::KvEventBatch> make_kv_event_batch(rust::Slice<const KvEventView> events);
 std::size_t kv_event_batch_size(const tokenspeed::KvEventBatch& batch);
 std::size_t kv_event_batch_bytes(const tokenspeed::KvEventBatch& batch);
