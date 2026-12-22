@@ -3310,6 +3310,8 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
     sampler._proposal_top_k[2] = 64
     ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    for tensor in ws.kernel_ws.draw_stats or ():
+        tensor.fill_(5)
     _assert_weights_release_keeps(
         saver,
         [
@@ -3319,6 +3321,7 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
             ws.kernel_ws.markov_embed,
             ws.kernel_ws.probs,
             ws.kernel_ws.partial_max,
+            *(ws.kernel_ws.draw_stats or ()),
             ws.kernel_ws.top_ks,
             ws.topk_topp_ws,
         ],
@@ -3345,6 +3348,8 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: boo
     states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
     pools.top_k[2] = 64
     ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    for tensor in ws.kernel_ws.draw_stats or ():
+        tensor.fill_(5)
     _assert_weights_release_keeps(
         saver,
         [
@@ -3356,6 +3361,7 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: boo
             ws.kernel_ws.markov_embed,
             ws.kernel_ws.probs,
             ws.kernel_ws.partial_max,
+            *(ws.kernel_ws.draw_stats or ()),
             ws.kernel_ws.top_ks,
             ws.topk_topp_ws,
         ],

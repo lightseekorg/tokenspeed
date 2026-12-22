@@ -60,13 +60,14 @@ order, retry, or second dense read is needed. The final CTA selects the
 exact requested rank using only this contiguous list. The apply stage sorts
 its winners before the original FP32 Top-P prefix scan.
 
-Out-of-place Top-K clearing shares the tile traversal. The main stream owns
-Top-K rows through scatter, and the side stream owns Top-P-only rows through
-writeback. Both wait for initialization and join before the next consumer.
-In-place writes follow the last reduction or selection reading that row;
-greedy and uncut rows remain untouched in this mode. Out-of-place output
-must not overlap the input. Empty batches are a no-op; the vocabulary must
-be nonempty.
+Each Top-K CTA clears its output tile as it collects candidates. In place,
+a thread can clear the two aligned vectors it just consumed. For a tail or
+an unaligned tile, all threads finish reading before any thread clears it.
+The main stream owns Top-K rows through scatter, and the side stream owns
+Top-P-only rows through writeback. Both wait for initialization and join
+before the next consumer. Greedy and uncut rows remain untouched in place.
+Out-of-place output must not overlap the input. Empty batches are a no-op.
+The vocabulary must be nonempty.
 
 The eager and captured paths use the same kernel boundaries. With PDL,
 each consumer waits via `cudaGridDependencySynchronize()` before reading its
@@ -207,26 +208,27 @@ V4.1 DSpark records each draft step's normalized FP32 distribution in
 `RuntimeStates.draft_probs` for rejection sampling. A `top_k == 1` row records
 a point mass at the canonical argmax. Other rows draw from the distribution.
 
-* `dspark_markov_softmax` folds the Markov bigram lookup (`embedding[anchor]`),
-  FP32-accumulated bigram projection (`embedding @ projection.T`), addition to
-  `base_logits[:, step]`, per-row temperature scaling (`exp2`), and
-  normalization into a single preallocated `workspace.probs` buffer (writing
-  `1.0` at the lowest-index argmax for `top_k == 1`), optionally prefetched
-  from pool scalars on step 0. The projection uses
-  `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs and an
-  FP32-accumulating Triton fallback otherwise, with IEEE dot products for FP32
+* `dspark_markov_softmax` adds the bigram bias to the step logits, applies
+  the request temperature, and normalizes the probabilities in FP32.
+  It uses `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs
+  and an FP32-accumulating Triton fallback with IEEE dot products for FP32
   inputs.
-* Optional in-place Top-K / Top-P renormalization (`fused_topk_topp_renorm`
-  with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
-  `workspace.probs` using static scratch, leaving greedy and uncut rows
-  untouched.
-* `dspark_probs_scatter_and_sample` scatters normalized probabilities directly
-  into `draft_probs[write_slots, step, :vocab]` (using `int64` offsets for
-  tables above `2**31` elements), scans per-block masses, draws tokens using
-  the same `Philox4x32-10` counter contract (`RNG_TAG_DRAFT`) and strict
-  `CDF > u * mass` rule as `packed_verify.py` (with lowest-index argmax
-  fallback), writes `next_tokens_out[:, step]`, and prefetches the next step's
-  bigram embedding into `workspace.markov_embed`.
+* With fused in-place filtering outside bitwise envelopes, normalization
+  writes greedy and unfiltered rows directly to
+  `draft_probs[write_slots, step, :vocab]`. It records the block mass, maximum
+  and lowest winning token ID in separate scratch because other tiles still
+  need the softmax partials. This costs 12 bytes per padded tile per request.
+  Only rows that need a cut go through `workspace.probs` and the filter.
+* `dspark_probs_scatter_and_sample` records the remaining rows and their draw
+  statistics, then samples from the completed table. Both kernels read
+  the current filters on device on each replay. Vocabulary size and row
+  alignment guide vectorized loads and stores, including the last masked
+  tile. Misaligned views retain masked scalar access where required.
+* Without direct recording, scatter records every row, reuses the softmax
+  partials and draws from the filtered workspace. Both paths use 64-bit
+  pool offsets, the same `Philox4x32-10` counter (`RNG_TAG_DRAFT`), and the
+  strict `CDF > u * mass` rule with lowest-index argmax fallback. The draw
+  writes `next_tokens_out[:, step]` and prefetches the next bigram embedding.
 
 ## Synthetic verify outputs
 
@@ -267,6 +269,17 @@ large-vocabulary path is natively batch-invariant across all row counts,
 supports `skip_greedy_top_ks`, and honors PDL (`gdc_wait` before reading
 temperatures, skip flags, or logits). Smaller vocabularies stay on the vendored
 CUDA `OnlineSoftmaxFusedKernel` wrapper (`thirdparty/cuda/flashinfer_softmax.py`).
+
+Dense FlashInfer block and synthetic verification can use `verify_top_ks`
+for vocabularies of at least 65,536 tokens. Smaller vocabularies keep the
+regular filter because in-place Top-K was slower at 32,768 tokens.
+The two softmax passes also write greedy rows. Pass 1 stores each tile's
+maximum and the bit pattern of the lowest matching int32 token ID in the
+existing maximum and sum buffers. Pass 2 finds the lowest winning ID across
+tiles and writes a one-hot row. NaNs cannot win. An all-NaN row has no
+valid ID and remains zero. The alternative `skip_greedy_top_ks` mode still
+leaves greedy outputs untouched. Both read the current limits on device
+during graph replay.
 
 ## Vocabulary-parallel top-k
 
