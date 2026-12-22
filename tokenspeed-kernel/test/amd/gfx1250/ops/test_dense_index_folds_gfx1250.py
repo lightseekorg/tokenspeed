@@ -53,10 +53,12 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # isort: skip
     gluon_wmma_tdm_rmsnorm_dense_gfx1250,
 )
 
-# K3.1 at TP8: the DSA packed projection is q_a 1536 | kv_a 576 | index key
-# 128 | index weights 32 | gate 1536, and q_b is 12 MLA heads of 192 | 32
-# index heads of 128.
-_HIDDEN, _PACKED, _KEY = 7168, 3808, 2112
+# K3.1 at TP8 places the 128 key columns after q_a, kv_a and the gate.
+# Also test writing the key before the gate. The query projection includes
+# 12 MLA heads of 192 columns and 32 index heads of 128 columns.
+_HIDDEN, _PACKED = 7168, 3808
+_KEY_BEFORE_GATE = 1536 + 576
+_KEY_AFTER_GATE = _KEY_BEFORE_GATE + 1536
 _Q_LORA, _Q_B, _QUERY, _HEADS = 1536, 6400, 2304, 32
 _PAGE, _SLOTS, _EPS = 64, 512, 1e-6
 _EDGE_SLOTS = (0, _PAGE - 1, _PAGE, _SLOTS - 1)
@@ -111,8 +113,9 @@ def _fused(plane, key, query, loc, write_mask, norm):
 
 @pytest.mark.parametrize("keys", ["random"])
 @pytest.mark.parametrize("masked", [False, True])
-@pytest.mark.parametrize("rows", [8, 64])
-def test_index_key_reduce_writes_the_fused_plane(rows, masked, keys):
+@pytest.mark.parametrize("rows", [8, 9, 64])
+@pytest.mark.parametrize("column", [_KEY_AFTER_GATE, _KEY_BEFORE_GATE])
+def test_index_key_reduce_writes_the_fused_plane(rows, masked, keys, column):
     g = torch.Generator(device="cuda").manual_seed(rows)
     cpu = torch.Generator().manual_seed(rows)
     a = torch.randn(rows, _HIDDEN, device="cuda", generator=g) * 0.05
@@ -125,7 +128,7 @@ def test_index_key_reduce_writes_the_fused_plane(rows, masked, keys):
     b = torch.randn(_PACKED, _HIDDEN, device="cuda", generator=g) * 0.05
     if keys == "constant":
         # Every key's 128 columns are equal: zero variance on every row.
-        b[_KEY : _KEY + 128] = b[_KEY]
+        b[column : column + 128] = b[column]
     b = b.bfloat16()
     norm = torch.randn(2, 128, device="cuda", generator=g).bfloat16().unbind()
     loc = _slots(rows, cpu)
@@ -141,7 +144,7 @@ def test_index_key_reduce_writes_the_fused_plane(rows, masked, keys):
     query = torch.randn(rows, _HEADS, 128, device="cuda", generator=g).bfloat16()
 
     expected = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None)
-    key = expected[:, _KEY : _KEY + 128]
+    key = expected[:, column : column + 128]
     assert not torch.isfinite(key[4]).all() and not torch.isfinite(key[5]).all()
     if keys == "random":
         assert torch.isinf(key[2].float().pow(2).sum())
@@ -152,7 +155,7 @@ def test_index_key_reduce_writes_the_fused_plane(rows, masked, keys):
         a,
         b,
         split_k=None,
-        index_key=IndexKeyWrite(_KEY, got, *norm, loc, _EPS, _PAGE, write_mask),
+        index_key=IndexKeyWrite(column, got, *norm, loc, _EPS, _PAGE, write_mask),
     )
     torch.cuda.synchronize()
     assert torch.equal(_bits(out), _bits(expected))

@@ -1177,6 +1177,10 @@ The KDA QKVFAB projection streams the 6288 × 7168 weight matrix with the
 `.cs` cache hint when it also writes 1536 gate sigmoids starting at column
 4608. The 16-row tile uses the same hint across live row counts.
 
+The packed Kimi input projection also streams its 3808 × 7168 weights
+when the split-K reduction writes index keys for eight rows. Each split
+reads a different part of the weight matrix.
+
 The fused normalization kernels use the streaming cache hint (`.cs`) for
 weight loads in the 2–8 row tile at `K = 1536`. This applies to the gated
 output projection at `N = 7168` and to the query projection at `N = 6400`

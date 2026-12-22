@@ -1418,6 +1418,7 @@ def _launch_wmma_tdm_dense_tiles(
                 m >= _DENSE_STREAMED_MIN_ROWS
                 and (n, A.shape[1]) in _DENSE_STREAMED_WEIGHTS
             )
+            or (m == 8 and (n, A.shape[1]) == (3808, 7168) and index_key is not None)
             or (
                 sigmoid_columns is not None
                 and (n, A.shape[1]) == (6288, 7168)
