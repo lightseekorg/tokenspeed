@@ -102,6 +102,16 @@ and registry both use the `("gemm", "mv")` operation. The gfx950 row-CTA GEMV
 declares its minimum N and K through the shared shape traits, and takes more
 than one row only for measured shapes, through its `mnk_problem_filter`.
 
+`mv` and `mm`'s `mv` branch take contiguous activations, and row-strided ones
+(unit inner stride, rows a multiple of 16 elements apart and the furthest
+element within 2^30, such as a column slice of a wider projection's rows)
+only on a kernel whose registration declares the `x_row_strided` trait: such
+an `x` takes the kernel a contiguous `x` of its shape would select when that
+kernel declares it, and otherwise the path it took before. The gfx950 decode
+GEMV (`gluon_gemv_a16w16_gfx950`) declares it; its row stride is a runtime
+argument, and a stride that is a multiple of 16 keeps a contiguous `K`'s
+specialization, so no stride compiles a binary of its own.
+
 On CDNA4, ordinary GEMM dispatch admits the measured single-row
 `[1,8192] @ [4608,8192].T` projection alongside the multirow cases.
 The gfx950 skinny GEMM, `gluon_mm_a16w16_skinny_gfx950`, is an `mv` kernel

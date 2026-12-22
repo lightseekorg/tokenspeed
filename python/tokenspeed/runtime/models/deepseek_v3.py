@@ -440,6 +440,7 @@ class DeepseekV3MoE(MoEBlock):
             correction_bias=gate.e_score_correction_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         super().__init__(
             gate,

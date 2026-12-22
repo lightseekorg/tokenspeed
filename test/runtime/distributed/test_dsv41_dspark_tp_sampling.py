@@ -280,20 +280,30 @@ def _check_release_cycles(drafter, ctx, barrier):
         states.reset_draft_probs(slots)
         tokens[:, 1:].fill_(-1)
         drafter._draft_blocks(ctx, drafter.start_pos_buf, tokens)
+        if states.point_proposals:
+            states.publish_draft_window(slots, tokens, proposed=True)
         assert not states.invalid_draft_rows(slots, tokens[:, 1:]).any()
-        return tokens[:, 1:].cpu(), states.draft_probs[slots, :-1].cpu()
+        probs = (
+            states.bootstrap_draft_probs(slots).cpu()
+            if states.point_proposals
+            else states.draft_probs[slots, :-1].cpu()
+        )
+        return tokens[:, 1:].cpu(), probs
 
     expected_ids, expected_probs = draft()
-    retained = [drafter.model.markov_projection.weight, tokens, states.draft_probs]
+    retained = [drafter.model.markov_projection.weight, tokens]
     if drafter._sampled_workspace is None:
+        assert states.point_proposals and states.draft_probs is None
         expected = torch.nn.functional.one_hot(expected_ids.long(), drafter.vocab_size)
         assert torch.equal(expected_probs, expected.float())
-        retained.extend((drafter.candidates, drafter.partials))
+        retained.extend((states.draft_sample_ids, drafter.candidates, drafter.partials))
     else:
         # Both vocabulary shards contribute to every conditional distribution.
         assert (expected_probs[:, :, ::columns] > 0).all()
         assert drafter.candidates is None and drafter.partials is None
-        retained.append(drafter._sampled_workspace.kernel_ws.probs)
+        retained.extend(
+            (states.draft_probs, drafter._sampled_workspace.kernel_ws.probs)
+        )
     saved = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for cycle in range(3):
         torch.cuda.synchronize()

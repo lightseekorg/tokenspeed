@@ -748,7 +748,9 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     }
 
     submitted_requests_ = submitted_requests_ || !pending_requests.empty();
-    requests_.reserve(requests_.size() + pending_requests.size());
+    if (const std::size_t needed = requests_.size() + pending_requests.size(); needed > requests_.capacity()) {
+        requests_.reserve(std::max(needed, std::size_t{2} * requests_.capacity()));
+    }
     for (std::size_t i = 0; i < request_specs.size(); ++i) {
         const bool inserted = requests_by_id_.emplace(request_specs[i].request_id, pending_requests[i].get()).second;
         FatalCheck(inserted, "validated request id became duplicate before insertion");

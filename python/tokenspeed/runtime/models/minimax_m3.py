@@ -161,6 +161,7 @@ class MiniMaxM3SparseMoeBlock(MoEBlock):
             correction_bias=routing_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         # The routed+shared sum is reduced once over the MoE tp_ep group.
         shared_experts = GatedMLP.tensor_parallel(

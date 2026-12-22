@@ -316,6 +316,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             renormalize=config.norm_topk_prob,
             use_grouped_topk=False,
             output_format=self.experts.topk_output_format,
+            router_bias_space="score",
         )
         if getattr(config, "shared_expert_intermediate_size", 0) > 0:
             self.shared_expert = Qwen3_5MoeMLP(

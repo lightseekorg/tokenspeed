@@ -604,7 +604,10 @@ def test_mxfp4_decode_topk_matches_reference_and_deep_gemm(
             solution="trtllm_cutedsl",
         ),
     )
-    if logits_dtype == torch.float32:
+    # DeepGEMM MXFP4 is registered only through SM103.
+    if logits_dtype == torch.float32 and (
+        platform.current_platform().arch_version <= platform.ArchVersion(10, 3)
+    ):
         plan_dg = dsa_ops.dsa_plan(
             seq_lens_2d=sl2_nz,
             config=invariant_config,

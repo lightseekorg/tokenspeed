@@ -334,10 +334,17 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   instructions in `HitAndPinnedWorkload::RunHitReacquireStep`,
   `HitAndPinnedWorkload::RunAllPinnedRejectStep`, and
   `HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep`, collecting the
-  whole step plus an inclusive check on `CacheCoordinator::Admit`.
-  Each case runs twice with different sample counts and takes the difference
-  to cancel setup. The counts are exact, so a change of more than 2% fails the
-  job.
+  whole step plus an inclusive check on `CacheCoordinator::Admit`. It further
+  covers GDS eviction planning (`PlanGdsEviction` on single-chain recovery,
+  `RunGdsIntervalsStep` / `PlanTieredDeviceEviction` on 12-group tiered
+  write-back and write-through caches, and `RunHybridPolicyStep` /
+  `PlanGdsEviction` on hybrid caches with partial Host mirroring), compact
+  `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
+  allocation and release (`RunBlockPoolAcquireStep` and
+  `RunBlockPoolReleaseStep`), and sparse `GroupAllocator` steady-state appends
+  (`RunGroupAllocatorStep`). Each case runs twice with different sample counts
+  and takes the difference to cancel setup. The counts are exact, so a change
+  of more than 2% fails the job.
 
   As part of the `instructions` suite, scaling checks also fail the job when
   the candidate regresses and the base does not, including on a new
@@ -353,7 +360,13 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   pages), write-back all-pinned rejection must short-circuit via pinned
   counters without walking ranked segments, and write-through all-pinned
   rejection must lazily suspend pinned entries once and stay O(groups) without
-  rescanning them.
+  rescanning them. Single-chain GDS eviction planning must scale at most
+  linearly with chain depth, while 12-group tiered GDS planning (write-back
+  and write-through) and hybrid GDS admission planning with partial Host
+  mirroring must stay bounded across 4x more checkpoints. `ForwardBatch`
+  construction and steady-state sparse `GroupAllocator` appends must not scale
+  with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
+  must stay logarithmic across 4x more parents.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
@@ -546,6 +559,20 @@ into the existing `clang-tidy` pass:
   diverge across mirrored ranks; iterate in a deterministic order or suppress
   with `NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration)` and an
   order-independence reason.
+- `tokenspeed-incremental-reserve`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, the check flags additive self-reserves such
+  as `v.reserve(v.size() + n)` or `v.reserve(v.capacity() + n)` (including
+  `length()`, `std::size`, `std::ssize`, `std::ranges::size`, and single-value
+  `const` local aliases) on `std::vector` and `std::basic_string` (including
+  `std::pmr::` and type-aliased equivalents). Reserving exact `size() + n`
+  defeats geometric capacity growth and turns repeated appends into O(n^2)
+  reallocations. Omit `reserve` for incremental appends, or reserve
+  geometrically (`std::max(needed, 2 * v.capacity())`) when preallocating a
+  batch. Hash tables and custom containers with their own growth policy are not
+  flagged. `const` local alias tracing is flow-insensitive, so one-shot rebuild
+  patterns such as saving `v.size() + incoming`, clearing `v`, and then calling
+  `v.reserve(total)` should suppress with
+  `NOLINTNEXTLINE(tokenspeed-incremental-reserve)`.
 
 ### Build and run the plugin
 
