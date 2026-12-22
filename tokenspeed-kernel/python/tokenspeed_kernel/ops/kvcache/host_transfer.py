@@ -682,6 +682,11 @@ class HostTransferWorkspace:
         self._backend_key = None
         self._mode: HostTransferMode | None = None
         self._staging_buffer: StagingBuffer | None = None
+        self._dma_batch_cache: dict[
+            tuple[int, int, int, int],
+            tuple[int, int, int, np.ndarray, np.ndarray],
+        ] = {}
+        self._dma_batch_cache_stamp: tuple[int, int, int] | None = None
 
     def bind_staging_buffer(self, staging_buffer: StagingBuffer) -> None:
         """Attach a shared stream-scoped staging buffer to this workspace."""
@@ -769,6 +774,8 @@ class HostTransferWorkspace:
         self._num_committed_blocks = 0
         self._block_group_offsets_count = 0
         self._block_commit_generation = -1
+        self._dma_batch_cache.clear()
+        self._dma_batch_cache_stamp = None
 
     def _require_committed_block_state(self) -> None:
         if self._block_commit_generation != self._block_load_generation:
@@ -1223,11 +1230,31 @@ _EMPTY_BLOCK_RANGE_COLUMNS = _BlockRangeColumns(
 )
 
 
+_MAX_DMA_GROUP_CACHE_ENTRIES = 128
+
+
+@dataclass(frozen=True, slots=True)
+class _DmaGroupTable:
+    """Cached per-group static field geometry for vectorized DMA range expansion."""
+
+    group_index: int
+    packing: int
+    host_block_bytes: int
+    buf_idx_arr: np.ndarray
+    single_buf_idx: int | None
+    dev_zero_arr: np.ndarray
+    dev_stride_arr: np.ndarray
+    host_off_arr: np.ndarray
+    payload_arr: np.ndarray
+    dev_bound_specs: tuple[tuple[int, int, int, int], ...]
+    max_host_field_end: int
+
+
 def _get_dma_group_tables(
     geometry: HostTransferGeometry,
     geometry_offset: int,
     num_geometry_rows: int,
-):
+) -> tuple[_DmaGroupTable, ...]:
     key = (geometry_offset, num_geometry_rows)
     cached = geometry._dma_group_cache.get(key)
     if cached is not None:
@@ -1262,7 +1289,7 @@ def _get_dma_group_tables(
                 payload_bytes,
             )
         )
-    tables = []
+    tables: list[_DmaGroupTable] = []
     for g_idx, entries in grouped.items():
         host_block_bytes = entries[0][3]
         packing = entries[0][5]
@@ -1288,18 +1315,18 @@ def _get_dma_group_tables(
         dev_bound_specs = tuple((e[0], e[1], e[2], e[6]) for e in entries)
         max_host_field_end = max(e[4] + e[6] for e in entries)
         tables.append(
-            (
-                g_idx,
-                packing,
-                host_block_bytes,
-                buf_idx_arr,
-                single_buf_idx,
-                dev_zero_arr,
-                dev_stride_arr,
-                host_off_arr,
-                payload_arr,
-                dev_bound_specs,
-                max_host_field_end,
+            _DmaGroupTable(
+                group_index=g_idx,
+                packing=packing,
+                host_block_bytes=host_block_bytes,
+                buf_idx_arr=buf_idx_arr,
+                single_buf_idx=single_buf_idx,
+                dev_zero_arr=dev_zero_arr,
+                dev_stride_arr=dev_stride_arr,
+                host_off_arr=host_off_arr,
+                payload_arr=payload_arr,
+                dev_bound_specs=dev_bound_specs,
+                max_host_field_end=max_host_field_end,
             )
         )
     tables_tuple = tuple(tables)
@@ -1309,6 +1336,90 @@ def _get_dma_group_tables(
         cache.pop(next(iter(cache)), None)
     cache[key] = tables_tuple
     return tables_tuple
+
+
+def _get_dma_batch_group(
+    cache: (
+        dict[
+            tuple[int, int, int, int],
+            tuple[int, int, int, np.ndarray, np.ndarray],
+        ]
+        | None
+    ),
+    block_rows,
+    group_offsets,
+    table: _DmaGroupTable,
+    host_lcm_int: int,
+) -> tuple[int, int, int, np.ndarray, np.ndarray]:
+    """Return validated per-batch device/host block offsets cached across layers."""
+    cache_key = (
+        table.group_index,
+        table.packing,
+        table.host_block_bytes,
+        host_lcm_int,
+    )
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+    g_start = int(group_offsets[table.group_index].item())
+    g_end = int(group_offsets[table.group_index + 1].item())
+    count = g_end - g_start
+    if count <= 0:
+        entry = (0, 0, 0, _EMPTY_U64, _EMPTY_U64)
+        if cache is not None:
+            cache[cache_key] = entry
+        return entry
+    if count == 1:
+        row0 = block_rows[g_start:g_end][0]
+        d0 = int(row0[0].item())
+        h0 = int(row0[1].item())
+        if d0 < 0:
+            raise ValueError(
+                "cache transfer offsets must be non-negative and non-empty"
+            )
+        if h0 < 1:
+            raise ValueError("host_block_id must be a 1-based positive integer")
+        hp, hc = divmod(h0 - 1, table.packing)
+        max_host_blk_off = hp * host_lcm_int + hc * table.host_block_bytes
+        dev_u64 = np.array((d0 & 0xFFFFFFFFFFFFFFFF,), dtype=np.uint64)
+        host_blk_off = np.array(
+            (max_host_blk_off & 0xFFFFFFFFFFFFFFFF,), dtype=np.uint64
+        )
+        entry = (1, d0, max_host_blk_off, dev_u64, host_blk_off)
+        if cache is not None:
+            cache[cache_key] = entry
+        return entry
+
+    group_rows = block_rows[g_start:g_end].numpy()
+    dev_ids = group_rows[:, 0]
+    host_ids = group_rows[:, 1]
+    if int(dev_ids.min()) < 0:
+        raise ValueError("cache transfer offsets must be non-negative and non-empty")
+    if int(host_ids.min()) < 1:
+        raise ValueError("host_block_id must be a 1-based positive integer")
+
+    # Compute exact arbitrary-precision upper bounds before fixed-width
+    # uint64 offset math so oversized block IDs cannot wrap modulo 2**64.
+    max_dev_id = int(dev_ids.max())
+    max_host_parent, max_host_child = divmod(int(host_ids.max()) - 1, table.packing)
+    max_host_blk_off = (
+        max_host_parent * host_lcm_int + max_host_child * table.host_block_bytes
+    )
+    with np.errstate(over="ignore"):
+        host_zb = (host_ids - 1).astype(np.uint64)
+        if table.packing * table.host_block_bytes == host_lcm_int:
+            host_blk_off = host_zb * np.uint64(table.host_block_bytes)
+        else:
+            packing_u64 = np.uint64(table.packing)
+            host_blk_off = (host_zb // packing_u64) * np.uint64(host_lcm_int) + (
+                host_zb % packing_u64
+            ) * np.uint64(table.host_block_bytes)
+        dev_u64 = dev_ids.astype(np.uint64)
+    entry = (count, max_dev_id, max_host_blk_off, dev_u64, host_blk_off)
+    if cache is not None:
+        cache[cache_key] = entry
+    return entry
 
 
 def _make_block_ranges(
@@ -1324,85 +1435,138 @@ def _make_block_ranges(
         return _EMPTY_BLOCK_RANGE_COLUMNS
     block_rows = workspace.host_block_rows(num_blocks)
     group_offsets = workspace.block_group_offsets_host()
+    batch_cache = None
+    if isinstance(block_rows, torch.Tensor) and isinstance(group_offsets, torch.Tensor):
+        stamp = (
+            workspace._block_load_generation,
+            block_rows._version,
+            group_offsets._version,
+        )
+        if workspace._dma_batch_cache_stamp != stamp:
+            workspace._dma_batch_cache.clear()
+            workspace._dma_batch_cache_stamp = stamp
+        batch_cache = workspace._dma_batch_cache
     host_lcm_int = int(geometry.host_lcm_block_bytes)
-    host_lcm = np.uint64(host_lcm_int)
+
+    if len(tables) == 1:
+        table = tables[0]
+        count, max_dev_id, max_host_blk_off, dev_u64, host_blk_off = (
+            _get_dma_batch_group(
+                batch_cache, block_rows, group_offsets, table, host_lcm_int
+            )
+        )
+        if count <= 0:
+            return _EMPTY_BLOCK_RANGE_COLUMNS
+        max_dev_end_map: dict[int, int] = {}
+        overflows_u64 = False
+        for buf_idx, dev_zero, dev_stride, payload_bytes in table.dev_bound_specs:
+            end = dev_zero + max_dev_id * dev_stride + payload_bytes
+            if end >= (1 << 64):
+                overflows_u64 = True
+            prev = max_dev_end_map.get(buf_idx)
+            if prev is None or end > prev:
+                max_dev_end_map[buf_idx] = end
+        max_host_end = max_host_blk_off + table.max_host_field_end
+        if max_host_end >= (1 << 64):
+            overflows_u64 = True
+        if count == 1:
+            if overflows_u64:
+                with np.errstate(over="ignore"):
+                    dev_offsets = table.dev_zero_arr + dev_u64[0] * table.dev_stride_arr
+                    host_offsets = table.host_off_arr + host_blk_off[0]
+            else:
+                dev_offsets = table.dev_zero_arr + dev_u64[0] * table.dev_stride_arr
+                host_offsets = table.host_off_arr + host_blk_off[0]
+            return _BlockRangeColumns(
+                buf_ids=table.buf_idx_arr,
+                dev_offsets=dev_offsets,
+                host_offsets=host_offsets,
+                sizes=table.payload_arr,
+                max_dev_end_by_buf=tuple(sorted(max_dev_end_map.items())),
+                max_host_end=max_host_end,
+                single_buf_idx=table.single_buf_idx,
+            )
+        if overflows_u64:
+            with np.errstate(over="ignore"):
+                dev_offsets = (
+                    table.dev_zero_arr[:, None]
+                    + dev_u64[None, :] * table.dev_stride_arr[:, None]
+                ).reshape(-1)
+                host_offsets = (
+                    table.host_off_arr[:, None] + host_blk_off[None, :]
+                ).reshape(-1)
+        else:
+            dev_offsets = (
+                table.dev_zero_arr[:, None]
+                + dev_u64[None, :] * table.dev_stride_arr[:, None]
+            ).reshape(-1)
+            host_offsets = (
+                table.host_off_arr[:, None] + host_blk_off[None, :]
+            ).reshape(-1)
+        return _BlockRangeColumns(
+            buf_ids=table.buf_idx_arr.repeat(count),
+            dev_offsets=dev_offsets,
+            host_offsets=host_offsets,
+            sizes=table.payload_arr.repeat(count),
+            max_dev_end_by_buf=tuple(sorted(max_dev_end_map.items())),
+            max_host_end=max_host_end,
+            single_buf_idx=table.single_buf_idx,
+        )
+
     buf_parts: list[np.ndarray] = []
     dev_parts: list[np.ndarray] = []
     host_parts: list[np.ndarray] = []
     size_parts: list[np.ndarray] = []
-    max_dev_end_map: dict[int, int] = {}
+    max_dev_end_map = {}
     max_host_end = 0
     seen_single_buf: int | None = None
     all_single_buf = True
 
-    for (
-        g_idx,
-        packing_int,
-        host_block_bytes_int,
-        buf_idx_arr,
-        group_single_buf,
-        dev_zero_arr,
-        dev_stride_arr,
-        host_off_arr,
-        payload_arr,
-        dev_bound_specs,
-        max_host_field_end,
-    ) in tables:
-        g_start = int(group_offsets[g_idx].item())
-        g_end = int(group_offsets[g_idx + 1].item())
-        count = g_end - g_start
+    for table in tables:
+        count, max_dev_id, max_host_blk_off, dev_u64, host_blk_off = (
+            _get_dma_batch_group(
+                batch_cache, block_rows, group_offsets, table, host_lcm_int
+            )
+        )
         if count <= 0:
             continue
-        group_rows = block_rows[g_start:g_end].numpy()
-        dev_ids = group_rows[:, 0]
-        host_ids = group_rows[:, 1]
-        if int(dev_ids.min()) < 0:
-            raise ValueError(
-                "cache transfer offsets must be non-negative and non-empty"
-            )
-        if int(host_ids.min()) < 1:
-            raise ValueError("host_block_id must be a 1-based positive integer")
-
-        # Compute exact arbitrary-precision upper bounds before fixed-width
-        # uint64 offset math so oversized block IDs cannot wrap modulo 2**64.
-        max_dev_id = int(dev_ids.max())
-        for buf_idx, dev_zero, dev_stride, payload_bytes in dev_bound_specs:
+        for buf_idx, dev_zero, dev_stride, payload_bytes in table.dev_bound_specs:
             end = dev_zero + max_dev_id * dev_stride + payload_bytes
             prev = max_dev_end_map.get(buf_idx)
             if prev is None or end > prev:
                 max_dev_end_map[buf_idx] = end
-        max_host_parent, max_host_child = divmod(int(host_ids.max()) - 1, packing_int)
-        group_max_host_end = (
-            max_host_parent * host_lcm_int
-            + max_host_child * host_block_bytes_int
-            + max_host_field_end
-        )
+        group_max_host_end = max_host_blk_off + table.max_host_field_end
         if group_max_host_end > max_host_end:
             max_host_end = group_max_host_end
 
-        if group_single_buf is None:
+        if table.single_buf_idx is None:
             all_single_buf = False
         elif seen_single_buf is None:
-            seen_single_buf = group_single_buf
-        elif seen_single_buf != group_single_buf:
+            seen_single_buf = table.single_buf_idx
+        elif seen_single_buf != table.single_buf_idx:
             all_single_buf = False
 
-        packing_u64 = np.uint64(packing_int)
-        host_block_bytes_u64 = np.uint64(host_block_bytes_int)
-        with np.errstate(over="ignore"):
-            host_zb = (host_ids - 1).astype(np.uint64)
-            host_parent = host_zb // packing_u64
-            host_child = host_zb % packing_u64
-            host_blk_off = host_parent * host_lcm + host_child * host_block_bytes_u64
-            dev_u64 = dev_ids.astype(np.uint64)
-            dev_offsets = (
-                dev_zero_arr[:, None] + dev_u64[None, :] * dev_stride_arr[:, None]
-            ).reshape(-1)
-            host_offsets = (host_off_arr[:, None] + host_blk_off[None, :]).reshape(-1)
-        buf_parts.append(np.repeat(buf_idx_arr, count))
-        dev_parts.append(dev_offsets)
-        host_parts.append(host_offsets)
-        size_parts.append(np.repeat(payload_arr, count))
+        if count == 1:
+            with np.errstate(over="ignore"):
+                dev_offsets = table.dev_zero_arr + dev_u64[0] * table.dev_stride_arr
+                host_offsets = table.host_off_arr + host_blk_off[0]
+            buf_parts.append(table.buf_idx_arr)
+            dev_parts.append(dev_offsets)
+            host_parts.append(host_offsets)
+            size_parts.append(table.payload_arr)
+        else:
+            with np.errstate(over="ignore"):
+                dev_offsets = (
+                    table.dev_zero_arr[:, None]
+                    + dev_u64[None, :] * table.dev_stride_arr[:, None]
+                ).reshape(-1)
+                host_offsets = (
+                    table.host_off_arr[:, None] + host_blk_off[None, :]
+                ).reshape(-1)
+            buf_parts.append(table.buf_idx_arr.repeat(count))
+            dev_parts.append(dev_offsets)
+            host_parts.append(host_offsets)
+            size_parts.append(table.payload_arr.repeat(count))
 
     if not size_parts:
         return _EMPTY_BLOCK_RANGE_COLUMNS
@@ -2023,6 +2187,20 @@ def _coalesce_range_columns(
     n = sizes.size
     if n <= 1:
         return ranges
+    if n == 2:
+        if (
+            (ranges.single_buf_idx is None and buf_ids[0] != buf_ids[1])
+            or dev_offsets[0] + sizes[0] != dev_offsets[1]
+            or host_offsets[0] + sizes[0] != host_offsets[1]
+        ):
+            return ranges
+        return replace(
+            ranges,
+            buf_ids=np.array((buf_ids[0],), dtype=np.int64),
+            dev_offsets=np.array((dev_offsets[0],), dtype=np.uint64),
+            host_offsets=np.array((host_offsets[0],), dtype=np.uint64),
+            sizes=np.array((sizes[0] + sizes[1],), dtype=np.uint64),
+        )
     is_start = np.empty(n, dtype=np.bool_)
     is_start[0] = True
     breaks = ((dev_offsets[:-1] + sizes[:-1]) != dev_offsets[1:]) | (
@@ -2043,9 +2221,6 @@ def _coalesce_range_columns(
     )
 
 
-_MAX_DMA_GROUP_CACHE_ENTRIES = 128
-
-
 def _transfer_dma(
     direction: Literal["d2h", "h2d"],
     device_buffers: Sequence[torch.Tensor],
@@ -2059,9 +2234,8 @@ def _transfer_dma(
     columns = (
         ranges
         if isinstance(ranges, _BlockRangeColumns)
-        else _range_columns_from_tuples(ranges)
+        else _range_columns_from_tuples(ranges, num_device_buffers=len(device_buffers))
     )
-    coalesced = _coalesce_range_columns(columns)
     if device_buffers and device_buffers[0].device.type == "npu":
         if not host_buffer.is_pinned():
             raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
@@ -2069,6 +2243,9 @@ def _transfer_dma(
             ascend_memcpy_batch_async,
         )
 
+        # Ascend host buffers are single contiguous allocations, so merging
+        # adjacent same-buffer runs safely reduces aclrtMemcpyBatchAsync descriptors.
+        coalesced = _coalesce_range_columns(columns)
         host_base = np.uint64(int(host_buffer.data_ptr()))
         if coalesced.single_buf_idx is not None:
             dev_addrs = coalesced.dev_offsets + np.uint64(
@@ -2098,10 +2275,12 @@ def _transfer_dma(
         )
         return
 
+    # Keep per-field DMA ranges uncoalesced on non-NPU backends (e.g. CUDA
+    # chunked host registration where DMA must not span separate registrations).
     byte_buffers = tuple(
         buffer.view(torch.uint8).reshape(-1) for buffer in device_buffers
     )
-    for device_buffer_index, device_offset, host_offset, num_bytes in coalesced:
+    for device_buffer_index, device_offset, host_offset, num_bytes in columns:
         device_slice = byte_buffers[device_buffer_index][
             device_offset : device_offset + num_bytes
         ]

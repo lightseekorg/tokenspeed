@@ -2040,6 +2040,52 @@ def test_coalesce_range_columns_merges_only_contiguous_same_buffer_runs():
         module._range_columns_from_tuples(((0, (1 << 64) - 8, 0, 16),))
     with pytest.raises(IndexError, match="outside Host buffer"):
         module._range_columns_from_tuples(((0, 0, (1 << 64) - 8, 16),))
+    # Direct _transfer_dma tuple arm also rejects negative device buffer indices.
+    with pytest.raises(IndexError, match="unknown device buffer -1"):
+        module._transfer_dma(
+            "d2h",
+            (torch.zeros(64, dtype=torch.uint8),),
+            torch.zeros(64, dtype=torch.uint8),
+            ((-1, 0, 0, 16),),
+        )
+
+
+def test_non_npu_dma_keeps_per_field_ranges_uncoalesced_for_chunked_registrations():
+    """CUDA chunked host registration forbids DMA spanning adjacent LCM blocks."""
+    module = _load_host_transfer_contract_module()
+    block_bytes = 6 * 1024
+    device_buf = (
+        torch.arange(4 * block_bytes, dtype=torch.int64).remainder(251).to(torch.uint8)
+    )
+    host_buf = torch.zeros(4 * block_bytes, dtype=torch.uint8)
+    recorded_copies: list[tuple[int, int]] = []
+
+    class RecordingByteTensor:
+        def __init__(self, backing: torch.Tensor):
+            self._backing = backing
+
+        def view(self, dtype):
+            return self
+
+        def reshape(self, *shape):
+            return self
+
+        def __getitem__(self, slc):
+            recorded_copies.append((slc.start, slc.stop - slc.start))
+            return self._backing[slc]
+
+    class FakeDeviceBuffer:
+        device = torch.device("cpu")
+
+        def view(self, dtype):
+            return RecordingByteTensor(device_buf)
+
+    # 4 contiguous 6 KiB blocks (e.g. spanning 12 KiB CUDA registration chunks):
+    # non-NPU _transfer_dma must issue 4 separate 6 KiB copies, never 1 x 24 KiB.
+    ranges = tuple((0, i * block_bytes, i * block_bytes, block_bytes) for i in range(4))
+    module._transfer_dma("d2h", (FakeDeviceBuffer(),), host_buf, ranges)
+    assert recorded_copies == [(i * block_bytes, block_bytes) for i in range(4)]
+    assert torch.equal(host_buf, device_buf)
 
 
 def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch):
