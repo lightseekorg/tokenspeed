@@ -92,7 +92,6 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
-    from tokenspeed.runtime.utils.server_args import ServerArgs
 
 logger = get_colorful_logger(__name__)
 
@@ -139,18 +138,6 @@ class DecodeLadderArgs:
     data_parallel_size: int
     disable_cuda_graph_padding: bool
     max_cudagraph_capture_size: int
-
-    @classmethod
-    def from_server_args(cls, server_args: ServerArgs) -> DecodeLadderArgs:
-        """The ladder fields of ``server_args``, read as the executor's config
-        reads them; each boot-time view of the ladder builds it here."""
-        return cls(
-            cudagraph_capture_sizes=server_args.cudagraph_capture_sizes,
-            max_num_seqs=server_args.max_num_seqs,
-            data_parallel_size=server_args.mapping.attn.dp_size,
-            disable_cuda_graph_padding=server_args.disable_cuda_graph_padding,
-            max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
-        )
 
 
 @dataclasses.dataclass(frozen=True)
