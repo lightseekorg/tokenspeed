@@ -138,8 +138,12 @@ def expand_k_row_lengths(
     )
 
 
-# The row count and width are runtime values: every batch and width share one binary.
-@triton.jit(do_not_specialize=["rows", "k"])
+# The row count and width are runtime values, and a mixed batch's lengths start
+# at its first decode request: every batch and width share one binary.
+@triton.jit(
+    do_not_specialize=["rows", "k"],
+    do_not_specialize_on_alignment=["lengths_ptr"],
+)
 def _expand_k_row_requests_kernel(
     lengths_ptr,
     requests_out_ptr,

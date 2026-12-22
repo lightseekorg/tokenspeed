@@ -424,6 +424,27 @@ def test_decode_records_replay_in_a_graph_across_lengths(tokens):
         assert torch.equal(captured, expected)
 
 
+@pytest.mark.parametrize("tokens", [8, 32, 64])
+def test_decode_records_compile_once_across_length_offsets(tokens):
+    # A mixed batch's lengths start at its first decode row, at any int32
+    # offset. 8 rows take the dense core and 32 the decode core, both with
+    # key splits to reduce; 64 take the row kernel.
+    degree, local_heads = 8, 12
+    q, cache, slots, lengths = _inputs(tokens, degree, local_heads, seed=tokens + 21)
+    expected = dsa_decode_dcp_records(q=q, **_kwargs(cache, slots, lengths))
+    with assert_no_triton_compile(
+        gfx950_attention._dsa_dense_mfma_kv_kernel,
+        gfx950_attention._dsa_dense_mfma_records_reduce_kernel,
+        gfx950_attention._dsa_sparse_decode_fp8_kernel,
+        gfx950_attention.gluon_dsa_decode_dcp_records_row_gfx950,
+    ):
+        for first in (1, 2, 3):
+            shifted = torch.zeros(first + tokens, device="cuda", dtype=torch.int32)
+            shifted[first:] = lengths
+            kwargs = _kwargs(cache, slots, shifted[first:])
+            assert torch.equal(dsa_decode_dcp_records(q=q, **kwargs), expected)
+
+
 def test_decode_records_compile_once_across_tokens():
     degree, local_heads, most = 8, 12, 240
     q, cache, slots, lengths = _inputs(most, degree, local_heads, seed=7)

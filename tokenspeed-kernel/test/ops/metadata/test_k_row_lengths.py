@@ -129,19 +129,22 @@ def test_request_rows_match_the_tensor_op_chain(device, requests, k, dtype):
 
 
 def test_request_rows_reuse_one_compiled_kernel():
-    def expand(requests, k):
-        lengths = torch.arange(requests, dtype=torch.int32, device="cuda") + 9
+    def expand(requests, k, first):
+        # A mixed batch's lengths start at its first decode request.
+        lengths = torch.arange(first + requests, dtype=torch.int32, device="cuda")
+        lengths = lengths.add_(9)[first:]
         rows = torch.empty(requests * k, dtype=torch.int32, device="cuda")
         ends = torch.empty(requests * k, dtype=torch.int32, device="cuda")
         expand_k_row_requests(lengths, k=k, requests_out=rows, ends_out=ends)
         want_rows, want_ends = _requests_reference(lengths, requests * k, k)
         assert torch.equal(rows, want_rows) and torch.equal(ends, want_ends)
 
-    expand(2, 9)
-    # Batch sizes and widths (a verify's, a draft step's) share one binary.
+    expand(2, 9, first=0)
+    # Batch sizes, widths (a verify's, a draft step's) and offsets share one binary.
     with assert_no_triton_compile(_expand_k_row_requests_kernel):
         for requests, k in ((1, 9), (3, 1), (16, 4), (17, 9), (64, 1), (5, 16)):
-            expand(requests, k)
+            for first in range(4):
+                expand(requests, k, first)
 
 
 def test_request_rows_reject_mismatched_shapes():

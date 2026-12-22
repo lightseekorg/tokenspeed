@@ -562,6 +562,8 @@ def _launch_metadata(grid, kernel, args):
     }
 
 
+# A mixed batch's decode rows write their counts from its first decode row
+# on, at any offset of the forward's workspace.
 @gluon.jit(
     launch_metadata=_launch_metadata,
     do_not_specialize=(
@@ -570,6 +572,7 @@ def _launch_metadata(grid, kernel, args):
         "table_stride",
         "rider_stride",
     ),
+    do_not_specialize_on_alignment=("counts",),
 )
 def gluon_dsa_topk_gather_merge_gfx950(
     scores,
