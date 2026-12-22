@@ -163,11 +163,18 @@ jobs:
             https://github.com/anthropics/claude-plugins-official.git
 
       - name: Validate review result
+        id: validate-result
         env:
+          EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           FILE=".claude-review-result.json"
           if [ ! -f "$FILE" ]; then
+            if [ -z "$EXECUTION_FILE" ] && [ "${{ steps.claude-review.outcome }}" = "success" ]; then
+              echo "::notice::Claude review action was skipped; no structured result to validate."
+              echo "produced=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "::error::Claude review did not produce a structured result."
             exit 1
           fi
@@ -201,8 +208,10 @@ jobs:
                        and (contains("```") | not)))
             )
           ' "$FILE" >/dev/null
+          echo "produced=true" >> "$GITHUB_OUTPUT"
 
       - name: Record review result
+        if: steps.validate-result.outputs.produced == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
