@@ -926,13 +926,6 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                         b_scale_base, b_n_scale_part_c3 + bsc_k_off0
                     )
 
-                if not COALESCE_SCALES:
-                    a_k_iter1 = BLOCK_K_SCALE + a_k_lanes
-                    a_k_part1 = (
-                        (a_k_iter1 // 8) * 256
-                        + (a_k_iter1 % 4) * 64
-                        + ((a_k_iter1 % 8) // 4) * 2
-                    )[None, :]
                 b1_c0 = gl.amd.cdna4.buffer_load(
                     ptr=b_base_ptr, offsets=offs_b_c0 + B_DATA_K_STEP1
                 )
@@ -945,13 +938,6 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                 b1_c3 = gl.amd.cdna4.buffer_load(
                     ptr=b_base_ptr, offsets=offs_b_c3 + B_DATA_K_STEP1
                 )
-                if not COALESCE_SCALES:
-                    bsc_k_iter1 = BLOCK_K_SCALE + b_k_lanes
-                    bsc_k_off1 = (
-                        (bsc_k_iter1 // 8) * 256
-                        + (bsc_k_iter1 % 4) * 64
-                        + ((bsc_k_iter1 % 8) // 4) * 2
-                    )[None, :]
 
                 if COALESCE_SCALES:
                     # One coalesced full-N, full-K B-scale load via a 4D
@@ -1259,12 +1245,6 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                         a_scale_even, a_scale_odd = _load_scale_pair(
                             a_scales_ptr, a_m_part + a_k_part_even
                         )
-                        a_k_odd = (pair_k + 1) * BLOCK_K_SCALE + a_k_lanes
-                        a_k_part_odd = (
-                            (a_k_odd // 8) * 256
-                            + (a_k_odd % 4) * 64
-                            + ((a_k_odd % 8) // 4) * 2
-                        )[None, :]
 
                         if B_LAYOUT != B_LAYOUT_MFMA16:
                             b_even_k = pair_k * BLOCK_K_B + offs_bk
@@ -1378,12 +1358,6 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                         b_scale_even_c3, b_scale_odd_c3 = _load_scale_pair(
                             b_scale_base, b_n_scale_part_c3 + bsc_k_off_even
                         )
-                        bsc_k_odd = (pair_k + 1) * BLOCK_K_SCALE + b_k_lanes
-                        bsc_k_off_odd = (
-                            (bsc_k_odd // 8) * 256
-                            + (bsc_k_odd % 4) * 64
-                            + ((bsc_k_odd % 8) // 4) * 2
-                        )[None, :]
 
                         gl.amd.cdna4.async_copy.wait_group(1)
                         a_even = gl.amd.cdna4.async_copy.load_shared_relaxed(
