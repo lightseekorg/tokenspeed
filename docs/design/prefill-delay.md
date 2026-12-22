@@ -23,6 +23,30 @@ same few rounds. The gate is the control-plane half of the mechanism; the
 scheduler half is `Scheduler::PlanOptions::allow_prefill` and
 `Scheduler::ProbePrefillGate`.
 
+All five options appear under **Prefill Delay** in the worker CLI. The
+two peer options refine the gate for a confirmed Host landing. They never
+enable delay or change admission for unrelated prompts.
+
+| Worker option | Default | Effect |
+| --- | --- | --- |
+| `--prefill-attempt-interval` | unset | Frequency of ALL attempts |
+| `--prefill-any-attempt-interval` | unset | Frequency of ANY attempts |
+| `--prefill-single-round` | off | Limit consecutive prefill rounds during decode |
+| `--prefill-delay-peer-max-tokens` | 0 | Maximum uncached suffix for an extra window. Zero disables it |
+| `--prefill-delay-peer-grace-rounds` | 0 | Rounds to allow a late vote after an empty ANY. Zero keeps only ALL opportunities |
+
+For example, add these arguments to an existing fused peer deployment:
+
+```bash
+--prefill-attempt-interval 4 --prefill-any-attempt-interval 8 \
+--prefill-delay-peer-max-tokens 512 --prefill-delay-peer-grace-rounds 6
+```
+
+`ServerArgs` accepts `prefill_delay_peer_max_tokens` and
+`prefill_delay_peer_grace_rounds`. Existing launchers may still use
+`--peer-prefill-max-tokens` and `--peer-prefill-grace-rounds` or the
+corresponding underscore names. Use one spelling per setting.
+
 <a id="1-the-two-attempt-points"></a>
 <a id="_1-the-two-attempt-points"></a>
 ## The two attempt points
@@ -167,7 +191,7 @@ for it, must leave slots free.
 ## Optional early window for a landed peer prompt
 
 With attention DP and prefill delay enabled, a positive
-`--peer-prefill-max-tokens` lets a single idle replica request one extra window.
+`--prefill-delay-peer-max-tokens` lets a single idle replica request one extra window.
 The limit is on the expected uncached suffix at the confirmed Host boundary.
 The default is zero. The ordinary ALL and ANY votes, admission capacity checks
 and local scheduling policy still take precedence.
@@ -183,7 +207,7 @@ rechecks its own lease at plan time.
 A new request, an expired hold or a cache clear invalidates the opportunity.
 No further collective or device allocation is needed.
 
-`--peer-prefill-grace-rounds` additionally permits this vote just after an
+`--prefill-delay-peer-grace-rounds` additionally permits this vote just after an
 empty ANY point. Zero disables that exception. Use fewer grace rounds than
 the ANY interval. A successful extra prefill resets the ordinary age, so all
 ranks also carry the previous ANY deadline until it passes, a normal prefill

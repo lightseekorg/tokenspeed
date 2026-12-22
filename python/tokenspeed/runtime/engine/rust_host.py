@@ -2038,6 +2038,8 @@ class HostBootstrap:
                 if server_args.reasoning_parser
                 else None
             )
+            # Keep the native bootstrap fields stable across launcher versions.
+            peer_tokens, peer_grace = server_args.prefill_delay_peer_window
             self.config = HostConfig(
                 handshake_address=server_args.zmq_handshake_endpoint(),
                 engine_index=server_args.zmq_engine_index + dp_rank,
@@ -2181,8 +2183,8 @@ class HostBootstrap:
                 ),
                 eager_grammar=specs.uses_eager_grammar,
                 prefill_delay=server_args.prefill_delay,
-                peer_prefill_max_tokens=server_args.peer_prefill_max_tokens,
-                peer_prefill_grace_rounds=server_args.peer_prefill_grace_rounds,
+                peer_prefill_max_tokens=peer_tokens,
+                peer_prefill_grace_rounds=peer_grace,
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,
