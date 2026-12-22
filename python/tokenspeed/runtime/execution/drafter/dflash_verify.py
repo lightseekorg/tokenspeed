@@ -282,7 +282,9 @@ class DFlashVerifyState:
             state.tp_leader = mapping.attn.tp_group[0]
             state.broadcast(state.starts)
         controller = AdaptiveVerifyController(
-            policy=VerifyBudgetPolicy(True, 1, width, 0.02),
+            policy=VerifyBudgetPolicy(
+                True, 1, width, 0.02, reserve_padding_anchors=False
+            ),
             feedback=VerifyFeedback(draft_width=width - 1),
             costs=VerifyCostTable(),
         )

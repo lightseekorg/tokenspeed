@@ -145,7 +145,9 @@ class States:
 
 def controller_for(state):
     return AdaptiveVerifyController(
-        policy=VerifyBudgetPolicy(True, 1, state.width, 0.02),
+        policy=VerifyBudgetPolicy(
+            True, 1, state.width, 0.02, reserve_padding_anchors=False
+        ),
         feedback=VerifyFeedback(draft_width=state.width - 1),
         costs=VerifyCostTable(),
     )

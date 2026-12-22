@@ -2024,7 +2024,7 @@ def test_small_or_padded_batches_keep_full_verification(actual, padded):
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 32, 6, 0.02)
+        VerifyBudgetPolicy(True, 32, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.draft_model = SimpleNamespace(mapping=_mapping(0, 1, 1))
     ctx = ForwardContext(
@@ -2157,7 +2157,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 4, 6, 0.02)
+        VerifyBudgetPolicy(True, 4, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.confidence_scores = torch.empty(1, device="cuda")
     drafter.verify_graph_token_step = 4
@@ -2532,7 +2532,9 @@ def test_bind_sampling_backend_contracts_for_sonic():
         )
         drafter.block_size = width - 1
         drafter.adaptive_verify = (
-            drafter._new_adaptive_verify(VerifyBudgetPolicy(True, 1, width, 0.02))
+            drafter._new_adaptive_verify(
+                VerifyBudgetPolicy(True, 1, width, 0.02, reserve_padding_anchors=True)
+            )
             if adaptive
             else None
         )
@@ -3014,7 +3016,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 2
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 2, 6, 0.02)
+        VerifyBudgetPolicy(True, 2, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.confidence_scores = torch.full((8, 5), float("inf"), device="cuda")
     drafter._confidence_admission_ids = [None] * 8

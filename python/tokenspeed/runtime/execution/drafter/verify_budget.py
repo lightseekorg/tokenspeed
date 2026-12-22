@@ -26,7 +26,7 @@ or distributed operations belong in this policy.
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -37,6 +37,7 @@ class VerifyBudgetPolicy:
     min_batch_size: int
     verify_width: int
     min_gain: float
+    reserve_padding_anchors: bool = field(kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -47,6 +48,8 @@ class VerifyBudgetPolicy:
             raise ValueError("verify_width must include an anchor and a draft token")
         if not math.isfinite(self.min_gain) or not 0 <= self.min_gain < 1:
             raise ValueError("min_gain must be finite and in [0, 1)")
+        if type(self.reserve_padding_anchors) is not bool:
+            raise ValueError("reserve_padding_anchors must be a boolean")
 
     def admits(self, *, batch_size: int, graph_batch_size: int | None) -> bool:
         """Check admission before reading scores or agreeing across TP ranks.
@@ -139,15 +142,21 @@ class VerifyBudgetPolicy:
                 raise ValueError("adaptive step costs must be finite and positive")
 
         # Costs describe the shared physical graph; rewards count only live
-        # requests. Padding retains a physical anchor, but earns no reward.
-        # An idle rank contributes neither anchors nor draft gains.
+        # requests. DSpark reserves an anchor for every padded graph row, while
+        # DFlash reserves anchors only for active requests (matching
+        # verify_online.prefix_lengths). Idle ranks earn no reward.
         capacities = sorted((q for q in adaptive_step_ms if q != full), reverse=True)
         if not capacities:
             return full
         # Build all rank-local marginal prefix rewards in array operations.
-        # Reserve padded anchors exactly as in the scalar policy.
-        budgets = np.asarray([*capacities, full]) - padded
-        rewards = np.full(len(budgets), sum(sizes), dtype=np.float64)
+        queries = np.asarray([*capacities, full])
+        anchors = (
+            np.full(len(sizes), padded)
+            if self.reserve_padding_anchors
+            else np.asarray(sizes)
+        )
+        budgets = queries[None, :] - anchors[:, None]
+        rewards = np.full(len(queries), sum(sizes), dtype=np.float64)
         values = np.full((len(rank_scores), bs, self.verify_width - 1), -np.inf)
         for i, scores in enumerate(rank_scores):
             if len(scores):
@@ -161,8 +170,9 @@ class VerifyBudgetPolicy:
             (np.zeros((len(rank_scores), 1)), np.cumsum(gains, axis=1)), axis=1
         )
         # Sum in rank order, preserving the scalar policy's association.
-        for row in prefix:
-            rewards += row[np.minimum(budgets, gains.shape[1])]
+        indices = np.minimum(budgets, gains.shape[1])
+        for row, rank_indices in zip(prefix, indices, strict=True):
+            rewards += row[rank_indices]
         native_rate = rewards[-1] / native_step_ms
         best_q = full
         best_rate = native_rate * (1 + self.min_gain)
