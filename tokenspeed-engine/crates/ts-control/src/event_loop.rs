@@ -1808,8 +1808,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             for seconds in request.decode_seconds {
                 metrics.observe_decode_time(seconds);
             }
-            for seconds in request.tpot_seconds {
-                metrics.observe_time_per_output_token(seconds);
+            for sample in request.tpot_samples {
+                metrics.observe_time_per_output_token(sample);
             }
             for seconds in request.e2e_tpot_seconds {
                 metrics.observe_e2e_time_per_output_token(seconds);

@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use ts_metrics::PdPhase;
+use ts_metrics::{PdPhase, TpotSample};
 use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
 
 use ts_wire::{output::FinishDetails, SamplingParams};
@@ -44,8 +44,8 @@ use crate::{
 
 type ClassifiedRequestSample = (ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia);
 
-/// Destinations and output clock for one collected TPOT observation.
-type TpotObservation<'a> = (&'a mut Vec<f64>, &'a mut Vec<ClassifiedRequestSample>, f64);
+/// Destination and output clock for one collected TPOT observation.
+type TpotObservation<'a> = (&'a mut Vec<TpotSample>, f64);
 
 const NUMERICAL_ERROR: &str = "Request terminated: numerical corruption (NaN logits or \
      out-of-vocab sample) detected during generation.";
@@ -565,8 +565,8 @@ pub struct RequestMetrics {
     pub request_seconds: Vec<f64>,
     /// Decode phase: first token to request end (plain and decode roles).
     pub decode_seconds: Vec<f64>,
-    /// Gap between consecutive nonempty output blocks, per token in the later block.
-    pub tpot_seconds: Vec<f64>,
+    /// Gaps between nonempty output chunks and the later chunks' token counts.
+    pub tpot_samples: Vec<TpotSample>,
     /// First actual output to request end, per token after the first output block.
     pub e2e_tpot_seconds: Vec<f64>,
     /// Output tokens the requests produced, including the bootstrap token.
@@ -619,7 +619,7 @@ pub struct OutputProcessor {
     classified_samples: Vec<ClassifiedRequestSample>,
     request_seconds: Vec<f64>,
     decode_seconds: Vec<f64>,
-    tpot_seconds: Vec<f64>,
+    tpot_samples: Vec<TpotSample>,
     e2e_tpot_seconds: Vec<f64>,
     completion_tokens: u64,
     completion_token_samples: Vec<u64>,
@@ -671,7 +671,7 @@ impl OutputProcessor {
             classified_samples: Vec::new(),
             request_seconds: Vec::new(),
             decode_seconds: Vec::new(),
-            tpot_seconds: Vec::new(),
+            tpot_samples: Vec::new(),
             e2e_tpot_seconds: Vec::new(),
             completion_tokens: 0,
             completion_token_samples: Vec::new(),
@@ -698,7 +698,7 @@ impl OutputProcessor {
             classified_samples: std::mem::take(&mut self.classified_samples),
             request_seconds: std::mem::take(&mut self.request_seconds),
             decode_seconds: std::mem::take(&mut self.decode_seconds),
-            tpot_seconds: std::mem::take(&mut self.tpot_seconds),
+            tpot_samples: std::mem::take(&mut self.tpot_samples),
             e2e_tpot_seconds: std::mem::take(&mut self.e2e_tpot_seconds),
             completion_tokens: std::mem::take(&mut self.completion_tokens),
             completion_token_samples: std::mem::take(&mut self.completion_token_samples),
@@ -1181,12 +1181,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1324,12 +1319,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1364,12 +1354,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1433,12 +1418,7 @@ impl OutputProcessor {
             self.stream_interval,
             self.spec_num_tokens,
             self.metrics_enabled,
-            Self::tpot_observation(
-                self.metrics_enabled,
-                self.role,
-                &mut self.tpot_seconds,
-                &mut self.classified_samples,
-            ),
+            Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
         )
         .into_iter()
         .collect();
@@ -1467,12 +1447,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1506,12 +1481,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1542,12 +1512,7 @@ impl OutputProcessor {
                     self.stream_interval,
                     self.spec_num_tokens,
                     self.metrics_enabled,
-                    Self::tpot_observation(
-                        self.metrics_enabled,
-                        self.role,
-                        &mut self.tpot_seconds,
-                        &mut self.classified_samples,
-                    ),
+                    Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
                 ));
             } else if state.abort_notify_client {
                 committed.outputs.extend(Self::stream_state(
@@ -1556,12 +1521,7 @@ impl OutputProcessor {
                     self.stream_interval,
                     self.spec_num_tokens,
                     self.metrics_enabled,
-                    Self::tpot_observation(
-                        self.metrics_enabled,
-                        self.role,
-                        &mut self.tpot_seconds,
-                        &mut self.classified_samples,
-                    ),
+                    Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
                 ));
             }
             self.complete_request(&abort.request_id, &state, &mut committed.outputs);
@@ -2195,13 +2155,12 @@ impl OutputProcessor {
     }
 
     /// Pair the sample destination with its output clock, only when collected.
-    fn tpot_observation<'a>(
+    fn tpot_observation(
         metrics_enabled: bool,
         role: Role,
-        samples: &'a mut Vec<f64>,
-        classified: &'a mut Vec<ClassifiedRequestSample>,
-    ) -> Option<TpotObservation<'a>> {
-        (metrics_enabled && role != Role::Prefill).then(|| (samples, classified, wall_seconds()))
+        samples: &mut Vec<TpotSample>,
+    ) -> Option<TpotObservation<'_>> {
+        (metrics_enabled && role != Role::Prefill).then(|| (samples, wall_seconds()))
     }
 
     /// The output due from one request this step, at its stream interval,
@@ -2252,13 +2211,13 @@ impl OutputProcessor {
         state.send_token_offset = state.output_ids.len();
         let n_new = output_ids.len();
         if n_new > 0 {
-            if let Some((samples, classified, now)) = tpot_observation {
+            if let Some((samples, now)) = tpot_observation {
                 if let Some(timing) = &mut state.stream_output_timing {
-                    let seconds = (now - timing.last_output).max(0.0) / n_new as f64;
-                    samples.push(seconds);
-                    if let Some(mm) = state.metric_media {
-                        classified.push((ts_metrics::RequestMetricKind::Tpot, seconds, mm));
-                    }
+                    samples.push(TpotSample {
+                        interval_seconds: (now - timing.last_output).max(0.0),
+                        num_tokens: n_new as i64,
+                        media: state.metric_media,
+                    });
                     timing.last_output = now;
                     timing.output_tokens += n_new;
                 } else {
@@ -2356,12 +2315,7 @@ impl OutputProcessor {
                 interval,
                 spec,
                 metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             ) {
                 outputs.push(output);
             }
@@ -3325,7 +3279,6 @@ mod tests {
 
     #[test]
     fn classified_tpot_follows_noninitial_output_chunks() {
-        use ts_metrics::RequestMetricKind;
         for mm in [
             ts_metrics::RequestMedia::Text,
             ts_metrics::RequestMedia::Multimodal,
@@ -3335,14 +3288,13 @@ mod tests {
             state.metric_media = Some(mm);
             state.output_ids = vec![7];
             let mut samples = Vec::new();
-            let mut classified = Vec::new();
             OutputProcessor::stream_state(
                 "r",
                 &mut state,
                 1,
                 None,
                 true,
-                Some((&mut samples, &mut classified, 10.0)),
+                Some((&mut samples, 10.0)),
             );
             assert!(samples.is_empty());
             state.output_ids.extend([8, 9]);
@@ -3352,10 +3304,16 @@ mod tests {
                 1,
                 None,
                 true,
-                Some((&mut samples, &mut classified, 10.5)),
+                Some((&mut samples, 10.5)),
             );
-            assert_eq!(samples, vec![0.25]);
-            assert_eq!(classified, vec![(RequestMetricKind::Tpot, 0.25, mm)]);
+            assert_eq!(
+                samples,
+                [TpotSample {
+                    interval_seconds: 0.5,
+                    num_tokens: 2,
+                    media: Some(mm)
+                }]
+            );
         }
     }
 
@@ -3422,7 +3380,7 @@ mod tests {
         assert_eq!(metrics.request_seconds.len(), 1);
         // A prefill role has no decode phase of its own.
         assert!(metrics.decode_seconds.is_empty());
-        assert!(metrics.tpot_seconds.is_empty());
+        assert!(metrics.tpot_samples.is_empty());
         assert_eq!(metrics.completion_tokens, 1);
         assert_eq!(p.take_request_metrics().completion_tokens, 0);
     }
@@ -3434,11 +3392,7 @@ mod tests {
             p.stream_interval,
             p.spec_num_tokens,
             p.metrics_enabled,
-            (p.metrics_enabled && p.role != Role::Prefill).then_some((
-                &mut p.tpot_seconds,
-                &mut p.classified_samples,
-                now,
-            )),
+            (p.metrics_enabled && p.role != Role::Prefill).then_some((&mut p.tpot_samples, now)),
         )
     }
 
@@ -3465,10 +3419,24 @@ mod tests {
         let state = p.states.remove("r").unwrap();
         p.collect_stream_end(&state, 118.0);
         let samples = p.take_request_metrics();
-        assert_eq!(samples.tpot_seconds, [2.0, 3.0]);
+        assert_eq!(
+            samples.tpot_samples,
+            [
+                TpotSample {
+                    interval_seconds: 6.0,
+                    num_tokens: 3,
+                    media: None
+                },
+                TpotSample {
+                    interval_seconds: 6.0,
+                    num_tokens: 2,
+                    media: None
+                },
+            ]
+        );
         assert_eq!(samples.e2e_tpot_seconds, [18.0 / 5.0]);
         let drained = p.take_request_metrics();
-        assert!(drained.tpot_seconds.is_empty());
+        assert!(drained.tpot_samples.is_empty());
         assert!(drained.e2e_tpot_seconds.is_empty());
     }
 
@@ -3490,7 +3458,7 @@ mod tests {
             assert!(state.stream_output_timing.is_none());
             p.collect_stream_end(&state, 106.0);
             let samples = p.take_request_metrics();
-            assert!(samples.tpot_seconds.is_empty());
+            assert!(samples.tpot_samples.is_empty());
             assert!(samples.e2e_tpot_seconds.is_empty());
         }
     }
@@ -3520,7 +3488,14 @@ mod tests {
         assert!(p.finish_remote_prefill_only("r").outputs.is_empty());
         let after = wall_seconds();
         let samples = p.take_request_metrics();
-        assert_eq!(samples.tpot_seconds, [3.0]);
+        assert_eq!(
+            samples.tpot_samples,
+            [TpotSample {
+                interval_seconds: 6.0,
+                num_tokens: 2,
+                media: None
+            }]
+        );
         assert_eq!(samples.e2e_tpot_seconds.len(), 1);
         // Only the two tokens actually sent after the bootstrap count.
         assert!(samples.e2e_tpot_seconds[0] >= (before - 100.0) / 2.0);
@@ -3558,7 +3533,7 @@ mod tests {
             assert_eq!(ended.released, ["r"]);
             let samples = p.take_request_metrics();
             assert_eq!(
-                samples.tpot_seconds.len(),
+                samples.tpot_samples.len(),
                 if transfer_failed { 1 } else { 2 }
             );
             assert_eq!(samples.e2e_tpot_seconds.len(), 1);
@@ -3584,7 +3559,7 @@ mod tests {
             let state = p.states.remove("r").unwrap();
             p.collect_stream_end(&state, 105.0);
             let samples = p.take_request_metrics();
-            assert!(samples.tpot_seconds.is_empty());
+            assert!(samples.tpot_samples.is_empty());
             assert!(samples.e2e_tpot_seconds.is_empty());
         }
     }
@@ -3851,7 +3826,7 @@ mod tests {
         assert!(samples.ttft_seconds.is_empty());
         assert!(samples.request_seconds.is_empty());
         assert!(samples.decode_seconds.is_empty());
-        assert!(samples.tpot_seconds.is_empty());
+        assert!(samples.tpot_samples.is_empty());
     }
 
     #[test]
@@ -4806,7 +4781,7 @@ mod tests {
                 assert_eq!(metrics.request_seconds.len(), 1);
                 assert_eq!(metrics.decode_seconds.len(), 1);
                 // Bootstrap and decode tokens are emitted together in this test.
-                assert!(metrics.tpot_seconds.is_empty());
+                assert!(metrics.tpot_samples.is_empty());
                 assert!(metrics.e2e_tpot_seconds.is_empty());
                 assert_eq!(metrics.completion_tokens, max_new as u64);
                 assert_eq!(metrics.completion_token_samples, [max_new as u64]);
@@ -4815,7 +4790,7 @@ mod tests {
                 assert!(metrics.ttft_seconds.is_empty());
                 assert!(metrics.request_seconds.is_empty());
                 assert!(metrics.decode_seconds.is_empty());
-                assert!(metrics.tpot_seconds.is_empty());
+                assert!(metrics.tpot_samples.is_empty());
                 assert_eq!(metrics.completion_tokens, 0);
                 assert!(metrics.completion_token_samples.is_empty());
                 assert_eq!(p.take_request_tokens(), (0, 0));
