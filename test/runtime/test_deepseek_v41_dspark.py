@@ -1178,10 +1178,12 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
     assert (next_tokens[1] == -1).all()
     assert next_tokens[0, 0] == output_tokens[0]
     assert next_tokens[2, 0] == output_tokens[1 + 3]
+    assert states.draft_probs is None
+    assert states.point_proposals
+    write_slots = torch.tensor([7, 5], device="cuda:0")
+    states.publish_draft_window(write_slots, next_tokens[[0, 2]], proposed=True)
     assert (states.draft_sample_ids[[4, 3, 2]] == -1).all()
-    assert not states.invalid_draft_rows(
-        torch.tensor([7, 5], device="cuda:0"), next_tokens[[0, 2], 1:]
-    ).any()
+    assert not states.invalid_draft_rows(write_slots, next_tokens[[0, 2], 1:]).any()
     assert seen["start_pos"].tolist() == [202, 303]
     assert seen["requests"].tolist() == [0, 2]
     assert seen["groups"] == {"v41.swa"}
@@ -2505,6 +2507,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
     from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
 
@@ -2526,7 +2529,10 @@ def test_bind_sampling_backend_contracts_for_sonic():
         drafter.model = SimpleNamespace(
             markov_embedding=SimpleNamespace(
                 embedding_dim=8, weight=SimpleNamespace(dtype=torch.bfloat16)
-            )
+            ),
+            markov_projection=SimpleNamespace(
+                num_embeddings_per_partition=vocab, tp_size=1
+            ),
         )
         drafter.block_size = width - 1
         drafter.adaptive_verify = (
@@ -2575,6 +2581,19 @@ def test_bind_sampling_backend_contracts_for_sonic():
         _drafter(
             adaptive=False, runtime_states=unallocated_states
         ).bind_sampling_backend(triton_backend)
+
+    greedy = GreedySamplingBackend(sonic_cfg)
+    point_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
+    point_states.init_point_proposals(width)
+    greedy_drafter = _drafter(adaptive=False, runtime_states=point_states)
+    greedy_drafter.bind_sampling_backend(greedy)
+    assert greedy_drafter.candidates is not None
+    assert greedy_drafter._sampled_workspace is None
+
+    with pytest.raises(ValueError, match="point proposals or dense draft_probs"):
+        _drafter(
+            adaptive=False, runtime_states=unallocated_states
+        ).bind_sampling_backend(greedy)
 
     local_mass_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
     local_mass_states.local_draft_mass = lambda rows, tokens: torch.ones_like(
@@ -3314,7 +3333,7 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     # As in serving: the windows live in the target's pool, and the drafter
     # owns neither a draft pool nor a draft attention backend.
     states = RuntimeStates(4, 128, 128, 6, device=device)
-    states.init_draft_probs(spec_num_tokens=6, reject_threshold=2.0)
+    states.init_point_proposals(6)
     drafter = DeepseekV41DSpark(
         spec_num_tokens=6,
         spec_num_steps=5,

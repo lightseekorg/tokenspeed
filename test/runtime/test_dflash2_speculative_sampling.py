@@ -47,6 +47,9 @@ from tokenspeed_kernel.ops.sampling.triton.common import (  # noqa: E402
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
 
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter  # noqa: E402
+from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (  # noqa: E402
+    DeepseekV41DSpark,
+)
 from tokenspeed.runtime.execution.drafter.dflash import DFlash  # noqa: E402
 from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2  # noqa: E402
 from tokenspeed.runtime.execution.drafter.dspark import DSpark  # noqa: E402
@@ -68,6 +71,9 @@ from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
 )
 from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
     FlashInferSamplingBackend,
+)
+from tokenspeed.runtime.sampling.backends.greedy import (  # noqa: E402
+    GreedySamplingBackend,
 )
 from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
     TritonSamplingBackend,
@@ -97,8 +103,8 @@ def _states() -> RuntimeStates:
     return states
 
 
-def _triton_backend(*, device: str = "cpu") -> TritonSamplingBackend:
-    config = SamplingBackendConfig(
+def _sampling_config(device: str) -> SamplingBackendConfig:
+    return SamplingBackendConfig(
         synthetic_acceptance_length=None,
         sampling_stream="batch",
         logprob_order="torch",
@@ -109,6 +115,10 @@ def _triton_backend(*, device: str = "cpu") -> TritonSamplingBackend:
         device=device,
         enable_packed_verify=False,
     )
+
+
+def _triton_backend(*, device: str = "cpu") -> TritonSamplingBackend:
+    config = _sampling_config(device)
     if device != "cpu":
         return TritonSamplingBackend(config)
     # The backend sizes a scratch buffer by the SM count; there is no GPU here.
@@ -778,6 +788,43 @@ def _executor_config(spec_algo: str | None) -> ModelExecutorConfig:
         spec_num_tokens=N,
         acl_graph_memory_policy="discard",
     )
+
+
+def test_v41_greedy_keeps_raw_proposals_without_dense_q():
+    states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cpu")
+    drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
+    BaseDrafter.__init__(
+        drafter,
+        N,
+        runtime_states=states,
+        input_buffers=InputBuffers(MAX_BS, MAX_BS * N, POOL, device="cpu"),
+        vocab_size=VOCAB,
+    )
+    drafter.device = torch.device("cpu")
+    drafter.draft_model = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=1))
+    )
+    drafter.model = SimpleNamespace(
+        markov_projection=SimpleNamespace(num_embeddings_per_partition=VOCAB)
+    )
+    drafter.candidates = None
+    drafter.partials = None
+    drafter._sampled_workspace = None
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.drafter = drafter
+    executor.runtime_states = states
+    executor._samples_from_vocab_shard = False
+    executor.sampling_backend = GreedySamplingBackend(_sampling_config("cpu"))
+    executor._init_draft_probs(_executor_config("DSPARK"), N)
+    assert states.draft_probs is None
+    assert states.point_proposals
+    drafter.bind_sampling_backend(executor.sampling_backend)
+    assert drafter.candidates is not None
+    assert drafter._sampled_workspace is None
+
+    window = torch.tensor([[VOCAB, 4, -1, VOCAB]], dtype=torch.int32)
+    drafter._clamp_output_ids(window)
+    assert window.tolist() == [[VOCAB - 1, 4, -1, VOCAB]]
 
 
 def test_dspark_keeps_the_dense_q_and_the_shared_sampler():
