@@ -618,7 +618,12 @@ class HYV4FlashCompressedIndexer(nn.Module):
         dsa_leaf: Hy4FlashDSABackend,
         num_prefill_tokens: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
-        """Update prefill index cache and select top-k slots when context > ``index_topk``."""
+        """Update prefill index cache and select top-k slots when needed.
+
+        Takes the dense MLA shortcut only when every extend row fits within
+        ``index_topk`` and has zero cached prefix, because ``DSABackend``
+        initializes its dense delegate without prefix replay loops.
+        """
         del num_prefill_tokens
         token_keys = self._project_token_keys(hidden_states)
         self.write_prefill_cache(
@@ -628,16 +633,13 @@ class HYV4FlashCompressedIndexer(nn.Module):
             dsa_leaf=dsa_leaf,
         )
         metadata = dsa_leaf.chunked_prefill_metadata
-        prefix_cpu = metadata.extend_prefix_lens_cpu[: ctx.num_extends]
-        extend_cpu = metadata.extend_seq_lens_cpu[: ctx.num_extends]
+        prefix_lens = metadata.extend_prefix_lens_cpu[: ctx.num_extends].tolist()
+        extend_lens = metadata.extend_seq_lens_cpu[: ctx.num_extends].tolist()
         max_seq_len = max(
-            (
-                int(p) + int(e)
-                for p, e in zip(prefix_cpu.tolist(), extend_cpu.tolist(), strict=True)
-            ),
+            (int(p) + int(e) for p, e in zip(prefix_lens, extend_lens, strict=True)),
             default=0,
         )
-        if max_seq_len <= self.index_topk:
+        if max_seq_len <= self.index_topk and not any(int(p) > 0 for p in prefix_lens):
             return None
 
         query, weights = self._project_queries_and_weights(
@@ -1107,7 +1109,7 @@ class HYV4FlashAttention(nn.Module):
         leaf: Hy4FlashDSABackend,
         slots: torch.Tensor,
     ) -> torch.Tensor:
-        """Run DSA prefill: dense MLA when context <= ``index_topk``, sparse otherwise."""
+        """Run DSA prefill: dense MLA for uncached contexts <= ``index_topk``, sparse otherwise."""
         assert self.compressed_indexer is not None
         selected = self.compressed_indexer.select_prefill(
             hidden_states=hidden_states,

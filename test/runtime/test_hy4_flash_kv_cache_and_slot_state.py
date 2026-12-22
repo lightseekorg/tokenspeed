@@ -980,3 +980,86 @@ def test_dfly_prepare_absorbed_mla_weights_uses_quant_method_block_size():
     )
     with pytest.raises(NotImplementedError, match="block-FP8 kv_b_proj"):
         attn.prepare_absorbed_mla_weights()
+
+
+def test_compressed_indexer_select_prefill_uses_sparse_path_for_cached_prefixes():
+    """Short cached prefills must not take the dense shortcut (no prefix loops)."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models.hy4_flash import HYV4FlashCompressedIndexer
+
+    indexer = HYV4FlashCompressedIndexer.__new__(HYV4FlashCompressedIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.layer_id = 0
+    indexer.index_topk = 2048
+    indexer.index_kpool = 4
+    indexer.group_topk = 512
+    indexer._project_token_keys = lambda h: h
+    indexer.write_prefill_cache = lambda **kw: None
+    indexer._project_queries_and_weights = lambda h, q_resid, pos: (
+        torch.zeros((h.shape[0], 4, 128), dtype=torch.bfloat16),
+        torch.ones((h.shape[0], 4), dtype=torch.float32),
+    )
+
+    hidden = torch.zeros((1, 16), dtype=torch.bfloat16)
+    positions_3d = torch.zeros((3, 1), dtype=torch.int64)
+    index_cache = torch.zeros((4, 16, 132), dtype=torch.uint8)
+    history_table = torch.tensor([[3, 1]], dtype=torch.int32)
+    ctx = SimpleNamespace(
+        num_extends=1,
+        token_to_kv_pool=SimpleNamespace(
+            arena=SimpleNamespace(kv_page_size=64),
+            get_index_k_buffer=lambda layer_id: index_cache,
+        ),
+    )
+
+    # 1) Uncached short prefill (prefix=0, extend=65 <= 2048) takes dense shortcut.
+    uncached_leaf = SimpleNamespace(
+        chunked_prefill_metadata=SimpleNamespace(
+            extend_prefix_lens_cpu=torch.tensor([0], dtype=torch.int32),
+            extend_seq_lens_cpu=torch.tensor([65], dtype=torch.int32),
+        ),
+    )
+    assert (
+        indexer.select_prefill(
+            hidden_states=hidden,
+            q_resid=hidden,
+            positions_3d=positions_3d,
+            ctx=ctx,
+            dsa_leaf=uncached_leaf,
+            num_prefill_tokens=1,
+        )
+        is None
+    )
+
+    # 2) Cached short prefill (prefix=64, extend=1 => total 65 <= 2048) must stay
+    # on the sparse path so all 64 cached prefix slots plus the new token are read.
+    shared_plan = SimpleNamespace(
+        req_ids=torch.tensor([0], dtype=torch.int32),
+        causal_lens=torch.tensor([65], dtype=torch.int32),
+        pool_workspace_slots=torch.zeros((1, 2), dtype=torch.int32),
+        row_starts=torch.tensor([0], dtype=torch.int32),
+    )
+    cached_leaf = SimpleNamespace(
+        chunked_prefill_metadata=SimpleNamespace(
+            extend_prefix_lens_cpu=torch.tensor([64], dtype=torch.int32),
+            extend_seq_lens_cpu=torch.tensor([1], dtype=torch.int32),
+        ),
+        require_kpool_runtime=lambda: SimpleNamespace(prefill_plan=shared_plan),
+        kpool_prefill_page_table=lambda num_extends: history_table,
+    )
+    result = indexer.select_prefill(
+        hidden_states=hidden,
+        q_resid=hidden,
+        positions_3d=positions_3d,
+        ctx=ctx,
+        dsa_leaf=cached_leaf,
+        num_prefill_tokens=1,
+    )
+    assert result is not None
+    selected_slots, selected_lens, kv_seq_lens, max_seq_len = result
+    assert max_seq_len == 65
+    assert int(kv_seq_lens[0].item()) == 65
+    assert int(selected_lens[0].item()) == 65
+    expected_slots = list(range(3 * 64, 4 * 64)) + [1 * 64]
+    assert selected_slots[0, :65].tolist() == expected_slots
