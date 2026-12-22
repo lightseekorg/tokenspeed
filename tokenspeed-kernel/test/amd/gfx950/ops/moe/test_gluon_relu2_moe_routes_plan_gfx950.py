@@ -111,9 +111,8 @@ def test_small_shapes(tokens, dtype):
 
 @pytest.mark.parametrize("start", [0, 96, 224])
 def test_partial_steps(start):
-    # Every residue of the 32-route step and of a 16-route vector load. Four
-    # local and four remote experts a token, in a random slot order, so every
-    # step mixes routes that are placed and rows that are zeroed.
+    # Every residue of the 32-route step and of a 16-route vector load, each step
+    # mixing placed routes and zeroed rows (four local, four remote experts a token).
     others = torch.tensor(
         [e for e in range(GLOBAL_EXPERTS) if not start <= e < start + LOCAL_EXPERTS],
         device="cuda",
