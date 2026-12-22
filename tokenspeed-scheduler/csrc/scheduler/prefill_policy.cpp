@@ -239,9 +239,9 @@ private:
         }
         return PrefillCandidate{candidate.index, candidate.request};
     }
-    void promoteNewlyOverdue(std::chrono::steady_clock::time_point now) {
+    void promoteNewlyOverdue(const PrefillSchedulingContext& context) {
         if (future_wait_expirations_.empty()) return;
-        const auto wait_cutoff = now - std::chrono::seconds{wait_seconds_};
+        const auto wait_cutoff = context.Now() - std::chrono::seconds{wait_seconds_};
         while (!future_wait_expirations_.empty() && future_wait_expirations_.front().submitted_at <= wait_cutoff) {
             std::pop_heap(future_wait_expirations_.begin(), future_wait_expirations_.end(), laterSubmission);
             const std::size_t pos = future_wait_expirations_.back().pos;
@@ -279,7 +279,7 @@ private:
                 break;
             }
         } else if (aging_ == ShortPrefillAging::kWaitTime) {
-            promoteNewlyOverdue(context.Now());
+            promoteNewlyOverdue(context);
         }
         while (!rank_heap_.empty()) {
             if (check_eligible && exceedsBudget(rank_heap_.front(), max_remaining_tokens)) {
