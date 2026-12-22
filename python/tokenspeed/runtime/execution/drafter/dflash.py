@@ -495,21 +495,24 @@ class DFlash(BaseDrafter):
         elif self._adaptive_verify is not None:
             self._adaptive_state.profile_startup(self._adaptive_verify, executor)
 
-    def _invalidate_verify_calibration(self):
+    def _invalidate_verify_feedback(self):
         if self._adaptive_npu is not None:
             provider = self._adaptive_npu.provider
-            if provider.cache_force_mask:
+            if provider.cache_force_mask or isinstance(
+                provider, DefaultDFlashVerifyProvider
+            ):
                 provider.reset_force_mask()
         if self._adaptive_verify is not None:
             self._adaptive_verify.invalidate()
-            self._adaptive_verify.costs.clear()
 
     def release_round_graphs(self):
         if self._adaptive_npu is not None:
             provider = self._adaptive_npu.provider
             if isinstance(provider, DefaultDFlashVerifyProvider):
                 provider.release_feedback_graphs()
-        self._invalidate_verify_calibration()
+        self._invalidate_verify_feedback()
+        if self._adaptive_verify is not None:
+            self._adaptive_verify.costs.clear()
         self._adaptive_layout = None
 
     @property
@@ -1399,7 +1402,14 @@ class DFlash(BaseDrafter):
         weights: a ``--model-update-draft-weights refresh`` rewrites them."""
         super().on_target_weights_updated()
         self._restack_fused_kv_weights()
-        self._invalidate_verify_calibration()
+        # The captured geometry and its measured costs survive in-place updates.
+        self._invalidate_verify_feedback()
+        if self._adaptive_npu is not None:
+            provider = self._adaptive_npu.provider
+            if isinstance(provider, DefaultDFlashVerifyProvider):
+                provider.online.discard_observations()
+        elif self._adaptive_verify is not None:
+            self._adaptive_state.online.discard_observations()
 
     def _prepare_fused_kv_weight(self, weight: torch.Tensor) -> torch.Tensor:
         """Prepare the stacked GQA K|V projection weight (hook for packed layouts)."""

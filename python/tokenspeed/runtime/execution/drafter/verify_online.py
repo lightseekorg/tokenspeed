@@ -108,6 +108,15 @@ class OnlineVerifyCalibration:
         self.logits = torch.zeros_like(self.features)
         self.has_q = torch.zeros(max_bs, dtype=torch.bool, device=device)
 
+    def discard_observations(self):
+        """Start a fresh fitting window without replacing captured buffers."""
+        self.has_q.zero_()
+        self.info.zero_()
+        self.grad.zero_()
+        self.counts.zero_()
+        self.surprise_counts.zero_()
+        self.steps_since_refit.zero_()
+
     def predict(self, feature, surprise, has_q):
         bs = feature.shape[0]
         logits = (

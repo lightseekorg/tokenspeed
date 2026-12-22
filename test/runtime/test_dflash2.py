@@ -1397,7 +1397,9 @@ def test_a_weight_refresh_restacks_the_context_write_weights_in_place(
 
     drafter.on_target_weights_updated()
     if adaptive:
-        assert controller.costs.profiles("default") == ()
+        assert controller.can_pack(graph_bs=2, replay_variant="default")
+        drafter.release_round_graphs()
+        assert not controller.can_pack(graph_bs=2, replay_variant="default")
 
     expected_weight, expected_norm = stacked_rows()
     kept = drafter._fused_kv_flat_weight_t if mla else drafter._fused_kv_flat_weight

@@ -715,6 +715,59 @@ def _adaptive_drafter(provider):
     return drafter
 
 
+@pytest.mark.parametrize("cache_mask", [False, True])
+def test_weight_update_keeps_graph_costs_and_discards_old_samples(provider, cache_mask):
+    from tokenspeed.runtime.execution.drafter.verify_calibration import (
+        VerifyCalibration,
+    )
+
+    drafter = _adaptive_drafter(provider)
+    drafter.draft_model_runner.model.lm_head = torch.nn.Identity()
+    drafter._fused_kv_enabled = False
+    controller = drafter._adaptive_verify
+    controller.costs.install(
+        "default",
+        (VerifyCalibration(4, 1, 128, 8, 10.0, ((16, 6.3),), 8),),
+        policy_ms=0.1,
+    )
+    controller.prepare_requests(["request"], [0], num_extends=0)
+    stale = controller.feedback.snapshot()
+    controller.policy_samples.append(4.0)
+    provider.cache_force_mask = cache_mask
+    provider.force_full_width = torch.zeros(8, dtype=torch.bool)
+    provider._publish_force_mask((True,), 1)
+    online = provider.online
+    online.predict(torch.ones(1, 7), torch.ones(1, 7), torch.tensor([True]))
+    online.observe_step(torch.tensor([3]), torch.tensor([False]), torch.tensor([8]))
+    assert online.steps_since_refit.item() == 1
+
+    drafter.on_target_weights_updated()
+    assert controller.can_pack(graph_bs=4, replay_variant="default")
+    assert not controller.policy_samples
+    assert not provider.force_full_width.any()
+    provider._publish_force_mask((True,), 1)
+    assert provider.force_full_width[0]
+    assert online.feedback_logits(1).isnan().all()
+    assert online.steps_since_refit.item() == 0
+    assert not online.counts.any()
+    assert not online.grad.any()
+    assert not online.info.any()
+    assert not online.surprise_counts.any()
+
+    controller.prepare_requests(["request"], [0], num_extends=0)
+    fresh = controller.feedback.snapshot()
+    for _ in range(2):
+        controller.prepare_requests(["request"], [0], num_extends=0)
+    controller.feedback.publish(stale, [[0.0] * 7], context_lengths=[64])
+    assert controller.feedback.scores() is None
+    controller.feedback.publish(fresh, [[1.0] * 7], context_lengths=[64])
+    assert controller.feedback.scores() == ((1.0,) * 7,)
+    assert controller.can_pack(graph_bs=4, replay_variant="default")
+    drafter.release_round_graphs()
+    assert not controller.costs.profiles("default")
+    assert not controller.can_pack(graph_bs=4, replay_variant="default")
+
+
 def test_slot_restore_preserves_shared_policy_cost(provider):
     from tokenspeed.runtime.execution.drafter.dflash_controller import VerifyBudgetBatch
     from tokenspeed.runtime.execution.drafter.verify_calibration import (
