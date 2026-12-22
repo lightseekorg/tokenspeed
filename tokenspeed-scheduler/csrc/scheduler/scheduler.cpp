@@ -1023,6 +1023,33 @@ std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_s
     return curve;
 }
 
+std::uint64_t Scheduler::SoleLocalPrefill(std::int32_t max_suffix_tokens, bool recheck) const {
+    if (max_suffix_tokens <= 0 || config_.role != Role::kFused || requests_.size() != 1) return 0;
+    auto& request = *requests_.front();
+    const auto* submitted = request.GetIf<fsm::Submitted>();
+    if (!submitted || request.AdmissionId() == 0 || request.AwaitsBootstrap() || !belowPrefillWatermark()) return 0;
+    const auto& admission = submitted->admission;
+    // A peer landing must prove its own live lease, even for a short prompt.
+    if (admission.peer_landing || admission.peer_hit || !request.PeerHolder().empty()) return 0;
+    const auto required = request.PrefillSize() - max_suffix_tokens;
+    if (required <= 0) return request.AdmissionId();
+    if (config_.disable_prefix_cache || admission.cached_prefix_tokens < required) return 0;
+    if (!recheck) return request.AdmissionId();
+
+    // A cached prompt may have lost pages since submission. Reuse prepared
+    // keys and the same replay and prompt-logprob bounds as first admission.
+    const auto limit = cacheablePrefixTokens(request);
+    if (limit < required) return 0;
+    const PromptPrefix prompt{
+        .prefix_hashes = request.PromptPrefixHashes(limit / config_.prefix_granularity),
+        .tokens = request.TokenSlice(0, limit),
+        .max_tokens = limit,
+        .prepared_keys = admission.prefix_keys,
+    };
+    const auto hit = coordinator_.Prober().ProbePromptPrefix(prompt);
+    return std::max(hit.device.num_common_tokens, hit.host.num_common_tokens) >= required ? request.AdmissionId() : 0;
+}
+
 std::uint64_t Scheduler::SolePeerPrefill(std::int32_t max_suffix_tokens) const {
     if (max_suffix_tokens <= 0 || config_.role != Role::kFused || !peer_host_landings_ || requests_.size() != 1) {
         return 0;

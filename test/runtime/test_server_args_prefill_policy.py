@@ -176,17 +176,17 @@ def test_prefill_delay_peer_options_match_legacy_launches(tokens, grace):
         )
         for args in (cli, direct):
             assert args.prefill_delay == (4, 8, False)
-            assert args.prefill_delay_peer_window == (tokens, grace)
+            assert args.prefill_delay_window == (tokens, grace)
 
 
-def test_prefill_delay_peer_window_requires_no_new_dependency():
+def test_prefill_delay_window_requires_no_new_dependency():
     args = ServerArgs(
         model="x", prefill_delay_peer_max_tokens=512, prefill_delay_peer_grace_rounds=6
     )
     assert args.prefill_delay is None
     args.prefill_attempt_interval = 4
     args.prefill_any_attempt_interval = 8
-    assert args.prefill_delay_peer_window == (512, 6)
+    assert args.prefill_delay_window == (512, 6)
     args.prefill_delay_peer_grace_rounds = 8
     with pytest.raises(ValueError, match="smaller than the ANY interval"):
         _ = args.prefill_delay
@@ -195,7 +195,7 @@ def test_prefill_delay_peer_window_requires_no_new_dependency():
         _ = args.prefill_delay
 
 
-def test_prefill_delay_peer_window_rejects_conflicting_aliases():
+def test_prefill_delay_window_rejects_conflicting_aliases():
     with pytest.raises(ValueError, match="conflict"):
         ServerArgs(
             model="x", prefill_delay_peer_max_tokens=0, peer_prefill_max_tokens=512
@@ -222,6 +222,58 @@ def test_prefill_delay_help_groups_gate_and_window_options(capsys):
     assert "--prefill-attempt-interval" in group
     assert "--prefill-any-attempt-interval" in group
     assert "--prefill-single-round" in group
-    assert "--prefill-delay-peer-max-tokens" in group
-    assert "--prefill-delay-peer-grace-rounds" in group
+    assert "--prefill-delay-min-tokens" in group
+    assert "--prefill-delay-release-window" in group
+    assert "--prefill-delay-peer-" not in help_text
     assert "--peer-prefill-" not in help_text
+
+
+@pytest.mark.parametrize("minimum,limit", [(0, 0), (1, 0), (512, 511), (513, 512)])
+def test_short_prefill_threshold_is_exclusive_without_peer_support(minimum, limit):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--prefill-attempt-interval",
+            "4",
+            "--prefill-any-attempt-interval",
+            "8",
+            "--prefill-delay-min-tokens",
+            str(minimum),
+            "--prefill-delay-release-window",
+            "6",
+        ]
+    )
+    assert args.peer_prefix_port is None
+    assert args.prefill_delay == (4, 8, False)
+    assert args.prefill_delay_window == (limit, 6)
+
+
+def test_short_prefill_release_window_does_not_enable_delay_or_peer_sharing():
+    args = ServerArgs(
+        model="x", prefill_delay_min_tokens=512, prefill_delay_release_window=6
+    )
+    assert args.prefill_delay is None
+    assert args.peer_prefix_port is None
+    args.prefill_attempt_interval = 4
+    args.prefill_any_attempt_interval = 8
+    assert args.prefill_delay_window == (511, 6)
+    args.prefill_delay_release_window = 8
+    with pytest.raises(ValueError, match="smaller than the ANY interval"):
+        _ = args.prefill_delay
+    args.prefill_delay_release_window = 0
+    assert args.prefill_delay_window == (511, 0)
+    args.prefill_delay_min_tokens = -1
+    with pytest.raises(ValueError, match="non-negative"):
+        _ = args.prefill_delay
+
+
+def test_legacy_peer_settings_do_not_enable_ordinary_short_prefills():
+    args = ServerArgs(
+        model="x", peer_prefill_max_tokens=512, peer_prefill_grace_rounds=6
+    )
+    assert args.prefill_delay_min_tokens == 0
+    assert args.prefill_delay_window == (512, 6)
+    args.prefill_delay_min_tokens = 512
+    with pytest.raises(ValueError, match="conflicts"):
+        _ = args.prefill_delay

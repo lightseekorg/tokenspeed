@@ -569,7 +569,11 @@ class ServerArgs:
     # an ALL point while any rank decodes, so a backlog does not drain in
     # consecutive prefill rounds. Requires prefill_attempt_interval.
     prefill_single_round: bool = False
-    # Optional early admission within the existing ALL/ANY gate.
+    # Suffixes strictly below this threshold can use an early window.
+    prefill_delay_min_tokens: int = 0
+    # Number of scheduling rounds after an empty ANY point that accept a late vote.
+    prefill_delay_release_window: int | None = None
+    # Previous launchers enabled early admission only for a landed peer prompt.
     prefill_delay_peer_max_tokens: int | None = None
     prefill_delay_peer_grace_rounds: int | None = None
     # Legacy launchers use these names. Resolve both spellings at the gate.
@@ -4236,7 +4240,7 @@ class ServerArgs:
                 )
 
     @property
-    def prefill_delay_peer_window(self) -> tuple[int, int]:
+    def prefill_delay_window(self) -> tuple[int, int]:
         """Return the early-window suffix limit and late-vote allowance."""
 
         def resolve(name: str, value: int | None, legacy: int) -> int:
@@ -4258,17 +4262,31 @@ class ServerArgs:
             self.prefill_delay_peer_grace_rounds,
             self.peer_prefill_grace_rounds,
         )
-        if tokens < 0 or grace < 0:
-            raise ValueError("Prefill Delay peer limits must be non-negative")
+        window = self.prefill_delay_release_window
+        if window is None:
+            window = grace
+        elif grace and grace != window:
+            raise ValueError(
+                "--prefill-delay-release-window conflicts with the legacy grace setting"
+            )
+        if min(tokens, grace, window, self.prefill_delay_min_tokens) < 0:
+            raise ValueError("Prefill Delay limits must be non-negative")
+        if self.prefill_delay_min_tokens:
+            if tokens and tokens != self.prefill_delay_min_tokens - 1:
+                raise ValueError(
+                    "--prefill-delay-min-tokens conflicts with the legacy peer token limit"
+                )
+            # Convert once to the inclusive suffix limit used by the scheduler.
+            tokens = self.prefill_delay_min_tokens - 1
         if (
             tokens
             and self.prefill_any_attempt_interval
-            and grace >= self.prefill_any_attempt_interval
+            and window >= self.prefill_any_attempt_interval
         ):
             raise ValueError(
-                "--prefill-delay-peer-grace-rounds must be smaller than the ANY interval"
+                "--prefill-delay-release-window must be smaller than the ANY interval"
             )
-        return tokens, grace
+        return tokens, window
 
     @property
     def prefill_delay(self) -> tuple[int, int, bool] | None:
@@ -4277,7 +4295,7 @@ class ServerArgs:
         attempt = self.prefill_attempt_interval
         any_attempt = self.prefill_any_attempt_interval
         # Validate the optional window without enabling the gate by itself.
-        _ = self.prefill_delay_peer_window
+        _ = self.prefill_delay_window
         if attempt is None and any_attempt is None:
             if self.prefill_single_round:
                 raise ValueError(
@@ -5085,7 +5103,7 @@ class ServerArgs:
         delay = parser.add_argument_group(
             "Prefill Delay",
             "Fused attention-DP scheduling. Set both attempt intervals to enable "
-            "the gate. Peer windows are optional and default to zero.",
+            "the gate. Short-prompt windows are optional and default to zero.",
         )
         delay.add_argument(
             "--prefill-attempt-interval",
@@ -5120,28 +5138,32 @@ class ServerArgs:
             "--prefill-attempt-interval.",
         )
         delay.add_argument(
-            "--prefill-delay-peer-max-tokens",
+            "--prefill-delay-min-tokens",
             metavar="TOKENS",
             type=int,
-            default=ServerArgs.prefill_delay_peer_max_tokens,
-            help="Allow an idle rank to start a single landed peer request with "
-            "at most this many expected uncached tokens. Zero disables early windows.",
+            default=ServerArgs.prefill_delay_min_tokens,
+            help="A single idle replica may request early admission when the "
+            "uncached prompt suffix is strictly shorter than this threshold. "
+            "Supports ordinary prompts and confirmed peer landings. Zero disables it.",
         )
         delay.add_argument(
-            "--prefill-delay-peer-grace-rounds",
+            "--prefill-delay-release-window",
             metavar="ROUNDS",
             type=int,
-            default=ServerArgs.prefill_delay_peer_grace_rounds,
-            help="Rounds after an empty ANY point that may admit a late peer "
-            "landing. Use fewer rounds than the ANY interval. Zero limits "
-            "extra attempts to ALL points.",
+            default=ServerArgs.prefill_delay_release_window,
+            help="Number of scheduling rounds after an empty ANY point that "
+            "allow a late short-prompt vote. Must be smaller than the ANY "
+            "interval. Zero limits extra attempts to ALL points.",
         )
-        delay.add_argument(
-            "--peer-prefill-max-tokens", type=int, default=0, help=argparse.SUPPRESS
-        )
-        delay.add_argument(
-            "--peer-prefill-grace-rounds", type=int, default=0, help=argparse.SUPPRESS
-        )
+        for legacy in (
+            "--prefill-delay-peer-max-tokens",
+            "--prefill-delay-peer-grace-rounds",
+            "--peer-prefill-max-tokens",
+            "--peer-prefill-grace-rounds",
+        ):
+            delay.add_argument(
+                legacy, type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS
+            )
         # Other runtime options
         parser.add_argument(
             "--stream-interval",

@@ -4665,8 +4665,9 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                     prefill_delay: Some(PrefillDelay {
                         attempt_interval: 2,
                         any_interval: 4,
-                        peer_max_tokens: 0,
-                        peer_grace_rounds: 0,
+                        max_early_tokens: 0,
+                        include_local: false,
+                        release_window: 0,
                         single_round,
                     }),
                     ..Setup::default()
@@ -4683,6 +4684,75 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                 Some("length")
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_prefill_on_an_idle_replica_needs_no_peer_transfer() {
+    for (include_local, prompt_len, expected_decode_rounds) in
+        [(false, 17, 8), (true, 17, 4), (true, 18, 8)]
+    {
+        let engine = start_ranks_with(
+            Layout::Dp(2),
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 4,
+                    any_interval: 8,
+                    max_early_tokens: 17,
+                    include_local,
+                    release_window: 0,
+                    single_round: true,
+                }),
+                ..Setup::default()
+            },
+        )
+        .await;
+        // Hold the first forward while submitting to the idle rank.
+        // It must then wait for either the first ALL point or the ordinary ANY.
+        for rank in &engine.ranks {
+            *rank.forward_gate.open.lock().unwrap() = false;
+        }
+        let busy = engine
+            .client
+            .generate(TokenizedGenerateReqInput {
+                data_parallel_rank: Some(0),
+                ..request("busy", 33, budget(16))
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            wait_until(|| !engine.ranks[0].plans.lock().unwrap().is_empty()),
+        )
+        .await
+        .expect("missing first prefill");
+        let short = engine
+            .client
+            .generate(TokenizedGenerateReqInput {
+                data_parallel_rank: Some(1),
+                ..request("short", prompt_len, budget(1))
+            })
+            .await
+            .unwrap();
+        for rank in &engine.ranks {
+            rank.forward_gate.open();
+        }
+        assert_eq!(
+            tokens(&collect(busy).await),
+            (1000..1016).collect::<Vec<_>>()
+        );
+        assert_eq!(tokens(&collect(short).await), [1000]);
+        let plans = engine.ranks[1].plans.lock().unwrap();
+        let first = plans
+            .iter()
+            .position(|(_, ids, _)| ids.iter().any(|id| id == "short"));
+        assert_eq!(
+            first,
+            Some(1 + expected_decode_rounds),
+            "include_local={include_local}, len={prompt_len}"
+        );
     }
 }
 

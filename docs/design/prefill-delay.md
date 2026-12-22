@@ -23,29 +23,35 @@ same few rounds. The gate is the control-plane half of the mechanism; the
 scheduler half is `Scheduler::PlanOptions::allow_prefill` and
 `Scheduler::ProbePrefillGate`.
 
-All five options appear under **Prefill Delay** in the worker CLI. The
-two peer options refine the gate for a confirmed Host landing. They never
-enable delay or change admission for unrelated prompts.
+The **Prefill Delay** CLI group controls both the regular gate and an
+optional early window for short prefills. Neither short-prefill setting
+enables the gate on its own. No peer transfer service is required.
 
 | Worker option | Default | Effect |
 | --- | --- | --- |
 | `--prefill-attempt-interval` | unset | Frequency of ALL attempts |
 | `--prefill-any-attempt-interval` | unset | Frequency of ANY attempts |
 | `--prefill-single-round` | off | Limit consecutive prefill rounds during decode |
-| `--prefill-delay-peer-max-tokens` | 0 | Maximum uncached suffix for an extra window. Zero disables it |
-| `--prefill-delay-peer-grace-rounds` | 0 | Rounds to allow a late vote after an empty ANY. Zero keeps only ALL opportunities |
+| `--prefill-delay-min-tokens` | 0 | Suffixes strictly below the threshold can request early admission. Zero disables the optimization |
+| `--prefill-delay-release-window` | 0 | Number of scheduling rounds after an empty ANY point that allow a late vote. Zero keeps only ALL opportunities |
 
-For example, add these arguments to an existing fused peer deployment:
+For example, enable early votes for suffixes of 1–511 tokens:
 
 ```bash
 --prefill-attempt-interval 4 --prefill-any-attempt-interval 8 \
---prefill-delay-peer-max-tokens 512 --prefill-delay-peer-grace-rounds 6
+--prefill-delay-min-tokens 512 --prefill-delay-release-window 6
 ```
 
-`ServerArgs` accepts `prefill_delay_peer_max_tokens` and
-`prefill_delay_peer_grace_rounds`. Existing launchers may still use
-`--peer-prefill-max-tokens` and `--peer-prefill-grace-rounds` or the
-corresponding underscore names. Use one spelling per setting.
+The corresponding `ServerArgs` fields are `prefill_delay_min_tokens`
+and `prefill_delay_release_window`. A suffix of 512 tokens follows the
+ordinary gate. Shorter suffixes still need a matching vote and capacity.
+
+Older launchers can keep `--prefill-delay-peer-max-tokens` and
+`--prefill-delay-peer-grace-rounds`, or the original
+`--peer-prefill-max-tokens` and `--peer-prefill-grace-rounds`, including
+their underscore forms. These retain the peer-only, inclusive limit.
+For example, switching from an old maximum of 512 to a new minimum of
+513 preserves the numeric boundary and also opts in ordinary prompts.
 
 <a id="1-the-two-attempt-points"></a>
 <a id="_1-the-two-attempt-points"></a>
@@ -188,28 +194,36 @@ already defers prefill silently (`PlanBuild::Full`). A deployment that wants
 the gate to choose *when* to prefill, rather than have a full batch choose
 for it, must leave slots free.
 
-## Optional early window for a landed peer prompt
+## Optional early window for a short prompt
 
-With attention DP and prefill delay enabled, a positive
-`--prefill-delay-peer-max-tokens` lets a single idle replica request one extra window.
-The limit is on the expected uncached suffix at the confirmed Host boundary.
-The default is zero. The ordinary ALL and ANY votes, admission capacity checks
-and local scheduling policy still take precedence.
+With fused attention DP and Prefill Delay enabled, an idle replica can
+ask to start one short prefill while other replicas decode. The ordinary
+ALL and ANY votes, capacity checks and local scheduling policy take
+precedence. Only a single submitted prompt below the watermark qualifies.
 
-The scheduler reports a local lease identity only for a single submitted
-prompt with a live Host landing below the watermark. In the existing demand
-word, 0 means no demand, 1 means regular demand and 2 plus the replica
-leader's global rank identifies eligible peer demand. Only the local
-scheduler retains the lease identity. At a closed ALL point exactly one
-replica may advance a prompt while others decode. All its TP members must
-vote for the same replica and no other demand may be present. Each member
-rechecks its own lease at plan time.
-A new request, an expired hold or a cache clear invalidates the opportunity.
-No further collective or device allocation is needed.
+- For an ordinary prompt, count the remaining tokens after the cached
+  prefix. The vote uses the submission estimate. If admission depends on
+  cached pages, the scheduler probes them again at plan time with the same
+  replay and prompt-logprob limits. A cancelled request cannot pass its
+  vote to another admission, even if its public request ID is reused.
+- A prompt with a peer landing must still have a matching live Host lease.
+  The suffix starts at the confirmed Host boundary. A short prompt cannot
+  bypass a missing or expired lease by claiming a local hit.
 
-`--prefill-delay-peer-grace-rounds` additionally permits this vote just after an
-empty ANY point. Zero disables that exception. Use fewer grace rounds than
-the ANY interval. A successful extra prefill resets the ordinary age, so all
+In the existing demand word, 0 means no demand, 1 means regular demand
+and 2 plus the replica leader's global rank identifies a short candidate.
+The admission ID or lease stays local. At a closed ALL point exactly one
+replica may advance a prompt. All its TP members must vote for that
+replica and no other demand may be present. Each member rechecks its own
+candidate at plan time. No extra collective or device allocation is needed.
+
+`--prefill-delay-release-window` also permits a vote in the first N
+scheduling rounds after an ANY point with no prefill demand. For example,
+6 covers offsets 1 through 6. It does not impose a minimum gap between
+prefills. Set it below the ANY interval. With zero, only closed ALL points
+can grant an extra attempt.
+
+A successful extra prefill resets the ordinary age, so all
 ranks also carry the previous ANY deadline until it passes, a normal prefill
 runs or the group becomes idle. This deadline still requires a gathered
 demand vote. With single-round mode, a supplemental admission immediately

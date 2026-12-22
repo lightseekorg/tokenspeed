@@ -19,16 +19,40 @@
 // SOFTWARE.
 
 //! One optional early prefill per ordinary ANY interval. The only local state
-//! is the lease we just voted for. All timing decisions use gathered rows.
+//! is the admission or lease just voted for. Timing uses the gathered rows.
 use super::PrefillDelay;
 use std::num::NonZeroU64;
+
+// Both counters may reuse the same numbers. Keep their namespaces distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Candidate {
+    Local(NonZeroU64),
+    Peer(NonZeroU64),
+}
+
+impl PrefillDelay {
+    pub(super) fn candidate(
+        self,
+        scheduler: &ts_scheduler::Scheduler,
+        recheck: bool,
+    ) -> Option<Candidate> {
+        if self.include_local {
+            if let Some(id) = scheduler.sole_local_prefill(self.max_early_tokens, recheck) {
+                return Some(Candidate::Local(id));
+            }
+        }
+        scheduler
+            .sole_peer_prefill(self.max_early_tokens)
+            .map(Candidate::Peer)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Window {
     replica_size: usize,
     empty_any: bool,
     early: bool,
-    local: Option<(NonZeroU64, i32)>,
+    local: Option<Candidate>,
     // A supplemental prefill resets rounds_since_prefill. Carry the old
     // deadline across that reset, counting the supplemental round itself.
     until_any: Option<u64>,
@@ -46,9 +70,8 @@ impl Window {
         self.until_any == Some(0) && wants.iter().any(|&vote| vote)
     }
 
-    pub(super) fn permits(&self, probe: impl FnOnce(i32) -> Option<NonZeroU64>) -> bool {
-        self.local
-            .is_some_and(|(id, limit)| probe(limit) == Some(id))
+    pub(super) fn permits(&self, probe: impl FnOnce() -> Option<Candidate>) -> bool {
+        self.local.is_some_and(|id| probe() == Some(id))
     }
 
     pub(super) fn advance(
@@ -57,7 +80,7 @@ impl Window {
         previous_age: u64,
         age: u64,
         rows: &[Vec<i64>],
-        lease: Option<NonZeroU64>,
+        candidate: Option<Candidate>,
         normal_open: bool,
     ) {
         self.local = None;
@@ -78,7 +101,7 @@ impl Window {
         if normal_open
             || self.until_any.is_some()
             || rows.len() <= self.replica_size
-            || delay.peer_max_tokens <= 0
+            || delay.max_early_tokens <= 0
         {
             return;
         }
@@ -86,7 +109,7 @@ impl Window {
         if delay.single_round && offset == delay.any_interval - 1 {
             return;
         }
-        let late = self.empty_any && offset <= delay.peer_grace_rounds;
+        let late = self.empty_any && offset <= delay.release_window;
         if !late && age % delay.attempt_interval != 0 {
             return;
         }
@@ -103,7 +126,7 @@ impl Window {
             return;
         }
         self.early = true;
-        self.local = lease.map(|id| (id, delay.peer_max_tokens));
+        self.local = candidate;
     }
 }
 
@@ -114,12 +137,33 @@ mod tests {
         attempt_interval: 4,
         any_interval: 8,
         single_round: false,
-        peer_max_tokens: 512,
-        peer_grace_rounds: 2,
+        max_early_tokens: 512,
+        include_local: false,
+        release_window: 2,
     };
     const DECODING: [i64; 7] = [1, 1, 0, 0, 0, 1, 0];
     const LANDING: [i64; 7] = [0, 0, 0, 0, 2, 0, 0];
-    const ID: Option<NonZeroU64> = NonZeroU64::new(42);
+    const ID: Option<Candidate> = Some(Candidate::Peer(NonZeroU64::new(42).unwrap()));
+
+    #[test]
+    fn local_and_landed_requests_cannot_inherit_each_others_votes() {
+        let policy = PrefillDelay {
+            include_local: true,
+            ..POLICY
+        };
+        let local = Some(Candidate::Local(NonZeroU64::new(42).unwrap()));
+        let mut w = Window::new(1);
+        let rows = [LANDING.to_vec(), DECODING.to_vec()];
+        w.advance(policy, 3, 4, &rows, local, false);
+        assert!(w.permits(|| local));
+        assert!(!w.permits(|| ID));
+        assert!(!w.permits(|| None));
+        w.advance(policy, 7, 8, &[vec![0; 7], DECODING.to_vec()], None, false);
+        for age in 9..=11 {
+            w.advance(policy, age - 1, age, &rows, local, false);
+            assert_eq!(w.permits(|| local), age <= 10);
+        }
+    }
 
     #[test]
     fn only_the_identical_lease_can_use_a_closed_all_point() {
@@ -136,15 +180,9 @@ mod tests {
                     if rank == 1 { ID } else { None },
                     false,
                 );
-                assert_eq!(
-                    w.permits(|cap| {
-                        assert_eq!(cap, 512);
-                        ID
-                    }),
-                    rank == 1
-                );
-                assert!(!w.permits(|_| NonZeroU64::new(43)));
-                assert!(!w.permits(|_| None));
+                assert_eq!(w.permits(|| ID), rank == 1);
+                assert!(!w.permits(|| NonZeroU64::new(43).map(Candidate::Peer)));
+                assert!(!w.permits(|| None));
                 assert!(w.early);
             }
         }
@@ -210,7 +248,7 @@ mod tests {
         let rows = vec![LANDING.to_vec(), DECODING.to_vec()];
         w.advance(POLICY, 3, 4, &rows, ID, false);
         w.advance(POLICY, 4, 5, &rows, ID, false);
-        assert!(!w.permits(|_| ID));
+        assert!(!w.permits(|| ID));
         assert_eq!(w.until_any, None);
         w.advance(POLICY, 5, 0, &[vec![0; 7]], None, false);
         assert!(!w.due(&[true]));
@@ -224,7 +262,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let mut w = Window::new(width);
             w.advance(POLICY, 3, 4, &rows, ID, false);
-            assert!(w.permits(|_| ID));
+            assert!(w.permits(|| ID));
             rows[0][4] = 3;
             w.advance(POLICY, 3, 4, &rows, ID, false);
             assert!(!w.early);
