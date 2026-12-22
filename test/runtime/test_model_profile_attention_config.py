@@ -358,10 +358,16 @@ def test_wide_gdn_verify_uses_retained_history_only_with_explicit_capacity(
     width = 20
     # Exercise the gfx950 capability on test hosts without that accelerator.
     if not gdn.gdn_retained_replay_supported(
-        torch.bfloat16, state_dtype=torch.bfloat16, verify_width=width
+        torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        verify_width=width,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
 
-        def supports_wide_bf16(dtype, *, state_dtype, verify_width):
+        def supports_wide_bf16(
+            dtype, *, state_dtype, verify_width, num_householder, decay_lower_bound
+        ):
             return dtype == state_dtype == torch.bfloat16 and verify_width == width
 
         monkeypatch.setattr(gdn, "gdn_retained_replay_supported", supports_wide_bf16)
@@ -380,15 +386,19 @@ def _support_bf16_retained_history(monkeypatch, width):
 
     # Exercise a supported retained-history kernel on hosts without one.
     if not gdn.gdn_retained_replay_supported(
-        torch.bfloat16, state_dtype=torch.bfloat16, verify_width=width
+        torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        verify_width=width,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
-        monkeypatch.setattr(
-            gdn,
-            "gdn_retained_replay_supported",
-            lambda dtype, *, state_dtype, verify_width: dtype
-            == state_dtype
-            == torch.bfloat16,
-        )
+
+        def supports_bf16(
+            dtype, *, state_dtype, verify_width, num_householder, decay_lower_bound
+        ):
+            return dtype == state_dtype == torch.bfloat16
+
+        monkeypatch.setattr(gdn, "gdn_retained_replay_supported", supports_bf16)
 
 
 @pytest.mark.parametrize(
