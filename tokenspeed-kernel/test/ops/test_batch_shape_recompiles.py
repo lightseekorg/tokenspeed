@@ -742,6 +742,35 @@ def test_dsv41_cache_pack_row_count():
             run(rows)
 
 
+@pytest.mark.parametrize("fmt", ["index", "global", "swa"])
+def test_dsv41_cache_gather_row_count(fmt):
+    """Verify vectorized cache_gather does not recompile as row counts vary."""
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+
+    dim, _, _, row_bytes, _ = dsv41._LAYOUTS[fmt]
+    pages = 32
+    cache = torch.randint(
+        0, 256, (pages, 64, row_bytes), device=DEVICE, dtype=torch.uint8
+    )
+    slots = torch.arange(1500, device=DEVICE, dtype=torch.int64) % (pages * 64)
+    out_buf = torch.empty((1500, dim), device=DEVICE, dtype=torch.bfloat16)
+
+    # Offset by one BF16 element to force the byte-strided reference path.
+    unaligned = torch.empty(out_buf.numel() + 1, dtype=out_buf.dtype, device=DEVICE)
+    unaligned = unaligned[1:].view_as(out_buf)
+    dsv41.cache_gather(cache, slots[:1], fmt, out_buf[:1])
+    dsv41.cache_gather(cache, slots[:17], fmt, unaligned[:17])
+
+    kernel = (
+        dsv41._gather_swa_u32_kernel if fmt == "swa" else dsv41._gather_fp4_u32_kernel
+    )
+    with assert_no_triton_compile(kernel, dsv41._gather_kernel):
+        for rows in (1, 7, 8, 9, 16, 17, 32, 33, 48, 97, 130, 1483):
+            got = dsv41.cache_gather(cache, slots[:rows], fmt, out_buf[:rows])
+            ref = dsv41.cache_gather(cache, slots[:rows], fmt, unaligned[:rows])
+            assert torch.equal(got.view(torch.uint16), ref.view(torch.uint16))
+
+
 def _capacity_sweep(max_sequences):
     """Live lengths and capacities across every batch-shaped scalar class."""
     cases = []
