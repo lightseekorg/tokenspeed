@@ -233,100 +233,19 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
     )
 
 
-cdna_platforms = pytest.mark.parametrize(
-    "platform",
-    (
-        _amd_platform((9, 5)),
-        _amd_platform((12, 5)),
-    ),
-    ids=("cdna4", "cdna5"),
-)
-
-
-@needs_iris
-@pytest.mark.parametrize(
-    "max_rows,tail_rows",
-    [
-        (128, 0),
-        (129, 0),
-        (135, 0),
-        (136, 136),
-        (8192, 8192),
-        (8200, 8200),
-        (16384, 16384),
-    ],
-)
-@cdna_platforms
-def test_iris_preparation_sizes_the_tail_from_the_row_shard_knob(
-    monkeypatch, max_rows, tail_rows, platform
-):
-    """Below TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS rows the MoE tail
-    all-reduces, so no row-sharded tail is prepared for them."""
-    from tokenspeed_kernel.ops.communication._iris import kimi_k3 as iris_k3
+@pytest.mark.parametrize("arch,minimum", [((9, 5), 40), ((12, 5), 129)])
+def test_k3_sharded_minimum(monkeypatch, arch, minimum):
+    from tokenspeed_kernel.ops.communication import iris_support
 
     from tokenspeed.runtime.models import kimi_k3
 
-    monkeypatch.setenv("TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS", "129")
-    group = tuple(range(8))
-    mapping = SimpleNamespace(
-        pp_size=1,
-        attn=SimpleNamespace(tp_size=8, tp_group=group),
-        moe=SimpleNamespace(tp_size=8, ep_size=1, tp_ep_size=8, tp_ep_group=group),
-    )
-    prepare = _capture_iris_preparation(monkeypatch)
-    monkeypatch.setattr(kimi_k3, "current_platform", lambda: platform)
-    monkeypatch.setattr(iris_k3, "current_platform", lambda: platform)
-
-    assert kimi_k3.prepare_k3_all_reduce_buffers(
-        mapping=mapping,
-        hidden_size=7168,
-        routed_hidden_size=3584,
-        max_num_tokens=max_rows,
-        states={},
-        word_max_rows=1024,
-    )
-    assert prepare.call_args.kwargs["sharded_max_rows"] == (
-        min(tail_rows, 8192) if platform.is_cdna5 else tail_rows
-    )
-    assert prepare.call_args.kwargs["producer_direct_max_numel"] == max_rows * 10752
-
-
-@cdna_platforms
-def test_k3_sharded_minimum(monkeypatch, platform):
-    from tokenspeed.runtime.models import kimi_k3
-
-    monkeypatch.setattr(kimi_k3, "current_platform", lambda: platform)
+    monkeypatch.setattr(iris_support, "_settings", None)
+    monkeypatch.setattr(kimi_k3, "current_platform", lambda: _amd_platform(arch))
     knob = "TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS"
     monkeypatch.delenv(knob, raising=False)
-    assert kimi_k3._k3_row_shard_min_tokens() == (129 if platform.is_cdna5 else 40)
+    assert kimi_k3._k3_row_shard_min_tokens() == minimum
     monkeypatch.setenv(knob, "80")
     assert kimi_k3._k3_row_shard_min_tokens() == 80
-
-
-@needs_iris
-@cdna_platforms
-@pytest.mark.parametrize("hidden,latent", [(4096, 3584), (7168, 2048)])
-def test_non_k3_widths_keep_ordinary_producers(monkeypatch, platform, hidden, latent):
-    from tokenspeed_kernel.ops.communication._iris import kimi_k3 as iris_k3
-
-    from tokenspeed.runtime.distributed.mapping import Mapping
-    from tokenspeed.runtime.models import kimi_k3
-
-    prepare = _capture_iris_preparation(monkeypatch)
-    monkeypatch.setattr(kimi_k3, "current_platform", lambda: platform)
-    monkeypatch.setattr(iris_k3, "current_platform", lambda: platform)
-    assert kimi_k3.prepare_k3_all_reduce_buffers(
-        mapping=Mapping(rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8),
-        hidden_size=hidden,
-        routed_hidden_size=latent,
-        max_num_tokens=256,
-        states={},
-    )
-    request = prepare.call_args.kwargs
-    assert request["producer_direct_max_numel"] == 256 * (hidden + latent)
-    assert request["attnres_max_rows"] == (16 if hidden == 7168 else 0)
-    assert not request["enable_lamport"]
-    assert not request["sharded_max_rows"]
 
 
 @needs_iris

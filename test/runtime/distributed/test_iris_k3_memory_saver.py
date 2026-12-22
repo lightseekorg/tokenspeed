@@ -95,11 +95,11 @@ def _prepare(device):
             group=dist.ProcessGroup(0, 8),
             rank_in_group=0,
             staged_max_numel=4096,
-            producer_direct_max_numel=32 * (3584 + 7168),
+            producer_direct_max_numel=256 * (3584 + 7168),
             attnres_max_numel=16 * 7168,
             attnres_max_rows=16,
             enable_lamport=True,
-            sharded_max_rows=0,
+            sharded_max_rows=256,
             dtype=torch.bfloat16,
             device=device,
             all_reduce=None,
@@ -162,6 +162,12 @@ def _check_release():
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     register_workspace_region(lambda: saver.named_region("workspace"))
     state = _prepare(device)
+    # The row tail and prefill selection share the communication heap. Verify
+    # their borrowed storage remains usable across every release.
+    rows = state.sharded.output
+    selections = state.sharded.topk_publish
+    rows.fill_(3)
+    selections.fill_(5)
     # Nonzero contents expose discarded storage even for initially zero counters.
     for tensor in _local_buffers(state):
         if (
@@ -202,6 +208,8 @@ def _check_release():
         )
         assert ordinary == 0
         saver.resume(tag="weights")
+        assert torch.all(rows == 3)
+        assert torch.all(selections == 5)
         for tensor, address, expected in retained:
             assert tensor.data_ptr() == address
             assert torch.equal(tensor.cpu(), expected)

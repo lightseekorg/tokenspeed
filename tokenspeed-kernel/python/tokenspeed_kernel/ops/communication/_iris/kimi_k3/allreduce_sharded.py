@@ -1558,17 +1558,22 @@ class IrisAllReduceShardedState:
         )
         size = (
             allocation_bytes((max_rows, 7168), dtype)
-            + allocation_bytes((max_rows, MLA_QKV_A_WIDTH), dtype)
-            + 2 * allocation_bytes((gather_programs, world_size), torch.int32)
-            + allocation_bytes((max_rows, MOE_INPUT_DATA_BYTES), torch.uint8)
-            + allocation_bytes((max_rows * MOE_INPUT_SCALE_BYTES,), torch.uint8)
-            + 2 * allocation_bytes((max_rows, MOE_INPUT_TOPK), torch.int32)
-            + allocation_bytes((_published_tiles(max_rows),), torch.int32)
+            + allocation_bytes((gather_programs, world_size), torch.int32)
             + allocation_bytes((2, max_rows // world_size, PREFILL_TOPK), torch.int16)
             + allocation_bytes((2, max_rows // world_size), torch.int32)
             + allocation_bytes((PREFILL_TOPK_GATHER_PROGRAMS, world_size), torch.int32)
-            + allocation_bytes((MOE_INPUT_GATHER_PROGRAMS, world_size), torch.int32)
         )
+        if current_platform().is_cdna4:
+            size += (
+                allocation_bytes((max_rows, MOE_INPUT_DATA_BYTES), torch.uint8)
+                + allocation_bytes((max_rows * MOE_INPUT_SCALE_BYTES,), torch.uint8)
+                + 2 * allocation_bytes((max_rows, MOE_INPUT_TOPK), torch.int32)
+                + allocation_bytes((MOE_INPUT_GATHER_PROGRAMS, world_size), torch.int32)
+                + allocation_bytes((_published_tiles(max_rows),), torch.int32)
+            )
+        if k3_row_mix_supported():
+            size += allocation_bytes((max_rows, MLA_QKV_A_WIDTH), dtype)
+            size += allocation_bytes((gather_programs, world_size), torch.int32)
         if reduce_programs > _PULL_MAX_PROGRAMS:
             size += allocation_bytes((reduce_programs, world_size), torch.int32)
         return size
@@ -1594,22 +1599,32 @@ class IrisAllReduceShardedState:
             if reduce_programs <= _PULL_MAX_PROGRAMS
             else peers.ctx.zeros((reduce_programs, 8), dtype=torch.int32)
         )
-        self.moe_input_data = peers.ctx.zeros(
-            (max_rows, MOE_INPUT_DATA_BYTES), dtype=torch.uint8
-        )
-        self.moe_input_scale = peers.ctx.zeros(
-            (max_rows * MOE_INPUT_SCALE_BYTES,), dtype=torch.uint8
-        )
-        self.moe_input_ids = peers.ctx.zeros(
-            (max_rows, MOE_INPUT_TOPK), dtype=torch.int32
-        )
-        self.moe_input_weights = peers.ctx.zeros(
-            (max_rows, MOE_INPUT_TOPK), dtype=torch.float32
-        )
-        self.qkv_output = peers.ctx.empty(
-            (max_rows, MLA_QKV_A_WIDTH), dtype=inputs.dtype
-        )
-        self.qkv_gather_flags = peers.ctx.zeros((gather_programs, 8), dtype=torch.int32)
+        self.moe_input_data: torch.Tensor | None = None
+        self.moe_input_scale: torch.Tensor | None = None
+        self.moe_input_ids: torch.Tensor | None = None
+        self.moe_input_weights: torch.Tensor | None = None
+        if current_platform().is_cdna4:
+            self.moe_input_data = peers.ctx.zeros(
+                (max_rows, MOE_INPUT_DATA_BYTES), dtype=torch.uint8
+            )
+            self.moe_input_scale = peers.ctx.zeros(
+                (max_rows * MOE_INPUT_SCALE_BYTES,), dtype=torch.uint8
+            )
+            self.moe_input_ids = peers.ctx.zeros(
+                (max_rows, MOE_INPUT_TOPK), dtype=torch.int32
+            )
+            self.moe_input_weights = peers.ctx.zeros(
+                (max_rows, MOE_INPUT_TOPK), dtype=torch.float32
+            )
+        self.qkv_output: torch.Tensor | None = None
+        self.qkv_gather_flags: torch.Tensor | None = None
+        if k3_row_mix_supported():
+            self.qkv_output = peers.ctx.empty(
+                (max_rows, MLA_QKV_A_WIDTH), dtype=inputs.dtype
+            )
+            self.qkv_gather_flags = peers.ctx.zeros(
+                (gather_programs, 8), dtype=torch.int32
+            )
         # Double-buffered selection rows that peers pull into their own memory.
         self.topk_publish = peers.ctx.empty(
             (2, max_rows // 8, PREFILL_TOPK), dtype=torch.int16
@@ -1618,16 +1633,18 @@ class IrisAllReduceShardedState:
         self.topk_gather_flags = peers.ctx.zeros(
             (PREFILL_TOPK_GATHER_PROGRAMS, 8), dtype=torch.int32
         )
-        # The MoE input gather's own flags let it run while the attention
-        # activation still gathers on the side stream.
-        self.moe_input_gather_flags = peers.ctx.zeros(
-            (MOE_INPUT_GATHER_PROGRAMS, 8), dtype=torch.int32
-        )
+        self.moe_input_gather_flags: torch.Tensor | None = None
+        self.published_counters: torch.Tensor | None = None
+        if current_platform().is_cdna4:
+            # The MoE input gather can overlap the attention side stream.
+            self.moe_input_gather_flags = peers.ctx.zeros(
+                (MOE_INPUT_GATHER_PROGRAMS, 8), dtype=torch.int32
+            )
+            # Peers add their published column tiles of each owned row tile here.
+            self.published_counters = peers.ctx.zeros(
+                (_published_tiles(max_rows),), dtype=torch.int32
+            )
         self.gather_stream: torch.cuda.Stream | None = None
-        # Peers add their published column tiles of each owned row tile here.
-        self.published_counters = peers.ctx.zeros(
-            (_published_tiles(max_rows),), dtype=torch.int32
-        )
         # Column tiles every owned row tile has been published, as int32s.
         self._published_counts = [0] * 8
         self._published: _PublishedProjection | None = None

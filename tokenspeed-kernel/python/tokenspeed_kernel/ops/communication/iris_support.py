@@ -49,7 +49,10 @@ _settings: IrisSettings | None = None
 
 
 def local_iris_settings(platform: PlatformInfo) -> dict[str, str]:
-    """Defer parsing until all ranks have reported, even for invalid input."""
+    """Return this rank's raw settings with defaults for ``platform``.
+
+    Defer parsing until all ranks have reported, even for invalid input.
+    """
     return {_ROW_SHARD: os.getenv(_ROW_SHARD) or ("129" if platform.is_cdna5 else "40")}
 
 
@@ -58,7 +61,7 @@ def _parse_settings(values: dict[str, str]) -> IrisSettings:
 
 
 def bind_iris_settings(reports: list[dict[str, str]]) -> None:
-    """Freeze the world discovery result before sizing any Iris buffers."""
+    """Validate rank-ordered ``reports`` and freeze settings before sizing buffers."""
     global _settings
     first = _parse_settings(reports[0])
     for rank, values in enumerate(reports[1:], 1):
@@ -70,7 +73,7 @@ def bind_iris_settings(reports: list[dict[str, str]]) -> None:
 
 
 def iris_settings(platform: PlatformInfo) -> IrisSettings:
-    # Standalone kernel calls can run without distributed discovery.
+    """Return the agreed settings, or local ones for ``platform`` before discovery."""
     return _settings or _parse_settings(local_iris_settings(platform))
 
 

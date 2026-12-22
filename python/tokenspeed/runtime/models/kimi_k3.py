@@ -2395,6 +2395,8 @@ def prepare_k3_all_reduce_buffers(
     if max_num_tokens <= 0:
         return False
 
+    # Iris prepares one workspace per group, not a registry-selected operation.
+    # Size it from the same launch limits that the row kernels use.
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
         allreduce_residual_attnres_max_tokens,
         prepare_k3_communication,

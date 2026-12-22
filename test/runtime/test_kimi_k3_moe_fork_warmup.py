@@ -35,7 +35,7 @@ from unittest import mock
 
 import pytest
 import torch
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -387,8 +387,6 @@ def test_nvfp4_projection_setup_uses_processed_expert_scale(
 def _make_amd_moe(fork, *, routed, shared, projection, norm, mapping):
     moe = _make_moe(fork, num_tokens=routed.shape[0])
     moe.mapping = mapping
-    mapping.world_size = len(mapping.moe.tp_ep_group) * mapping.pp_size
-    moe.num_physical_experts = moe.num_experts = 2
     moe.execution_plan = SimpleNamespace(use_native=True)
     moe.comm = None
     moe.routed_hidden = routed.shape[1]
@@ -496,7 +494,6 @@ def test_row_sharded_moe_tail_selection_and_fallback(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: producer_direct),
         reduce_moe=lambda tensors, shared_owned_columns=False: joined(tensors, group),
         can_moe_gather_tail=lambda *args: False,
-        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
@@ -652,7 +649,6 @@ def test_sharded_attention_residual_is_gathered_before_moe_fallback(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: producer_direct),
         reduce_moe=lambda tensors, shared_owned_columns=False: joined(tensors, group),
         can_moe_gather_tail=lambda *args: False,
-        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
@@ -823,7 +819,6 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=joined,
         can_moe_gather_tail=lambda *args: False,
-        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
@@ -965,7 +960,6 @@ def test_replicated_decode_rows_prefer_the_gather_tail(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=mock.Mock(return_value=(routed, shared)),
         can_moe_gather_tail=can_gather,
-        can_moe_fused_tail=lambda *args: False,
         moe_gather_tail=mock.Mock(return_value=gathered_out),
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
@@ -1040,7 +1034,6 @@ def test_decode_top_k_slot_rows_reduce_in_the_moe_all_reduce(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=mock.Mock(return_value=(routed, shared)),
         can_moe_gather_tail=can_gather,
-        can_moe_fused_tail=lambda *args: False,
         moe_gather_tail=mock.Mock(return_value=gathered_out),
         can_reduce_moe_topk_partials=lambda shapes: True,
         can_latent_input_gather=lambda *args: False,
@@ -1070,10 +1063,46 @@ def test_decode_top_k_slot_rows_reduce_in_the_moe_all_reduce(
         projection.forward_add3.assert_called_once()
 
 
+@pytest.fixture
+def cdna5_situ_plan(monkeypatch):
+    """Use the registered TP8 expert on ROCm. Other builds omit AMD kernels."""
+    from tokenspeed_kernel.ops.moe import moe_plan
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    amd = current_platform().is_amd
+    monkeypatch.setattr(Platform, "_instance", _amd_platform((12, 5)))
+    if not amd:
+        return {"supports_out": True, "supports_defer_topk_reduce": False}
+    registry = KernelRegistry.get()
+    registry.clear_cache()
+    try:
+        return moe_plan(
+            "mxfp4",
+            input_dtype=torch.bfloat16,
+            activation="situ",
+            routing_mode="precomputed_topk",
+            ep_size=1,
+            ispp=384,
+            internal_activation_dtype="input",
+            solution="gluon",
+            hidden=None,
+            swiglu_form=None,
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fast_math=True,
+            combine_order="rank",
+            features=frozenset(),
+        )
+    finally:
+        registry.clear_cache()
+
+
 @pytest.mark.parametrize(
     "rows,mailbox,expected",
     [
-        (128, True, "ordinary"),
+        (7, True, "finalized"),
+        (8, True, "finalized"),
+        (128, True, "finalized"),
         (129, False, "ordinary"),
         (136, False, "row"),
         (144, False, "ordinary"),  # The tail declines after acquisition.
@@ -1083,16 +1112,39 @@ def test_decode_top_k_slot_rows_reduce_in_the_moe_all_reduce(
         (8200, False, "ordinary"),
     ],
 )
-def test_cdna5_producer_tails(monkeypatch, rows, mailbox, expected):
+def test_cdna5_producer_tails(monkeypatch, cdna5_situ_plan, rows, mailbox, expected):
+    _check_cdna5_tail(monkeypatch, cdna5_situ_plan, rows, mailbox, expected)
+
+
+def test_cdna5_deferred_producer(monkeypatch):
+    """A future slot-producing expert can use the same paired mailbox."""
+    monkeypatch.setattr(Platform, "_instance", _amd_platform((12, 5)))
+    plan = {"supports_out": True, "supports_defer_topk_reduce": True}
+    _check_cdna5_tail(monkeypatch, plan, 128, True, "slots")
+
+
+def _check_cdna5_tail(monkeypatch, plan, rows, mailbox, expected):
     """Exercise the model's branch join with stand-ins for GPU-only producers."""
     from tokenspeed.runtime.distributed import comm_backend
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+    from tokenspeed.runtime.distributed.mapping import Mapping
 
-    group = tuple(range(8))
     routed = torch.empty((rows, 3584), device="meta", dtype=torch.bfloat16)
+    slots = routed.new_empty((rows * 16, 3584))
+    reduced_slots = torch.empty_like(routed)
+    reduced_rows = torch.empty_like(routed)
     shared = routed.new_empty((rows, 7168))
     prefix = torch.empty_like(shared)
-    results = {name: torch.empty_like(shared) for name in ("row", "ordinary")}
+    results = {
+        name: torch.empty_like(shared)
+        for name in ("row", "ordinary", "slots", "finalized")
+    }
+
+    def project(latent, *_):
+        if latent is reduced_rows:
+            return results["finalized"]
+        return results["slots" if latent is reduced_slots else "ordinary"]
+
     fork = _SpyFork()
     moe = _make_amd_moe(
         fork,
@@ -1102,24 +1154,26 @@ def test_cdna5_producer_tails(monkeypatch, rows, mailbox, expected):
             narrowed=False,
             solution="auto",
             weight=routed.new_empty((7168, 3584)),
-            forward_add3=lambda *_: results["ordinary"],
+            forward_add3=project,
         ),
-        norm=mock.Mock(
-            weight=routed.new_empty(3584), variance_epsilon=1e-5, return_value=routed
-        ),
-        mapping=SimpleNamespace(
-            pp_size=1,
-            attn=SimpleNamespace(dp_size=1, tp_size=8, tp_group=group),
-            moe=SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group),
-        ),
+        norm=None,
+        mapping=Mapping(rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8),
     )
+
+    moe.experts.supports_out = plan["supports_out"]
+    moe.experts.supports_defer_topk_reduce = plan["supports_defer_topk_reduce"]
+
+    # A deferred expert returns top-k slots, not one reduced row per token.
+    def experts(*args, defer_topk_reduce, **kwargs):
+        return slots if defer_topk_reduce else routed
+
+    moe._routed_experts = experts
     moe.row_shard_min_tokens = 129
     backend = AutoBackend()
     monkeypatch.setattr(comm_backend, "get_global_backend", lambda: backend)
     monkeypatch.setattr(backend, "can_prepare_all_reduce_buffers", lambda *_: True)
     producer = SimpleNamespace(owns_outputs=lambda _: mailbox or rows == 144)
     monkeypatch.setattr(backend.iris, "state", lambda *_: producer)
-    monkeypatch.setattr(kimi_k3, "current_platform", lambda: _amd_platform((12, 5)))
     monkeypatch.setattr(kimi_k3, "can_acquire_all_reduce_outputs", lambda *_: mailbox)
     monkeypatch.setattr(
         kimi_k3, "acquire_all_reduce_outputs", lambda *_: (routed, shared)
@@ -1131,17 +1185,20 @@ def test_cdna5_producer_tails(monkeypatch, rows, mailbox, expected):
         assert not fork.inside_scope and fork.events[-1] == "join"
         return None if rows == 144 else results["row"]
 
-    def reduce_moe(*args, **kwargs):
+    def reduce_moe(outputs, *, routed_partials=None, shared_owned_columns):
         # An acquired row-only view must never fall into generic peer pull.
-        assert mailbox
-        return routed, shared
+        assert mailbox and not shared_owned_columns
+        if routed_partials is None:
+            return reduced_rows, shared
+        assert routed_partials is slots
+        return reduced_slots, shared
 
     moe.iris_state = SimpleNamespace(
         all_reduce=producer,
         acquire_sharded_moe_outputs=lambda *args, **kwargs: (
             (routed, shared) if rows <= 8192 else None
         ),
-        can_reduce_moe_topk_partials=lambda _: rows <= 192 and not rows % 2,
+        can_reduce_moe_topk_partials=lambda _: mailbox,
         can_moe_gather_tail=lambda *_: False,
         moe_tail=finish,
         reduce_moe=reduce_moe,
@@ -1150,7 +1207,6 @@ def test_cdna5_producer_tails(monkeypatch, rows, mailbox, expected):
         moe, prefix, prefix, rows, rows, prefix_is_sharded=False
     )
     assert out is results[expected] or out._base is results[expected]
-    assert moe._routed_experts.call_args.kwargs["defer_topk_reduce"] == mailbox
 
 
 @pytest.mark.parametrize("rows", [32, 64])

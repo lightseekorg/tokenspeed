@@ -20,6 +20,7 @@
 
 """K3's model-owned KVP exchange and the sampler's independent group lifetime."""
 
+import math
 import os
 import sys
 from dataclasses import replace
@@ -108,13 +109,13 @@ def _prepare_decode(group, nbytes):
     )
 
 
-@needs_iris
-def test_cdna5_k31_staging_and_producer_windows(monkeypatch, backend):
+def _prepare_tp8(monkeypatch, backend, arch, *, hidden, latent, rows):
+    """Build the real model and backend state without a GPU process group."""
     from tokenspeed_kernel.ops.communication import _iris
 
     from tokenspeed.runtime.models.kimi_k3 import prepare_k3_all_reduce_buffers
 
-    mapping = _platform(monkeypatch, _CDNA5)
+    mapping = _platform(monkeypatch, arch)
     peers = _CpuPeers(8)
     monkeypatch.setattr(backend, "_iris_maps_world", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -126,12 +127,127 @@ def test_cdna5_k31_staging_and_producer_windows(monkeypatch, backend):
     states = {}
     assert prepare_k3_all_reduce_buffers(
         mapping=mapping,
-        hidden_size=7168,
-        routed_hidden_size=3584,
-        max_num_tokens=3072,
+        hidden_size=hidden,
+        routed_hidden_size=latent,
+        max_num_tokens=rows,
         states=states,
     )
-    reduction = states[_TP8].all_reduce
+    state = states[_TP8]
+    assert backend.iris.state(_TP8, torch.bfloat16) is state.all_reduce
+    assert state.all_reduce.producer.data.numel() == rows * (hidden + latent)
+    return state
+
+
+@needs_iris
+@pytest.mark.parametrize("arch", [_CDNA4, _CDNA5])
+@pytest.mark.parametrize("rows", [1024, 8192])
+def test_sharded_heap_matches_live_buffers(monkeypatch, arch, rows):
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        ProducerBuffer,
+        ProducerPull,
+    )
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded import (
+        IrisAllReduceShardedState,
+    )
+
+    class Heap:
+        used = 0
+
+        def empty(self, shape, *, dtype):
+            size = math.prod(shape) * dtype.itemsize
+            self.used += (size + 1023) // 1024 * 1024
+            return torch.empty(shape, dtype=dtype, device="meta")
+
+        zeros = empty
+
+    _platform(monkeypatch, arch)
+    peers = _CpuPeers(8)
+    peers.ctx = Heap()
+    pull = ProducerPull(ProducerBuffer(peers, rows * (3584 + 7168), torch.bfloat16))
+    start = peers.ctx.used
+    state = IrisAllReduceShardedState(pull, max_rows=rows)
+    used = peers.ctx.used - start
+    assert used == state.heap_bytes(rows, 8, torch.bfloat16)
+    assert state.can_gather_moe_inputs(rows) == (arch == _CDNA4)
+    if arch == _CDNA4:
+        local, full = state.moe_input_views(rows)
+        for shard, gathered in zip(local, full, strict=True):
+            assert shard.numel() * 8 == gathered.numel()
+    else:
+        # Only the row output, DSA selections and their rendezvous flags
+        # are live. No CDNA4 projection or packed expert inputs.
+        live = (
+            state.output,
+            state.gather_flags,
+            state.reduce_flags,
+            state.topk_publish,
+            state.topk_lens_publish,
+            state.topk_gather_flags,
+        )
+        assert used == sum(
+            (t.nbytes + 1023) // 1024 * 1024 for t in live if t is not pull.ready_flags
+        )
+
+
+@needs_iris
+@pytest.mark.parametrize("arch", [_CDNA4, _CDNA5])
+@pytest.mark.parametrize(
+    "rows,tail_rows",
+    [
+        (128, 0),
+        (129, 0),
+        (135, 0),
+        (136, 136),
+        (8192, 8192),
+        (8200, 8200),
+        (16384, 16384),
+    ],
+)
+def test_iris_preparation_sizes_the_tail_from_the_row_shard_knob(
+    monkeypatch, backend, arch, rows, tail_rows
+):
+    from tokenspeed_kernel.ops.communication import iris_support
+
+    monkeypatch.setattr(iris_support, "_settings", None)
+    knob = "TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS"
+    iris_support.bind_iris_settings([{knob: "129"} for _ in _TP8])
+    # A local environment edit after world discovery must not resize the heap.
+    monkeypatch.setenv(knob, "40")
+    # Validate the allocated views without materializing a full TP8 heap.
+    with torch.device("meta"):
+        state = _prepare_tp8(
+            monkeypatch, backend, arch, hidden=7168, latent=3584, rows=rows
+        )
+    if tail_rows:
+        capacity = min(tail_rows, 8192) if arch == _CDNA5 else tail_rows
+        assert state.sharded.output.shape == (capacity, 7168)
+    else:
+        assert state.sharded is None
+
+
+@needs_iris
+@pytest.mark.parametrize("arch", [_CDNA4, _CDNA5])
+@pytest.mark.parametrize("hidden,latent", [(4096, 3584), (7168, 2048)])
+def test_non_k3_widths_keep_ordinary_producers(
+    monkeypatch, backend, arch, hidden, latent
+):
+    with torch.device("meta"):
+        state = _prepare_tp8(
+            monkeypatch, backend, arch, hidden=hidden, latent=latent, rows=256
+        )
+    assert state.lamport is None and state.sharded is None
+    if hidden == 7168:
+        assert state.attnres.max_rows == 16
+    else:
+        assert state.attnres is None
+
+
+@needs_iris
+def test_cdna5_k31_staging_and_producer_windows(monkeypatch, backend):
+    state = _prepare_tp8(
+        monkeypatch, backend, _CDNA5, hidden=7168, latent=3584, rows=3072
+    )
+    reduction = state.all_reduce
     assert reduction.staged_max_numel * torch.bfloat16.itemsize == 512 << 10
     assert reduction.producer_direct_max_numel == 3072 * (7168 + 3584)
 
@@ -179,6 +295,19 @@ def test_cdna5_k31_staging_and_producer_windows(monkeypatch, backend):
         assert reduction.owns_outputs(pair) == fits
         first, second = comm_ops.all_reduce((pair[0].fill_(1), pair[1].fill_(2)), _TP8)
         peer_sum = one_shot if fits else rccl_sum
+        assert torch.all(first == 1 + peer_sum)
+        assert torch.all(second == 2 + peer_sum)
+
+    # K3's finalized SiTU rows use its own mailboxes, not the generic one.
+    def two_shot(numel):
+        return reduction.producer.data[:numel] + 13
+
+    monkeypatch.setattr(state.lamport, "run", lamport(11))
+    monkeypatch.setattr(state, "_run_two_shot", two_shot)
+    for rows, peer_sum in ((7, 11), (8, 13), (128, 13)):
+        shapes = ((rows, 3584), (rows, 7168))
+        pair = comm_ops.acquire_all_reduce_outputs(shapes, ordinary, _TP8)
+        first, second = state.reduce_moe((pair[0].fill_(1), pair[1].fill_(2)))
         assert torch.all(first == 1 + peer_sum)
         assert torch.all(second == 2 + peer_sum)
 
