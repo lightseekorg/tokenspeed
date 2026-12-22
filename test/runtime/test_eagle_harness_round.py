@@ -2485,6 +2485,48 @@ def test_a_narrow_decode_graph_forwards_the_full_graphs_rows_of_the_tree(
     assert widths == widths_taken
 
 
+def _decode(runner: ForwardStepRunner, rounds: _Rounds, bs: int) -> torch.Tensor:
+    """A decode forward of ``bs`` requests that settles the round; its tokens."""
+    empty = torch.zeros(0, dtype=torch.int32)
+    return runner(
+        bs,
+        rounds.decode_ctx(bs),
+        None,
+        extend_with_prefix=False,
+        extend_prefix_lens=empty,
+        extend_prefix_lens_cpu=empty,
+        extend_seq_lens=empty,
+        extend_seq_lens_cpu=empty,
+        extend_replay_lens_cpu=empty,
+        extend_prompt_lens_cpu=empty,
+        block_tables_cpu={},
+        settle=rounds.drafter.complete_round,
+        block_tables={},
+    )[0].clone()
+
+
+def _assert_leading_rows(
+    target: _Target,
+    tokens: torch.Tensor,
+    full_forward: Callable[[], torch.Tensor],
+    bs: int,
+    width: int,
+) -> None:
+    """The last forward's (``target``'s outputs and ``tokens``) rows of each
+    of the ``bs`` live requests up to ``width`` are ``full_forward``'s (the
+    full window's, returning its tokens) on the same inputs, bit for bit, and
+    every request's rows past ``width`` zero."""
+    logits = target.logits.clone().unflatten(0, (-1, NODES))
+    hidden = target.hidden.clone().unflatten(0, (-1, NODES))
+    full_tokens = full_forward().view(-1, NODES)
+    full_logits = target.logits.unflatten(0, (-1, NODES))
+    full_hidden = target.hidden.unflatten(0, (-1, NODES))
+    assert torch.equal(logits[:bs, :width], full_logits[:bs, :width])
+    assert torch.equal(hidden[:bs, :width], full_hidden[:bs, :width])
+    assert torch.equal(tokens.view(bs, NODES)[:, :width], full_tokens[:bs, :width])
+    assert not logits[:, width:].any() and not hidden[:, width:].any()
+
+
 @needs_host_chain
 @torch.inference_mode()
 def test_a_padded_batchs_narrow_decode_graph_forwards_each_requests_leading_rows(
@@ -2517,9 +2559,13 @@ def test_a_padded_batchs_narrow_decode_graph_forwards_each_requests_leading_rows
         (f"default:query{graph_bs * w}", graph_bs) for w in graph_widths[:-1]
     }
     rounds.ladder = (graph_bs,)
+    full = runner.graphs[("default", graph_bs)]
+
+    def replay_full() -> torch.Tensor:
+        full.graph.replay()
+        return full.outputs[0]
 
     rng = random.Random(5)
-    empty = torch.zeros(0, dtype=torch.int32)
     widths = set()
     for _ in range(12):
         rounds.draft(bs, rng)
@@ -2528,39 +2574,13 @@ def test_a_padded_batchs_narrow_decode_graph_forwards_each_requests_leading_rows
             [rng.randrange(VOCAB) for _ in range(graph_bs * NODES)],
             dtype=torch.int32,
         )
-        tokens = runner(
-            bs,
-            rounds.decode_ctx(bs),
-            None,
-            extend_with_prefix=False,
-            extend_prefix_lens=empty,
-            extend_prefix_lens_cpu=empty,
-            extend_seq_lens=empty,
-            extend_seq_lens_cpu=empty,
-            extend_replay_lens_cpu=empty,
-            extend_prompt_lens_cpu=empty,
-            block_tables_cpu={},
-            settle=drafter.complete_round,
-            block_tables={},
-        )[0].clone()
+        tokens = _decode(runner, rounds, bs)
         assert runner.last_graph_bs == graph_bs
         width = runner._decode_query_tokens // graph_bs
         verify_num = int(drafter.policy.verify_num.item())
         assert width == next(w for w in graph_widths if w >= verify_num)
         widths.add(width)
-        logits = target.logits.clone().view(graph_bs, NODES, -1)
-        hidden = target.hidden.clone().view(graph_bs, NODES, -1)
-        full = runner.graphs[("default", graph_bs)]
-        full.graph.replay()
-        full_logits = target.logits.view(graph_bs, NODES, -1)
-        full_hidden = target.hidden.view(graph_bs, NODES, -1)
-        assert torch.equal(logits[:bs, :width], full_logits[:bs, :width])
-        assert torch.equal(hidden[:bs, :width], full_hidden[:bs, :width])
-        assert torch.equal(
-            tokens.view(bs, NODES)[:, :width],
-            full.outputs[0].view(graph_bs, NODES)[:bs, :width],
-        )
-        assert not logits[:, width:].any() and not hidden[:, width:].any()
+        _assert_leading_rows(target, tokens, replay_full, bs, width)
     assert min(widths) < NODES
 
 
@@ -2591,8 +2611,11 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(
     # No decode graph serves the batch.
     runner.max_capture_bs = 0
     graph_widths = verify_graph_widths(bs, NODES, full_only=False)
+
+    def forward_full() -> torch.Tensor:
+        return target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+
     rng = random.Random(5)
-    empty = torch.zeros(0, dtype=torch.int32)
     widths = set()
     for _ in range(12):
         rounds.draft(bs, rng)
@@ -2601,21 +2624,7 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(
             [rng.randrange(VOCAB) for _ in range(bs * NODES)], dtype=torch.int32
         )
         target.forwarded.clear()
-        tokens = runner(
-            bs,
-            rounds.decode_ctx(bs),
-            None,
-            extend_with_prefix=False,
-            extend_prefix_lens=empty,
-            extend_prefix_lens_cpu=empty,
-            extend_seq_lens=empty,
-            extend_seq_lens_cpu=empty,
-            extend_replay_lens_cpu=empty,
-            extend_prompt_lens_cpu=empty,
-            block_tables_cpu={},
-            settle=drafter.complete_round,
-            block_tables={},
-        )[0].clone()
+        tokens = _decode(runner, rounds, bs)
         verify_num = int(drafter.policy.verify_num.item())
         width = (
             NODES if eager_decode else next(w for w in graph_widths if w >= verify_num)
@@ -2623,18 +2632,8 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(
         assert target.forwarded == {bs * width: bs * width}
         assert drafter._graph_query_tokens is None
         widths.add(width)
-        logits = target.logits.clone().view(bs, NODES, -1)
-        hidden = target.hidden.clone().view(bs, NODES, -1)
-        full_tokens = target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+        _assert_leading_rows(target, tokens, forward_full, bs, width)
         assert target.forwarded[None] == bs * NODES
-        full_logits = target.logits.view(bs, NODES, -1)
-        full_hidden = target.hidden.view(bs, NODES, -1)
-        assert torch.equal(logits[:, :width], full_logits[:, :width])
-        assert torch.equal(hidden[:, :width], full_hidden[:, :width])
-        assert torch.equal(
-            tokens.view(bs, NODES)[:, :width], full_tokens.view(bs, NODES)[:, :width]
-        )
-        assert not logits[:, width:].any() and not hidden[:, width:].any()
     assert widths == ({NODES} if eager_decode else {8, 16})
 
 
@@ -2664,8 +2663,11 @@ def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path, bs) -> N
     runner = _runner(rounds, target)
     # No decode graph serves the batch.
     runner.max_capture_bs = 0
+
+    def forward_full() -> torch.Tensor:
+        return target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+
     rng = random.Random(7)
-    empty = torch.zeros(0, dtype=torch.int32)
     for _ in range(3):
         rounds.draft(bs, rng)
         rounds.finish_round(bs)
@@ -2674,35 +2676,11 @@ def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path, bs) -> N
             [rng.randrange(VOCAB) for _ in range(bs * NODES)], dtype=torch.int32
         )
         target.forwarded.clear()
-        tokens = runner(
-            bs,
-            rounds.decode_ctx(bs),
-            None,
-            extend_with_prefix=False,
-            extend_prefix_lens=empty,
-            extend_prefix_lens_cpu=empty,
-            extend_seq_lens=empty,
-            extend_seq_lens_cpu=empty,
-            extend_replay_lens_cpu=empty,
-            extend_prompt_lens_cpu=empty,
-            block_tables_cpu={},
-            settle=drafter.complete_round,
-            block_tables={},
-        )[0].clone()
+        tokens = _decode(runner, rounds, bs)
         assert target.forwarded == {bs: bs}
         assert drafter._kv_only_round and drafter._graph_query_tokens is None
-        logits = target.logits.clone().view(bs, NODES, -1)
-        hidden = target.hidden.clone().view(bs, NODES, -1)
-        full_tokens = target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+        _assert_leading_rows(target, tokens, forward_full, bs, 1)
         assert target.forwarded[None] == bs * NODES
-        full_logits = target.logits.view(bs, NODES, -1)
-        full_hidden = target.hidden.view(bs, NODES, -1)
-        assert torch.equal(logits[:, :1], full_logits[:, :1])
-        assert torch.equal(hidden[:, :1], full_hidden[:, :1])
-        assert torch.equal(
-            tokens.view(bs, NODES)[:, :1], full_tokens.view(bs, NODES)[:, :1]
-        )
-        assert not logits[:, 1:].any() and not hidden[:, 1:].any()
 
 
 @needs_host_chain
