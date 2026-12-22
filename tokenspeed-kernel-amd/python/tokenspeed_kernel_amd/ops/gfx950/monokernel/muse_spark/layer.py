@@ -432,9 +432,10 @@ def layer_plan(
     launch's parity (``Mailbox.check_parity``); without it, serving's layout
     is the same as with no check at all.
     ``poll_check`` and ``poll_timeout_shift`` select the plan's poll bound;
-    omission uses the production bound. ``standins``: the ranks that do not
-    run, in a test or bench on fewer GPUs (``Plan.standins``); omission is
-    serving's, every rank runs."""
+    omission uses the production bound. Past 8 rows flag polls wait in the
+    tagged polls' loop (``Plan.flag_poll_loop``). ``standins``: the ranks
+    that do not run, in a test or bench on fewer GPUs (``Plan.standins``);
+    omission is serving's, every rank runs."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
@@ -530,6 +531,9 @@ def layer_plan(
         fixed_base=FIXED_BASE,
         poll_check=poll_check,
         poll_timeout_shift=poll_timeout_shift,
+        # Past 8 rows flag polls wait in the tagged polls' asm loop. Up to 8
+        # rows they stay in gl.atomic_poll: the loop is no faster there.
+        flag_poll_loop=rows > 8,
         standins=standins,
         # At 8 rows a sliding launch's ex2 lane XQ_LANE gives its last slot
         # away (moe_experts.XQ_SLOT); a full launch keeps the deal. The

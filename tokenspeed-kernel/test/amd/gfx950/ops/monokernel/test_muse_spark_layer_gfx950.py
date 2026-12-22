@@ -2383,6 +2383,31 @@ def test_ex1_splits_k_for_exr_only_up_to_ksplit_rows(rows: int, full: bool, next
     assert plan.stage("ex2").reads == ("route", "h1")
 
 
+@pytest.mark.parametrize("own_qkvg", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 9, layer.MAX_ROWS])
+def test_the_flag_poll_loop_stays_off_up_to_8_rows(
+    rows: int, full: bool, own_qkvg: bool
+):
+    """Flag polls wait in the tagged polls' loop past 8 rows, sliding or full,
+    and in gl.atomic_poll up to 8 rows (one request or several); the plan key
+    names the choice only where it is on."""
+    for chain in sorted({1, rows}):
+        plan = layer.layer_plan(
+            full=full,
+            rows=rows,
+            chain=chain,
+            warm_next=False,
+            own_qkvg=own_qkvg,
+            next_qkvg=rows > 1,
+            check_parity=False,
+        )
+        on = rows > 8
+        assert plan.flag_poll_loop is on
+        assert ("flag_poll_loop" in plan.key) is on
+        assert plan.only(("ex1",)).flag_poll_loop is on
+
+
 def test_the_expert_stages_take_exr_parts_only_with_the_k_split():
     """exr's parts select its placement: they come with the K split and only
     with it, never a default."""
