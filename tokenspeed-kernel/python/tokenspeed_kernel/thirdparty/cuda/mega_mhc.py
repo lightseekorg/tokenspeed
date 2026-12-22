@@ -26,6 +26,11 @@ from functools import lru_cache
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled, prepare_cuda_toolkit_env
+from tokenspeed_kernel.thirdparty.cuda._deep_gemm_workspace import (
+    DeepGemmStreamWorkspace,
+)
+
+_stream_workspace = DeepGemmStreamWorkspace("mega_mhc")
 
 
 @lru_cache(maxsize=1)
@@ -122,33 +127,38 @@ def _launch(
         y_sf = torch.empty(
             hidden // 128, (tokens + 3) // 4 * 4, dtype=torch.int32, device=x.device
         ).mT[:tokens]
-    api.mega_mhc(
-        x=x,
-        residual=residual,
-        shifted_prev_mix=pre.unsqueeze(-1),
-        post_mix=post.unsqueeze(-1),
-        comb_res_mix=comb,
-        fn=weight,
-        mix_scales=scale,
-        mix_bases=base,
-        hc_mult=4,
-        hc_norm_eps=rms_eps,
-        hc_pre_eps=hc_eps,
-        hc_post_scale=2.0,
-        sinkhorn_eps=hc_eps,
-        num_sinkhorn_iters=sinkhorn_iters,
-        rmsnorm_weight=norm_weight,
-        rmsnorm_eps=norm_eps,
-        rmsnorm_scale=1.0,
-        new_residual=new_residual,
-        new_prev_mix=new_pre.unsqueeze(-1),
-        new_post_mix=new_post.unsqueeze(-1),
-        new_comb_res_mix=new_comb,
-        y_bf16=y,
-        y_fp8=y_fp8,
-        y_gemm_sf=y_sf,
-        **direct_kwargs,
-    )
+
+    def call_mega_mhc() -> None:
+        """Invoke DeepGEMM ``mega_mhc`` with caller-owned output tensors."""
+        api.mega_mhc(
+            x=x,
+            residual=residual,
+            shifted_prev_mix=pre.unsqueeze(-1),
+            post_mix=post.unsqueeze(-1),
+            comb_res_mix=comb,
+            fn=weight,
+            mix_scales=scale,
+            mix_bases=base,
+            hc_mult=4,
+            hc_norm_eps=rms_eps,
+            hc_pre_eps=hc_eps,
+            hc_post_scale=2.0,
+            sinkhorn_eps=hc_eps,
+            num_sinkhorn_iters=sinkhorn_iters,
+            rmsnorm_weight=norm_weight,
+            rmsnorm_eps=norm_eps,
+            rmsnorm_scale=1.0,
+            new_residual=new_residual,
+            new_prev_mix=new_pre.unsqueeze(-1),
+            new_post_mix=new_post.unsqueeze(-1),
+            new_comb_res_mix=new_comb,
+            y_bf16=y,
+            y_fp8=y_fp8,
+            y_gemm_sf=y_sf,
+            **direct_kwargs,
+        )
+
+    _stream_workspace.launch(x.device, call_mega_mhc)
     if direct_targets is not None:
         y_sf = direct_targets[1]
     return new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf

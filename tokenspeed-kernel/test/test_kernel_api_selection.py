@@ -114,6 +114,7 @@ import tokenspeed_kernel.ops.transform as _transform_pkg
 import tokenspeed_kernel.ops.transform.gluon as _transform_gluon
 import tokenspeed_kernel.ops.transform.triton as _transform_triton
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.ops.attention.dsa import triton as _attention_triton_dsa
 from tokenspeed_kernel.ops.attention.dsv41._triton import (
     dense_prefill as _attention_triton_dsv41_dense,
@@ -2526,18 +2527,25 @@ def _attention_dsa_decode_topk(*, weights_dtype: torch.dtype = torch.float32) ->
     index_k = torch.zeros((128, 132), dtype=torch.uint8)
     seq_lens = torch.tensor([64, 64], dtype=torch.int32)
     block_table = torch.zeros((2, 1), dtype=torch.int32)
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        index_k,
+        page_size=64,
+        topk=512,
+        batch_invariant=False,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+    )
     return _attention_dsa_pkg.dsa_decode_topk(
         q,
         weights,
         seq_lens,
         block_table,
-        page_size=64,
-        topk=512,
-        softmax_scale=1.0,
-        batch_invariant=False,
+        plan=plan,
         index_k_cache=index_k,
-        slot_order="selection",
-        logits_dtype=torch.float32,
+        softmax_scale=1.0,
     )
 
 
@@ -2547,20 +2555,30 @@ def _attention_dsa_decode_topk_bf16_weights() -> object:
 
 def _attention_dsa_decode_topk_logical() -> object:
     q = torch.empty((2, 2, 128), dtype=torch.bfloat16)
-    return _attention_dsa_pkg.dsa_decode_topk(
+    weights = torch.empty((2, 2), dtype=torch.float32)
+    seq_lens = torch.tensor([64, 64], dtype=torch.int32)
+    index_k_cache = torch.zeros((128, 132), dtype=torch.uint8)
+    plan = make_dsa_decode_plan(
         q,
-        torch.empty((2, 2), dtype=torch.float32),
-        torch.tensor([64, 64], dtype=torch.int32),
-        torch.zeros((2, 1), dtype=torch.int32),
+        weights,
+        seq_lens,
+        index_k_cache,
         page_size=64,
         topk=512,
-        softmax_scale=1.0,
         batch_invariant=False,
-        index_k_cache=torch.zeros((128, 132), dtype=torch.uint8),
         topk_layout="logical_offsets",
-        block_table_base_offsets=torch.tensor([3, 5], dtype=torch.int32),
         slot_order="selection",
         logits_dtype=torch.float32,
+    )
+    return _attention_dsa_pkg.dsa_decode_topk(
+        q,
+        weights,
+        seq_lens,
+        torch.zeros((2, 1), dtype=torch.int32),
+        plan=plan,
+        index_k_cache=index_k_cache,
+        softmax_scale=1.0,
+        block_table_base_offsets=torch.tensor([3, 5], dtype=torch.int32),
     )
 
 
@@ -2737,19 +2755,28 @@ def _attention_dsa_decode_topk_standard(
         if index_k_layout == "packed"
         else torch.zeros((2, 64 * 132), dtype=torch.uint8)
     )
-    return _attention_dsa_pkg.dsa_decode_topk(
+    weights = torch.empty((2, index_heads), dtype=torch.bfloat16)
+    seq_lens = torch.tensor([64, 64], dtype=torch.int32)
+    plan = make_dsa_decode_plan(
         q,
-        torch.empty((2, index_heads), dtype=torch.bfloat16),
-        torch.tensor([64, 64], dtype=torch.int32),
-        torch.zeros((2, 1), dtype=torch.int32),
+        weights,
+        seq_lens,
+        index_k_cache,
         page_size=64,
         topk=512,
-        softmax_scale=1.0,
         batch_invariant=False,
-        index_k_cache=index_k_cache,
-        q_scales=q_scales,
         slot_order="selection",
         logits_dtype=torch.float32,
+    )
+    return _attention_dsa_pkg.dsa_decode_topk(
+        q,
+        weights,
+        seq_lens,
+        torch.zeros((2, 1), dtype=torch.int32),
+        plan=plan,
+        index_k_cache=index_k_cache,
+        softmax_scale=1.0,
+        q_scales=q_scales,
     )
 
 
@@ -2789,18 +2816,29 @@ def _attention_dsa_prefill_topk_standard(
 def _attention_dsa_decode_topk_bf16_plane(
     index_heads: int, weights_dtype: torch.dtype
 ) -> object:
-    return _attention_dsa_pkg.dsa_decode_topk(
-        torch.empty((2, index_heads, 128), dtype=torch.bfloat16),
-        torch.empty((2, index_heads), dtype=weights_dtype),
-        torch.tensor([64, 64], dtype=torch.int32),
-        torch.zeros((2, 1), dtype=torch.int32),
+    q = torch.empty((2, index_heads, 128), dtype=torch.bfloat16)
+    weights = torch.empty((2, index_heads), dtype=weights_dtype)
+    seq_lens = torch.tensor([64, 64], dtype=torch.int32)
+    index_k_cache = torch.zeros((128, 128), dtype=torch.bfloat16)
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        index_k_cache,
         page_size=64,
         topk=512,
-        softmax_scale=1.0,
         batch_invariant=False,
-        index_k_cache=torch.zeros((128, 128), dtype=torch.bfloat16),
         slot_order="selection",
         logits_dtype=torch.float32,
+    )
+    return _attention_dsa_pkg.dsa_decode_topk(
+        q,
+        weights,
+        seq_lens,
+        torch.zeros((2, 1), dtype=torch.int32),
+        plan=plan,
+        index_k_cache=index_k_cache,
+        softmax_scale=1.0,
     )
 
 
@@ -2866,16 +2904,15 @@ def test_dsa_topk_selection_receives_index_heads(
     index_k_cache = torch.empty((64, 132), dtype=torch.uint8)
 
     if mode == "decode":
-        _attention_dsa_pkg.dsa_decode_topk(
+        seq_lens = torch.tensor([1], dtype=torch.int32)
+        make_dsa_decode_plan(
             q,
             weights,
-            torch.tensor([1], dtype=torch.int32),
-            torch.zeros((1, 1), dtype=torch.int32),
+            seq_lens,
+            index_k_cache,
             page_size=64,
             topk=1,
-            softmax_scale=1.0,
             batch_invariant=False,
-            index_k_cache=index_k_cache,
             slot_order="selection",
             logits_dtype=torch.float32,
         )
@@ -3145,16 +3182,15 @@ def test_dsa_topk_selection_receives_cache_layout(
     weights = torch.empty((1, 32), dtype=torch.float32)
 
     if mode == "decode":
-        _attention_dsa_pkg.dsa_decode_topk(
+        seq_lens = torch.tensor([1], dtype=torch.int32)
+        make_dsa_decode_plan(
             q,
             weights,
-            torch.tensor([1], dtype=torch.int32),
-            torch.zeros((1, 1), dtype=torch.int32),
+            seq_lens,
+            cache,
             page_size=64,
             topk=1,
-            softmax_scale=1.0,
             batch_invariant=False,
-            index_k_cache=cache,
             slot_order="selection",
             logits_dtype=torch.float32,
         )
@@ -3202,9 +3238,36 @@ def test_dsa_prefill_topk_rejects_incomplete_workspace_rows(missing: str) -> Non
         )
 
 
-def _attention_dsa_plan() -> object:
-    seq_lens_2d = torch.tensor([[64], [64]], dtype=torch.int32)
-    return _attention_dsa_pkg.dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64)
+@pytest.mark.parametrize("platform_fixture", ["h100_platform", "mi350_platform"])
+def test_triton_dsa_decode_needs_no_schedule(platform_fixture, request):
+    host = Platform.get()
+    platform = request.getfixturevalue(platform_fixture)
+    try:
+        Platform.override(platform)
+        decode_config = _attention_dsa_pkg.DSADecodeTopKConfig(
+            page_size=64,
+            index_k_format="fp8_scaled",
+            index_k_layout="packed",
+            index_heads=32,
+            head_dim=128,
+            topk=512,
+            logits_dtype=torch.float32,
+            q_dtype=torch.bfloat16,
+            weights_dtype=torch.bfloat16,
+            slot_order="selection",
+            batch_invariant=False,
+            forced_initial_local=False,
+            topk_layout="global_slots",
+        )
+        plan = _attention_dsa_pkg.dsa_plan(
+            config=decode_config,
+            seq_lens_2d=torch.tensor([[64], [64]], dtype=torch.int32),
+            solution="triton",
+        )
+        assert plan.solution == "triton"
+        assert plan.schedule is None
+    finally:
+        Platform.override(host)
 
 
 def _attention_merge_state() -> object:
@@ -3415,6 +3478,8 @@ def _attention_gdn_chunk_prefill() -> object:
         cu_seqlens=cu_seqlens,
         qk_l2norm=True,
         solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
 
@@ -7068,14 +7133,6 @@ _CASES = [
         for weights_dtype in (torch.bfloat16, torch.float32)
     ),
     _case(
-        _is_cdna4,
-        "cdna4",
-        "attention",
-        "dsa_plan",
-        "triton_dsa_plan",
-        _attention_dsa_plan,
-    ),
-    _case(
         _is_cdna5,
         "cdna5",
         "attention",
@@ -7961,8 +8018,6 @@ def selected_kernel_spy(monkeypatch):
                 return torch.empty_like(kwargs["out_a"]), torch.empty_like(
                     kwargs["lse_a"]
                 )
-            if case.mode == "dsa_plan":
-                return torch.empty((1, 4), dtype=torch.int32)
             if case.mode in {
                 "kpool_decode_select_candidates",
                 "kpool_expand_pools",

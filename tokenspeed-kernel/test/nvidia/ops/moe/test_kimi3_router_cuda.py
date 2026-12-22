@@ -74,6 +74,7 @@ def test_router_output_buffers_and_graph(rows, pattern):
             logits,
             bias,
             16,
+            bias_space="score",
             weights_dtype=torch.bfloat16,
             solution="cuda",
             out=out,
@@ -81,10 +82,16 @@ def test_router_output_buffers_and_graph(rows, pattern):
 
     actual = run()
     assert actual[0] is out[0] and actual[1] is out[1]
-    check_routes(actual, _moe_sigmoid_bias_topk(logits, bias, 16, solution="triton"))
+    check_routes(
+        actual,
+        _moe_sigmoid_bias_topk(logits, bias, 16, bias_space="score", solution="triton"),
+    )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = run()
     logits.normal_()
     graph.replay()
-    check_routes(captured, _moe_sigmoid_bias_topk(logits, bias, 16, solution="triton"))
+    check_routes(
+        captured,
+        _moe_sigmoid_bias_topk(logits, bias, 16, bias_space="score", solution="triton"),
+    )

@@ -1142,9 +1142,10 @@ class DeviceHandle:
             offload = getattr(arena, "offload", None)
             if offload is not None:
                 offload.clear_step_state()
-        attn_backend = getattr(self._executor, "attn_backend", None)
-        if attn_backend is not None and hasattr(attn_backend, "prepare_kv_release"):
-            attn_backend.prepare_kv_release()
+        for attn_backend in self._attention_backends():
+            if hasattr(attn_backend, "prepare_kv_release"):
+                attn_backend.prepare_kv_release()
+        self._release_attention_forward_caches()
         self._executor.device_module.synchronize()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
@@ -1153,6 +1154,21 @@ class DeviceHandle:
             release_host(synchronized=True)
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
+
+    def _attention_backends(self) -> list:
+        """The target's attention backend and a distinct draft backend (MTP or
+        a block drafter), which holds its own per-forward caches."""
+        backends = []
+        for name in ("attn_backend", "draft_attn_backend"):
+            backend = getattr(self._executor, name, None)
+            if backend is not None and all(backend is not seen for seen in backends):
+                backends.append(backend)
+        return backends
+
+    def _release_attention_forward_caches(self) -> None:
+        for attn_backend in self._attention_backends():
+            if hasattr(attn_backend, "release_forward_caches"):
+                attn_backend.release_forward_caches()
 
     def describe_resumed_peer_cache(self, weight_version: str) -> PeerGeometry:
         """Fence restored KV and describe the mappings the peer will register."""
@@ -1212,6 +1228,8 @@ class DeviceHandle:
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
+        # A weights-only sleep skips prepare_kv_release.
+        self._release_attention_forward_caches()
         controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
@@ -2841,7 +2859,9 @@ def build_device_side(
             CacheTransferSchema,
             build_cache_transfer_schema,
         )
-        from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
+        from tokenspeed.runtime.pd.cache_protocol import (
+            build_peer_cache_transfer_contract,
+        )
 
         state_abi = attention.peer_state_abi
         model_namespace = server_args.served_model_name
@@ -2897,23 +2917,11 @@ def build_device_side(
             ]
             semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
             schema = CacheTransferSchema()
-        peer_specs = tuple(arena.cache_group_specs)
-        if (
-            server_args.enable_memory_saver
-            and server_args.disaggregation_mode == "null"
-        ):
-            from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
-                apply_pd_transfer_policies,
-            )
-
-            peer_specs = tuple(
-                default if spec.transfer_policy is None else spec
-                for spec, default in zip(
-                    peer_specs, apply_pd_transfer_policies(peer_specs)
-                )
-            )
-        transfer_contract = CacheTransferContract(
-            arena.plan, peer_specs, schema
+        transfer_contract = build_peer_cache_transfer_contract(
+            arena.plan,
+            arena.cache_group_specs,
+            schema,
+            disaggregation_mode=server_args.disaggregation_mode,
         ).to_wire_bytes()
 
         def describe_peer_geometry(digest: bytes) -> PeerGeometry:

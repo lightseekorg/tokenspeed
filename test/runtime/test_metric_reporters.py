@@ -296,6 +296,34 @@ def test_plugin_speculation_and_abort_counters():
     ]
 
 
+def test_tpot_counts_tokens_and_emits_one_event_per_noninitial_chunk():
+    sink = ListSink()
+    registry = CollectorRegistry()
+    metrics = EngineMetrics(
+        LABELS,
+        enabled=True,
+        reporters=["prometheus", "test_reporter"],
+        event_sink=sink,
+        registry=registry,
+    )
+    metrics.observe_time_per_output_token(seconds=0.02)
+    metrics.observe_time_per_output_token(0.02, num_tokens=7)
+    metrics.observe_time_per_output_token(0.02, num_tokens=0)
+    metrics.observe_time_per_output_token(float("nan"), num_tokens=1)
+    metrics.observe_e2e_time_per_output_token(0.006)
+    name = "tokenspeed:time_per_output_token_seconds"
+    e2e = "tokenspeed:e2e_time_per_output_token_seconds"
+    assert [(e.metric, e.value, e.weight) for e in sink.events] == [
+        (name, 0.02, 1),
+        (name, 0.02 / 7, 7),
+        (e2e, 0.006, 1),
+    ]
+    assert registry.get_sample_value(f"{name}_sum", LABELS) == 0.04
+    assert registry.get_sample_value(f"{name}_count", LABELS) == 8
+    assert registry.get_sample_value(f"{name}_bucket", {**LABELS, "le": "0.005"}) == 7
+    assert registry.get_sample_value(f"{e2e}_count", LABELS) == 1
+
+
 def test_request_acceptance_length_is_unweighted_per_request():
     sink = ListSink()
     registry = CollectorRegistry()
@@ -533,7 +561,9 @@ def test_weighted_observations_preserve_exact_prometheus_totals():
     metrics.record_spec_decode_step(
         num_decode_slots=49, accepted_draft_tokens=4, draft_width=1
     )
+    metrics.observe_time_per_output_token(1.0, num_tokens=49)
     for name, total in (
+        ("time_per_output_token_seconds", 1.0),
         ("prefix_cache_hit_ratio", 2.0),
         ("prefix_device_hit_ratio", 1.0),
         ("prefix_host_hit_ratio", 1.0),

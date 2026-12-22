@@ -26,7 +26,12 @@ import pytest
 import torch
 from ops.test_attention_dsa import _pack_index_k_cache
 from tokenspeed_kernel.numerics.torch.attention.dsa import torch_dsa_sparse_attention
-from tokenspeed_kernel.ops.attention.dsa import dsa_decode, dsa_decode_topk, dsa_plan
+from tokenspeed_kernel.ops.attention.dsa import (
+    DSADecodeTopKConfig,
+    dsa_decode,
+    dsa_decode_topk,
+    dsa_plan,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
@@ -53,6 +58,22 @@ def test_deep_gemm_block_verify_matches_expanded_queries(width):
     q = torch.randn(rows, heads, 128, device="cuda", dtype=torch.bfloat16)
     weights = torch.rand(rows, heads, device="cuda")
 
+    decode_config = DSADecodeTopKConfig(
+        page_size=page_size,
+        index_k_format="fp8_scaled",
+        index_k_layout="packed",
+        index_heads=heads,
+        head_dim=q.shape[-1],
+        topk=topk,
+        logits_dtype=torch.float32,
+        q_dtype=q.dtype,
+        weights_dtype=weights.dtype,
+        slot_order="selection",
+        batch_invariant=False,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+    )
+
     def run(grouped):
         causal = (
             lengths[:, None]
@@ -64,21 +85,14 @@ def test_deep_gemm_block_verify_matches_expanded_queries(width):
             weights,
             lengths if grouped else causal,
             table if grouped else table.repeat_interleave(width, dim=0),
-            page_size=page_size,
-            topk=topk,
             softmax_scale=128**-0.5,
-            batch_invariant=False,
-            q_len_per_req=width if grouped else 1,
             index_k_cache=keys,
             seq_lens_2d=plan_lengths,
             plan=dsa_plan(
-                page_size=page_size,
+                config=decode_config,
                 seq_lens_2d=plan_lengths.view(-1, width if grouped else 1),
                 solution="deep_gemm",
             ),
-            solution="deep_gemm",
-            slot_order="selection",
-            logits_dtype=torch.float32,
         )
 
     def check(actual, expected):

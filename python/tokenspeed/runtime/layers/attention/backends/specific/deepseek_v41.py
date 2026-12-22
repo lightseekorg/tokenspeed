@@ -2943,8 +2943,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         swa_norm_weight: torch.Tensor,
         swa_norm_eps: float,
     ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None:
-        """:meth:`write_decode_swa` (with the deferred norm) and the q latent's
-        ``rmsnorm_quantize_fp8_group32`` in one launch (see
+        """Write decode SWA rows together with q-latent norm and FP8 quant.
+
+        Runs :meth:`write_decode_swa` (with the deferred norm) and the q
+        latent's ``rmsnorm_quantize_fp8_group32`` in one launch (see
         ``dsv41.rmsnorm_quantize_fp8_group32_swa_scatter``).
 
         Args:
@@ -2972,10 +2974,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             when return_normalized is False.
 
             The whole result is None when no kernel fuses the write here
-            (one is registered for gfx950, for 512-wide rows with 64-wide
-            RoPE) or the rows are not the refreshed decode window. Then nothing was
-            written: the caller normalizes the latent, and forward_v41 writes
-            the rows as before.
+            (registered for gfx950+ and NVIDIA Blackwell sm100+, for 512-wide
+            rows with 64-wide RoPE) or the rows are not the refreshed decode
+            window. Then nothing was written: the caller normalizes the latent,
+            and forward_v41 writes the rows as before.
         """
         from tokenspeed_kernel.ops.attention import dsv41
 

@@ -126,6 +126,8 @@ def _mamba_config_pair(
         tp_size=1,
         replay_ssm=replay_ssm,
         draft_tree=draft_tree,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     config = AttnConfig(
         device=device,
@@ -1206,7 +1208,9 @@ class TestGDNStatePagingGPUTest:
         conv_slab[5].fill_(5)
         ssm_slab[3].fill_(3)
         ssm_slab[5].fill_(5)
-        if not self.gdn_replay_commit_supported(torch.bfloat16):
+        if not self.gdn_replay_commit_supported(
+            torch.bfloat16, num_householder=1, decay_lower_bound=None
+        ):
             pytest.skip("GDN ReplaySSM kernel unavailable")
         pool = _ContractPool({0: ("linear_attention", conv_slab, ssm_slab)})
         backend = self._make_backend(pool, spec_num_tokens=4, replay_ssm=True)

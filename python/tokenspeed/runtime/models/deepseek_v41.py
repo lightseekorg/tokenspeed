@@ -3038,6 +3038,13 @@ class DeepseekV41Attention(nn.Module):
             if canonical_attention
             else self._q_scale_layout(rows.keep_rows, fused_decode)
         )
+        can_overlap_index = (
+            self.is_index_source
+            and hidden_states.is_cuda
+            and hidden_states.numel() > 0
+            and self.stream_fork.aux_stream is not None
+            and self.stream_fork.aux_stream.device == hidden_states.device
+        )
         need_normalized = (
             (rows.keep_rows is not None)
             or (partition is not None and scale_layout != "canonical")
@@ -3069,16 +3076,19 @@ class DeepseekV41Attention(nn.Module):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
             q_norm_result = None
+            # CDNA5 keeps query RoPE inside the stream fork.
+            rotates_decode_query = fused_decode or (
+                not canonical_attention and current_platform().is_cdna4
+            )
             if (
                 mode.is_decode()
-                and not fused_decode
-                and not canonical_attention
+                and rotates_decode_query
+                # With the indexer on the auxiliary stream, keep the SWA
+                # write after the Q projection so the two can overlap.
+                and not (fused_decode and can_overlap_index)
                 and rows.keep_rows is None
                 and query_gather is None
             ):
-                # Where the backend fuses them (gfx950), this step's SWA rows
-                # are written in the q latent's norm launch, and the attention
-                # rotates the query itself.
                 self.rotary_emb._prepare_cache(swa.device)
                 q_norm_result = backend.write_decode_swa_with_q_norm(
                     self.layer_id,
@@ -3095,8 +3105,11 @@ class DeepseekV41Attention(nn.Module):
                     swa_norm_weight=self.kv_norm.weight,
                     swa_norm_eps=self.kv_norm.variance_epsilon,
                 )
-            decode_query_rope = q_norm_result is not None
-            if decode_query_rope:
+            swa_written_with_q_norm = q_norm_result is not None
+            # FlashMLA already rotates Q in fused decode. Only the other
+            # path needs a separate query RoPE table in forward_v41.
+            decode_query_rope = swa_written_with_q_norm and not fused_decode
+            if swa_written_with_q_norm:
                 qr, q_input, q_scale = q_norm_result
             else:
                 qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
@@ -3110,6 +3123,7 @@ class DeepseekV41Attention(nn.Module):
                     plan=self._q_norm_quant_plan,
                 )
         else:
+            swa_written_with_q_norm = False
             decode_query_rope = False
             qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
             q_scale = None
@@ -3136,14 +3150,7 @@ class DeepseekV41Attention(nn.Module):
             and rows.keep_rows is None
             and partition is None
         )
-        overlap = (
-            (mode.is_decode() or prefill_overlap)
-            and self.is_index_source
-            and hidden_states.is_cuda
-            and hidden_states.numel() > 0
-            and self.stream_fork.aux_stream is not None
-            and self.stream_fork.aux_stream.device == hidden_states.device
-        )
+        overlap = (mode.is_decode() or prefill_overlap) and can_overlap_index
         consumer = torch.cuda.current_stream() if overlap else None
         if overlap:
             for tensor in (hidden_states, qr, positions, requests):
@@ -3408,9 +3415,9 @@ class DeepseekV41Attention(nn.Module):
                     self.n_local_groups,
                     self.rotary_emb.inverse_cos_sin_cache,
                 )
-            swa_written = decode_query_rope
+            swa_written = swa_written_with_q_norm
             if (
-                not decode_query_rope
+                not swa_written
                 and not fused_decode
                 and q.is_cuda
                 and mode.is_decode()
@@ -3970,6 +3977,9 @@ class V41HCJoined:
 
 
 _MHC_ATTN_MAX_ROWS = 16
+# SM103 decode crossover where MegaMHC FP8 + DeepGEMM wq_a_wkv beats the
+# overlapped Triton mHC + FlashInfer projection path.
+_MHC_ATTN_MEGA_MIN_ROWS = 385
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
 
@@ -4447,17 +4457,23 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         # Decode graphs on HIP run the coefficient branch in line, so the
         # fused join is faster there; eager decode takes it too, which keeps
-        # the warmups on the captured kernels.
-        prefer_ffn_overlap = decode_hc and can_overlap and graph_branches_overlap()
-        # A MegaMHC join can write the FFN's MegaMoE inputs directly, but only
-        # outside graph capture: a replay at a padded batch needs the staging
-        # kernel to mask its filler rows (mega_moe_live_requests).
+        # the warmups on the captured kernels. Above _MHC_FFN_MAX_ROWS on CUDA,
+        # MegaMHC with direct FP8 staging beats the overlapped local path.
+        prefer_ffn_overlap = (
+            decode_hc
+            and can_overlap
+            and graph_branches_overlap()
+            and x.shape[0] <= _MHC_FFN_MAX_ROWS
+        )
+        # A MegaMHC join writes MegaMoE's FP8 activations and scales directly;
+        # under CUDA-graph capture, forward_mega_moe keeps routing_out=None so
+        # stage_mega_moe_routing_inputs still masks filler rows via
+        # mega_moe_live_requests.
         ffn_staging = (
             self.ffn.mega_moe_staging_buffers(residual.shape[0])
             if ffn_packed_weight is None
             and not prefer_ffn_overlap
             and not is_breakable_capture_active()
-            and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
             else None
         )
         residual, x, ffn_mixes, ffn_quantized = _v41_hc_post_pre(
@@ -4832,6 +4848,19 @@ class DeepseekV41DecoderLayer(nn.Module):
         # The FFN fork stays within its segment and is available in every phase.
         attn_overlap = decode_hc and can_overlap
         attn_method = self.attn.wq_a_wkv.quant_method
+        attn_quantize_fp8 = _quantize_attention_input(
+            attn_method, self.hc_attn_shifted_weight, pending_post
+        )
+        # Above _MHC_ATTN_MEGA_MIN_ROWS on FP8 wq_a_wkv, MegaMHC FP8 feeds
+        # DeepGEMM directly and avoids the overlapped local path and swizzled
+        # quantization; platforms without MegaMHC still fall back to overlap.
+        prefer_attn_overlap = (
+            attn_overlap
+            and graph_branches_overlap()
+            and not (
+                attn_quantize_fp8 and hidden_states.shape[0] >= _MHC_ATTN_MEGA_MIN_ROWS
+            )
+        )
         residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
             hidden_states,
             pre_mix,
@@ -4854,12 +4883,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
-            # The coefficient branch only where graphs overlap it, as
-            # prefer_ffn_overlap in forward.
-            prefer_overlap=attn_overlap and graph_branches_overlap(),
-            quantize_fp8=_quantize_attention_input(
-                attn_method, self.hc_attn_shifted_weight, pending_post
-            ),
+            prefer_overlap=prefer_attn_overlap,
+            quantize_fp8=attn_quantize_fp8,
             fp8_staging=None,
         )
         # The model applies Engram before entry. Taps read the completed stream

@@ -1320,9 +1320,9 @@ without an uncaptured launch first raises. Token counts are passed unpadded:
 DeepGEMM specializes only on the configuration its heuristic picks for a count,
 so warmup compiles one representative count per configuration
 (`mega_gate_warmup_token_counts`) across `[MEGA_GATE_MIN_TOKENS,
-MEGA_GATE_MAX_TOKENS]` (`1024..65536`). Batches outside that span take the
+MEGA_GATE_MAX_TOKENS]` (`48..65536`). Batches outside that span take the
 unfused router (`tokens_min` and `tokens_max` traits), avoiding a decode CG
-regression on small token counts.
+regression on tiny token counts.
 
 ## Masked expert load recording (`record_expert_load`)
 
@@ -1555,3 +1555,38 @@ execution are rejected. The aligner requires fewer than 2^24 tokens, at most
 
 Prepare weights inside the caller's CPU-backed weights region. The provider
 retains no auxiliary device bank and requires no external expert library.
+
+## FlashInfer CuTe DSL and Triton MXFP4 ClampedRelu2 (`flashinfer_cutedsl.py`, `_triton/relu2.py`)
+
+NemoChonk Flash and Nano routed experts are non-gated packed MXFP4 (`w1`, `w2`)
+with tanh-clamped squared ReLU (`relu(L * tanh(x / L)) ** 2`, `L = 16.0`) and
+precomputed FP32 top-k routing (in `"logit"` bias space for Flash and `"score"`
+bias space for Nano).
+
+- On SM100/SM103, `flashinfer_cutedsl_mxfp4_clamped_relu2_routed_moe_apply`
+  (`solution="flashinfer_cutedsl"`, `Priority.SPECIALIZED`) quantizes BF16 latent
+  inputs to MXFP8 (`mxfp8_quantize`, linear E8M0 scales) and runs FlashInfer's
+  `cute_dsl_fused_moe` with `quant_mode="w4a8"`, `ActivationType.ClampedRelu2`,
+  `swap_ab=True`, and `local_expert_offset` for EP. Its weight preprocessor
+  swizzles linear E8M0 scales into expert-major 128x4 MMA tile storage read via
+  `convert_sf_to_mma_layout(..., sf_vec_size=32)`, and stores all persistent
+  tensors (`cutedsl_w*_alpha`, `cutedsl_clamped_relu2_limit`) as parameters so
+  they live in the memory-saver `weights` region. Tactics are bucketed by mean
+  routes per expert (`tile_size` 16/32/64/128). The atomic fused finalize
+  is not run-to-run reproducible; `plan["cutlass_fused_finalize"] = False`
+  always takes the deterministic non-fused finalize, and SM103 takes it above
+  1024 tokens regardless. `_tokenspeed_warmup` compiles every reachable `(tactic,
+  use_fused_finalize)` combination up to `max_num_tokens`.
+- On SM90, AMD, and as a GPU reference (`solution="triton"`,
+  `Priority.PORTABLE`), `triton_mxfp4_clamped_relu2_moe_apply` extends
+  `_triton/relu2.py` with the tanh clamp (rounding the clamped activation to
+  BF16 before `relu` and square, as the checkpoint's MoE does) and a slot-order FP32 route combine.
+
+## Biased sigmoid top-k bias space
+
+`moe_topk(..., score_function="sigmoid", bias_space=...)`,
+`_moe_sigmoid_bias_topk`, and `minimax_biased_grouped_topk` accept an explicit
+`bias_space` (`"score"` for `sigmoid(logits) + bias`, or `"logit"` for
+`logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
+selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
+feature so kernels that implement only `"score"` are excluded automatically.

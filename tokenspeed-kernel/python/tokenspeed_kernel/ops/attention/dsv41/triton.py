@@ -2570,10 +2570,16 @@ def _rmsnorm_fp8_group32_swa_insert(
     GROUP: tl.constexpr,
     VALUES: tl.constexpr,
     SCALE_BYTES: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    """_rmsnorm_fp8_group32_ue8m0 (programs ``(r, 0)``) and _swa_rope_insert
-    without ``out`` (programs ``(t, 1)`` for t < M) in one launch, each program
-    bit for bit its kernel's."""
+    """Run q-latent FP8 norm+quant and SWA scatter in one launch.
+
+    Programs ``(r, 0)`` match ``_rmsnorm_fp8_group32_ue8m0`` and programs
+    ``(t, 1)`` for ``t < M`` match ``_swa_rope_insert`` without ``out``, bit
+    for bit.
+    """
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     if tl.program_id(1) == 0:
         quantization_triton._rmsnorm_fp8_group32_ue8m0_row(
@@ -2623,19 +2629,24 @@ def _rmsnorm_fp8_group32_swa_insert(
             False,
             None,
         )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
-# Registered for gfx950 only: its caller drops the query RoPE launch, which
-# pays off where the selected attention rotates the query itself.
+# Registered for gfx950+ and NVIDIA Blackwell (sm100+): on both architectures,
+# decode attention rotates queries itself, so folding the SWA KV scatter into
+# the q-latent RMSNorm+quantization launch removes one launch per layer.
 @register_kernel(
     "attention",
     "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
     name="triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
     solution="triton",
     capability=CapabilityRequirement(
-        min_arch_version=ArchVersion(9, 5),
-        max_arch_version=ArchVersion(9, 5),
-        vendors=frozenset({"amd"}),
+        vendors=frozenset({"nvidia", "amd"}),
+        vendor_min_arch_versions={
+            "nvidia": ArchVersion(10, 0),
+            "amd": ArchVersion(9, 5),
+        },
     ),
     signatures=frozenset(
         {format_signature(values=dense_tensor_format(torch.bfloat16))}
@@ -2694,6 +2705,7 @@ def triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter(
         m,
     )
     if m:
+        enable_pdl = pdl_enabled()
         kernel_launcher(_rmsnorm_fp8_group32_swa_insert, (buffers.rows, 2))(
             values,
             weight,
@@ -2729,9 +2741,11 @@ def triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter(
             swa_rows.group,
             swa_rows.value_bytes,
             _scale_bytes(cache_format),
+            enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return buffers.normalized, buffers.quantized, buffers.scales
 

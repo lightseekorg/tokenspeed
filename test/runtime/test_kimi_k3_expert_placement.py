@@ -178,6 +178,7 @@ def test_k3_router_selects_physical_slot_ids(tokens: int, ep_rank: int):
         routed_scaling_factor=2.5,
         output_format=TopKOutputFormat.STANDARD,
         topk_weights_dtype=torch.bfloat16,
+        router_bias_space="score",
     )
     generator = torch.Generator(device="cuda").manual_seed(0)
     logits = torch.randn(tokens, _EXPERTS, device="cuda", generator=generator)
