@@ -272,6 +272,9 @@ private:
                 break;
             }
         } else if (aging_ == ShortPrefillAging::kWaitTime && !wait_expirations_.empty()) {
+            // Load() already ranked overdue prompts at primary = 0; wait_expirations_
+            // holds only future expirations, and promoted entries push a primary = 0
+            // copy whose stale primary = 1 entry is later dropped via active_.
             const auto wait_cutoff = context.Now() - std::chrono::seconds{wait_seconds_};
             while (!wait_expirations_.empty() && wait_expirations_.front().submitted_at <= wait_cutoff) {
                 std::pop_heap(wait_expirations_.begin(), wait_expirations_.end(), laterSubmission);
@@ -319,11 +322,11 @@ private:
         }
         for (std::size_t pos = 0; pos < candidates_.size(); ++pos) {
             const Candidate& candidate = candidates_[pos];
-            rank_heap_.push_back(
-                makeHeapEntry(aging_, *candidate.request, candidate.remaining_tokens, chunk, pos, wait_cutoff));
-            if (aging_ == ShortPrefillAging::kWaitTime &&
-                candidate.remaining_tokens != std::numeric_limits<std::int32_t>::max() &&
-                candidate.request->SubmittedAt() > wait_cutoff) {
+            const HeapEntry entry =
+                makeHeapEntry(aging_, *candidate.request, candidate.remaining_tokens, chunk, pos, wait_cutoff);
+            rank_heap_.push_back(entry);
+            if (aging_ == ShortPrefillAging::kWaitTime && entry.primary != 0 &&
+                candidate.remaining_tokens != std::numeric_limits<std::int32_t>::max()) {
                 wait_expirations_.push_back(
                     WaitExpiration{.submitted_at = candidate.request->SubmittedAt(), .pos = pos});
             }
