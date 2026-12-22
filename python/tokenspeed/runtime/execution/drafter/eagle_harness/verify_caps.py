@@ -38,13 +38,10 @@ A drafter's table, the first that applies:
 2. None while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates: the
    acceptance curves are measured uncapped.
 3. The run directory's table of the verify window
-   (``<speculative-data-path>/w_table_h<W>.json``, :func:`run_dir_w_table`),
-   else its window-free one (``w_table.json``, :data:`RUN_DIR_W_TABLE`).
+   (``<speculative-data-path>/w_table_h<W>.json``, :func:`run_dir_w_table`).
 4. The shipped table of the (target, verify window, GPU)
    (:data:`MEASURED_W_TABLES`).
-5. The run directory's table of another window (the nearest wider one,
-   else the widest narrower one).
-6. None: every round verifies uncapped (the drafter warns that the
+5. None: every round verifies uncapped (the drafter warns that the
    run directory has no table).
 
 A table that names another verify window (``"window"``) than the server's
@@ -60,13 +57,11 @@ import dataclasses
 import json
 import logging
 import os
-import re
 
 import torch
 
 __all__ = [
     "MEASURED_W_TABLES",
-    "RUN_DIR_W_TABLE",
     "VerifyCaps",
     "WTable",
     "gpu_arch",
@@ -282,11 +277,6 @@ def w_table_caps(table: WTable, max_bs: int, verify_num: int) -> list[list[int]]
     return caps
 
 
-# The run directory's window-free verify width table (before per-window
-# tables; a table without "window" runs at any verify window).
-RUN_DIR_W_TABLE = "w_table.json"
-
-
 def run_dir_w_table(window: int) -> str:
     """The run directory's verify width table file of verify ``window``
     (offline_w build's default output)."""
@@ -404,18 +394,6 @@ def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
     return dataclasses.replace(table, rows=tuple(rows), window=window)
 
 
-def _other_window_tables(run_dir: str, window: int) -> list[tuple[int, str]]:
-    """The run directory's tables of other verify windows, the nearest wider
-    window first, then the narrower ones widest first."""
-    found = []
-    for name in os.listdir(run_dir):
-        match = re.fullmatch(r"w_table_h([1-9]\d*)\.json", name)
-        if match and int(match.group(1)) != window:
-            found.append((int(match.group(1)), os.path.join(run_dir, name)))
-    found.sort(key=lambda found: (found[0] < window, abs(found[0] - window)))
-    return found
-
-
 def resolve_verify_caps(
     target: tuple[str, int, int] | tuple[()],
     window: int,
@@ -429,9 +407,8 @@ def resolve_verify_caps(
     (:func:`_fit_window`).
 
     Raises:
-        ValueError: A table (the environment's or the run directory's,
-            also one of another window it falls back to) is not one
-            (:func:`parse_w_table`).
+        ValueError: A table (the environment's or the run directory's) is
+            not one (:func:`parse_w_table`).
         OSError: The environment's table file does not read.
     """
     # Imported here: env imports server_args, which imports the config that
@@ -444,19 +421,10 @@ def resolve_verify_caps(
         return VerifyCaps(_fit_window(table, window, "the environment's"), "env")
     if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
         return VerifyCaps(None, "accept_stats")
-    if run_dir:
-        for name in (run_dir_w_table(window), RUN_DIR_W_TABLE):
-            path = os.path.join(run_dir, name)
-            if os.path.isfile(path):
-                table = _fit_window(parse_w_table(path), window, path)
-                return VerifyCaps(table, "run_dir")
+    path = os.path.join(run_dir, run_dir_w_table(window)) if run_dir else ""
+    if path and os.path.isfile(path):
+        return VerifyCaps(_fit_window(parse_w_table(path), window, path), "run_dir")
     measured = MEASURED_W_TABLES.get((*target, window, arch))
     if measured is not None:
         return VerifyCaps(measured, "measured")
-    if run_dir and os.path.isdir(run_dir):
-        for table_window, path in _other_window_tables(run_dir, window):
-            table = parse_w_table(path)
-            if table.window is None:
-                table = dataclasses.replace(table, window=table_window)
-            return VerifyCaps(_fit_window(table, window, path), "run_dir")
     return VerifyCaps(None, "none")

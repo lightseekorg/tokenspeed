@@ -307,8 +307,7 @@ Serving then reads, the first that applies:
 - `TOKENSPEED_EAGLE_HARNESS_W_TABLE`, when set: inline JSON or a JSON file's
   path (empty: no table);
 - no table while `TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS` calibrates;
-- `RUN/w_table_h<W>.json` for the server's verify window `W`, else
-  `RUN/w_table.json` (a table from before per-window files);
+- `RUN/w_table_h<W>.json` for the server's verify window `W`;
 - the table shipped for the (target, verify window, GPU) in
   `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`; Qwen3.8-27B +
   EAGLE-4 on MI355X, at window 16 and 32:
@@ -323,8 +322,6 @@ Serving then reads, the first that applies:
    "192": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 32, "capture_size": 80}
   ```
 
-- `RUN/w_table_h<W'>.json` of another window `W'` (the nearest wider one,
-  else the widest narrower one);
 - none: tree rounds verify uncapped, and the server warns that the run
   directory has no table.
 
