@@ -2622,6 +2622,41 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
     }
 }
 
+TEST(PeerSchedulerTest, EarlyWindowRequiresASingleLiveLandingWithinBudget) {
+    for (const bool expire : {false, true}) {
+        Scheduler holder{PeerConfigFor("holder")};
+        auto prompt = MakeAlignedTokens(6, kP);
+        WarmOnHolder(holder, prompt);
+        prompt.insert(prompt.end(), {901, 902});
+        Scheduler reader{PeerConfigFor("reader")};
+        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt, .max_new_tokens = 1}});
+        reader.PreparePrefetch();
+        const auto pending = reader.TakePeerLookups();
+        ASSERT_EQ(pending.size(), 1u);
+        HolderServicer servicer{holder};
+        const auto answer = servicer.Lookup(pending[0]);
+        Send(reader, cache::PeerLookupAnswered{.lease = answer.lease, .num_tokens = answer.num_tokens});
+        const auto plan = reader.PreparePrefetch();
+        ASSERT_EQ(plan.peer_fetches.size(), 1u);
+        const auto end = plan.peer_fetches.front().end_tokens;
+        const auto suffix = static_cast<std::int32_t>(prompt.size()) - end;
+        EXPECT_EQ(reader.SolePeerPrefill(suffix), 0u);
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = end});
+        const auto id = reader.SolePeerPrefill(suffix);
+        ASSERT_NE(id, 0u);
+        EXPECT_EQ(reader.SolePeerPrefill(suffix - 1), 0u);
+        EXPECT_EQ(reader.SolePeerPrefill(suffix), id);
+        if (expire) {
+            Send(reader, cache::PeerTick{.now_us = 2000, .expire = true});
+        } else {
+            reader.SubmitRequests({RequestSpec{.request_id = "new", .tokens = prompt, .max_new_tokens = 1}});
+        }
+        EXPECT_EQ(reader.SolePeerPrefill(suffix), 0u);
+    }
+}
+
 TEST(PeerSchedulerTest, PreparePrefetchAdvancesLandingsAndLookupsWithoutDeviceWork) {
     Scheduler holder{PeerConfigFor("holder")};
     const std::vector<std::int32_t> prefix = MakeAlignedTokens(6, kP);

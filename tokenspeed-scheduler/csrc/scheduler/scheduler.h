@@ -175,6 +175,12 @@ public:
         bool has_decode_work;
     };
     PrefillGateProbe ProbePrefillGate() const;
+    // The first vote uses the last prefix estimate. Recheck residency just
+    // before using the vote, while planning still owns the scheduler lock.
+    std::uint64_t SoleLocalPrefill(std::int32_t max_suffix_tokens, bool recheck) const;
+    // Nonzero local lease identity only while the sole request has a usable
+    // Host landing. Its expected suffix bounds who may request an early window.
+    std::uint64_t SolePeerPrefill(std::int32_t max_suffix_tokens) const;
 
     // Above this pressure hold new prompts back when delay is enabled.
     // Resident chunks must be able to consume their own reservations.
