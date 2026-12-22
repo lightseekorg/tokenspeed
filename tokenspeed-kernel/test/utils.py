@@ -410,6 +410,22 @@ def vmcnt_zero_before_barrier(
         needs; ``barrier`` when an ``s_barrier`` follows every vector memory
         access, as a release reporting completed reads needs.
     """
+    return _stores_before_barrier(assembly, kernel, target, split_barrier=False)
+
+
+def storecnt_zero_before_barrier(
+    assembly: str, kernel: str, target: str
+) -> list[tuple[str, bool, bool]]:
+    """Like vmcnt_zero_before_barrier for gfx1250's store counter and split barrier."""
+    return _stores_before_barrier(assembly, kernel, target, split_barrier=True)
+
+
+def _stores_before_barrier(assembly, kernel, target, *, split_barrier):
+    drain = re.compile(
+        r"\bs_wait_storecnt(?:_dscnt)?\s+(?:0x)?0\b"
+        if split_barrier
+        else r"\bs_waitcnt\b.*\bvmcnt\(0\)"
+    )
     lines = assembly.splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith(f"{kernel}:"))
     end = next(i for i in range(start, len(lines)) if lines[i].startswith(".Lfunc_end"))
@@ -418,11 +434,10 @@ def vmcnt_zero_before_barrier(
         for index in range(start, end)
         if (match := re.match(r"^(\.LBB\w+):", lines[index]))
     }
-    # State per line: this subgroup may have stores not yet counted out of
-    # vmcnt; it may have stores, or any access, issued since the last barrier;
-    # some subgroup may have passed the last barrier with stores in vmcnt.
+    # Track pending stores, stores or any access since the last barrier,
+    # stores outstanding at that barrier, and a signal still awaiting its wait.
     seen: dict[int, tuple[bool, ...]] = {}
-    work = [(start + 1, (False,) * 4)]
+    work = [(start + 1, (False,) * 5)]
     while work:
         index, state = work.pop()
         while index < end:
@@ -431,17 +446,21 @@ def vmcnt_zero_before_barrier(
             if new == old:
                 break
             seen[index] = new
-            pending, stored, accessed, unsafe = new
+            pending, stored, accessed, unsafe, awaiting = new
             line = lines[index].split(";")[0]
-            if re.search(r"\bs_waitcnt\b.*\bvmcnt\(0\)", line):
+            if drain.search(line):
                 pending = False
             elif _VECTOR_WRITE.search(line) or "s_swappc" in line:
                 pending = stored = accessed = True
             elif _VECTOR_LOAD.search(line):
                 accessed = True
-            elif re.search(r"\bs_barrier\b", line):
+            elif split_barrier and re.search(r"\bs_barrier_signal\s+-1\b", line):
+                unsafe, stored, accessed, awaiting = pending, False, False, True
+            elif split_barrier and re.search(r"\bs_barrier_wait\s+-1\b", line):
+                awaiting = False
+            elif not split_barrier and re.search(r"\bs_barrier\b", line):
                 unsafe, stored, accessed = pending, False, False
-            state = (pending, stored, accessed, unsafe)
+            state = (pending, stored, accessed, unsafe, awaiting)
             if match := re.search(r"\bs_(cbranch_\w+|branch)\s+(\.LBB\w+)", line):
                 work.append((labels[match[2]], state))
                 if match[1] == "branch":
@@ -452,8 +471,8 @@ def vmcnt_zero_before_barrier(
     return [
         (
             lines[index].strip(),
-            not (seen[index][1] or seen[index][3]),
-            not seen[index][2],
+            not (seen[index][1] or seen[index][3] or seen[index][4]),
+            not (seen[index][2] or seen[index][4]),
         )
         for index in sorted(seen)
         if re.search(target, lines[index].split(";")[0])

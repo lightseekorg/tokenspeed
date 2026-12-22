@@ -26,17 +26,22 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 
 import torch
-from tokenspeed_kernel._triton import gl, gluon
+from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris import allocation_bytes
 from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+    _PULL_MAX_PROGRAMS,
     ProducerPull,
     iris_arch_policy,
 )
+from tokenspeed_kernel.ops.communication.iris_support import (
+    K3_ARCHES,
+    k3_kernels_supported,
+)
 from tokenspeed_kernel.ops.tuning import is_warming_up
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
-REDUCE_PROGRAMS = 24
-GATHER_PROGRAMS = 128
+hip_utils = triton.language.extra.hip.utils
+
 # Row-sharded MoE inputs: packed E2M1 latent bytes, CDNA4 scale bytes, and top-k.
 MOE_INPUT_LATENT = 3584
 MOE_INPUT_DATA_BYTES = MOE_INPUT_LATENT // 2
@@ -63,6 +68,85 @@ PUBLISHED_MIN_ROWS = 2 * 8 * _LARGEM_ROW_TILE
 _attn_res_mix_gfx950 = None
 
 
+@dataclass(frozen=True)
+class K3LaunchConfig:
+    """Grids and tiles of the row-sharded reduce and gather kernels."""
+
+    reduce_programs: int
+    reduce_block: int
+    reduce_warps: int
+    gather_programs: int
+    gather_block: int
+    gather_warps: int
+    plain_gather_programs: int
+
+
+_GFX950_LAUNCH = K3LaunchConfig(24, 2048, 4, 128, 2048, 4, 32)
+# Rows of (max rows, launch, longest AttnRes history the attention gather mixes
+# itself). The ordinary mixer is faster in the middle token range. At larger
+# sizes, longer histories also need enough rows to amortize live peer pointers.
+# gfx1250 never fuses the mix: its attn_res_fwd has no row mix for the gather
+# to share.
+_K3_LAUNCHES = {
+    ArchVersion(9, 5): (
+        (1023, _GFX950_LAUNCH, 6),
+        (4095, _GFX950_LAUNCH, 0),
+        (7679, _GFX950_LAUNCH, 6),
+        (16384, _GFX950_LAUNCH, 8),
+    ),
+    ArchVersion(12, 5): (
+        (256, K3LaunchConfig(48, 4096, 4, 32, 4096, 8, 32), 0),
+        (1024, K3LaunchConfig(84, 4096, 4, 64, 2048, 4, 64), 0),
+        (8192, K3LaunchConfig(192, 4096, 4, 128, 2048, 4, 128), 0),
+    ),
+}
+
+
+assert set(_K3_LAUNCHES) == K3_ARCHES, "update iris_support.K3_ARCHES"
+
+
+def k3_max_sharded_rows(arch: ArchVersion) -> int:
+    """Last row count with a validated reduce and gather grid."""
+    return _K3_LAUNCHES[arch][-1][0]
+
+
+def _k3_launch_row(rows: int) -> tuple[int, K3LaunchConfig, int]:
+    arch = current_platform().arch_version
+    for row in _K3_LAUNCHES[arch]:
+        if 0 < rows <= row[0]:
+            return row
+    raise ValueError(f"No K3 sharded launch for {rows} rows on {arch}")
+
+
+def k3_launch_config(rows: int) -> K3LaunchConfig:
+    """Return the launch shape for a call within this target's sharded window."""
+    return _k3_launch_row(rows)[1]
+
+
+def k3_fuses_mix(rows: int, num_valid_blocks: int) -> bool:
+    """Whether the attention gather mixes ``num_valid_blocks`` history itself."""
+    fused_blocks = _k3_launch_row(rows)[2]
+    return 0 < fused_blocks and num_valid_blocks <= fused_blocks
+
+
+def _max_programs(arch: ArchVersion) -> tuple[int, int]:
+    """Return the largest reduce and gather grids ``arch`` launches."""
+    launches = [launch for _, launch, _ in _K3_LAUNCHES[arch]]
+    return max(launch.reduce_programs for launch in launches), max(
+        max(launch.gather_programs, launch.plain_gather_programs) for launch in launches
+    )
+
+
+def k3_row_mix_supported() -> bool:
+    """Whether kernels may call gfx950's AttnRes row mix (``_attn_res_mix_gfx950``).
+
+    The fused AttnRes gathers and the MoE tail's next-layer mix match gfx950's
+    ``attn_res_fwd`` bit for bit; gfx1250's ``attn_res_fwd`` has no row mix to
+    share.
+    """
+    return current_platform().is_cdna4
+
+
 @gluon.jit
 def _row_partition_store_completion(
     flags,
@@ -71,15 +155,32 @@ def _row_partition_store_completion(
     epoch,
     RANK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PUBLISH_WITH_RELEASE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
     """Complete local stores, update ready flags, and wait for peer completion."""
-    WAIT_STORES()
-    gl.barrier()
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    gl.static_assert(NUM_WARPS == gl.num_warps())
+    gl.static_assert(PUBLISH_WITH_RELEASE or hip_utils.num_threads() // NUM_WARPS == 64)
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([1], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     peers = gl.arange(0, 8, layout=layout)
     remote = peers != RANK
-    gl.store(peer_flags + block_id * 8 + RANK, epoch, mask=remote, cache_modifier=".wt")
+    if PUBLISH_WITH_RELEASE:
+        # The compiler drains every wave and joins the workgroup before the
+        # release. The plain write-through flag below needs that explicitly.
+        gl.atomic_xchg(
+            peer_flags + block_id * 8 + RANK,
+            epoch,
+            mask=remote,
+            sem="release",
+            scope="sys",
+        )
+    else:
+        WAIT_STORES()
+        gl.barrier()
+        gl.store(
+            peer_flags + block_id * 8 + RANK, epoch, mask=remote, cache_modifier=".wt"
+        )
     local = flags + block_id * 8 + peers
     seen = gl.load(local, mask=remote, other=epoch, cache_modifier=".cv", volatile=True)
     while gl.sum((remote & ((seen - epoch).to(gl.int32) < 0)).to(gl.int32), 0) != 0:
@@ -99,8 +200,10 @@ def _row_partition_entry_barrier(
     NUM_WARPS: gl.constexpr,
 ):
     """Publish the entry epoch and acquire each peer's producer completion."""
-    # Prior producers complete on the calling stream before this entry barrier.
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    gl.static_assert(NUM_WARPS == gl.num_warps())
+    # The release also orders in-kernel publication by all waves (top-k rows).
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([1], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     peers = gl.arange(0, 8, layout=layout)
     remote = peers != RANK
     gl.atomic_xchg(
@@ -119,8 +222,21 @@ def _row_partition_entry_barrier(
         seen = gl.load(
             local_flags, mask=remote, other=epoch, cache_modifier=".cv", volatile=True
         )
-    # Acquire lowering already joins the workgroup after cache invalidation.
-    gl.atomic_add(local_flags, 0, mask=remote, sem="acquire", scope="sys")
+    if SUBGROUP_SIZE == 32 and NUM_WARPS > 1:
+        # The eight flags above are replicated across waves, so an atomic on
+        # that layout can execute in wave zero only. Give every wave its own
+        # lanes for the acquire before it reads ordinary peer payloads.
+        lane = gl.arange(0, SUBGROUP_SIZE * NUM_WARPS, layout=layout)
+        peer = lane % SUBGROUP_SIZE
+        gl.atomic_add(
+            flags + block_id * 8 + peer,
+            0,
+            mask=(peer < 8) & (peer != RANK),
+            sem="acquire",
+            scope="sys",
+        )
+    else:
+        gl.atomic_add(local_flags, 0, mask=remote, sem="acquire", scope="sys")
 
 
 @gluon.jit
@@ -138,7 +254,8 @@ def _peer_buffers(pointer, heaps, RANK: gl.constexpr):
 @gluon.jit
 def _peer_flags(pointer, heaps, RANK: gl.constexpr, NUM_WARPS: gl.constexpr):
     """Map a symmetric flag buffer to all eight peer heaps."""
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([1], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     peers = gl.arange(0, 8, layout=layout)
     bases = gl.full((8,), 0, gl.uint64, layout)
     for peer in gl.static_range(8):
@@ -167,6 +284,7 @@ def iris_k3moe_pull_scatter(
     BLOCK_ELEMENTS: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """Pull K3 routed/shared partials into each rank's consecutive row shard.
 
@@ -195,7 +313,8 @@ def iris_k3moe_pull_scatter(
     FIRST_ELEMENTS = ROWS // 8 * FIRST_WIDTH
     SECOND_ELEMENTS = ROWS // 8 * SECOND_WIDTH
     PARTITION_ELEMENTS = FIRST_ELEMENTS + SECOND_ELEMENTS
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
     for tile in range(
         block_id, gl.cdiv(PARTITION_ELEMENTS, BLOCK_ELEMENTS), NUM_PROGRAMS
@@ -211,7 +330,11 @@ def iris_k3moe_pull_scatter(
         for step in gl.static_range(8):
             values += (
                 gl.amd.cdna4.buffer_load(
-                    inputs[(RANK + step) % 8], source, mask, 0, cache=".cg"
+                    inputs[(RANK + step) % 8],
+                    source,
+                    mask,
+                    0,
+                    cache=PEER_PAYLOAD_LOAD_CACHE,
                 ),
             )
         sums = ()
@@ -247,6 +370,8 @@ def iris_k3moe_push_gather(
     NUM_PROGRAMS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     PREFIX_IS_SHARDED: gl.constexpr,
+    PEER_PAYLOAD_STORE_CACHE: gl.constexpr,
+    PUBLISH_WITH_RELEASE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
     """Add K3 routed/shared outputs and residual, then push rows to every peer.
@@ -277,7 +402,8 @@ def iris_k3moe_push_gather(
     epoch = (
         gl.atomic_add(flags + block_id * 8 + RANK, 1, sem="relaxed", scope="gpu") + 1
     )
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
     for tile in range(
         block_id, gl.cdiv(PARTITION_ELEMENTS, BLOCK_ELEMENTS), NUM_PROGRAMS
@@ -304,10 +430,17 @@ def iris_k3moe_push_gather(
                 outputs[(RANK + step) % 8],
                 offsets + RANK * PARTITION_ELEMENTS,
                 mask,
-                cache=".wt",
+                cache=PEER_PAYLOAD_STORE_CACHE,
             )
     _row_partition_store_completion(
-        flags, peer_flags, block_id, epoch, RANK, NUM_WARPS, WAIT_STORES=WAIT_STORES
+        flags,
+        peer_flags,
+        block_id,
+        epoch,
+        RANK,
+        NUM_WARPS,
+        PUBLISH_WITH_RELEASE,
+        WAIT_STORES=WAIT_STORES,
     )
 
 
@@ -333,6 +466,7 @@ def _push_owned_words(
     RANK: gl.constexpr,
     BLOCK: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
+    PEER_PAYLOAD_STORE_CACHE: gl.constexpr,
 ):
     """Store this rank's ``words``-long slice of a symmetric buffer to its peers.
 
@@ -349,7 +483,11 @@ def _push_owned_words(
         value = gl.amd.cdna4.buffer_load(peers[RANK], offsets, mask, 0, cache=".cg")
         for step in gl.static_range(1, 8):
             gl.amd.cdna4.buffer_store(
-                value, peers[(RANK + step) % 8], offsets, mask, cache=".wt"
+                value,
+                peers[(RANK + step) % 8],
+                offsets,
+                mask,
+                cache=PEER_PAYLOAD_STORE_CACHE,
             )
 
 
@@ -375,6 +513,8 @@ def iris_k3moe_input_push_gather(
     BLOCK: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PEER_PAYLOAD_STORE_CACHE: gl.constexpr,
+    PUBLISH_WITH_RELEASE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
     """Gather row-sharded MoE inputs: rank q owns the q-th slice of each buffer.
@@ -398,22 +538,62 @@ def iris_k3moe_input_push_gather(
     peers = _peer_flags(flags, heaps, RANK, NUM_WARPS)
     pid = gl.program_id(0)
     epoch = gl.atomic_add(flags + pid * 8 + RANK, 1, sem="relaxed", scope="gpu") + 1
-    layout: gl.constexpr = gl.BlockedLayout([4], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([4], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK, layout=layout)
     _push_owned_words(
-        data_ptr, heaps, DATA_WORDS, pid, lanes, RANK, BLOCK, NUM_PROGRAMS
+        data_ptr,
+        heaps,
+        DATA_WORDS,
+        pid,
+        lanes,
+        RANK,
+        BLOCK,
+        NUM_PROGRAMS,
+        PEER_PAYLOAD_STORE_CACHE,
     )
     _push_owned_words(
-        scale_ptr, heaps, SCALE_WORDS, pid, lanes, RANK, BLOCK, NUM_PROGRAMS
+        scale_ptr,
+        heaps,
+        SCALE_WORDS,
+        pid,
+        lanes,
+        RANK,
+        BLOCK,
+        NUM_PROGRAMS,
+        PEER_PAYLOAD_STORE_CACHE,
     )
     _push_owned_words(
-        ids_ptr, heaps, ROUTE_WORDS, pid, lanes, RANK, BLOCK, NUM_PROGRAMS
+        ids_ptr,
+        heaps,
+        ROUTE_WORDS,
+        pid,
+        lanes,
+        RANK,
+        BLOCK,
+        NUM_PROGRAMS,
+        PEER_PAYLOAD_STORE_CACHE,
     )
     _push_owned_words(
-        weights_ptr, heaps, ROUTE_WORDS, pid, lanes, RANK, BLOCK, NUM_PROGRAMS
+        weights_ptr,
+        heaps,
+        ROUTE_WORDS,
+        pid,
+        lanes,
+        RANK,
+        BLOCK,
+        NUM_PROGRAMS,
+        PEER_PAYLOAD_STORE_CACHE,
     )
     _row_partition_store_completion(
-        flags, peers, pid, epoch, RANK, NUM_WARPS, WAIT_STORES=WAIT_STORES
+        flags,
+        peers,
+        pid,
+        epoch,
+        RANK,
+        NUM_WARPS,
+        PUBLISH_WITH_RELEASE,
+        WAIT_STORES=WAIT_STORES,
     )
 
 
@@ -461,6 +641,7 @@ def iris_k3attn_pull_scatter(
     NUM_WARPS: gl.constexpr,
     HAS_RESIDUAL: gl.constexpr,
     RESIDUAL_IS_SHARDED: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """Pull K3 attn rows into each rank's residual shard.
 
@@ -487,7 +668,8 @@ def iris_k3attn_pull_scatter(
     pid = gl.program_id(0)
     epoch = gl.atomic_add(flags + pid * 8 + RANK, 1, sem="relaxed", scope="gpu") + 1
     _row_partition_entry_barrier(flags, peers, pid, epoch, RANK, NUM_WARPS)
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
     for tile in range(pid, gl.cdiv(PARTITION_ELEMENTS, BLOCK_ELEMENTS), NUM_PROGRAMS):
         _attn_pull_reduce_block(
@@ -499,6 +681,7 @@ def iris_k3attn_pull_scatter(
             RANK,
             HAS_RESIDUAL,
             RESIDUAL_IS_SHARDED,
+            PEER_PAYLOAD_LOAD_CACHE,
         )
 
 
@@ -535,6 +718,7 @@ def iris_k3attn_pull_scatter_published(
     NUM_WARPS: gl.constexpr,
     HAS_RESIDUAL: gl.constexpr,
     RESIDUAL_IS_SHARDED: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """``iris_k3attn_pull_scatter`` on each owned row tile once peers publish it.
 
@@ -557,7 +741,8 @@ def iris_k3attn_pull_scatter_published(
     )
     inputs = _peer_buffers(input_ptr, heaps, RANK)
     pid = gl.program_id(0)
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
     for owned_tile in range(0, gl.cdiv(LOCAL_ROWS, TILE_ROWS)):
         target = TARGET_0
@@ -593,6 +778,7 @@ def iris_k3attn_pull_scatter_published(
                 RANK,
                 HAS_RESIDUAL,
                 RESIDUAL_IS_SHARDED,
+                PEER_PAYLOAD_LOAD_CACHE,
             )
 
 
@@ -606,6 +792,7 @@ def _attn_pull_reduce_block(
     RANK: gl.constexpr,
     HAS_RESIDUAL: gl.constexpr,
     RESIDUAL_IS_SHARDED: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """Reduce one block of owned attention elements into ``prefix_ptr``."""
     mask = offsets < PARTITION_ELEMENTS
@@ -614,7 +801,11 @@ def _attn_pull_reduce_block(
     for step in gl.static_range(8):
         values += (
             gl.amd.cdna4.buffer_load(
-                inputs[(RANK + step) % 8], source, mask, 0, cache=".cg"
+                inputs[(RANK + step) % 8],
+                source,
+                mask,
+                0,
+                cache=PEER_PAYLOAD_LOAD_CACHE,
             ),
         )
     # Preserve Iris's even/odd FP32 tree and the BF16 boundary before add.
@@ -655,6 +846,8 @@ def iris_k3attn_push_gather(
     BLOCK_ELEMENTS: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PEER_PAYLOAD_STORE_CACHE: gl.constexpr,
+    PUBLISH_WITH_RELEASE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
     """Push mixed K3 attn rows to every peer.
@@ -678,7 +871,8 @@ def iris_k3attn_push_gather(
     peers = _peer_flags(flags, heaps, RANK, NUM_WARPS)
     pid = gl.program_id(0)
     epoch = gl.atomic_add(flags + pid * 8 + RANK, 1, sem="relaxed", scope="gpu") + 1
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
     for tile in range(pid, gl.cdiv(PARTITION_ELEMENTS, BLOCK_ELEMENTS), NUM_PROGRAMS):
         offsets = tile * BLOCK_ELEMENTS + lanes
@@ -691,10 +885,17 @@ def iris_k3attn_push_gather(
                 outputs[(RANK + step) % 8],
                 RANK * PARTITION_ELEMENTS + offsets,
                 mask,
-                cache=".wt",
+                cache=PEER_PAYLOAD_STORE_CACHE,
             )
     _row_partition_store_completion(
-        flags, peers, pid, epoch, RANK, NUM_WARPS, WAIT_STORES=WAIT_STORES
+        flags,
+        peers,
+        pid,
+        epoch,
+        RANK,
+        NUM_WARPS,
+        PUBLISH_WITH_RELEASE,
+        WAIT_STORES=WAIT_STORES,
     )
 
 
@@ -724,6 +925,8 @@ def iris_k3attn_mix_push_gather(
     OUTPUT_EPS: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PEER_PAYLOAD_STORE_CACHE: gl.constexpr,
+    PUBLISH_WITH_RELEASE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
     """Mix K3 prefixes with AttnRes history, then push normalized rows.
@@ -747,7 +950,8 @@ def iris_k3attn_mix_push_gather(
     peers = _peer_flags(flags, heaps, RANK, NUM_WARPS)
     pid = gl.program_id(0)
     epoch = gl.atomic_add(flags + pid * 8 + RANK, 1, sem="relaxed", scope="gpu") + 1
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     hidden = gl.arange(0, 8192, layout=layout)
     mask = hidden < 7168
     for row in range(pid, LOCAL_ROWS, NUM_PROGRAMS):
@@ -777,10 +981,17 @@ def iris_k3attn_mix_push_gather(
                 outputs[(RANK + step) % 8],
                 token * 7168 + hidden,
                 mask,
-                cache=".wt",
+                cache=PEER_PAYLOAD_STORE_CACHE,
             )
     _row_partition_store_completion(
-        flags, peers, pid, epoch, RANK, NUM_WARPS, WAIT_STORES=WAIT_STORES
+        flags,
+        peers,
+        pid,
+        epoch,
+        RANK,
+        NUM_WARPS,
+        PUBLISH_WITH_RELEASE,
+        WAIT_STORES=WAIT_STORES,
     )
 
 
@@ -807,7 +1018,8 @@ def k3attn_mix_rows(
     mixed[u] = BF16(RMSNorm(BF16(AttnRes(prefix[u], history[RANK * LOCAL_ROWS + u]))))
     """
     pid = gl.program_id(0)
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     hidden = gl.arange(0, 8192, layout=layout)
     mask = hidden < 7168
     for row in range(pid, LOCAL_ROWS, NUM_PROGRAMS):
@@ -874,6 +1086,8 @@ def iris_k3moe_mix_push_gather(
     PREFIX_IS_SHARDED: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PEER_PAYLOAD_STORE_CACHE: gl.constexpr,
+    PUBLISH_WITH_RELEASE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
     """Finish the MoE residual on owned rows, mix the next attention input, push it.
@@ -900,8 +1114,11 @@ def iris_k3moe_mix_push_gather(
     peers = _peer_flags(flags, heaps, RANK, NUM_WARPS)
     pid = gl.program_id(0)
     epoch = gl.atomic_add(flags + pid * 8 + RANK, 1, sem="relaxed", scope="gpu") + 1
-    layout: gl.constexpr = gl.BlockedLayout([2], [64], [NUM_WARPS], [0])
-    store_layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([2], [SUBGROUP_SIZE], [NUM_WARPS], [0])
+    store_layout: gl.constexpr = gl.BlockedLayout(
+        [8], [SUBGROUP_SIZE], [NUM_WARPS], [0]
+    )
     hidden = gl.arange(0, 8192, layout=layout)
     mask = hidden < 7168
     store_hidden = gl.arange(0, 8192, layout=store_layout)
@@ -946,10 +1163,17 @@ def iris_k3moe_mix_push_gather(
                 outputs[(RANK + step) % 8],
                 token * 7168 + store_hidden,
                 store_mask,
-                cache=".wt",
+                cache=PEER_PAYLOAD_STORE_CACHE,
             )
     _row_partition_store_completion(
-        flags, peers, pid, epoch, RANK, NUM_WARPS, WAIT_STORES=WAIT_STORES
+        flags,
+        peers,
+        pid,
+        epoch,
+        RANK,
+        NUM_WARPS,
+        PUBLISH_WITH_RELEASE,
+        WAIT_STORES=WAIT_STORES,
     )
 
 
@@ -980,8 +1204,11 @@ def k3moe_residual_mix_rows(
     ``mixed_ptr[u]`` receives row ``u`` of the mixed activation for a separate
     push gather; the arithmetic and its layouts are the fused kernel's.
     """
-    layout: gl.constexpr = gl.BlockedLayout([2], [64], [NUM_WARPS], [0])
-    store_layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([2], [SUBGROUP_SIZE], [NUM_WARPS], [0])
+    store_layout: gl.constexpr = gl.BlockedLayout(
+        [8], [SUBGROUP_SIZE], [NUM_WARPS], [0]
+    )
     hidden = gl.arange(0, 8192, layout=layout)
     mask = hidden < 7168
     store_hidden = gl.arange(0, 8192, layout=store_layout)
@@ -1050,6 +1277,8 @@ def iris_k3_push_gather_partition(
     BLOCK_ELEMENTS: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PEER_PAYLOAD_STORE_CACHE: gl.constexpr,
+    PUBLISH_WITH_RELEASE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
     """Push this rank's ``[LOCAL_ROWS, WIDTH]`` rows to every peer's output.
@@ -1074,7 +1303,8 @@ def iris_k3_push_gather_partition(
     pid = gl.program_id(0)
     epoch = gl.atomic_add(flags + pid * 8 + RANK, 1, sem="relaxed", scope="gpu") + 1
     PARTITION_ELEMENTS = LOCAL_ROWS * WIDTH
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
     for tile in range(pid, gl.cdiv(PARTITION_ELEMENTS, BLOCK_ELEMENTS), NUM_PROGRAMS):
         offsets = tile * BLOCK_ELEMENTS + lanes
@@ -1086,10 +1316,17 @@ def iris_k3_push_gather_partition(
                 outputs[(RANK + step) % 8],
                 RANK * PARTITION_ELEMENTS + offsets,
                 mask,
-                cache=".wt",
+                cache=PEER_PAYLOAD_STORE_CACHE,
             )
     _row_partition_store_completion(
-        flags, peers, pid, epoch, RANK, NUM_WARPS, WAIT_STORES=WAIT_STORES
+        flags,
+        peers,
+        pid,
+        epoch,
+        RANK,
+        NUM_WARPS,
+        PUBLISH_WITH_RELEASE,
+        WAIT_STORES=WAIT_STORES,
     )
 
 
@@ -1133,7 +1370,7 @@ def iris_k3_pull_gather_topk_rows(
     BLOCK_ELEMENTS: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    WAIT_STORES: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """Gather every rank's ``[LOCAL_ROWS, TOPK]`` int32 selection rows and lengths.
 
@@ -1165,7 +1402,8 @@ def iris_k3_pull_gather_topk_rows(
     lens_publish_ptr += slot * MAX_LOCAL_ROWS
     PARTITION_ELEMENTS = LOCAL_ROWS * TOPK
     TILES = gl.cdiv(PARTITION_ELEMENTS, BLOCK_ELEMENTS)
-    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout([8], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
     for tile in range(pid, TILES, NUM_PROGRAMS):
         offsets = tile * BLOCK_ELEMENTS + lanes
@@ -1182,8 +1420,6 @@ def iris_k3_pull_gather_topk_rows(
             gl.amd.cdna4.buffer_store(
                 value, lens_publish_ptr, offsets, mask, cache=".wt"
             )
-    WAIT_STORES()
-    gl.barrier()
     _row_partition_entry_barrier(flags, peer_flags, pid, epoch, RANK, NUM_WARPS)
     publishes = _peer_buffers_like(publish_ptr, heaps, RANK)
     for tile in range(pid, TILES, NUM_PROGRAMS):
@@ -1193,7 +1429,11 @@ def iris_k3_pull_gather_topk_rows(
         for step in gl.static_range(8):
             values += (
                 gl.amd.cdna4.buffer_load(
-                    publishes[(RANK + step) % 8], offsets, mask, 0, cache=".cg"
+                    publishes[(RANK + step) % 8],
+                    offsets,
+                    mask,
+                    0,
+                    cache=PEER_PAYLOAD_LOAD_CACHE,
                 ),
             )
         for step in gl.static_range(8):
@@ -1210,7 +1450,11 @@ def iris_k3_pull_gather_topk_rows(
             mask = offsets < LOCAL_ROWS
             for step in gl.static_range(8):
                 value = gl.amd.cdna4.buffer_load(
-                    lens_publishes[(RANK + step) % 8], offsets, mask, 0, cache=".cg"
+                    lens_publishes[(RANK + step) % 8],
+                    offsets,
+                    mask,
+                    0,
+                    cache=PEER_PAYLOAD_LOAD_CACHE,
                 )
                 gl.amd.cdna4.buffer_store(
                     value,
@@ -1295,23 +1539,27 @@ class IrisAllReduceShardedState:
         max_rows: int, world_size: int, dtype: torch.dtype, producer_max_numel: int
     ) -> None:
         if not (
-            current_platform().is_cdna4
+            k3_kernels_supported(current_platform())
             and world_size == 8
             and dtype == torch.bfloat16
-            and 0 < max_rows <= 16384
+            and 0 < max_rows <= k3_max_sharded_rows(current_platform().arch_version)
             and max_rows % 8 == 0
             and max_rows * (7168 + 3584) <= producer_max_numel
         ):
             raise ValueError(
-                "Iris row-sharded fusion requires TP8 BF16 producer capacity on CDNA4"
+                "Iris row-sharded fusion requires TP8 BF16 producer capacity on "
+                "CDNA4 or CDNA5"
             )
 
     @staticmethod
     def heap_bytes(max_rows: int, world_size: int, dtype: torch.dtype) -> int:
-        return (
+        reduce_programs, gather_programs = _max_programs(
+            current_platform().arch_version
+        )
+        size = (
             allocation_bytes((max_rows, 7168), dtype)
             + allocation_bytes((max_rows, MLA_QKV_A_WIDTH), dtype)
-            + 2 * allocation_bytes((GATHER_PROGRAMS, world_size), torch.int32)
+            + 2 * allocation_bytes((gather_programs, world_size), torch.int32)
             + allocation_bytes((max_rows, MOE_INPUT_DATA_BYTES), torch.uint8)
             + allocation_bytes((max_rows * MOE_INPUT_SCALE_BYTES,), torch.uint8)
             + 2 * allocation_bytes((max_rows, MOE_INPUT_TOPK), torch.int32)
@@ -1321,6 +1569,9 @@ class IrisAllReduceShardedState:
             + allocation_bytes((PREFILL_TOPK_GATHER_PROGRAMS, world_size), torch.int32)
             + allocation_bytes((MOE_INPUT_GATHER_PROGRAMS, world_size), torch.int32)
         )
+        if reduce_programs > _PULL_MAX_PROGRAMS:
+            size += allocation_bytes((reduce_programs, world_size), torch.int32)
+        return size
 
     def __init__(self, pull: ProducerPull, *, max_rows: int) -> None:
         self._arch = iris_arch_policy()
@@ -1328,13 +1579,21 @@ class IrisAllReduceShardedState:
         assert inputs.numel() >= max_rows * (7168 + 3584)
         assert pull.scratch is not None
         assert pull.scratch.numel() >= max_rows // 8 * (7168 + 3584)
-        assert pull.ready_flags.shape[0] >= REDUCE_PROGRAMS
         peers = pull.producer.peers
+        reduce_programs, gather_programs = _max_programs(
+            current_platform().arch_version
+        )
         self.pull = pull
         self.rank = peers.rank
         self.heap_bases = peers.addresses
         self.output = peers.ctx.empty((max_rows, 7168), dtype=inputs.dtype)
-        self.gather_flags = peers.ctx.zeros((GATHER_PROGRAMS, 8), dtype=torch.int32)
+        self.gather_flags = peers.ctx.zeros((gather_programs, 8), dtype=torch.int32)
+        # The reduce borrows the pull path's entry flags when its grid fits.
+        self.reduce_flags = (
+            pull.ready_flags
+            if reduce_programs <= _PULL_MAX_PROGRAMS
+            else peers.ctx.zeros((reduce_programs, 8), dtype=torch.int32)
+        )
         self.moe_input_data = peers.ctx.zeros(
             (max_rows, MOE_INPUT_DATA_BYTES), dtype=torch.uint8
         )
@@ -1350,7 +1609,7 @@ class IrisAllReduceShardedState:
         self.qkv_output = peers.ctx.empty(
             (max_rows, MLA_QKV_A_WIDTH), dtype=inputs.dtype
         )
-        self.qkv_gather_flags = peers.ctx.zeros((GATHER_PROGRAMS, 8), dtype=torch.int32)
+        self.qkv_gather_flags = peers.ctx.zeros((gather_programs, 8), dtype=torch.int32)
         # Double-buffered selection rows that peers pull into their own memory.
         self.topk_publish = peers.ctx.empty(
             (2, max_rows // 8, PREFILL_TOPK), dtype=torch.int16
@@ -1779,6 +2038,7 @@ class IrisAllReduceShardedState:
         assert self.can_gather_moe_inputs(rows)
         local_rows = rows // 8
         num_warps = 4
+        subgroup_size = triton.runtime.driver.active.get_current_target().warp_size
         iris_k3moe_input_push_gather[(MOE_INPUT_GATHER_PROGRAMS,)](
             self.moe_input_data,
             self.moe_input_scale,
@@ -1790,9 +2050,11 @@ class IrisAllReduceShardedState:
             DATA_WORDS=local_rows * MOE_INPUT_DATA_BYTES // 4,
             SCALE_WORDS=local_rows * MOE_INPUT_SCALE_BYTES // 4,
             ROUTE_WORDS=local_rows * MOE_INPUT_TOPK,
-            BLOCK=4 * 64 * num_warps,
+            BLOCK=4 * subgroup_size * num_warps,
             NUM_PROGRAMS=MOE_INPUT_GATHER_PROGRAMS,
             NUM_WARPS=num_warps,
+            PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
+            PUBLISH_WITH_RELEASE=self._arch.publish_with_release,
             num_warps=num_warps,
             WAIT_STORES=self._arch.wait_stores,
         )
@@ -1817,7 +2079,7 @@ class IrisAllReduceShardedState:
         shared rows.
         """
         self.join_moe_shared(shared_reduced, shared_partial)
-        if not self._moe_tail_supported(
+        if not self.moe_tail_supported(
             routed_partial,
             shared_partial,
             prefix,
@@ -1846,7 +2108,8 @@ class IrisAllReduceShardedState:
             eps=eps,
             shared_reduced=shared_reduced is not None,
         )
-        iris_k3moe_push_gather[(GATHER_PROGRAMS,)](
+        launch = k3_launch_config(rows)
+        iris_k3moe_push_gather[(launch.gather_programs,)](
             projected,
             shared,
             prefix,
@@ -1855,11 +2118,13 @@ class IrisAllReduceShardedState:
             *self.heap_bases,
             RANK=self.rank,
             LOCAL_ROWS=local_rows,
-            BLOCK_ELEMENTS=2048,
-            NUM_PROGRAMS=GATHER_PROGRAMS,
-            NUM_WARPS=4,
+            BLOCK_ELEMENTS=launch.gather_block,
+            NUM_PROGRAMS=launch.gather_programs,
+            NUM_WARPS=launch.gather_warps,
             PREFIX_IS_SHARDED=prefix_is_sharded,
-            num_warps=4,
+            PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
+            PUBLISH_WITH_RELEASE=self._arch.publish_with_release,
+            num_warps=launch.gather_warps,
             WAIT_STORES=self._arch.wait_stores,
         )
         return output
@@ -1905,7 +2170,7 @@ class IrisAllReduceShardedState:
         ``project_moe_shared``) already reduces the shared rows.
         """
         self.join_moe_shared(shared_reduced, shared_partial)
-        if not self._moe_tail_supported(
+        if not k3_row_mix_supported() or not self.moe_tail_supported(
             routed_partial,
             shared_partial,
             prefix,
@@ -2016,7 +2281,8 @@ class IrisAllReduceShardedState:
                 num_valid_blocks=num_valid_blocks,
             )
             return residual, output, projection
-        iris_k3moe_mix_push_gather[(GATHER_PROGRAMS,)](
+        launch = k3_launch_config(rows)
+        iris_k3moe_mix_push_gather[(launch.gather_programs,)](
             projected,
             shared,
             prefix,
@@ -2036,8 +2302,10 @@ class IrisAllReduceShardedState:
             SCORE_EPS=mix_eps,
             OUTPUT_EPS=out_norm_eps,
             PREFIX_IS_SHARDED=prefix_is_sharded,
-            NUM_PROGRAMS=GATHER_PROGRAMS,
+            NUM_PROGRAMS=launch.gather_programs,
             NUM_WARPS=4,
+            PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
+            PUBLISH_WITH_RELEASE=self._arch.publish_with_release,
             num_warps=4,
             WAIT_STORES=self._arch.wait_stores,
         )
@@ -2116,6 +2384,8 @@ class IrisAllReduceShardedState:
                 BLOCK_ELEMENTS=2048,
                 NUM_PROGRAMS=SIDE_GATHER_PROGRAMS,
                 NUM_WARPS=4,
+                PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
+                PUBLISH_WITH_RELEASE=self._arch.publish_with_release,
                 num_warps=4,
                 WAIT_STORES=self._arch.wait_stores,
             )
@@ -2151,7 +2421,8 @@ class IrisAllReduceShardedState:
         qkv_rows = torch.nn.functional.linear(mixed, next_weight)
         main.wait_stream(side)
         qkv = self.qkv_output[:rows]
-        iris_k3_push_gather_partition[(GATHER_PROGRAMS,)](
+        gather_programs = k3_launch_config(rows).gather_programs
+        iris_k3_push_gather_partition[(gather_programs,)](
             qkv_rows,
             qkv,
             self.qkv_gather_flags,
@@ -2160,8 +2431,10 @@ class IrisAllReduceShardedState:
             LOCAL_ROWS=local_rows,
             WIDTH=MLA_QKV_A_WIDTH,
             BLOCK_ELEMENTS=2048,
-            NUM_PROGRAMS=GATHER_PROGRAMS,
+            NUM_PROGRAMS=gather_programs,
             NUM_WARPS=4,
+            PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
+            PUBLISH_WITH_RELEASE=self._arch.publish_with_release,
             num_warps=4,
             WAIT_STORES=self._arch.wait_stores,
         )
@@ -2233,6 +2506,8 @@ class IrisAllReduceShardedState:
                 BLOCK_ELEMENTS=2048,
                 NUM_PROGRAMS=SIDE_GATHER_PROGRAMS,
                 NUM_WARPS=4,
+                PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
+                PUBLISH_WITH_RELEASE=self._arch.publish_with_release,
                 num_warps=4,
                 WAIT_STORES=self._arch.wait_stores,
             )
@@ -2254,7 +2529,7 @@ class IrisAllReduceShardedState:
         """
         local_rows = selection.shape[0] if selection.ndim == 2 else 0
         if (
-            not current_platform().is_cdna4
+            not k3_kernels_supported(current_platform())
             or local_rows == 0
             or local_rows % 8
             or local_rows > self.topk_publish.shape[1]
@@ -2294,8 +2569,8 @@ class IrisAllReduceShardedState:
             BLOCK_ELEMENTS=2048,
             NUM_PROGRAMS=PREFILL_TOPK_GATHER_PROGRAMS,
             NUM_WARPS=4,
+            PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
             num_warps=4,
-            WAIT_STORES=self._arch.wait_stores,
         )
         return output, lens_output
 
@@ -2358,10 +2633,11 @@ class IrisAllReduceShardedState:
                 NUM_WARPS=4,
                 HAS_RESIDUAL=residual is not None,
                 RESIDUAL_IS_SHARDED=residual_is_sharded,
+                PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
                 num_warps=4,
             )
 
-    def _moe_tail_supported(
+    def moe_tail_supported(
         self,
         routed_partial: torch.Tensor,
         shared_partial: torch.Tensor,
@@ -2373,7 +2649,7 @@ class IrisAllReduceShardedState:
         eps: float | None,
     ) -> bool:
         """Whether the row-sharded MoE tail takes these operands."""
-        if not current_platform().is_cdna4 or routed_partial.ndim != 2:
+        if not k3_kernels_supported(current_platform()) or routed_partial.ndim != 2:
             return False
         rows, latent = routed_partial.shape
         if (
@@ -2448,19 +2724,21 @@ class IrisAllReduceShardedState:
         shared = scratch[routed_elements : routed_elements + shared_elements].view(
             local_rows, 7168
         )
-        iris_k3moe_pull_scatter[(REDUCE_PROGRAMS,)](
+        launch = k3_launch_config(rows)
+        iris_k3moe_pull_scatter[(launch.reduce_programs,)](
             self.pull.producer.data,
             scratch,
-            self.pull.ready_flags,
+            self.reduce_flags,
             *self.heap_bases,
             RANK=self.rank,
             ROWS=rows,
             FIRST_WIDTH=3584,
             SECOND_WIDTH=0 if shared_reduced else 7168,
-            BLOCK_ELEMENTS=2048,
-            NUM_PROGRAMS=REDUCE_PROGRAMS,
-            NUM_WARPS=4,
-            num_warps=4,
+            BLOCK_ELEMENTS=launch.reduce_block,
+            NUM_PROGRAMS=launch.reduce_programs,
+            NUM_WARPS=launch.reduce_warps,
+            PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
+            num_warps=launch.reduce_warps,
         )
         normalized = (
             rmsnorm(routed, norm_weight, eps, residual=None, out=routed)
@@ -2503,7 +2781,7 @@ class IrisAllReduceShardedState:
         (``join_gather``) before reading rows of other ranks.
         """
         if (
-            not current_platform().is_cdna4
+            not k3_kernels_supported(current_platform())
             or partial.ndim != 2
             or partial.shape[0] <= 0
             or partial.shape[0] % 8 != 0
@@ -2546,7 +2824,7 @@ class IrisAllReduceShardedState:
             return None
 
         output_buffer = self.output
-        flags = self.pull.ready_flags
+        flags = self.reduce_flags
         gather_flags = self.gather_flags
         if output_buffer.shape[0] < partial.shape[0]:
             return None
@@ -2584,17 +2862,14 @@ class IrisAllReduceShardedState:
         ):
             return None
 
-        # The ordinary mixer is faster in the middle token range. At larger sizes,
-        # longer histories also need enough rows to amortize live peer pointers.
-        fuse_mix = (partial.shape[0] < 1024 or partial.shape[0] >= 4096) and (
-            num_valid_blocks <= 6
-            or (partial.shape[0] >= 7680 and num_valid_blocks <= 8)
-        )
-        # Resolve the fused device function before either collective publishes.
-        global _attn_res_mix_gfx950
-        from tokenspeed_kernel_amd.ops.gfx950.attention.kda.attn_res import (
-            _attn_res_mix_gfx950,
-        )
+        launch = k3_launch_config(partial.shape[0])
+        fuse_mix = k3_fuses_mix(partial.shape[0], num_valid_blocks)
+        if fuse_mix:
+            # Resolve the fused device function before either collective publishes.
+            global _attn_res_mix_gfx950
+            from tokenspeed_kernel_amd.ops.gfx950.attention.kda.attn_res import (
+                _attn_res_mix_gfx950,
+            )
 
         prefix = torch.empty_like(partial[:rows])
         output = output_buffer[: partial.shape[0]]
@@ -2603,7 +2878,7 @@ class IrisAllReduceShardedState:
                 published, partial, residual, prefix, residual_is_sharded
             )
         else:
-            programs = REDUCE_PROGRAMS
+            programs = launch.reduce_programs
             iris_k3attn_pull_scatter[(programs,)](
                 partial,
                 residual,
@@ -2612,12 +2887,13 @@ class IrisAllReduceShardedState:
                 *self.heap_bases,
                 RANK=self.rank,
                 LOCAL_ROWS=rows,
-                BLOCK_ELEMENTS=2048,
+                BLOCK_ELEMENTS=launch.reduce_block,
                 NUM_PROGRAMS=programs,
-                NUM_WARPS=4,
+                NUM_WARPS=launch.reduce_warps,
                 HAS_RESIDUAL=residual is not None,
                 RESIDUAL_IS_SHARDED=residual_is_sharded,
-                num_warps=4,
+                PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
+                num_warps=launch.reduce_warps,
             )
         if defer_gather:
             return (
@@ -2636,7 +2912,7 @@ class IrisAllReduceShardedState:
                 ),
             )
         if fuse_mix:
-            gather_programs = GATHER_PROGRAMS
+            gather_programs = launch.gather_programs
             num_subgroups = 8 if num_valid_blocks <= 7 else 4
             iris_k3attn_mix_push_gather[(gather_programs,)](
                 prefix,
@@ -2656,6 +2932,8 @@ class IrisAllReduceShardedState:
                 OUTPUT_EPS=out_norm_eps,
                 NUM_PROGRAMS=gather_programs,
                 NUM_WARPS=num_subgroups,
+                PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
+                PUBLISH_WITH_RELEASE=self._arch.publish_with_release,
                 num_warps=num_subgroups,
                 WAIT_STORES=self._arch.wait_stores,
             )
@@ -2674,7 +2952,7 @@ class IrisAllReduceShardedState:
                 num_valid_blocks=num_valid_blocks,
                 block_write_idx=-1,
             )
-            gather_programs = 32
+            gather_programs = launch.plain_gather_programs
             iris_k3attn_push_gather[(gather_programs,)](
                 mixed,
                 output,
@@ -2682,10 +2960,12 @@ class IrisAllReduceShardedState:
                 *self.heap_bases,
                 RANK=self.rank,
                 LOCAL_ROWS=rows,
-                BLOCK_ELEMENTS=2048,
+                BLOCK_ELEMENTS=launch.gather_block,
                 NUM_PROGRAMS=gather_programs,
-                NUM_WARPS=4,
-                num_warps=4,
+                NUM_WARPS=launch.gather_warps,
+                PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
+                PUBLISH_WITH_RELEASE=self._arch.publish_with_release,
+                num_warps=launch.gather_warps,
                 WAIT_STORES=self._arch.wait_stores,
             )
         return prefix, output

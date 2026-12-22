@@ -25,10 +25,53 @@ and so cannot be imported on every platform. The Iris policy table
 asserts at import that it covers exactly ``IRIS_ARCHES``.
 """
 
+import os
+from dataclasses import dataclass
+
 from tokenspeed_kernel.platform import ArchVersion, PlatformInfo
 
 # Architectures with an IrisArchPolicy (_iris/all_reduce.py).
 IRIS_ARCHES = frozenset({ArchVersion(9, 5), ArchVersion(12, 5)})
+# Independent of generic collectives: a new target needs its own K3 launch table.
+K3_ARCHES = frozenset({ArchVersion(9, 5), ArchVersion(12, 5)})
+
+_ROW_SHARD = "TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS"
+
+
+@dataclass(frozen=True)
+class IrisSettings:
+    """Choices that affect symmetric allocation order and collective entry."""
+
+    row_shard_min_tokens: int
+
+
+_settings: IrisSettings | None = None
+
+
+def local_iris_settings(platform: PlatformInfo) -> dict[str, str]:
+    """Defer parsing until all ranks have reported, even for invalid input."""
+    return {_ROW_SHARD: os.getenv(_ROW_SHARD) or ("129" if platform.is_cdna5 else "40")}
+
+
+def _parse_settings(values: dict[str, str]) -> IrisSettings:
+    return IrisSettings(row_shard_min_tokens=int(values[_ROW_SHARD]))
+
+
+def bind_iris_settings(reports: list[dict[str, str]]) -> None:
+    """Freeze the world discovery result before sizing any Iris buffers."""
+    global _settings
+    first = _parse_settings(reports[0])
+    for rank, values in enumerate(reports[1:], 1):
+        if _parse_settings(values) != first:
+            raise RuntimeError(
+                f"Iris settings disagree: rank 0 {reports[0]}, rank {rank} {values}"
+            )
+    _settings = first
+
+
+def iris_settings(platform: PlatformInfo) -> IrisSettings:
+    # Standalone kernel calls can run without distributed discovery.
+    return _settings or _parse_settings(local_iris_settings(platform))
 
 
 def iris_kernels_supported(platform: PlatformInfo) -> bool:
@@ -37,3 +80,8 @@ def iris_kernels_supported(platform: PlatformInfo) -> bool:
     gfx950 (CDNA4) and gfx1250 (CDNA5), the ``IRIS_ARCHES``.
     """
     return platform.is_amd and platform.arch_version in IRIS_ARCHES
+
+
+def k3_kernels_supported(platform: PlatformInfo) -> bool:
+    """Whether K3 row-sharded and AttnRes kernels build for this target."""
+    return platform.is_amd and platform.arch_version in K3_ARCHES

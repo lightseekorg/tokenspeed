@@ -25,8 +25,12 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.communication.iris_support import (
+    k3_kernels_supported,
+)
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.warmup import kernel_launcher
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
@@ -157,7 +161,9 @@ def _k3_attnres_bank_rows(
 
     return (
         min(ATTNRES_BANK_MAX_ROWS, producer_direct_max_numel // (3584 + 7168))
-        if enable_lamport and world_size == ATTNRES_WORLD_SIZE
+        if enable_lamport
+        and world_size == ATTNRES_WORLD_SIZE
+        and current_platform().is_cdna4
         else 0
     )
 
@@ -293,7 +299,7 @@ class K3MoeRouting:
 
 def allreduce_residual_attnres_max_tokens(world_size: int) -> int:
     """Return K3's measured fused AttnRes window for this group size."""
-    return 16 if current_platform().is_cdna4 and world_size == 8 else 0
+    return 16 if k3_kernels_supported(current_platform()) and world_size == 8 else 0
 
 
 class K3IrisState:
@@ -339,7 +345,7 @@ class K3IrisState:
             if pull_exchange_max_bytes
             else None
         )
-        # The greedy argmax and DSpark walk's packed-key MAX.
+        # The target head's packed-key MAX.
         self.word_max = (
             LamportWordMax(all_reduce.peers, word_max_rows) if word_max_rows else None
         )
@@ -411,35 +417,32 @@ class K3IrisState:
                 (3, 2, 8, two_shot // 8), dtype=torch.bfloat16
             )
             self.two_shot_region.view(torch.int32).fill_(-2147483648)
-            self.two_shot_epochs = torch.zeros(
-                two_shot // _K3_TWO_SHOT_ALIGN, dtype=torch.int32, device=peers.device
-            )
+            with persistent_workspace_region():
+                self.two_shot_epochs = torch.zeros(
+                    two_shot // _K3_TWO_SHOT_ALIGN,
+                    dtype=torch.int32,
+                    device=peers.device,
+                )
             offset = self.two_shot_region.data_ptr() - peers.addresses[peers.rank]
             self.two_shot_peer_addresses = tuple(
                 base + offset for base in peers.addresses[:8]
             )
-        # FP8 scale rendezvous: -1 row maxima, zero counter; every launch restores this.
-        self._latent_fp8_sync = (
-            torch.cat(
-                (
-                    torch.full(
-                        (_K3_LATENT_SYNC_ROWS,),
-                        -1,
-                        dtype=torch.int32,
-                        device=all_reduce.device,
-                    ),
-                    torch.zeros(1, dtype=torch.int32, device=all_reduce.device),
+        self._latent_fp8_sync = None
+        self._latent_down_sync = None
+        if self.lamport is not None and current_platform().is_cdna4:
+            with persistent_workspace_region():
+                # FP8 scale rendezvous: -1 row maxima followed by a zero counter.
+                self._latent_fp8_sync = torch.full(
+                    (_K3_LATENT_SYNC_ROWS + 1,),
+                    -1,
+                    dtype=torch.int32,
+                    device=all_reduce.device,
                 )
-            )
-            if self.lamport is not None
-            else None
-        )
-        # Routed gather's SiTU arrival and down-projection departure counters.
-        self._latent_down_sync = (
-            torch.zeros(16, dtype=torch.int32, device=all_reduce.device)
-            if self.lamport is not None
-            else None
-        )
+                self._latent_fp8_sync[-1].zero_()
+                # Routed gather's SiTU arrival and down-projection departure counters.
+                self._latent_down_sync = torch.zeros(
+                    16, dtype=torch.int32, device=all_reduce.device
+                )
 
     def _lamport_moe_shapes(self, shapes: tuple[tuple[int, ...], ...]) -> bool:
         return (
@@ -688,6 +691,9 @@ class K3IrisState:
         attention_bank: K3AttentionBank | None = None,
     ) -> bool:
         """Whether ``moe_gather_tail`` serves these reduced decode rows."""
+        # The GEMV and MFMA senders use gfx950 device functions.
+        if not current_platform().is_cdna4:
+            return False
         from tokenspeed_kernel.ops.communication._iris.kimi_k3.moetail_gather import (
             K3_GATHER_ROW_STRIDE,
         )
@@ -1378,6 +1384,42 @@ class K3IrisState:
             return None
         return self.sharded.gather_prefill_topk(selection, lens)
 
+    def acquire_sharded_moe_outputs(
+        self,
+        shapes: tuple[tuple[int, int], tuple[int, int]],
+        prefix: torch.Tensor,
+        projection_weight: torch.Tensor,
+        *,
+        norm_weight: torch.Tensor | None,
+        eps: float | None,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Lend producer views exclusively to the replicated-prefix row tail.
+
+        The row scatter uses its own entry flags, not the generic Lamport
+        mailbox. A caller that cannot finish the tail must reduce ordinary
+        storage, never submit these views to the generic peer pull.
+        """
+        if self.sharded is None:
+            return None
+        rows = shapes[0][0]
+        if (
+            shapes != ((rows, _K3_LATENT), (rows, _K3_HIDDEN))
+            or not 0 < rows <= self.sharded.output.shape[0]
+            or rows % 8
+        ):
+            return None
+        outputs = self.all_reduce.acquire_outputs(shapes)
+        if not self.sharded.moe_tail_supported(
+            *outputs,
+            prefix,
+            projection_weight,
+            prefix_is_sharded=False,
+            norm_weight=norm_weight,
+            eps=eps,
+        ):
+            return None
+        return outputs
+
     def moe_tail(
         self,
         routed_partial: torch.Tensor,
@@ -1639,19 +1681,25 @@ class K3IrisState:
         numel = partial.numel()
         if (
             partial.ndim != 2
+            or rows == 0
             or partial.shape[1] != _K3_HIDDEN
             or partial.dtype != self.all_reduce.dtype
+            or partial.device != self.all_reduce.device
         ):
             return None
-        if (
+        two_shot = (
             rows >= _K3_TWO_SHOT_MIN_ROWS
             and self.two_shot_region is not None
             and numel <= self.two_shot_max_numel
-        ):
-            return self._run_two_shot(numel, partial).view(rows, _K3_HIDDEN)
+        )
         lamport = self.lamport
-        if lamport is None or numel > lamport.max_numel:
+        if not two_shot and (lamport is None or not lamport.can_run(numel)):
             return None
+        # Keep a rank-local offset out of the protocol decision.
+        if partial.data_ptr() % 16:
+            partial = partial.clone()
+        if two_shot:
+            return self._run_two_shot(numel, partial).view(rows, _K3_HIDDEN)
         output = torch.empty_like(partial)
         iris_lamport_allreduce[(numel // lamport.BLOCK_ELEMENTS,)](
             partial,

@@ -20,19 +20,29 @@
 
 """One process-wide Iris heap; operations retain their own group and buffers."""
 
+import json
 import logging
 import math
+import os
 import socket
+from itertools import count
 
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import redirect_triton_to_tokenspeed_triton
 from tokenspeed_kernel.ops.communication.fabric import host_identity
+from tokenspeed_kernel.ops.communication.iris_support import (
+    bind_iris_settings,
+    local_iris_settings,
+)
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 with redirect_triton_to_tokenspeed_triton():
     import iris
+    from iris.host.distributed.helpers import rank_gpu_ordinals
     from iris.host.distributed.topology import TopologyDiscovery
+    from iris.host.platform.utils import is_simulation_env
 
 logger = logging.getLogger(__name__)
 
@@ -46,14 +56,15 @@ _heap_size: int | None = None
 _allocator_type: str | None = None
 _spans_hosts: bool | None = None
 _unmapped_reason: str | None = None
+_exchanges = count()
 
 
 def configure_iris(*, heap_size: int | None, allocator_type: str | None) -> None:
     """Set heap options before preparation; None picks the allocator.
 
     None means vmem_chunked when the world spans hosts and Iris's torch default
-    otherwise. A name is passed unchanged to Iris, whose IRIS_ALLOCATOR override
-    takes precedence. Neither option may change a live heap.
+    otherwise. IRIS_ALLOCATOR takes precedence. Ranks agree on the effective
+    allocator at heap creation. Neither option may change a live heap.
     """
     global _heap_size, _allocator_type
     if _context is not None and (heap_size, allocator_type) != (
@@ -74,19 +85,72 @@ def allocation_bytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
     return (math.prod(shape) * dtype.itemsize + 1023) // 1024 * 1024
 
 
-def _gather_hosts() -> list[tuple[str, str]]:
-    """Every world rank's (host identity, hostname), through the c10d store.
-
-    Iris exchanges hostnames the same way, without an NCCL collective. The key
-    is fixed, so only ``discover_world`` calls this, once per process.
-    """
+def _gather_reports(name: str, report: tuple) -> list:
+    """Exchange startup choices in rank order without an NCCL collective."""
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return [report]
     store = dist.distributed_c10d._get_default_store()
-    prefix = "tokenspeed_iris_hosts/"
-    store.set(f"{prefix}{dist.get_rank()}", f"{host_identity()} {socket.gethostname()}")
+    # A retry after rejected settings must not read the previous attempt.
+    prefix = f"tokenspeed_iris_{name}/{next(_exchanges)}/"
+    store.set(f"{prefix}{dist.get_rank()}", json.dumps(report))
     return [
-        tuple(store.get(f"{prefix}{rank}").decode().split(" ", 1))
+        json.loads(store.get(f"{prefix}{rank}"))
         for rank in range(dist.get_world_size())
     ]
+
+
+def _gather_hosts() -> list[tuple[str, str]]:
+    """Bind settings only after every rank has published, even on error."""
+    report = (
+        host_identity(),
+        socket.gethostname(),
+        local_iris_settings(current_platform()),
+    )
+    reports = _gather_reports("hosts", report)
+    bind_iris_settings([settings for _, _, settings in reports])
+    return [(str(identity), hostname) for identity, hostname, _ in reports]
+
+
+def _agree_allocator(device: int) -> str:
+    """Configuration can change after discovery, up to the first preparation."""
+    default = "vmem_chunked" if _spans_hosts else "torch"
+    configured = default if _allocator_type is None else _allocator_type
+    local = os.getenv("IRIS_ALLOCATOR", configured)
+    report = (local if isinstance(local, str) else None, is_simulation_env())
+    reports = _gather_reports("allocator", report)
+    # Match Iris's case folding and simulation override. Parse only after
+    # publication so an invalid name cannot strand peers in heap creation.
+    supported = ("torch", "vmem", "vmem_chunked")
+    allocators = []
+    for rank, (name, simulation) in enumerate(reports):
+        if name is None or name.lower() not in supported:
+            raise ValueError(
+                f"Invalid IRIS_ALLOCATOR={name!r} on rank {rank}; "
+                f"expected one of {supported}"
+            )
+        # Simulation skips Iris's hostname exchange even when both use torch.
+        if simulation != reports[0][1]:
+            raise RuntimeError(f"IRIS_SIMULATION disagrees on ranks 0 and {rank}")
+        allocators.append("torch" if simulation else name.lower())
+    allocator = allocators[0]
+    if any(value != allocator for value in allocators):
+        raise RuntimeError(f"IRIS_ALLOCATOR disagrees across ranks: {allocators}")
+    if _spans_hosts and allocator != "vmem_chunked":
+        raise RuntimeError(
+            f"IRIS_ALLOCATOR={allocator!r} only maps peers on the same host; "
+            "use IRIS_ALLOCATOR=vmem_chunked across hosts"
+        )
+    if allocator == "vmem" and len(reports) > 1:
+        # Iris checks visibility locally. A rank missing one GPU would fail
+        # while the others entered the allocator's mapping exchange.
+        peers = rank_gpu_ordinals(device, len(reports))
+        visible = len(reports) <= torch.cuda.device_count() and None not in peers
+        for rank, (ok,) in enumerate(_gather_reports("vmem_visibility", (visible,))):
+            if not ok:
+                raise RuntimeError(
+                    f"IRIS_ALLOCATOR=vmem requires every GPU visible on rank {rank}"
+                )
+    return allocator
 
 
 def _unmapped(hosts: list[tuple[str, str]]) -> str | None:
@@ -179,14 +243,21 @@ def get_or_create_context(*, heap_size: int):
         )
         if _reserved:
             logger.info(f"Iris heap: {size} bytes, of which reserved {dict(_reserved)}")
-        allocator_type = _allocator_type
-        if allocator_type is None and _spans_hosts:
-            # Only vmem_chunked maps peers on other hosts.
-            allocator_type = "vmem_chunked"
-        options = {} if allocator_type is None else {"allocator_type": allocator_type}
-        _context = iris.iris(
-            heap_size=size, device=torch.cuda.current_device(), **options
-        )
+        device = torch.cuda.current_device()
+        allocator = _agree_allocator(device)
+        # Iris rereads the environment in SymmetricHeap, overriding its argument.
+        # Keep that read bound to the agreed value just for construction.
+        previous = os.environ.get("IRIS_ALLOCATOR")
+        os.environ["IRIS_ALLOCATOR"] = allocator
+        try:
+            _context = iris.iris(
+                heap_size=size, device=device, allocator_type=allocator
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("IRIS_ALLOCATOR", None)
+            else:
+                os.environ["IRIS_ALLOCATOR"] = previous
     return _context
 
 
@@ -222,7 +293,10 @@ class IrisGroup:
         self.world_size = group.size()
         ranks = dist.get_process_group_ranks(group)
         assert ranks[rank] == dist.get_rank()
-        self.bases = ctx.get_heap_bases()[ranks].contiguous()
+        # Iris owns the heap; only the group's indexed copy is rank-local.
+        bases = ctx.get_heap_bases()
+        with persistent_workspace_region():
+            self.bases = bases[ranks].contiguous()
         addresses = [int(address) for address in self.bases.tolist()]
         self.addresses = tuple(addresses + [addresses[-1]] * (8 - len(addresses)))
 

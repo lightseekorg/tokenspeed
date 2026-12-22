@@ -7,6 +7,10 @@ prepared operation retains its buffers; execution never searches for a suitable
 state. Allocate in the same order on participating ranks before graph capture;
 prepared capacities and addresses stay fixed.
 
+World discovery validates the effective allocator and K3 row-shard threshold
+across ranks before creating the heap. Peer bases and rank-local epochs use
+the persistent workspace region; Iris owns the symmetric allocations.
+
 The first preparation sizes the shared heap. Later states allocate from that
 same heap; the `torch` allocator enforces its capacity, while `vmem_chunked`
 rounds allocations up to powers of two and grows the heap on demand.
@@ -73,7 +77,8 @@ sized from the prepared capacities up to 2688 KiB, the measured crossover with
 RCCL. Staged and producer-direct payloads of whole 512-element tiles within it
 reduce through Lamport, and larger producer-direct payloads keep the pull. The
 choice depends only on the payload size, so every rank picks the same protocol.
-The wave32 Lamport poll uses one wave per workgroup. The pull
+On Wave32, a multi-wave readiness poll reduces across the workgroup, so
+every wave participates in every retry. The generic all-reduce pull
 reads peer memory, which is slow across trays, so for a group spanning trays
 `AutoBackend` hands out producer-direct outputs only while the mailbox serves
 the payload. Other payloads stay ordinary tensors and take the ordinary
@@ -94,7 +99,21 @@ two-shot followed by the Triton boundary, and uses its own region and
 per-sender / per-row stage words, so the plain two-shot's counters stay
 untouched.
 
-Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
+K3 on gfx1250 supports the 16-row AttnRes push and the fused Lamport finish
+through 32 rows. Its TP8 row scatter and gather use a replicated prefix,
+whole groups of eight rows and 3584/7168-wide BF16 producers. The last
+supported row count is 8192 (16384 on gfx950). The row scatter has its own
+flags and can consume producer outputs beyond the generic mailbox window.
+On gfx1250 the compiler drains stores from every wave before the workgroup
+barrier and system-release publication. The write-through flag on gfx950
+still requires an explicit drain and barrier. Join the gather before reusing
+its output or scratch.
+
+For KVP pulls every reading wave acquires readiness before loading peer
+payloads. The last program reports completion and waits for peers before
+the next producer can reuse the borrowed input.
+
+On gfx950, Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
 partials reduce into the bank's own Lamport mailbox, and per-row finishers
 wait for their row's reduced blocks, score the block snapshots, fold the mix

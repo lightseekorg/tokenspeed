@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.communication.iris_support import (
     iris_kernels_supported,
 )
 from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 hip_utils = triton.language.extra.hip.utils
 
@@ -67,6 +68,11 @@ class IrisArchPolicy:
         peer_signal_store: Store into a peer's memory that the peer polls,
             such as a barrier epoch or a Lamport mailbox; empty selects the
             default.
+        peer_payload_store: Store of data into a peer's memory that a later
+            signal publishes; empty selects the default. Without write-through,
+            the signal must be a system-scope release.
+        publish_with_release: Publish drained row payloads with a system-scope
+            release atomic instead of a write-through flag store.
         wait_vmem: Subgroup completion of vector loads and stores; does not
             cover async or tensor copies to LDS.
         wait_stores: Subgroup completion of vector stores.
@@ -85,6 +91,8 @@ class IrisArchPolicy:
 
     peer_payload_load: str
     peer_signal_store: str
+    peer_payload_store: str
+    publish_with_release: bool
     wait_vmem: Callable
     wait_stores: Callable
     twoshot_fused_llvm_cl_opts: str
@@ -94,6 +102,8 @@ _IRIS_ARCH_POLICIES = {
     ArchVersion(9, 5): IrisArchPolicy(
         peer_payload_load=".cg",
         peer_signal_store=".wt",
+        peer_payload_store=".wt",
+        publish_with_release=False,
         wait_vmem=wait_vmem,
         wait_stores=wait_vmem,
         # With SLP vectorization, the eight-rank mHC variants reload spilled
@@ -106,6 +116,8 @@ _IRIS_ARCH_POLICIES = {
     ArchVersion(12, 5): IrisArchPolicy(
         peer_payload_load="",
         peer_signal_store="",
+        peer_payload_store="",
+        publish_with_release=True,
         wait_vmem=wait_loads_stores,
         wait_stores=wait_stores,
         twoshot_fused_llvm_cl_opts="",
@@ -468,13 +480,13 @@ class ProducerLamport:
 
     @staticmethod
     def supported(world_size: int, dtype: torch.dtype) -> bool:
-        """Whether K3's CDNA4 TP8 MoE window can use Lamport.
+        """Whether K3's TP8 MoE window can use Lamport.
 
-        This is K3's own six-row window; generic all-reduces size their
+        This is K3's own seven-row window; generic all-reduces size their
         mailbox with ``all_reduce_numel`` instead.
         """
         return (
-            current_platform().is_cdna4
+            (current_platform().is_cdna4 or current_platform().is_cdna5)
             and world_size == ProducerLamport.WORLD_SIZE
             and dtype == torch.bfloat16
         )
@@ -523,11 +535,12 @@ class ProducerLamport:
         self.mailbox = peers.ctx.zeros(
             (self.NUM_STAGES, peers.world_size, self.max_numel), dtype=torch.bfloat16
         )
-        self.epochs = torch.zeros(
-            (self.max_numel // self.BLOCK_ELEMENTS,),
-            dtype=torch.int32,
-            device=peers.device,
-        )
+        with persistent_workspace_region():
+            self.epochs = torch.zeros(
+                (self.max_numel // self.BLOCK_ELEMENTS,),
+                dtype=torch.int32,
+                device=peers.device,
+            )
         # Reserve negative zero as the mailbox sentinel.
         self.mailbox.view(torch.int32).fill_(-2147483648)
         offset = self.mailbox.data_ptr() - peers.addresses[peers.rank]
@@ -647,11 +660,11 @@ def _iris_subgroup_any(flags):
     the whole lane mask only on wave64 (CDNA4) targets.
 
     Wave32 targets reduce the flags instead, since their lanes can hold
-    several. Only a single subgroup may participate on wave32, since the
-    reduction spans the workgroup. Without a clobber, LLVM hoisted
-    the peer reads out of the retry loop on wave32 (the gfx1250 Lamport codegen
-    test checks they stay in it), so a per-element v_mov copy, which does no
-    work, carries the memory clobber there.
+    several. The reduction spans the workgroup, so on wave32 the result is
+    uniform per workgroup and every subgroup must reach each call. Without a
+    clobber, LLVM hoists the peer reads out of the retry loop on wave32 (the
+    gfx1250 Lamport codegen test checks they stay in it), so a per-element
+    v_mov copy, which does no work, carries the memory clobber there.
 
     Args:
         flags: On wave64, exactly one int32 per lane (the instruction takes one
@@ -666,7 +679,6 @@ def _iris_subgroup_any(flags):
             is_pure=False,
         )
     else:
-        gl.static_assert(hip_utils.num_warps() == 1, "wave32 polling requires one wave")
         flags = gl.inline_asm_elementwise(
             "v_mov_b32 $0, $1",
             "=v,v,~{memory}",
@@ -2891,7 +2903,11 @@ def iris_lamport_twoshot_bf16_allreduce(
     TILE: gl.constexpr = 64 * VECTOR
     gl.static_assert(MAX_SHARD_ELEMENTS % TILE == 0)
     gl.static_assert(NUM_STAGES >= 3)
-    layout: gl.constexpr = gl.BlockedLayout([1, VECTOR], [64, 1], [1, 1], [0, 1])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
+    # Each lane owns 64 / SUBGROUP_SIZE consecutive packs of the 64-pack tile.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [64 // SUBGROUP_SIZE, VECTOR], [SUBGROUP_SIZE, 1], [1, 1], [1, 0]
+    )
     pack = gl.program_id(0) * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, VECTOR, layout=gl.SliceLayout(0, layout))
     offsets = pack[:, None] * VECTOR + element[None, :]
