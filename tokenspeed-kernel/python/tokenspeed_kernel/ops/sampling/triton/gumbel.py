@@ -394,6 +394,14 @@ def _gumbel_sample(
         block_size=_GUMBEL_BLOCK_SIZE,
         num_tokens_per_req=num_tokens_per_req,
     )
+    # Both stages index the scores with the IDs' row stride.
+    if local_scores.stride(0) != local_ids.stride(0) or (
+        num_blocks > 1 and (local_ids.stride(1) != 1 or local_scores.stride(1) != 1)
+    ):
+        raise ValueError(
+            f"{fn_name} needs ID and score scratch with one row stride and unit "
+            f"column stride, got {local_ids.stride()} and {local_scores.stride()}"
+        )
     if rows == 0:
         return out[:0]
     threshold, limit = (None, None) if nucleus is None else nucleus

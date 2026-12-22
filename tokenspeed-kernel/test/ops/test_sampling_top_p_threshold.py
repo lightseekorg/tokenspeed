@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling.triton import (
     gumbel_sample_from_pools_in_nucleus,
     gumbel_scratch_shape,
@@ -32,6 +33,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     top_p_thresholds_from_pools,
     topp_threshold,
 )
+from tokenspeed_kernel.ops.sampling.triton.topp_threshold import _fixed_mass
 
 VOCAB = 151936
 
@@ -107,7 +109,9 @@ def _rows(kind: str, rows: int, device: str) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("kind", ["peaked", "flat", "bf16_ties", "tied_tail"])
-@pytest.mark.parametrize("temperature", [1.0, 0.7])
+# The mask below divides in torch and compares with the kernel's threshold:
+# a power-of-two temperature divides exactly on both sides on every device.
+@pytest.mark.parametrize("temperature", [1.0, 0.5])
 def test_thresholds_keep_the_reference_nucleus(kind, temperature, device) -> None:
     rows = 8
     logits = _rows(kind, rows, device)
@@ -330,7 +334,8 @@ def test_thresholds_reject_vectors_the_kernels_cannot_index(device) -> None:
         for dtype in (torch.int32, torch.float32)
     )
     column = torch.zeros((rows, 2), dtype=torch.float32, device=device)[:, 0]
-    with pytest.raises(ValueError, match="threshold"):
+
+    def sample(ids, scores, nucleus):
         gumbel_sample_from_pools_in_nucleus(
             logits,
             thresholds.pool,
@@ -340,9 +345,84 @@ def test_thresholds_reject_vectors_the_kernels_cannot_index(device) -> None:
             ids,
             scores,
             torch.empty(rows, dtype=torch.int32, device=device),
-            (column, thresholds.limit),
+            nucleus,
             num_tokens_per_req=1,
         )
+
+    with pytest.raises(ValueError, match="threshold"):
+        sample(ids, scores, (column, thresholds.limit))
+    # Both stages index the scores with the IDs' row stride.
+    wide_ids = torch.empty((rows, 2 * ids.shape[1]), dtype=torch.int32, device=device)[
+        :, : ids.shape[1]
+    ]
+    with pytest.raises(ValueError, match="row stride"):
+        sample(wide_ids, scores, (thresholds.threshold, thresholds.limit))
+
+
+@triton.jit
+def _fixed_mass_probe(s_ptr, row_max_ptr, out_ptr, N: tl.constexpr):
+    lanes = tl.arange(0, N)
+    s = tl.load(s_ptr + lanes)
+    tl.store(out_ptr + lanes, _fixed_mass(s, tl.load(row_max_ptr + lanes)))
+
+
+def test_a_nan_mass_counts_as_zero(device) -> None:
+    """A NaN logit, or an infinite maximum, gives a NaN mass. As an int64 it
+    would set the sign bit of the histogram's packed (bin, mass) key and send
+    its atomic add far outside the histogram."""
+    inf, nan = float("inf"), float("nan")
+    s = torch.tensor([nan, inf, 0.0, -1.0, -inf, 0.0, 0.0, 0.0], device=device)
+    row_max = torch.tensor([0.0, inf, inf, 0.0, 0.0, 0.0, 0.0, 0.0], device=device)
+    out = torch.empty(8, dtype=torch.int64, device=device)
+    _fixed_mass_probe[(1,)](s, row_max, out, N=8)
+    one = 1 << 40
+    assert out[:3].tolist() == [0, 0, 0]
+    assert abs(int(out[3]) - one * torch.tensor(-1.0).exp().item()) < 2
+    assert out[4:].tolist() == [0, one, one, one]
+
+
+def test_a_nan_logit_leaves_the_other_rows_nucleus(device) -> None:
+    rows, vocab = 2, 8192
+    generator = torch.Generator().manual_seed(9)
+    logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
+    logits[1, 77] = float("nan")
+    thresholds = _Thresholds(rows, vocab, device)
+    kept = thresholds.kept(
+        logits, torch.ones(rows, device=device), torch.full((rows,), 0.9, device=device)
+    )
+    torch.cuda.synchronize()
+    assert thresholds.rare.tolist() == [topp_threshold._RARE_HISTOGRAM] * rows
+    assert int((kept[0] != _reference_kept(logits[:1], 1.0, 0.9)[0]).sum()) <= 2
+    assert not bool(kept[1, 77])
+
+
+def test_a_rare_row_keeps_one_nucleus_on_either_side_of_the_slot_cutoff(
+    device,
+) -> None:
+    """The histograms and the per-row search share mass units, target and tie
+    rule. 50 tied tokens at top_p 0.8 (0.800000011920929 in the fp32 pool) put
+    the 41st token's prefix, 40, just below the target: whether or not 64
+    earlier rare rows took the histogram slots, the row keeps 41 tokens."""
+    vocab = 8192
+    tied = torch.full((vocab,), -1000.0)
+    tied[:50] = 0.0
+    generator = torch.Generator().manual_seed(5)
+    fillers = (
+        torch.randn(topp_threshold._MAX_RARE_ROWS, vocab, generator=generator) * 0.3
+    )
+    ids = torch.arange(vocab, device=device)
+    paths = []
+    for logits in (tied[None], torch.cat([fillers, tied[None]])):
+        rows = logits.shape[0]
+        thresholds = _Thresholds(rows, vocab, device)
+        kept = thresholds.kept(
+            logits.to(device),
+            torch.ones(rows, device=device),
+            torch.full((rows,), 0.8, device=device),
+        )
+        paths.append(int(thresholds.rare[-1]))
+        assert torch.equal(kept[-1], ids < 41)
+    assert paths == [topp_threshold._RARE_HISTOGRAM, topp_threshold._RARE_SEARCH]
 
 
 def test_thresholds_reject_vocabularies_whose_mass_overflows_int64(device) -> None:

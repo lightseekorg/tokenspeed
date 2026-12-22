@@ -126,9 +126,13 @@ holds little mass.)
    exactly zero. A token adds at most 2**40 units, so vocabularies of 2**23
    tokens or more are rejected: a row's total must stay within int64.
 
-The candidates and per-row search sum masses in fp32 and the histograms in
-fixed point, so a token whose mass before it is within rounding of the target
-may fall on either side of the boundary.
+The histograms and the per-row search both sum fixed-point masses against one
+fp64 target and keep ties by one rule, so a rare row gets the same boundary
+whether or not it took a histogram slot. A token's mass that is NaN or above
+one (an infinite maximum) counts as zero, which keeps every key's bin in
+range. The candidates sum masses in fp32, so a token whose mass before it is
+within rounding of the target may fall on either side of the boundary there;
+which path a row takes depends only on that row.
 
 ## Packed probability sampling
 
