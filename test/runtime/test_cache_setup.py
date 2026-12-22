@@ -47,12 +47,16 @@ from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
+    HybridLinearAttnBackend,
+)
 from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
     Qwen4ExpBackend,
 )
 from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp_ple import (
     Qwen4ExpPLEBackend,
 )
+from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
@@ -975,7 +979,10 @@ def _qwen4_exp_fp8_kv_recipe(
             speculative_num_draft_tokens=verify_width,
             speculative_eagle_topk=1,
             speculative_draft_tree=False,
-            enable_replay_ssm=False,
+            enable_replay_ssm=linear.history_capacity is not None,
+            enable_deferred_gdn_state=False,
+            decode_monokernel=False,
+            pipeline_parallel_size=pp_size,
             disaggregation_mode="null",
             mamba_ssm_dtype=mamba_ssm_dtype,
             mapping=Mapping(rank=0, world_size=pp_size, pp_size=pp_size),
@@ -996,6 +1003,79 @@ def _qwen4_exp_fp8_kv_recipe(
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
+
+
+@pytest.mark.parametrize("flat_kv", [False, True])
+@pytest.mark.parametrize(
+    "width,history_capacity",
+    [(1, None), (3, None), (4, 16)],
+    ids=["ordinary", "dummy-staged", "dummy-retained"],
+)
+def test_qwen4_exp_workspace_without_draft_layers(
+    flat_kv: bool, width: int, history_capacity: int | None
+) -> None:
+    """A DUMMY draft adds no layers but still stages GDN, PLE and QSA on the target."""
+    linear = _tiny_linear_attn()
+    device = "cpu"
+    if history_capacity is not None:
+        if not torch.cuda.is_available():
+            pytest.skip("retained history warms up GPU kernels at allocation")
+        device = "cuda"
+        linear = LinearAttnConfig(
+            num_k_heads=2,
+            num_v_heads=4,
+            head_k_dim=128,
+            head_v_dim=128,
+            conv_kernel_size=4,
+            layer_ids=(0,),
+            tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
+            history_capacity=history_capacity,
+        )
+    recipe = _qwen4_exp_fp8_kv_recipe(
+        flat_kv=flat_kv,
+        layer_types=(LINEAR_ATTENTION, FULL_ATTENTION),
+        ple_layer_ids=[2],
+        hidden_size=128,
+        linear=linear,
+        num_kv_heads=1,
+        head_dim=256,
+        mamba_ssm_dtype="float32",
+        qsa=True,
+        draft_num_kv_heads=None,
+        verify_width=width,
+        max_bs=2,
+        pp_size=1,
+        cache_budget_bytes=8 << 20,
+        device=device,
+    )
+    setup = recipe.setup()
+    assert linear.history_capacity == history_capacity
+    config = recipe.attn_config
+    pool = _pool_over_new_arena(setup.spec, config, num_layers=setup.num_target_layers)
+    spec = config.component(MHAConfig)
+    gdn = GdnAttnBackend(
+        config,
+        spec,
+        writes_state_checkpoints_in_forward=False,
+        defer_recurrent_state=False,
+    )
+    root = Qwen4ExpBackend.from_cache_view(
+        config, pool, HybridLinearAttnBackend(AttentionBackend(config, spec), gdn, [1])
+    )
+    root.set_cache_pool(pool)
+    _prepare_fixed_workspaces(
+        verify_width=width,
+        config=config,
+        backend=root,
+        draft_backend=None,
+        uses_paged_state_verify=setup.uses_paged_state_verify,
+        is_inkling=False,
+        qsa_bf16_scratch=recipe.qsa_bf16_scratch_plan,
+        expected_bytes=setup.fixed_workspace_bytes,
+    )
+    assert (setup.fixed_workspace_bytes > 0) == (width > 1)
 
 
 def _wide_draft_ple_recipe(*, pp_size: int, device: str) -> CacheRecipe:
