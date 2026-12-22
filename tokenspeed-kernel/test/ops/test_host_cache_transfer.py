@@ -1952,3 +1952,39 @@ def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatc
         ("d2h", (32, 32), 3, 71),
         ("h2d", (32, 32), 3, 71),
     ]
+
+
+def test_duplex_matches_permuted_blocks_and_preserves_unmatched_rows():
+    from tokenspeed_kernel.ops.kvcache.duplex import split_duplex
+    from tokenspeed_kernel.ops.kvcache.host_transfer import (
+        BlockTransferBatch,
+        build_host_transfer_geometry,
+    )
+
+    geometry = build_host_transfer_geometry(
+        rows=((0, 0, 0, 16, 8, 0, 3, 8), (1, 0, 0, 24, 24, 0, 1, 24)),
+        layer_slices=((0, 1), (1, 0), (1, 1)),
+        group_packing=(2, 4),
+        host_group_packing=(3, 1),
+        host_lcm_block_bytes=24,
+        num_host_lcm_blocks=6,
+        num_device_lcm_blocks=6,
+        num_device_buffers=1,
+    )
+    make = BlockTransferBatch.from_group_pairs
+    writes = make(([4, 1, 2], [10]), ([2, 3, 1], [2]))
+    loads = make(([2, 3, 1], [10]), ([7, 8, 9], [4]))
+    plan = split_duplex(writes, loads, geometry)
+    assert list(plan.ordered) == [(0, 4, 2)]
+    assert list(plan.loads) == [(0, 1, 9), (0, 2, 7), (0, 3, 8), (1, 10, 4)]
+    assert [v.tolist() for v in plan.write_hosts] == [[3, 1], [2]]
+    # Host blocks 7 and 8 share a parent, but only 7 aliases itself.
+    sibling = make(([1], []), ([7], []))
+    assert split_duplex(sibling, make(([1], []), ([8], [])), geometry) is not None
+    assert split_duplex(sibling, sibling, geometry) is None
+    # The input in group 1 aliases group 0's first Host parent.
+    assert split_duplex(writes, make(([1], [10]), ([7], [1])), geometry) is None
+    assert split_duplex(writes, make(([3], []), ([9], [])), geometry) is None
+    assert split_duplex(writes, make(([1, 1], []), ([7, 8], [])), geometry) is None
+    with pytest.raises(ValueError, match="outside"):
+        split_duplex(writes, make(([13], []), ([7], [])), geometry)

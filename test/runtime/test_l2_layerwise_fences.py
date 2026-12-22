@@ -123,7 +123,7 @@ def host_cache(request, io_backend):
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
-    family, group_id = request.param
+    family, group_id, *arena_rows = request.param
     draft_family = None
     if family == "kimi_k3":
         from test.runtime.conftest import kimi_recipe
@@ -256,7 +256,7 @@ def host_cache(request, io_backend):
         )
     # A probe-sized arena: a few blocks per group, pages 1-3 below.
     recipe.cache_budget_bytes = 0
-    recipe.probe_batch_rows = 4
+    recipe.probe_batch_rows = arena_rows[0] if arena_rows else 4
     setup = recipe.setup()
     arena = create_cache_arena(setup.spec, device="cuda", enable_memory_saver=False)
     num_target_layers = setup.num_target_layers
@@ -892,6 +892,153 @@ def test_cooperative_forward_fences_kernel_l2_load_and_leaves_direct_dma_overlap
     assert [int(ack.op_id) for ack in fenced_handle.poll_cache_results()] == [3]
     loaded = k_rows[page * page_size : (page + 1) * page_size].view(torch.uint8)
     assert torch.equal(loaded, host_rows)
+
+
+@pytest.mark.parametrize("io_backend", ["kernel", "direct"])
+@pytest.mark.parametrize(
+    "host_cache",
+    [("mha", "full_attention", 1600), ("dsa", "full_attention", 1600)],
+    indirect=True,
+)
+def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(host_cache):
+    """Read the replacement layer by layer, then reload the saved page elsewhere."""
+    supports_duplex = pytest.importorskip(
+        "tokenspeed_kernel.ops.kvcache.duplex"
+    ).supports_duplex
+
+    from tokenspeed.runtime.execution.types import PlannedForward
+
+    cache = host_cache
+    if not supports_duplex(cache.arena.buffer.device):
+        pytest.skip("requires CUDA batch copy")
+
+    class Extend:
+        def num_extends(self):
+            return 1
+
+    planned = PlannedForward(
+        forward_op=Extend(),
+        admission_ids=(),
+        sampling_params_list=[],
+        dp_metadata=None,
+        grammar_inputs=None,
+        multimodal_context=None,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=(),
+    )
+    geometry = cache.executor._transfer_geometry
+
+    def page(layer, block):
+        offset, count = geometry.layer_slices[layer]
+        for group, buf, zero, stride, _, _, _, size in geometry.host_rows[
+            offset : offset + count
+        ].tolist():
+            if group == cache.group:
+                start = zero + block * stride
+                yield cache.executor.layout.buffers[buf].view(torch.uint8).view(-1)[
+                    start : start + size
+                ]
+
+    n = 720
+    old = []
+    incoming = []
+    seen = []
+    for i in range(len(geometry.layer_slices)):
+        incoming.extend(v.clone() for v in page(i, 1))
+        for block in (2, n + 1, n + 2):
+            old.extend(v.clone() for v in page(i, block))
+    torch.cuda.synchronize()
+
+    def run(*args, **kwargs):
+        with torch.cuda.stream(cache.execution_stream):
+            layer = 0
+            for tracker, count in cache.executor._load_trackers:
+                for i in range(count):
+                    tracker.wait_for_layer(i)
+                    seen.extend(v.clone() for v in page(layer, 2))
+                    layer += 1
+
+    cache.model_executor.execute_forward_op = run
+    store = cache.WriteBackOp(10, [cache.group], 2, 2)
+    load = cache.LoadBackOp(11, [cache.group], 1, 2)
+    # Distinct Host halves. The last write has no matching load and must
+    # complete before the forward, without generating a second ACK.
+    store.src_pages = [list(range(2, n + 3))]
+    store.dst_pages = [list(range(n + 1, 2 * n + 2))]
+    store.group_ids = [[cache.group] * (n + 1)]
+    load.dst_pages = [list(range(2, n + 2))]
+    load.src_pages = [list(range(1, n + 1))]
+    load.group_ids = [[cache.group] * n]
+    cache.handle.execute(cache.ts.ExecutionPlan(), planned, cache_ops=[store, load])
+    torch.cuda.synchronize()
+    assert cache.executor._duplex_worker is not None
+    assert sorted(a.op_id for a in cache.handle.poll_cache_results()) == [10, 11]
+    assert seen and all(torch.equal(a, b) for a, b in zip(seen, incoming, strict=True))
+    check = cache.LoadBackOp(12, [cache.group] * 3, n + 1, 3)
+    check.src_pages = [[n + 1, 2 * n, 2 * n + 1]]
+    check.dst_pages = [[3, 4, 5]]
+    cache.handle.execute(cache.ts.ExecutionPlan(), None, cache_ops=[check])
+    torch.cuda.synchronize()
+    saved = [
+        v
+        for i in range(len(geometry.layer_slices))
+        for block in (3, 4, 5)
+        for v in page(i, block)
+    ]
+    assert all(torch.equal(a, b) for a, b in zip(saved, old, strict=True))
+    assert [a.op_id for a in cache.handle.poll_cache_results()] == [12]
+
+
+@pytest.mark.parametrize("io_backend", ["direct"])
+@pytest.mark.parametrize("host_cache", [("mha", "full_attention", 96)], indirect=True)
+def test_duplex_guards_and_failed_submission(host_cache):
+    """An error after a partial submission must wake consumers and never ACK."""
+    duplex = pytest.importorskip("tokenspeed_kernel.ops.kvcache.duplex")
+    cache = host_cache
+    executor = cache.executor
+    if not duplex.supports_duplex(cache.arena.buffer.device):
+        pytest.skip("requires CUDA batch copy")
+    store = cache.WriteBackOp(10, [cache.group], 1, 1)
+    load = cache.LoadBackOp(11, [cache.group], 1, 1)
+    store.src_pages = [list(range(1, 34))]
+    store.dst_pages = [list(range(34, 67))]
+    store.group_ids = [[cache.group] * 33]
+    load.src_pages = load.dst_pages = [list(range(1, 33))]
+    load.group_ids = [[cache.group] * 32]
+    ops = [store, load]
+    store.source_pinned = []
+    with pytest.raises(ValueError, match="ragged"):
+        executor.plan_duplex(ops)
+    store.source_pinned = [True]
+    assert executor.plan_duplex(ops) is None
+    store.source_pinned = [False]
+    plan = executor.plan_duplex(ops)
+    assert plan is not None
+    stream = cache.model_executor.default_stream
+    # Fault injection at the CUDA submission boundary, after the first copy.
+    original = duplex.copy_batch
+
+    def fail_load(dst, src, sizes, target):
+        if target is executor.load_stream:
+            raise RuntimeError("injected H2D failure")
+        original(dst, src, sizes, target)
+
+    executor.fence_unpaired(
+        plan, prerequisite_stream=cache.execution_stream, fence_stream=stream
+    )
+    with patch.object(duplex, "copy_batch", fail_load), pytest.raises(
+        RuntimeError, match="injected"
+    ):
+        with executor.duplex_load(plan, prerequisite_stream=stream):
+            cache.pool.layerwise_load_tracker.wait_for_all_layers()
+    torch.cuda.synchronize()
+    assert cache.handle.poll_cache_results() == []
+    with pytest.raises(RuntimeError, match="failed retirement"):
+        with executor.duplex_load(plan, prerequisite_stream=stream):
+            pytest.fail("reused a partially overwritten cache")
 
 
 if __name__ == "__main__":
