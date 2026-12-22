@@ -111,7 +111,6 @@ from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     ModelExecutor,
     ModelExecutorConfig,
-    target_forward_positions,
 )
 from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
@@ -2728,14 +2727,12 @@ def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
             )
             assert torch.equal(inputs.row_parent(bs, width), parent[:bs, :width])
             assert inputs.row_parent(bs, width).is_contiguous()
-            # An eager forward's override: build_positions_override's view.
-            model_positions = target_forward_positions(
-                buffers,
-                buffers.mrope_positions_buf[:, :full],
-                slice(0, ctx.input_num_tokens),
-                mrope=True,
+            # An eager forward's override, build_positions_override's view of
+            # the buffer, sliced to the forwarded rows (_run_target_forward).
+            override = buffers.mrope_positions_buf[:, :full]
+            assert torch.equal(
+                override[..., :rows], leading(positions.expand(3, -1) + 7)
             )
-            assert torch.equal(model_positions, leading(positions.expand(3, -1) + 7))
         hidden = torch.randn((bs * width, HIDDEN), device="cuda")
         assert ctx.input_num_tokens == full
         for buffer, saved in zip(

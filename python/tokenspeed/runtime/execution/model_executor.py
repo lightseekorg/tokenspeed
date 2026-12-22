@@ -211,25 +211,6 @@ def _last_packed_token_rows(input_lengths: torch.Tensor) -> torch.Tensor:
     return torch.cumsum(input_lengths, dim=0, dtype=torch.int32).sub_(1)
 
 
-def target_forward_positions(
-    input_buffers: InputBuffers,
-    override: torch.Tensor | None,
-    rows: slice | torch.Tensor,
-    *,
-    mrope: bool,
-) -> torch.Tensor:
-    """The positions a target forward's ``rows`` read: the override (an
-    eager forward's), which spans the whole packed span as the buffers do (an
-    eager narrower verify forwards its leading rows:
-    ``EagleHarness.target_forward_context``), else the M-RoPE (``mrope``) or
-    the plain positions buffer."""
-    if override is not None:
-        return override[..., rows]
-    if mrope:
-        return input_buffers.mrope_positions_buf[:, rows]
-    return input_buffers.positions_buf[rows]
-
-
 def _context_group(
     contract: CacheRuntimeContract, drafter: BaseDrafter | None
 ) -> tuple[str, int] | None:
@@ -2000,12 +1981,16 @@ class ModelExecutor:
             if ctx.query_shard is None
             else ctx.query_shard.local_row_ids
         )
-        positions = target_forward_positions(
-            self.input_buffers,
-            self._active_positions_override,
-            rows,
-            mrope=self.config.model_is_mrope,
-        )
+        positions = self._active_positions_override
+        if positions is None:
+            if self.config.model_is_mrope:
+                positions = self.input_buffers.mrope_positions_buf[:, rows]
+            else:
+                positions = self.input_buffers.positions_buf[rows]
+        else:
+            # An eager forward's override spans the packed span, as the
+            # buffers do: a narrower verify forwards its leading rows.
+            positions = positions[..., rows]
         input_ids = self.input_buffers.input_ids_buf[rows]
         model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)
         # PP mid-pipeline: receive the upstream boundary state and thread it
