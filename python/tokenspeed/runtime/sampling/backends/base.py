@@ -104,6 +104,7 @@ class SamplingBackendConfig:
 
     # Only ascend_full applies the optional top-p candidate truncation.
     npu_sampling_top_p_top_k_cap: bool = False
+    enable_speculative_sampling: bool | None = None
 
     enable_nan_detection: bool = False
 
@@ -136,6 +137,10 @@ class SamplingBackendConfig:
     tp_group: tuple[int, ...] | None = None
     enable_tp_sync: bool = True
 
+    def __post_init__(self) -> None:
+        if self.enable_speculative_sampling is None:
+            self.enable_speculative_sampling = self.max_draft_tokens_per_req > 1
+
     @classmethod
     def from_server_args(
         cls,
@@ -157,6 +162,11 @@ class SamplingBackendConfig:
             raise ValueError("HF config npu_sampling_top_p_top_k_cap must be a boolean")
 
         prefill_only = server_args.disaggregation_mode == "prefill"
+        keep_prefill_draft_width = (
+            prefill_only
+            and server_args.speculative_algorithm == "DFLASH"
+            and server_args.sampling_backend == "ascend_full"
+        )
         return cls(
             synthetic_acceptance_length=(
                 None if prefill_only else server_args.synthetic_acceptance_length
@@ -164,6 +174,7 @@ class SamplingBackendConfig:
             sampling_stream=server_args.sampling_stream,
             logprob_order=server_args.logprob_order,
             npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
+            enable_speculative_sampling=bool(server_args.speculative_algorithm),
             enable_nan_detection=server_args.enable_nan_detection,
             enable_output_logprobs=server_args.enable_output_logprobs,
             enable_output_cumulative_probs=server_args.enable_output_cumulative_probs,
@@ -171,7 +182,9 @@ class SamplingBackendConfig:
             # Prefill samples one target token; only its drafter needs the
             # proposal width. No multi-token verification scratch is needed.
             max_draft_tokens_per_req=(
-                1 if prefill_only else max(max_draft_tokens_per_req, 1)
+                1
+                if (prefill_only and not keep_prefill_draft_width)
+                else max(max_draft_tokens_per_req, 1)
             ),
             draft_tree=server_args.speculative_draft_tree,
             max_req_pool_size=max_req_pool_size,

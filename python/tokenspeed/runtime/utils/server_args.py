@@ -909,6 +909,7 @@ class ServerArgs:
     speculative_num_steps: int = 3
     speculative_eagle_topk: int = 1
     speculative_num_draft_tokens: int | None = None
+    enable_speculative_sampling: bool = False
     enable_dsv41_adaptive_dspark: bool = False
     dsv41_dspark_min_batch_size: int = 32
     synthetic_acceptance_length: float | None = None
@@ -2730,6 +2731,10 @@ class ServerArgs:
         if (
             self.sampling_backend == "ascend_full"
             and self.speculative_num_draft_tokens > 1
+            and not (
+                self.speculative_algorithm == "DFLASH"
+                and self.disaggregation_mode == "prefill"
+            )
         ):
             raise ValueError(
                 "ascend_full has no chain verifier that reads draft probabilities"
