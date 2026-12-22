@@ -20,7 +20,6 @@
 
 """Host contracts and Ascend sampling checks for adaptive DFlash verification."""
 
-import inspect
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from test.ci_system.ci_register import register_cuda_ci
@@ -287,14 +286,15 @@ def test_csr_acceptance_stops_at_request_boundaries():
     assert torch.equal(residual[:2], probs[[1, 2]])
 
 
-def test_gpu_prefix_lengths_keeps_argsort_and_matches_ascend_without_force():
-    src = inspect.getsource(prefix_lengths)
-    assert "torch.argsort" in src
-    assert tuple(inspect.signature(prefix_lengths).parameters) == (
-        "pred_a",
-        "active",
-        "capacity",
-    )
+def test_prefix_lengths_match_ascend_without_forced_rows():
+    # Equal survival scores prefer earlier columns, then lower request indices.
+    pred = torch.full((4, 7), 0.5)
+    active = torch.tensor([True, False, True, True])
+    assert prefix_lengths(pred, active, 8).tolist() == [3, 0, 3, 2]
+    assert ascend_prefix_lengths(
+        pred, active, 8, protect_first_draft=False
+    ).tolist() == [3, 0, 3, 2]
+
     gen = torch.Generator().manual_seed(7)
     for bs, width, cap in ((4, 7, 16), (8, 7, 24), (8, 7, 32)):
         pred = torch.rand((bs, width), generator=gen)
@@ -302,6 +302,9 @@ def test_gpu_prefix_lengths_keeps_argsort_and_matches_ascend_without_force():
         gpu_q = prefix_lengths(pred, active, cap)
         npu_q = ascend_prefix_lengths(pred, active, cap, protect_first_draft=False)
         assert torch.equal(gpu_q, npu_q)
+
+
+def test_ascend_reserves_forced_rows_within_budget():
     force = torch.tensor([True, False, False, False])
     active = torch.ones(4, dtype=torch.bool)
     pred = torch.full((4, 7), 0.5)
@@ -346,18 +349,6 @@ def test_bind_target_verify_backend_rejects_unpacked_target_attention():
         ValueError, match="target attention does not support packed verification"
     ):
         drafter.bind_target_verify_backend(drafter._adaptive_target_backend, sampler)
-
-
-def test_feedback_graph_env_uses_neutral_name():
-    import re
-
-    from tokenspeed.runtime.execution.drafter import ascend_dflash_verify
-
-    src = inspect.getsource(ascend_dflash_verify)
-    env_keys = set(re.findall(r'os\.environ\.get\(\s*"([^"]+)"', src))
-    assert "TOKENSPEED_VERIFY_FEEDBACK_GRAPH" in env_keys
-    assert "TOKENSPEED_VERIFY_DENSE_BUCKETS" in env_keys
-    assert all(k.startswith("TOKENSPEED_VERIFY_") for k in env_keys), env_keys
 
 
 @pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
@@ -963,7 +954,6 @@ def test_feedback_recapture_uses_runtime_and_graph_regions(
         ),
         raising=False,
     )
-    monkeypatch.setenv("TOKENSPEED_VERIFY_FEEDBACK_GRAPH", "1")
     for name in ("ones", "full"):
         factory = getattr(torch, name)
 
@@ -975,6 +965,11 @@ def test_feedback_recapture_uses_runtime_and_graph_regions(
 
         monkeypatch.setattr(torch, name, allocate)
     executor = SimpleNamespace(forward_step=runner)
+    monkeypatch.delenv("TOKENSPEED_VERIFY_FEEDBACK_GRAPH", raising=False)
+    drafter.profile_startup(executor)
+    assert provider._feedback_graph is None
+
+    monkeypatch.setenv("TOKENSPEED_VERIFY_FEEDBACK_GRAPH", "1")
     for _ in range(2):
         captured.clear()
         allocations.clear()
