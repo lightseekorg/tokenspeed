@@ -2114,6 +2114,7 @@ def _wmma_tdm_rmsnorm_dense_kernel(
     NORM_M: gl.constexpr,
     WARP_BASES: gl.constexpr,
     EVEN_N: gl.constexpr,
+    B_CACHE_MODIFIER: gl.constexpr,
     query_codes_ptr=None,
     query_scales_ptr=None,
     query_start=None,
@@ -2191,7 +2192,12 @@ def _wmma_tdm_rmsnorm_dense_kernel(
     )
     prefetched: gl.constexpr = min(NUM_BUFFERS - 1, num_k_tiles)
     for tile in gl.static_range(prefetched):
-        gl.amd.cdna5.tdm.async_load(b_desc, [0, tile * BLOCK_K], b_smem.index(tile))
+        gl.amd.cdna5.tdm.async_load(
+            b_desc,
+            [0, tile * BLOCK_K],
+            b_smem.index(tile),
+            cache_modifier=B_CACHE_MODIFIER,
+        )
 
     normed = _apply_rmsnorm(x_rows, x_norm_w, eps, K).to(x_ptr.dtype.element_ty)
     if pid_n == 0:
@@ -2224,6 +2230,7 @@ def _wmma_tdm_rmsnorm_dense_kernel(
                 b_desc,
                 [0, (tile + NUM_BUFFERS - 1) * BLOCK_K],
                 b_smem.index((tile + NUM_BUFFERS - 1) % NUM_BUFFERS),
+                cache_modifier=B_CACHE_MODIFIER,
             )
         if tile + 1 < num_k_tiles:
             gl.amd.cdna5.tdm.async_wait(
@@ -2419,6 +2426,11 @@ def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
         NORM_M=8 if m <= 8 else 16,
         WARP_BASES=_RMSNORM_DENSE_WARP_BASES,
         EVEN_N=n % _RMSNORM_DENSE_BLOCK_N == 0,
+        B_CACHE_MODIFIER=(
+            ".cs"
+            if m <= 8 and (n, k, kv_width) == (6400, 1536, 512) and index_query is None
+            else ""
+        ),
         **query_args,
         num_warps=_RMSNORM_WARPS,
         num_stages=1,
@@ -2450,6 +2462,7 @@ def _wmma_tdm_gated_norm_dense_kernel(
     NORM_M: gl.constexpr,
     WARP_BASES: gl.constexpr,
     EVEN_N: gl.constexpr,
+    B_CACHE_MODIFIER: gl.constexpr,
 ):
     """``_wmma_tdm_dense_kernel``'s unsplit 16-row tile on the gated norm of x.
 
@@ -2533,7 +2546,12 @@ def _wmma_tdm_gated_norm_dense_kernel(
     )
     prefetched: gl.constexpr = min(NUM_BUFFERS - 1, num_k_tiles)
     for tile in gl.static_range(prefetched):
-        gl.amd.cdna5.tdm.async_load(b_desc, [0, tile * BLOCK_K], b_smem.index(tile))
+        gl.amd.cdna5.tdm.async_load(
+            b_desc,
+            [0, tile * BLOCK_K],
+            b_smem.index(tile),
+            cache_modifier=B_CACHE_MODIFIER,
+        )
 
     weight = norm_w.to(gl.float32)
     for head in gl.static_range(K // HEAD_DIM):
@@ -2570,6 +2588,7 @@ def _wmma_tdm_gated_norm_dense_kernel(
                 b_desc,
                 [0, (tile + NUM_BUFFERS - 1) * BLOCK_K],
                 b_smem.index((tile + NUM_BUFFERS - 1) % NUM_BUFFERS),
+                cache_modifier=B_CACHE_MODIFIER,
             )
         if tile + 1 < num_k_tiles:
             gl.amd.cdna5.tdm.async_wait(
@@ -2706,6 +2725,7 @@ def gluon_wmma_tdm_gated_norm_dense_gfx1250(
         NORM_M=8 if m <= 8 else 16,
         WARP_BASES=_RMSNORM_DENSE_WARP_BASES,
         EVEN_N=n % _RMSNORM_DENSE_BLOCK_N == 0,
+        B_CACHE_MODIFIER=".cs" if m <= 8 and (n, k) == (7168, 1536) else "",
         num_warps=_RMSNORM_WARPS,
         num_stages=1,
         waves_per_eu=1,

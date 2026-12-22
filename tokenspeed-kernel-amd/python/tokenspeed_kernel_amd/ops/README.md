@@ -1173,6 +1173,12 @@ and stores BF16. The live row count and split-buffer stride are runtime
 arguments that do not specialize the producer or reduction, so warming a
 projection covers other batch sizes with the same model dimensions.
 
+The fused normalization kernels use the streaming cache hint (`.cs`) for
+weight loads in the 2–8 row tile at `K = 1536`. This applies to the gated
+output projection at `N = 7168` and to the query projection at `N = 6400`
+with a 512-column KV latent and no index query packing. Both kernels read
+each weight tile once. Other shapes keep the default cache policy.
+
 ### gfx1250 BF16 GEMM
 
 `gluon_mm_a16w16_gfx1250` is a general BF16 GEMM with FP32 or BF16 output. It

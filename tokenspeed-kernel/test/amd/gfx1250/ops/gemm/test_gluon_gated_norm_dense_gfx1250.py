@@ -89,7 +89,7 @@ def _project(hidden, qkvfab):
 # run the kernel directly, as selection leaves them to the KDA verify's norm.
 @pytest.mark.parametrize(
     "m,n",
-    [(2, 7168), (8, 7168), (8, 7184), (16, 7168)],
+    [(2, 7168), (7, 7168), (8, 7168), (8, 7184), (9, 7168), (16, 7168)],
 )
 def test_gate_sigmoids_gate_the_o_projection_bit_for_bit(m, n):
     hidden, qkvfab, core, norm_weight, weight = _operands(m, n, 20261205 + m + n)

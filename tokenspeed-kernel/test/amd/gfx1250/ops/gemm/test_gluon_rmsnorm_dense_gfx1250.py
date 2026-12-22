@@ -82,7 +82,10 @@ def _unfused(rows, norm_weight, kv_norm_weight, weight, k, with_kv):
     "m,n,k,with_kv",
     [
         (5, 6400, 1536, False),
+        (7, 6400, 1536, True),
+        (8, 6400, 1536, False),
         (8, 6400, 1536, True),
+        (9, 6400, 1536, True),
         (16, 6400, 1536, False),
         (8, 6416, 1536, True),
     ],
