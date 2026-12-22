@@ -135,6 +135,126 @@ def test_layout_scatter_rows_and_accepted_verify_rows(provider, bs, capacity):
     assert commits.last_rows.tolist() == [4, 7, 8] + [-1] * (bs - 3)
 
 
+@pytest.mark.parametrize("protect_first_draft", [False, True])
+def test_tp1_budget_charges_only_live_anchors(protect_first_draft):
+    policy = VerifyBudgetPolicy(
+        True,
+        1,
+        8,
+        0.02,
+        reserve_padding_anchors=False,
+        protect_first_draft=protect_first_draft,
+    )
+    padded_policy = VerifyBudgetPolicy(
+        True,
+        1,
+        8,
+        0.02,
+        reserve_padding_anchors=True,
+        protect_first_draft=protect_first_draft,
+    )
+    sizes = np.array([4, 2, 0])
+    scores = np.full((3, 4, 7), 10.0, dtype=np.float32)
+    rank_scores = [scores[r, : int(n)].tolist() for r, n in enumerate(sizes)]
+    # Near-certain acceptance gives 16 + 16 + 0 rows at capacity 16,
+    # versus 32 + 16 + 0 at full width. Charging padding loses two rows.
+    for step_ms, expected in ((6.3, 16), (6.7, 32)):
+        costs = dict(
+            graph_batch_size=4,
+            native_step_ms=10.0,
+            adaptive_step_ms={16: step_ms},
+            policy_ms=0.0,
+        )
+        assert policy.select_array(scores, sizes, **costs) == expected
+        assert policy.select_distributed(rank_scores, **costs) == expected
+        assert (
+            policy.select_partial(
+                scores, sizes, force_full_width=np.zeros((3, 4), dtype=bool), **costs
+            )
+            == expected
+        )
+    fast_costs = dict(
+        graph_batch_size=4,
+        native_step_ms=10.0,
+        adaptive_step_ms={16: 6.3},
+        policy_ms=0.0,
+    )
+    assert padded_policy.select_array(scores, sizes, **fast_costs) == 32
+    assert padded_policy.select_distributed(rank_scores, **fast_costs) == 32
+    assert (
+        padded_policy.select_partial(
+            scores,
+            sizes,
+            force_full_width=np.zeros((3, 4), dtype=bool),
+            **fast_costs,
+        )
+        == 32
+    )
+
+    # With a forced unknown row on a partially filled rank, reserve_padding_anchors=False
+    # reserves 2 + 7 = 9 rows (leaving 7 drafts for row 1, total reward ~9), while
+    # reserve_padding_anchors=True reserves 4 + 7 = 11 rows (leaving 5 drafts, reward ~7).
+    partial_sizes = np.array([2, 0])
+    partial_scores = np.full((2, 4, 7), 10.0, dtype=np.float32)
+    partial_force = np.zeros((2, 4), dtype=bool)
+    partial_force[0, 0] = True
+    partial_scores[partial_force] = 0.0
+    partial_costs = dict(
+        graph_batch_size=4,
+        native_step_ms=10.0,
+        adaptive_step_ms={16: 8.5},
+        policy_ms=0.0,
+    )
+    assert (
+        policy.select_partial(
+            partial_scores,
+            partial_sizes,
+            force_full_width=partial_force,
+            **partial_costs,
+        )
+        == 16
+    )
+    assert (
+        padded_policy.select_partial(
+            partial_scores,
+            partial_sizes,
+            force_full_width=partial_force,
+            **partial_costs,
+        )
+        == 32
+    )
+
+
+def test_default_provider_create_disables_padding_anchor_reservation():
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    drafter = SimpleNamespace(
+        spec_num_tokens=8,
+        device=torch.device("cpu"),
+        input_buffers=SimpleNamespace(max_bs=8),
+        target_model=SimpleNamespace(mapping=Mapping(rank=0, world_size=1)),
+        _adaptive_sampler=SimpleNamespace(
+            packed_profile_variants=lambda w: ("default",)
+        ),
+    )
+    bundle = DefaultDFlashVerifyProvider.create(drafter, protect_first_draft=False)
+    assert bundle.controller.policy.reserve_padding_anchors is False
+    assert bundle.controller.policy.protect_first_draft is False
+    with pytest.raises(TypeError):
+        VerifyBudgetPolicy(True, 1, 8, 0.02, True, reserve_padding_anchors=False)
+
+
+@pytest.mark.parametrize("nodes, tp", [(3, 1), (2, 2)])
+def test_hierarchical_transport_rejects_unsupported_topology(monkeypatch, nodes, tp):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution.drafter.verify_sync import select_verify_transport
+
+    mapping = Mapping(rank=0, world_size=2 * nodes, nnodes=nodes, attn_tp_size=tp)
+    monkeypatch.setenv("TOKENSPEED_VERIFY_TRANSPORT", "hierarchical")
+    with pytest.raises(ValueError, match="two equal nodes with TP1"):
+        select_verify_transport(mapping)
+
+
 def test_choose_24_and_reserve_unknown():
     policy = VerifyBudgetPolicy(True, 1, 8, 0.02, reserve_padding_anchors=False)
     scores = np.ones((32, 4, 7), dtype=np.float32)

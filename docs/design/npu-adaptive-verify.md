@@ -45,8 +45,9 @@ before committing.
 The NPU policy uses completed feedback, reserves eight positions for each
 unknown request and selects a common capacity with measured replay costs.
 Use `TOKENSPEED_VERIFY_PARTIAL_FEEDBACK=1` for that reservation on DP32/TP1.
-The opt-in two-node transport requires contiguous local ranks, matching
-session, addresses, port and a single Gloo interface on each node.
+Each replica's reward estimate reserves one anchor per live request
+(`reserve_padding_anchors=False`). Padding consumes no anchors, even when
+replicas use the same graph batch size.
 A slot restore discards stale feedback on the restoring rank. All ranks retain
 the same policy timing history until a coordinated calibration reset. Replay
 publishes the live request mask even without request-token history, so padding
@@ -58,6 +59,26 @@ belong to `runtime_states` and the feedback graphs follow the `acl_graph`
 policy. Graph release drops them before recapture.
 
 The existing DSpark controller and native sampling graph remain separate.
+
+## Two-node transport
+
+A single node uses local sockets. Multiple nodes use Gloo by default.
+Set `TOKENSPEED_VERIFY_TRANSPORT=hierarchical` on every rank to exchange
+packets over local Unix sockets and a TCP connection between node leaders.
+This requires exactly two equally sized nodes with attention TP1. Assign
+each node a contiguous block of global ranks in local rank order.
+
+| Variable | Setting |
+| --- | --- |
+| `TOKENSPEED_VERIFY_NODE_IPS` | Two comma-separated private IPv4 addresses in node order, identical on all ranks. |
+| `TOKENSPEED_VERIFY_PORT` | The same TCP port (1024–65535) on all ranks. The second leader connects to the first leader on this port. |
+| `TOKENSPEED_VERIFY_SESSION` | A nonempty identifier shared by all ranks and unique to this run. |
+| `GLOO_SOCKET_IFNAME` | One local interface per node. Its IPv4 address must match that node's entry in the address list. |
+| `TOKENSPEED_VERIFY_TIMEOUT_S` | Optional timeout in seconds, greater than zero and at most 300. Defaults to 10. |
+
+Use Linux for two-node serving. Non-Linux hosts support only loopback tests
+on `lo0`. The leaders check session and packet geometry at startup. A failed
+exchange closes the transport without switching to Gloo.
 
 ## Host extension hooks
 
