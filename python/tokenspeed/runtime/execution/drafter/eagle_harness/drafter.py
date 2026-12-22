@@ -59,6 +59,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_write_verify_tree,
 )
 from tokenspeed_kernel.ops.sampling.triton import logprob_topk
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from typing_extensions import override
 
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -130,6 +131,7 @@ from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.models.llama_eagle4 import Eagle4LogitsOutput
 
 __all__ = ["Eagle4", "EagleHarness"]
@@ -1196,6 +1198,28 @@ class EagleHarness(Eagle4):
         return pad_verify_rows(
             logits_output, ctx.input_num_tokens, num_requests=max(ctx.bs, 1)
         )
+
+    @override
+    def profile_startup(self, executor: ModelExecutor) -> None:
+        """Without decode graphs (``--enforce-eager``) no capture warms the
+        narrower verify widths eager decodes forward
+        (``target_forward_context``): dummy decodes of one request and of a
+        batch forward each, inside ``kernel_warmup`` as the startup's own
+        dummy forwards are (a kernel also compiles the variants larger batches
+        reach), so none compiles its kernels on a live round."""
+        runner = executor.forward_step
+        if not runner.disable or executor.config.prefill_only:
+            return
+        with torch.no_grad(), kernel_warmup(enabled=True):
+            for bs in sorted({1, min(2, runner.max_decode_bs)}):
+                for rows in self.decode_graph_query_capacities(bs)[:-1]:
+                    self.set_decode_graph_query_extent(rows)
+                    try:
+                        runner.warmup_decode_path(batch_sizes=(bs,), graph_phase=False)
+                    finally:
+                        self.set_decode_graph_query_extent(None)
+        # The dummy decodes' slots name no request's tree.
+        self._forget_round_slots(None)
 
     def _advance(self, pending: _PendingRound, *, pause_before_wait: bool) -> None:
         """Launch each next depth the policy decides to draft, until the round

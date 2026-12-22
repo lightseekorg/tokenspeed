@@ -50,6 +50,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 from tokenspeed_kernel.ops.sampling.eagle_harness import (  # noqa: E402
     eagle_harness_device_chain_available,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up  # noqa: E402
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
 from transformers import LlamaConfig  # noqa: E402
 
@@ -2080,6 +2081,50 @@ def test_back_to_back_eager_decodes_each_verify_at_their_own_width(
         return _forward_full_window(target, rounds, bs)
 
     _assert_leading_rows(target, tokens, forward_full, bs, width)
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_an_eager_server_warms_each_narrower_verify_width_at_startup(
+    tmp_path, monkeypatch
+) -> None:
+    """Without decode graphs (``--enforce-eager``), whose capture warms every
+    verify width, the drafter's startup forwards a dummy decode of one
+    request and of a batch at each width below the window (inside
+    ``kernel_warmup``), and leaves no extent or round slots behind; with
+    decode graphs it forwards none."""
+    _write_cost_data(str(tmp_path))
+    rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    # Bound as the executor binds them: a batch's narrower verify packs them.
+    tree = drafter.tree_spec
+    tree.verify_inputs = TreeVerifyInputs(tree.mask_buf, NODES, tree.parent_buf)
+    target = _Target(rounds, 2)
+    runner = _runner(rounds, target, capture_bs=2)
+    monkeypatch.setattr(runner, "_capture_barrier", lambda: None)
+    executor = SimpleNamespace(forward_step=runner, config=runner.config)
+    warmup, warmed = runner.warmup_decode_path, []
+
+    def logged_warmup(batch_sizes: tuple[int, ...], *, graph_phase: bool) -> None:
+        target.forwarded.clear()
+        warmup(batch_sizes, graph_phase=graph_phase)
+        warmed.append((batch_sizes, target.forwarded.copy(), is_warming_up()))
+
+    monkeypatch.setattr(runner, "warmup_decode_path", logged_warmup)
+    drafter.profile_startup(executor)
+    assert warmed == []
+    runner.disable = True
+    drafter.profile_startup(executor)
+    # One request's widths 8 and 16; a batch's 4, 8 and 16 (of 32), each
+    # inside kernel_warmup.
+    assert warmed == [
+        ((1,), {8: 8}, True),
+        ((1,), {16: 16}, True),
+        ((2,), {8: 8}, True),
+        ((2,), {16: 16}, True),
+        ((2,), {32: 32}, True),
+    ]
+    assert drafter._graph_query_tokens is None and not drafter._round_slots
 
 
 @needs_host_chain
