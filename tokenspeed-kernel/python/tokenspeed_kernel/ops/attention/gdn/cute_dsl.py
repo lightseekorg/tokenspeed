@@ -325,6 +325,7 @@ if _AVAILABLE:
             "dense_chain_rows": frozenset({True}),
             "aligned_tma_state": frozenset({True}),
             "aligned_qk": frozenset({True}),
+            "supported_gate_params": frozenset({True}),
         },
     )
     def cute_dsl_gdn_decode_mtp_retained(
@@ -471,6 +472,25 @@ if _AVAILABLE:
             raise ValueError(
                 "CuTe DSL retained GDN verify requires contiguous int64 slots, "
                 "int32 previous_rows, and int32 [2, >=B] previous_lengths"
+            )
+        inputs = (
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            initial_state,
+            initial_state_indices,
+            pending_replay.records,
+            pending_replay.slots,
+            pending_replay.previous_rows,
+            pending_replay.previous_lengths,
+        )
+        if q.device.type != "cuda" or any(x.device != q.device for x in inputs):
+            raise ValueError(
+                "all CuTe DSL retained GDN verify inputs must be on the same CUDA device"
             )
 
         from tokenspeed_kernel.ops.attention.gdn._cute_dsl.retained_chain import (

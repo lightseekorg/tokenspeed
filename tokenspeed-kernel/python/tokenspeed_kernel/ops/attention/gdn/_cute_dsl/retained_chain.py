@@ -1652,8 +1652,7 @@ class GdnRetainedBf16Kernel:
                             fastmath=True,
                         )
                     lg = -cute.math.exp(raw_alog, fastmath=True) * sp
-                    if lg < Float32(-1e30):
-                        lg = Float32(-1e30)
+                    lg = cute.arch.fmax(lg, Float32(-1e30))
                     bt = Float32(1.0) / (
                         Float32(1.0) + cute.math.exp(-raw_blogit, fastmath=True)
                     )
@@ -3004,8 +3003,7 @@ class GdnRetainedFp32Kernel:
                             fastmath=True,
                         )
                     lg = -cute.math.exp(raw_alog, fastmath=True) * sp
-                    if lg < Float32(-1e30):
-                        lg = Float32(-1e30)
+                    lg = cute.arch.fmax(lg, Float32(-1e30))
                     bt = Float32(1.0) / (
                         Float32(1.0) + cute.math.exp(-raw_blogit, fastmath=True)
                     )

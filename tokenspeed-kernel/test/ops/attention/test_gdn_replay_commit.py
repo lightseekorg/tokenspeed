@@ -1604,6 +1604,7 @@ def test_gdn_retained_cute_dsl_selection_and_edge_cases(state_dtype: torch.dtype
         "dense_chain_rows": True,
         "aligned_tma_state": True,
         "aligned_qk": True,
+        "supported_gate_params": True,
     }
     for tokens in (2, 3, 4, 5, 6, 7, 8):
         selected = select_kernel(
@@ -1622,6 +1623,7 @@ def test_gdn_retained_cute_dsl_selection_and_edge_cases(state_dtype: torch.dtype
         {"dense_chain_rows": False},
         {"aligned_tma_state": False},
         {"aligned_qk": False},
+        {"supported_gate_params": False},
     ):
         selected = select_kernel(
             "attention",
@@ -2053,3 +2055,77 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
         solution="triton",
     )
     torch.testing.assert_close(out_exp, out_exp_ref, rtol=1e-2, atol=2e-4)
+
+    # 4. Overflowing exp(A_log) * 0 softplus (A_log=89, a+dt_bias=-20) must
+    #    clamp via fmax to -1e30 instead of producing NaN in outputs or records.
+    a_nan = a.clone()
+    a_nan[0, 1, :] = -20.0
+    A_log_hi = torch.full((HV,), 89.0, device="cuda")
+    rep_nan = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    out_nan = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log_hi,
+        a=a_nan,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_nan,
+    )
+    assert torch.isfinite(out_nan).all()
+    assert torch.isfinite(rep_nan.records[1, : 2 + T]).all()
+
+    # 5. FP64 gate parameters must fall back to Triton cleanly rather than raising.
+    rep_fp64 = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    rep_fp64_ref = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    A_log_fp64 = A_log.double()
+    out_fp64 = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log_fp64,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_fp64,
+    )
+    out_fp64_ref = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log_fp64,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_fp64_ref,
+        solution="triton",
+    )
+    torch.testing.assert_close(out_fp64, out_fp64_ref, rtol=1e-2, atol=2e-4)
+
+    # 6. CPU initial_state_indices must raise ValueError instead of reading host memory.
+    with pytest.raises(ValueError, match="same CUDA device"):
+        gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=state,
+            initial_state_indices=live_indices.cpu(),
+            tree_ancestors=None,
+            pending_replay=GdnRetainedReplay(
+                records.clone(), slots, prev_rows, prev_lens
+            ),
+            solution="cute_dsl",
+        )

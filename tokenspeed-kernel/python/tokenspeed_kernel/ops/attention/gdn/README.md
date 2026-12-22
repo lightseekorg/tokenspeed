@@ -487,15 +487,14 @@ trigger no recompilation. Other head dimensions, capacities above 32, and
 non-dense/unaligned layouts fall back to the portable Triton chain kernel
 (`triton_gdn_decode_mtp_retained`).
 
-Power-of-two scales combine the query and key projections into a packed BF16
-product. The remaining gains and the direct causal solve use FP32. The wide
-four-row launch tier packs the first four retained keys with the current
-Gram projection. Subsequent groups pack eight keys and their residuals into
-one 16-row MMA operand, masking the final partial group. Each group adds
-its weighted corrections to the checkpoint projection with compensated BF16
-contractions and FP32 accumulation. With up to four live records, smaller
-launch tiers apply the weighted corrections directly in FP32. Multi-tile
-BF16 histories use the general causal solve.
+Power-of-two scales fold exponent scaling into packed BF16 query and key rows
+while keeping the remaining gains and the direct causal WY solve in FP32. Both
+CuTe DSL kernels project retained keys per 16-record tile with separate high
+and residual products (BF16×2 for BF16 checkpoints, TF32×2 for FP32 checkpoints)
+before applying weighted corrections in eight-record chunks with compensated
+contractions and FP32 accumulation. On the portable Triton BF16 chain kernel,
+histories with up to four live records apply weighted corrections directly in
+FP32, while multi-tile BF16 histories use the general causal solve.
 
 `gdn_retained_commit` uses the same replay arithmetic when the runtime
 folds a prefix. It writes the final state directly to the selected destination

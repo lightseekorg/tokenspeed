@@ -1239,6 +1239,14 @@ def gdn_decode_mtp(
                 and q.stride(1) * q.element_size() % 8 == 0
                 and k.stride(1) * k.element_size() % 8 == 0
             ),
+            "supported_gate_params": (
+                a.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and b.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and A_log.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and dt_bias.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and A_log.is_contiguous()
+                and dt_bias.is_contiguous()
+            ),
         }
     kernel = select_kernel(
         "attention",
