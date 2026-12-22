@@ -259,7 +259,8 @@ def prepare_deepgemm_fp8_weight(
     platform = Platform.get()
     if not (
         platform.is_hopper
-        or platform.arch_version in (ArchVersion(10, 0), ArchVersion(10, 3))
+        or platform.arch_version
+        in (ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7))
     ):
         raise ValueError("DeepGEMM dense FP8 requires SM90, SM100 or SM103")
     if weight.dtype != torch.float8_e4m3fn or scales.dtype != torch.float32:
@@ -316,7 +317,7 @@ _BLOCK_FP8_TRAITS = {
     capability=CapabilityRequirement(
         vendors=frozenset({"nvidia"}),
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
     ),
     signatures=format_signatures(
         ("a", "b"),
@@ -351,7 +352,11 @@ def deepgemm_mm_fp8_blockscale(
     Unsupported inputs are rejected even for a forced kernel override.
     """
     platform = Platform.get()
-    packed = platform.arch_version in (ArchVersion(10, 0), ArchVersion(10, 3))
+    packed = platform.arch_version in (
+        ArchVersion(10, 0),
+        ArchVersion(10, 3),
+        ArchVersion(10, 7),
+    )
     if not (platform.is_hopper or packed):
         raise ValueError("DeepGEMM block FP8 requires SM90, SM100 or SM103")
     if alpha is not None or block_size is None or tuple(block_size) != (128, 128):
@@ -423,7 +428,7 @@ if has_optional_package("deep_gemm"):
     _SM100 = CapabilityRequirement(
         vendors=frozenset({"nvidia"}),
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
     )
     _FP8_OPERANDS = frozenset(
         {
