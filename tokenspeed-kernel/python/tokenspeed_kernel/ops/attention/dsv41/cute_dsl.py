@@ -40,7 +40,7 @@ __all__ = [
 
 _H16 = CapabilityRequirement(
     min_arch_version=ArchVersion(10, 0),
-    max_arch_version=ArchVersion(10, 3),
+    max_arch_version=ArchVersion(10, 7),
     vendors=frozenset({"nvidia"}),
 )
 

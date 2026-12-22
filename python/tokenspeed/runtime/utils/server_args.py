@@ -5631,7 +5631,7 @@ class ServerArgs:
             "auto prefers compatible CuTe-DSL on Blackwell at M > 16 GEMM rows. "
             "trtllm_cutedsl requires Blackwell and preserves checkpoint FP8 "
             "weights and FP32 scales without requantization. "
-            "deepgemm preserves FP32 scales on Hopper; SM100/SM103 use "
+            "deepgemm preserves FP32 scales on Hopper; SM100/SM103/SM107 use "
             "UE8M0 weight requantization and packed activation scales. "
             "Other quantization formats and routed experts are unchanged.",
         )

@@ -300,7 +300,8 @@ parameters come from the model.
 The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
 through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
-SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply` and its FP16 variant) also
+serve SM100 through SM107, from the same SM107 build.
 
 With precomputed routes, the SiTU kernel plans the routes in the launch that
 quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
