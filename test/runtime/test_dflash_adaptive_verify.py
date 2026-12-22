@@ -143,6 +143,30 @@ class States:
     future_draft_q: SparseQ | None = None
 
 
+def test_dflash_and_dspark_choose_different_capacities_on_uneven_dp():
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    controller, _ = DFlashVerifyState.create(
+        width=6,
+        max_bs=32,
+        device="cpu",
+        mapping=Mapping(rank=0, world_size=1),
+        variants=("default",),
+    )
+    dspark = VerifyBudgetPolicy(True, 1, 6, 0.02, reserve_padding_anchors=True)
+    # The smaller rank fits all 80 high-confidence drafts at capacity 96
+    # only when the 16 padding rows do not reserve anchors.
+    ranks = ([[-10.0] * 5 for _ in range(32)], [[10.0] * 5 for _ in range(16)])
+    costs = dict(
+        graph_batch_size=32,
+        native_step_ms=10.0,
+        adaptive_step_ms={96: 9.0},
+        policy_ms=0.0,
+    )
+    assert controller.policy.select_distributed(ranks, **costs) == 96
+    assert dspark.select_distributed(ranks, **costs) == 192
+
+
 def controller_for(state):
     return AdaptiveVerifyController(
         policy=VerifyBudgetPolicy(
