@@ -538,7 +538,7 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     assert all(rejected_stream is None for rejected_stream in rejected)
 
 
-def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
+def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail(monkeypatch):
     """The prefill row tile is the Iris MoE tail's KDA projection tile, capped
     at the rows that tail was prepared for; without it any row count serves."""
     group = ("tp",)
@@ -561,6 +561,9 @@ def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
             SimpleNamespace(mapping=mapping, iris_states=states)
         )
 
+    monkeypatch.setattr(
+        kimi_k3, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
+    )
     assert row_tile({group: tail}) == (4096, 16384)
     # No Iris state (off gfx950), or one without the row-sharded MoE tail.
     assert row_tile({}) is None
@@ -568,6 +571,10 @@ def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
     # A MoE that refuses owned rows never takes the row-sharded tail.
     assert row_tile({group: tail}, attn={"dp_size": 2}) is None
     assert row_tile({group: tail}, moe={"ep_size": 8}) is None
+    monkeypatch.setattr(
+        kimi_k3, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+    )
+    assert row_tile({group: tail}) is None
 
 
 @pytest.mark.parametrize("moe_ep_size", (1, 2))
@@ -597,7 +604,9 @@ def test_only_a_tp8_moe_takes_the_rows_the_attention_junction_keeps(
     monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "row_junction", RecordingRowJunction())
     monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "attnres_junction", None)
     monkeypatch.setattr(
-        kimi_k3_comm, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+        kimi_k3_comm,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=False, is_cdna4=False, is_cdna5=False),
     )
     monkeypatch.setattr(
         kimi_k3_comm, "multimem_view", lambda count, hidden, group: staging[:count]

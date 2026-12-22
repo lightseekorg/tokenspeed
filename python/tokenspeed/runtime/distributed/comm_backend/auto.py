@@ -141,6 +141,8 @@ class AutoBackend(CommBackend):
         self._shard_exchanges: dict[tuple[Group, int], object] = {}
         # One-hop LL exchanges of small payloads (prepare_small_exchange).
         self._small_exchanges: dict[Group, object] = {}
+        # Per-rank target/draft bound until the model or backend takes ownership.
+        self._pull_exchange_reservations: dict[Group, tuple[int, bool]] = {}
         # One-hop LL broadcasts from a group's first rank (prepare_broadcast).
         self._broadcasts: dict[Group, object] = {}
 
@@ -822,7 +824,15 @@ class AutoBackend(CommBackend):
         )
 
     def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
-        if max_bytes <= 0 or not self._takes_pull_exchange(group):
+        if max_bytes <= 0 or self._iris.pull_exchange(group) is not None:
+            return
+        # A model may own the exchange even where we never create a generic
+        # one. Retain the joint decode bound, not a second heap allocation.
+        standalone = self._takes_pull_exchange(group)
+        if not standalone and not current_platform().is_cdna5:
+            return
+        self._pull_exchange_reservations[group] = (max_bytes, standalone)
+        if not standalone:
             return
         from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
             IrisPullExchange,
@@ -834,15 +844,31 @@ class AutoBackend(CommBackend):
             IrisPullExchange.heap_bytes(max_bytes, len(group)),
         )
 
+    def claim_model_pull_exchange(self, group: Group, max_bytes: int) -> int:
+        """Return the capacity a model must include in its own heap budget.
+
+        Call before creating the heap, only for a group the model will bind.
+        Its budget replaces the standalone reservation, covering both target
+        and draft even when the model's graph ladder ends at a smaller batch.
+        """
+        reserved, standalone = self._pull_exchange_reservations.pop(group, (0, False))
+        if standalone:
+            from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+
+            reserve_iris_heap(f"pull_exchange{group}", 0)
+        return max(max_bytes, reserved)
+
     def prepare_pull_exchange(self, group: Group, max_bytes: int) -> bool:
-        if max_bytes <= 0 or not self._takes_pull_exchange(group):
+        if max_bytes <= 0:
             return False
-        prepared = self._iris.pull_exchange(group)
-        if prepared is not None:
-            # A model prepared the group's exchange: its storage may be
-            # captured already, so it is kept rather than grown.
-            return prepared.max_bytes >= max_bytes
-        if not self.prepare_all_reduce_runtime(group, torch.bfloat16):
+        # K3 can install a pull on CDNA5. Report what the group actually
+        # lends, never replace a model's storage or widen generic creation.
+        if self._iris.pull_exchange(group) is not None:
+            return self.lends_exchange_input(max_bytes, group)
+        self._pull_exchange_reservations.pop(group, None)
+        if not self._takes_pull_exchange(group) or not self.prepare_all_reduce_runtime(
+            group, torch.bfloat16
+        ):
             return False
         from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
             IrisPullExchange,

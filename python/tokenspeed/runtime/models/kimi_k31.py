@@ -56,6 +56,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat, LatentKVCache
+from tokenspeed_kernel.ops.communication.iris_support import k3_kernels_supported
 from tokenspeed_kernel.ops.gemm import (
     kimi3_mla_gate_projection,
     mm,
@@ -94,6 +95,7 @@ from tokenspeed.runtime.models.kimi_k3 import (
     KimiLinearMLAAttention,
 )
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.common import PPMissingLayer
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -457,14 +459,17 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
     def kvp_decode_exchange_bytes(self, max_rows: int) -> int:
         """Bytes one rank sends in this layer's largest KVP decode exchange of
         up to ``max_rows`` rows: the owned top-k's score gather with the
-        query heads riding it (at most two bytes a value), or the records
-        core's key splits, which lead with the records. Zero where gfx950's
-        records core does not run."""
+        query heads riding it (at most two bytes a value), or, where gfx950's
+        records core runs, its key splits, which lead with the records. Zero
+        off CDNA4 and CDNA5."""
         degree = self.mapping.attn.kvp_size
-        if max_rows <= 0 or not current_platform().is_cdna4:
+        platform = current_platform()
+        if max_rows <= 0 or not k3_kernels_supported(platform):
             return 0
         head_dim = self.kv_lora_rank + self.qk_rope_head_dim
         gather = max_rows * (self.index_topk * 4 + self.num_local_heads * head_dim * 2)
+        if not platform.is_cdna4:
+            return gather
         records = max(
             dsa_decode_dcp_records_workspace_bytes(
                 tokens=rows,
@@ -1212,10 +1217,8 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         prepared = super().prepare_communication_runtime(max_num_tokens)
-        if self.language_model is not None:
-            for layer in self.language_model.model.layers:
-                if isinstance(layer.self_attn, KimiK31SparseMLAAttention):
-                    layer.self_attn.topk_iris_state = layer.k3_comm.iris_state
+        for layer in self._dsa_layers():
+            layer.self_attn.topk_iris_state = layer.k3_comm.iris_state
         return self._prepare_query_gather() or prepared
 
     def post_load_weights(self) -> None:
@@ -1233,14 +1236,18 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
                     attention.query_gather, self._query_gather_group
                 )
 
-    def _dsa_attentions(self) -> list[KimiK31SparseMLAAttention]:
+    def _dsa_layers(self) -> list[nn.Module]:
         if self.language_model is None:
             return []
         return [
-            layer.self_attn
+            layer
             for layer in self.language_model.model.layers
-            if isinstance(layer.self_attn, KimiK31SparseMLAAttention)
+            if not isinstance(layer, PPMissingLayer)
+            and isinstance(layer.self_attn, KimiK31SparseMLAAttention)
         ]
+
+    def _dsa_attentions(self) -> list[KimiK31SparseMLAAttention]:
+        return [layer.self_attn for layer in self._dsa_layers()]
 
     def _prepare_query_gather(self) -> bool:
         """Create the KVP group's query gather where the decode gathers every

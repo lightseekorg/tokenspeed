@@ -407,12 +407,17 @@ class TestAutoBackendTopology:
         assert kernel_iris.__name__ not in sys.modules
 
 
-def test_fabric_map_gathers_world_once_and_serves_groups_locally(monkeypatch):
+@pytest.mark.parametrize("nvidia", [True, False])
+def test_fabric_map_gathers_world_once_and_serves_groups_locally(monkeypatch, nvidia):
     import tokenspeed_kernel.ops.communication.fabric as fabric
 
     original_tensor = torch.tensor
     original_empty_like = torch.empty_like
     monkeypatch.setattr(fabric, "_fabric_map", None)
+    monkeypatch.setattr(fabric, "_host_map", None)
+    monkeypatch.setattr(
+        fabric, "current_platform", lambda: SimpleNamespace(is_nvidia=nvidia)
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     monkeypatch.setattr(fabric, "fabric_allocation_supported", lambda device: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
@@ -427,6 +432,13 @@ def test_fabric_map_gathers_world_once_and_serves_groups_locally(monkeypatch):
     monkeypatch.setattr(torch, "tensor", lambda value, **kwargs: original_tensor(value))
     monkeypatch.setattr(torch, "empty_like", lambda value: original_empty_like(value))
 
+    if not nvidia:
+        # The CUDA fabric map is independent of Iris world discovery.
+        assert fabric.gather_fabric_map() == [False] * 4
+        assert not fabric.group_has_fabric((0, 2, 3))
+        assert fabric.group_host_span((0, 2, 3)) == 3
+        assert not calls
+        return
     assert fabric.gather_fabric_map() == [True, False, True, True]
     assert fabric.group_has_fabric((0, 2, 3))
     assert not fabric.group_has_fabric((0, 1))

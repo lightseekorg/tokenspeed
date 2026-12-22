@@ -29,11 +29,13 @@ from __future__ import annotations
 import os
 import sys
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -43,6 +45,10 @@ from tokenspeed.runtime.models import kimi_k3
 from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+
+def _amd_platform(arch: tuple[int, int]):
+    return replace(current_platform(), vendor="amd", arch_version=ArchVersion(*arch))
 
 
 class _SpyFork:
@@ -142,6 +148,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         native_latent_moe=None,
         decode_moe=None,
         iris_state=None,
+        row_shard_min_tokens=40,
         stream_fork=fork,
         _topk_ready=None,
         _fused_routing_scratch=None,
@@ -380,6 +387,8 @@ def test_nvfp4_projection_setup_uses_processed_expert_scale(
 def _make_amd_moe(fork, *, routed, shared, projection, norm, mapping):
     moe = _make_moe(fork, num_tokens=routed.shape[0])
     moe.mapping = mapping
+    mapping.world_size = len(mapping.moe.tp_ep_group) * mapping.pp_size
+    moe.num_physical_experts = moe.num_experts = 2
     moe.execution_plan = SimpleNamespace(use_native=True)
     moe.comm = None
     moe.routed_hidden = routed.shape[1]
@@ -487,10 +496,11 @@ def test_row_sharded_moe_tail_selection_and_fallback(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: producer_direct),
         reduce_moe=lambda tensors, shared_owned_columns=False: joined(tensors, group),
         can_moe_gather_tail=lambda *args: False,
+        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
-    monkeypatch.setattr(mod, "current_platform", lambda: SimpleNamespace(is_cdna4=True))
+    monkeypatch.setattr(mod, "current_platform", lambda: _amd_platform((9, 5)))
     monkeypatch.setattr(mod, "all_reduce", joined)
     monkeypatch.setattr(mod, "get_is_cuda_graph_phase", lambda: graph_phase)
     monkeypatch.setattr(mod, "get_is_capture_mode", lambda: capture_mode)
@@ -559,11 +569,15 @@ def test_row_sharded_moe_tail_skips_iris_import_on_other_platform(monkeypatch):
         projection=SimpleNamespace(forward_add3=mock.Mock(return_value=fallback)),
         norm=None,
         mapping=SimpleNamespace(
-            attn=SimpleNamespace(dp_size=1), moe=SimpleNamespace(tp_ep_group=group)
+            pp_size=1,
+            attn=SimpleNamespace(dp_size=1),
+            moe=SimpleNamespace(tp_ep_group=group),
         ),
     )
     monkeypatch.setattr(
-        mod, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+        mod,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=False, is_cdna4=False, is_cdna5=False),
     )
     monkeypatch.setitem(
         sys.modules, "tokenspeed_kernel.ops.communication.iris", SimpleNamespace()
@@ -638,10 +652,11 @@ def test_sharded_attention_residual_is_gathered_before_moe_fallback(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: producer_direct),
         reduce_moe=lambda tensors, shared_owned_columns=False: joined(tensors, group),
         can_moe_gather_tail=lambda *args: False,
+        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
-    monkeypatch.setattr(mod, "current_platform", lambda: SimpleNamespace(is_cdna4=True))
+    monkeypatch.setattr(mod, "current_platform", lambda: _amd_platform((9, 5)))
     monkeypatch.setattr(mod, "all_gather", gather)
     monkeypatch.setattr(mod, "all_reduce", joined)
     monkeypatch.setattr(mod, "_get_process_group", lambda _: "owner")
@@ -808,10 +823,11 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=joined,
         can_moe_gather_tail=lambda *args: False,
+        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
-    monkeypatch.setattr(mod, "current_platform", lambda: SimpleNamespace(is_cdna4=True))
+    monkeypatch.setattr(mod, "current_platform", lambda: _amd_platform((9, 5)))
     monkeypatch.setattr(mod, "kimi3_shared_down_projection", project_shared)
     monkeypatch.setattr(mod, "all_gather", mock.Mock(return_value=full))
     monkeypatch.setattr(mod, "get_is_cuda_graph_phase", lambda: False)
@@ -949,11 +965,12 @@ def test_replicated_decode_rows_prefer_the_gather_tail(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=mock.Mock(return_value=(routed, shared)),
         can_moe_gather_tail=can_gather,
+        can_moe_fused_tail=lambda *args: False,
         moe_gather_tail=mock.Mock(return_value=gathered_out),
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
-    monkeypatch.setattr(mod, "current_platform", lambda: SimpleNamespace(is_cdna4=True))
+    monkeypatch.setattr(mod, "current_platform", lambda: _amd_platform((9, 5)))
     monkeypatch.setattr(mod, "get_is_cuda_graph_phase", lambda: True)
     monkeypatch.setattr(mod, "get_is_capture_mode", lambda: True)
     monkeypatch.setattr(mod, "can_acquire_all_reduce_outputs", lambda *args: True)
@@ -1023,11 +1040,12 @@ def test_decode_top_k_slot_rows_reduce_in_the_moe_all_reduce(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=mock.Mock(return_value=(routed, shared)),
         can_moe_gather_tail=can_gather,
+        can_moe_fused_tail=lambda *args: False,
         moe_gather_tail=mock.Mock(return_value=gathered_out),
         can_reduce_moe_topk_partials=lambda shapes: True,
         can_latent_input_gather=lambda *args: False,
     )
-    monkeypatch.setattr(mod, "current_platform", lambda: SimpleNamespace(is_cdna4=True))
+    monkeypatch.setattr(mod, "current_platform", lambda: _amd_platform((9, 5)))
     monkeypatch.setattr(mod, "get_is_cuda_graph_phase", lambda: True)
     monkeypatch.setattr(mod, "get_is_capture_mode", lambda: True)
     monkeypatch.setattr(mod, "can_acquire_all_reduce_outputs", lambda *args: True)
@@ -1050,6 +1068,89 @@ def test_decode_top_k_slot_rows_reduce_in_the_moe_all_reduce(
         assert output is gathered_out
     else:
         projection.forward_add3.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "rows,mailbox,expected",
+    [
+        (128, True, "ordinary"),
+        (129, False, "ordinary"),
+        (136, False, "row"),
+        (144, False, "ordinary"),  # The tail declines after acquisition.
+        (192, False, "row"),
+        (296, False, "row"),
+        (8192, False, "row"),
+        (8200, False, "ordinary"),
+    ],
+)
+def test_cdna5_producer_tails(monkeypatch, rows, mailbox, expected):
+    """Exercise the model's branch join with stand-ins for GPU-only producers."""
+    from tokenspeed.runtime.distributed import comm_backend
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+    group = tuple(range(8))
+    routed = torch.empty((rows, 3584), device="meta", dtype=torch.bfloat16)
+    shared = routed.new_empty((rows, 7168))
+    prefix = torch.empty_like(shared)
+    results = {name: torch.empty_like(shared) for name in ("row", "ordinary")}
+    fork = _SpyFork()
+    moe = _make_amd_moe(
+        fork,
+        routed=routed,
+        shared=shared,
+        projection=SimpleNamespace(
+            narrowed=False,
+            solution="auto",
+            weight=routed.new_empty((7168, 3584)),
+            forward_add3=lambda *_: results["ordinary"],
+        ),
+        norm=mock.Mock(
+            weight=routed.new_empty(3584), variance_epsilon=1e-5, return_value=routed
+        ),
+        mapping=SimpleNamespace(
+            pp_size=1,
+            attn=SimpleNamespace(dp_size=1, tp_size=8, tp_group=group),
+            moe=SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group),
+        ),
+    )
+    moe.row_shard_min_tokens = 129
+    backend = AutoBackend()
+    monkeypatch.setattr(comm_backend, "get_global_backend", lambda: backend)
+    monkeypatch.setattr(backend, "can_prepare_all_reduce_buffers", lambda *_: True)
+    producer = SimpleNamespace(owns_outputs=lambda _: mailbox or rows == 144)
+    monkeypatch.setattr(backend.iris, "state", lambda *_: producer)
+    monkeypatch.setattr(kimi_k3, "current_platform", lambda: _amd_platform((12, 5)))
+    monkeypatch.setattr(kimi_k3, "can_acquire_all_reduce_outputs", lambda *_: mailbox)
+    monkeypatch.setattr(
+        kimi_k3, "acquire_all_reduce_outputs", lambda *_: (routed, shared)
+    )
+    monkeypatch.setattr(kimi_k3, "_amd_moe_join_lane", lambda *_: None)
+    monkeypatch.setattr(kimi_k3, "all_reduce", lambda x, group: x)
+
+    def finish(*args, **kwargs):
+        assert not fork.inside_scope and fork.events[-1] == "join"
+        return None if rows == 144 else results["row"]
+
+    def reduce_moe(*args, **kwargs):
+        # An acquired row-only view must never fall into generic peer pull.
+        assert mailbox
+        return routed, shared
+
+    moe.iris_state = SimpleNamespace(
+        all_reduce=producer,
+        acquire_sharded_moe_outputs=lambda *args, **kwargs: (
+            (routed, shared) if rows <= 8192 else None
+        ),
+        can_reduce_moe_topk_partials=lambda _: rows <= 192 and not rows % 2,
+        can_moe_gather_tail=lambda *_: False,
+        moe_tail=finish,
+        reduce_moe=reduce_moe,
+    )
+    out = KimiLinearMoE.forward(
+        moe, prefix, prefix, rows, rows, prefix_is_sharded=False
+    )
+    assert out is results[expected] or out._base is results[expected]
+    assert moe._routed_experts.call_args.kwargs["defer_topk_reduce"] == mailbox
 
 
 @pytest.mark.parametrize("rows", [32, 64])

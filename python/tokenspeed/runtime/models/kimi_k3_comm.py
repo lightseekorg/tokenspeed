@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.communication import (
     allreduce_fusion,
     create_allreduce_fusion_workspace,
 )
+from tokenspeed_kernel.ops.communication.iris_support import k3_kernels_supported
 from tokenspeed_kernel.ops.communication.multimem import (
     multimem_all_reduce_staged,
     multimem_multicast_address,
@@ -698,7 +699,7 @@ class K3AttnComm:
         """Return prepared storage for an eligible attention producer, or None."""
         from tokenspeed.runtime.layers.dense import UnquantizedLinearMethod
 
-        if not current_platform().is_cdna4:
+        if not k3_kernels_supported(current_platform()):
             # Prepared on NVIDIA only (prepare_staged_projection).
             staged = self.staged_projection
             if (

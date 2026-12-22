@@ -174,8 +174,9 @@ def prepare_decode_exchange(
     A backend that instead pulls inputs it lends (``acquire_exchange_input``)
     gets an exchange of ``pull_bytes`` per rank, reserved beforehand with
     :func:`reserve_decode_exchange`: the decode's query gather, candidate
-    gather and partial records then land in it and move in one hop
-    (gfx950's Iris pull exchange).
+    gather and partial records can then land in it and move in one hop.
+    The backend reuses a model-installed exchange (including K3's on
+    gfx1250) before considering a standalone exchange.
 
     The one-hop exchange also lends ``score_pull_bytes`` per rank that peers
     read by address: an owned decode top-k scores its rows there, and its
@@ -203,8 +204,11 @@ def prepare_decode_exchange(
     timeout_ns = int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9)
     if value_heads is not None and group not in _VALUE_TAILS:
         # Not through the kernel registry: a tail is a collective object built
-        # once per group with its own workspace, and each platform has one.
-        if current_platform().is_cdna4:
+        # once per group with its own workspace. A model-owned pull does not
+        # imply support for the separate projection-first exchange.
+        platform = current_platform()
+        tail = None
+        if platform.is_cdna4:
             saver = TorchMemorySaverAdapter.create(
                 enable=global_server_args_dict["enable_memory_saver"],
                 device=global_server_args_dict["device"],
@@ -217,7 +221,7 @@ def prepare_decode_exchange(
                     rows=decode_rows,
                     eligible=True,
                 )
-        else:
+        elif platform.is_nvidia:
             tail = create_dcp_value_tail(
                 process_group_manager.get_process_group("gloo", group),
                 torch.device("cuda", torch.cuda.current_device()),
@@ -312,6 +316,11 @@ def gather_query_heads(query: torch.Tensor, group: tuple[int, ...]) -> torch.Ten
     """Gather only actual TP query heads after QNorm/RoPE; padding stays local."""
     if len(group) == 1:
         return query
+    # CDNA5's DSA core consumes token-major heads. When the query did not
+    # ride the score gather, reuse the model's lent rank-major exchange.
+    # This does not enable generic column gather across trays.
+    if current_platform().is_cdna5 and lends_exchange_input(query.nbytes, group):
+        return gather_query_heads_lent(query, group)
     tokens, heads, dim = query.shape
     # The 2-D inner-dimension collective uses the existing low-latency
     # backend where supported, with its topology/dtype/NCCL fallbacks. Its
@@ -327,21 +336,16 @@ def gather_query_heads_lent(
 ) -> torch.Tensor:
     """:func:`gather_query_heads` through the group's exchange input.
 
-    The rows are copied into ``acquire_exchange_input``'s storage, gathered
-    rank-major (pulled in place where the backend lends its buffer) and laid
-    out token-major in 8-byte words: the same bytes at the same places.
+    Gather rank-major, borrowing the group's input only when the backend
+    lends it, and lay out token-major in 8-byte words: the same bytes at
+    the same places.
     Only for callers whose ``query`` does not live in that storage.
     """
     if len(group) == 1:
         return query
     tokens, heads, dim = query.shape
-    payload = _query_payload(query)
-    send = acquire_exchange_input(payload.nbytes, query, group)
-    send = send.view(payload.dtype).view(payload.shape)
-    send.copy_(payload)
-    gathered = payload.new_empty((len(group) * tokens, payload.shape[1]))
-    all_gather_single(gathered, send, group)
-    rows = gathered.view(torch.uint8).view(len(group), tokens, -1)
+    gathered = gather_query_heads_rank_major(query, group)
+    rows = gathered.view(torch.uint8).flatten(2)
     if rows.shape[-1] % 8 == 0:
         # Copy whole 8-byte words: a strided byte copy of an FP8 query is far slower.
         rows = rows.view(torch.int64)

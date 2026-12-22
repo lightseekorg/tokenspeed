@@ -113,6 +113,22 @@ For KVP pulls every reading wave acquires readiness before loading peer
 payloads. The last program reports completion and waits for peers before
 the next producer can reuse the borrowed input.
 
+K3 and K3.1 prepare the shared heap before the multimodal encoder can
+create it. The attention TP group claims the largest live target/draft KVP
+reservation once, including eager decode above the capture ladder. On
+gfx1250 only a matching KVP group can borrow this input for a score/query
+gather or a separate query gather. A distinct group keeps ordinary
+collectives. Ordinary DSA partials pack outside the lent buffer and still
+use all-to-all. Neither this exchange nor the prefill top-k gather enables
+generic column gather across trays.
+
+At width 7168 BF16, 36 rows fit the 512 KiB staged window, 37 do not.
+For paired MoE outputs the generic gfx1250 producer mailbox holds 128
+rows. The row-tail minimum defaults to 129 (first whole group: 136) on
+gfx1250 and 40 on gfx950. `TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS`
+overrides the minimum on all ranks. A declined row-only producer must
+reduce ordinary storage, not fall through to generic peer pull.
+
 On gfx950, Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
 partials reduce into the bank's own Lamport mailbox, and per-row finishers
