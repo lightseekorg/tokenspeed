@@ -295,8 +295,8 @@ def test_triton_reads_the_sparse_q_except_under_block_verification(
     assert off.reads_sparse_draft_q() is True
 
 
-def test_dflash2_refuses_a_verifier_that_reads_no_sparse_q():
-    # FlashInfer reads the dense rows only; DFlash2 records the sparse q.
+def test_dflash2_refuses_a_dense_verifier_without_dense_rows():
+    # FlashInfer reads dense rows only; binding without allocated draft_probs fails.
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
         enable_speculative_sampling=True,
@@ -309,8 +309,143 @@ def test_dflash2_refuses_a_verifier_that_reads_no_sparse_q():
         device="cpu",
         enable_packed_verify=False,
     )
-    with pytest.raises(ValueError, match="records a sparse draft q"):
+    with pytest.raises(ValueError, match="dense proposal table"):
         _dflash2(_states()).bind_sampling_backend(FlashInferSamplingBackend(config))
+
+
+def test_the_executor_allocates_dense_rows_for_dflash2_with_flashinfer(monkeypatch):
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "standard"
+    )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.drafter = DFlash2.__new__(DFlash2)
+    executor.runtime_states = RuntimeStates(
+        req_pool_size=POOL,
+        input_vocab_size=VOCAB,
+        vocab_size=VOCAB,
+        output_length=N,
+        device="cpu",
+    )
+    executor._samples_from_vocab_shard = False
+    executor.sampling_backend = FlashInferSamplingBackend(
+        _triton_backend(enable_speculative_sampling=True).config
+    )
+
+    executor._init_draft_probs(_executor_config("DFLASH"), N)
+
+    assert executor.runtime_states.draft_probs.shape == (POOL + 1, N, VOCAB)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_dflash2_standard_flashinfer_uses_dense_conditional_proposals(monkeypatch):
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "standard"
+    )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cuda")
+    executor.runtime_states = states
+    executor._samples_from_vocab_shard = False
+    drafter = executor.drafter = _dflash2(states)
+    drafter.device, drafter.draft_vocab_size = "cuda", VOCAB
+    drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
+    drafter._shares_dp_head = False
+    drafter.logits_processor = LogitsProcessor(
+        SimpleNamespace(vocab_size=VOCAB),
+        do_argmax=True,
+        dp_lm_head_tp=False,
+        attn_tp_size=1,
+    )
+    backend = executor.sampling_backend = FlashInferSamplingBackend(
+        _triton_backend(enable_speculative_sampling=True, device="cuda").config
+    )
+    executor._init_draft_probs(_executor_config("DFLASH"), N)
+    drafter.bind_sampling_backend(backend)
+    assert states.draft_probs is not None
+    assert states.future_draft_q is None
+    assert isinstance(drafter.draft_sampler, DraftProposalSampler)
+
+    slots = torch.tensor([2, 1], device="cuda")
+    drafter.input_buffers.req_pool_indices_buf[:2] = slots
+    drafter.input_buffers.state_write_req_pool_indices_buf[:2] = slots
+    params = [SamplingParams(temperature=0.7, top_p=0.9, seed=7)]
+    params.append(SamplingParams(temperature=0))
+    for p in params:
+        p.normalize(None)
+    backend.prepare_step([2, 1], [2, 1], params, N)
+    candidate_ids, scores, anchors = _lattice()
+    out = torch.zeros(2, N, dtype=torch.int32, device="cuda")
+    rows = torch.arange(2, device="cuda")
+    lanes = torch.zeros(2, dtype=torch.int64, device="cuda")
+    for step in range(STEPS):
+        tokens = drafter._sample_candidate_step(
+            candidate_ids, scores[rows, step, lanes], anchors, out, step=step
+        )
+        lanes = (candidate_ids[:, step] == tokens.view(-1, 1)).int().argmax(dim=1)
+    expected = torch.zeros_like(out)
+    step_probs = states.draft_probs.clone()
+    drafter._sample_dense(candidate_ids, scores, anchors, expected)
+    assert torch.equal(out, expected)
+    assert torch.equal(states.draft_probs, step_probs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("sampled", [True, False])
+def test_incremental_candidate_step_matches_sparse_walk(sampled):
+    torch.manual_seed(0)
+    device = "cuda"
+    states = RuntimeStates(POOL, VOCAB, VOCAB, N, device)
+    drafter = _dflash2(states)
+    drafter.device = device
+    drafter.draft_vocab_size = VOCAB
+    drafter.input_buffers = InputBuffers(
+        max_bs=MAX_BS,
+        max_num_tokens=MAX_BS * N,
+        state_write_padding_pool_index=POOL,
+        device=device,
+    )
+    if sampled:
+        backend = _triton_backend(enable_speculative_sampling=True, device=device)
+        drafter.bind_sampling_backend(backend)
+        pools = drafter._walk_pools
+        pools.temperature[2], pools.top_k[2] = 0.7, TOP_K_DISABLED
+        pools.temperature[5], pools.top_k[5] = 1.0, 1
+        pools.seed[2], pools.seed[5] = 123, 456
+        states.valid_cache_lengths[2], states.valid_cache_lengths[5] = 40, 90
+    else:
+        drafter._walk_pools = SpeculativeSamplingPools(
+            temperature=torch.ones((1,), dtype=torch.float32, device=device),
+            top_k=torch.ones((1,), dtype=torch.int32, device=device),
+            top_p=torch.ones((1,), dtype=torch.float32, device=device),
+            seed=torch.zeros((1,), dtype=torch.int64, device=device),
+        )
+        drafter._greedy_pool_indices = torch.zeros(
+            (MAX_BS,), dtype=torch.int64, device=device
+        )
+        drafter._greedy_table_rows = torch.arange(
+            MAX_BS, dtype=torch.int64, device=device
+        )
+        drafter._greedy_q = DraftTreeQ.zeros(MAX_BS, STEPS, K, N, device)
+    slots = torch.tensor([2, 5], device=device)
+    drafter.input_buffers.req_pool_indices_buf[:2] = slots
+    drafter.input_buffers.state_write_req_pool_indices_buf[:2] = slots
+    ids, scores, anchors = _lattice()
+    full_out = torch.empty(2, N, dtype=torch.int32, device=device)
+    drafter._walk(ids, scores, anchors, full_out)
+    tables = states.future_draft_q if sampled else drafter._greedy_q
+    expected_tables = {
+        name: getattr(tables, name).clone() for name in ("q", "q_ids", "pos", "slot")
+    }
+    step_out = torch.empty_like(full_out)
+    rows = torch.arange(2, device=device)
+    lanes = torch.zeros(2, dtype=torch.int64, device=device)
+    for step in range(STEPS):
+        tokens = drafter._sample_candidate_step(
+            ids, scores[rows, step, lanes], anchors, step_out, step=step
+        )
+        lanes = (ids[:, step] == tokens[:, None]).int().argmax(dim=1)
+    assert torch.equal(step_out, full_out)
+    for name, want in expected_tables.items():
+        assert torch.equal(getattr(tables, name), want), name
 
 
 def _dense_dflash2(monkeypatch, device: str) -> tuple[DFlash2, RuntimeStates]:
@@ -344,6 +479,7 @@ def test_the_executor_allocates_dense_rows_for_dflash2_under_block_verification(
     )
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.drafter = DFlash2.__new__(DFlash2)
+    executor.sampling_backend = _triton_backend(enable_speculative_sampling=True)
     executor.runtime_states = RuntimeStates(
         req_pool_size=POOL,
         input_vocab_size=VOCAB,
@@ -458,6 +594,7 @@ def _dflash2(states: RuntimeStates) -> DFlash2:
     constructor leaves them (no draft model here)."""
     drafter = DFlash2.__new__(DFlash2)
     drafter.runtime_states = states
+    drafter.draft_sampler = None
     drafter.spec_num_tokens = N
     drafter.selector_top_k = K
     drafter._walk_pools = SpeculativeSamplingPools(
@@ -574,8 +711,9 @@ def test_dspark_keeps_the_dense_q_and_the_shared_sampler():
         executor._init_draft_probs(config, N)
         assert (executor.runtime_states.draft_probs is not None) == dense
 
-    # With a drafter, the q it records decides: DFlash2 records the sparse q,
-    # base DFLASH the dense rows.
+    # With a drafter, the q it records decides: DFlash2 records the sparse q
+    # for a verifier that reads it, base DFLASH the dense rows.
+    executor.sampling_backend = _triton_backend(enable_speculative_sampling=True)
     for drafter_cls, dense in ((DFlash2, False), (DFlash, True)):
         executor.drafter = drafter_cls.__new__(drafter_cls)
         executor.runtime_states = RuntimeStates(

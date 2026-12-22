@@ -2619,10 +2619,17 @@ class ModelExecutor:
                 "enable_speculative_sampling needs a speculative drafter to "
                 "record proposal distributions for"
             )
-        # DFlash2 records a sparse q instead. A stage without a drafter (a
-        # pipeline stage before the last) keeps the old rule: no rows for DFLASH.
+        # DFlash2 records a sparse q only when the verifier reads it; otherwise
+        # it records dense rows through the shared proposal sampler. A stage
+        # without a drafter (a pipeline stage before the last) keeps the old
+        # rule: no rows for DFLASH.
+        uses_sparse_q = (
+            self.drafter is not None
+            and self.drafter.records_sparse_draft_q
+            and self.sampling_backend.reads_sparse_draft_q()
+        )
         if config.spec_algo != "DFLASH" or (
-            self.drafter is not None and not self.drafter.records_sparse_draft_q
+            self.drafter is not None and not uses_sparse_q
         ):
             self.runtime_states.init_draft_probs(
                 spec_num_tokens=spec_num_tokens,
