@@ -207,54 +207,59 @@ void FillAdmissionCache(CacheCoordinator& coordinator, BlockPool& pool, std::int
     }
 }
 
-void MeasureAdmission(std::int32_t pool_size, std::int32_t iterations) {
+void MeasureAdmission(std::int32_t pool_size, std::int32_t iterations, bool measure_no_demand,
+                      bool measure_evict_and_restore) {
     BlockPool pool(pool_size, {1});
     CacheCoordinator coordinator = MakeAdmissionCoordinator(pool);
     FillAdmissionCache(coordinator, pool, pool_size);
     BlockTable table;
-    std::array<GroupDemand, 1> no_demand{GroupDemand{.table = &table}};
-    Measure("admit_no_demand_cached_pool", pool_size, 0, iterations, [&] {
-        const std::optional<AdmissionResult> result =
-            coordinator.Admit(coordinator.Prober().ProbePrefix({}), no_demand, RequestProgress{}, /*copy_in_blocks=*/{},
-                              /*copy_in_point=*/std::nullopt,
-                              /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-        if (!result) {
-            std::abort();
-        }
-        return result->access_epoch;
-    });
-
-    std::array<GroupDemand, 1> demand{GroupDemand{.table = &table, .extent = DenseGrowth{4}}};
-    std::uint64_t next_key = static_cast<std::uint64_t>(pool_size);
-    Measure("admit_small_demand_evict_and_restore", pool_size, 1, iterations, [&] {
-        const std::optional<AdmissionResult> result =
-            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demand, RequestProgress{}, /*copy_in_blocks=*/{},
-                              /*copy_in_point=*/std::nullopt,
-                              /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-        if (!result) {
-            std::abort();
-        }
-        std::uint64_t checksum = result->access_epoch;
-        for (const std::vector<std::int32_t>& page_ids : result->new_page_ids) {
-            for (std::int32_t page_id : page_ids) {
-                checksum += static_cast<std::uint64_t>(page_id);
+    if (measure_no_demand) {
+        std::array<GroupDemand, 1> no_demand{GroupDemand{.table = &table}};
+        Measure("admit_no_demand_cached_pool", pool_size, 0, iterations, [&] {
+            const std::optional<AdmissionResult> result = coordinator.Admit(
+                coordinator.Prober().ProbePrefix({}), no_demand, RequestProgress{}, /*copy_in_blocks=*/{},
+                /*copy_in_point=*/std::nullopt,
+                /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+            if (!result) {
+                std::abort();
             }
-        }
-        coordinator.Free(std::span{&table, std::size_t{1}});
-        CacheBlockRef block = pool.AcquireBlock(/*group_id=*/0);
-        if (!block) {
-            std::abort();
-        }
-        ++next_key;
-        coordinator.GroupPrefixIndex(0).Register(
-            pool, block,
-            CacheKey{.group_id = 0,
-                     .content_hash = ContentHash{"admission-cache-" + std::to_string(next_key)},
-                     .page_offset = 0},
-            /*access_epoch=*/next_key, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
-            /*newly_cached=*/nullptr, /*session=*/nullptr);
-        return checksum;
-    });
+            return result->access_epoch;
+        });
+    }
+
+    if (measure_evict_and_restore) {
+        std::array<GroupDemand, 1> demand{GroupDemand{.table = &table, .extent = DenseGrowth{4}}};
+        std::uint64_t next_key = static_cast<std::uint64_t>(pool_size);
+        Measure("admit_small_demand_evict_and_restore", pool_size, 1, iterations, [&] {
+            const std::optional<AdmissionResult> result = coordinator.Admit(
+                coordinator.Prober().ProbePrefix({}), demand, RequestProgress{}, /*copy_in_blocks=*/{},
+                /*copy_in_point=*/std::nullopt,
+                /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+            if (!result) {
+                std::abort();
+            }
+            std::uint64_t checksum = result->access_epoch;
+            for (const std::vector<std::int32_t>& page_ids : result->new_page_ids) {
+                for (std::int32_t page_id : page_ids) {
+                    checksum += static_cast<std::uint64_t>(page_id);
+                }
+            }
+            coordinator.Free(std::span{&table, std::size_t{1}});
+            CacheBlockRef block = pool.AcquireBlock(/*group_id=*/0);
+            if (!block) {
+                std::abort();
+            }
+            ++next_key;
+            coordinator.GroupPrefixIndex(0).Register(
+                pool, block,
+                CacheKey{.group_id = 0,
+                         .content_hash = ContentHash{"admission-cache-" + std::to_string(next_key)},
+                         .page_offset = 0},
+                /*access_epoch=*/next_key, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+                /*newly_cached=*/nullptr, /*session=*/nullptr);
+            return checksum;
+        });
+    }
 }
 
 // Distinct request epochs with pinned cache entries force admission to inspect
@@ -905,8 +910,10 @@ int main(int argc, char** argv) {
         if (matches("acquire_in_buckets_one_hole_per_parent"))
             tokenspeed::MeasureHostStyleAcquire(pool_size, iterations);
         if (matches("evictable_candidates")) tokenspeed::MeasureEvictableCandidates(pool_size, iterations);
-        if (matches("admit_no_demand_cached_pool") || matches("admit_small_demand_evict_and_restore"))
-            tokenspeed::MeasureAdmission(pool_size, iterations);
+        const bool match_no_demand = matches("admit_no_demand_cached_pool");
+        const bool match_evict_and_restore = matches("admit_small_demand_evict_and_restore");
+        if (match_no_demand || match_evict_and_restore)
+            tokenspeed::MeasureAdmission(pool_size, iterations, match_no_demand, match_evict_and_restore);
         if (matches("admit_small_demand_all_pinned"))
             tokenspeed::MeasurePinnedAdmission(pool_size, std::min(iterations, 100));
         if (matches("num_available_lcm_blocks_cached_pool"))

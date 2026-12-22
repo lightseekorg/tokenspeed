@@ -2123,11 +2123,11 @@ TEST(PrefixCacheIndexParentEntriesTest, PackedParentInvalidatingWatchedSlotResum
         return out;
     };
 
-    // Case 1: Parent 1 holds 3 cached slots with watched slot 0 pinned at the
-    // newest epoch. Invalidating an unwatched sibling must keep parent 1
-    // suspended; invalidating watched slot 0 while a sibling remains must hit
-    // resumeWatchedSlotOnUncount, rescan the epoch, and detach pin_observer.
+    // Case 1: Extra copy keeps b0's refcount above 1 across Invalidate(k0) so
+    // finishRelease does not fire pin_observer and resuming parent 1 depends on
+    // resumeWatchedSlotOnUncount.
     CacheBlockRef b0 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef b0_extra = b0;
     CacheBlockRef b1 = pool.AcquireBlock(kGroupId);
     CacheBlockRef b2 = pool.AcquireBlock(kGroupId);
     ASSERT_EQ(b0->Location(), (CacheBlockLocation{1, 0}));
@@ -2142,32 +2142,31 @@ TEST(PrefixCacheIndexParentEntriesTest, PackedParentInvalidatingWatchedSlotResum
     b1.reset();
     b2.reset();
 
-    // Suspend parent 1 on watched slot 0.
     EXPECT_TRUE(collect_parents().empty());
     EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
 
-    // Invalidating unwatched slot 1 must not resume parent 1.
     ASSERT_TRUE(index.Invalidate(pool, k1));
     EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
 
-    // Invalidating watched slot 0 while k2 remains resumes parent 1 at k2's epoch (10).
     ASSERT_TRUE(index.Invalidate(pool, k0));
     EXPECT_EQ(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)), std::optional<std::uint64_t>{10});
 
-    // b0 is still held as an unpublished private occupant, so scanning suspends
-    // parent 1 for unpublished occupants (watched_slot == -1). Releasing b0 then
-    // wakes parent 1 via ParentReleaseHook without firing a stale pin_observer.
+    // Re-suspend on unpublished occupant; dropping b0_extra (refcount 2 -> 1)
+    // must keep parent 1 suspended until b0 is also released.
     EXPECT_TRUE(collect_parents().empty());
     EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+    b0_extra.reset();
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+    EXPECT_TRUE(collect_parents().empty());
     b0.reset();
     EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{10, 1}}));
 
     ASSERT_TRUE(index.Evict(pool, {1, 2}).has_value());
     ASSERT_EQ(pool.NumEmptyLcmBlocks(), 2);
 
-    // Case 2: Dropping the invalidated watched ref immediately (with no
-    // intermediate scan) must not trigger a stale pin_observer callback.
+    // Case 2: Same refcount > 1 check without an intermediate scan.
     CacheBlockRef c0 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef c0_extra = c0;
     CacheBlockRef c1 = pool.AcquireBlock(kGroupId);
     const std::int32_t parent_id = c0->Location().lcm_block_id;
     ASSERT_EQ(c1->Location().lcm_block_id, parent_id);
@@ -2182,6 +2181,7 @@ TEST(PrefixCacheIndexParentEntriesTest, PackedParentInvalidatingWatchedSlotResum
 
     ASSERT_TRUE(index.Invalidate(pool, m0));
     EXPECT_EQ(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)), std::optional<std::uint64_t>{15});
+    c0_extra.reset();
     c0.reset();
     EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{15, parent_id}}));
 }
