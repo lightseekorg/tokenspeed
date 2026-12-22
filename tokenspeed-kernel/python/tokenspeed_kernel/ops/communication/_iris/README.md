@@ -109,7 +109,9 @@ barrier and system-release publication. The write-through flag on gfx950
 still requires an explicit drain and barrier. Join the gather before reusing
 its output or scratch.
 
-For KVP pulls, only the first wave of program zero publishes readiness.
+KVP pulls support groups of two to eight ranks. A larger mapped group
+keeps its all-reduce state but neither reserves nor claims a pull buffer.
+Only the first wave of program zero publishes readiness.
 Every wave waits for all peers. On gfx1250 each wave also performs a system
 acquire before loading peer payloads. The last program reports completion
 and waits for peers before the next producer can reuse the borrowed input.
@@ -122,6 +124,11 @@ gather or a separate query gather. A distinct group keeps ordinary
 collectives. Ordinary DSA partials pack outside the lent buffer and still
 use all-to-all. Neither this exchange nor the prefill top-k gather enables
 generic column gather across trays.
+
+Startup compiles the KVP pull grids and the gfx1250 MoE scatter and gather
+variants from their launch policies. A dummy extend can skip decode or
+fall outside the row-sharded window. In that case warmup uses the prepared
+buffers to compile without exchanging data or advancing epochs.
 
 At width 7168 BF16, 36 rows fit the 512 KiB staged window, 37 do not.
 For paired MoE outputs the generic gfx1250 producer mailbox holds 128

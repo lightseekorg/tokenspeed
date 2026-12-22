@@ -29,12 +29,13 @@ On both trays, from tokenspeed-kernel, with the same fresh rendezvous ID::
 
 import os
 from datetime import timedelta
+from functools import partial
 
 import pytest
 import torch
 import torch.distributed as dist
 from iris_dist_utils import require_iris
-from utils import assert_no_triton_compile, is_cdna5
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna5
 
 _HIDDEN = 7168
 _LATENT = 3584
@@ -212,6 +213,7 @@ def test_iris_moe_tail_across_hosts(k3):
     )
     from tokenspeed_kernel.ops.gemm import kimi3_latent_projection
     from tokenspeed_kernel.ops.layernorm.triton import rmsnorm
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     state = k3.all_reduce
     rank, device = state.rank_in_group, state.device
@@ -237,7 +239,7 @@ def test_iris_moe_tail_across_hosts(k3):
     assert acquire(136, k3.sharded.output[1:137], _EPS) is None
     assert acquire(136, prefix[:272:2], _EPS) is None
 
-    def refresh(step):
+    def refresh(residual, sources, step):
         gen.manual_seed(123 + step)
         residual.normal_(generator=gen)
         gen.manual_seed(800 * step + rank)
@@ -259,7 +261,7 @@ def test_iris_moe_tail_across_hosts(k3):
         dist.all_gather_into_tensor(projected, shard, group=state.group)
         return (residual.float() + projected.float() + shared.float()).bfloat16()
 
-    def run():
+    def run(residual, inputs, sources):
         for dest, source in zip(inputs, sources, strict=True):
             dest.copy_(source)
         result = k3.moe_tail(
@@ -275,22 +277,49 @@ def test_iris_moe_tail_across_hosts(k3):
         return result.clone()
 
     kernels = (iris_k3moe_pull_scatter, iris_k3moe_push_gather)
-    for rows in (40, 128, 136, 256, 264, 1024, 1032, _ROWS):
+
+    def check_rows(rows):
         residual = prefix[:rows]
         inputs = acquire(rows, residual, _EPS)
         assert inputs is not None and state.owns_outputs(inputs)
         sources = tuple(torch.empty_like(t) for t in inputs)
         if rows in (40, 264, 1032):
-            _exercise(rank, refresh, run, _exact, *kernels)
+            _exercise(
+                rank,
+                partial(refresh, residual, sources),
+                partial(run, residual, inputs, sources),
+                _exact,
+            )
         else:
-            expected = refresh(rows)
-            with assert_no_triton_compile(*kernels):
-                _exact(run(), expected)
+            expected = refresh(residual, sources, rows)
+            _exact(run(residual, inputs, sources), expected)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            check_rows(_ROWS)
+
+    # The first eager request after a full-budget startup can be any bucket.
+    assert_warmup_covers(
+        kernels, warm, check_rows, (512, 40, 128, 136, 256, 264, 1024, 1032, _ROWS)
+    )
+    # A partial shard or an oversized extend never launches the tail.
+    for skipped in (8191, 16384):
+        assert_warmup_covers(
+            kernels,
+            partial(k3.warmup_skipped_collectives, skipped),
+            check_rows,
+            (512, 256, 1032),
+        )
 
 
 def test_iris_kvp_across_hosts(k3):
     """Compare KVP8 prefill rows and decode exchanges to RCCL in rank order."""
-    from amd.gfx950.ops.test_iris_pull_exchange import HEAD_DIM, _records, _same_bits
+    from amd.gfx950.ops.test_iris_pull_exchange import (
+        HEAD_DIM,
+        _check_pull_grid,
+        _records,
+        _same_bits,
+    )
     from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         combine_dcp_attention_partials,
     )
@@ -356,6 +385,15 @@ def test_iris_kvp_across_hosts(k3):
     def check(actual, expected):
         _exact(actual[:-1], expected[:-1])
         assert _same_bits(actual[-1], expected[-1])
+
+    # The dummy extend skips decode. Check the last pack beyond a Wave32
+    # tile as well as both changes of the pull grid.
+    assert_warmup_covers(
+        [_iris_pull_exchange],
+        lambda: k3.warmup_skipped_collectives(_ROWS),
+        lambda words: _check_pull_grid(exchange, words),
+        (132, 16384, 16388, 65536, 65540),
+    )
 
     # Score words with the FP8 query rider, then standalone BF16 query heads.
     for local_rows, tokens in ((8, 1), (96, 17), (1024, 64)):

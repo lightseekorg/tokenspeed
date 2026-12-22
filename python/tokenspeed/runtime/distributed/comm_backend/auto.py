@@ -32,7 +32,10 @@ import logging
 
 import torch
 from tokenspeed_kernel.ops.communication import DeferredExpertRows
-from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
+from tokenspeed_kernel.ops.communication.iris_support import (
+    iris_kernels_supported,
+    iris_pull_group_size_supported,
+)
 from tokenspeed_kernel.ops.quantization import MXFP8Rows
 from tokenspeed_kernel.platform import current_platform
 
@@ -819,12 +822,16 @@ class AutoBackend(CommBackend):
         exchange pulls through that state's peers)."""
         return (
             current_platform().is_cdna4
-            and len(group) <= 8
+            and iris_pull_group_size_supported(len(group))
             and self.can_prepare_all_reduce_buffers(group, torch.bfloat16)
         )
 
     def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
-        if max_bytes <= 0 or self._iris.pull_exchange(group) is not None:
+        if (
+            max_bytes <= 0
+            or not iris_pull_group_size_supported(len(group))
+            or self._iris.pull_exchange(group) is not None
+        ):
             return
         # A model may own the exchange even where we never create a generic
         # one. Retain the joint decode bound, not a second heap allocation.

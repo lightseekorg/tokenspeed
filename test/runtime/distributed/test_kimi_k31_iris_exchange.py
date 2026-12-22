@@ -78,20 +78,21 @@ class _CpuPeers:
         pass
 
 
-def _platform(monkeypatch, arch, *, kvp_size=8):
+def _platform(monkeypatch, arch, *, kvp_size=8, tp_size=8):
     from tokenspeed_kernel.ops.communication import iris
 
     platform = replace(current_platform(), vendor="amd", arch_version=arch)
     monkeypatch.setattr(Platform, "_instance", platform)
     monkeypatch.setattr(iris, "_platform", platform)
+    local_size = 4 if arch == _CDNA5 else 8
     mapping = Mapping(
         rank=0,
-        world_size=8,
-        attn_tp_size=8,
+        world_size=tp_size,
+        attn_tp_size=tp_size,
         attn_kvp_size=kvp_size,
-        moe_tp_size=8,
-        nprocs_per_node=4 if arch == _CDNA5 else 8,
-        nnodes=2 if arch == _CDNA5 else 1,
+        moe_tp_size=tp_size,
+        nprocs_per_node=local_size,
+        nnodes=tp_size // local_size,
     )
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
     return mapping
@@ -109,14 +110,11 @@ def _prepare_decode(group, nbytes):
     )
 
 
-def _prepare_tp8(monkeypatch, backend, arch, *, hidden, latent, rows):
-    """Build the real model and backend state without a GPU process group."""
+def _map_peers(monkeypatch, backend, size):
+    """Replace the process group and symmetric heap, not the preparation policy."""
     from tokenspeed_kernel.ops.communication import _iris
 
-    from tokenspeed.runtime.models.kimi_k3 import prepare_k3_all_reduce_buffers
-
-    mapping = _platform(monkeypatch, arch)
-    peers = _CpuPeers(8)
+    peers = _CpuPeers(size)
     monkeypatch.setattr(backend, "_iris_maps_world", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
@@ -124,6 +122,14 @@ def _prepare_tp8(monkeypatch, backend, arch, *, hidden, latent, rows):
     )
     monkeypatch.setattr(_iris, "get_or_create_context", lambda *, heap_size: torch)
     monkeypatch.setattr(_iris, "IrisGroup", lambda ctx, group, rank, device: peers)
+
+
+def _prepare_tp8(monkeypatch, backend, arch, *, hidden, latent, rows):
+    """Build the real model and backend state without a GPU process group."""
+    from tokenspeed.runtime.models.kimi_k3 import prepare_k3_all_reduce_buffers
+
+    mapping = _platform(monkeypatch, arch)
+    _map_peers(monkeypatch, backend, 8)
     states = {}
     assert prepare_k3_all_reduce_buffers(
         mapping=mapping,
@@ -313,6 +319,37 @@ def test_cdna5_k31_staging_and_producer_windows(monkeypatch, backend):
 
 
 @needs_iris
+@pytest.mark.parametrize("size", [8, 16])
+def test_cdna5_model_pull_group_limit(monkeypatch, backend, size):
+    from tokenspeed.runtime.models.kimi_k3 import prepare_k3_all_reduce_buffers
+
+    mapping = _platform(monkeypatch, _CDNA5, kvp_size=size, tp_size=size)
+    _map_peers(monkeypatch, backend, size)
+    group = mapping.attn.kvp_group
+    states = {}
+    comm.reserve_decode_exchange(group, pull_bytes=1024)
+    # The draft needs more than the target. Both revisit the same state.
+    for nbytes in (128, 1024):
+        assert prepare_k3_all_reduce_buffers(
+            mapping=mapping,
+            hidden_size=7168,
+            routed_hidden_size=3584,
+            max_num_tokens=32,
+            states=states,
+            pull_exchange_max_bytes=nbytes,
+        )
+        assert backend.iris.state(group, torch.bfloat16) is states[group].all_reduce
+    assert backend.claim_model_pull_exchange(group, 0) == 0
+    assert _prepare_decode(group, 1024) == (size == 8)
+    assert comm_ops.lends_exchange_input(1024, group) == (size == 8)
+    if size == 8:
+        assert states[group].pull_exchange.max_bytes == 1024
+    else:
+        assert states[group].pull_exchange is None
+        _check_ordinary_query_gather(monkeypatch, group)
+
+
+@needs_iris
 @pytest.mark.parametrize("arch", [_CDNA4, _CDNA5])
 def test_model_pull_owns_one_heap_budget_and_covers_the_draft(
     monkeypatch, backend, arch
@@ -392,6 +429,11 @@ def test_cdna5_distinct_kvp_group_keeps_ordinary_gather(monkeypatch, backend):
     assert not _prepare_decode(group, query.nbytes)
     assert not comm_ops.lends_exchange_input(query.nbytes, group)
     assert backend.iris.pull_exchange(group) is None
+    _check_ordinary_query_gather(monkeypatch, group)
+
+
+def _check_ordinary_query_gather(monkeypatch, group):
+    query = torch.arange(48, dtype=torch.uint8).view(3, 2, 8)
 
     def gather(output, input, *, group):
         output.view(len(group), *input.shape).copy_(
@@ -404,7 +446,7 @@ def test_cdna5_distinct_kvp_group_keeps_ordinary_gather(monkeypatch, backend):
     monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
     assert torch.equal(
         comm.gather_query_heads_rank_major(query, group),
-        torch.stack([query + rank for rank in range(4)]),
+        torch.stack([query + rank for rank in group]),
     )
 
 

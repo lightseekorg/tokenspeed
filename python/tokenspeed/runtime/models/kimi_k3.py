@@ -80,6 +80,7 @@ from tokenspeed_kernel.ops.attention.mla import (
 from tokenspeed_kernel.ops.communication import allreduce_fusion_lane
 from tokenspeed_kernel.ops.communication.flashinfer import get_flashinfer_moe_alltoall
 from tokenspeed_kernel.ops.communication.iris_support import (
+    iris_pull_group_size_supported,
     iris_settings,
     k3_kernels_supported,
 )
@@ -2435,6 +2436,13 @@ def prepare_k3_all_reduce_buffers(
         staged_max_numel = min(
             staged_max_numel, IRIS_ALL_REDUCE_MAX_BYTES // torch.bfloat16.itemsize
         )
+        # A mapped group can reduce even when it is too large for KVP pulls.
+        # Apply the same limit when a draft revisits the target's state.
+        model_pull = group == mapping.attn.tp_group and iris_pull_group_size_supported(
+            len(group)
+        )
+        if not model_pull:
+            pull_exchange_max_bytes = 0
         state = states.get(group)
         if state is not None:
             all_reduce_too_small = (
@@ -2476,7 +2484,7 @@ def prepare_k3_all_reduce_buffers(
             ):
                 raise RuntimeError("Cannot grow a prepared K3 Iris state")
             return True
-        if group == mapping.attn.tp_group:
+        if model_pull:
             # The device reserved the largest live target/draft KVP exchange.
             # Fold that exact group's reservation into the model's first heap.
             pull_exchange_max_bytes = backend.claim_model_pull_exchange(
@@ -5870,6 +5878,11 @@ class KimiLinearModel(nn.Module):
             hidden_states = input_embeds
         else:
             hidden_states = self._embed(input_ids)
+
+        if is_warming_up():
+            state = self.iris_states.get(self.mapping.attn.tp_group)
+            if state is not None:
+                state.warmup_skipped_collectives(hidden_states.shape[0])
 
         if (
             self.decode_final is not None

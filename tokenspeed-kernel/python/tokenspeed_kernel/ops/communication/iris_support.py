@@ -85,6 +85,11 @@ def iris_kernels_supported(platform: PlatformInfo) -> bool:
     return platform.is_amd and platform.arch_version in IRIS_ARCHES
 
 
+def iris_pull_group_size_supported(world_size: int) -> bool:
+    """Whether a pull exchange can address all ranks of this group."""
+    return 2 <= world_size <= 8
+
+
 def k3_kernels_supported(platform: PlatformInfo) -> bool:
     """Whether K3 row-sharded and AttnRes kernels build for this target."""
     return platform.is_amd and platform.arch_version in K3_ARCHES

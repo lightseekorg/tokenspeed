@@ -27,7 +27,15 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_subgroup_any,
     iris_arch_policy,
 )
+from tokenspeed_kernel.ops.communication.iris_support import (
+    iris_pull_group_size_supported,
+)
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.warmup import (
+    compile_registered_variants,
+    kernel_launcher,
+    register_triton_warmup,
+)
 from tokenspeed_kernel.workspace import persistent_workspace_region
 
 hip_utils = triton.language.extra.hip.utils
@@ -307,14 +315,34 @@ def _words(nbytes: int) -> int:
     return (nbytes + 15) // 16 * 4
 
 
+_PULL_SMALL_WORDS = 16384
+_PULL_MEDIUM_WORDS = 65536
+
+
 def _launch_shape(words: int) -> tuple[int, int]:
     """Subgroups and tiles per program for a ``words``-word share: one-subgroup
     programs spread a small exchange over the most compute units."""
-    if words <= 16384:
+    if words <= _PULL_SMALL_WORDS:
         return 1, 1
-    if words <= 65536:
+    if words <= _PULL_MEDIUM_WORDS:
         return 2, 1
     return 2, 2
+
+
+def _pull_variants(args) -> tuple[dict, ...]:
+    """Compile each shape a 16-byte-aligned share can reach in this buffer."""
+    variants = []
+    for words in (4, _PULL_SMALL_WORDS + 4, _PULL_MEDIUM_WORDS + 4):
+        if words > args["buffer_ptr"].numel():
+            break
+        warps, iters = _launch_shape(words)
+        variants.append(
+            {"NUM_WARPS": (warps,), "num_warps": (warps,), "ITERS": (iters,)}
+        )
+    return tuple(variants)
+
+
+register_triton_warmup(_iris_pull_exchange, variants=_pull_variants)
 
 
 def _combine_warps(records: int) -> int:
@@ -342,8 +370,9 @@ class IrisPullExchange:
 
     def __init__(self, peers: IrisGroup, max_bytes: int) -> None:
         platform = current_platform()
-        if not (platform.is_cdna4 or platform.is_cdna5) or not (
-            2 <= peers.world_size <= 8
+        if not (
+            (platform.is_cdna4 or platform.is_cdna5)
+            and iris_pull_group_size_supported(peers.world_size)
         ):
             raise ValueError(
                 "Iris pull exchanges need two to eight CDNA4 or CDNA5 ranks, got "
@@ -361,7 +390,8 @@ class IrisPullExchange:
         self._arch = iris_arch_policy()
         # One 16-byte pack per lane. Resolve the grid stride at preparation,
         # not by querying the active Triton driver on every decode step.
-        self._tile_words = 4 * (32 if platform.is_cdna5 else 64)
+        subgroup_size = triton.runtime.driver.active.get_current_target().warp_size
+        self._tile_words = 4 * subgroup_size
         self.peers = peers
         self.buffer = peers.ctx.zeros((words,), dtype=torch.int32)
         self.ready = peers.ctx.zeros((peers.world_size,), dtype=torch.int32)
@@ -476,9 +506,21 @@ class IrisPullExchange:
         )
         return output
 
+    def warmup(self) -> None:
+        """Compile gather and all-to-all variants without sending a payload."""
+        _, args, options = self._pull_launch(self.buffer, self.buffer.numel(), 0)
+        compile_registered_variants(_iris_pull_exchange, *args, **options)
+
     def _pull(self, output: torch.Tensor, words: int, source_offset: int) -> None:
+        grid, args, options = self._pull_launch(output, words, source_offset)
+        kernel_launcher(_iris_pull_exchange, grid)(*args, **options)
+
+    def _pull_launch(
+        self, output: torch.Tensor, words: int, source_offset: int
+    ) -> tuple[tuple[int], tuple, dict]:
         warps, iters = _launch_shape(words)
-        _iris_pull_exchange[(triton.cdiv(words, self._tile_words * warps * iters),)](
+        grid = (triton.cdiv(words, self._tile_words * warps * iters),)
+        args = (
             output.view(-1).view(torch.int32),
             self.buffer,
             self.ready,
@@ -487,6 +529,8 @@ class IrisPullExchange:
             self.peers.addresses,
             words,
             source_offset,
+        )
+        options = dict(
             RANK=self.peers.rank,
             WORLD=self.peers.world_size,
             ITERS=iters,
@@ -494,3 +538,4 @@ class IrisPullExchange:
             PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
             num_warps=warps,
         )
+        return grid, args, options

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.iris_support import (
+    iris_settings,
     k3_kernels_supported,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -443,6 +444,21 @@ class K3IrisState:
                 self._latent_down_sync = torch.zeros(
                     16, dtype=torch.int32, device=all_reduce.device
                 )
+
+    def warmup_skipped_collectives(self, rows: int) -> None:
+        """Compile routes the dummy forward of ``rows`` rows can bypass."""
+        platform = current_platform()
+        if not platform.is_cdna5:
+            return
+        # A full-budget extend need not visit KVP decode at all.
+        if self.pull_exchange is not None:
+            self.pull_exchange.warmup()
+        # Only whole shards inside the prepared window reach the ordinary
+        # MoE launches, which warm all three row buckets together.
+        if self.sharded is not None:
+            minimum = iris_settings(platform).row_shard_min_tokens
+            if rows % 8 or not minimum <= rows <= self.sharded.output.shape[0]:
+                self.sharded.warmup_moe_tail()
 
     def _lamport_moe_shapes(self, shapes: tuple[tuple[int, ...], ...]) -> bool:
         return (

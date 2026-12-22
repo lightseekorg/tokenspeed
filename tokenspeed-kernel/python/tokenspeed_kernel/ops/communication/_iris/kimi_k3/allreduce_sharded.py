@@ -24,6 +24,7 @@ import math
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from tokenspeed_kernel._triton import gl, gluon, triton
@@ -39,6 +40,11 @@ from tokenspeed_kernel.ops.communication.iris_support import (
 )
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.warmup import (
+    compile_registered_variants,
+    kernel_launcher,
+    register_triton_warmup,
+)
 
 hip_utils = triton.language.extra.hip.utils
 
@@ -121,6 +127,34 @@ def _k3_launch_row(rows: int) -> tuple[int, K3LaunchConfig, int]:
 def k3_launch_config(rows: int) -> K3LaunchConfig:
     """Return the launch shape for a call within this target's sharded window."""
     return _k3_launch_row(rows)[1]
+
+
+def _moe_warmup_variants(args, *, scatter: bool) -> tuple[dict, ...]:
+    """Keep each grid paired with its tile and both Gluon warp arguments."""
+    variants = []
+    for _, launch, _ in _K3_LAUNCHES[current_platform().arch_version]:
+        if scatter:
+            programs, block, warps = (
+                launch.reduce_programs,
+                launch.reduce_block,
+                launch.reduce_warps,
+            )
+        else:
+            programs, block, warps = (
+                launch.gather_programs,
+                launch.gather_block,
+                launch.gather_warps,
+            )
+        variant = {
+            "NUM_PROGRAMS": (programs,),
+            "BLOCK_ELEMENTS": (block,),
+            "NUM_WARPS": (warps,),
+            "num_warps": (warps,),
+        }
+        if variant not in variants:
+            variants.append(variant)
+    # gfx950's row ranges differ only in mix policy, not in these launches.
+    return tuple(variants) if len(variants) > 1 else ()
 
 
 def k3_fuses_mix(rows: int, num_valid_blocks: int) -> bool:
@@ -442,6 +476,14 @@ def iris_k3moe_push_gather(
         PUBLISH_WITH_RELEASE,
         WAIT_STORES=WAIT_STORES,
     )
+
+
+register_triton_warmup(
+    iris_k3moe_pull_scatter, variants=partial(_moe_warmup_variants, scatter=True)
+)
+register_triton_warmup(
+    iris_k3moe_push_gather, variants=partial(_moe_warmup_variants, scatter=False)
+)
 
 
 @gluon.jit
@@ -2125,8 +2167,33 @@ class IrisAllReduceShardedState:
             eps=eps,
             shared_reduced=shared_reduced is not None,
         )
-        launch = k3_launch_config(rows)
-        iris_k3moe_push_gather[(launch.gather_programs,)](
+        self._gather_moe_rows(
+            projected,
+            shared,
+            prefix,
+            output,
+            prefix_is_sharded=prefix_is_sharded,
+            compile_only=False,
+        )
+        return output
+
+    def _gather_moe_rows(
+        self,
+        projected,
+        shared,
+        prefix,
+        output,
+        *,
+        prefix_is_sharded: bool,
+        compile_only: bool,
+    ) -> None:
+        launch = k3_launch_config(output.shape[0])
+        gather = (
+            partial(compile_registered_variants, iris_k3moe_push_gather)
+            if compile_only
+            else kernel_launcher(iris_k3moe_push_gather, (launch.gather_programs,))
+        )
+        gather(
             projected,
             shared,
             prefix,
@@ -2134,7 +2201,7 @@ class IrisAllReduceShardedState:
             self.gather_flags,
             *self.heap_bases,
             RANK=self.rank,
-            LOCAL_ROWS=local_rows,
+            LOCAL_ROWS=output.shape[0] // 8,
             BLOCK_ELEMENTS=launch.gather_block,
             NUM_PROGRAMS=launch.gather_programs,
             NUM_WARPS=launch.gather_warps,
@@ -2144,7 +2211,24 @@ class IrisAllReduceShardedState:
             num_warps=launch.gather_warps,
             WAIT_STORES=self._arch.wait_stores,
         )
-        return output
+
+    def warmup_moe_tail(self) -> None:
+        """Compile the replicated-prefix tail when the startup batch skips it.
+
+        Only the tensor types and alignment matter. Reuse prepared pointers
+        without launching a collective, changing flags or touching live rows.
+        """
+        self._scatter_moe_rows(
+            self.output.shape[0], shared_reduced=False, compile_only=True
+        )
+        self._gather_moe_rows(
+            self.output,
+            self.pull.scratch,
+            self.output,
+            self.output,
+            prefix_is_sharded=False,
+            compile_only=True,
+        )
 
     def moe_tail_mix(
         self,
@@ -2715,6 +2799,31 @@ class IrisAllReduceShardedState:
                         return False
         return True
 
+    def _scatter_moe_rows(
+        self, rows: int, *, shared_reduced: bool, compile_only: bool
+    ) -> None:
+        launch = k3_launch_config(rows)
+        scatter = (
+            partial(compile_registered_variants, iris_k3moe_pull_scatter)
+            if compile_only
+            else kernel_launcher(iris_k3moe_pull_scatter, (launch.reduce_programs,))
+        )
+        scatter(
+            self.pull.producer.data,
+            self.pull.scratch,
+            self.reduce_flags,
+            *self.heap_bases,
+            RANK=self.rank,
+            ROWS=rows,
+            FIRST_WIDTH=3584,
+            SECOND_WIDTH=0 if shared_reduced else 7168,
+            BLOCK_ELEMENTS=launch.reduce_block,
+            NUM_PROGRAMS=launch.reduce_programs,
+            NUM_WARPS=launch.reduce_warps,
+            PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
+            num_warps=launch.reduce_warps,
+        )
+
     def _moe_tail_reduce_project(
         self,
         rows: int,
@@ -2741,22 +2850,7 @@ class IrisAllReduceShardedState:
         shared = scratch[routed_elements : routed_elements + shared_elements].view(
             local_rows, 7168
         )
-        launch = k3_launch_config(rows)
-        iris_k3moe_pull_scatter[(launch.reduce_programs,)](
-            self.pull.producer.data,
-            scratch,
-            self.reduce_flags,
-            *self.heap_bases,
-            RANK=self.rank,
-            ROWS=rows,
-            FIRST_WIDTH=3584,
-            SECOND_WIDTH=0 if shared_reduced else 7168,
-            BLOCK_ELEMENTS=launch.reduce_block,
-            NUM_PROGRAMS=launch.reduce_programs,
-            NUM_WARPS=launch.reduce_warps,
-            PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
-            num_warps=launch.reduce_warps,
-        )
+        self._scatter_moe_rows(rows, shared_reduced=shared_reduced, compile_only=False)
         normalized = (
             rmsnorm(routed, norm_weight, eps, residual=None, out=routed)
             if norm_weight is not None
