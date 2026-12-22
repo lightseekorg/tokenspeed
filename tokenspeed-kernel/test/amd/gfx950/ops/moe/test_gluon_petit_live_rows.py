@@ -22,11 +22,10 @@
 
 Every Petit launch reads one int32 pair per device
 (``gluon_petit_live_requests``). Created by a first launch inside a CUDA graph
-capture, its (1, 1) fill would only be recorded, so every eager launch after
-that capture read uninitialized counts and dispatched an arbitrary row count
-(the illegal memory access of the permuted-placement test when it ran alone,
-its placed layer captured before any eager Petit call). The workspace build
-now creates the pair eagerly, and a first request under capture raises.
+capture, its (1, 1) fill would only be recorded, so an eager launch after that
+capture read uninitialized counts, dispatched an arbitrary row count and
+faulted with an illegal memory access. The workspace build now creates the
+pair eagerly, and a first request under capture raises.
 """
 
 from __future__ import annotations

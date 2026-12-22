@@ -116,12 +116,22 @@ def zero_padded_rows(
 ) -> None:
     """Zero rows ``num_tokens * live_requests[0] // live_requests[1]`` and on.
 
-    ``out`` is a row-strided ``[num_tokens, width]`` tensor with contiguous
-    columns whose rows past the live count a kernel left unwritten (Gluon
-    Petit's Combine writes only the live rows of a padded graph replay).
-    ``live_requests`` is the device int32 (live, padded) request pair, read
-    when the kernel runs, so a captured graph zeroes each replay's own filler
-    rows; (1, 1) zeroes none. One program a row; live rows return at once.
+    The pair is read when the kernel runs, so a captured graph zeroes each
+    replay's own filler rows; (1, 1) zeroes none. One program a row; live rows
+    return at once.
+
+    Args:
+        out: Row-strided ``[num_tokens, width]`` tensor with contiguous columns
+            whose rows past the live count a kernel left unwritten (Gluon
+            Petit's Combine writes only the live rows of a padded graph
+            replay).
+        num_tokens: The number of rows of ``out``.
+        live_requests: The device's int32 ``(live, padded)`` request pair.
+
+    Raises:
+        ValueError: ``out`` is not a CUDA ``[num_tokens, width]`` tensor with
+            contiguous columns, or ``live_requests`` is not a contiguous int32
+            pair on ``out``'s device.
     """
     if (
         out.ndim != 2

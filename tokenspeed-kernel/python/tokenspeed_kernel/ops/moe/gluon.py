@@ -4098,19 +4098,20 @@ def _zero_filler_rows(out: torch.Tensor, num_tokens: int) -> None:
 
     The finalized output is zeroed before Petit's launches (Combine then
     writes only the live rows); deferred-finalize routes, which Petit
-    allocates, after them. (Gluon Petit defers finalize nowhere on AMD:
-    ``supports_deferred_cuda_finalize`` is NVIDIA's.)
+    allocates, after them. Muse Spark's attention-DP MoE takes the deferred
+    routes.
 
     A padded graph replay that writes its (live, padded) pair
     (``gluon_petit_live_requests``) has Petit dispatch and combine only the
     first ``num_tokens * live // padded`` rows. The rows after them would
     otherwise keep whatever the graph pool held, and the filler rows carry
-    them through every later layer to the logits, where an all-NaN row's
-    argmax is the -1 sentinel (``ops.sampling.argmax``). Zeroed, a filler
-    row's routed output is no expert's, as DeepGEMM MegaMoE's is. Eager calls
-    always run at (1, 1), so only a captured call zeroes, in the graph; an
-    eager startup-warmup call launches it too (zeroing nothing at (1, 1)) so
-    the kernel is compiled before any capture.
+    them through every later layer, where a non-finite row becomes an
+    out-of-range index (the gfx950 top-k writes ``n_routed_experts`` as every
+    id of such a row). Zeroed, a filler row's routed output is no expert's,
+    as DeepGEMM MegaMoE's is. Eager calls always run at (1, 1), so only a
+    captured call zeroes, in the graph; an eager startup-warmup call launches
+    it too (zeroing nothing at (1, 1)) so the kernel is compiled before any
+    capture.
     """
     if num_tokens and (torch.cuda.is_current_stream_capturing() or is_warming_up()):
         from tokenspeed_kernel.ops.moe._triton.row_mask import zero_padded_rows
