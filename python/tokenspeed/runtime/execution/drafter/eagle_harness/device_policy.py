@@ -40,8 +40,9 @@ verify every drafted node.
 
 A round, on one stream (every launch graph-capturable, sizes on the device):
 
-0. On the host, eagerly: ``next_round`` (the round count, and exec mode 1's
-   benchmark batch size).
+0. On the host, eagerly: ``next_round`` (the round count, a prefill join's
+   cap batch size and context bucket, and exec mode 1's benchmark batch
+   size).
 1. ``begin_round``: depth 0's decision, depth 1's slots (a width table
    round: every depth's slots and go flags and the round's counts, which its
    decisions leave as they are; its slots queue no work deltas).
@@ -245,6 +246,7 @@ def _round_verify_cap_kernel(
     w_table_ptr,
     w_table_buckets,
     bucket_ptr,
+    join_bucket_ptr,
     BATCH_SIZE: tl.constexpr,
     VERIFY_CAP: tl.constexpr,
 ):
@@ -254,14 +256,17 @@ def _round_verify_cap_kernel(
     size's ``cap`` (``cap_batch_size``, 0: the round's own batch size) and,
     with a verify width table that varies with context (``w_table_buckets``
     > 0 columns per batch size), at most its (cap batch size, context
-    bucket ``bucket``) entry. A round of no live request stores nothing."""
+    bucket) entry: the joined batch's ``join_bucket`` (-1: none, the
+    round's own ``bucket``). A round of no live request stores nothing."""
     bs = tl.load(state_ptr + BATCH_SIZE)
     if bs > 0:
         cap_bs = tl.load(cap_batch_size_ptr)
         cap_bs = tl.where(cap_bs > 0, cap_bs, bs)
         cap = tl.load(cap_ptr + cap_bs)
         if w_table_buckets > 0:
-            column = tl.minimum(tl.maximum(tl.load(bucket_ptr), 0), w_table_buckets - 1)
+            bucket = tl.load(join_bucket_ptr)
+            bucket = tl.where(bucket >= 0, bucket, tl.load(bucket_ptr))
+            column = tl.minimum(tl.maximum(bucket, 0), w_table_buckets - 1)
             cap = tl.minimum(
                 cap,
                 tl.load(w_table_ptr + cap_bs.to(tl.int64) * w_table_buckets + column),
@@ -801,7 +806,7 @@ class DevicePolicy:
         # cap (the tables hold a tree's), which bounds its verify floor and
         # history; select_verify's round reads its (batch size, mean cached
         # length // table step) entry when some batch size's caps vary with
-        # the context.
+        # the context (a prefill join's: the joined batch's, next_round).
         # Only a published verify_num is capped: elsewhere a table would only
         # bound the history (and the verify floor) of full-window verifies.
         if w_table is not None and not self.publishes_verify_num:
@@ -854,8 +859,12 @@ class DevicePolicy:
         self._w_table = torch.tensor(
             w_caps or [[verify_num]], dtype=torch.int32, device=device
         )
-        # The round's context bucket of the verify width table (begin_round).
+        # The round's context bucket of the verify width table (begin_round),
+        # and a prefill-only round's joined batch's (-1: none; next_round),
+        # with its value as last written (on the host).
         self._w_bucket = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._join_bucket = torch.full((1,), -1, dtype=torch.int32, device=device)
+        self._join_bucket_host = -1
         if self.w_table_buckets > 0:
             # Compiled and loaded here: begin_round's first launch may be
             # inside a graph capture. No live request: bucket 0.
@@ -903,14 +912,24 @@ class DevicePolicy:
         self.ranked = self._ranked
         self.flat = self._state[_FLAT : _FLAT + 1]
 
-    def next_round(self, batch_size: int, cap_batch_size: int | None = None) -> None:
+    def next_round(
+        self,
+        batch_size: int,
+        cap_batch_size: int | None = None,
+        context_len: int | None = None,
+    ) -> None:
         """On the host before each round (its ``begin_round``) of
         ``batch_size`` requests (0: none): counts it, and in exec mode 1 reads
         the benchmark's batch size at its first round past one request, which
         a batch cut may read. Its verify takes the caps of ``cap_batch_size``
         requests (None: its own): a prefill-only round's requests join a
-        decode batch, whose next verify reads their trees. A load or cap
-        batch size write (on change) is enqueued on the current stream,
+        decode batch, whose next verify reads their trees. Such a round's
+        context bucket is then the joined batch's mean context length
+        ``context_len`` // the table's step (None: the round's own, which
+        the joined batch's long contexts would not narrow); the host's
+        estimate counts whole pages, so at a bucket's edge it may read the
+        next bucket where the device's mean would not. A load, cap batch
+        size or bucket write (on change) is enqueued on the current stream,
         which every later round's select_verify follows.
 
         Raises:
@@ -922,6 +941,14 @@ class DevicePolicy:
         if cap_bs != self._cap_batch_size_host:
             self._cap_batch_size.fill_(cap_bs)
             self._cap_batch_size_host = cap_bs
+        join_bucket = -1
+        if cap_bs > 0 and self.w_table_buckets > 0 and context_len is not None:
+            join_bucket = min(
+                context_len // self.w_table_step, self.w_table_buckets - 1
+            )
+        if join_bucket != self._join_bucket_host:
+            self._join_bucket.fill_(join_bucket)
+            self._join_bucket_host = join_bucket
         if self._benchmark_pending and batch_size > 1:
             benchmark_batch_size = first_rank_value(
                 self._benchmark_batch_size, self.file_group
@@ -1096,6 +1123,7 @@ class DevicePolicy:
             self._w_table,
             self.w_table_buckets,
             self._w_bucket,
+            self._join_bucket,
             BATCH_SIZE=_BATCH_SIZE,
             VERIFY_CAP=_VERIFY_CAP,
         )

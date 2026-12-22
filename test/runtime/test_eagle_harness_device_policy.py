@@ -761,10 +761,21 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
     # one request joining a batch: the joined batch's entry.
     policy.next_round(1, 2)
     assert capped(1, 0) == 4
+    # At the joined batch's mean context: its bucket, not the round's own.
+    policy.next_round(1, 2, 1536)
+    assert capped(1, 0) == 8
+    policy.next_round(1, 2, 512)
+    assert capped(1, 1536) == 4
+    policy.next_round(1, 2, 9000)  # past the table: its last bucket
+    assert capped(1, 0) == 8
     policy.next_round(1, 1000)  # past the policy's batches: its largest
     assert int(policy._cap_batch_size.item()) == policy.max_bs
     policy.next_round(1)
     assert capped(1, 0) == s.verify
+    # A round of its own batch keeps its own bucket.
+    policy.next_round(2, 2, 1536)
+    assert int(policy._join_bucket.item()) == -1
+    assert capped(2, 0, 0) == 4
 
 
 @pytest.mark.skipif(

@@ -1839,6 +1839,43 @@ def test_a_prefill_joining_a_capped_batch_drafts_at_its_cap(tmp_path, graphs) ->
 
 @needs_host_chain
 @torch.inference_mode()
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_a_prefill_joining_a_long_batch_takes_its_context_cap(tmp_path) -> None:
+    """A prefill-only round's short requests join a decode batch at long
+    contexts: its verify takes the joined batch's entry at the joined mean
+    context (the host's, as its W=0 decision reads), not at its own
+    requests' short context, whose wider entry the whole batch would verify."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    # The round's cached lengths (below 2048) read bucket 0 on the device.
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 2048, "caps": {"2": [8, 4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    assert drafter.reads_mean_context_len
+    rng = random.Random(7)
+    for _ in range(3):
+        rounds.draft(2, rng, slots=[0, 1])
+        buffers.mean_context_len = 4000
+        rounds.finish_round(2)
+        drafter.complete_round()
+        # One request at 100 joins: three at (4000 * 2 + 100) // 3, bucket 1.
+        buffers.mean_context_len = 100
+        _prefill_round(rounds, rng, [2])
+        assert drafter._decode_ctx == 2700
+        assert drafter.policy._join_bucket_host == 1
+        state = drafter.policy._state
+        assert int(state[device_policy_module._VERIFY_CAP].item()) == 4
+        assert int(drafter.policy.verify_num.item()) <= 4
+
+
+@needs_host_chain
+@torch.inference_mode()
 def test_consecutive_prefills_take_the_cap_of_the_batch_they_all_join(
     tmp_path,
 ) -> None:

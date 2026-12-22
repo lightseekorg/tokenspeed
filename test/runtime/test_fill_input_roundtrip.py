@@ -324,7 +324,7 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
 
 def test_mean_context_len_counts_the_pages_requests_hold(buffers):
     """The host's estimate of a batch's mean context (EAGLE-Harness W=0
-    rounds read it): the pages each request holds in the context group, the
+    rounds and a prefill join's verify cap read it): the pages each request holds in the context group, the
     forward's tokens included, times the tokens per page."""
     ib, runtime = buffers
     assert ib.mean_context_len == 0

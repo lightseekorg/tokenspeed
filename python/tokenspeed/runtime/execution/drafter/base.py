@@ -146,7 +146,8 @@ class BaseDrafter:
         """Whether the drafter reads the batch's host context estimate
         (``InputBuffers.mean_context_len``), which the executor computes from
         the block tables each forward only for a drafter that does
-        (``InputBuffers.context_group``; EAGLE-Harness W=0 rounds)."""
+        (``InputBuffers.context_group``; EAGLE-Harness W=0 rounds and a
+        prefill join's verify cap)."""
         return False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``

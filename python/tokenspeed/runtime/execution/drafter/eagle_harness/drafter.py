@@ -694,8 +694,13 @@ class EagleHarness(Eagle4):
     @override
     def reads_mean_context_len(self) -> bool:
         """W=0 rounds read the table's entry for the batch's mean context
-        length (``_skip_round``); nothing else reads the host estimate."""
-        return self._w0_from > 0
+        length (``_skip_round``), and a prefill-only round's verify cap the
+        joined batch's context bucket of a table that varies with context
+        (``DevicePolicy.next_round``); nothing else reads the host estimate."""
+        policy = self.policy
+        return self._w0_from > 0 or (
+            isinstance(policy, DevicePolicy) and policy.w_table_buckets > 0
+        )
 
     def _allocate(
         self, max_bs: int, topk: int, depth: int, nodes: int, verify: int
@@ -975,7 +980,8 @@ class EagleHarness(Eagle4):
                 )
                 self._accept_stats.open_round(bs, num_extends > 0, skip)
             if not skip:
-                self.policy.next_round(bs, self._cap_batch_size(bs, num_extends))
+                # A joined batch's verify takes its caps at its context.
+                self.policy.next_round(bs, joined, ctx_len)
                 self._round_published = True
             if self._round_stats is not None:
                 width = chain_table_width(self.harness.chain_width_table, bs)
