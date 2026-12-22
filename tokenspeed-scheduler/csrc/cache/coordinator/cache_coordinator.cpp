@@ -1046,8 +1046,16 @@ bool CacheCoordinator::HasDeviceCapacityForAnyFirstChunk() const {
         const auto group_id = static_cast<std::uint32_t>(i);
         const std::int32_t free_slots = pool.NumFreeSlots(group_id);
         const PrefixCacheIndex& index = groups[i].Index();
+        // When peer cache exports can release Device pins off-thread
+        // (ReusesDevicePins() is false), a released block stays counted in
+        // NumPinnedEntries() until PeerPinRelease::Close() finishes, even
+        // though block.unique() is already true and AdmissionPlanner can evict
+        // it. Match AdmissionPlanner::fitWithEviction() by falling back to
+        // PotentiallyEvictableEntries().
         const std::int64_t evictable =
-            std::max<std::int64_t>(0, std::int64_t{index.NumEntries(pool)} - index.NumPinnedEntries(pool));
+            store_.ReusesDevicePins()
+                ? std::max<std::int64_t>(0, std::int64_t{index.NumEntries(pool)} - index.NumPinnedEntries(pool))
+                : static_cast<std::int64_t>(index.PotentiallyEvictableEntries(pool));
         if (pool.IsL1MappedHostGroup(group_id)) {
             if (free_slots == 0 && evictable == 0) {
                 return false;

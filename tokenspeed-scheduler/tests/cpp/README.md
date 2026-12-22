@@ -276,7 +276,7 @@ with `NextExecutionPlan` and `Advance`. Build the target as described in
 Pass arguments in the following order:
 
 ```text
-ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS full_slots|kv_full
+ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS full_slots|kv_full|kv_one_free_page
 ```
 
 The final argument selects the capacity condition:
@@ -285,7 +285,11 @@ The final argument selects the capacity condition:
   mode verifies that queued prompts neither trigger `CacheCoordinator::Admit`
   nor cause superlinear planning cost.
 - `kv_full` leaves request slots open while pinning all remaining Device
-  pages, causing queued prompts to hit sustained KV capacity rejection.
+  pages, causing queued prompts to hit sustained KV capacity rejection and stop
+  scanning after the first capacity-blocked candidate.
+- `kv_one_free_page` leaves request slots open and keeps one free Device page
+  while every waiting prompt needs five pages, so head-of-line bypass cannot
+  stop early and the scan must stay linear across the waiting queue.
 
 ## Benchmark prefix hit reacquisition and all-pinned rejection
 
@@ -324,7 +328,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
 - `instructions` uses Callgrind to count instructions in the scheduler's API
   calls (`SubmitRequests`, `NextExecutionPlan`, and `Advance`) and in
   `CacheCoordinator::Admit` on reduced full-cache, decode, and waiting-queue
-  workloads. It also counts instructions in `HostStatsWorkload::RunQueryStep`,
+  (`full_slots` and `kv_full`) workloads, plus
+  `WaitingQueueWorkload::RunKvOneFreePageRound` with `CacheCoordinator::Admit`
+  for the single-free-page bypass scan. It also counts instructions in `HostStatsWorkload::RunQueryStep`,
   including an inclusive check on `HostCache::NumPinnedHostCachedBlocks`, and
   `HostStatsWorkload::RunMutationStep`, including
   `HostCache::CacheHostBlock`, for Host L2 summaries and writes. On multi-group

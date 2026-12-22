@@ -78,6 +78,9 @@ HOST_MUTATION_FUNCTIONS = (
     "tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(",
 )
 HOST_REGISTER_FUNCTION = "tokenspeed::HostCache::CacheHostBlock("
+WAITING_KV_ONE_FREE_PAGE_FUNCTIONS = (
+    "tokenspeed::benchmark::WaitingQueueWorkload::RunKvOneFreePageRound(",
+)
 AGED_ADMIT_FUNCTIONS = ("tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(",)
 HIT_REACQUIRE_FUNCTIONS = (
     "tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(",
@@ -113,6 +116,10 @@ HOST_QUERY_METRICS: tuple[tuple[str, str | None], ...] = (
 HOST_MUTATION_METRICS: tuple[tuple[str, str | None], ...] = (
     ("mutate", None),
     ("register", HOST_REGISTER_FUNCTION),
+)
+WAITING_KV_ONE_FREE_PAGE_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("admit", ADMIT_FUNCTION),
 )
 AGED_ADMIT_METRICS: tuple[tuple[str, str | None], ...] = (("admit", ADMIT_FUNCTION),)
 HIT_AND_PINNED_METRICS: tuple[tuple[str, str | None], ...] = (
@@ -359,6 +366,42 @@ INSTRUCTION_CASES = (
         25,
         API_FUNCTIONS,
         SCHEDULER_API_METRICS,
+    ),
+    InstructionCase(
+        "waiting_kv_full_256",
+        WAITING_QUEUE,
+        ("8", "256", "256", "1", "kv_full"),
+        2,
+        6,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
+    ),
+    InstructionCase(
+        "waiting_kv_full_1024",
+        WAITING_QUEUE,
+        ("8", "1024", "256", "1", "kv_full"),
+        2,
+        6,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
+    ),
+    InstructionCase(
+        "waiting_kv_one_free_page_256",
+        WAITING_QUEUE,
+        ("8", "256", "256", "1", "kv_one_free_page"),
+        2,
+        6,
+        WAITING_KV_ONE_FREE_PAGE_FUNCTIONS,
+        WAITING_KV_ONE_FREE_PAGE_METRICS,
+    ),
+    InstructionCase(
+        "waiting_kv_one_free_page_1024",
+        WAITING_QUEUE,
+        ("8", "1024", "256", "1", "kv_one_free_page"),
+        2,
+        6,
+        WAITING_KV_ONE_FREE_PAGE_FUNCTIONS,
+        WAITING_KV_ONE_FREE_PAGE_METRICS,
     ),
     InstructionCase(
         "aged_cache_128_dspark",
@@ -637,6 +680,38 @@ SCALING_CHECKS = (
         "waiting_full_slots_1024",
         4.50,
         "steady-state decode rounds scale at most linearly with waiting queue length",
+    ),
+    ScalingCheck(
+        "waiting_queue_kv_full_admit",
+        "admit",
+        "waiting_kv_full_256",
+        "waiting_kv_full_1024",
+        1.10,
+        "kv_full stops scanning queued prompts after the first capacity-blocked admission",
+    ),
+    ScalingCheck(
+        "waiting_queue_kv_full_api",
+        "api",
+        "waiting_kv_full_256",
+        "waiting_kv_full_1024",
+        4.50,
+        "steady-state kv_full decode rounds scale at most linearly with waiting queue length",
+    ),
+    ScalingCheck(
+        "waiting_queue_kv_one_free_page_admit",
+        "admit",
+        "waiting_kv_one_free_page_256",
+        "waiting_kv_one_free_page_1024",
+        4.50,
+        "kv_one_free_page bypass scan tries each queued prompt once without quadratic admission growth",
+    ),
+    ScalingCheck(
+        "waiting_queue_kv_one_free_page_step",
+        "step",
+        "waiting_kv_one_free_page_256",
+        "waiting_kv_one_free_page_1024",
+        4.50,
+        "kv_one_free_page bypass scan scales at most linearly with waiting queue length",
     ),
     ScalingCheck(
         "aged_cache_admit_vs_parents",

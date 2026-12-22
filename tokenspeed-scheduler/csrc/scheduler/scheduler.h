@@ -1237,6 +1237,8 @@ private:
     // Decode steps admitted through the coordinator instead of consuming
     // their reserve in place (scheduleDecode). Read by tests only.
     std::uint64_t decode_admissions_{0};
+    // Remote prefill admission attempts in buildDecodeWorkerPlan. Read by tests only.
+    std::uint64_t remote_prefill_admission_attempts_{0};
 };
 
 }  // namespace tokenspeed

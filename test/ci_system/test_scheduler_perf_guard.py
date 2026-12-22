@@ -84,6 +84,10 @@ def _results(
     host_mutate_16k: float = 1050.0,
     waiting_1024_admit: float = 100.0,
     waiting_1024_api: float = 1200.0,
+    waiting_kv_full_1024_admit: float = 100.0,
+    waiting_kv_full_1024_api: float = 1200.0,
+    waiting_kv_one_free_1024_admit: float = 400.0,
+    waiting_kv_one_free_1024_step: float = 800.0,
     aged_512_admit: float = 105.0,
     hit_reacquire_64k_admit: float = 105.0,
     hit_reacquire_64k_step: float = 205.0,
@@ -116,6 +120,10 @@ def _results(
     results["host_stats_mutations_16k"]["mutate"] = host_mutate_16k
     results["waiting_full_slots_1024"]["admit"] = waiting_1024_admit
     results["waiting_full_slots_1024"]["api"] = waiting_1024_api
+    results["waiting_kv_full_1024"]["admit"] = waiting_kv_full_1024_admit
+    results["waiting_kv_full_1024"]["api"] = waiting_kv_full_1024_api
+    results["waiting_kv_one_free_page_1024"]["admit"] = waiting_kv_one_free_1024_admit
+    results["waiting_kv_one_free_page_1024"]["step"] = waiting_kv_one_free_1024_step
     results["aged_cache_512_dspark"]["admit"] = aged_512_admit
     results["hit_reacquire_64k"]["admit"] = hit_reacquire_64k_admit
     results["hit_reacquire_64k"]["step"] = hit_reacquire_64k_step
@@ -213,6 +221,10 @@ def test_waiting_queue_and_aged_cache_scaling_checks_block_on_bootstrap():
     assert ok["status"] == "bootstrap"
     assert _status(ok, "waiting_queue_full_slots_admit") == "passed"
     assert _status(ok, "waiting_queue_full_slots_api") == "passed"
+    assert _status(ok, "waiting_queue_kv_full_admit") == "passed"
+    assert _status(ok, "waiting_queue_kv_full_api") == "passed"
+    assert _status(ok, "waiting_queue_kv_one_free_page_admit") == "passed"
+    assert _status(ok, "waiting_queue_kv_one_free_page_step") == "passed"
     assert _status(ok, "aged_cache_admit_vs_parents") == "passed"
 
     waiting_admit_scan = guard.instruction_report(
@@ -226,6 +238,36 @@ def test_waiting_queue_and_aged_cache_scaling_checks_block_on_bootstrap():
     )
     assert waiting_quadratic["status"] == "regression"
     assert _status(waiting_quadratic, "waiting_queue_full_slots_api") == "regression"
+
+    kv_full_admit_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, waiting_kv_full_1024_admit=390.0)
+    )
+    assert kv_full_admit_scan["status"] == "regression"
+    assert _status(kv_full_admit_scan, "waiting_queue_kv_full_admit") == "regression"
+
+    kv_full_quadratic = guard.instruction_report(
+        base, _results(1.0, 100.0, waiting_kv_full_1024_api=9000.0)
+    )
+    assert kv_full_quadratic["status"] == "regression"
+    assert _status(kv_full_quadratic, "waiting_queue_kv_full_api") == "regression"
+
+    kv_one_free_admit_blowup = guard.instruction_report(
+        base, _results(1.0, 100.0, waiting_kv_one_free_1024_admit=900.0)
+    )
+    assert kv_one_free_admit_blowup["status"] == "regression"
+    assert (
+        _status(kv_one_free_admit_blowup, "waiting_queue_kv_one_free_page_admit")
+        == "regression"
+    )
+
+    kv_one_free_quadratic = guard.instruction_report(
+        base, _results(1.0, 100.0, waiting_kv_one_free_1024_step=2000.0)
+    )
+    assert kv_one_free_quadratic["status"] == "regression"
+    assert (
+        _status(kv_one_free_quadratic, "waiting_queue_kv_one_free_page_step")
+        == "regression"
+    )
 
     aged_scan = guard.instruction_report(
         base, _results(1.0, 100.0, aged_512_admit=350.0)
@@ -363,6 +405,26 @@ def test_instruction_case_commands_place_samples_in_cli_positions(tmp_path):
         "4",
         "25",
     ]
+    assert cases_by_name["waiting_kv_full_256"].command(tmp_path, 6) == [
+        str(tmp_path / guard.WAITING_QUEUE),
+        "8",
+        "256",
+        "256",
+        "1",
+        "0",
+        "6",
+        "kv_full",
+    ]
+    assert cases_by_name["waiting_kv_one_free_page_256"].command(tmp_path, 6) == [
+        str(tmp_path / guard.WAITING_QUEUE),
+        "8",
+        "256",
+        "256",
+        "1",
+        "0",
+        "6",
+        "kv_one_free_page",
+    ]
 
 
 def test_timing_uses_the_median_round():
@@ -469,6 +531,9 @@ if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
   if [ "$side" = "candidate" ]; then
     echo "0000000000002030 T tokenspeed::HostCache::NumPinnedHostCachedBlocks() const"
   fi
+fi
+if [ "$name" = "tokenspeed_scheduler_waiting_queue_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000002500 W tokenspeed::benchmark::WaitingQueueWorkload::RunKvOneFreePageRound()"
 fi
 if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
@@ -598,6 +663,7 @@ printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) 
         "within_budget"
     }
     for prefix in (
+        "waiting_kv_one_free_page_",
         "gds_intervals_",
         "hybrid_gds_",
         "forward_batch_",
@@ -608,6 +674,15 @@ printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) 
             item for item in report["comparisons"] if item["case"].startswith(prefix)
         ]
         assert {item["classification"] for item in bootstrapped} == {"bootstrap"}
+    kv_full_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("waiting_kv_full_")
+    ]
+    assert {item["classification"] for item in kv_full_comparisons} == {"within_budget"}
+    assert not (out_dir / "base" / "waiting_kv_one_free_page_256-2.callgrind").exists()
+    assert (out_dir / "candidate" / "waiting_kv_one_free_page_256-2.callgrind").exists()
+    assert (out_dir / "base" / "waiting_kv_full_256-2.callgrind").exists()
     assert _status(report, "aged_cache_admit_vs_parents") == "passed"
     hit_and_pinned_comparisons = [
         item
@@ -691,6 +766,9 @@ if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
   echo "0000000000002010 W tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(int)"
   echo "0000000000002020 T tokenspeed::HostCache::CacheHostBlock(int)"
   echo "0000000000002030 T tokenspeed::HostCache::NumPinnedHostCachedBlocks() const"
+fi
+if [ "$name" = "tokenspeed_scheduler_waiting_queue_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000002500 W tokenspeed::benchmark::WaitingQueueWorkload::RunKvOneFreePageRound()"
 fi
 if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ]; then
   echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"

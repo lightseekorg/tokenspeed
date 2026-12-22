@@ -775,6 +775,78 @@ TEST(PeerSchedulerConfigTest, RankedAdmissionRechecksPeerPinsBeforeTheOwnerCallb
     cache.Free(tables);
 }
 
+TEST(PeerSchedulerConfigTest, HasDeviceCapacityForAnyFirstChunkRespectsPendingPeerPinRelease) {
+    // With peer cache exports enabled (reuse_device_pins == false), an
+    // off-thread PeerPinRelease::Release() makes block.unique() true while
+    // NumPinnedEntries() still counts the pending release until Close().
+    // HasDeviceCapacityForAnyFirstChunk() must fall back to
+    // PotentiallyEvictableEntries() so it does not falsely claim no capacity.
+    {
+        auto config = PeerConfigFor("holder");
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+        config.device_allocator.total_pages = config.cache_groups.front().total_pages = 3;  // 2 usable pages
+        Scheduler scheduler{config};
+        auto& cache = SchedulerTestAccess::Coordinator(scheduler);
+        auto& device = SchedulerTestAccess::Pool(scheduler);
+        ASSERT_FALSE(cache.Store().ReusesDevicePins());
+        ASSERT_TRUE(cache.Store().Boundaries().RanksDeviceSegments());
+
+        auto active_hold = device.AcquireBlocks(0, 1);
+        auto peer_pins = device.AcquireBlocks(0, 1);
+        ASSERT_EQ(active_hold.size(), 1u);
+        ASSERT_EQ(peer_pins.size(), 1u);
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{"peer-capacity"}};
+        cache.CacheDeviceBlock(peer_pins.front(), key, 0, CacheBoundaryKind::kChunk, 1);
+        ASSERT_EQ(device.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(device.NumFreeSlots(0), 0);
+
+        PeerPinRelease ticket(peer_pins);
+        ASSERT_TRUE(ticket.Release());
+        EXPECT_EQ(cache.GroupPrefixIndex(0).NumEntries(device), 1);
+        EXPECT_EQ(cache.GroupPrefixIndex(0).NumPinnedEntries(device), 1);
+        EXPECT_EQ(cache.GroupPrefixIndex(0).PotentiallyEvictableEntries(device), 1u);
+        EXPECT_TRUE(cache.HasDeviceCapacityForAnyFirstChunk());
+
+        std::vector<BlockTable> tables(1);
+        const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{kP}}};
+        auto plan = planAdmission(cache.Store(), CheckpointAging{}, cache.Prober().ProbePrefix({}), demands,
+                                  std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/true);
+        ticket.Close();
+        ASSERT_TRUE(plan);
+        CacheCoordinatorTestAccess::CommitAdmission(cache, std::move(*plan), demands, RequestProgress{},
+                                                    CacheCoordinatorTestAccess::NextAccessEpoch(cache));
+        EXPECT_EQ(tables[0].NumBlocks(), 1);
+        cache.Free(tables);
+    }
+
+    // Contrast: without peer exports (reuse_device_pins == true), ranked
+    // write-back keeps pinned entries in available_order, yet
+    // HasDeviceCapacityForAnyFirstChunk() uses exact NumEntries -
+    // NumPinnedEntries and returns false when all cached entries are pinned.
+    {
+        auto config = PeerConfigFor("holder");
+        config.peer_config.reset();
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+        config.device_allocator.total_pages = config.cache_groups.front().total_pages = 3;  // 2 usable pages
+        Scheduler scheduler{config};
+        auto& cache = SchedulerTestAccess::Coordinator(scheduler);
+        auto& device = SchedulerTestAccess::Pool(scheduler);
+        ASSERT_TRUE(cache.Store().ReusesDevicePins());
+        ASSERT_TRUE(cache.Store().Boundaries().RanksDeviceSegments());
+
+        auto active_hold = device.AcquireBlocks(0, 1);
+        auto pinned = device.AcquireBlocks(0, 1);
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{"local-pinned"}};
+        cache.CacheDeviceBlock(pinned.front(), key, 0, CacheBoundaryKind::kChunk, 1);
+        ASSERT_EQ(device.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(device.NumFreeSlots(0), 0);
+        EXPECT_EQ(cache.GroupPrefixIndex(0).NumEntries(device), 1);
+        EXPECT_EQ(cache.GroupPrefixIndex(0).NumPinnedEntries(device), 1);
+        EXPECT_EQ(cache.GroupPrefixIndex(0).PotentiallyEvictableEntries(device), 1u);
+        EXPECT_FALSE(cache.HasDeviceCapacityForAnyFirstChunk());
+    }
+}
+
 TEST(PeerSchedulerConfigTest, ReadersRejectDeviceLandingEvenWithEnoughDevicePages) {
     auto cfg = PeerConfigFor("reader");
     cfg.peer_config->landing_tier = PeerLandingTier::kDevice;

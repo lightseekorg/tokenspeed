@@ -64,6 +64,9 @@ struct SchedulerTestAccess {
         scheduler.recordAdmittedPages(plan, result);
     }
     static std::uint64_t DecodeAdmissions(const Scheduler& scheduler) { return scheduler.decode_admissions_; }
+    static std::uint64_t RemotePrefillAdmissionAttempts(const Scheduler& scheduler) {
+        return scheduler.remote_prefill_admission_attempts_;
+    }
     static std::int32_t ResultsInFlight(Scheduler& scheduler, const std::string& request_id) {
         const Request* request = scheduler.findRequest(request_id);
         return request == nullptr ? 0 : request->ResultsInFlight();

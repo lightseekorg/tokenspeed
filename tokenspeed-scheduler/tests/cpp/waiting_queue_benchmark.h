@@ -39,8 +39,14 @@ enum class WaitingQueueMode {
     kFullSlots,
     // Request slots are open, but the Device KV pool is 100% occupied by the
     // active decode batch with zero free or evictable pages, so waiting prompts
-    // hit sustained KV capacity rejection on every round.
+    // hit sustained KV capacity rejection on every round and stop after the
+    // first blocked candidate.
     kKvFull,
+    // Request slots are open and exactly one free Device page remains while
+    // every waiting prompt requires five pages, so no prompt fits yet the scan
+    // cannot stop early (preserving head-of-line bypass) and must scale
+    // linearly rather than quadratically across the waiting queue.
+    kKvOneFreePage,
 };
 
 struct WaitingQueueConfig {
@@ -56,14 +62,19 @@ struct WaitingQueueConfig {
     static constexpr std::int32_t kMaxAdmissionReserveTokens = 8192;
     static constexpr std::int32_t kOpenExtraSlots = 8;
 
+    bool IsKvConstrained() const {
+        return mode == WaitingQueueMode::kKvFull || mode == WaitingQueueMode::kKvOneFreePage;
+    }
+
     void Validate() const {
         Require(
             active_requests > 0 && waiting_requests > 0 && context_tokens > 0 && decode_tokens > 0 && num_rounds > 0,
             "sizes must be positive");
         Require(context_tokens % kPageSize == 0, "context_tokens must be page aligned");
         const std::int64_t max_new_tokens = MaxNewTokens();
-        if (mode == WaitingQueueMode::kKvFull) {
-            Require(max_new_tokens <= kPageSize, "kv_full max_new_tokens must fit inside one reserved decode page");
+        if (IsKvConstrained()) {
+            Require(max_new_tokens <= kPageSize,
+                    "kv-constrained max_new_tokens must fit inside one reserved decode page");
         }
         // Synthetic token IDs start at 1, so drawing at most INT32_MAX - 1
         // tokens keeps next_token_ <= INT32_MAX without signed overflow.
@@ -78,7 +89,7 @@ struct WaitingQueueConfig {
     }
 
     std::int32_t PromptTokens(std::int32_t request) const {
-        if (mode == WaitingQueueMode::kKvFull) {
+        if (IsKvConstrained()) {
             return context_tokens;
         }
         return context_tokens + request % kPageSize;
@@ -86,10 +97,11 @@ struct WaitingQueueConfig {
 
     std::int64_t MaxNewTokens() const {
         const std::int64_t base_round_tokens = (std::int64_t{num_rounds} + 2) * decode_tokens;
-        if (mode == WaitingQueueMode::kKvFull) {
+        if (IsKvConstrained()) {
             // Keep max_new_tokens within one reserved decode page (kPageSize)
             // after prefill + the setup decode round so active requests neither
-            // need new pages nor become retraction victims during kv_full.
+            // need new pages nor become retraction victims during kv_full /
+            // kv_one_free_page.
             return base_round_tokens;
         }
         // Account for full-slots setup: up to kMaxAdmissionReserveTokens - 1
@@ -194,14 +206,19 @@ public:
             }
         } else {
             // Transition active requests from PrefillDone to Decoding, then pin
-            // every leftover Device page so the pool has zero free or evictable
-            // blocks while active requests decode within their admission reserve.
+            // leftover Device pages until the exact target free count (0 for
+            // kv_full, 1 for kv_one_free_page) remains while active requests
+            // decode within their admission reserve.
+            const std::int32_t target_free_pages = config_.mode == WaitingQueueMode::kKvOneFreePage ? 1 : 0;
             decodeOneRound(0);
             BlockPool& device_pool = SchedulerTestAccess::Pool(scheduler_);
-            while (device_pool.NumEmptyLcmBlocks() > 0) {
+            Require(device_pool.NumEmptyLcmBlocks() >= target_free_pages,
+                    "kv-constrained setup requires at least target_free_pages empty Device pages");
+            while (device_pool.NumEmptyLcmBlocks() > target_free_pages) {
                 filler_refs_.push_back(device_pool.AcquireBlock(0));
             }
-            Require(device_pool.NumEmptyLcmBlocks() == 0, "kv_full mode must leave zero free Device pages");
+            Require(device_pool.NumEmptyLcmBlocks() == target_free_pages,
+                    "kv-constrained setup must leave the exact target free Device pages");
         }
 
         // 2. Enqueue `waiting_requests` disjoint prompts behind the active batch.
@@ -226,6 +243,15 @@ public:
         WaitingQueueSample sample = decodeOneRound(static_cast<std::size_t>(config_.waiting_requests));
         ++rounds_run_;
         return sample;
+    }
+
+    // Separate noinline entry point for kv_one_free_page so Callgrind can
+    // toggle on it and the perf guard can bootstrap kv_one_free_page cases when
+    // a base binary only supports full_slots and kv_full.
+    [[gnu::noinline]] WaitingQueueSample RunKvOneFreePageRound() {
+        Require(config_.mode == WaitingQueueMode::kKvOneFreePage,
+                "RunKvOneFreePageRound requires kv_one_free_page mode");
+        return RunRound();
     }
 
     std::size_t WaitingSize() const { return scheduler_.WaitingSize(); }

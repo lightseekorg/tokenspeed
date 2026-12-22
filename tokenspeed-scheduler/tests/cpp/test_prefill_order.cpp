@@ -554,8 +554,8 @@ TEST_P(ShortPrefillYieldOrderTest, BypassAgingHandlesPreAgedBehindNewlyBootstrap
 }
 
 TEST_P(ShortPrefillYieldOrderTest, FillSkipsTooLongAgedPromptsAndRanksFittingPromptsAcrossAgingModes) {
-    for (const ShortPrefillAging aging :
-         {ShortPrefillAging::kDisabled, ShortPrefillAging::kWaitRounds, ShortPrefillAging::kBypass}) {
+    for (const ShortPrefillAging aging : {ShortPrefillAging::kDisabled, ShortPrefillAging::kWaitRounds,
+                                          ShortPrefillAging::kBypass, ShortPrefillAging::kWaitTime}) {
         SCOPED_TRACE(static_cast<int>(aging));
         auto config = MakeConfig();
         config.prefix_granularity = 16;
@@ -563,17 +563,24 @@ TEST_P(ShortPrefillYieldOrderTest, FillSkipsTooLongAgedPromptsAndRanksFittingPro
         config.max_scheduled_tokens = 64;
         config.prefill_chunk_yield_tokens = 32;
         config.short_prefill_aging = aging;
+        if (aging == ShortPrefillAging::kWaitTime) {
+            config.short_prefill_wait_seconds = 60;
+        }
         config_ = WithHostPackingFromDevice(config);
         scheduler_ = std::make_unique<Scheduler>(config_);
 
         // Resident runs 3 full chunks plus 1 carried-yield round (224 of 320
         // tokens): `aged-long` waits 3 rounds and suffers 7 carried bypasses
         // before the target fill round, where round 4 crosses `kPrefillAgeRounds`
-        // under `kWaitRounds` and `carry` supplies the 8th bypass crossing
-        // `kMaxPrefillBypasses` under `kBypass` before `Fill()` builds its heap.
+        // under `kWaitRounds`, `carry` supplies the 8th bypass crossing
+        // `kMaxPrefillBypasses` under `kBypass`, and backdating crosses the
+        // wait threshold under `kWaitTime` before `Fill()` builds its heap.
         Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(320, 100), .max_new_tokens = 1}});
         Land(PlanOnce());
         Start({RequestSpec{.request_id = "aged-long", .tokens = MakeTokens(80, 1000), .max_new_tokens = 1}});
+        if (aging == ShortPrefillAging::kWaitTime) {
+            SchedulerTestAccess::BackdateSubmission(*scheduler_, "aged-long", 120);
+        }
         Land(PlanOnce());
         Land(PlanOnce());
 
@@ -636,8 +643,8 @@ TEST_P(ShortPrefillOrderTest, DeepQueueOrderingAndTieBreakingMatchReferenceAcros
         lengths.push_back(len);
     }
 
-    for (const ShortPrefillAging aging :
-         {ShortPrefillAging::kDisabled, ShortPrefillAging::kWaitRounds, ShortPrefillAging::kBypass}) {
+    for (const ShortPrefillAging aging : {ShortPrefillAging::kDisabled, ShortPrefillAging::kWaitRounds,
+                                          ShortPrefillAging::kBypass, ShortPrefillAging::kWaitTime}) {
         SCOPED_TRACE(static_cast<int>(aging));
         auto config = MakeConfig();
         config.disable_prefix_cache = true;
@@ -645,6 +652,9 @@ TEST_P(ShortPrefillOrderTest, DeepQueueOrderingAndTieBreakingMatchReferenceAcros
         config.max_batch_size = kMaxBatch;
         config.max_resident_requests = kMaxBatch;
         config.short_prefill_aging = aging;
+        if (aging == ShortPrefillAging::kWaitTime) {
+            config.short_prefill_wait_seconds = 60;
+        }
         config_ = WithHostPackingFromDevice(config);
         scheduler_ = std::make_unique<Scheduler>(config_);
 
@@ -656,10 +666,27 @@ TEST_P(ShortPrefillOrderTest, DeepQueueOrderingAndTieBreakingMatchReferenceAcros
                                         .max_new_tokens = 1});
         }
         Start(specs);
+        if (aging == ShortPrefillAging::kWaitTime) {
+            for (int i = 0; i < kNumPrompts; ++i) {
+                const int cohort = (i * 7 + 3) % 5;
+                if (cohort == 0) {
+                    SchedulerTestAccess::BackdateSubmission(*scheduler_, "r" + std::to_string(i), 120);
+                } else if (cohort == 1) {
+                    SchedulerTestAccess::BackdateSubmission(*scheduler_, "r" + std::to_string(i), 30);
+                }
+            }
+        }
 
         std::vector<std::string> actual_order;
         std::vector<bool> seen(kNumPrompts, false);
         for (int round = 0; round < 256 && actual_order.size() < kNumPrompts; ++round) {
+            if (aging == ShortPrefillAging::kWaitTime && round == 2) {
+                for (int i = 0; i < kNumPrompts; ++i) {
+                    if (!seen[static_cast<std::size_t>(i)] && (i * 7 + 3) % 5 == 1) {
+                        SchedulerTestAccess::BackdateSubmission(*scheduler_, "r" + std::to_string(i), 60);
+                    }
+                }
+            }
             const auto plan = PlanOnce();
             if (const auto* batch = FindForwardBatch(plan)) {
                 for (const std::string& id : batch->request_ids) {
@@ -678,16 +705,28 @@ TEST_P(ShortPrefillOrderTest, DeepQueueOrderingAndTieBreakingMatchReferenceAcros
             int idx;
             std::int32_t remaining;
             std::int64_t age{0};
+            bool overdue{false};
             bool resident{false};
             bool done{false};
         };
         std::vector<RefPrompt> ref;
         ref.reserve(kNumPrompts);
         for (int i = 0; i < kNumPrompts; ++i) {
-            ref.push_back(RefPrompt{.idx = i, .remaining = lengths[static_cast<std::size_t>(i)]});
+            ref.push_back(RefPrompt{
+                .idx = i,
+                .remaining = lengths[static_cast<std::size_t>(i)],
+                .overdue = aging == ShortPrefillAging::kWaitTime && (i * 7 + 3) % 5 == 0,
+            });
         }
         std::vector<std::string> expected_order;
-        while (expected_order.size() < kNumPrompts) {
+        for (int ref_round = 0; expected_order.size() < kNumPrompts; ++ref_round) {
+            if (aging == ShortPrefillAging::kWaitTime && ref_round == 2) {
+                for (RefPrompt& p : ref) {
+                    if (!p.done && !p.resident && (p.idx * 7 + 3) % 5 == 1) {
+                        p.overdue = true;
+                    }
+                }
+            }
             if (aging == ShortPrefillAging::kWaitRounds) {
                 for (RefPrompt& p : ref) {
                     if (!p.done && !p.resident) ++p.age;
@@ -724,27 +763,41 @@ TEST_P(ShortPrefillOrderTest, DeepQueueOrderingAndTieBreakingMatchReferenceAcros
                     }
                     const RefPrompt& b = ref[static_cast<std::size_t>(best)];
                     bool better = false;
-                    if (aging == ShortPrefillAging::kDisabled) {
-                        better = p.remaining < b.remaining;
-                    } else if (aging == ShortPrefillAging::kWaitRounds) {
-                        const bool pa = p.age >= kAgeRounds;
-                        const bool ba = b.age >= kAgeRounds;
-                        const std::int32_t pw = pa ? std::min(p.remaining, kChunk) : p.remaining;
-                        const std::int32_t bw = ba ? std::min(b.remaining, kChunk) : b.remaining;
-                        if (pw != bw) {
-                            better = pw < bw;
-                        } else if (pa != ba) {
-                            better = pa;
-                        } else if (pa && p.age != b.age) {
-                            better = p.age > b.age;
-                        }
-                    } else {
-                        const bool pa = p.age >= kMaxBypasses;
-                        const bool ba = b.age >= kMaxBypasses;
-                        if (pa != ba) {
-                            better = pa;
-                        } else if (!pa) {
+                    switch (aging) {
+                        case ShortPrefillAging::kDisabled:
                             better = p.remaining < b.remaining;
+                            break;
+                        case ShortPrefillAging::kWaitRounds: {
+                            const bool pa = p.age >= kAgeRounds;
+                            const bool ba = b.age >= kAgeRounds;
+                            const std::int32_t pw = pa ? std::min(p.remaining, kChunk) : p.remaining;
+                            const std::int32_t bw = ba ? std::min(b.remaining, kChunk) : b.remaining;
+                            if (pw != bw) {
+                                better = pw < bw;
+                            } else if (pa != ba) {
+                                better = pa;
+                            } else if (pa && p.age != b.age) {
+                                better = p.age > b.age;
+                            }
+                            break;
+                        }
+                        case ShortPrefillAging::kBypass: {
+                            const bool pa = p.age >= kMaxBypasses;
+                            const bool ba = b.age >= kMaxBypasses;
+                            if (pa != ba) {
+                                better = pa;
+                            } else if (!pa) {
+                                better = p.remaining < b.remaining;
+                            }
+                            break;
+                        }
+                        case ShortPrefillAging::kWaitTime: {
+                            if (p.overdue != b.overdue) {
+                                better = p.overdue;
+                            } else if (!p.overdue) {
+                                better = p.remaining < b.remaining;
+                            }
+                            break;
                         }
                     }
                     if (better) best = i;

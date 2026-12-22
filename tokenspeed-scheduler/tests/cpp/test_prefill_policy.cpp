@@ -539,6 +539,9 @@ protected:
         cfg.max_resident_requests = 8;
         cfg.prefill_scheduling_policy = std::get<0>(GetParam());
         cfg.short_prefill_aging = std::get<1>(GetParam());
+        if (cfg.short_prefill_aging == ShortPrefillAging::kWaitTime) {
+            cfg.short_prefill_wait_seconds = 60;
+        }
         cfg.cache_groups.push_back(CacheGroupConfig{
             .group_id = "full_attention",
             .block_granularity = cfg.prefix_granularity,
@@ -869,7 +872,9 @@ TEST_F(SchedulerTestSuite, DecodeRoleStopsWhenKvFullAndPreservesBypassWhenPagesR
     // and land, consuming the last 2 free pages.
     submit_bootstrapped("big", 96, 5000);
     submit_bootstrapped("small", 31, 9000);
+    const std::uint64_t bypass_attempts_before = SchedulerTestAccess::RemotePrefillAdmissionAttempts(*scheduler_);
     const ExecutionPlan bypass_plan = PlanOnce();
+    EXPECT_EQ(SchedulerTestAccess::RemotePrefillAdmissionAttempts(*scheduler_) - bypass_attempts_before, 2u);
     ASSERT_TRUE(bypass_plan.remote_prefill.has_value());
     EXPECT_EQ(bypass_plan.remote_prefill->request_ids, (std::vector<std::string>{"small"}));
     EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0);
@@ -885,11 +890,15 @@ TEST_F(SchedulerTestSuite, DecodeRoleStopsWhenKvFullAndPreservesBypassWhenPagesR
     }
 
     // Now 0 free and 0 evictable pages remain with open request slots. Queue
-    // additional prompts and confirm decode continues without admitting any.
+    // additional prompts and confirm decode continues while stopping the remote
+    // admission scan after the first capacity-blocked candidate (`big`).
     for (int i = 0; i < 16; ++i) {
         submit_bootstrapped("extra-" + std::to_string(i), 15, 20000 + i * 64);
     }
+    const std::uint64_t full_attempts_before = SchedulerTestAccess::RemotePrefillAdmissionAttempts(*scheduler_);
     const ExecutionPlan full_plan = PlanOnce();
+    EXPECT_EQ(SchedulerTestAccess::RemotePrefillAdmissionAttempts(*scheduler_) - full_attempts_before, 1u)
+        << "kv_full on D role must stop after the first capacity-blocked Submitted candidate";
     EXPECT_FALSE(full_plan.remote_prefill.has_value());
     const ForwardBatch* db = FindForwardBatch(full_plan);
     ASSERT_NE(db, nullptr);
@@ -901,6 +910,7 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(std::make_tuple(PrefillSchedulingPolicyKind::kFifo, ShortPrefillAging::kBypass),
                       std::make_tuple(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kBypass),
                       std::make_tuple(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kWaitRounds),
+                      std::make_tuple(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kWaitTime),
                       std::make_tuple(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kDisabled)));
 
 INSTANTIATE_TEST_SUITE_P(SerialPolicies, PrefillDeepQueueCapacityTest,

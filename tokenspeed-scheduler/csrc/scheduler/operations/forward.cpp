@@ -2546,6 +2546,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                 continue;
             }
             feedback.admission_failed = false;
+            ++remote_prefill_admission_attempts_;
             if (auto admitted = schedulePrefillCandidate(build.plan, feedback, request, request->PrefillSize(),
                                                          config_.decode_input_tokens, build.load_backs,
                                                          build.kv_page_budget, /*yield_tokens=*/0,
