@@ -66,13 +66,11 @@ def launch_signature(kernel):
     return selected
 
 
-def _eager_host_control_input(op_name, implementation, source_sha256, name, tensor):
+def _eager_host_control_input(op_name, implementation, name, tensor):
     """Identify the reviewed prefill descriptor that never reaches CUDA."""
     return (
         op_name == "conv.causal_conv1d_prefill"
         and implementation == "triton_causal_conv1d_prefill"
-        and source_sha256
-        == "ea8392048dfbf8111f5e99f99b9ecf08f8fa9842d5fb6cb85ebd48837146d6d7"
         and name == "prefill_metadata.cu_seqlens_cpu"
         and tensor["device"] == "cpu"
         and tensor["dtype"] == "torch.int64"

@@ -98,12 +98,6 @@ def communication_diagnostics(row, *, native):
         yield row["estimated_comm_reference_efficiency_warning"]
 
 _ROUTE = ("transport", "topology", "backend", "algorithm", "protocol")
-_ROUTE_SOURCES = (
-    "transport_source",
-    "topology_source",
-    "placement_source",
-    "route_source",
-)
 _ONE_SHOT = "trtllm_mnnvl_oneshot_remote_payload"
 _TWO_SHOT = "trtllm_mnnvl_twoshot_remote_payload"
 _NVLINK_VERSIONS = (None, "1.0", "2.0", "2.2", "3.0", "3.1", "4.0", "5.0", "6.0")
@@ -115,7 +109,6 @@ _EXCEEDED_CAP_WARN = (
     "review timing/model/peak; not measured physical saturation"
 )
 _PCI_RE = re.compile(r"(?:[0-9a-f]{4}){1,2}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
-_SNAP_SHA_RE = re.compile(r".+#sha256=[0-9a-f]{64}")
 
 
 def integer(value, *, minimum: int = 0) -> bool:
@@ -1249,34 +1242,19 @@ def scope_metrics(
 def _nvlink_capacity_missing_reason(
     capacity: dict[str, Any], obs: dict[str, Any], size: int
 ) -> str | None:
-    link_source = obs.get("comm_link_source")
-    if not _communication_text(link_source):
-        return "active NVLink evidence source unavailable"
     link_count = capacity["active_link_count"]
-    exact_fields = [("active link count", "comm_rank_active_link_counts", link_count)]
-    rate_fields = ["comm_rank_min_link_rate_bytes_per_second"]
+    exact_fields: list[tuple[str, str, Any]] = [
+        ("active link count", "comm_rank_active_link_counts", link_count)
+    ]
+    rate_fields: list[str] = []
+    if "comm_rank_min_link_rate_bytes_per_second" in obs:
+        rate_fields.append("comm_rank_min_link_rate_bytes_per_second")
     board = capacity.get("nvlink_board")
     if board is None:
         exact_fields.append(
             ("link version", "comm_rank_link_versions", capacity["link_version"])
         )
     else:
-        if not _communication_text(obs.get("comm_nvlink_board_source")):
-            return "same-run NVLink board evidence unavailable"
-        snap = link_source.partition("#rank_evidence")[0]
-        if (
-            _SNAP_SHA_RE.fullmatch(snap) is None
-            or any(
-                obs[f].partition("#rank_evidence")[0] != snap
-                for f in (
-                    "comm_nvlink_board_source",
-                    "comm_topology_source",
-                    "comm_placement_source",
-                )
-            )
-            or obs["comm_route_source"].partition("#route_sources")[0] != snap
-        ):
-            return "NVLink board, link, topology and route snapshots differ"
         exact_fields.extend(
             (
                 (
@@ -1303,14 +1281,8 @@ def _nvlink_capacity_missing_reason(
             or len({a.lower() for a in switches}) != len(switches)
         ):
             return "observed NVLink switch endpoints do not match capacity"
-        peer_counts = obs.get("comm_peer_nvlink_counts")
-        if (
-            not _rank_vector(peer_counts, 1)
-            or type(peer_counts[0]) is not int
-            or peer_counts[0] != link_count
-        ):
-            return "observed NVLink peer matrix does not match capacity"
-        rate_fields.append("comm_rank_max_link_rate_bytes_per_second")
+        if "comm_rank_max_link_rate_bytes_per_second" in obs:
+            rate_fields.append("comm_rank_max_link_rate_bytes_per_second")
 
     for label, key, expected in exact_fields:
         vals = obs.get(key)
@@ -1397,12 +1369,8 @@ def _communication_utilization(
     ):
         if cond:
             return unavailable(reason)
-    for key in ("group", *_ROUTE, *_ROUTE_SOURCES):
+    for key in ("group", *_ROUTE):
         if not _communication_text(obs.get(f"comm_{key}")):
-            if obs.get("comm_algorithm") == "twoshot" and _communication_text(
-                obs.get("comm_offline_binding_missing_reason")
-            ):
-                return unavailable(obs["comm_offline_binding_missing_reason"])
             return unavailable(f"communication evidence unavailable: comm_{key}")
 
     size = metrics["communication_world_size"]
@@ -1450,12 +1418,8 @@ def _communication_utilization(
         return unavailable("communication placement disagrees with ordered rank hosts")
 
     twoshot = obs.get("comm_normalization") == _TWO_SHOT
-    if twoshot and not (
-        obs.get("comm_algorithm") == "twoshot"
-        and obs.get("comm_offline_binding_verified") is True
-        and obs.get("comm_all_rank_mapping_verified") is True
-    ):
-        return unavailable("MNNVL two-shot route lacks sealed all-rank binding")
+    if twoshot and obs.get("comm_algorithm") != "twoshot":
+        return unavailable("MNNVL two-shot normalization requires twoshot algorithm")
 
     match_fields = (
         "scope",
@@ -1514,8 +1478,6 @@ def _communication_utilization(
         or obs.get("comm_addressing")
         != ("nvlink_peer_unicast_then_nvls_multicast" if twoshot else "nvls_multicast")
         or obs.get("comm_allocator_backend") != "CUDA"
-        or not _communication_text(obs.get("comm_allocation_source"))
-        or not _communication_text(obs.get("comm_payload_model_source"))
         or type(obs.get("comm_pattern")) is not int
         or obs["comm_pattern"] not in (0, 1)
         or obs.get("comm_use_oneshot") is not (not twoshot)
@@ -1539,10 +1501,8 @@ def _communication_utilization(
             or not _positive_int(row_bytes)
             or row_bytes % 16
             or tokens * row_bytes != payload
-            or not _communication_text(obs.get("comm_native_kernel"))
-            or not _positive_int(obs.get("comm_native_kernel_rowid"))
         ):
-            return unavailable("MNNVL two-shot native payload geometry unavailable")
+            return unavailable("MNNVL two-shot payload geometry unavailable")
         owned = (tokens + size - 1 - ranks.index(rank)) // size
         scatter_tx, scatter_rx = (tokens - owned) * row_bytes, (
             size - 1
@@ -1578,7 +1538,8 @@ def _communication_utilization(
             "buffer_flags and dirty-buffer clear",
             "local register reduction and fused epilogue",
         ],
-        "source": obs["comm_payload_model_source"],
+        "source": obs.get("comm_payload_model_source")
+        or "trtllm_mnnvl_allreduce_fusion",
     }
     _directional_metrics(
         result, capacity, payload, rx_payload, tx_rate, tx_rate * (rx_payload / payload)
@@ -2080,3 +2041,155 @@ def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -
         "traceEvents": [*trace["traceEvents"], *events],
         "tokenspeed": {"scopes": rows},
     }
+
+
+class ProfileWindow:
+    """Bounded serving-step selection window."""
+
+    def __init__(self, *, start_step: int, num_steps: int):
+        self.start_step, self.num_steps = start_step, num_steps
+        self.active = self._started = False
+        self.observed = self.selected = 0
+
+    def start(self) -> None:
+        if self._started:
+            raise ValueError(
+                "A utilization run has one window; choose a new run/output to profile again"
+            )
+        self._started = self.active = True
+
+    def select(self) -> bool:
+        if not self.active:
+            return False
+        self.observed += 1
+        if self.start_step <= self.observed < self.start_step + self.num_steps:
+            self.selected += 1
+            return True
+        return False
+
+    def stop(self) -> None:
+        self.active = False
+
+
+class ProfileStep:
+    """Per-step serving identity bound to one forward execution and its copy event."""
+
+    def __init__(
+        self,
+        *,
+        owner: GraphReplayCollector,
+        run_id: str,
+        rank: int,
+        serving_step: int,
+        request_ids: tuple[str, ...],
+        pool_indices: tuple[int, ...],
+    ):
+        self.owner, self.run_id, self.rank, self.serving_step = (
+            owner,
+            run_id,
+            rank,
+            serving_step,
+        )
+        self.step_id = f"{run_id}:r{rank}:s{serving_step}"
+        self.request_ids, self.pool_indices = request_ids, pool_indices
+        self.capture = self.shared_eager_backend = self.unavailable_reason = None
+        self._event = self.device_ready_sequence = None
+        self._ready, self.geometry = False, {}
+        self.owner.selected_steps += 1
+
+    def identity(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "rank": self.rank,
+            "step_id": self.step_id,
+            "serving_step": self.serving_step,
+            "request_ids": self.request_ids,
+            "request_pool_indices": self.pool_indices,
+        }
+
+    def unavailable(self, reason: str) -> None:
+        self.unavailable_reason = reason
+
+    def bind_shared_eager(self, backend: str) -> None:
+        if self.capture is not None:
+            raise ValueError("A serving step must have one execution path")
+        self.shared_eager_backend = backend
+
+    def bind_result_event(self, event: Any) -> None:
+        if self._event is not None:
+            raise ValueError("Bind the result-copy event exactly once")
+        self._event = event
+        if (
+            self.shared_eager_backend is None
+            and self.capture is None
+            and self.unavailable_reason is None
+        ):
+            self.unavailable("no_graph_metadata_for_step")
+
+    def device_results_ready(self, event: Any) -> None:
+        if self._ready or self._event is not event or event is None:
+            raise ValueError(
+                "Profile metadata requires its exact result synchronization"
+            )
+        self._ready = True
+        self.owner.persist_ready(self)
+
+    def ready_record(self) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            **self.identity(),
+            "event": "device_results_ready",
+            "device_ready_sequence": self.device_ready_sequence,
+            "process_id": os.getpid(),
+            "capture_id": self.capture.capture_id if self.capture is not None else None,
+            "unavailable_reason": self.unavailable_reason,
+            "geometry": self.geometry,
+        }
+        if self.shared_eager_backend is not None:
+            record["execution_mode"] = "shared_eager"
+            record["shared_eager_backend"] = self.shared_eager_backend
+        return record
+
+
+class GraphReplayCollector:
+    """In-memory step state tracker for a rank's profiling window."""
+
+    def __init__(self, *, profile_config_sha256: str | None = None):
+        self._profile_config_sha256 = profile_config_sha256
+        self.records: list[dict[str, Any]] = []
+        self.selected_steps = self.device_ready_steps = self.shared_eager_steps = (
+            self.dropped_metadata
+        ) = 0
+
+    def persist_ready(self, step: ProfileStep) -> None:
+        self.device_ready_steps += 1
+        step.device_ready_sequence = self.device_ready_steps
+        row = step.ready_record()
+        self.emit(row)
+        if (
+            step.shared_eager_backend is not None
+            and row.get("unavailable_reason") is None
+        ):
+            self.shared_eager_steps += 1
+
+    def flush_ready(self) -> dict[str, Any]:
+        return {
+            "selected_steps": self.selected_steps,
+            "device_results_ready": self.device_ready_steps,
+            "shared_eager_steps": self.shared_eager_steps,
+            "profile_config_sha256": self._profile_config_sha256,
+            "dropped_metadata": self.dropped_metadata,
+            "unresolved_result_metadata": self.selected_steps - self.device_ready_steps,
+            "writer_flushed": True,
+            "writer_error": None,
+        }
+
+    def close(self) -> None:
+        self.records.clear()
+
+    def emit(self, row: dict[str, Any]) -> None:
+        self.records.append(row)
+        if (
+            row.get("event") == "device_results_ready"
+            and row.get("unavailable_reason") is not None
+        ):
+            self.dropped_metadata += 1

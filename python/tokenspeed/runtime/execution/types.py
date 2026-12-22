@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
-    from tokenspeed_kernel.profile_graph import ProfileStep
+    from tokenspeed_kernel.profile_utilization import ProfileStep
 
     from tokenspeed.runtime.execution._draft_overlap import RoundFence
     from tokenspeed.runtime.grammar.capturable_grammar import (

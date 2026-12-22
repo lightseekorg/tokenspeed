@@ -37,10 +37,12 @@ import os
 import subprocess
 import sys
 import sysconfig
+import threading
 from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import asdict
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -938,6 +940,217 @@ def _decode_snapshot_values(
     return resolved
 
 
+_current_graph_capture: ContextVar[GraphCapture | None] = ContextVar(
+    "tokenspeed_graph_capture", default=None
+)
+
+
+@dataclass(frozen=True)
+class IntegerSnapshot:
+    trace_label: str
+    name: str
+    offset: int
+    count: int
+    dtype: str
+
+
+class GraphCapture:
+    """In-memory CUDA Graph node-to-scope ownership; observer nodes tracked separately."""
+
+    def __init__(
+        self,
+        *,
+        session: ProfileSession,
+        costs: CostRegistry,
+        hardware: HardwareProfile,
+        capture_id: str,
+        graph_key: tuple,
+        nodes: Any,
+        max_metadata_bytes: int,
+        max_scopes: int,
+        metadata: dict,
+        modules: list,
+    ):
+        self.session, self.costs, self.hardware = session, costs, hardware
+        self.capture_id, self.graph_key, self.nodes = capture_id, graph_key, nodes
+        self.max_metadata_bytes, self.max_scopes = max_metadata_bytes, max_scopes
+        self.metadata, self.modules = metadata, modules
+        self.storage = torch.zeros(
+            max_metadata_bytes, dtype=torch.uint8, device=torch.cuda.current_device()
+        )
+        self.used = 0
+        self.snapshots: list[IntegerSnapshot] = []
+        self.scopes: list[dict] = []
+        self.observer_nodes: set[int] = set()
+        self.unavailable: list[dict] = []
+        self.report: dict[str, Any] | None = None
+        self._stack: list[int] = []
+        self._observer_depth = 0
+        self._capture_token = None
+        self._thread = threading.get_native_id()
+        self._contexts = ExitStack()
+
+    @staticmethod
+    def current() -> GraphCapture | None:
+        return _current_graph_capture.get()
+
+    def _diff(self, before: tuple[int, set[int]], error: str) -> tuple[int, set[int]]:
+        graph, after = self.nodes.snapshot()
+        if graph != before[0] or not before[1] <= after:
+            raise RuntimeError(error)
+        return graph, after - before[1]
+
+    @contextmanager
+    def observer_scope(self) -> Iterator[None]:
+        """Mark all CUDA Graph nodes added inside this block as profiler observer overhead."""
+        self._observer_depth += 1
+        before = self.nodes.snapshot() if self._observer_depth == 1 else None
+        try:
+            yield
+        finally:
+            try:
+                if self._observer_depth == 1 and before is not None:
+                    self.observer_nodes.update(
+                        self._diff(
+                            before, "Observer scope changed capture graph identity"
+                        )[1]
+                    )
+            finally:
+                self._observer_depth -= 1
+
+    def __enter__(self) -> GraphCapture:
+        self._capture_token = _current_graph_capture.set(self)
+        try:
+            with ExitStack() as ctxs:
+                for entry in self.modules:
+                    if len(entry) == 4:
+                        mod, lid, name, model_name = entry
+                    else:
+                        mod, lid, name = entry
+                        model_name = None
+                    ctxs.enter_context(
+                        self.session.watch_module(
+                            mod, layer_id=lid, name=name, model_name=model_name
+                        )
+                    )
+                ctxs.enter_context(self.session.observe(self))
+                ctxs.enter_context(
+                    self.session.iteration(iter_id=0, metadata=self.metadata)
+                )
+                self._contexts = ctxs.pop_all()
+        except BaseException:
+            _current_graph_capture.reset(self._capture_token)
+            self._capture_token = None
+            raise
+        return self
+
+    def __exit__(self, kind, error, traceback) -> None:
+        try:
+            self._contexts.__exit__(kind, error, traceback)
+        finally:
+            if self._capture_token is not None:
+                _current_graph_capture.reset(self._capture_token)
+                self._capture_token = None
+        if error is not None:
+            return
+        targets = {str(id(op.tensor_values)): op.trace_label for op in self.session.ops}
+        self.snapshots = [
+            replace(i, trace_label=targets[i.trace_label]) for i in self.snapshots
+        ]
+        for i in self.unavailable:
+            i["trace_label"] = targets[i["trace_label"]]
+        for s in self.scopes:
+            s["graph_node_ids"] = sorted(set(s["graph_node_ids"]) - self.observer_nodes)
+        all_nodes = self.observer_nodes.union(
+            *(set(s["graph_node_ids"]) for s in self.scopes)
+        )
+        self.report = {
+            **self.session.report(costs=self.costs),
+            "execution_mode": "cuda_graph_capture",
+            "capture_id": self.capture_id,
+            "graph_key": self.graph_key,
+            "session_id": self.session.run_id,
+            "run_id": self.metadata["run_id"],
+            "process_id": os.getpid(),
+            "thread_id": self._thread,
+            "hardware": asdict(self.hardware),
+            "graph_scopes": self.scopes,
+            "graph_node_types": [self.nodes.node_types[n] for n in sorted(all_nodes)],
+            "graph_node_type_api": "cudaGraphNodeGetType",
+            "observer_graph_node_ids": sorted(self.observer_nodes),
+            "integer_snapshots": [asdict(i) for i in self.snapshots],
+            "integer_metadata_bytes": self.used,
+            "unavailable_integer_metadata": self.unavailable,
+            "static_metadata": self.metadata,
+        }
+
+    def snapshot_integer_selection(self, producer, target, inputs, name) -> None:
+        from tokenspeed_kernel.op_profile import _snapshot_selection
+
+        with self.observer_scope():
+            _snapshot_selection(self, producer, target, inputs, name)
+
+    def snapshot_integer_values(
+        self, source: torch.Tensor, target: dict, name: str
+    ) -> None:
+        target[name] = None
+        start = (self.used + 7) // 8 * 8
+        end = start + source.numel() * source.element_size()
+        reason = (
+            "cpu_integer_argument_not_dynamic_capture_bound"
+            if source.device.type != "cuda"
+            else (
+                "integer_argument_on_other_device"
+                if source.device.index != torch.cuda.current_device()
+                else (
+                    "capture_metadata_byte_capacity"
+                    if end > self.max_metadata_bytes
+                    else None
+                )
+            )
+        )
+        if reason:
+            self.unavailable.append(
+                {"trace_label": str(id(target)), "name": name, "reason": reason}
+            )
+            return
+        with self.observer_scope():
+            self.storage[start:end].view(source.dtype).copy_(source, non_blocking=True)
+        self.snapshots.append(
+            IntegerSnapshot(
+                str(id(target)), name, start, source.numel(), str(source.dtype)
+            )
+        )
+        self.used = end
+
+    @contextmanager
+    def record_func(self, label: str, *, display_name: str) -> Iterator[None]:
+        if threading.get_native_id() != self._thread:
+            raise RuntimeError("Graph capture must remain on its execution thread")
+        if len(self.scopes) >= self.max_scopes:
+            raise RuntimeError("Graph profile max_scopes exhausted")
+        scope = {
+            "scope_id": len(self.scopes),
+            "parent_scope_id": self._stack[-1] if self._stack else None,
+            "trace_label": label,
+            "display_name": display_name,
+        }
+        before = self.nodes.snapshot()
+        self.scopes.append(scope)
+        self._stack.append(scope["scope_id"])
+        try:
+            yield
+            graph, added = self._diff(
+                before, "Capture graph identity changed or nodes were removed"
+            )
+            scope.update(graph_id=graph, graph_node_ids=sorted(added))
+        except BaseException:
+            del self.scopes[scope["scope_id"] :]
+            raise
+        finally:
+            self._stack.pop()
+
+
 class _CuptiEagerObserver:
     """ProfileObserver bridging ProfileSession eager scopes into CuptiTimelineSession."""
 
@@ -1056,8 +1269,6 @@ class CuptiTimelineSession:
     @contextmanager
     def observer_scope(self) -> Iterator[None]:
         """Tag profiler-owned metadata work with an excluded correlation ID or graph nodes."""
-        from tokenspeed_kernel.profile_graph import GraphCapture
-
         capture = GraphCapture.current()
         if capture is not None:
             with capture.observer_scope():
@@ -1164,7 +1375,7 @@ class CuptiTimelineSession:
                 "ext_id": ext_id,
                 "step_id": step_id,
                 "iter_id": iter_id,
-                "capture_file": str(capture.output),
+                "capture_report": capture.report,
                 "geometry": dict(geometry or {}),
                 "host_buf": host_buf,
                 "pinned_bytes": pinned_bytes,
@@ -1322,7 +1533,6 @@ class CuptiTimelineSession:
                 {"bytes": nbytes},
             )
 
-        capture_cache: dict[str, dict[str, Any]] = {}
         all_rows: list[dict[str, Any]] = []
         tokenspeed_events: list[dict[str, Any]] = []
         replay_cpu_events: list[dict[str, Any]] = []
@@ -1379,10 +1589,9 @@ class CuptiTimelineSession:
 
         # 1. Attribute every CUDA Graph replay step using exact graphNodeId matching.
         for replay in self._replays:
-            cfile = replay["capture_file"]
-            if cfile not in capture_cache:
-                capture_cache[cfile] = json.loads(Path(cfile).read_text())
-            cap = capture_cache[cfile]
+            cap = replay["capture_report"]
+            if cap is None:
+                continue
             step_iter = replay["iter_id"]
             ext_id = replay["ext_id"]
             replay_evs = by_ext.get(ext_id, [])

@@ -325,7 +325,6 @@ class TrtllmAllReduceBackend(CommBackend):
                     "comm_algorithm",
                     "comm_protocol",
                     "comm_transport",
-                    "comm_transport_source",
                 ):
                     metadata.pop(key, None)
                 metadata["comm_route_unavailable"] = "multiple payload route decisions"

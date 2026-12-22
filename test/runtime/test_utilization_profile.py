@@ -35,7 +35,7 @@ from tokenspeed.runtime.execution.utilization_profile import (
     RuntimeUtilizationProfile,
     UtilizationProfileConfig,
 )
-from tokenspeed_kernel.profile_graph import GraphReplayCollector, ProfileStep
+from tokenspeed_kernel.profile_utilization import GraphReplayCollector, ProfileStep
 
 
 def _from_env(model, model_id, device, *, eager):
@@ -134,7 +134,7 @@ def cpu_gpu_allocations(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
 
-def test_result_exact_sync_gate(tmp_path, cpu_gpu_allocations):
+def test_result_exact_sync_gate(cpu_gpu_allocations):
     class ResultEvent:
         def __init__(self):
             self.waits = 0
@@ -142,12 +142,7 @@ def test_result_exact_sync_gate(tmp_path, cpu_gpu_allocations):
         def synchronize(self):
             self.waits += 1
 
-    collector = GraphReplayCollector(
-        output=tmp_path / "ready.jsonl",
-        metadata_slots=1,
-        max_metadata_bytes=64,
-        max_steps=1,
-    )
+    collector = GraphReplayCollector()
     step = ProfileStep(
         owner=collector,
         run_id="late",
@@ -165,16 +160,13 @@ def test_result_exact_sync_gate(tmp_path, cpu_gpu_allocations):
     result.sync()
     with pytest.raises(RuntimeError, match="exactly once"):
         result.sync()
-    rows = [
-        json.loads(row) for row in (tmp_path / "ready.jsonl").read_text().splitlines()
-    ]
     state = collector.flush_ready()
     assert (
         event.waits == 1
         and state["dropped_metadata"] == 1
         and state["unresolved_result_metadata"] == 0
     )
-    assert rows[0]["request_ids"] == ["rid"]
+    assert collector.records[0]["request_ids"] == ("rid",)
     assert state["writer_error"] is None
     collector.close()
 
@@ -745,8 +737,8 @@ try:
         with torch.cuda.graph(graph):
             _ = model(x_decode)
     assert ("default", 16) in profile._captures
-    cap_report = json.loads(profile._captures[("default", 16)].output.read_text())
-    assert len(cap_report["observer_graph_node_ids"]) > 0
+    cap_report = profile._captures[("default", 16)].report
+    assert cap_report is not None and len(cap_report["observer_graph_node_ids"]) > 0
     graph.replay()
     torch.cuda.synchronize()
 

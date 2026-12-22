@@ -31,20 +31,23 @@ import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
 from tokenspeed_kernel.op_profile import CostRegistry, ProfileSession
 from tokenspeed_kernel.profile_costs import default_cost_registry
-from tokenspeed_kernel.profile_graph import (
-    GraphCapture,
+from tokenspeed_kernel.profile_utilization import (
     GraphReplayCollector,
+    HardwareProfile,
     ProfileStep,
     ProfileWindow,
+    annotate_torch_trace,
 )
-from tokenspeed_kernel.profile_utilization import HardwareProfile, annotate_torch_trace
 
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.profile_cupti import GraphCapture
 
 
 @runtime_checkable
@@ -232,11 +235,7 @@ class RuntimeUtilizationProfile:
     def _collector(self) -> GraphReplayCollector:
         if self._replays is None:
             self._replays = GraphReplayCollector(
-                output=Path(self.config.output_dir) / f"rank-{self.rank}.replays.jsonl",
-                metadata_slots=self.config.metadata_slots,
-                max_metadata_bytes=self.config.max_metadata_bytes,
-                max_steps=self.config.num_steps,
-                profile_config_sha256=self.profile_config_sha256,
+                profile_config_sha256=self.profile_config_sha256
             )
         return self._replays
 
@@ -445,6 +444,8 @@ class RuntimeUtilizationProfile:
         if not self.graph_enabled or self._nodes is None:
             yield
             return
+        from tokenspeed_kernel.profile_cupti import GraphCapture
+
         self._collector()
         hardware = self._validated_hardware_for(torch.cuda.current_device())
         self._capture_sequence += 1
@@ -465,8 +466,6 @@ class RuntimeUtilizationProfile:
                     "logical_batch": batch_size,
                     "query_width": query_width,
                 },
-                output=Path(self.config.output_dir)
-                / f"rank-{self.rank}.capture-{self._capture_sequence}.json",
                 modules=self._modules_with_model_names(),
             )
         with capture:

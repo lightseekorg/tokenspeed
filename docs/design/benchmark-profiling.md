@@ -64,4 +64,4 @@ Useful-work conventions:
 
 ## Communication Evidence
 
-Communication capacity matching requires exact per-rank host, device UUID, topology, transport, backend, algorithm, protocol, and active NVLink port evidence (`rank-N.communication.json` and `rank-N.mnnvl-allocation-<sha>.json`) sealed against the run's SHA-256 inventory. Missing, single-rank, or mismatched evidence leaves communication utilization `N/A` while preserving independent compute and HBM metrics.
+Communication capacity matching gathers lightweight per-rank host, device UUID, NVML active NVLink port/version, and NVSwitch topology metadata once in memory at startup and tags each collective op with its selected backend, workspace, algorithm, and protocol (NCCL, Triton RSAG multimem, TRT-LLM IPC Lamport, and TRT-LLM MNNVL one-shot/two-shot). Missing, single-rank, or mismatched rank/link evidence leaves communication utilization `N/A` while preserving independent compute and HBM metrics.

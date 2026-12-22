@@ -37,10 +37,7 @@ from tokenspeed_kernel.ops.quantization import (
     quantize_fp8,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
-from tokenspeed_kernel.profile_communication import (
-    bind_mnnvl_workspace,
-    record_communication_route,
-)
+from tokenspeed_kernel.profile_communication import record_communication_route
 from tokenspeed_kernel.registry import ErrorClass, error_fn, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -346,7 +343,6 @@ if current_platform().is_nvidia:
             self.mnnvl_workspace = None
             # FlashInfer's BT kernels for large plain reductions, beside mnnvl.
             self.plain_all_reduce = None
-            self.mnnvl_profile_allocation: dict | None = None
             self.world_size = None
             self.rank = None
             self.max_token_num = None
@@ -431,11 +427,6 @@ if current_platform().is_nvidia:
                 self.plain_all_reduce = _try_create_plain_all_reduce(
                     self.mnnvl_workspace.max_token_num, hidden_dim, group
                 )
-            self.mnnvl_profile_allocation = (
-                bind_mnnvl_workspace(self.mnnvl_workspace, group=group)
-                if self.mnnvl_workspace is not None
-                else None
-            )
 
             # With IPC skipped, mnnvl is the only workspace; if it failed to
             # arm there is nothing to fuse with -- stay uninitialized so
@@ -487,7 +478,6 @@ if current_platform().is_nvidia:
                     # reference is all we can (and need to) do here.
                     self.mnnvl_workspace = None
                     self.plain_all_reduce = None
-                    self.mnnvl_profile_allocation = None
                     self.initialized = False
                     self.world_size = None
                     self.rank = None
@@ -713,14 +703,11 @@ if current_platform().is_nvidia:
             comm_payload_bytes=tensor.numel() * tensor.element_size(),
             comm_payload_element_size=tensor.element_size(),
         )
-        allocation = manager.mnnvl_profile_allocation
-        if allocation is not None and (
-            workspace is not manager.mnnvl_workspace
-            or allocation["workspace_identity"] != id(workspace)
-            or allocation.get("multicast_ptr") != workspace.multicast_ptr
-            or allocation.get("local_ptr") != workspace.local_ptr
-        ):
-            allocation = None
+        if tensor.ndim == 2:
+            metadata["comm_payload_tokens"] = int(tensor.shape[0])
+            metadata["comm_payload_bytes_per_token"] = int(
+                tensor.shape[1] * tensor.element_size()
+            )
         record_communication_route(
             ranks=tuple(dist.get_process_group_ranks(group)),
             group_name=group.group_name,
@@ -734,7 +721,6 @@ if current_platform().is_nvidia:
             protocol=(
                 ("lamport" if is_ipc else "mnnvl") if workspace is not None else None
             ),
-            mnnvl_allocation=allocation,
         )
 
     def get_num_tokens_per_rank(world_size: int, total_tokens_in_group: int) -> list:

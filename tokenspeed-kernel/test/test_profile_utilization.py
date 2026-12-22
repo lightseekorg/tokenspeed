@@ -1825,17 +1825,9 @@ def test_varlen_attention_accepts_json_roundtripped_window_size_list():
     assert cost["useful_flops"] > 0 and cost["estimated_hbm_bytes"] > 0
 
 
-def test_eager_host_control_input_matches_current_conv_triton_source():
-    import hashlib
-    from pathlib import Path
-
-    import tokenspeed_kernel
+def test_eager_host_control_input_matches_conv_descriptor():
     from tokenspeed_kernel.profile_costs import _eager_host_control_input
 
-    conv_source = (
-        Path(tokenspeed_kernel.__file__).resolve().parent / "ops" / "conv" / "triton.py"
-    )
-    sha = hashlib.sha256(conv_source.read_bytes()).hexdigest()
     descriptor = dict(
         device="cpu",
         dtype="torch.int64",
@@ -1847,9 +1839,14 @@ def test_eager_host_control_input_matches_current_conv_triton_source():
     assert _eager_host_control_input(
         "conv.causal_conv1d_prefill",
         "triton_causal_conv1d_prefill",
-        sha,
         "prefill_metadata.cu_seqlens_cpu",
         descriptor,
+    )
+    assert not _eager_host_control_input(
+        "conv.causal_conv1d_prefill",
+        "triton_causal_conv1d_prefill",
+        "prefill_metadata.cu_seqlens_cpu",
+        {**descriptor, "device": "cuda:0"},
     )
 
 
@@ -2706,7 +2703,7 @@ def test_dsa_kv_summary_handles_pool_over_1m_and_cuda_graph_capture():
     assert obs.observer_entries >= 2
 
 
-def test_graph_capture_observer_scope_excludes_selection_nodes(tmp_path, monkeypatch):
+def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
     from tokenspeed_kernel.op_profile import (
         CostRegistry,
         OpProfile,
@@ -2714,7 +2711,7 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(tmp_path, monkeyp
         profile_function,
         record_integer_selection,
     )
-    from tokenspeed_kernel.profile_graph import GraphCapture
+    from tokenspeed_kernel.profile_cupti import GraphCapture
     from tokenspeed_kernel.profile_utilization import HardwareProfile
 
     monkeypatch.setattr(torch, "zeros", lambda *a, **kw: torch.empty(a[0], dtype=kw.get("dtype", torch.uint8)))
@@ -2765,7 +2762,6 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(tmp_path, monkeyp
 
     layer = FakeLayer()
     hw = HardwareProfile("test", {"bf16_tensor": 1e12}, 1e12, "synthetic")
-    out = tmp_path / "cap.json"
     cap = GraphCapture(
         session=ProfileSession(run_id="r", model_id="m", rank=0, backend="none"),
         costs=CostRegistry(),
@@ -2776,16 +2772,242 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(tmp_path, monkeyp
         max_metadata_bytes=64,
         max_scopes=16,
         metadata={"run_id": "r"},
-        output=out,
         modules=[(layer, 0, "layers.0", "TargetModel")],
     )
     with cap:
         layer(torch.ones(2, 2))
 
-    saved = json.loads(out.read_text())
+    saved = cap.report
+    assert saved is not None
     assert obs_node_id in saved["observer_graph_node_ids"]
     assert model_node_id not in saved["observer_graph_node_ids"]
     for sc in saved["graph_scopes"]:
         assert obs_node_id not in sc["graph_node_ids"]
         assert model_node_id in sc["graph_node_ids"]
     assert saved["layers"][0]["model_name"] == "TargetModel"
+
+
+def test_published_hardware_profiles_roundtrip_and_mig_checks():
+    from pathlib import Path
+
+    from tokenspeed_kernel.profile_utilization import (
+        _partition_from_inventory,
+        hardware_for_analysis,
+    )
+
+    profiles_dir = Path(__file__).resolve().parents[2] / "docs" / "hardware-profiles"
+    paths = sorted(profiles_dir.glob("*.yaml"))
+    assert paths
+    for path in paths:
+        profile = HardwareProfile.from_file(path)
+        assert profile.schema_version == 2
+        report = json.loads(json.dumps(asdict(profile)))
+        assert hardware_for_analysis(report, path) == profile
+        assert hardware_for_analysis(report, None).input_snapshot == profile.input_snapshot
+
+    hw = HardwareProfile.from_file(profiles_dir / "nvidia-h800-pcie-80gb.yaml")
+    observed = {"name": hw.device["match_names"][0], "partition": "full_device"}
+    assert hw.validate_device(observed).selection["status"] == "explicit_selection_checked"
+    with pytest.raises(ValueError, match="match"):
+        hw.validate_device({**observed, "partition": "mig"})
+    inventory = (
+        "GPU 0: NVIDIA H800 (UUID: GPU-aaa)\n  MIG 1g.10gb Device 0: (UUID: MIG-bbb)\n"
+    )
+    assert _partition_from_inventory("aaa", inventory)["partition"] == "full_device"
+    assert _partition_from_inventory("MIG-bbb", inventory)["mig_profile"] == "1g.10gb"
+
+
+def test_communication_route_recording_and_mnnvl_directional_bw(monkeypatch):
+    from pathlib import Path
+
+    from tokenspeed_kernel import profile_communication as comm
+    from tokenspeed_kernel.op_profile import OpCost, _recording_op
+    from tokenspeed_kernel.profile_costs import CollectiveTraffic
+    from tokenspeed_kernel.profile_utilization import (
+        _aggregate_communication,
+        scope_metrics,
+    )
+
+    profiles_dir = Path(__file__).resolve().parents[2] / "docs" / "hardware-profiles"
+    hw = HardwareProfile.from_file(
+        profiles_dir / "nvidia-h800-sxm-80gb.yaml"
+    ).validate_device(
+        {"name": "NVIDIA H800", "partition": "full_device", "uuid": "GPU-fixture-0"}
+    )
+    switches = [f"00000000:{bus:02x}:00.0" for bus in range(5, 9) for _ in range(2)]
+    rows = [
+        dict(
+            rank=r,
+            host="node-0",
+            uuid=f"GPU-fixture-{r}",
+            switch_device_type=1,
+            links=[
+                dict(
+                    link=i,
+                    active=True,
+                    version=6,
+                    remote_device_type=1,
+                    remote_pci=addr,
+                )
+                for i, addr in enumerate(switches)
+            ],
+        )
+        for r in range(8)
+    ]
+    monkeypatch.setattr(
+        comm,
+        "_binding",
+        {"run_id": "fixture", "rank": 0, "rank_evidence": rows},
+    )
+    monkeypatch.setattr(comm, "_group_observations", {})
+
+    def _run_route(extra, **kwargs):
+        meta = dict(extra)
+        tok = _recording_op.set(meta)
+        try:
+            comm.record_communication_route(
+                ranks=tuple(range(8)), group_name="tp", **kwargs
+            )
+        finally:
+            _recording_op.reset(tok)
+        return meta
+
+    # NCCL route records group/placement without NVLink directional model.
+    nccl_obs = _run_route(
+        {}, backend="nccl", workspace=None, algorithm=None, protocol=None
+    )
+    assert nccl_obs["comm_placement"] == "single_node"
+    assert nccl_obs["comm_topology"] == "single_node_nvswitch"
+    assert "comm_transport" not in nccl_obs
+
+    # Triton RSAG multimem tags NVLink transport.
+    rsag_obs = _run_route(
+        {},
+        backend="triton",
+        workspace="symm_mem",
+        algorithm="rsag",
+        protocol="multimem",
+    )
+    assert rsag_obs["comm_transport"] == "nvlink"
+
+    # MNNVL one-shot directional payload utilization: TX=S, RX=(P-1)*S.
+    payload = 8192
+    oneshot_obs = _run_route(
+        dict(
+            comm_pattern=0,
+            comm_use_oneshot=True,
+            comm_payload_bytes=payload,
+            comm_payload_element_size=2,
+        ),
+        backend="trtllm",
+        workspace="mnnvl",
+        algorithm="oneshot",
+        protocol="mnnvl",
+    )
+    group = f"nccl:{'tp'!r}:{tuple(range(8))}"
+    cost_one = OpCost(
+        useful_flops=0,
+        executed_flops=None,
+        logical_read_bytes=payload,
+        logical_write_bytes=payload,
+        estimated_hbm_bytes=2 * payload,
+        rule="fixture",
+        assumptions=(),
+        communication=CollectiveTraffic("all_reduce_sum", payload, 8, group),
+    )
+    row_one = scope_metrics(
+        [{"cost": asdict(cost_one)}],
+        8000,
+        hw,
+        scope_kind="op",
+        communication_observation=oneshot_obs,
+    )
+    assert row_one["estimated_comm_tx_payload_bytes"] == payload
+    assert row_one["estimated_comm_rx_payload_bytes"] == 7 * payload
+    assert row_one["estimated_comm_utilization"] == pytest.approx(
+        7 * payload / 8e-6 / 200e9
+    )
+
+    # MNNVL two-shot owned-token payload utilization: 59 tokens across 8 ranks -> rank 0 owns 8.
+    ts_payload = 59 * 8192
+    twoshot_obs = _run_route(
+        dict(
+            comm_pattern=1,
+            comm_use_oneshot=False,
+            comm_payload_bytes=ts_payload,
+            comm_payload_element_size=2,
+            comm_payload_tokens=59,
+            comm_payload_bytes_per_token=8192,
+        ),
+        backend="trtllm",
+        workspace="mnnvl",
+        algorithm="twoshot",
+        protocol="mnnvl",
+    )
+    cost_two = OpCost(
+        useful_flops=4096,
+        executed_flops=None,
+        logical_read_bytes=ts_payload,
+        logical_write_bytes=ts_payload,
+        estimated_hbm_bytes=2 * ts_payload,
+        rule="fixture",
+        assumptions=(),
+        compute_type="fp32_simt",
+        communication=CollectiveTraffic("all_reduce_sum", ts_payload, 8, group),
+    )
+    row_two = scope_metrics(
+        [{"cost": asdict(cost_two)}],
+        8000,
+        hw,
+        scope_kind="op",
+        communication_observation=twoshot_obs,
+    )
+    assert row_two["communication_capacity"]["algorithm"] == "twoshot"
+    assert row_two["communication_payload_model"]["owned_tokens"] == 8
+    assert row_two["estimated_comm_tx_payload_bytes"] == ts_payload
+    assert row_two["estimated_comm_rx_payload_bytes"] == (7 * 8 + 51) * 8192
+    assert row_two["estimated_comm_utilization"] == pytest.approx(
+        (7 * 8 + 51) * 8192 / 8e-6 / 200e9
+    )
+
+    # Mismatched active link count leaves CommBWUtil N/A while keeping BusBW.
+    bad_obs = {**oneshot_obs, "comm_rank_active_link_counts": (7,) * 8}
+    row_bad = scope_metrics(
+        [{"cost": asdict(cost_one)}],
+        8000,
+        hw,
+        scope_kind="op",
+        communication_observation=bad_obs,
+    )
+    assert row_bad["estimated_comm_utilization"] is None
+    assert "active link count" in row_bad["estimated_comm_utilization_missing_reason"]
+    assert row_bad["busbw_bytes_per_second"] == pytest.approx(14336 / 8e-6)
+
+    # _aggregate_communication handles mixed list/tuple comm_ranks and over-unity warning.
+    cap = {"bytes_per_second": 1e9, "normalization": "fixture"}
+    members = [
+        {
+            "collective_count": 1,
+            "estimated_comm_utilization": 0.6,
+            "communication_capacity": cap,
+            "communication_observation": {"comm_ranks": [0, 1]},
+            "estimated_comm_tx_payload_bytes": 800,
+            "estimated_comm_rx_payload_bytes": 800,
+        },
+        {
+            "collective_count": 1,
+            "estimated_comm_utilization": 0.6,
+            "communication_capacity": cap,
+            "communication_observation": {"comm_ranks": (0, 1)},
+            "estimated_comm_tx_payload_bytes": 800,
+            "estimated_comm_rx_payload_bytes": 800,
+        },
+    ]
+    agg = {
+        "busbw_missing_reason": None,
+        "comm_unavailable_reason": None,
+        "estimated_comm_utilization": None,
+    }
+    _aggregate_communication(agg, members, duration_ns=1000)
+    assert agg["estimated_comm_utilization"] == pytest.approx(1.6)
+    assert "exceeds reference capacity" in agg["estimated_comm_utilization_warning"]

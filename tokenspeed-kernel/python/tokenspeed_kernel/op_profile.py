@@ -31,7 +31,7 @@ import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
-from functools import lru_cache, partial, wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from collections.abc import Callable, Iterator
@@ -240,26 +240,10 @@ def observer_scope() -> Iterator[None]:
         yield
 
 
-@lru_cache(maxsize=128)
-def _profile_source_digest(path: str, modified_ns: int, size: int) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
 def _unwrap_partial(implementation: Callable) -> Callable:
     while isinstance(implementation, partial):
         implementation = implementation.func
     return implementation
-
-
-def _profile_source(implementation: Callable) -> tuple[str | None, str | None]:
-    try:
-        path = inspect.getsourcefile(_unwrap_partial(implementation))
-        if path is not None:
-            st = Path(path).stat()
-            return path, _profile_source_digest(path, st.st_mtime_ns, st.st_size)
-    except (OSError, TypeError):
-        pass
-    return None, None
 
 
 @dataclass(frozen=True)
@@ -320,14 +304,11 @@ def record_selected_kernel(
     compute_type, engine_contract_id = (
         contract if contract is not None else (None, None)
     )
-    source_path, source_sha256 = _profile_source(implementation)
     for key, value in (
         ("selected_kernel_names", name),
         ("selected_solutions", solution),
         ("selected_compute_types", compute_type),
         ("selected_engine_contract_ids", engine_contract_id),
-        ("selected_source_paths", source_path),
-        ("selected_source_sha256s", source_sha256),
     ):
         metadata[key] = (*metadata.get(key, ()), value)
     single = len(metadata["selected_kernel_names"]) == 1
@@ -771,11 +752,8 @@ def wrap_op_for_profiling(
             _describe(v, k, inputs, input_storage)
         for name in profile.tensor_args:
             _describe(_profile_argument(bound.arguments, name), name, inputs)
-        src_path, src_sha = _profile_source(fn)
         scalar_args = {
             **(ctx.metadata or {}),
-            "profile_source_path": src_path,
-            "profile_source_sha256": src_sha,
             "profile_rank": session.rank,
         }
         _record_torch_execution_context(bound.arguments, scalar_args)
