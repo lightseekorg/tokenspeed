@@ -97,6 +97,7 @@ def communication_diagnostics(row, *, native):
     if native and row.get("estimated_comm_reference_efficiency_warning"):
         yield row["estimated_comm_reference_efficiency_warning"]
 
+
 _ROUTE = ("transport", "topology", "backend", "algorithm", "protocol")
 _ONE_SHOT = "trtllm_mnnvl_oneshot_remote_payload"
 _TWO_SHOT = "trtllm_mnnvl_twoshot_remote_payload"
@@ -794,8 +795,8 @@ def compute_concurrent_overlap_ns(gpu_events: list[dict[str, Any]]) -> float:
     """Compute multi-stream concurrent overlap = sum(per-stream busy) - union(all busy)."""
     if len(gpu_events) < 2:
         return 0.0
-    by_stream: dict[tuple[Any, Any], list[tuple[int | float, int | float]]] = defaultdict(
-        list
+    by_stream: dict[tuple[Any, Any], list[tuple[int | float, int | float]]] = (
+        defaultdict(list)
     )
     all_ivs: list[tuple[int | float, int | float]] = []
     for ev in gpu_events:
@@ -983,7 +984,9 @@ def analyze_moe_substages(
     weight_format = sa.get("self._quant_kind", sa.get("weight_format"))
     x_desc = inputs.get("hidden_states") or {}
     act_elem_bytes = _dtype_elem_bytes(
-        x_desc.get("dtype") if isinstance(x_desc, dict) else getattr(x_desc, "dtype", None)
+        x_desc.get("dtype")
+        if isinstance(x_desc, dict)
+        else getattr(x_desc, "dtype", None)
     )
     useful_flops = row.get("useful_flops")
     intermediate_hbm_bytes: int | None = None
@@ -1013,9 +1016,7 @@ def analyze_moe_substages(
                         # Separate SwiGLU BF16 output + second FP8 quant round-trip.
                         inter_bytes += 2 * a_local * useful_inter * act_elem_bytes
                     inter_bytes += (
-                        2
-                        * a_local
-                        * (useful_inter + ((useful_inter + 127) // 128) * 4)
+                        2 * a_local * (useful_inter + ((useful_inter + 127) // 128) * 4)
                     )
                 else:
                     inter_bytes += 2 * a_local * useful_inter * act_elem_bytes
@@ -1996,7 +1997,9 @@ def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -
                 first * 1000.0,
                 (first + raw_dur) * 1000.0,
             )
-            duration_ns = max(1.0, raw_dur_ns - obs_overhead_ns) if raw_dur_ns > 0 else 0.0
+            duration_ns = (
+                max(1.0, raw_dur_ns - obs_overhead_ns) if raw_dur_ns > 0 else 0.0
+            )
             pdl_wait_ns = sum(pdl_by_event[id(rec)][0] for rec in norm_gpu)
             if pdl_wait_ns > 0:
                 excl_ns = sum(pdl_by_event[id(rec)][1] for rec in norm_gpu)

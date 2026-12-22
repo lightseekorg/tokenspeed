@@ -28,13 +28,13 @@ import json
 import re
 import sys
 import time
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
-from collections.abc import Callable, Iterator
 from urllib.parse import quote
 
 import torch
@@ -1047,7 +1047,9 @@ def _prepare_dsa_prefill_metadata(arguments: dict[str, Any]) -> None:
                     cols = torch.arange(
                         topk_slots.shape[1], device=slots.device, dtype=topk_lens.dtype
                     )
-                    valid = valid & (cols.unsqueeze(0) < topk_lens.unsqueeze(1)).view(-1)
+                    valid = valid & (cols.unsqueeze(0) < topk_lens.unsqueeze(1)).view(
+                        -1
+                    )
                 sentinel = slots.new_full((), -1)
                 norm = torch.where(valid, slots, sentinel)
                 sorted_slots = torch.sort(norm).values
@@ -1172,7 +1174,6 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         ("gemm", "mv", name): _DENSE_MV_V1
         for name in (
             "triton_rowcta_gemv",
-            "triton_rowcta_gemm_fp32",
             "torch_simt_gemm_fp32",
         )
     },
@@ -1223,7 +1224,11 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         ),
         metadata_preparer=_prepare_dsa_prefill_metadata,
     ),
-    ("attention", "mha_decode_with_kvcache", "triton_mha_decode_with_kvcache"): OpProfile(
+    (
+        "attention",
+        "mha_decode_with_kvcache",
+        "triton_mha_decode_with_kvcache",
+    ): OpProfile(
         "mha_decode_with_kvcache.v1",
         scalar_args=(
             "max_seqlen_k",

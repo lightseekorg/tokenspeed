@@ -48,7 +48,6 @@ from pathlib import Path
 from typing import Any
 
 import torch
-
 from tokenspeed_kernel.op_profile import CostRegistry, ProfileSession
 from tokenspeed_kernel.profile_utilization import (
     HardwareProfile,
@@ -736,7 +735,10 @@ def discover_cupti_and_cudart() -> tuple[str, str, str, str]:
         if (pkg_root / "include" / "cupti.h").is_file():
             cupti_inc = str(pkg_root / "include")
         if cupti_lib is None:
-            for cand in (pkg_root / "lib" / "libcupti.so.12", pkg_root / "lib" / "libcupti.so"):
+            for cand in (
+                pkg_root / "lib" / "libcupti.so.12",
+                pkg_root / "lib" / "libcupti.so",
+            ):
                 if cand.is_file():
                     cupti_lib = str(cand.resolve())
                     break
@@ -754,7 +756,10 @@ def discover_cupti_and_cudart() -> tuple[str, str, str, str]:
         ).is_file():
             cuda_inc = str(pkg_root / "include")
         if cudart_lib is None:
-            for cand in (pkg_root / "lib" / "libcudart.so.12", pkg_root / "lib" / "libcudart.so"):
+            for cand in (
+                pkg_root / "lib" / "libcudart.so.12",
+                pkg_root / "lib" / "libcudart.so",
+            ):
                 if cand.is_file():
                     cudart_lib = str(cand.resolve())
                     break
@@ -801,7 +806,11 @@ def load_cupti_extension():
     py_inc = None
     for cand in (
         sysconfig.get_paths()["include"],
-        str(Path(sys.base_prefix) / "include" / f"python{sys.version_info.major}.{sys.version_info.minor}"),
+        str(
+            Path(sys.base_prefix)
+            / "include"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        ),
         *(p for p in os.environ.get("CPATH", "").split(":") if p),
         "/usr/local/conda/include/python3.11",
     ):
@@ -813,7 +822,9 @@ def load_cupti_extension():
     cache_root = Path(
         os.environ.get(
             "TOKENSPEED_CUPTI_CACHE_DIR",
-            os.environ.get("TORCH_EXTENSIONS_DIR", str(Path.home() / ".cache/tokenspeed/cupti")),
+            os.environ.get(
+                "TORCH_EXTENSIONS_DIR", str(Path.home() / ".cache/tokenspeed/cupti")
+            ),
         )
     )
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -858,7 +869,9 @@ class CuptiGraphNodes:
     """Drop-in GraphNodes backend powered by the in-process CUPTI extension."""
 
     def __init__(self) -> None:
-        self._ext, self.cupti_library, self.cuda_runtime_library = load_cupti_extension()
+        self._ext, self.cupti_library, self.cuda_runtime_library = (
+            load_cupti_extension()
+        )
         self.node_types: dict[int, dict[str, Any]] = {}
 
     def snapshot(self) -> tuple[int, set[int]]:
@@ -873,7 +886,9 @@ class CuptiGraphNodes:
                     "graph_node_id": nid,
                     "graph_id": graph_id,
                     "cuda_graph_node_type": ntype if ntype >= 0 else None,
-                    "unavailable_reason": None if ntype >= 0 else "cudaGraphNodeGetType failed",
+                    "unavailable_reason": (
+                        None if ntype >= 0 else "cudaGraphNodeGetType failed"
+                    ),
                 }
         return graph_id, ids
 
@@ -936,7 +951,9 @@ def _decode_snapshot_values(
         elem = torch.empty((), dtype=dt).element_size()
         nbytes = snap["count"] * elem
         raw = host_buf[snap["offset"] : snap["offset"] + nbytes].view(dt)
-        resolved[(snap["trace_label"], snap["name"])] = tuple(int(v) for v in raw.tolist())
+        resolved[(snap["trace_label"], snap["name"])] = tuple(
+            int(v) for v in raw.tolist()
+        )
     return resolved
 
 
@@ -1235,7 +1252,9 @@ class CuptiTimelineSession:
         self.costs = costs
         self.max_metadata_bytes = max(int(max_metadata_bytes), 0)
         self.metadata_slots = max(int(metadata_slots), 1)
-        self._ext, self.cupti_library, self.cuda_runtime_library = load_cupti_extension()
+        self._ext, self.cupti_library, self.cuda_runtime_library = (
+            load_cupti_extension()
+        )
         self.nodes = CuptiGraphNodes()
         self._active = False
         self._next_ext_id = 1
@@ -1431,13 +1450,17 @@ class CuptiTimelineSession:
             if session.ops or session.layers:
                 self._eager_sessions.append(session.report(costs=self.costs))
         self._pending_eager.clear()
-        raw = self._ext.stop_and_flush() if self._active else {
-            "kernels": [],
-            "memcpys": [],
-            "memsets": [],
-            "external_corrs": {},
-            "clone_map": {},
-        }
+        raw = (
+            self._ext.stop_and_flush()
+            if self._active
+            else {
+                "kernels": [],
+                "memcpys": [],
+                "memsets": [],
+                "external_corrs": {},
+                "clone_map": {},
+            }
+        )
         self._active = False
         ext_corr: dict[int, int] = raw["external_corrs"]
         clone_map: dict[int, int] = raw["clone_map"]
@@ -1486,8 +1509,23 @@ class CuptiTimelineSession:
                 by_ext[ev["ext_id"]].append(ev)
 
         for (
-            name, dev, stream, start, end, corr, gid, gnid,
-            gx, gy, gz, bx, by, bz, regs, s_smem, d_smem,
+            name,
+            dev,
+            stream,
+            start,
+            end,
+            corr,
+            gid,
+            gnid,
+            gx,
+            gy,
+            gz,
+            bx,
+            by,
+            bz,
+            regs,
+            s_smem,
+            d_smem,
         ) in raw["kernels"]:
             _add_gpu_event(
                 "kernel",
@@ -1506,7 +1544,9 @@ class CuptiTimelineSession:
                     "shared memory": s_smem + d_smem,
                 },
             )
-        for copy_kind, nbytes, dev, stream, start, end, corr, gid, gnid in raw["memcpys"]:
+        for copy_kind, nbytes, dev, stream, start, end, corr, gid, gnid in raw[
+            "memcpys"
+        ]:
             _add_gpu_event(
                 "gpu_memcpy",
                 _MEMCPY_KIND_NAMES.get(copy_kind, f"Memcpy({copy_kind})"),
@@ -1604,7 +1644,9 @@ class CuptiTimelineSession:
                     "pid": f"Rank {self.rank} CPU",
                     "tid": "Graph Replay",
                     "ts": (replay["cpu_start_ns"] - t0_ns) / 1000.0,
-                    "dur": max(0.0, (replay["cpu_end_ns"] - replay["cpu_start_ns"]) / 1000.0),
+                    "dur": max(
+                        0.0, (replay["cpu_end_ns"] - replay["cpu_start_ns"]) / 1000.0
+                    ),
                     "args": {
                         "step_id": replay["step_id"],
                         "iter_id": step_iter,
@@ -1852,7 +1894,9 @@ class CuptiTimelineSession:
                     return found
 
                 eager_descendants = {
-                    ly["trace_label"]: _eager_descendant_ops(label_to_ext[ly["trace_label"]])
+                    ly["trace_label"]: _eager_descendant_ops(
+                        label_to_ext[ly["trace_label"]]
+                    )
                     for ly in erep["layers"]
                     if ly["trace_label"] in label_to_ext
                 }
@@ -1882,7 +1926,9 @@ class CuptiTimelineSession:
                         )
                         excl_ns = (
                             sum(
-                                eager_pdl.get(id(e), (0.0, float(e["end_ns"] - e["start_ns"])))[1]
+                                eager_pdl.get(
+                                    id(e), (0.0, float(e["end_ns"] - e["start_ns"]))
+                                )[1]
                                 for e in evs_for_scope
                             )
                             if pdl_wait > 0
@@ -1904,7 +1950,13 @@ class CuptiTimelineSession:
                         )
                     else:
                         timings.append(
-                            ScopeTiming(lbl, 0, 0, 0, unavailable_reason="no GPU activity matched eager scope")
+                            ScopeTiming(
+                                lbl,
+                                0,
+                                0,
+                                0,
+                                unavailable_reason="no GPU activity matched eager scope",
+                            )
                         )
                 rows = analyze_utilization(
                     erep, timings, self.hardware, descendant_ops=eager_descendants
@@ -1959,7 +2011,9 @@ class CuptiTimelineSession:
         }
         out_trace = Path(trace_path)
         out_trace.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(trace_obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        payload = json.dumps(trace_obj, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
         summary = {
             "schema": "tokenspeed.cupti_utilization/v1",
             "run_id": self.run_id,

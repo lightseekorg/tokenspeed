@@ -264,7 +264,9 @@ class RuntimeUtilizationProfile:
                 self.modules.append((layer, idx, f"draft.layers.{idx}"))
                 self._module_model_names[id(layer)] = draft_name
 
-    def _modules_with_model_names(self) -> list[tuple[Any, int | None, str, str | None]]:
+    def _modules_with_model_names(
+        self,
+    ) -> list[tuple[Any, int | None, str, str | None]]:
         return [
             (mod, lid, name, self._module_model_names.get(id(mod)))
             for mod, lid, name in self.modules
@@ -421,9 +423,7 @@ class RuntimeUtilizationProfile:
         }
         if self._cupti_trace_path is not None:
             report["cupti_trace_path"] = str(self._cupti_trace_path)
-        with (Path(self.config.output_dir) / f"{tag}.window.json").open(
-            "x"
-        ) as stream:
+        with (Path(self.config.output_dir) / f"{tag}.window.json").open("x") as stream:
             json.dump(report, stream, allow_nan=False)
         return report
 

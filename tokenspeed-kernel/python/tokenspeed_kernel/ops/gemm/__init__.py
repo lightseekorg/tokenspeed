@@ -49,7 +49,10 @@ from tokenspeed_kernel.ops.gemm._triton.bf16x3 import (
     split_fp32_weight_bf16x3,
     triton_bf16x3_gemm_fp32,
 )
-from tokenspeed_kernel.ops.gemm._triton.gemv import rowcta_gemv_add3
+from tokenspeed_kernel.ops.gemm._triton.gemv import (
+    rowcta_gemv_add3,
+    triton_rowcta_gemm_fp32,
+)
 from tokenspeed_kernel.ops.gemm._triton.kimi3 import (
     kimi3_projection_gemv,
     kimi3_shared_situ_projection_gemv,
@@ -2783,6 +2786,16 @@ _profiled_triton_bf16x3_gemm_fp32 = wrap_op_for_profiling(
     ),
     profile=OpProfile("dense_mv.v1"),
 )
+_profiled_triton_rowcta_gemm_fp32 = wrap_op_for_profiling(
+    triton_rowcta_gemm_fp32,
+    spec=KernelSpec(
+        name="triton_rowcta_gemm_fp32",
+        family="gemm",
+        mode="mv",
+        solution="triton",
+    ),
+    profile=OpProfile("dense_mv.v1"),
+)
 
 
 def mv(
@@ -2849,6 +2862,8 @@ def mv(
         if profile_session_active():
             return _profiled_triton_bf16x3_gemm_fp32(x, weight_split, out)
         return impl(x, weight_split, out)
+    if impl is triton_rowcta_gemm_fp32 and profile_session_active():
+        return _profiled_triton_rowcta_gemm_fp32(x, weight, out)
     return impl(x, weight, out)
 
 

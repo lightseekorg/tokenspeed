@@ -1171,7 +1171,10 @@ def _dsa_decode(op: OpRecord, *, hbm_policy: str) -> OpCost:
         expected_out = (tokens, heads, latent)
     else:
         raise ValueError("DSA decode query rank must be 3 or 4")
-    if kdim != latent + rope or out.shape not in (expected_out, (tokens, heads, latent)):
+    if kdim != latent + rope or out.shape not in (
+        expected_out,
+        (tokens, heads, latent),
+    ):
         raise ValueError("DSA decode query/output geometry mismatch")
     flops = 2 * valid_kv * heads * (kdim + latent)
     if len(cache.shape) < 2:
@@ -1240,7 +1243,9 @@ def _mha_decode_with_kvcache(op: OpRecord, *, hbm_policy: str) -> OpCost:
         visible_pairs, total_kv = kv_sum_vals
     else:
         if max_seqlen_q > 1:
-            raise ValueError("MHA decode causal pair summary unavailable for max_seqlen_q > 1")
+            raise ValueError(
+                "MHA decode causal pair summary unavailable for max_seqlen_q > 1"
+            )
         visible_pairs = total_kv = kv_sum_vals[0]
     if len(q.shape) != 3 or len(k_cache.shape) < 3 or len(v_cache.shape) < 3:
         raise ValueError("MHA decode expects 3D q and >=3D KV cache tensors")

@@ -675,6 +675,8 @@ class ModelExecutor:
     Orchestrates model forward execution.
     """
 
+    utilization_profile: RuntimeUtilizationProfile | None = None
+
     def __init__(
         self,
         config: ModelExecutorConfig,
@@ -702,14 +704,17 @@ class ModelExecutor:
         )
         self.model_runner = model_runner
         self.utilization_profile = RuntimeUtilizationProfile.from_env(
-            model=model_runner.model,
-            model_id=model_runner.model_config.model_path,
+            model=getattr(model_runner, "model", None),
+            model_id=getattr(
+                getattr(model_runner, "model_config", None), "model_path", None
+            )
+            or "unknown",
             rank=config.global_rank,
             device=config.device,
             enforce_eager=config.enforce_eager,
             disable_prefill_graph=config.disable_prefill_graph,
             speculative=config.spec_algo is not None,
-            mapping=model_runner.mapping,
+            mapping=getattr(model_runner, "mapping", None),
         )
         self.sampling_backend = sampling_backend
         from tokenspeed_kernel.ops.sampling import FullVocabTopK

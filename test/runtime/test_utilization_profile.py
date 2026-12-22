@@ -30,12 +30,13 @@ from pathlib import Path
 
 import pytest
 import torch
+from tokenspeed_kernel.profile_utilization import GraphReplayCollector, ProfileStep
+
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 from tokenspeed.runtime.execution.utilization_profile import (
     RuntimeUtilizationProfile,
     UtilizationProfileConfig,
 )
-from tokenspeed_kernel.profile_utilization import GraphReplayCollector, ProfileStep
 
 
 def _from_env(model, model_id, device, *, eager):
@@ -526,7 +527,9 @@ def test_non_layer_submodules_and_draft_model_name_disambiguation(tmp_path):
     class ToyBackbone(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+            self.layers = torch.nn.ModuleList(
+                [torch.nn.Identity(), torch.nn.Identity()]
+            )
             self.norm = torch.nn.Identity()
 
         def forward(self, x):
@@ -545,7 +548,9 @@ def test_non_layer_submodules_and_draft_model_name_disambiguation(tmp_path):
     class DraftRoot(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+            self.layers = torch.nn.ModuleList(
+                [torch.nn.Identity(), torch.nn.Identity()]
+            )
 
         def forward(self, x):
             for layer in self.layers:
@@ -580,8 +585,16 @@ def test_non_layer_submodules_and_draft_model_name_disambiguation(tmp_path):
 
     profile.attach_draft_model(draft)
     with_names = profile._modules_with_model_names()
-    target_layers = [(lid, mname) for _, lid, name, mname in with_names if name.startswith("model.layers.")]
-    draft_layers = [(lid, mname) for _, lid, name, mname in with_names if name.startswith("draft.layers.")]
+    target_layers = [
+        (lid, mname)
+        for _, lid, name, mname in with_names
+        if name.startswith("model.layers.")
+    ]
+    draft_layers = [
+        (lid, mname)
+        for _, lid, name, mname in with_names
+        if name.startswith("draft.layers.")
+    ]
     assert target_layers == [(0, "TargetRoot"), (1, "TargetRoot")]
     assert draft_layers == [(0, "DraftRoot"), (1, "DraftRoot")]
     # Target layer 0..1 and Draft layer 0..1 share layer_id but never collide on (model_name, layer_id).
@@ -603,7 +616,9 @@ def test_non_profiler_mode_fast_path_skips_preparers():
         nonlocal called
         called += 1
 
-    @profile_function("gemm", "noop", profile=OpProfile("none", metadata_preparer=preparer))
+    @profile_function(
+        "gemm", "noop", profile=OpProfile("none", metadata_preparer=preparer)
+    )
     def fast_op(x):
         return x + 1
 

@@ -18,7 +18,6 @@
 """FlashInfer layernorm kernels."""
 
 import torch
-
 from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.platform import (
     CapabilityRequirement,

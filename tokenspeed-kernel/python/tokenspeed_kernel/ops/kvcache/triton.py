@@ -34,7 +34,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.op_profile import (
     OpProfile,

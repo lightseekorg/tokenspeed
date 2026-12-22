@@ -27,8 +27,11 @@ import uuid
 
 import torch
 import torch.distributed as dist
-
-from tokenspeed_kernel.op_profile import OpProfile, current_op_metadata, profile_function
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    current_op_metadata,
+    profile_function,
+)
 
 _binding: dict | None = None
 _group_observations: dict[tuple, dict] = {}
@@ -107,7 +110,9 @@ def bind_communication_profile(
     global _binding
     if _binding is not None:
         if (_binding["run_id"], _binding["rank"]) != (run_id, rank):
-            raise ValueError("Communication profiling already bound to another run/rank")
+            raise ValueError(
+                "Communication profiling already bound to another run/rank"
+            )
         return
     local: dict = {"run_id": run_id, "rank": rank}
     try:
@@ -149,7 +154,11 @@ def _group_observation(ranks: tuple[int, ...], group_name) -> dict:
     active = [[lnk for lnk in r.get("links", ()) if lnk.get("active")] for r in rows]
     if all(active):
         obs["comm_rank_active_link_counts"] = tuple(len(ls) for ls in active)
-        if all(len({lnk.get("version") for lnk in ls}) == 1 and type(ls[0].get("version")) is int for ls in active):
+        if all(
+            len({lnk.get("version") for lnk in ls}) == 1
+            and type(ls[0].get("version")) is int
+            for ls in active
+        ):
             obs["comm_rank_link_versions"] = tuple(ls[0]["version"] for ls in active)
         switches = [
             {lnk["remote_pci"] for lnk in ls}
@@ -210,7 +219,8 @@ def record_communication_route(
         (backend, workspace, protocol) == ("trtllm", "mnnvl", "mnnvl")
         and algorithm in _MNNVL_MODES
         and metadata.get("comm_pattern") in (0, 1)
-        and (topo, metadata.get("comm_placement")) == ("single_node_nvswitch", "single_node")
+        and (topo, metadata.get("comm_placement"))
+        == ("single_node_nvswitch", "single_node")
     ):
         model, addressing = _MNNVL_MODES[algorithm]
         metadata.update(

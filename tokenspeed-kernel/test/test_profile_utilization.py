@@ -2391,7 +2391,12 @@ def test_pr2588_review_regressions():
 
     # 6. Registry deferred profile re-registration & snapshot/restore
     reg = KernelRegistry()
-    spec = KernelSpec(name="plugin_ref", family="gemm", mode="mm", registration_module="ext_plugin.mod")
+    spec = KernelSpec(
+        name="plugin_ref",
+        family="gemm",
+        mode="mm",
+        registration_module="ext_plugin.mod",
+    )
     ref = ImportRef("tokenspeed_kernel.op_profile", "OpProfile")
     p1 = OpProfile("torch_mm.v1")
     p2 = OpProfile("fp8_block_mm.v1")
@@ -2488,12 +2493,32 @@ def test_moe_experts_offline_substage_classification_and_intermediate_hbm():
         classify_moe_kernel_substage,
     )
 
-    assert classify_moe_kernel_substage("void cutlass::device_kernel<cutlass::gemm::GemmUniversal<fp8>>()") == "gemm"
-    assert classify_moe_kernel_substage("flashinfer::fp8_blockscale_scale_1x128_kernel") == "quant"
-    assert classify_moe_kernel_substage("void cub::DeviceScanKernel<int>()") == "prefix_sum"
-    assert classify_moe_kernel_substage("void doActivationKernel<__nv_bfloat16>()") == "activation"
-    assert classify_moe_kernel_substage("void expandInputRowsKernel<__nv_bfloat16>()") == "expand"
-    assert classify_moe_kernel_substage("void finalizeMoeRoutingKernel<__nv_bfloat16>()") == "finalize"
+    assert (
+        classify_moe_kernel_substage(
+            "void cutlass::device_kernel<cutlass::gemm::GemmUniversal<fp8>>()"
+        )
+        == "gemm"
+    )
+    assert (
+        classify_moe_kernel_substage("flashinfer::fp8_blockscale_scale_1x128_kernel")
+        == "quant"
+    )
+    assert (
+        classify_moe_kernel_substage("void cub::DeviceScanKernel<int>()")
+        == "prefix_sum"
+    )
+    assert (
+        classify_moe_kernel_substage("void doActivationKernel<__nv_bfloat16>()")
+        == "activation"
+    )
+    assert (
+        classify_moe_kernel_substage("void expandInputRowsKernel<__nv_bfloat16>()")
+        == "expand"
+    )
+    assert (
+        classify_moe_kernel_substage("void finalizeMoeRoutingKernel<__nv_bfloat16>()")
+        == "finalize"
+    )
     assert classify_moe_kernel_substage("Memcpy DtoD") == "other"
 
     hidden, inter, a_local = 256, 128, 16
@@ -2559,21 +2584,74 @@ def test_moe_experts_offline_substage_classification_and_intermediate_hbm():
         },
     }
     gpu_evs = (
-        {"name": "cub::DeviceScanKernel", "device": 0, "stream": 1, "start_ns": 0, "end_ns": 5_000},
-        {"name": "expandInputRowsKernel", "device": 0, "stream": 1, "start_ns": 5_000, "end_ns": 15_000},
-        {"name": "fp8_blockscale_scale_1x128_kernel", "device": 0, "stream": 1, "start_ns": 15_000, "end_ns": 25_000},
-        {"name": "cutlass::device_kernel<GemmUniversal_fp8>", "device": 0, "stream": 1, "start_ns": 25_000, "end_ns": 55_000},
-        {"name": "swiglu_kernel", "device": 0, "stream": 1, "start_ns": 55_000, "end_ns": 65_000},
-        {"name": "fp8_blockscale_scale_1x128_kernel", "device": 0, "stream": 1, "start_ns": 65_000, "end_ns": 70_000},
-        {"name": "cutlass::device_kernel<GemmUniversal_fp8>", "device": 0, "stream": 1, "start_ns": 70_000, "end_ns": 90_000},
-        {"name": "finalizeMoeRoutingKernel", "device": 0, "stream": 1, "start_ns": 90_000, "end_ns": 100_000},
+        {
+            "name": "cub::DeviceScanKernel",
+            "device": 0,
+            "stream": 1,
+            "start_ns": 0,
+            "end_ns": 5_000,
+        },
+        {
+            "name": "expandInputRowsKernel",
+            "device": 0,
+            "stream": 1,
+            "start_ns": 5_000,
+            "end_ns": 15_000,
+        },
+        {
+            "name": "fp8_blockscale_scale_1x128_kernel",
+            "device": 0,
+            "stream": 1,
+            "start_ns": 15_000,
+            "end_ns": 25_000,
+        },
+        {
+            "name": "cutlass::device_kernel<GemmUniversal_fp8>",
+            "device": 0,
+            "stream": 1,
+            "start_ns": 25_000,
+            "end_ns": 55_000,
+        },
+        {
+            "name": "swiglu_kernel",
+            "device": 0,
+            "stream": 1,
+            "start_ns": 55_000,
+            "end_ns": 65_000,
+        },
+        {
+            "name": "fp8_blockscale_scale_1x128_kernel",
+            "device": 0,
+            "stream": 1,
+            "start_ns": 65_000,
+            "end_ns": 70_000,
+        },
+        {
+            "name": "cutlass::device_kernel<GemmUniversal_fp8>",
+            "device": 0,
+            "stream": 1,
+            "start_ns": 70_000,
+            "end_ns": 90_000,
+        },
+        {
+            "name": "finalizeMoeRoutingKernel",
+            "device": 0,
+            "stream": 1,
+            "start_ns": 90_000,
+            "end_ns": 100_000,
+        },
     )
     hw = HardwareProfile("h200", {"fp8_e4m3_tensor": 1e15}, 4e12, "synthetic")
     timing = ScopeTiming("moe_op", 0, 100_000, 100_000, gpu_events=gpu_evs)
     row = analyze_utilization(report, [timing], hw)[0]
     sub = row["substages"]
-    assert sub["gemm"]["gpu_duration_ns"] == 50_000.0 and sub["gemm"]["kernel_count"] == 2
-    assert sub["quant"]["gpu_duration_ns"] == 15_000.0 and sub["quant"]["kernel_count"] == 2
+    assert (
+        sub["gemm"]["gpu_duration_ns"] == 50_000.0 and sub["gemm"]["kernel_count"] == 2
+    )
+    assert (
+        sub["quant"]["gpu_duration_ns"] == 15_000.0
+        and sub["quant"]["kernel_count"] == 2
+    )
     assert sub["prefix_sum"]["gpu_duration_ns"] == 5_000.0
     assert sub["expand"]["gpu_duration_ns"] == 10_000.0
     assert sub["activation"]["gpu_duration_ns"] == 10_000.0
@@ -2618,7 +2696,16 @@ def test_multi_engine_roofline_diagnostics():
     assert m["bottleneck_resource"] == "fp32_simt"
     assert m["roofline_efficiency"] == pytest.approx(40.0 / 50.0)
     assert m["mfu"] == pytest.approx(10.0 / 50.0 + 40.0 / 50.0)
-    args = _torch_trace_args({**m, "trace_label": "fused", "iter_id": 0, "kind": "op", "layer_id": 0, "gpu_duration_ns": 50.0})
+    args = _torch_trace_args(
+        {
+            **m,
+            "trace_label": "fused",
+            "iter_id": 0,
+            "kind": "op",
+            "layer_id": 0,
+            "gpu_duration_ns": 50.0,
+        }
+    )
     assert args["bottleneck_resource"] == "fp32_simt"
     assert args["roofline_efficiency"] == pytest.approx(0.8)
 
@@ -2683,12 +2770,20 @@ def test_dsa_kv_summary_handles_pool_over_1m_and_cuda_graph_capture():
             s = torch.cuda.Stream()
             with torch.cuda.stream(s):
                 _prepare_dsa_prefill_metadata(
-                    {"topk_slots": topk_slots, "topk_lens": topk_lens, "kv_cache": fake_cache}
+                    {
+                        "topk_slots": topk_slots,
+                        "topk_lens": topk_lens,
+                        "kv_cache": fake_cache,
+                    }
                 )
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=s):
                     _prepare_dsa_prefill_metadata(
-                        {"topk_slots": topk_slots, "topk_lens": topk_lens, "kv_cache": fake_cache}
+                        {
+                            "topk_slots": topk_slots,
+                            "topk_lens": topk_lens,
+                            "kv_cache": fake_cache,
+                        }
                     )
                 g.replay()
             torch.cuda.synchronize()
@@ -2714,7 +2809,11 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
     from tokenspeed_kernel.profile_cupti import GraphCapture
     from tokenspeed_kernel.profile_utilization import HardwareProfile
 
-    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: torch.empty(a[0], dtype=kw.get("dtype", torch.uint8)))
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *a, **kw: torch.empty(a[0], dtype=kw.get("dtype", torch.uint8)),
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
     class FakeNodes:
@@ -2750,7 +2849,9 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
 
         record_integer_selection("sel", producer)
 
-    @profile_function("gemm", "mm", profile=OpProfile("none", metadata_preparer=preparer))
+    @profile_function(
+        "gemm", "mm", profile=OpProfile("none", metadata_preparer=preparer)
+    )
     def fake_op(x):
         nonlocal model_node_id
         model_node_id = nodes.add_node(0)
@@ -2803,11 +2904,15 @@ def test_published_hardware_profiles_roundtrip_and_mig_checks():
         assert profile.schema_version == 2
         report = json.loads(json.dumps(asdict(profile)))
         assert hardware_for_analysis(report, path) == profile
-        assert hardware_for_analysis(report, None).input_snapshot == profile.input_snapshot
+        assert (
+            hardware_for_analysis(report, None).input_snapshot == profile.input_snapshot
+        )
 
     hw = HardwareProfile.from_file(profiles_dir / "nvidia-h800-pcie-80gb.yaml")
     observed = {"name": hw.device["match_names"][0], "partition": "full_device"}
-    assert hw.validate_device(observed).selection["status"] == "explicit_selection_checked"
+    assert (
+        hw.validate_device(observed).selection["status"] == "explicit_selection_checked"
+    )
     with pytest.raises(ValueError, match="match"):
         hw.validate_device({**observed, "partition": "mig"})
     inventory = (
