@@ -227,9 +227,9 @@ A drafter that sizes its tree in that settle may also narrow the verify
 (`BaseDrafter.decode_graph_query_capacities`): the decode graph then forwards
 each request's first `R < N` window rows, the narrowest captured width holding
 every request's tree nodes, which come first, so the rows past them are never
-accepted. A batch no decode graph serves forwards the same rows eagerly
-(`BaseDrafter.prepare_target_forward`). A batch gathers those rows request-major
-with their tree metadata (`target_forward_context`).
+accepted. A batch no decode graph serves forwards the same rows eagerly, laid
+out when its forward enters `BaseDrafter.target_forward_context`. A batch
+gathers those rows request-major with their tree metadata there.
 `prepare_decode_graph_token_layout` picks the width on the host after the
 settle, and the drafter pads the target's outputs back to `N` rows per
 request. Only EAGLE-Harness does, where its rounds do not chain on the GPU

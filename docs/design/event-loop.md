@@ -780,7 +780,7 @@ once the finalize's event (an event wait, unflagged) has passed, to replay
 the narrowest decode graph that holds the round's trees, packed per request
 (`BaseDrafter.prepare_decode_graph_token_layout`), or to forward that width
 eagerly when no decode graph serves the batch
-(`BaseDrafter.prepare_target_forward`).
+(`BaseDrafter.target_forward_context`).
 Draft graph overlap, on by default for eligible Eagle MTP decode graphs
 (`unified_path.md`), does the same within one captured decode graph: after its
 first draft step, the commit, outputs and next target metadata refresh run

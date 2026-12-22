@@ -299,7 +299,7 @@ class TestEagleHarnessConfig:
         """The harness config carries no graph mode: under --enforce-eager it
         is the graphed server's, so its rounds read the same verify width
         table and its eager decodes verify at the widths a graph would
-        replay (``EagleHarness.prepare_target_forward``)."""
+        replay (``EagleHarness.target_forward_context``)."""
         model_config = SimpleNamespace(
             hf_eos_token_id=None,
             hf_text_config=PretrainedConfig(

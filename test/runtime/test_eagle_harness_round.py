@@ -958,11 +958,11 @@ def _verify_width(rounds: _Rounds, slot: int) -> int:
 
 def _eager_verify_width(rounds: _Rounds, slot: int) -> int:
     """The rows an eager decode of the request in ``slot`` forwards
-    (``prepare_target_forward``)."""
+    (``target_forward_context``)."""
     rounds.buffers.req_pool_indices_host = (slot,)
     drafter = rounds.drafter
-    drafter.prepare_target_forward(rounds.decode_ctx(1))
-    return drafter._graph_query_tokens
+    with drafter.target_forward_context(rounds.decode_ctx(1)):
+        return drafter._graph_query_tokens
 
 
 def _executor(rounds: _Rounds) -> SimpleNamespace:
@@ -1595,7 +1595,7 @@ def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
 def test_eager_batches_take_the_verify_width_cap(tmp_path, monkeypatch) -> None:
     """Batch sizes no decode graph serves (past the capture size, or every
     batch under ``--enforce-eager``) verify packed eagerly
-    (``prepare_target_forward``), so the table caps them as it caps graphed
+    (``target_forward_context``), so the table caps them as it caps graphed
     ones."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
@@ -1673,12 +1673,13 @@ class _GraphBackend:
 
 
 class _Target:
-    """Stands in for the target forward as ``ModelExecutor`` runs it, after
-    the drafter's ``prepare_target_forward`` and inside its
-    ``target_forward_context``: each row's logits and hidden
+    """Stands in for the target forward as ``ModelExecutor._forward_step``
+    runs it: inside the drafter's ``target_forward_context``, after its
+    ``prepare_target_forward``. Each row's logits and hidden
     state a function of its input token alone, written (padded to the window
-    by ``target_forward_outputs``) to fixed buffers of ``bs`` requests the
-    test reads after a replay. Logs the rows each captured width forwards."""
+    by ``target_forward_outputs``) to the leading rows of fixed buffers of
+    ``bs`` requests the test reads after a replay. Logs the rows each
+    captured width forwards."""
 
     def __init__(self, rounds: _Rounds, bs: int = 1) -> None:
         generator = torch.Generator().manual_seed(0)
@@ -1690,8 +1691,8 @@ class _Target:
         self.forwarded: dict[int | None, int] = {}
 
     def __call__(self, *, bs: int, ctx: ForwardContext, sampling_info) -> tuple:
-        self.drafter.prepare_target_forward(ctx)
         with self.drafter.target_forward_context(ctx):
+            self.drafter.prepare_target_forward(ctx)
             rows = ctx.input_num_tokens
             self.forwarded[self.drafter._graph_query_tokens] = rows
             ids = self.buffers.input_ids_buf[:rows].long()
@@ -1700,8 +1701,9 @@ class _Target:
                 hidden_states=torch.tanh(self.embed[ids]),
             )
         output = self.drafter.target_forward_outputs(ctx, output)
-        self.logits.copy_(output.next_token_logits)
-        self.hidden.copy_(output.hidden_states)
+        window = output.next_token_logits.shape[0]
+        self.logits[:window].copy_(output.next_token_logits)
+        self.hidden[:window].copy_(output.hidden_states)
         tokens = output.next_token_logits.argmax(dim=-1).to(torch.int32)
         return (
             tokens,
@@ -2032,6 +2034,56 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(tmp_path, bs) -> No
 
 @needs_host_chain
 @torch.inference_mode()
+@pytest.mark.parametrize(
+    "decodes",
+    [((1, 5, 8), (1, 11, 16)), ((2, 5, 8), (3, 5, 8))],
+    ids=["one_request_8_then_16_rows", "two_then_three_requests"],
+)
+def test_back_to_back_eager_decodes_each_verify_at_their_own_width(
+    tmp_path, monkeypatch, decodes
+) -> None:
+    """Consecutive eager decodes (``decodes``: each one's batch size, its
+    round's ``verify_num`` and the width holding it) each forward at their
+    own width, laid out as the executor enters ``target_forward_context``,
+    never at the decode before's: one request at 8 rows, then at 16; two
+    requests at 8 rows each, then three. The last one's rows up to its width
+    are the full window's on the same inputs, bit for bit, and its rows past
+    it zero."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    # Bound as the executor binds them: a batch's narrower verify packs them.
+    tree = drafter.tree_spec
+    tree.verify_inputs = TreeVerifyInputs(tree.mask_buf, NODES, tree.parent_buf)
+    target = _Target(rounds)
+    runner = _runner(rounds, target)
+    # No decode graph serves the batch.
+    runner.max_capture_bs = 0
+    rng = random.Random(5)
+    for bs, verify_num, width in decodes:
+        rounds.draft(bs, rng)
+        rounds.finish_round(bs)
+        rounds.buffers.input_ids_buf[: bs * NODES] = torch.tensor(
+            [rng.randrange(VOCAB) for _ in range(bs * NODES)], dtype=torch.int32
+        )
+        # The round's verify_num, as its finalize mirrors it to the host.
+        monkeypatch.setattr(drafter.policy, "verify_ready", lambda n=verify_num: n)
+        target.logits = torch.zeros((bs * NODES, 128), device="cuda")
+        target.hidden = torch.zeros((bs * NODES, HIDDEN), device="cuda")
+        target.forwarded.clear()
+        tokens = _decode(runner, rounds, bs)
+        assert target.forwarded == {bs * width: bs * width}
+
+    def forward_full() -> torch.Tensor:
+        return _forward_full_window(target, rounds, bs)
+
+    _assert_leading_rows(target, tokens, forward_full, bs, width)
+
+
+@needs_host_chain
+@torch.inference_mode()
 def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
     tmp_path,
 ) -> None:
@@ -2278,7 +2330,7 @@ def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
 ) -> None:
     """``ACCEPT_STATS`` books a verify at the width it forwarded: a decode
     graph's or an eager decode's (``prepare_decode_graph_token_layout``,
-    ``prepare_target_forward``), and the full window for a graph of one
+    ``target_forward_context``), and the full window for a graph of one
     (full-window) capacity after a narrower one, not its stale width."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)

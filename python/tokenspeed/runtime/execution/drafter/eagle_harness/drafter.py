@@ -255,7 +255,7 @@ class EagleHarness(Eagle4):
         # outputs are ones a narrower verify can pad.
         self._target_logits_processor: LogitsProcessor | None = None
         # The target rows the decode graph being captured, or the eager decode
-        # running (prepare_target_forward), verifies (None: the forward's own).
+        # running (target_forward_context), verifies (None: the forward's own).
         self._graph_query_tokens: int | None = None
         # Whether an eager decode set them, which hold until the next forward.
         self._eager_layout = False
@@ -403,25 +403,6 @@ class EagleHarness(Eagle4):
         self._sampling_backend = sampling_backend
         if self.harness.sampled_trees:
             self._pools = sampling_backend.speculative_sampling_pools()
-
-    @override
-    def prepare_target_forward(self, ctx: ForwardContext) -> None:
-        """An eager decode (no decode graph serves its batch, or
-        ``--enforce-eager``) verifies as a decode graph of its batch replays,
-        after its metadata refresh: at the narrowest width holding the round's
-        ``verify_num`` (``prepare_decode_graph_token_layout``), its forward
-        narrowed as a capture's (``target_forward_context``)."""
-        super().prepare_target_forward(ctx)
-        if self._eager_layout:
-            self._graph_query_tokens, self._eager_layout = None, False
-        if self._graph_query_tokens is None and ctx.forward_mode.is_decode():
-            self._graph_query_tokens = self.prepare_decode_graph_token_layout(
-                ctx, actual_bs=ctx.bs, padded_bs=ctx.bs
-            )
-            self._eager_layout = True
-        if self.measurement is not None and ctx.num_extends == 0:
-            # Inside the decode graph: the verify the measurement times starts here.
-            self.measurement.verify_start.record()
 
     @override
     def rewrite_verify_outputs(
@@ -1005,7 +986,7 @@ class EagleHarness(Eagle4):
         each request's tree puts its nodes first, so the rows past them are
         never accepted and need no forward. An eager decode (a batch no
         decode graph serves) verifies at the same width
-        (``prepare_target_forward``). The rounds ``_verify_full_only`` names
+        (``target_forward_context``). The rounds ``_verify_full_only`` names
         verify the full window."""
         widths = verify_graph_widths(
             bs, self.spec_num_tokens, full_only=self._verify_full_only()
@@ -1115,7 +1096,22 @@ class EagleHarness(Eagle4):
     @override
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """A narrower verify (a graph's, or an eager decode's) forwards the
-        window's first rows only."""
+        window's first rows only. An eager decode (no decode graph serves its
+        batch, or ``--enforce-eager``) verifies as a decode graph of its batch
+        replays: entered after its metadata refresh, it lays the round out
+        here, at the narrowest width holding its ``verify_num``
+        (``prepare_decode_graph_token_layout``)."""
+        if self._eager_layout:
+            self._graph_query_tokens, self._eager_layout = None, False
+        if self._graph_query_tokens is None and ctx.forward_mode.is_decode():
+            self._graph_query_tokens = self.prepare_decode_graph_token_layout(
+                ctx, actual_bs=ctx.bs, padded_bs=ctx.bs
+            )
+            self._eager_layout = True
+        if self.measurement is not None and ctx.num_extends == 0:
+            # Inside the decode graph: the verify the measurement times starts
+            # here, its narrowing included.
+            self.measurement.verify_start.record()
         rows = self._graph_query_tokens
         if rows is None or ctx.num_extends > 0 or rows == ctx.input_num_tokens:
             return nullcontext()
