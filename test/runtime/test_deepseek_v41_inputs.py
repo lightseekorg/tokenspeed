@@ -1105,6 +1105,7 @@ def test_executor_input_capacity_covers_decode_capture(
         mapping=Mapping(rank=0, world_size=pp_size, pp_size=pp_size),
         model=SimpleNamespace(get_ngram_hash_parameters=lambda: _hash_params("cpu")),
         model_config=SimpleNamespace(
+            model_path="test",
             hf_text_config=SimpleNamespace(engram_layer_ids=[1], ngram_context_len=3),
             requires_request_token_history=False,
         ),

@@ -1062,3 +1062,208 @@ def test_runtime_replay_padded_and_query_sharded_bucket_invalidates_costs(
         assert row["useful_flops"] == 2 * 8 * 16 * 16
         assert row["mfu_total"] is not None
     profile.close()
+
+
+@pytest.mark.parametrize("mutation", ["deleted", "mutated_to_cupti"])
+def test_profiler_stop_profile_uses_cached_backend_when_config_deleted_or_mutated(
+    tmp_path, monkeypatch, mutation
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine import profiler as profiler_mod
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "timeline-config.json"
+    cfg_path.write_text(json.dumps({"backend": "torch", "ranks": [0]}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    monkeypatch.setattr(profiler_mod, "_all_thread_profile_config", lambda: None)
+
+    class _FakeTorchProfiler:
+        def __init__(self, **_kwargs):
+            self.started = False
+            self.stopped = False
+            self.exported: list[str] = []
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+        def export_chrome_trace(self, path):
+            self.exported.append(path)
+            Path(path).write_bytes(b"{}")
+
+    monkeypatch.setattr(torch.profiler, "profile", _FakeTorchProfiler)
+
+    class _Rank0Device:
+        def __init__(self):
+            self.started = 0
+            self.stopped = 0
+            self.annotated: list[str] = []
+
+        def utilization_backend(self):
+            return "torch"
+
+        def start_utilization_window(self):
+            self.started += 1
+
+        def stop_utilization_window(self):
+            self.stopped += 1
+            return {}
+
+        def annotate_utilization_torch_trace(self, trace_path):
+            self.annotated.append(trace_path)
+            return str(tmp_path / "rank-0.torch-utilization.json")
+
+    class _ExcludedPeerDevice:
+        def __init__(self):
+            self.started = 0
+            self.stopped = 0
+            self.annotated: list[str] = []
+
+        def utilization_backend(self):
+            return None
+
+        def start_utilization_window(self):
+            self.started += 1
+
+        def stop_utilization_window(self):
+            self.stopped += 1
+
+        def annotate_utilization_torch_trace(self, trace_path):
+            self.annotated.append(trace_path)
+            return None
+
+    dev0 = _Rank0Device()
+    dev1 = _ExcludedPeerDevice()
+    prof0 = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=dev0,
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    prof1 = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=dev1,
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=1, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    syncs0: list[bool] = []
+    syncs1: list[bool] = []
+    monkeypatch.setattr(
+        prof0,
+        "_profile_sync",
+        lambda *, local_error=False: (syncs0.append(local_error), local_error)[1],
+    )
+    monkeypatch.setattr(
+        prof1,
+        "_profile_sync",
+        lambda *, local_error=False: (syncs1.append(local_error), local_error)[1],
+    )
+
+    for prof in (prof0, prof1):
+        init_out = prof.init_profile(
+            output_dir=str(tmp_path / "traces"),
+            start_step=None,
+            num_steps=None,
+            activities=["CPU", "GPU"],
+            with_stack=False,
+            record_shapes=False,
+            profile_by_stage=False,
+            profile_id="p-cached",
+        )
+        assert init_out.success is True
+        start_out = prof.start_profile()
+        assert start_out is not None and start_out.success is True
+        assert prof._active_utilization_backend == "torch"
+        assert prof._active_utilization_window is True
+
+    assert syncs0 == [False]
+    assert syncs1 == [False]
+    syncs0.clear()
+    syncs1.clear()
+
+    if mutation == "deleted":
+        cfg_path.unlink()
+    else:
+        cfg_path.write_text(json.dumps({"backend": "cupti", "ranks": [0]}))
+
+    stop0 = prof0.stop_profile()
+    stop1 = prof1.stop_profile()
+    assert stop0 is not None and stop0.success is True
+    assert stop1 is not None and stop1.success is True
+    # Both ranks must execute the exact same single _profile_sync collective.
+    assert syncs0 == [False]
+    assert syncs1 == [False]
+    assert dev0.started == 1 and dev0.stopped == 1 and len(dev0.annotated) == 1
+    assert dev1.started == 1 and dev1.stopped == 1 and len(dev1.annotated) == 1
+    assert prof0._active_utilization_backend is None
+    assert prof1._active_utilization_backend is None
+    assert prof0._active_utilization_window is False
+    assert prof1._active_utilization_window is False
+
+
+def test_profiler_stop_profile_clears_cached_backend_in_finally_on_exception(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine import profiler as profiler_mod
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "timeline-config.json"
+    cfg_path.write_text(json.dumps({"backend": "torch", "ranks": [0]}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    monkeypatch.setattr(profiler_mod, "_all_thread_profile_config", lambda: None)
+
+    class _ExplodingTorchProfiler:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def export_chrome_trace(self, _path):
+            raise RuntimeError("export boom")
+
+    monkeypatch.setattr(torch.profiler, "profile", _ExplodingTorchProfiler)
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=None,
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=1, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    syncs: list[bool] = []
+    monkeypatch.setattr(
+        prof,
+        "_profile_sync",
+        lambda *, local_error=False: (syncs.append(local_error), local_error)[1],
+    )
+    assert prof.init_profile(
+        output_dir=str(tmp_path / "traces"),
+        start_step=None,
+        num_steps=None,
+        activities=["CPU", "GPU"],
+        with_stack=False,
+        record_shapes=False,
+        profile_by_stage=False,
+        profile_id="p-err",
+    ).success
+    assert prof.start_profile().success
+    cfg_path.unlink()
+    syncs.clear()
+    with pytest.raises(RuntimeError, match="export boom"):
+        prof.stop_profile()
+    assert syncs == [False]
+    assert prof._active_utilization_backend is None
+    assert prof._active_utilization_window is False

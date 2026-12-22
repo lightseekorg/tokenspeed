@@ -3600,3 +3600,455 @@ def test_cupti_replay_metadata_recycles_slots_and_per_slot_budget(
             sess._replays[-1]["copy_event"] = _PendingEvent()
     summary2 = sess.stop_and_export(trace_path=tmp_path / "overflow.json.gz")
     assert summary2["metadata_overflow_replays"] == 2
+
+
+def test_cupti_concurrent_drain_and_finalize_single_release(tmp_path, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel import profile_cupti
+
+    class _FakeExt:
+        def __init__(self):
+            self._ts = 1_000_000
+
+        def start_activity(self):
+            pass
+
+        def get_timestamp(self):
+            self._ts += 1000
+            return self._ts
+
+        def push_external_id(self, _eid):
+            pass
+
+        def pop_external_id(self):
+            return 0
+
+        def stop_and_flush(self):
+            return {
+                "kernels": [],
+                "memcpys": [],
+                "memsets": [],
+                "external_corrs": {},
+                "clone_map": {},
+                "dropped_records": 0,
+                "parse_errors": 0,
+            }
+
+    monkeypatch.setattr(
+        profile_cupti,
+        "load_cupti_extension",
+        lambda: (_FakeExt(), "fake_cupti.so", "fake_cudart.so"),
+    )
+    orig_decode = profile_cupti._decode_snapshot_values
+    decode_lock = threading.Lock()
+    decode_calls = 0
+
+    def _tracked_decode(host_buf, snapshots):
+        nonlocal decode_calls
+        time.sleep(0.0005)
+        with decode_lock:
+            decode_calls += 1
+        return orig_decode(host_buf, snapshots)
+
+    monkeypatch.setattr(profile_cupti, "_decode_snapshot_values", _tracked_decode)
+
+    hw = HardwareProfile(
+        name="FixtureGPU",
+        compute_flops_per_second={"bf16_tensor": 1e15},
+        hbm_bytes_per_second=1e12,
+        source="fixture",
+    )
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    cap_bytes = 600 * 1024
+    storage = torch.zeros(cap_bytes, dtype=torch.uint8)
+    storage[:4].view(torch.int32)[0] = 42
+    cap = SimpleNamespace(
+        used=cap_bytes,
+        storage=storage,
+        report={
+            "run_id": "race-test",
+            "model_id": "fixture",
+            "rank": 0,
+            "ops": [],
+            "layers": [],
+            "graph_scopes": [],
+            "graph_node_types": [],
+            "observer_graph_node_ids": [],
+            "integer_snapshots": [
+                {
+                    "trace_label": "op0",
+                    "name": "val",
+                    "offset": 0,
+                    "count": 1,
+                    "dtype": "torch.int32",
+                }
+            ],
+        },
+    )
+
+    class _PendingEvent:
+        def query(self):
+            return False
+
+        def synchronize(self):
+            pass
+
+    class _ReadyEvent:
+        def query(self):
+            return True
+
+        def synchronize(self):
+            pass
+
+    sess = profile_cupti.CuptiTimelineSession(
+        run_id="race-test",
+        rank=0,
+        hardware=hw,
+        costs=costs,
+        max_metadata_bytes=1 << 20,
+        metadata_slots=4,
+    )
+    sess.start()
+    try:
+        # Keep one sentinel replay pending so any double decrement drops slots to 0 instead of 1.
+        with sess.replay_scope(
+            step_id="race:r0:sentinel",
+            iter_id=0,
+            capture=cap,
+            geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
+        ):
+            pass
+        sess._replays[-1]["copy_event"] = _PendingEvent()
+        assert sess._outstanding_replay_slots == 1
+        assert sess._outstanding_pinned_bytes == cap_bytes
+
+        rounds = 40
+        for i in range(1, rounds + 1):
+            step_id = f"race:r0:s{i}"
+            with sess.replay_scope(
+                step_id=step_id,
+                iter_id=i,
+                capture=cap,
+                geometry={
+                    "batch_size": 1,
+                    "padded_batch_size": 1,
+                    "query_shard": False,
+                },
+            ):
+                pass
+            sess._replays[-1]["copy_event"] = _ReadyEvent()
+            assert sess._outstanding_replay_slots == 2
+            assert sess._outstanding_pinned_bytes == 2 * cap_bytes
+
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+
+            def _run_drain():
+                try:
+                    barrier.wait()
+                    sess._drain_completed_replays()
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            def _run_finalize(sid=step_id):
+                try:
+                    barrier.wait()
+                    sess.finalize_replay_metadata(sid)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_run_drain)
+            t2 = threading.Thread(target=_run_finalize)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            assert not errors
+            assert sess._outstanding_replay_slots == 1
+            assert sess._outstanding_pinned_bytes == cap_bytes
+            assert step_id not in sess._outstanding_replays
+            assert sess._replays[-1]["decoded_snaps"] == {("op0", "val"): (42,)}
+            assert sess._replays[-1]["host_buf"] is None
+
+        assert decode_calls == rounds
+        sess.finalize_replay_metadata("race:r0:sentinel")
+        assert sess._outstanding_replay_slots == 0
+        assert sess._outstanding_pinned_bytes == 0
+        assert not sess._outstanding_replays
+        assert decode_calls == rounds + 1
+    finally:
+        sess.abort()
+
+
+def test_cupti_drain_polls_only_outstanding_replays_not_history(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel import profile_cupti
+
+    class _FakeExt:
+        def __init__(self):
+            self._ts = 1_000_000
+
+        def start_activity(self):
+            pass
+
+        def get_timestamp(self):
+            self._ts += 1000
+            return self._ts
+
+        def push_external_id(self, _eid):
+            pass
+
+        def pop_external_id(self):
+            return 0
+
+        def stop_and_flush(self):
+            return {
+                "kernels": [],
+                "memcpys": [],
+                "memsets": [],
+                "external_corrs": {},
+                "clone_map": {},
+                "dropped_records": 0,
+                "parse_errors": 0,
+            }
+
+    monkeypatch.setattr(
+        profile_cupti,
+        "load_cupti_extension",
+        lambda: (_FakeExt(), "fake_cupti.so", "fake_cudart.so"),
+    )
+    hw = HardwareProfile(
+        name="FixtureGPU",
+        compute_flops_per_second={"bf16_tensor": 1e15},
+        hbm_bytes_per_second=1e12,
+        source="fixture",
+    )
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    cap_bytes = 64
+    storage = torch.zeros(cap_bytes, dtype=torch.uint8)
+    storage[:4].view(torch.int32)[0] = 77
+    cap = SimpleNamespace(
+        used=cap_bytes,
+        storage=storage,
+        report={
+            "run_id": "hist-test",
+            "model_id": "fixture",
+            "rank": 0,
+            "ops": [],
+            "layers": [],
+            "graph_scopes": [],
+            "graph_node_types": [],
+            "observer_graph_node_ids": [],
+            "integer_snapshots": [
+                {
+                    "trace_label": "op0",
+                    "name": "val",
+                    "offset": 0,
+                    "count": 1,
+                    "dtype": "torch.int32",
+                }
+            ],
+        },
+    )
+
+    class _CountingEvent:
+        def __init__(self, *, ready: bool):
+            self.ready = ready
+            self.queries = 0
+
+        def query(self):
+            self.queries += 1
+            return self.ready
+
+        def synchronize(self):
+            self.ready = True
+
+    class _NoScanList(list):
+        def __init__(self, items):
+            super().__init__(items)
+            self.scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+        def __getitem__(self, idx):
+            self.scans += 1
+            return super().__getitem__(idx)
+
+    sess = profile_cupti.CuptiTimelineSession(
+        run_id="hist-test",
+        rank=0,
+        hardware=hw,
+        costs=costs,
+        max_metadata_bytes=1 << 20,
+        metadata_slots=4,
+    )
+    sess.start()
+    for i in range(500):
+        step_id = f"hist:r0:s{i}"
+        with sess.replay_scope(
+            step_id=step_id,
+            iter_id=i,
+            capture=cap,
+            geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
+        ):
+            pass
+        sess.finalize_replay_metadata(step_id)
+    assert len(sess._replays) == 500
+    assert not sess._outstanding_replays
+
+    pending_ev = _CountingEvent(ready=False)
+    ready_ev = _CountingEvent(ready=True)
+    with sess.replay_scope(
+        step_id="hist:r0:inflight_pending",
+        iter_id=500,
+        capture=cap,
+        geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
+    ):
+        pass
+    sess._replays[-1]["copy_event"] = pending_ev
+    with sess.replay_scope(
+        step_id="hist:r0:inflight_ready",
+        iter_id=501,
+        capture=cap,
+        geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
+    ):
+        pass
+    ready_replay = sess._replays[-1]
+    ready_replay["copy_event"] = ready_ev
+    pending_ev.queries = 0
+
+    tracked_history = _NoScanList(sess._replays)
+    sess._replays = tracked_history
+    sess._drain_completed_replays()
+    assert tracked_history.scans == 0
+    assert ready_ev.queries == 1
+    assert pending_ev.queries == 1
+    assert ready_replay["step_id"] not in sess._outstanding_replays
+    assert ready_replay["decoded_snaps"] == {("op0", "val"): (77,)}
+    assert "hist:r0:inflight_pending" in sess._outstanding_replays
+    assert sess._outstanding_replay_slots == 1
+    assert sess._outstanding_pinned_bytes == cap_bytes
+
+    sess._replays = list(tracked_history)
+    summary = sess.stop_and_export(trace_path=tmp_path / "hist.json.gz")
+    assert summary["replays"] == 502
+    assert sess._outstanding_replay_slots == 0
+    assert sess._outstanding_pinned_bytes == 0
+
+
+def test_cupti_stop_and_export_disables_native_cupti_on_error(tmp_path, monkeypatch):
+    from tokenspeed_kernel import profile_cupti
+    from tokenspeed_kernel.op_profile import (
+        CostRegistry,
+        OpProfile,
+        ProfileSession,
+        profile_function,
+    )
+
+    class _TrackingFakeExt:
+        def __init__(self):
+            self._ts = 1_000_000
+            self.active = False
+            self.start_calls = 0
+            self.stop_calls = 0
+
+        def start_activity(self):
+            assert not self.active
+            self.active = True
+            self.start_calls += 1
+
+        def get_timestamp(self):
+            self._ts += 1000
+            return self._ts
+
+        def push_external_id(self, _eid):
+            pass
+
+        def pop_external_id(self):
+            return 0
+
+        def stop_and_flush(self):
+            assert self.active
+            self.active = False
+            self.stop_calls += 1
+            return {
+                "kernels": [],
+                "memcpys": [],
+                "memsets": [],
+                "external_corrs": {},
+                "clone_map": {},
+                "dropped_records": 0,
+                "parse_errors": 0,
+            }
+
+    fake_ext = _TrackingFakeExt()
+    monkeypatch.setattr(
+        profile_cupti,
+        "load_cupti_extension",
+        lambda: (fake_ext, "fake_cupti.so", "fake_cudart.so"),
+    )
+    hw = HardwareProfile(
+        name="FixtureGPU",
+        compute_flops_per_second={"bf16_tensor": 1e15},
+        hbm_bytes_per_second=1e12,
+        source="fixture",
+    )
+    saw_active_in_cost_rule: list[bool] = []
+    costs = CostRegistry()
+
+    def _failing_cost(_op):
+        saw_active_in_cost_rule.append(fake_ext.active)
+        raise RuntimeError("custom cost rule failure")
+
+    costs.register("failing_rule.v1", _failing_cost)
+    sess = profile_cupti.CuptiTimelineSession(
+        run_id="err-test", rank=0, hardware=hw, costs=costs
+    )
+
+    # 1. Custom cost rule raising during eager session.report() must propagate the error
+    #    after native CUPTI has already been flushed and disabled.
+    sess.start()
+    assert fake_ext.active is True
+
+    @profile_function("custom", "fail_impl", profile=OpProfile("failing_rule.v1"))
+    def _custom_op(x):
+        return x
+
+    eager_session = ProfileSession(
+        run_id="err-test:eager:1", model_id="fixture", rank=0, backend="none"
+    )
+    observer = sess.make_eager_observer()
+    with eager_session.observe(observer), eager_session.iteration(iter_id=1):
+        _custom_op(torch.zeros(4))
+    sess.register_pending_eager(eager_session, observer)
+    with pytest.raises(RuntimeError, match="custom cost rule failure"):
+        sess.stop_and_export(trace_path=tmp_path / "fail-cost.json.gz")
+    assert saw_active_in_cost_rule == [False]
+    assert fake_ext.active is False
+    assert fake_ext.stop_calls == 1
+    assert sess._active is False
+    assert sess._pending_eager == []
+    assert sess._outstanding_pinned_bytes == 0
+    assert sess._outstanding_replay_slots == 0
+
+    # 2. Failure before stop_and_flush (e.g. cuda.synchronize) must also disable native CUPTI
+    #    and preserve the original exception.
+    sess.start()
+    assert fake_ext.active is True
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def _boom_sync():
+        raise RuntimeError("pre-flush cuda sync failure")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _boom_sync)
+    with pytest.raises(RuntimeError, match="pre-flush cuda sync failure"):
+        sess.stop_and_export(trace_path=tmp_path / "fail-sync.json.gz")
+    assert fake_ext.active is False
+    assert fake_ext.stop_calls == 2
+    assert sess._active is False

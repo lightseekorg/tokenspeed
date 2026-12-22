@@ -266,6 +266,8 @@ class Profiler:
         self.profile_by_stage: bool = False
         self.profile_in_progress: bool = False
         self.viztracer = None
+        self._active_utilization_backend: str | None = None
+        self._active_utilization_window: bool = False
 
     def _configured_utilization_backend(self) -> str | None:
         cfg_path = os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
@@ -453,7 +455,9 @@ class Profiler:
             return ProfileReqOutput(success=False, message=timeline_error)
 
         activities = self.profiler_activities
-        if self._configured_utilization_backend() == "torch" and (
+        utilization_backend = self._configured_utilization_backend()
+        timeline_window_active = bool(os.environ.get("TOKENSPEED_TIMELINE_CONFIG"))
+        if utilization_backend == "torch" and (
             activities is None or not ("CPU" in activities and "GPU" in activities)
         ):
             self.init_profiler()
@@ -475,7 +479,7 @@ class Profiler:
             "CPU": torch.profiler.ProfilerActivity.CPU,
             "GPU": torch.profiler.ProfilerActivity.CUDA,
         }
-        if self._configured_utilization_backend() == "cupti":
+        if utilization_backend == "cupti":
             torchprof_activities = []
         else:
             torchprof_activities = [
@@ -502,7 +506,7 @@ class Profiler:
                 self._host_spans.start()
                 host_spans_started = True
 
-        if os.environ.get("TOKENSPEED_TIMELINE_CONFIG"):
+        if timeline_window_active:
             # Start the window after torch.profiler is armed (so every torch
             # scope falls inside the trace) and before cudaProfilerStart().
             self._timeline_window_started = True
@@ -602,6 +606,8 @@ class Profiler:
                     f"{self.profiler_output_dir!s} (with profile id: "
                     f"{self.profile_id!s})",
                 )
+            self._active_utilization_backend = utilization_backend
+            self._active_utilization_window = timeline_window_active
             self.profile_in_progress = True
 
         return ProfileReqOutput(success=True, message="Succeeded")
@@ -633,152 +639,175 @@ class Profiler:
                 message="Profiling is not in progress. Call /start_profile first.",
             )
 
-        Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
+        try:
+            Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
 
-        stage_suffix = f"-{stage.name}" if stage else ""
-        logger.info(f"Stop profiling{stage_suffix!s}...")
+            stage_suffix = f"-{stage.name}" if stage else ""
+            logger.info(f"Stop profiling{stage_suffix!s}...")
 
-        utilization_backend = self._configured_utilization_backend()
-        utilization_stopped = False
-        torch_util_error: Exception | None = None
-        peer_torch_util_error = False
-        util_error: Exception | None = None
-        peer_util_error = False
+            utilization_backend = (
+                self._active_utilization_backend
+                if self._active_utilization_backend is not None
+                else self._configured_utilization_backend()
+            )
+            utilization_window_active = self._active_utilization_window or bool(
+                os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
+            )
+            utilization_stopped = False
+            torch_util_error: Exception | None = None
+            peer_torch_util_error = False
+            util_error: Exception | None = None
+            peer_util_error = False
 
-        if self.torch_profiler is not None:
-            try:
-                self.torch_profiler.stop()
-                if utilization_backend == "torch" and self._device is not None:
-                    utilization_stopped = True
-                    try:
-                        self._device.stop_utilization_window()
-                    except Exception as exc:
-                        logger.exception("Failed to stop Torch utilization window")
-                        torch_util_error = exc
-                trace_path = os.path.join(
-                    self.profiler_output_dir,
-                    f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
-                )
-                if self._host_spans is None:
-                    self.torch_profiler.export_chrome_trace(trace_path)
-                else:
-                    spans, threads = self._host_spans.stop()
-                    _export_with_host_spans(
-                        self.torch_profiler, trace_path, spans, threads, os.getpid()
+            if self.torch_profiler is not None:
+                try:
+                    self.torch_profiler.stop()
+                    if utilization_backend == "torch":
+                        utilization_stopped = True
+                        if self._device is not None:
+                            try:
+                                self._device.stop_utilization_window()
+                            except Exception as exc:
+                                logger.exception(
+                                    "Failed to stop Torch utilization window"
+                                )
+                                torch_util_error = exc
+                    trace_path = os.path.join(
+                        self.profiler_output_dir,
+                        f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
                     )
-                if (
-                    utilization_backend == "torch"
-                    and self._device is not None
-                    and torch_util_error is None
-                ):
-                    try:
-                        summary_path = self._device.annotate_utilization_torch_trace(
-                            trace_path
+                    if self._host_spans is None:
+                        self.torch_profiler.export_chrome_trace(trace_path)
+                    else:
+                        spans, threads = self._host_spans.stop()
+                        _export_with_host_spans(
+                            self.torch_profiler, trace_path, spans, threads, os.getpid()
                         )
-                        if summary_path is not None:
-                            logger.info(
-                                f"Annotated torch trace {trace_path} with Op/Layer MFU & MBU; "
-                                f"summary written to {summary_path}"
+                    if (
+                        utilization_backend == "torch"
+                        and self._device is not None
+                        and torch_util_error is None
+                    ):
+                        try:
+                            summary_path = (
+                                self._device.annotate_utilization_torch_trace(
+                                    trace_path
+                                )
                             )
-                    except Exception as exc:
-                        logger.exception(
-                            "Failed to annotate torch trace with utilization metrics"
-                        )
-                        torch_util_error = exc
-            finally:
-                peer_torch_util_error = self._profile_sync(
-                    local_error=torch_util_error is not None
+                            if summary_path is not None:
+                                logger.info(
+                                    f"Annotated torch trace {trace_path} with Op/Layer MFU & MBU; "
+                                    f"summary written to {summary_path}"
+                                )
+                        except Exception as exc:
+                            logger.exception(
+                                "Failed to annotate torch trace with utilization metrics"
+                            )
+                            torch_util_error = exc
+                finally:
+                    peer_torch_util_error = self._profile_sync(
+                        local_error=torch_util_error is not None
+                    )
+
+            if (
+                self.profiler_activities is not None
+                and "MEM" in self.profiler_activities
+            ):
+                memory_profile_path = os.path.join(
+                    self.profiler_output_dir,
+                    f"{self.profile_id}-{self.profile_rank_tag}-memory{stage_suffix}.pickle",
+                )
+                torch.cuda.memory._dump_snapshot(memory_profile_path)
+                torch.cuda.memory._record_memory_history(enabled=None)
+
+            if not utilization_stopped and utilization_window_active:
+                try:
+                    if self._device is not None:
+                        self._device.stop_utilization_window()
+                except Exception as exc:
+                    logger.exception("Failed to stop utilization window")
+                    util_error = exc
+                finally:
+                    peer_util_error = self._profile_sync(
+                        local_error=util_error is not None
+                    )
+
+            if "CUDA_PROFILER" in self.profiler_activities:
+                torch.cuda.cudart().cudaProfilerStop()
+
+            if "EXPERT_LOAD" in self.profiler_activities:
+                # Per-rank, unreduced (a collective here would wait on DP peers);
+                # the ranks' records are summed when the directory is consumed.
+                record_path = os.path.join(
+                    self.profiler_output_dir,
+                    f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}"
+                    f"{EXPERT_LOAD_RECORD_SUFFIX}",
+                )
+                record = self._device.dump_expert_load(record_path)
+                logger.info(
+                    f"Expert load: {int(record['physical_count'].sum())} routes counted "
+                    f"on EP rank {record['ep_rank']} written to {record_path}; pass the "
+                    "directory to --init-expert-location to merge every rank's record"
                 )
 
-        if self.profiler_activities is not None and "MEM" in self.profiler_activities:
-            memory_profile_path = os.path.join(
-                self.profiler_output_dir,
-                f"{self.profile_id}-{self.profile_rank_tag}-memory{stage_suffix}.pickle",
-            )
-            torch.cuda.memory._dump_snapshot(memory_profile_path)
-            torch.cuda.memory._record_memory_history(enabled=None)
+            proton_error: Exception | None = None
+            if "PROTON" in self.profiler_activities:
+                # Finalizes the session and writes the profile now, while this
+                # process is still alive (shutdown is SIGKILL; no atexit).
+                try:
+                    stop_profiling()
+                except Exception as exc:
+                    logger.exception("Failed to finalize Proton profiling")
+                    proton_error = exc
+                finally:
+                    # Do not reply until every TP peer has finished writing.
+                    self._profile_sync()
 
-        if not utilization_stopped and os.environ.get("TOKENSPEED_TIMELINE_CONFIG"):
-            try:
-                if self._device is not None:
-                    self._device.stop_utilization_window()
-            except Exception as exc:
-                logger.exception("Failed to stop utilization window")
-                util_error = exc
-            finally:
-                peer_util_error = self._profile_sync(local_error=util_error is not None)
+            if "VIZTRACER" in self.profiler_activities and self.viztracer is not None:
+                self.viztracer.stop()
+                self.viztracer.save()
+                self.viztracer = None
 
-        if "CUDA_PROFILER" in self.profiler_activities:
-            torch.cuda.cudart().cudaProfilerStop()
+            if self.profiler_activities and self.profiler_activities != [
+                "CUDA_PROFILER"
+            ]:
+                logger.info(
+                    f"Profiling done. Traces are saved to: {self.profiler_output_dir!s}",
+                )
 
-        if "EXPERT_LOAD" in self.profiler_activities:
-            # Per-rank, unreduced (a collective here would wait on DP peers);
-            # the ranks' records are summed when the directory is consumed.
-            record_path = os.path.join(
-                self.profiler_output_dir,
-                f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}"
-                f"{EXPERT_LOAD_RECORD_SUFFIX}",
-            )
-            record = self._device.dump_expert_load(record_path)
-            logger.info(
-                f"Expert load: {int(record['physical_count'].sum())} routes counted "
-                f"on EP rank {record['ep_rank']} written to {record_path}; pass the "
-                "directory to --init-expert-location to merge every rank's record"
-            )
+            self.torch_profiler = None
+            self.profile_in_progress = False
+            self.profiler_start_forward_ct = None
 
-        proton_error: Exception | None = None
-        if "PROTON" in self.profiler_activities:
-            # Finalizes the session and writes the profile now, while this
-            # process is still alive (shutdown is SIGKILL; no atexit).
-            try:
-                stop_profiling()
-            except Exception as exc:
-                logger.exception("Failed to finalize Proton profiling")
-                proton_error = exc
-            finally:
-                # Do not reply until every TP peer has finished writing.
-                self._profile_sync()
-
-        if "VIZTRACER" in self.profiler_activities and self.viztracer is not None:
-            self.viztracer.stop()
-            self.viztracer.save()
-            self.viztracer = None
-
-        if self.profiler_activities and self.profiler_activities != ["CUDA_PROFILER"]:
-            logger.info(
-                f"Profiling done. Traces are saved to: {self.profiler_output_dir!s}",
-            )
-
-        self.torch_profiler = None
-        self.profile_in_progress = False
-        self.profiler_start_forward_ct = None
-
-        if torch_util_error is not None:
-            return ProfileReqOutput(
-                success=False,
-                message=f"Failed to finalize Torch utilization profiling: {torch_util_error}",
-            )
-        if peer_torch_util_error:
-            return ProfileReqOutput(
-                success=False,
-                message="Failed to finalize Torch utilization profiling on a peer rank.",
-            )
-        if util_error is not None:
-            return ProfileReqOutput(
-                success=False,
-                message=f"Failed to finalize utilization profiling: {util_error}",
-            )
-        if peer_util_error:
-            return ProfileReqOutput(
-                success=False,
-                message="Failed to finalize utilization profiling on a peer rank.",
-            )
-        if proton_error is not None:
-            return ProfileReqOutput(
-                success=False,
-                message=f"Failed to finalize Proton profiling: {proton_error}",
-            )
-        return ProfileReqOutput(success=True, message="Succeeded.")
+            if torch_util_error is not None:
+                return ProfileReqOutput(
+                    success=False,
+                    message=f"Failed to finalize Torch utilization profiling: {torch_util_error}",
+                )
+            if peer_torch_util_error:
+                return ProfileReqOutput(
+                    success=False,
+                    message="Failed to finalize Torch utilization profiling on a peer rank.",
+                )
+            if util_error is not None:
+                return ProfileReqOutput(
+                    success=False,
+                    message=f"Failed to finalize utilization profiling: {util_error}",
+                )
+            if peer_util_error:
+                return ProfileReqOutput(
+                    success=False,
+                    message="Failed to finalize utilization profiling on a peer rank.",
+                )
+            if proton_error is not None:
+                return ProfileReqOutput(
+                    success=False,
+                    message=f"Failed to finalize Proton profiling: {proton_error}",
+                )
+            return ProfileReqOutput(success=True, message="Succeeded.")
+        finally:
+            self._active_utilization_backend = None
+            self._active_utilization_window = False
 
     def _profile_batch_predicate(self, forward_mode=None):
         """Check and toggle profiling based on forward step count.

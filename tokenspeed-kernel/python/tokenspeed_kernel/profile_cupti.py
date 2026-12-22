@@ -1372,61 +1372,111 @@ class CuptiTimelineSession:
         self._observer_ext_ids: set[int] = set()
         self._eager_sessions: list[dict[str, Any]] = []
         self._pending_eager: list[tuple[ProfileSession, _CuptiEagerObserver]] = []
+        self._metadata_lock = threading.Lock()
+        self._outstanding_replays: dict[str, dict[str, Any]] = {}
+        self._inflight_decodes: dict[str, threading.Event] = {}
         self._outstanding_pinned_bytes = 0
         self._outstanding_replay_slots = 0
 
     def _reserve_pinned_bytes(self, nbytes: int, *, replay_slot: bool = False) -> bool:
-        if replay_slot and self._outstanding_replay_slots + 1 > self.metadata_slots:
-            return False
-        if self.max_metadata_bytes > 0:
-            total_budget = self.max_metadata_bytes * self.metadata_slots
-            if (
-                nbytes > self.max_metadata_bytes
-                or self._outstanding_pinned_bytes + nbytes > total_budget
-            ):
+        with self._metadata_lock:
+            if replay_slot and self._outstanding_replay_slots + 1 > self.metadata_slots:
                 return False
-        self._outstanding_pinned_bytes += nbytes
-        if replay_slot:
-            self._outstanding_replay_slots += 1
-        return True
+            if self.max_metadata_bytes > 0:
+                total_budget = self.max_metadata_bytes * self.metadata_slots
+                if (
+                    nbytes > self.max_metadata_bytes
+                    or self._outstanding_pinned_bytes + nbytes > total_budget
+                ):
+                    return False
+            self._outstanding_pinned_bytes += nbytes
+            if replay_slot:
+                self._outstanding_replay_slots += 1
+            return True
 
     def _release_pinned_bytes(self, nbytes: int, *, replay_slot: bool = False) -> None:
-        self._outstanding_pinned_bytes = max(0, self._outstanding_pinned_bytes - nbytes)
-        if replay_slot:
-            self._outstanding_replay_slots = max(0, self._outstanding_replay_slots - 1)
+        with self._metadata_lock:
+            self._outstanding_pinned_bytes = max(
+                0, self._outstanding_pinned_bytes - nbytes
+            )
+            if replay_slot:
+                self._outstanding_replay_slots = max(
+                    0, self._outstanding_replay_slots - 1
+                )
 
-    def _decode_and_release_replay(
-        self, replay: dict[str, Any], *, sync_event: bool
+    def _wait_inflight_decodes(self) -> None:
+        while True:
+            with self._metadata_lock:
+                events = list(self._inflight_decodes.values())
+            if not events:
+                return
+            for ev in events:
+                ev.wait()
+
+    def _decode_and_release_outstanding(
+        self, step_id: str, *, sync_event: bool
     ) -> bool:
-        host_buf = replay.get("host_buf")
-        if host_buf is None:
+        with self._metadata_lock:
+            replay = self._outstanding_replays.pop(step_id, None)
+            if replay is None:
+                done_event = self._inflight_decodes.get(step_id) if sync_event else None
+            else:
+                host_buf = replay.get("host_buf")
+                copy_event = replay.get("copy_event")
+                pinned_bytes = replay.get("pinned_bytes", 0)
+                replay["host_buf"] = None
+                replay["copy_event"] = None
+                if host_buf is None:
+                    return True
+                done_event = threading.Event()
+                self._inflight_decodes[step_id] = done_event
+        if replay is None:
+            if done_event is not None:
+                done_event.wait()
             return True
-        copy_event = replay.get("copy_event")
-        if copy_event is not None:
-            if sync_event:
+        try:
+            if sync_event and copy_event is not None:
                 copy_event.synchronize()
-            elif not copy_event.query():
-                return False
-        cap = replay.get("capture_report") or {}
-        replay["decoded_snaps"] = _decode_snapshot_values(
-            host_buf, cap.get("integer_snapshots", [])
-        )
-        replay["host_buf"] = None
-        replay["copy_event"] = None
-        self._release_pinned_bytes(replay.get("pinned_bytes", 0), replay_slot=True)
-        return True
+            cap = replay.get("capture_report") or {}
+            replay["decoded_snaps"] = _decode_snapshot_values(
+                host_buf, cap.get("integer_snapshots", [])
+            )
+            return True
+        finally:
+            with self._metadata_lock:
+                self._outstanding_pinned_bytes = max(
+                    0, self._outstanding_pinned_bytes - pinned_bytes
+                )
+                self._outstanding_replay_slots = max(
+                    0, self._outstanding_replay_slots - 1
+                )
+                if self._inflight_decodes.get(step_id) is done_event:
+                    self._inflight_decodes.pop(step_id, None)
+            done_event.set()
 
     def _drain_completed_replays(self) -> None:
-        for replay in self._replays:
-            if replay.get("host_buf") is not None:
-                self._decode_and_release_replay(replay, sync_event=False)
+        with self._metadata_lock:
+            pending = [
+                (step_id, replay.get("copy_event"))
+                for step_id, replay in self._outstanding_replays.items()
+            ]
+        for step_id, copy_event in pending:
+            if copy_event is not None and not copy_event.query():
+                continue
+            self._decode_and_release_outstanding(step_id, sync_event=False)
 
     def finalize_replay_metadata(self, step_id: str) -> None:
         """Decode and recycle pinned metadata for a completed replay step."""
-        for replay in reversed(self._replays):
-            if replay.get("step_id") == step_id and replay.get("host_buf") is not None:
-                self._decode_and_release_replay(replay, sync_event=True)
-                break
+        self._decode_and_release_outstanding(step_id, sync_event=True)
+
+    def _finalize_all_outstanding_replays(self) -> None:
+        while True:
+            with self._metadata_lock:
+                if not self._outstanding_replays:
+                    break
+                step_id = next(iter(self._outstanding_replays))
+            self.finalize_replay_metadata(step_id)
+        self._wait_inflight_decodes()
 
     @contextmanager
     def observer_scope(self) -> Iterator[None]:
@@ -1466,6 +1516,7 @@ class CuptiTimelineSession:
     def start(self) -> None:
         if self._active:
             return
+        self._wait_inflight_decodes()
         self._replays.clear()
         self._eager_scopes.clear()
         self._eager_scope_stack.clear()
@@ -1474,8 +1525,10 @@ class CuptiTimelineSession:
         for _, observer in self._pending_eager:
             observer.discard()
         self._pending_eager.clear()
-        self._outstanding_pinned_bytes = 0
-        self._outstanding_replay_slots = 0
+        with self._metadata_lock:
+            self._outstanding_replays.clear()
+            self._outstanding_pinned_bytes = 0
+            self._outstanding_replay_slots = 0
         self._ext.start_activity()
         self._active = True
 
@@ -1486,6 +1539,7 @@ class CuptiTimelineSession:
                 self._ext.stop_and_flush()
             finally:
                 self._active = False
+        self._wait_inflight_decodes()
         for _, observer in self._pending_eager:
             observer.discard()
         self._pending_eager.clear()
@@ -1494,8 +1548,10 @@ class CuptiTimelineSession:
         self._eager_scope_stack.clear()
         self._observer_ext_ids.clear()
         self._eager_sessions.clear()
-        self._outstanding_pinned_bytes = 0
-        self._outstanding_replay_slots = 0
+        with self._metadata_lock:
+            self._outstanding_replays.clear()
+            self._outstanding_pinned_bytes = 0
+            self._outstanding_replay_slots = 0
 
     @contextmanager
     def replay_scope(
@@ -1527,34 +1583,46 @@ class CuptiTimelineSession:
             self._drain_completed_replays()
             if self._reserve_pinned_bytes(capture.used, replay_slot=True):
                 pinned_bytes = capture.used
-                with self.observer_scope():
-                    host_buf = torch.empty(
-                        capture.used, dtype=torch.uint8, pin_memory=True
-                    )
-                    host_buf.copy_(capture.storage[: capture.used], non_blocking=True)
-                    if capture.storage.is_cuda:
-                        stream = torch.cuda.current_stream(capture.storage.device)
-                        capture.storage.record_stream(stream)
-                        copy_event = torch.cuda.Event()
-                        copy_event.record(stream)
+                try:
+                    with self.observer_scope():
+                        host_buf = torch.empty(
+                            capture.used, dtype=torch.uint8, pin_memory=True
+                        )
+                        host_buf.copy_(
+                            capture.storage[: capture.used], non_blocking=True
+                        )
+                        if capture.storage.is_cuda:
+                            stream = torch.cuda.current_stream(capture.storage.device)
+                            capture.storage.record_stream(stream)
+                            copy_event = torch.cuda.Event()
+                            copy_event.record(stream)
+                except BaseException:
+                    self._release_pinned_bytes(pinned_bytes, replay_slot=True)
+                    raise
             else:
                 metadata_overflow = True
-        self._replays.append(
-            {
-                "ext_id": ext_id,
-                "step_id": step_id,
-                "iter_id": iter_id,
-                "capture_report": capture.report,
-                "geometry": dict(geometry or {}),
-                "host_buf": host_buf,
-                "copy_event": copy_event,
-                "decoded_snaps": None,
-                "pinned_bytes": pinned_bytes,
-                "metadata_overflow": metadata_overflow,
-                "cpu_start_ns": cpu_start_ns,
-                "cpu_end_ns": cpu_end_ns,
-            }
-        )
+        replay = {
+            "ext_id": ext_id,
+            "step_id": step_id,
+            "iter_id": iter_id,
+            "capture_report": capture.report,
+            "geometry": dict(geometry or {}),
+            "host_buf": host_buf,
+            "copy_event": copy_event,
+            "decoded_snaps": None,
+            "pinned_bytes": pinned_bytes,
+            "metadata_overflow": metadata_overflow,
+            "cpu_start_ns": cpu_start_ns,
+            "cpu_end_ns": cpu_end_ns,
+        }
+        self._replays.append(replay)
+        if host_buf is not None:
+            with self._metadata_lock:
+                duplicate = step_id in self._outstanding_replays
+            if duplicate:
+                self.finalize_replay_metadata(step_id)
+            with self._metadata_lock:
+                self._outstanding_replays[step_id] = replay
 
     @contextmanager
     def eager_record_func(self, label: str, *, display_name: str) -> Iterator[None]:
@@ -1600,6 +1668,14 @@ class CuptiTimelineSession:
                 trace_path=trace_path, summary_path=summary_path
             )
         finally:
+            if self._active:
+                try:
+                    self._ext.stop_and_flush()
+                except Exception:
+                    pass
+                finally:
+                    self._active = False
+            self._wait_inflight_decodes()
             for _, observer in self._pending_eager:
                 observer.discard()
             self._pending_eager.clear()
@@ -1608,8 +1684,10 @@ class CuptiTimelineSession:
             self._eager_scope_stack.clear()
             self._observer_ext_ids.clear()
             self._eager_sessions.clear()
-            self._outstanding_pinned_bytes = 0
-            self._outstanding_replay_slots = 0
+            with self._metadata_lock:
+                self._outstanding_replays.clear()
+                self._outstanding_pinned_bytes = 0
+                self._outstanding_replay_slots = 0
 
     def _stop_and_export_impl(
         self,
@@ -1619,15 +1697,13 @@ class CuptiTimelineSession:
     ) -> dict[str, Any]:
         if torch.cuda.is_available():
             torch.cuda.synchronize()
-        for session, observer in self._pending_eager:
-            observer.resolve_pending()
-            if session.ops or session.layers:
-                self._eager_sessions.append(session.report(costs=self.costs))
-        self._pending_eager.clear()
-        raw = (
-            self._ext.stop_and_flush()
-            if self._active
-            else {
+        if self._active:
+            try:
+                raw = self._ext.stop_and_flush()
+            finally:
+                self._active = False
+        else:
+            raw = {
                 "kernels": [],
                 "memcpys": [],
                 "memsets": [],
@@ -1636,8 +1712,12 @@ class CuptiTimelineSession:
                 "dropped_records": 0,
                 "parse_errors": 0,
             }
-        )
-        self._active = False
+        for session, observer in self._pending_eager:
+            observer.resolve_pending()
+            if session.ops or session.layers:
+                self._eager_sessions.append(session.report(costs=self.costs))
+        self._pending_eager.clear()
+        self._finalize_all_outstanding_replays()
         ext_corr: dict[int, int] = raw["external_corrs"]
         clone_map: dict[int, int] = raw["clone_map"]
         dropped_records = int(raw.get("dropped_records", 0))
@@ -1835,11 +1915,6 @@ class CuptiTimelineSession:
             )
 
             # Build per-replay concrete report with this step's live integer snapshots.
-            if (
-                replay.get("decoded_snaps") is None
-                and replay.get("host_buf") is not None
-            ):
-                self._decode_and_release_replay(replay, sync_event=True)
             snap_vals = replay.get("decoded_snaps") or {}
             replay_geom = replay.get("geometry") or {}
             padded_batch = replay_geom.get("padded_batch_size")

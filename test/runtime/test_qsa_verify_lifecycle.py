@@ -79,6 +79,7 @@ def _runner(
     wrapper.moe_source_rows = ()
     wrapper.dp_local_graph = False
     wrapper.runtime_states = None
+    wrapper.utilization_profile = None
     wrapper.config = SimpleNamespace(
         spec_algo="MTP", max_req_pool_size=8, spec_draft_tree=False, spec_num_tokens=4
     )
