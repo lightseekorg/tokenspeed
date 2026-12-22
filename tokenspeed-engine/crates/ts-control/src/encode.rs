@@ -482,7 +482,10 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             self.next_admission += 1;
             let admission = self.next_admission;
             let room = request.bootstrap_room;
-            let item = match request.items.as_slice() {
+            let validated = match request.items.as_slice() {
+                [item] if item.encoded.is_some() || item.encoded_deepstack.is_some() => {
+                    Err("an encode request cannot supply encoder outputs")
+                }
                 [item] => item
                     .offsets
                     .iter()
@@ -505,32 +508,24 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                         queued_at: Instant::now(),
                         started: None,
                     })
-                    .or_else(|| {
-                        if let Some(metrics) = &self.metrics {
-                            metrics.invalid();
-                        }
-                        tracing::error!(
-                            request_id = request.request_id,
-                            room,
-                            "an encode request's token ranges are invalid or overflow their row count"
-                        );
-                        if self.sender.begin(room) {
-                            self.sender
-                                .fail(room, "its token ranges are invalid or overflow their row count");
-                        }
-                        None
-                    }),
-                items => {
+                    .ok_or("its token ranges are invalid or overflow their row count"),
+                _ => Err("an encode request carries one item"),
+            };
+            let item = match validated {
+                Ok(item) => Some(item),
+                Err(reason) => {
                     if let Some(metrics) = &self.metrics {
                         metrics.invalid();
                     }
                     tracing::error!(
                         request_id = request.request_id,
-                        items = items.len(),
-                        "an encode request carries one item"
+                        room,
+                        items = request.items.len(),
+                        reason,
+                        "invalid encode request"
                     );
                     if self.sender.begin(room) {
-                        self.sender.fail(room, "an encode request carries one item");
+                        self.sender.fail(room, reason);
                     }
                     None
                 }
@@ -886,13 +881,13 @@ mod tests {
         released: Vec<u64>,
     }
 
-    /// Caches nothing but room 1000's item; rows land one call after the
-    /// forward.
+    /// Reports one pre-encoded room. Rows land one call after the forward.
     struct FakeDevice {
         log: Arc<Mutex<Log>>,
         rooms: HashMap<u64, u64>,
         pending: Vec<(u64, usize)>,
         admit_delay: Duration,
+        cached_room: u64,
     }
 
     impl EncodeDataPlane for FakeDevice {
@@ -905,7 +900,7 @@ mod tests {
                 let request: EncodeRequest = ts_wire::decode_frames(frames).unwrap();
                 self.rooms.insert(*admission, request.bootstrap_room);
                 self.log.lock().unwrap().admitted.push(*admission);
-                cached.push(request.bootstrap_room == 1000);
+                cached.push(request.bootstrap_room == self.cached_room);
             }
             Ok(cached)
         }
@@ -1116,6 +1111,7 @@ mod tests {
                             rooms: HashMap::new(),
                             pending: Vec::new(),
                             admit_delay: Duration::ZERO,
+                            cached_room: 1000,
                         },
                         FakeSender {
                             sends: sends.clone(),
@@ -1258,6 +1254,61 @@ mod tests {
             rank.encode.cache = EmbeddingCache::new(64, 1, NonZeroU64::new(64).unwrap());
         }
         ranks
+    }
+
+    #[test]
+    fn inconsistent_legacy_hits_fail_on_both_ranks() {
+        let mut ranks = ranks(
+            2,
+            &[0, 0],
+            vec![vec![request("image", 1, vec![vec![(0, 3)]])]],
+        );
+        ranks[0].encode.data_plane.cached_room = 1;
+        assert!(run_round(&mut ranks, false));
+        std::thread::scope(|scope| {
+            for rank in &mut ranks {
+                scope.spawn(move || {
+                    let error = rank.encode.exchange(false, Vec::new()).unwrap_err();
+                    assert!(
+                        matches!(error, EncodeError::DataPlane(DataPlaneError(reason))
+                        if reason.contains("inconsistent pre-encoded inputs"))
+                    );
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn wire_outputs_fail_only_their_own_rooms() {
+        let output = ts_wire::Tensor {
+            dtype: "float32".into(),
+            shape: vec![1, 1],
+            data: Bytes::from_static(&[0; 4]),
+        };
+        let mut main: EncodeRequest =
+            ts_wire::decode_frames(&request("main", 1, vec![vec![(0, 0)]])).unwrap();
+        let mut deep: EncodeRequest =
+            ts_wire::decode_frames(&request("deep", 2, vec![vec![(0, 0)]])).unwrap();
+        main.items[0].encoded = Some(output.clone());
+        deep.items[0].encoded_deepstack = Some(output);
+        let mut ranks = ranks_with_cache(
+            2,
+            &[0, 0],
+            vec![
+                ts_wire::encode_frames(&main),
+                ts_wire::encode_frames(&deep),
+                request("valid", 3, vec![vec![(0, 0)]]),
+            ],
+        );
+        run(&mut ranks, 5);
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert_eq!(log.released, [1, 2]);
+            assert_eq!(log.batches, [vec![3]]);
+            let sends = rank.sends.lock().unwrap();
+            assert_eq!(sends.failed, [1, 2]);
+            assert_eq!(sends.sent[0].room, 3);
+        }
     }
 
     #[test]

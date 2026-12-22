@@ -524,6 +524,15 @@ class EncodeBootstrap:
         connection: Connection,
         metrics_relay_endpoint: str | None,
     ) -> None:
+        from tokenspeed_engine import _host
+
+        # Older hosts expect hit decisions from admit even with caching disabled.
+        if not getattr(_host, "epd_embedding_cache_v1", False):
+            raise RuntimeError(
+                "EPD encode requires native embedding cache support. "
+                "Upgrade or rebuild tokenspeed-engine together with this runtime."
+            )
+
         from tokenspeed.runtime.configs.model_config import ModelConfig
         from tokenspeed.runtime.distributed.process_group_manager import (
             process_group_manager as pg_manager,
@@ -708,8 +717,7 @@ class EncodeBootstrap:
         return gathered
 
     def report_ready(self) -> None:
-        """Tell the launcher the rank is serving. An encode rank has no
-        cache, so the token fields only keep the ready message's shape."""
+        """Report readiness. An encode rank has no KV token capacity."""
         server_args = self._server_args
         context_len = self._model_config.context_len
         self._connection.send(

@@ -22,23 +22,49 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import nullcontext
 
 import torch
 
 from tokenspeed.runtime.cache import host_allocation
 
+logger = logging.getLogger(__name__)
+
 PAGE_BYTES = 2 << 20
 _REGISTER_CHUNK_BYTES = 1 << 30
+_MEMORY_HINT = "lower TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB (per encode rank)"
 
 Embedding = tuple[torch.Tensor, torch.Tensor | None]
 
 
-def _allocate(nbytes: int, device: torch.device) -> torch.Tensor:
-    if device.type != "cuda" or torch.version.cuda is None:
-        return torch.empty(
-            nbytes, dtype=torch.uint8, device="cpu", pin_memory=device.type != "cpu"
+def _allocate_pinned(nbytes: int) -> torch.Tensor:
+    from tokenspeed.runtime.cache.transfer.lanes import (
+        largest_pinned_fit,
+        pinned_host_bytes,
+    )
+
+    # The cached pinned allocator can round its reservation up to a power of two.
+    size = largest_pinned_fit(nbytes, block_bytes=PAGE_BYTES)
+    if size < nbytes:
+        logger.warning(
+            f"Reduced encoder L2 from {nbytes >> 20} to {size >> 20} MiB "
+            "to fit the pinned allocator's reservation in the host budget"
         )
+    with host_allocation.host_prefault_lock(None):
+        host_allocation.check_host_memory_available(
+            pinned_host_bytes(size), numa_node=None, config_hint=_MEMORY_HINT
+        )
+        return host_allocation.allocate_host_buffer(
+            size, align=False, register_chunk_bytes=0, serialize=False, numa_node=None
+        )
+
+
+def _allocate(nbytes: int, device: torch.device) -> torch.Tensor:
+    if device.type == "cpu":
+        return torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+    if device.type != "cuda" or torch.version.cuda is None:
+        return _allocate_pinned(nbytes)
 
     from tokenspeed_kernel import host_memory
 
@@ -51,7 +77,7 @@ def _allocate(nbytes: int, device: torch.device) -> torch.Tensor:
             serialize=True,
             numa_node=node,
             prefault=True,
-            config_hint="lower TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB (per encode rank)",
+            config_hint=_MEMORY_HINT,
         )
     return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
 
@@ -60,17 +86,16 @@ class HostEmbeddingStorage:
     """Execute every page read and overwrite on the same ordered stream.
 
     A store follows the send-ring completion event, so the tower output is
-    already ready. A load records an event for the consuming forward stream.
+    already ready. The forward stream waits for loads on the copy stream.
     """
 
     def __init__(self, capacity_bytes: int, device: torch.device):
-        self.page_count = capacity_bytes // PAGE_BYTES
-        if self.page_count < 1:
-            raise ValueError(
-                "TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB must be 0 or at least 2 MiB"
-            )
+        if capacity_bytes <= 0:
+            raise ValueError("Host embedding storage requires a positive capacity")
         self.device = device
-        self.buffer = _allocate(self.page_count * PAGE_BYTES, device)
+        pages = max(1, capacity_bytes // PAGE_BYTES)
+        self.buffer = _allocate(pages * PAGE_BYTES, device)
+        self.page_count = self.buffer.numel() // PAGE_BYTES
         self._stream = (
             None
             if device.type == "cpu"

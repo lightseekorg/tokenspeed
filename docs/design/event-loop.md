@@ -701,7 +701,7 @@ A cache plan loads Host hits, retains the requested tensors, then demotes
 device victims.
 All Host reads and writes run in plan order on one copy stream, so a page
 can be reassigned after its last read is queued. The forward stream waits
-on the load event before consuming a restored tensor. The send-slot event
+on the copy stream before consuming a restored tensor. The send-slot event
 fences a tower output before Rust schedules its first store. No cache copy
 requires a host wait.
 

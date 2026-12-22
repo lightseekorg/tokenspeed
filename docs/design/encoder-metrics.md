@@ -24,8 +24,10 @@ carry one item; an original HTTP request with multiple images can create
 multiple encode items.
 
 Queue snapshots refresh on state changes and at most once per second while
-unchanged. Oldest age reads the head of the admission queue. Execution
-timing runs from data-plane submission to device-copy completion and
+unchanged. Oldest age reads the head of the admission queue. Queue time
+runs from insertion into that queue until batch submission. Python
+admission runs asynchronously and can overlap this interval. Execution
+timing runs from batch submission to device-copy completion and
 includes time queued on the forward thread. Transfer timing covers the
 successful room-write worker and excludes the wait for the full peer fanout.
 
@@ -33,7 +35,7 @@ Model plugins can provide `EncoderSpec.make_metrics_observer`. The optional
 factory receives the standard metric labels, enabled flag, reporter selection,
 and event sink, and returns a nonblocking `(phase, items)` callback. The forward
 thread constructs it once when metrics are enabled on the first TP rank.
-Callbacks receive `start`, `admit` (including embedding-cache hits), and
+Callbacks receive `start`, `admit` (before the TP cache decision), and
 `encoded`. A callback failure disables that observer without failing encoding.
 Model counters, metadata formats, and metric definitions belong in the model
 plugin. The core never interprets model-specific cache fields or private

@@ -55,10 +55,41 @@ def device(request):
 def test_capacity_is_whole_pages():
     cpu = torch.device("cpu")
     assert EmbeddingStorage(128, 0, cpu).host is None
-    with pytest.raises(ValueError, match="2 MiB"):
-        EmbeddingStorage(128, 1 << 20, cpu)
-    storage = EmbeddingStorage(128, 3 << 20, cpu)
-    assert storage.host.buffer.nbytes == PAGE_BYTES
+    assert EmbeddingStorage(0, 8 << 20, cpu).host is None
+    for mib, pages in [(1, 1), (2, 1), (3, 1), (4, 2)]:
+        storage = EmbeddingStorage(128, mib << 20, cpu)
+        assert storage.host.page_count == pages
+        assert storage.host.buffer.nbytes == pages * PAGE_BYTES
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires pinned memory")
+def test_pinned_l2_fits_its_budget_after_allocator_rounding():
+    from tokenspeed.runtime.cache.transfer.lanes import pinned_host_bytes
+
+    budget = 3 * PAGE_BYTES
+    buffer = embedding._allocate_pinned(budget)
+    assert buffer.is_pinned()
+    assert buffer.nbytes > 0 and buffer.nbytes % PAGE_BYTES == 0
+    assert pinned_host_bytes(buffer.nbytes) <= budget
+    assert pinned_host_bytes(buffer.nbytes + PAGE_BYTES) > budget
+
+
+def test_minimum_host_cache_can_evict_and_reload_the_same_hit(device):
+    value = torch.arange(16, dtype=torch.float32, device=device)
+    other = value + 1
+    storage = EmbeddingStorage(value.nbytes, 1 << 20, torch.device(device))
+    storage.stage(1, (value, None))
+    storage.apply([], [], (1, 7), [], [])
+    storage.stage(2, (other, None))
+    if device == "cuda":
+        torch.cuda.synchronize()  # The send-slot event fences the outputs in serving.
+    storage.apply([], [], (2, 8), [(7, [0])], [])
+    # Both hits need to survive even though only one fits in L1.
+    hits = storage.apply([(7, [0])], [(3, 7), (4, 8)], None, [(7, [0])], [])
+    assert torch.equal(hits[0][1][0], value)
+    assert torch.equal(hits[1][1][0], other)
+    [(_, (restored, _))] = storage.apply([(7, [0])], [(5, 7)], None, [(8, [0])], [])
+    assert torch.equal(restored, value)
 
 
 @pytest.mark.parametrize("deepstack", [False, True])

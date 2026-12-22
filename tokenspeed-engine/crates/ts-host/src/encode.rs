@@ -176,6 +176,31 @@ impl Settings {
 
 #[cfg(test)]
 #[test]
+fn legacy_admission_returns_the_python_exception() {
+    Python::initialize();
+    let plane = Python::attach(|py| {
+        let source = c"
+def enter_forward_thread():
+    pass
+
+def admit(requests):
+    raise ValueError('invalid pixel segment')
+";
+        PyModule::from_code(py, source, c"legacy_plane.py", c"legacy_plane")
+            .unwrap()
+            .into_any()
+            .unbind()
+    });
+    let mut device = PythonEncodePlane::start(plane, true).unwrap();
+    let error = device.admit(&[(1, vec![])]).unwrap_err();
+    assert!(
+        error.0.contains("ValueError: invalid pixel segment"),
+        "{error}"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn legacy_encoder_settings_select_mooncake() {
     use pyo3::types::PyModule;
 
@@ -446,11 +471,14 @@ fn forward_loop(
                         )
                     })
                     .collect::<PyResult<Vec<_>>>()?;
-                let result = plane.call_method1("admit", (requests,))?;
+                let result = plane.call_method1("admit", (requests,));
                 if let Some(reply) = legacy_reply {
-                    let _ = reply.send(result.extract().map_err(|error| describe(py, &error)));
+                    let _ = reply.send(match &result {
+                        Ok(cached) => cached.extract().map_err(|error| describe(py, &error)),
+                        Err(error) => Err(describe(py, error)),
+                    });
                 }
-                Ok(())
+                result.map(drop)
             }
             Op::Cache(plan) => plane
                 .call_method1(
@@ -488,10 +516,13 @@ impl EncodeDataPlane for PythonEncodePlane {
                 requests: requests.to_vec(),
                 legacy_reply: Some(reply),
             })?;
-            return answer
-                .recv()
-                .map_err(|_| DataPlaneError("encode admission failed".into()))?
-                .map_err(DataPlaneError);
+            return match answer.recv() {
+                Ok(result) => result.map_err(DataPlaneError),
+                Err(_) => {
+                    self.failed()?;
+                    Err(DataPlaneError("encode admission failed".into()))
+                }
+            };
         }
         self.queue(Op::Admit {
             requests: requests.to_vec(),

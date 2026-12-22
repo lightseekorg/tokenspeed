@@ -22,9 +22,13 @@
 
 from __future__ import annotations
 
+import logging
+
 import torch
 
 from tokenspeed.runtime.cache.l2.embedding import Embedding, HostEmbeddingStorage
+
+logger = logging.getLogger(__name__)
 
 
 def _cache_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -39,6 +43,12 @@ class EmbeddingStorage:
 
     def __init__(self, device_bytes: int, host_bytes: int, device: torch.device):
         self.device_bytes = device_bytes
+        if host_bytes and not device_bytes:
+            logger.warning(
+                "Ignoring TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB because "
+                "the encoder L2 only stores evictions from L1 and L1 is disabled"
+            )
+            host_bytes = 0
         self.host = HostEmbeddingStorage(host_bytes, device) if host_bytes else None
         self._resident: dict[int, Embedding] = {}
         # Ring completion returns the admission and byte counts to Rust.
