@@ -184,6 +184,8 @@ class GdnPendingState:
             geometry=self.geometry,
             state_dtype=self.state_dtype,
             rows_aligned=self.rows_aligned,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     def _metadata(
@@ -253,6 +255,8 @@ class GdnPendingState:
                 geometry=self.geometry,
                 state_dtype=self.state_dtype,
                 rows_aligned=self.rows_aligned,
+                num_householder=1,
+                decay_lower_bound=None,
             )
 
     def materialize(self, slots: torch.Tensor | None) -> None:

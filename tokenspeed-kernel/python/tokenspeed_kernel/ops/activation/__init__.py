@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.activation.flashinfer import (
 )
 from tokenspeed_kernel.ops.activation.triton import (
     add3,
+    clamped_relu2,
     relu2,
 )
 from tokenspeed_kernel.ops.activation.triton import silu_and_mul as triton_silu_and_mul
@@ -107,6 +108,7 @@ def situ_and_mul(
 
 __all__ = [
     "add3",
+    "clamped_relu2",
     "relu2",
     "silu_and_mul",
     "situ_and_mul",

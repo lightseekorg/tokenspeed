@@ -37,6 +37,7 @@ from tokenspeed.runtime.execution.drafter.verify_startup import (
     measure_startup_graph,
     plan_profile_cache,
     preserve_profile_tensors,
+    profile_context_endpoints,
     profile_decode_context,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
@@ -102,6 +103,53 @@ def test_exact_capacity_and_one_page_short():
         short = dict(exact)
         short[group.group_id] -= 1
         assert plan(short) is None
+
+
+def test_profile_clips_context_to_disjoint_hybrid_cache_capacity():
+    # 512 parents, 12 attention children and two state groups per parent.
+    specs = (
+        CacheGroupSpec(
+            "attention",
+            "full_history",
+            rows_per_page=128,
+            entry_stride_tokens=1,
+            replayable=False,
+        ),
+        CacheGroupSpec("state0", "state", replayable=False),
+        CacheGroupSpec("state1", "state", replayable=False),
+    )
+    packing = {"attention": 12, "state0": 1, "state1": 1}
+    counts = {name: 512 * n + 1 for name, n in packing.items()}
+
+    def endpoints(bs, page_counts):
+        def fits(context):
+            return (
+                plan_profile_cache(
+                    specs,
+                    virtual_packing=packing,
+                    page_counts=page_counts,
+                    batch_size=bs,
+                    context_length=context,
+                    verify_width=8,
+                    overlap_schedule_depth=1,
+                )
+                is not None
+            )
+
+        return profile_context_endpoints(
+            (8192, 16384),
+            max_positions=16384,
+            verify_width=8,
+            draft_width=8,
+            fits=fits,
+            host_group=None,
+        )
+
+    assert endpoints(32, counts) == (8192, 16384)
+    assert endpoints(48, counts) == (8192, 10224)
+    assert endpoints(63, counts) == (6256,)
+    assert endpoints(64, counts) == (6128,)
+    assert endpoints(64, {name: 1 for name in counts}) == ()
 
 
 def test_sharded_cache_is_not_silently_profiled():

@@ -20,6 +20,7 @@
 
 
 import logging
+import math
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
@@ -289,6 +290,7 @@ class MoELayer(torch.nn.Module):
         activation: str = "silu",
         activation_situ_beta: float | None = None,
         activation_situ_linear_beta: float | None = None,
+        activation_clamped_relu2_limit: float | None = None,
         activation_alpha=None,
         swiglu_limit=None,
         swiglu_beta: float | None = None,
@@ -332,6 +334,7 @@ class MoELayer(torch.nn.Module):
         self.activation = activation
         self.activation_situ_beta = activation_situ_beta
         self.activation_situ_linear_beta = activation_situ_linear_beta
+        self.activation_clamped_relu2_limit = activation_clamped_relu2_limit
         if self.activation == "situ" and (
             activation_situ_beta is None
             or activation_situ_beta <= 0
@@ -341,6 +344,20 @@ class MoELayer(torch.nn.Module):
             )
         ):
             raise ValueError("SiTU beta values must be positive")
+        if self.activation == "clamped_relu2":
+            if (
+                activation_clamped_relu2_limit is None
+                or isinstance(activation_clamped_relu2_limit, bool)
+                or not math.isfinite(activation_clamped_relu2_limit)
+                or activation_clamped_relu2_limit <= 0
+            ):
+                raise ValueError(
+                    "clamped_relu2 requires a positive finite activation_clamped_relu2_limit"
+                )
+        elif activation_clamped_relu2_limit is not None:
+            raise ValueError(
+                "activation_clamped_relu2_limit applies only to clamped_relu2 activation"
+            )
         self.swiglu_arg = None
         if self.activation == "swiglu":
             self.swiglu_arg = SwigluArg(alpha=activation_alpha, limit=swiglu_limit)
@@ -742,7 +759,8 @@ class MoELayer(torch.nn.Module):
             top_k=self.top_k,
             swiglu_form=self._swiglu_form(),
             activation_clamped=(
-                self.swiglu_arg is not None and self.swiglu_arg.limit is not None
+                (self.swiglu_arg is not None and self.swiglu_arg.limit is not None)
+                or self.activation_clamped_relu2_limit is not None
             ),
             expert_id_repeats=self.zero_expert_num > 0,
             fp8_scale_block_shape=fp8_scale_block_shape,

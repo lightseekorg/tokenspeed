@@ -1501,6 +1501,7 @@ class PrefillGraph:
                 num_requests=bs,
                 validate_page_ids=True,
                 host_tables=True,
+                compact_group_ids=frozenset(),
             )
             group_tables = dict(
                 cache_metadata.tables(active_forward_op=dummy_forward_op)

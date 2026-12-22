@@ -146,6 +146,9 @@ class SamplingBackendConfig:
     tp_group: tuple[int, ...] | None = None
     enable_tp_sync: bool = True
 
+    # Optional peer role. Standalone samplers have no PD peer.
+    disaggregation_mode: str | None = None
+
     @classmethod
     def from_server_args(
         cls,
@@ -173,6 +176,7 @@ class SamplingBackendConfig:
             ),
             sampling_stream=server_args.sampling_stream,
             logprob_order=server_args.logprob_order,
+            disaggregation_mode=server_args.disaggregation_mode,
             npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
             enable_nan_detection=server_args.enable_nan_detection,
             enable_output_logprobs=server_args.enable_output_logprobs,
@@ -220,6 +224,7 @@ class SamplingBackend(ABC):
     # Packed target rows use query_start_loc CSR offsets; candidates and
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
+    supports_packed_verify_filters: bool = False
     # Backends that can consume a deferred decode NanGuard logits audit inside
     # their fused verify-sampling kernel.
     supports_deferred_nan_audit: bool = False
@@ -615,6 +620,25 @@ class SamplingBackend(ABC):
             "vocab-shard sampling to warm"
         )
 
+    def packed_profile_variants(self, verify_width: int) -> tuple[str, ...]:
+        """Replay variants reachable by packed verification."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    CUDA_GRAPH_VARIANT_DEFAULT,
+                    *self.cuda_graph_capture_variants(verify_width),
+                )
+            )
+        )
+
+    def packed_profile_sampling_parameters(self, variant: str) -> tuple[int, float]:
+        """Representative target filters for startup decode measurements."""
+        return 1 << 30, 1.0
+
+    def packed_verify_kinds(self) -> frozenset[str]:
+        """Supported CSR proposal laws, independent of the legacy packed flag."""
+        return frozenset()
+
     # Context-only drafters may use a local verifier that owns its own q pool.
     # A provider returns the FP32 mass for each ID in [batch, steps].
     local_draft_mass: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
@@ -636,6 +660,24 @@ class SamplingBackend(ABC):
         Stateless or unsupported backends ignore this; DP-capable backends
         override it to initialize backend-local communication buffers.
         """
+
+    def create_draft_sampler(
+        self, *, runtime_states, input_buffers, spec_num_tokens, vocab_map
+    ):
+        """Pair the proposal writer with the verifier and its random streams."""
+        from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+            DraftProposalSampler,
+        )
+
+        return DraftProposalSampler(
+            pools=self.speculative_sampling_pools(),
+            runtime_states=runtime_states,
+            input_buffers=input_buffers,
+            spec_num_tokens=spec_num_tokens,
+            sampling_stream=self.config.sampling_stream,
+            vocab_map=vocab_map,
+            device=runtime_states.draft_probs.device,
+        )
 
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
         """The pool-indexed scalars a chain drafter samples its proposals with.

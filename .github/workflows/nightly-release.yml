@@ -115,6 +115,104 @@ jobs:
       replace_nightly: ${{ inputs.replace_nightly == true }}
     secrets: inherit
 
+  # SMG's TokenSpeed lanes install a pinned nightly. Offer each published
+  # nightly, and each replacement of the pinned date, as a pull request there.
+  smg:
+    needs: [prepare, tokenspeed]
+    if: ${{ !cancelled() && needs.tokenspeed.result == 'success' && needs.prepare.outputs.release_candidate == '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open the SMG pin pull request
+        env:
+          GH_TOKEN: ${{ secrets.LIGHTSEEK_BOT_TOKEN }}
+          VERSION_DATE: ${{ needs.prepare.outputs.version_date }}
+          REPLACE_NIGHTLY: ${{ inputs.replace_nightly }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test "$(gh api user --jq .login)" = lightseek-bot
+          for repository in smg-project/smg lightseekorg/whl lightseekorg/tokenspeed; do
+            test "$(gh repo view "$repository" --json visibility --jq .visibility)" = PUBLIC
+          done
+          tag=$(gh api --paginate 'repos/lightseekorg/whl/releases?per_page=100' --jq '.[].tag_name' |
+            grep -E "^tokenspeed-nightly-v[0-9]+\.[0-9]+\.[0-9]+\.post${VERSION_DATE}$" | sort -V | tail -n 1)
+          version=${tag#tokenspeed-nightly-v}
+          source_sha=$(gh release view "$tag" --repo lightseekorg/whl --json body --jq .body |
+            sed -n '1s|.*lightseekorg/tokenspeed@\([0-9a-f]\{40\}\).*|\1|p')
+          # Offer only the build this run published.
+          test "$source_sha" = "$GITHUB_SHA"
+          gh release download "$tag" --repo lightseekorg/whl --pattern '*.whl' --dir wheel
+          engine=$(unzip -p wheel/*.whl '*.dist-info/METADATA' |
+            sed -n 's/^Requires-Dist: tokenspeed-engine==\([0-9a-z.]*\).*/\1/p')
+          test -n "$engine"
+
+          # One branch carries the newest offer, so an unmerged older one is
+          # superseded. An open offer is built upon, not rewritten: it can hold
+          # the SMG changes a nightly needs. A fork's branch of the same name
+          # is not an offer.
+          branch=bot/tokenspeed-nightly-pin
+          number=$(gh pr list --repo smg-project/smg --head "$branch" --state open \
+            --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          gh auth setup-git
+          git clone --quiet --depth 1 https://github.com/smg-project/smg.git smg
+          cd smg
+          pins=.github/versions
+          main_pin=$(tr -d '[:space:]' < "$pins/tokenspeed-nightly.txt")
+          if [ -n "$number" ]; then
+            git fetch --quiet --depth 1 origin "$branch"
+            git checkout --quiet -B "$branch" FETCH_HEAD
+          else
+            git checkout --quiet -B "$branch"
+          fi
+          pinned=$(tr -d '[:space:]' < "$pins/tokenspeed-nightly.txt")
+          for held in "$main_pin" "$pinned"; do
+            if [ "${held##*post}" -gt "$VERSION_DATE" ]; then
+              echo "SMG holds the newer ${held}; leaving it." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          printf '%s\n' "$source_sha" > "$pins/tokenspeed.ref"
+          printf '%s\n' "$version" > "$pins/tokenspeed-nightly.txt"
+          printf '%s\n' "$engine" > "$pins/tokenspeed-engine.txt"
+          if git diff --quiet; then
+            if [ "$REPLACE_NIGHTLY" = true ] && [ "$main_pin" = "$version" ]; then
+              # No pin can move, so nothing else makes SMG rebuild its carrier.
+              gh workflow run ci-tokenspeed-image.yml --repo smg-project/smg --ref main -f force=true
+              echo "SMG pins ${version} at this source already; forced its carrier image rebuild." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "SMG already holds ${version} at ${source_sha}." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          if [ "$main_pin" = "$version" ]; then
+            title="chore(tokenspeed): pin the lanes to the replaced ${VERSION_DATE} nightly"
+            reason="The ${VERSION_DATE} nightly was replaced. The version is unchanged, so the ref is what moves the carrier image to the new wheels."
+            plan="The lanes of this pull request still run the existing carrier's wheels; the replacement takes effect when the carrier is rebuilt after merge."
+          else
+            title="chore(tokenspeed): pin the lanes to the ${VERSION_DATE} nightly"
+            reason="TokenSpeed published the ${VERSION_DATE} nightly."
+            plan="The TokenSpeed lanes of this pull request."
+          fi
+          source="tokenspeed ${version} and tokenspeed-engine ${engine}, built from lightseekorg/tokenspeed@${source_sha} by ${RUN_URL}."
+          # The headers SMG's pull request template requires.
+          printf '%s\n\n' \
+            '## Description' '### Problem' "$reason" \
+            '### Solution' "Pin ${source}" \
+            '## Changes' '- `.github/versions`: the TokenSpeed ref, nightly and engine pins.' \
+            '## Test Plan' "$plan" \
+            '## Release note' 'none: CI pins only.' > ../body.md
+          git -c user.name=lightseek-bot \
+            -c user.email=243258330+lightseek-bot@users.noreply.github.com \
+            commit --quiet --all --signoff --message "$title" --message "$reason" --message "Pin ${source}"
+          if [ -n "$number" ]; then
+            git push --quiet origin "$branch"
+            gh pr edit "$number" --repo smg-project/smg --title "$title" --body-file ../body.md
+          else
+            # No offer is open, so a branch of this name is a merged or closed one.
+            git push --quiet --force origin "$branch"
+            gh pr create --repo smg-project/smg --base main --head "$branch" --title "$title" --body-file ../body.md
+          fi
+
   result:
     if: always()
     needs: [prepare, amd, cuda, rocm, tokenspeed]

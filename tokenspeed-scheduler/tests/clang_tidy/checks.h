@@ -28,5 +28,6 @@ void registerCeilDivCheck(ClangTidyCheckFactories& factories);
 void registerWidenBeforeMultiplyCheck(ClangTidyCheckFactories& factories);
 void registerImplicitNarrowingCheck(ClangTidyCheckFactories& factories);
 void registerPointerUnorderedIterationCheck(ClangTidyCheckFactories& factories);
+void registerIncrementalReserveCheck(ClangTidyCheckFactories& factories);
 
 }  // namespace clang::tidy::tokenspeed

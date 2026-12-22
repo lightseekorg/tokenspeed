@@ -31,6 +31,7 @@ public:
         tokenspeed::registerWidenBeforeMultiplyCheck(factories);
         tokenspeed::registerImplicitNarrowingCheck(factories);
         tokenspeed::registerPointerUnorderedIterationCheck(factories);
+        tokenspeed::registerIncrementalReserveCheck(factories);
     }
 };
 
