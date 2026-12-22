@@ -1436,6 +1436,14 @@ class DSAIndexCandidatePlan:
     pages: DSAIndexCandidatePages
     schedule: object | None
 
+    @functools.cached_property
+    def multicast_schedule(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused scorer needs DeepGEMM metadata, not the paged TRT-LLM plan."""
+        from tokenspeed_kernel.ops.attention.dsa.deep_gemm import _candidate_schedule
+
+        page_size = dict(self.kernel_plan.static_traits)["page_size"]
+        return _candidate_schedule(self.pages, page_size=page_size)
+
 
 @dataclass(frozen=True)
 class DSAIndexCandidatePages:

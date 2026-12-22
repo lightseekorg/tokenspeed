@@ -1072,6 +1072,13 @@ class GlmDsaSparseAttentionMixin:
                     local_tokens=0,
                     rider=query_rider,
                     rider_ready=rider_ready,
+                    rider_fork=(
+                        self.decode_topk_fork
+                        if rider_ready is not None
+                        and decode_start == 0
+                        and num_decode_tokens == indexer_output.query.shape[0]
+                        else None
+                    ),
                     q_scales=q_scales,
                     out=topk_slice,
                     lens_out=topk_lens_slice,

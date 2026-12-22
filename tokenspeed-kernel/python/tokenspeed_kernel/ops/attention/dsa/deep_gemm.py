@@ -1076,6 +1076,46 @@ if _HAS_DEEP_GEMM:
         )
         return lengths, schedule
 
+    def _dcp_index_logits(
+        queries,
+        weights,
+        index_k_cache,
+        scoring_lengths,
+        page_table,
+        plan,
+        page_size,
+        query_group_size,
+    ):
+        if deep_gemm.get_pdl() != pdl_enabled():
+            deep_gemm.set_pdl(pdl_enabled())
+        rows = _request_rows(queries[0].shape[0], queries[0].device, query_group_size)
+        if plan is None:
+            plan = deep_gemm.get_paged_mqa_logits_metadata(
+                scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
+            )
+        return deep_gemm.fp8_fp4_paged_mqa_logits(
+            queries,
+            index_k_cache,
+            weights,
+            scoring_lengths,
+            page_table,
+            plan,
+            page_table.shape[1] * page_size,
+            indices=rows,
+        )
+
+    def _mxfp4_candidate_inputs(
+        q, q_scales, weights, index_k_cache, softmax_scale, logits_dtype, page_size
+    ):
+        return (
+            (
+                q.contiguous().view(torch.int8).unsqueeze(1),
+                q_scales.contiguous().unsqueeze(1),
+            ),
+            mxfp4_scoring_weights(weights, softmax_scale, logits_dtype),
+            _mxfp4_cache_view(_mxfp4_index_pages(index_k_cache, page_size), page_size),
+        )
+
     def _deep_gemm_dsa_index_candidates_impl(
         queries: tuple[torch.Tensor, torch.Tensor],
         weights: torch.Tensor,
@@ -1115,27 +1155,22 @@ if _HAS_DEEP_GEMM:
         else:
             # Compacted once per forward, shared by every tile and layer.
             page_table, positions, lengths = pages.pages, pages.positions, pages.lengths
-        if deep_gemm.get_pdl() != pdl_enabled():
-            deep_gemm.set_pdl(pdl_enabled())
-        rows = _request_rows(queries[0].shape[0], queries[0].device, query_group_size)
         if schedule is None:
             scoring_lengths = (
                 pages.scoring_lengths if pages is not None else lengths.clamp_min(1)
             )
-            plan = deep_gemm.get_paged_mqa_logits_metadata(
-                scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
-            )
+            plan = None
         else:
             scoring_lengths, plan = schedule
-        logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+        logits = _dcp_index_logits(
             queries,
-            index_k_cache,
             weights,
+            index_k_cache,
             scoring_lengths,
             page_table,
             plan,
-            page_table.shape[1] * page_size,
-            indices=rows,
+            page_size,
+            query_group_size,
         )
         return _select_dcp_index_candidates(
             logits,
@@ -1265,12 +1300,15 @@ if _HAS_DEEP_GEMM:
         ``index_k_format`` is ``"mxfp4"`` by selection.
         """
         return _deep_gemm_dsa_index_candidates_impl(
-            (
-                q.contiguous().view(torch.int8).unsqueeze(1),
-                q_scales.contiguous().unsqueeze(1),
+            *_mxfp4_candidate_inputs(
+                q,
+                q_scales,
+                weights,
+                index_k_cache,
+                softmax_scale,
+                logits_dtype,
+                page_size,
             ),
-            mxfp4_scoring_weights(weights, softmax_scale, logits_dtype),
-            _mxfp4_cache_view(_mxfp4_index_pages(index_k_cache, page_size), page_size),
             local_page_table,
             query_requests,
             causal_lens,

@@ -27,6 +27,8 @@ local pages and select the candidates owned by each rank.
 
 from __future__ import annotations
 
+import os
+
 import torch
 from tokenspeed_kernel.ops.attention.dsa import DSAIndexCandidatePages
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
@@ -42,7 +44,11 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-__all__ = ["DECODE_FRONT_MAX_ROWS", "decode_front_rows_supported"]
+__all__ = [
+    "DECODE_FRONT_MAX_ROWS",
+    "create_multicast_selection",
+    "decode_front_rows_supported",
+]
 
 
 if current_platform().is_hopper:
@@ -70,6 +76,33 @@ def _ts_supported_arch() -> bool:
         return False
     sm = p.arch_version.major * 10 + p.arch_version.minor
     return sm >= 100
+
+
+def create_multicast_selection(group, exchange):
+    """Collectively prepare the opt-in DCP4 score path before KV sizing."""
+    if exchange.ranks != 4 or not exchange.float_cap_bytes:
+        return None
+    from tokenspeed_kernel.ops.attention.dsa.deep_gemm import _HAS_DEEP_GEMM
+    from tokenspeed_kernel.ops.attention.dsa.gvr_topk import has_gvr_topk
+
+    eligible = (
+        os.getenv("TOKENSPEED_DSA_MULTICAST") == "1"
+        and exchange.float_multicast_ptr != 0
+        and torch.cuda.get_device_capability(exchange.device) == (10, 3)
+        and _HAS_DEEP_GEMM
+        and has_gvr_topk()
+        and pdl_enabled()
+    )
+    # An opt-in or capability mismatch must never split a collective.
+    vote = torch.tensor(int(eligible), dtype=torch.int32)
+    torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
+    if not vote.item():
+        return None
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast import (
+        MulticastSelection,
+    )
+
+    return MulticastSelection(group, exchange)
 
 
 # KVP candidates use the K3 indexer over each rank's compact local pages.
