@@ -309,7 +309,11 @@ def _load_b_data_vgpr(
     other=None,
 ):
     return gl.amd.cdna4.buffer_load(
-        ptr=b_base_ptr, offsets=offs_b + b_data_k_off, mask=mask, other=other
+        ptr=b_base_ptr,
+        offsets=offs_b + b_data_k_off,
+        mask=mask,
+        other=other,
+        cache=".cg",
     )
 
 

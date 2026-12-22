@@ -902,10 +902,18 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                     a_scale0, a_scale1 = _load_scale_pair(
                         a_scales_ptr, a_m_part + a_k_part0
                     )
-                b0_c0 = gl.amd.cdna4.buffer_load(ptr=b_base_ptr, offsets=offs_b_c0)
-                b0_c1 = gl.amd.cdna4.buffer_load(ptr=b_base_ptr, offsets=offs_b_c1)
-                b0_c2 = gl.amd.cdna4.buffer_load(ptr=b_base_ptr, offsets=offs_b_c2)
-                b0_c3 = gl.amd.cdna4.buffer_load(ptr=b_base_ptr, offsets=offs_b_c3)
+                b0_c0 = gl.amd.cdna4.buffer_load(
+                    ptr=b_base_ptr, offsets=offs_b_c0, cache=".cg"
+                )
+                b0_c1 = gl.amd.cdna4.buffer_load(
+                    ptr=b_base_ptr, offsets=offs_b_c1, cache=".cg"
+                )
+                b0_c2 = gl.amd.cdna4.buffer_load(
+                    ptr=b_base_ptr, offsets=offs_b_c2, cache=".cg"
+                )
+                b0_c3 = gl.amd.cdna4.buffer_load(
+                    ptr=b_base_ptr, offsets=offs_b_c3, cache=".cg"
+                )
                 if not COALESCE_SCALES:
                     bsc_k_iter0 = b_k_lanes
                     bsc_k_off0 = (
@@ -927,16 +935,16 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                     )
 
                 b1_c0 = gl.amd.cdna4.buffer_load(
-                    ptr=b_base_ptr, offsets=offs_b_c0 + B_DATA_K_STEP1
+                    ptr=b_base_ptr, offsets=offs_b_c0 + B_DATA_K_STEP1, cache=".cg"
                 )
                 b1_c1 = gl.amd.cdna4.buffer_load(
-                    ptr=b_base_ptr, offsets=offs_b_c1 + B_DATA_K_STEP1
+                    ptr=b_base_ptr, offsets=offs_b_c1 + B_DATA_K_STEP1, cache=".cg"
                 )
                 b1_c2 = gl.amd.cdna4.buffer_load(
-                    ptr=b_base_ptr, offsets=offs_b_c2 + B_DATA_K_STEP1
+                    ptr=b_base_ptr, offsets=offs_b_c2 + B_DATA_K_STEP1, cache=".cg"
                 )
                 b1_c3 = gl.amd.cdna4.buffer_load(
-                    ptr=b_base_ptr, offsets=offs_b_c3 + B_DATA_K_STEP1
+                    ptr=b_base_ptr, offsets=offs_b_c3 + B_DATA_K_STEP1, cache=".cg"
                 )
 
                 if COALESCE_SCALES:
@@ -1316,28 +1324,28 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             b_odd_c3_off = offs_b_c3 + (pair_k + 1) * B_DATA_K_STEP1
 
                         b_even_c0 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_even_c0_off
+                            ptr=b_base_ptr, offsets=b_even_c0_off, cache=".cg"
                         )
                         b_even_c1 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_even_c1_off
+                            ptr=b_base_ptr, offsets=b_even_c1_off, cache=".cg"
                         )
                         b_even_c2 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_even_c2_off
+                            ptr=b_base_ptr, offsets=b_even_c2_off, cache=".cg"
                         )
                         b_even_c3 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_even_c3_off
+                            ptr=b_base_ptr, offsets=b_even_c3_off, cache=".cg"
                         )
                         b_odd_c0 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_odd_c0_off
+                            ptr=b_base_ptr, offsets=b_odd_c0_off, cache=".cg"
                         )
                         b_odd_c1 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_odd_c1_off
+                            ptr=b_base_ptr, offsets=b_odd_c1_off, cache=".cg"
                         )
                         b_odd_c2 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_odd_c2_off
+                            ptr=b_base_ptr, offsets=b_odd_c2_off, cache=".cg"
                         )
                         b_odd_c3 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_odd_c3_off
+                            ptr=b_base_ptr, offsets=b_odd_c3_off, cache=".cg"
                         )
 
                         bsc_k_even = pair_k * BLOCK_K_SCALE + b_k_lanes
@@ -1498,16 +1506,16 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             b_tail_c2_off = offs_b_c2 + tail_k * B_DATA_K_STEP1
                             b_tail_c3_off = offs_b_c3 + tail_k * B_DATA_K_STEP1
                         b_tail_c0 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_tail_c0_off
+                            ptr=b_base_ptr, offsets=b_tail_c0_off, cache=".cg"
                         )
                         b_tail_c1 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_tail_c1_off
+                            ptr=b_base_ptr, offsets=b_tail_c1_off, cache=".cg"
                         )
                         b_tail_c2 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_tail_c2_off
+                            ptr=b_base_ptr, offsets=b_tail_c2_off, cache=".cg"
                         )
                         b_tail_c3 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_tail_c3_off
+                            ptr=b_base_ptr, offsets=b_tail_c3_off, cache=".cg"
                         )
                         bsc_k_tail = tail_k * BLOCK_K_SCALE + b_k_lanes
                         bsc_k_off_tail = (
