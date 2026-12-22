@@ -78,6 +78,7 @@ def _reference(logits, bias, *, normalize, scale):
         topk=TOPK,
         routed_scaling_factor=scale,
         normalize_topk_weights=normalize,
+        bias_space="score",
         weights_dtype=logits.dtype,
     )
 
@@ -133,6 +134,7 @@ def test_dispatcher_sends_a_verify_window_to_the_packed_kernel(tokens, monkeypat
         logits,
         bias,
         TOPK,
+        bias_space="score",
         routed_scaling_factor=2.5,
         normalize_topk_weights=True,
         weights_dtype=torch.bfloat16,
@@ -176,7 +178,12 @@ def test_dispatcher_hands_rows_past_the_cap_to_the_grouped_kernel(monkeypatch):
     logits = (torch.randn(cap + 1, EXPERTS, device="cuda") * 0.2).float()
     bias = (torch.randn(EXPERTS, device="cuda") * 0.01).float()
     weights, ids = moe_sigmoid_bias_topk(
-        logits, bias, TOPK, routed_scaling_factor=2.5, weights_dtype=torch.bfloat16
+        logits,
+        bias,
+        TOPK,
+        bias_space="score",
+        routed_scaling_factor=2.5,
+        weights_dtype=torch.bfloat16,
     )
     assert not calls
     assert grouped_dtypes == [torch.bfloat16]
@@ -202,7 +209,12 @@ def test_dispatcher_copies_a_strided_window_onto_the_packed_kernel(monkeypatch):
     bias = (torch.randn(EXPERTS, device="cuda") * 0.01).float()
 
     weights, ids = moe_sigmoid_bias_topk(
-        logits, bias, TOPK, routed_scaling_factor=2.5, weights_dtype=torch.bfloat16
+        logits,
+        bias,
+        TOPK,
+        bias_space="score",
+        routed_scaling_factor=2.5,
+        weights_dtype=torch.bfloat16,
     )
     assert calls == [True]
     ref_w, ref_ids = _reference(logits.contiguous(), bias, normalize=True, scale=2.5)
@@ -231,7 +243,12 @@ def test_dispatcher_widens_a_bf16_bias_onto_the_packed_kernel(monkeypatch):
     logits = (torch.randn(4, EXPERTS, device="cuda") * 0.2).float()
     bias = (torch.randn(EXPERTS, device="cuda") * 0.01).to(torch.bfloat16)
     weights, ids = moe_sigmoid_bias_topk(
-        logits, bias, TOPK, routed_scaling_factor=2.5, weights_dtype=torch.bfloat16
+        logits,
+        bias,
+        TOPK,
+        bias_space="score",
+        routed_scaling_factor=2.5,
+        weights_dtype=torch.bfloat16,
     )
     assert calls == [torch.float32]
     ref_w, ref_ids = _reference(logits, bias.float(), normalize=True, scale=2.5)
@@ -282,6 +299,7 @@ def _grouped(logits, bias, *, normalize, scale):
         num_fused_shared_experts=0,
         routed_scaling_factor=scale,
         weights_dtype=torch.float32,
+        bias_space="score",
     )
     return weights, ids.to(torch.int32)
 
@@ -381,6 +399,7 @@ def test_dispatcher_packed_mapped_override_preserves_physical_ids(map_dtype, sol
         logits,
         bias,
         TOPK,
+        bias_space="score",
         routed_scaling_factor=2.5,
         normalize_topk_weights=True,
         weights_dtype=torch.float32,
@@ -390,6 +409,7 @@ def test_dispatcher_packed_mapped_override_preserves_physical_ids(map_dtype, sol
         logits,
         bias,
         TOPK,
+        bias_space="score",
         routed_scaling_factor=2.5,
         normalize_topk_weights=True,
         weights_dtype=torch.float32,

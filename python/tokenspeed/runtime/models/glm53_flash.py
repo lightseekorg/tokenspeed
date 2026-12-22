@@ -480,6 +480,7 @@ class Glm53FlashMoE(MoEBlock):
             correction_bias=gate.e_score_correction_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         shared_experts = GatedMLP.tensor_parallel(
             hidden_size=config.hidden_size,

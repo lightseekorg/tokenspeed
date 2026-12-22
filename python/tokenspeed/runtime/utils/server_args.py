@@ -230,14 +230,22 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
 )
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
-# Target architectures whose MTP drafts take --speculative-draft-lm-head-
-# quantization and --speculative-draft-moe-quantization. Qwen4 MoE targets
-# run the Qwen4-Exp runtime and share its MTP draft.
-DRAFT_QUANTIZATION_ARCHITECTURES = (
+# Target architectures whose MTP drafts take --speculative-draft-moe-
+# quantization. Qwen4 MoE targets run the Qwen4-Exp runtime and share its MTP
+# draft.
+DRAFT_MOE_QUANTIZATION_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
     "Qwen4MoeForCausalLM",
     "Qwen4MoeForConditionalGeneration",
+)
+# Target architectures whose MTP drafts take --speculative-draft-lm-head-
+# quantization (their drafts implement quantize_lm_head).
+DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
+    *DRAFT_MOE_QUANTIZATION_ARCHITECTURES,
+    # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
+    "Glm53FlashForConditionalGeneration",
+    "Glm5NextForConditionalGeneration",
 )
 # Draft architectures with decode monokernels, and the target architectures
 # whose drafts they serve. Under --decode-monokernel such a draft of such a
@@ -279,19 +287,29 @@ def decode_monokernel_refusal(architectures: list[str]) -> str | None:
 
 
 def draft_quantization_refusal(
-    architectures: list[str], speculative_algorithm: str | None
+    architectures: list[str],
+    speculative_algorithm: str | None,
+    served_architectures: tuple[str, ...],
 ) -> str | None:
-    """Why the draft-only quantization options cannot serve a target of
+    """Why a draft-only quantization option cannot serve a target of
     ``architectures`` drafting with ``speculative_algorithm``, or None when
-    its MTP draft takes them."""
+    its MTP draft takes it.
+
+    Args:
+        architectures: The target checkpoint's architectures.
+        speculative_algorithm: The ``--speculative-algorithm`` value.
+        served_architectures: The target architectures whose MTP drafts take
+            the option (``DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES`` or
+            ``DRAFT_MOE_QUANTIZATION_ARCHITECTURES``).
+    """
     if speculative_algorithm == "MTP" and any(
-        a in DRAFT_QUANTIZATION_ARCHITECTURES for a in architectures
+        a in served_architectures for a in architectures
     ):
         return None
     return (
         f"no quantized draft for {architectures or 'this model'} with "
         f"--speculative-algorithm {speculative_algorithm} (MTP drafts of: "
-        f"{', '.join(DRAFT_QUANTIZATION_ARCHITECTURES)})"
+        f"{', '.join(served_architectures)})"
     )
 
 
@@ -1528,11 +1546,11 @@ class ServerArgs:
             if refusal is not None:
                 raise ValueError(refusal)
         if architectures is not None:
-            for flag, value in self._draft_quantization_options():
+            for flag, value, served in self._draft_quantization_options():
                 if value == "none":
                     continue
                 refusal = draft_quantization_refusal(
-                    architectures, self.speculative_algorithm
+                    architectures, self.speculative_algorithm, served
                 )
                 if refusal is not None:
                     raise ValueError(f"{flag} {value}: {refusal}")
@@ -2839,7 +2857,7 @@ class ServerArgs:
             self.speculative_draft_moe_quantization,
             ("none", "mxfp4"),
         )
-        for flag, value in self._draft_quantization_options():
+        for flag, value, _ in self._draft_quantization_options():
             if value != "none" and self.numerics in BITWISE_ENVELOPES:
                 # The batch-invariant logits path plans the dense head only,
                 # and the draft GEMV's summation order follows its row count.
@@ -3637,16 +3655,21 @@ class ServerArgs:
                     "them after a discard"
                 )
 
-    def _draft_quantization_options(self) -> tuple[tuple[str, str], ...]:
-        """The draft-only quantization flags and their values."""
+    def _draft_quantization_options(
+        self,
+    ) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+        """The draft-only quantization flags, their values, and the target
+        architectures whose MTP drafts take each."""
         return (
             (
                 "--speculative-draft-lm-head-quantization",
                 self.speculative_draft_lm_head_quantization,
+                DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES,
             ),
             (
                 "--speculative-draft-moe-quantization",
                 self.speculative_draft_moe_quantization,
+                DRAFT_MOE_QUANTIZATION_ARCHITECTURES,
             ),
         )
 
@@ -3696,7 +3719,7 @@ class ServerArgs:
             raise ValueError(
                 "--model-update-draft-weights must be 'retain' or 'refresh'"
             )
-        for flag, value in self._draft_quantization_options():
+        for flag, value, _ in self._draft_quantization_options():
             if value != "none":
                 # The draft's quantized copies are made once at startup from
                 # the target's head and the checkpoint's BF16 experts; no
@@ -5584,9 +5607,10 @@ class ServerArgs:
             action=argparse.BooleanOptionalAction,
             default=ServerArgs.moe_cutlass_fused_finalize,
             help="Enable GEMM2 atomic expert combine for unquantized FP16/BF16 "
-            "MoE on flashinfer_cutlass and NVFP4 SiTU MoE on flashinfer_cutedsl, "
-            "for target and draft models. On by default; the fused reduction is "
-            "not run-to-run reproducible. Forced off by --numerics rl-bitwise.",
+            "MoE on flashinfer_cutlass, and NVFP4 SiTU and MXFP4 ClampedRelu2 MoE "
+            "on flashinfer_cutedsl, for target and draft models. On by default; "
+            "the fused reduction is not run-to-run reproducible. Forced off by "
+            "--numerics rl-bitwise.",
         )
         parser.add_argument(
             "--moe-mxfp4-fp8-activation",
@@ -6144,8 +6168,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.speculative_draft_lm_head_quantization,
             choices=["none", "fp8_weight_only"],
-            help="Qwen3.8 and Qwen4 MoE MTP: the draft steps project through a "
-            "copy of the target's LM head with E4M3 rows and one FP32 scale per "
+            help="Qwen3.8, Qwen4 MoE and GLM-5.3-Flash MTP: the draft steps "
+            "project through a copy of the target's LM head with E4M3 rows and one FP32 scale per "
             "vocabulary row (fp8_weight_only), made at startup; the target's "
             "verify keeps its BF16 head. A draft numerics change. none shares "
             "the target's head.",
