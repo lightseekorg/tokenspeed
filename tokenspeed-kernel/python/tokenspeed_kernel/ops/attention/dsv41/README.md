@@ -309,6 +309,8 @@ For 4-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
 `_gather_swa_u32_kernel`) into contiguous BF16 outputs with exact bitwise E2M1
 decoding, falling back to the general byte-strided `_gather_kernel` for FP32,
 V4, unpack (`slots=None`), or unaligned views.
+On Blackwell, the global KV path handles four rows per CTA and converts
+E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
 
 ### Sixteen-head Blackwell decode
 

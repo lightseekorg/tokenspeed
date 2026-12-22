@@ -407,6 +407,7 @@ def _gather_fp4_u32_kernel(
     scale_words: tl.constexpr,
     words_per_group: tl.constexpr,
     is_global: tl.constexpr,
+    native_global: tl.constexpr,
     row_tile: tl.constexpr,
 ):
     # Vectorized 2D gather for 4-byte-aligned page-planar FP4 caches ("global"
@@ -434,6 +435,27 @@ def _gather_fp4_u32_kernel(
         other=0,
     )
     s_byte = ((sw_word >> ((grp & 3) * 8)) & 0xFF).to(tl.uint8)
+    if native_global:
+        # Each low byte holds two E2M1 values. Keep the four bytes in word order.
+        codes = tl.join(tl.join(word, word >> 16), tl.join(word >> 8, word >> 24))
+        pairs = tl.inline_asm_elementwise(
+            "{ .reg .b8 b; cvt.u8.u32 b, $1; cvt.rn.f16x2.e2m1x2 $0, b; }",
+            constraints="=r,r",
+            args=[codes],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        # Finite E2M1 × E4M3 products are exactly representable in FP16.
+        scale = s_byte.to(tl.float8e4nv, bitcast=True).to(tl.float16)[:, :, None, None]
+        lo = pairs.to(tl.uint16).to(tl.float16, bitcast=True)
+        hi = (pairs >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        lo = (lo * scale).to(tl.bfloat16).to(tl.uint16, bitcast=True)
+        hi = (hi * scale).to(tl.bfloat16).to(tl.uint16, bitcast=True)
+        packed = lo.to(tl.uint32) | (hi.to(tl.uint32) << 16)
+        dst = o_u32 + rows[:, None] * (words * 4) + tl.arange(0, words * 4)[None, :]
+        tl.store(dst, packed.reshape(row_tile, words * 4), mask=rmask[:, None])
+        return
     if is_global:
         scale = s_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     else:
@@ -674,7 +696,8 @@ def _gather(cache, slots, cache_format, out):
     if rows:
         capacity = cache.shape[0] * cache.shape[1]
         if _can_use_vectorized_gather(cache, slots, cache_format, out):
-            row_tile = 8
+            native_global = cache_format == "global" and current_platform().is_blackwell
+            row_tile = 4 if native_global else 8
             grid = (triton.cdiv(rows, row_tile),)
             cp_u32 = cache.stride(0) // 4
             if cache_format == "swa":
@@ -703,6 +726,7 @@ def _gather(cache, slots, cache_format, out):
                     scale_words=scale_words,
                     words_per_group=words_per_group,
                     is_global=is_global,
+                    native_global=native_global,
                     row_tile=row_tile,
                     num_warps=2,
                 )
