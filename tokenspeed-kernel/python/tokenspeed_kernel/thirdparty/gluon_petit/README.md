@@ -49,17 +49,22 @@ or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 
 ## Stage 1 dispatch progress
 
-CTA 0 publishes the dispatch plan and opens the local epoch gate. Before
-opening the gate it resets both sets of work heads in the rank's private
-area. The first set schedules compute tiles. The first counter of the second
-set assigns payload copies to resident CTAs, including CTA 0. Each producer
-slot serves one destination. A CTA can process several slots before it starts
-compute, so a tile waiting on a payload no longer depends on a specific
-producer CTA getting scheduled.
+The first CTA to arrive on each rank builds the dispatch plan. An aligned
+64-bit counter in the existing control area holds the 32-bit arrival count
+and the previous 32-bit epoch. The last CTA to enter resets the count and
+advances the epoch for the next launch. The grid can change size between
+ordered calls.
 
-The planner and peer ranks still need to make progress. Keep launches that
-share a workspace ordered. Combine still requires its grid to be resident
-for synchronization.
+Before opening the local epoch gate, the planner resets both sets of work
+heads in the rank's private area. The first set schedules compute tiles.
+The first counter of the second set assigns payload copies to resident CTAs,
+including the planner. Each producer slot serves one destination. A CTA can
+process several slots before it starts compute, so progress does not depend
+on a particular CTA getting scheduled.
+
+Peer ranks still need to make progress. Keep launches that share a workspace
+ordered. Independent concurrent launches need separate workspaces. Combine
+still requires its grid to be resident for synchronization.
 
 ## Workspace addressing
 
