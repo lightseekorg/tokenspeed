@@ -419,17 +419,15 @@ def _full_attention_layers(config) -> int:
 
 
 def measured_verify_rows(
-    args, batch_size: int, verifies, *, full_window: bool
+    batch_size: int, verifies, window: int, *, full_window: bool
 ) -> dict[int, list[int]]:
     """The rows per request each verify width forwards (the narrowest verify
-    graph holding it) -> those widths; the full window for every width when
-    the engine verified the batch so (``full_window``, its record: chains
-    and rounds chained on the device)."""
+    graph of the ``window`` holding it) -> those widths; the window for every
+    width when the engine verified the batch so (``full_window``, its record:
+    chains and rounds chained on the device)."""
     verify_rows: dict[int, list[int]] = {}
     for w in verifies:
-        rows = verify_graph_width(
-            batch_size, w, args.num_draft_tokens, full_only=full_window
-        )
+        rows = verify_graph_width(batch_size, w, window, full_only=full_window)
         verify_rows.setdefault(rows, []).append(w)
     return verify_rows
 
@@ -469,7 +467,7 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     # Kept with the cost: offline_w costs the batch's verifies the same way.
     full_window = keep_full_window(test, cost)
     verify_rows = measured_verify_rows(
-        args, batch_size, verifies, full_window=full_window
+        batch_size, verifies, args.num_draft_tokens, full_window=full_window
     )
     timings = [
         ("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)

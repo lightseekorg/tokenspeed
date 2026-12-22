@@ -414,14 +414,13 @@ def test_root_decode_samples_cover_the_context_grid(kv_cache_dtype) -> None:
 def test_a_full_window_batch_measures_full_window_verifies() -> None:
     from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
 
-    args = SimpleNamespace(num_draft_tokens=32)
     widths = [1, 4, 8, 16, 32]
     graphed = {4: [1, 4], 8: [8], 16: [16], 32: [32]}
-    rows = measure_run.measured_verify_rows(args, 16, widths, full_window=False)
+    rows = measure_run.measured_verify_rows(16, widths, 32, full_window=False)
     assert rows == graphed
     # The engine verified the batch at the full window (e.g. under
     # --enforce-eager): so does every width's timing.
-    rows = measure_run.measured_verify_rows(args, 16, widths, full_window=True)
+    rows = measure_run.measured_verify_rows(16, widths, 32, full_window=True)
     assert rows == {32: widths}
 
 
