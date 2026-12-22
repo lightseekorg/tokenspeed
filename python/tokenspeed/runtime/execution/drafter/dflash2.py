@@ -36,7 +36,11 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.gemm import mv_fp8_weight
+from tokenspeed_kernel.ops.gemm import (
+    MV_FP8_WEIGHT_MAX_M,
+    mv_fp8_weight,
+    mv_fp8_weight_supported,
+)
 from tokenspeed_kernel.ops.sampling import (
     vocab_shard_topk,
     vocab_shard_topk_supports,
@@ -65,10 +69,13 @@ from tokenspeed.runtime.layers.vocab_parallel_topk import (
 from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import takes_head
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
+from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+
+logger = get_colorful_logger(__name__)
 
 
 class _Fp8ShardHeadMethod:
@@ -148,6 +155,9 @@ class DFlash2(DFlash):
         self.candidate_logits_processor: LogitsProcessor | None = None
         self.candidate_topk: VocabParallelTopK | None = None
         self._use_dp_shared_topk = False
+        # Whether the candidates the vocabulary-parallel top-k does not score
+        # project through the draft's FP8 head copy; set by wire_target.
+        self.candidates_use_fp8_head = False
 
         self._walk_pools: SpeculativeSamplingPools | None = None
         self._walk_positions: torch.Tensor | None = None
@@ -338,6 +348,35 @@ class DFlash2(DFlash):
             fp8_weight=self.model.fp8_head,
         )
         self._use_dp_shared_topk = self._plan_dp_shared_topk()
+        # The FP8 copy holds the target head shard's real rows. It stands in
+        # for that head only: a whole-vocabulary head replicated under
+        # attention DP or a head with added-token rows keeps the 16-bit
+        # projection, as the vocabulary-parallel top-k does. The head identity
+        # tells the replicated head: _replicate_head_over_attention_dp, inside
+        # super().wire_target(), swaps it in together with a processor whose
+        # dp_lm_head_tp is False, so that flag does not. A head shared across
+        # attention DP scores in _dp_shared_candidates instead.
+        self.candidates_use_fp8_head = (
+            self.model.fp8_head is not None
+            and not self._shares_dp_head
+            and self.lm_head is target_model.lm_head
+            and int(self.lm_head.num_embeddings) == int(self.lm_head.org_vocab_size)
+        )
+        if self.candidates_use_fp8_head and not self.candidate_topk.enabled:
+            weight = self.model.fp8_head[0]
+            row = weight.new_empty(
+                (1, weight.shape[1]), dtype=self.lm_head.weight.dtype
+            )
+            if mv_fp8_weight_supported(row, weight):
+                logger.info(
+                    f"DFlash2 scores up to {MV_FP8_WEIGHT_MAX_M} draft rows "
+                    "through the FP8 head copy; more rows keep the 16-bit head"
+                )
+            else:
+                logger.info(
+                    "DFlash2 keeps the 16-bit head for its candidates: no "
+                    "dedicated FP8 GEMV serves the head's shape here"
+                )
         monokernels = self.model.monokernel_state
         if monokernels is not None:
             # --decode-monokernel: the top 16 and the selector of the blocks
@@ -571,10 +610,22 @@ class DFlash2(DFlash):
             raise RuntimeError("DFlash2 must be wired to the target before drafting.")
         if self.candidate_topk.enabled:
             return self.candidate_topk(hidden_states)
+        head = self.lm_head
+        if self.candidates_use_fp8_head and mv_fp8_weight_supported(
+            hidden_states, self.model.fp8_head[0]
+        ):
+            # --speculative-draft-model-quantization fp8_weight_only: project
+            # through the draft's FP8 copy of the head rows, as the
+            # vocabulary-parallel top-k does when it applies. Rows no dedicated
+            # FP8 GEMV serves in one launch keep the 16-bit head: past one
+            # launch the FP8 projection re-reads the weight per chunk and
+            # measured slower. A captured graph has fixed rows, so it records
+            # one of the two.
+            head = _Fp8ShardHeadView(head, self.model.fp8_head)
         # Replicated draft rows: no query shard.
         metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
         logits = self.candidate_logits_processor._get_logits(
-            hidden_states, self.lm_head, metadata, require_full_vocab=False
+            hidden_states, head, metadata, require_full_vocab=False
         )
         unary_logits, candidate_ids = torch.topk(
             logits, self.selector_top_k, dim=-1, sorted=False
