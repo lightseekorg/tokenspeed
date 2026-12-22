@@ -46,9 +46,9 @@ bool WellFormed(const cache::PeerLookup& lookup, std::int32_t prefix_granularity
 }  // namespace
 
 void PeerConfig::Validate() const {
-    if (name.empty() || max_leases <= 0 || soft_pin_us <= 0 || hard_pin_us <= 0 || lookup_timeout_us <= 0 ||
-        min_fetch_tokens <= 0) {
-        throw std::invalid_argument("peer sharing needs a name, and positive lease limits, lifetimes and minimum");
+    if (name.empty() || max_leases <= 0 || lookup_timeout_us <= 0 || min_fetch_tokens <= 0) {
+        throw std::invalid_argument(
+            "peer sharing needs a name and positive max_leases, lookup_timeout_us and min_fetch_tokens");
     }
     const bool host = landing_tier == PeerLandingTier::kHost;
     if (host != (max_host_landing_bytes > 0) || host != (host_ready_timeout_us > 0) || max_host_landing_bytes < 0 ||

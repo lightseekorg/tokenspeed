@@ -79,8 +79,6 @@ SchedulerConfig PeerConfigFor(const std::string& name, bool hybrid = false) {
     cfg.peer_config = PeerConfig{.name = name,
                                  .incarnation = 7,
                                  .max_leases = 8,
-                                 .soft_pin_us = 1000,
-                                 .hard_pin_us = 1000,
                                  .lookup_timeout_us = kLookupTimeoutUs,
                                  .min_fetch_tokens = kP,
                                  .landing_tier = PeerLandingTier::kHost,

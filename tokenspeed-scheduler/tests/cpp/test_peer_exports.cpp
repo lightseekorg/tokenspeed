@@ -45,8 +45,6 @@ PeerConfig Config() {
     return PeerConfig{.name = "holder",
                       .incarnation = 1,
                       .max_leases = 2,
-                      .soft_pin_us = 100,
-                      .hard_pin_us = 1000,
                       .lookup_timeout_us = 100,
                       .min_fetch_tokens = kP,
                       .landing_tier = PeerLandingTier::kDevice,
@@ -249,9 +247,12 @@ TEST(PeerConfigTest, EveryLimitMustBePositiveAndTheNameSet) {
     PeerConfig no_leases = Config();
     no_leases.max_leases = 0;
     EXPECT_THROW(no_leases.Validate(), std::invalid_argument);
-    PeerConfig no_pin = Config();
-    no_pin.hard_pin_us = 0;
-    EXPECT_THROW(no_pin.Validate(), std::invalid_argument);
+    PeerConfig no_timeout = Config();
+    no_timeout.lookup_timeout_us = 0;
+    EXPECT_THROW(no_timeout.Validate(), std::invalid_argument);
+    PeerConfig no_minimum = Config();
+    no_minimum.min_fetch_tokens = 0;
+    EXPECT_THROW(no_minimum.Validate(), std::invalid_argument);
 }
 
 TEST(PeerConfigTest, TheIncarnationIsANonzero32BitValue) {

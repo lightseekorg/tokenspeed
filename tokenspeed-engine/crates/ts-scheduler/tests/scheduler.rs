@@ -842,7 +842,7 @@ fn advance_peer_rejects_a_holder_lookup_without_applying_the_round() {
     let code = HOLDING_SCHEDULER.replace(
         "result = ts.Scheduler(cfg)",
         r#"cfg.peer_config = ts.PeerConfig(
-    name="reader", incarnation=1, max_leases=8, soft_pin_us=1000, hard_pin_us=1000,
+    name="reader", incarnation=1, max_leases=8,
     lookup_timeout_us=100, min_fetch_tokens=16, landing_tier=ts.PeerLandingTier.Host,
     max_host_landing_bytes=64, host_ready_timeout_us=1000, versioned_shards=True,
     host_block_bytes=[1], host_rank_count=1)

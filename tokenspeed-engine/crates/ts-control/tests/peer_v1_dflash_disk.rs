@@ -342,8 +342,6 @@ cfg.peer_config = ts.PeerConfig(
     name="{name}",
     incarnation={incarnation},
     max_leases=16,
-    soft_pin_us=2_000_000,
-    hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000,
     min_fetch_tokens={PAGE},
     landing_tier=ts.PeerLandingTier.Host,
@@ -1393,7 +1391,6 @@ cfg.cache_groups = [
 ]
 cfg.peer_config = ts.PeerConfig(
     name="reader-host-landing", incarnation=500, max_leases=16,
-    soft_pin_us=2_000_000, hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000, min_fetch_tokens={PAGE},
     landing_tier=ts.PeerLandingTier.Host,
     max_host_landing_bytes=32 * {BLOCK_BYTES}, host_block_bytes=[{BLOCK_BYTES}] * 3, host_rank_count=1, host_ready_timeout_us=2_000_000,

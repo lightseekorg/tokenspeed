@@ -70,9 +70,7 @@ inline std::string_view CanonicalPeerEndpoint(std::string_view endpoint) {
 // may select kDevice to serve its resident history.
 enum class PeerLandingTier { kDevice, kHost };
 
-// Explicit at the runtime/scheduler boundary; required limits, lifetimes,
-// timeouts, and incarnation are zero-initialized and rejected by Validate()
-// when left at zero.
+// Validate() rejects zero for required limits, timeouts and incarnation.
 struct PeerConfig {
     // The name other replicas address this one by, as the router's holder
     // hint carries it. A lease names its reader by it.
@@ -84,9 +82,6 @@ struct PeerConfig {
     std::uint64_t incarnation{0};
     // Maximum number of simultaneously pinned offers on this member.
     std::int32_t max_leases{0};
-    // Retained for configuration compatibility. Rust owns offer deadlines.
-    std::int64_t soft_pin_us{0};
-    std::int64_t hard_pin_us{0};
     // Reader: how long a request waits for a lookup's answer.
     std::int64_t lookup_timeout_us{0};
     // Reader: the smallest extension of the local hit worth a fetch.
