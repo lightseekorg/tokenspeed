@@ -28,6 +28,9 @@ losslessness with a chi-squared test over many seeds.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from test.utils import assert_no_triton_compile
+
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -49,6 +52,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     verify_rows_top_k_top_p_from_pools,
 )
 from tokenspeed_kernel.ops.sampling.triton.rejection import COIN_OFFSET_SALT
+from tokenspeed_kernel.ops.sampling.triton.spec_path import _dflash2_sample_path_kernel
 
 _TOP_K_BLOCK = 1024
 _TOP_K_PAD = 128
@@ -262,7 +266,7 @@ class _WalkPools:
 _WALK_VOCAB = 1000
 
 
-def _walk(candidate_ids, scores, anchors, pools: _WalkPools):
+def _walk(candidate_ids, scores, anchors, pools: _WalkPools, *, incremental=False):
     """Run the walk; returns ``(tokens, q, lanes [bs, L], has_proposal [bs])``
     after checking its chain tables against the draft-q layout."""
     bs, steps, top_k = candidate_ids.shape
@@ -273,9 +277,7 @@ def _walk(candidate_ids, scores, anchors, pools: _WalkPools):
     q_ids = torch.full((rows, steps, top_k), -5, dtype=torch.int32, device=device)
     pos = torch.full((rows, steps + 1), -5, dtype=torch.int32, device=device)
     slot = torch.full((rows, steps + 1), -5, dtype=torch.int32, device=device)
-    dflash2_sample_path(
-        candidate_ids,
-        scores,
+    args = (
         anchors,
         pools.req_pool_indices,
         pools.temperature,
@@ -292,6 +294,23 @@ def _walk(candidate_ids, scores, anchors, pools: _WalkPools):
         pos,
         slot,
     )
+    if incremental:
+        batch = torch.arange(bs, device=device)
+        previous = torch.zeros(bs, dtype=torch.long, device=device)
+        for step in range(steps):
+            row = scores[batch, step, previous]
+            check = (
+                assert_no_triton_compile(_dflash2_sample_path_kernel)
+                if step
+                else nullcontext()
+            )
+            with check:
+                dflash2_sample_path(candidate_ids, row, *args, step=step)
+            previous = pos[pools.table_rows, step + 1].long()
+            assert (tokens[:, step + 2 :] == -5).all()
+            assert (q[:, step + 1 :] == -1).all()
+    else:
+        dflash2_sample_path(candidate_ids, scores, *args)
     # Rows no request writes keep their contents.
     untouched = torch.ones(rows, dtype=torch.bool, device=device)
     untouched[pools.table_rows] = False
@@ -368,6 +387,51 @@ def test_dflash2_sample_path_matches_the_reference(
     assert has_proposal.tolist() == [0, 1, 1, 0, 1, 0]
     assert has_proposal.tolist() == ref_has.tolist()
     torch.testing.assert_close(q, ref_q, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize(("steps", "width"), [(1, 3), (5, 6), (7, 16)])
+def test_dflash2_incremental_walk_matches_full_path(steps, width, device):
+    ids, scores, anchors = _lattice(6, steps, width, device, seed=17)
+    pools = _WalkPools(**_MIXED_WALK, device=device)
+    # Include a mid-chain NaN, a final-step NaN (must clear earlier slots), and a greedy tie.
+    scores[1, steps // 2, :, 0] = float("nan")
+    scores[2, steps - 1, :, -1] = float("nan")
+    scores[0].zero_()
+    expected = _walk(ids, scores, anchors, pools)
+    actual = _walk(ids, scores, anchors, pools, incremental=True)
+    for result, reference in zip(actual, expected, strict=True):
+        assert torch.equal(result, reference)
+
+
+def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None:
+    ids, scores, anchors = _lattice(2, 4, 5, device, seed=19)
+    pools = _WalkPools([1.0, 0.8], [1, TOP_K_DISABLED], [1.0, 1.0], device=device)
+    rows = pools.table_size
+    args = (
+        anchors,
+        pools.req_pool_indices,
+        pools.temperature,
+        pools.top_k,
+        pools.top_p,
+        pools.seed,
+        pools.valid_cache_lengths,
+        pools.offset_scale,
+        _WALK_VOCAB,
+        torch.empty((2, 5), dtype=torch.int32, device=device),
+        pools.table_rows,
+        torch.empty((rows, 4, 5), device=device),
+        torch.empty((rows, 4, 5), dtype=torch.int32, device=device),
+        torch.empty((rows, 5), dtype=torch.int32, device=device),
+        torch.empty((rows, 5), dtype=torch.int32, device=device),
+    )
+    row = scores[:, 0, 0].contiguous()
+    for bad_step in (-1, 4, True, 0.0):
+        with pytest.raises(ValueError, match="step must be"):
+            dflash2_sample_path(ids, row, *args, step=bad_step)
+    with pytest.raises(ValueError, match="scores shape"):
+        dflash2_sample_path(ids, scores, *args, step=0)
+    with pytest.raises(ValueError, match="scores shape"):
+        dflash2_sample_path(ids, row, *args)
 
 
 def test_dflash2_sample_path_greedy_rows_match_the_old_walk(device: str) -> None:

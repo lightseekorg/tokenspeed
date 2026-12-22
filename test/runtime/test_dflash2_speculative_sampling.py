@@ -239,7 +239,8 @@ def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("filters", ["top_p", "mixed", "none", "top_k"])
-def test_sparse_pd_round_trip_preserves_verify(filters):
+@pytest.mark.parametrize("incremental", [False, True])
+def test_sparse_pd_round_trip_preserves_verify(filters, incremental):
     states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cuda")
     drafter = _dflash2(states)
     drafter.draft_vocab_size = VOCAB
@@ -266,7 +267,17 @@ def test_sparse_pd_round_trip_preserves_verify(filters):
     drafter.input_buffers.state_write_req_pool_indices_buf[:2].copy_(slots)
     out = torch.empty(2, N, device="cuda", dtype=torch.int32)
     ids, scores, anchors = _lattice()
-    drafter._walk(ids, scores, anchors, out)
+    if incremental:
+        batch = torch.arange(2, device="cuda")
+        lane = torch.zeros_like(batch)
+        for step in range(STEPS):
+            token = drafter._sample_candidate_step(
+                ids, scores[batch, step, lane], anchors, out, step=step
+            )
+            lane = (ids[:, step] == token[:, None]).int().argmax(dim=1)
+    else:
+        drafter._walk(ids, scores, anchors, out)
+    assert torch.equal(states.draft_sample_ids[slots], out[:, 1:])
     states.future_input_map[slots] = out
     states.mark_spec_candidates_drafted(slots)
     rows = states.bootstrap_draft_probs(slots)
@@ -701,6 +712,7 @@ def _dflash2(states: RuntimeStates) -> DFlash2:
     drafter = DFlash2.__new__(DFlash2)
     drafter._adaptive_enabled = False
     drafter.runtime_states = states
+    drafter.draft_sampler = None
     drafter.spec_num_tokens = N
     drafter.selector_top_k = K
     drafter._walk_pools = SpeculativeSamplingPools(
