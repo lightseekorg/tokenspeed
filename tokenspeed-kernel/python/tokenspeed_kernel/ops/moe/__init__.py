@@ -2263,7 +2263,7 @@ def relu2_moe_routes(
         "relu2_routes",
         dense_format_signature(("x",), (x.dtype,)),
         traits={
-            "weight_dtype": "bf16" if up_scale is None else "mxfp4",
+            "weight_dtype": "unquant" if up_scale is None else "mxfp4",
             "hidden": hidden,
             "ispp": intermediate,
             # Whether every row of x is reachable with 32-bit buffer offsets.

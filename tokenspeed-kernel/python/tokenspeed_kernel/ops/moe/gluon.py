@@ -4380,7 +4380,7 @@ if platform.is_amd:
 
 
 if platform.is_amd:
-    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.relu2_routes import (
         launch_gluon_relu2_moe_routes_gfx950,
     )
 

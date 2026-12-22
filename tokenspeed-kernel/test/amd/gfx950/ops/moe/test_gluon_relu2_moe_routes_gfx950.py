@@ -34,11 +34,11 @@ from tokenspeed_kernel.ops.moe._triton.relu2 import (  # noqa: E402
 )
 from tokenspeed_kernel.selection import select_kernel  # noqa: E402
 from tokenspeed_kernel.signature import dense_format_signature  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.relu2_routes import (  # noqa: E402
     gluon_relu2_moe_routes_gfx950,
     launch_gluon_relu2_moe_routes_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.relu2_routes_plan import (  # noqa: E402
     gluon_relu2_moe_routes_plan_gfx950,
 )
 
@@ -109,7 +109,7 @@ def test_selects_gluon_for_aligned_mxfp4_weights():
     assert _selected("mxfp4", 640, 384, True) == "gluon_relu2_moe_routes_gfx950"
     # BF16 weights, widths whose scale rows are not 4-byte aligned, and an x
     # past the buffer loads' 2 GiB keep the Triton kernel.
-    assert _selected("bf16", HIDDEN, INTER, True) == "triton_relu2_moe_routes"
+    assert _selected("unquant", HIDDEN, INTER, True) == "triton_relu2_moe_routes"
     assert _selected("mxfp4", 96, 64, True) == "triton_relu2_moe_routes"
     assert _selected("mxfp4", HIDDEN, INTER, False) == "triton_relu2_moe_routes"
 

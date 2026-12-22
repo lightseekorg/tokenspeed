@@ -27,7 +27,7 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.relu2_routes_plan import (  # noqa: E402
     gluon_relu2_moe_routes_plan_gfx950,
     launch_gluon_relu2_moe_routes_plan_gfx950,
 )

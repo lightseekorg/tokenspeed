@@ -22,8 +22,6 @@
 
 from __future__ import annotations
 
-import math
-
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wave_uniform_i32
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
@@ -150,10 +148,10 @@ def launch_gluon_expert_norm_combine_gfx950(
         return outputs
     block = triton.next_power_of_2(hidden)
     num_warps = 4
-    # A lane reads VEC consecutive columns of a row: at most 16 bytes, a divisor
-    # of the row width (so row starts stay aligned) and no more than it holds.
+    # A lane's vector: 16 bytes at most, no more than its columns, and at most
+    # hidden & -hidden (largest power of 2 dividing hidden), so row starts align.
     lane_columns = max(1, block // (64 * num_warps))
-    vec = min(math.gcd(16 // routes.element_size(), hidden), lane_columns)
+    vec = min(16 // routes.element_size(), hidden & -hidden, lane_columns)
     gluon_expert_norm_combine_gfx950[(tokens,)](
         routes,
         ids,

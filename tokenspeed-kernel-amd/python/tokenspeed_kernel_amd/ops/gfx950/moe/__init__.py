@@ -26,9 +26,6 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.expert_norm_combine import (
 from tokenspeed_kernel_amd.ops.gfx950.moe.finalize import (
     launch_gluon_moe_finalize_add_shared_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (
-    launch_gluon_relu2_moe_routes_gfx950,
-)
 from tokenspeed_kernel_amd.ops.gfx950.moe.router_gemv import (
     launch_gluon_router_sqrt_softplus_topk_gemv_gfx950,
 )
@@ -42,7 +39,6 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.sqrt_softplus_topk import (
 __all__ = [
     "launch_gluon_expert_norm_combine_gfx950",
     "launch_gluon_moe_finalize_add_shared_gfx950",
-    "launch_gluon_relu2_moe_routes_gfx950",
     "launch_gluon_router_sqrt_softplus_topk_gemv_gfx950",
     "launch_gluon_softmax_topk_gfx950",
     "launch_gluon_sqrt_softplus_topk_gfx950",

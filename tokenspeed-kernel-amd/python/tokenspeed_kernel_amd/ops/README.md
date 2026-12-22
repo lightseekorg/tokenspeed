@@ -4083,7 +4083,7 @@ store each.
 
 ### gfx950 squared-ReLU expert routes and per-expert norm
 
-`gluon_relu2_moe_routes_gfx950` (`moe/relu2_routes.py`) serves
+`gluon_relu2_moe_routes_gfx950` (`moe/mxfp4/relu2_routes.py`) serves
 `relu2_moe_routes` for MXFP4 expert weights whose hidden and intermediate widths
 are multiples of 128 (BF16 weights keep the Triton kernel), and
 `gluon_expert_norm_combine_gfx950` (`moe/expert_norm_combine.py`) serves
@@ -4112,7 +4112,7 @@ are multiples of 128 (BF16 weights keep the Triton kernel), and
 #### Algorithm
 
 Three launches. The plan (`gluon_relu2_moe_routes_plan_gfx950`,
-`moe/relu2_routes_plan.py`) zeroes the output rows of nonlocal routes and
+`moe/mxfp4/relu2_routes_plan.py`) zeroes the output rows of nonlocal routes and
 places the local routes, sorted by expert and then by route, with each
 expert's start and its exclusive end in the grid of row tiles; every placing
 program histograms all route ids, so programs need no communication.

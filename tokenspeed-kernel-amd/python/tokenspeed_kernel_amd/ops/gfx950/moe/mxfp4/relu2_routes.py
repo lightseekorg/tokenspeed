@@ -27,7 +27,7 @@ import math
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wave_uniform_i32
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.relu2_routes_plan import (
     launch_gluon_relu2_moe_routes_plan_gfx950,
 )
 
