@@ -297,7 +297,7 @@ def _min_over_ranks(value: int, cpu_group) -> int:
 
 
 def _ranks_on_numa_node(numa_node: int | None, nprocs_per_node: int, cpu_group) -> int:
-    """Count ranks bound to this NUMA node on this host only."""
+    """Count local ranks sharing this node or the unbound process-policy pool."""
     if cpu_group is None or nprocs_per_node == 1:
         return nprocs_per_node
     # Even ranks without a NUMA binding must join the collective. World

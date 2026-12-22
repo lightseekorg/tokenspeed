@@ -283,8 +283,9 @@ def validate_host_group_packing(packing: tuple[int, ...], *, cpu_group) -> None:
 
 
 class HostL2Allocator(Protocol):
-    """A separate Host L2 pool shared by local ranks on the same NUMA node."""
+    """A separate Host L2 pool shared by local ranks on the same host."""
 
+    # None lets the allocator's process memory policy choose the NUMA node.
     numa_node: int | None
 
     def available_bytes(self, ranks: int) -> int:
@@ -334,8 +335,8 @@ class HostCacheStorage:
                 block_alignment must divide that alignment.
             register_chunk_bytes: Maximum CUDA registration size; zero uses PyTorch.
             register_serialize: Whether to serialize registration across workers.
-            numa_node: Host NUMA node the buffer's pages are bound to, the one
-                of the GPU that copies it; None keeps the thread's policy.
+            numa_node: NUMA node for the built-in Host allocator. None keeps
+                the thread's policy. An external allocator controls placement.
             sleep_buffers: Owner of this mapping across weight sleep, when enabled.
             host_l2_allocator: External local L2 pool, or None for built-in allocation.
             plan: Reuse geometry resolved for this layout at startup.
