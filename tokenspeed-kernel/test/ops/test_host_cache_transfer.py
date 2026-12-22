@@ -2088,6 +2088,61 @@ def test_non_npu_dma_keeps_per_field_ranges_uncoalesced_for_chunked_registration
     assert torch.equal(host_buf, device_buf)
 
 
+def test_dma_batch_cache_works_under_inference_mode_and_invalidates_across_reloads():
+    """Workspace allocation/growth in torch.inference_mode() must stay safe and
+    invalidate cached per-batch group offsets on subsequent reloads."""
+    module = _load_host_transfer_contract_module()
+    geometry = module.build_host_transfer_geometry(
+        rows=(
+            (0, 0, 0, 64, 64, 0, 1, 32),
+            (0, 0, 32, 64, 64, 32, 1, 32),
+        ),
+        layer_slices=((0, 1), (1, 1)),
+        group_packing=(1,),
+        host_group_packing=(1,),
+        host_lcm_block_bytes=64,
+        num_host_lcm_blocks=16,
+        num_device_lcm_blocks=16,
+        num_device_buffers=1,
+    )
+    ws = module.HostTransferWorkspace()
+
+    # 1. First allocation and subsequent table growth inside torch.inference_mode().
+    with torch.inference_mode():
+        nb1, _ = ws.load_block_transfers(((0, 1, 1),), geometry=geometry)
+        assert list(
+            module._make_block_ranges(
+                geometry, ws, num_blocks=nb1, geometry_offset=0, num_geometry_rows=1
+            )
+        ) == [(0, 64, 0, 32)]
+
+        # Grow table from 1 -> 4 blocks inside inference_mode; layer 0 populates
+        # _dma_batch_cache and layer 1 reuses the cached group offsets.
+        batch_a = ((0, 1, 1), (0, 2, 2), (0, 3, 3), (0, 4, 4))
+        nb_a, _ = ws.load_block_transfers(batch_a, geometry=geometry)
+        layer0_a = module._make_block_ranges(
+            geometry, ws, num_blocks=nb_a, geometry_offset=0, num_geometry_rows=1
+        )
+        cached_entry = ws._dma_batch_cache[(0, 1, 64, 64)]
+        layer1_a = module._make_block_ranges(
+            geometry, ws, num_blocks=nb_a, geometry_offset=1, num_geometry_rows=1
+        )
+        assert ws._dma_batch_cache[(0, 1, 64, 64)] is cached_entry
+        assert list(layer0_a) == [(0, 64 * i, 64 * (i - 1), 32) for i in range(1, 5)]
+        assert list(layer1_a) == [
+            (0, 32 + 64 * i, 32 + 64 * (i - 1), 32) for i in range(1, 5)
+        ]
+
+    # 2. Outside inference_mode, reload same block count with different block IDs:
+    # must neither fail on inference-tensor .copy_() nor return stale batch A offsets.
+    batch_b = ((0, 5, 8), (0, 6, 7), (0, 7, 6), (0, 8, 5))
+    nb_b, _ = ws.load_block_transfers(batch_b, geometry=geometry)
+    layer0_b = module._make_block_ranges(
+        geometry, ws, num_blocks=nb_b, geometry_offset=0, num_geometry_rows=1
+    )
+    assert list(layer0_b) == [(0, 64 * d, 64 * (h - 1), 32) for _g, d, h in batch_b]
+
+
 def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch):
     from contextlib import nullcontext
 

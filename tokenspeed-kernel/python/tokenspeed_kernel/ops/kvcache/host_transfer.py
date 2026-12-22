@@ -266,9 +266,10 @@ def _has_pinned_host_allocator() -> bool:
 
 
 def _pinned_host_int64(shape: tuple[int, ...]) -> torch.Tensor:
-    if _has_pinned_host_allocator():
-        return torch.empty(shape, dtype=torch.int64, pin_memory=True)
-    return torch.empty(shape, dtype=torch.int64, device="cpu")
+    with torch.inference_mode(False):
+        if _has_pinned_host_allocator():
+            return torch.empty(shape, dtype=torch.int64, pin_memory=True)
+        return torch.empty(shape, dtype=torch.int64, device="cpu")
 
 
 @dataclass(frozen=True, slots=True)
@@ -686,7 +687,7 @@ class HostTransferWorkspace:
             tuple[int, int, int, int],
             tuple[int, int, int, np.ndarray, np.ndarray],
         ] = {}
-        self._dma_batch_cache_stamp: tuple[int, int, int] | None = None
+        self._dma_batch_cache_stamp: int | None = None
 
     def bind_staging_buffer(self, staging_buffer: StagingBuffer) -> None:
         """Attach a shared stream-scoped staging buffer to this workspace."""
@@ -1437,11 +1438,7 @@ def _make_block_ranges(
     group_offsets = workspace.block_group_offsets_host()
     batch_cache = None
     if isinstance(block_rows, torch.Tensor) and isinstance(group_offsets, torch.Tensor):
-        stamp = (
-            workspace._block_load_generation,
-            block_rows._version,
-            group_offsets._version,
-        )
+        stamp = workspace._block_load_generation
         if workspace._dma_batch_cache_stamp != stamp:
             workspace._dma_batch_cache.clear()
             workspace._dma_batch_cache_stamp = stamp
