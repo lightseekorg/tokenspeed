@@ -4097,8 +4097,9 @@ are multiples of 128 (BF16 weights keep the Triton kernel), and
   `down [E, H, I / 2]` with E8M0 scales `[E, I, H / 32]`, `[E, H, I / 32]`.
   Returns `[tokens * top_k, H]` in BF16 or FP32, with zero rows for routes to
   other ranks' experts. `x` must be smaller than 2 GiB (its row copies use
-  32-bit buffer offsets from its base); the BF16 intermediate and an
-  expert-major weight bank may exceed it.
+  32-bit buffer offsets from its base; `relu2_moe_routes` passes
+  `buffer_offsets_fit_int32` and takes the Triton kernel for a larger `x`);
+  the BF16 intermediate and an expert-major weight bank may exceed it.
 - The up projection rounds to BF16 before squaring its positive part in FP32
   and rounds back to BF16 for the down projection.
 - Combine: BF16 or FP32 routes `[tokens * top_k, H]`, ids and BF16 or FP32

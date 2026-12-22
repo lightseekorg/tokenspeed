@@ -36,6 +36,7 @@ from tokenspeed_kernel.selection import select_kernel  # noqa: E402
 from tokenspeed_kernel.signature import dense_format_signature  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes import (  # noqa: E402
     gluon_relu2_moe_routes_gfx950,
+    launch_gluon_relu2_moe_routes_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (  # noqa: E402
     gluon_relu2_moe_routes_plan_gfx950,
@@ -89,22 +90,28 @@ def ergo_weights():
     return up, down, up_scale, down_scale
 
 
-def _selected(weight_dtype, hidden, intermediate):
+def _selected(weight_dtype, hidden, intermediate, offsets_fit):
     return select_kernel(
         "moe",
         "relu2_routes",
         dense_format_signature(("x",), (torch.bfloat16,)),
-        traits={"weight_dtype": weight_dtype, "hidden": hidden, "ispp": intermediate},
+        traits={
+            "weight_dtype": weight_dtype,
+            "hidden": hidden,
+            "ispp": intermediate,
+            "buffer_offsets_fit_int32": offsets_fit,
+        },
     ).name
 
 
 def test_selects_gluon_for_aligned_mxfp4_weights():
-    assert _selected("mxfp4", HIDDEN, INTER) == "gluon_relu2_moe_routes_gfx950"
-    assert _selected("mxfp4", 640, 384) == "gluon_relu2_moe_routes_gfx950"
-    # BF16 weights, and widths whose scale rows are not 4-byte aligned, keep
-    # the Triton kernel.
-    assert _selected("bf16", HIDDEN, INTER) == "triton_relu2_moe_routes"
-    assert _selected("mxfp4", 96, 64) == "triton_relu2_moe_routes"
+    assert _selected("mxfp4", HIDDEN, INTER, True) == "gluon_relu2_moe_routes_gfx950"
+    assert _selected("mxfp4", 640, 384, True) == "gluon_relu2_moe_routes_gfx950"
+    # BF16 weights, widths whose scale rows are not 4-byte aligned, and an x
+    # past the buffer loads' 2 GiB keep the Triton kernel.
+    assert _selected("bf16", HIDDEN, INTER, True) == "triton_relu2_moe_routes"
+    assert _selected("mxfp4", 96, 64, True) == "triton_relu2_moe_routes"
+    assert _selected("mxfp4", HIDDEN, INTER, False) == "triton_relu2_moe_routes"
 
 
 @pytest.mark.parametrize("routing", ["uniform", "clustered", "remote"])
@@ -262,15 +269,29 @@ def test_intermediate_past_2gib_matches_triton_bitwise():
     assert torch.equal(actual, expected)
 
 
-def test_input_of_2gib_is_rejected():
-    # The up projection gathers rows of x with 32-bit buffer offsets.
+def test_input_of_2gib_routes_through_the_op():
+    # The Gluon launcher rejects an x of 2 GiB (32-bit copy offsets), so the op
+    # takes another kernel; only the last token routes to the local expert.
+    if torch.cuda.mem_get_info()[0] < 6 << 30:
+        pytest.skip("An input of 2 GiB needs 6 GiB of free memory")
     up, up_scale = _mxfp4(1, 128, HIDDEN, 10)
     down, down_scale = _mxfp4(1, HIDDEN, 128, 11)
-    x = torch.empty((1 << 30) // HIDDEN, HIDDEN, device="cuda", dtype=torch.bfloat16)
-    ids = torch.zeros(x.size(0), 1, device="cuda", dtype=torch.int32)
+    x = torch.zeros((1 << 30) // HIDDEN, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    x[-1] = torch.randn(HIDDEN, device="cuda")
+    ids = torch.ones(x.size(0), 1, device="cuda", dtype=torch.int32)
+    ids[-1] = 0
+    actual = relu2_moe_routes(
+        x, ids, 0, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+    )
+    activated = F.linear(x[-1:], _dequantize(up[0], up_scale[0])).relu().square()
+    reference = F.linear(activated, _dequantize(down[0], down_scale[0]))
+    torch.testing.assert_close(
+        actual[-1:], reference, atol=5e-3 * reference.abs().max().item(), rtol=8e-3
+    )
+    assert not actual[:-1].any()
     with pytest.raises(ValueError, match="smaller than 2 GiB"):
-        relu2_moe_routes(
-            x, ids, 0, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+        launch_gluon_relu2_moe_routes_gfx950(
+            x, ids, 0, up, down, up_scale, down_scale, torch.bfloat16
         )
 
 

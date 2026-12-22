@@ -4397,6 +4397,8 @@ if platform.is_amd:
         signatures=format_signatures("x", "dense", {torch.bfloat16}),
         traits={
             "weight_dtype": frozenset({"mxfp4"}),
+            # The up projection gathers rows of x with 32-bit buffer offsets.
+            "buffer_offsets_fit_int32": frozenset({True}),
             # Scale rows of the direct-to-LDS copies must be 4-byte aligned.
             "hidden_alignment": frozenset({128}),
             "ispp_alignment": frozenset({128}),

@@ -2266,6 +2266,8 @@ def relu2_moe_routes(
             "weight_dtype": "bf16" if up_scale is None else "mxfp4",
             "hidden": hidden,
             "ispp": intermediate,
+            # Whether every row of x is reachable with 32-bit buffer offsets.
+            "buffer_offsets_fit_int32": x.numel() * x.element_size() < 2**31,
         },
     )
     return kernel(
