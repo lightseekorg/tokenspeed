@@ -46,6 +46,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E4
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.layer import (  # noqa: E402
     FULL_SPLITS,
     SLIDING_SPLITS,
+    attn_splits,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
@@ -142,14 +143,14 @@ def _plan(
     fixed_base: int | None = None,
 ) -> Plan:
     """The stages of ``rows`` rows (requests of ``chain`` tokens), with two
-    splits an attn task where ``paired`` (``attention.stages``). Otherwise
-    merge tasks of one q head take the zero-sentinel handoff where the
-    layer's launches do (``attention.zs_handoff``); merge tasks of two do
-    not. The regions and the fixed regions are sized for ``layout`` splits
-    (``splits`` by default), the fixed regions from ``fixed_base`` (past the
-    rows by default)."""
+    splits an attn task where ``paired`` (``attention.stages``). A sliding
+    layer's merge tasks of one q head take the zero-sentinel handoff where
+    the layer's launches do (``attention.zs_handoff``); merge tasks of two
+    and a full layer's do not. The regions and the fixed regions are sized
+    for ``layout`` splits (``splits`` by default), the fixed regions from
+    ``fixed_base`` (past the rows by default)."""
     layout = splits if layout is None else layout
-    regions = qkvg_stage.REGIONS + attention.regions(layout)
+    regions = qkvg_stage.REGIONS + attention.regions(layout, layout)
     return Plan(
         grid=256,
         stages=attention.stages(
@@ -159,7 +160,9 @@ def _plan(
             chain,
             True,
             merge_heads,
-            zs=not paired and merge_heads == 1 and attention.zs_handoff(rows, chain),
+            zs=splits == SLIDING_SPLITS
+            and merge_heads == 1
+            and attention.zs_handoff(rows, chain),
             paired=paired,
         ),
         regions=regions,
@@ -550,9 +553,9 @@ def _check_attention(
     attends them is not checked. With ``paired`` an attn task takes two splits
     (:func:`_plan`). The launch runs twice, with merge tasks of one q head
     and of two (the layer's merge past 8 rows): both publish the same z, bit
-    for bit. Without ``paired``, from chains of 3 tokens up to 8 rows the first
-    hands off through zero-sentinel words and the second through plain
-    words and flags."""
+    for bit. On a sliding layer, from chains of 3 tokens up to 8 rows, the
+    first hands off through zero-sentinel words and the second through
+    plain words and flags."""
     case = _case(length, window, rows, requests, kv_dtype, page_base, position_base)
     lengths, tables, slots = case.lengths, case.tables, case.slots
     k_cache, v_cache, qkvg, cs = case.k_cache, case.v_cache, case.qkvg, case.cs
@@ -603,45 +606,53 @@ def _check_attention(
             assert torch.equal(got_v.view(torch.uint8), v[t].view(torch.uint8))
 
 
-# Launches that share one scratch, in this order: (splits, window, rows,
-# requests). 8 rows of a sliding and a full layer hand off through
-# zero-sentinel words (a sliding layer's merge on CTAs with and without an
-# attn task, a full layer's on CTAs that all ran one); 16 rows and one row
-# do not, and must leave part_zs alone.
+# Launches that share one scratch, in this order: (full, rows, requests), as
+# the layer launches them. 8 rows of a sliding layer hand off through
+# zero-sentinel words (its merge on CTAs with and without an attn task). A
+# full layer, 16 rows and one row do not, and must leave part_zs alone.
 _SHARED = (
-    (SLIDING_SPLITS, 2048, 8, 1),
-    (FULL_SPLITS, 0, 8, 1),
-    (SLIDING_SPLITS, 2048, 8, 2),
-    (FULL_SPLITS, 0, 1, 1),
-    (FULL_SPLITS, 0, 8, 1),
-    (SLIDING_SPLITS, 2048, 8, 1),
+    (False, 8, 1),
+    (True, 8, 1),
+    (False, 8, 2),
+    (True, 1, 1),
+    (True, 8, 1),
+    (False, 8, 1),
 )
 
 
-def test_launches_of_every_kind_in_a_row_share_one_scratch():
-    """Launches of both kinds of layer and of 8, 16 and 1 rows, one after
-    another on one scratch laid out alike for all (the regions sized for the
-    full layer's splits, the fixed regions past the rows of every launch),
-    publish the z of the same launch on a fresh scratch, and each leaves
-    part_zs zero: a word that one launch left set would read as stored in
-    the next. The stale pairs of the launches before carry other tags."""
-    length, kv_dtype = 3000, torch.bfloat16
-    regions = qkvg_stage.REGIONS + attention.regions(FULL_SPLITS)
-    fixed_base = max(r * q for _, _, r, q in _SHARED) * _row_pairs(regions)
+def _shared_runs(launches) -> list:
+    """The ``(plan, case, RoPE table, splits)`` of each of ``launches``
+    (``_SHARED``'s fields) as the layer runs them, on one scratch laid out
+    alike for all: the regions sized for the full layer's splits, the fixed
+    regions past the rows of every launch."""
+    regions = qkvg_stage.REGIONS + attention.regions(FULL_SPLITS, FULL_SPLITS)
+    fixed_base = max(r * q for _, r, q in launches) * _row_pairs(regions)
     runs = []
-    for splits, window, rows, requests in _SHARED:
+    for full, rows, requests in launches:
         R = rows * requests
+        splits = attn_splits(full, R, rows)
         plan = _plan(
             splits,
             R,
             rows,
             2 if R > 8 else 1,
-            paired=False,
+            paired=full and rows == 8,
             layout=FULL_SPLITS,
             fixed_base=fixed_base,
         )
-        case = _case(length, window, rows, requests, kv_dtype, 0, 0)
+        window = 0 if full else 2048
+        case = _case(3000, window, rows, requests, torch.bfloat16, 0, 0)
         runs.append((plan, case, _placed_at(case.cs, 0), splits))
+    return runs
+
+
+def test_launches_of_every_kind_in_a_row_share_one_scratch():
+    """Launches of both kinds of layer and of 8, 16 and 1 rows, one after
+    another on one scratch, publish the z of the same launch on a fresh
+    scratch, and each leaves part_zs zero: a word that one launch left set
+    would read as stored in the next. The stale pairs of the launches before
+    carry other tags."""
+    runs = _shared_runs(_SHARED)
     shared = torch.zeros(
         max(plan.scratch_pairs for plan, *_ in runs), dtype=torch.int64, device="cuda"
     )
@@ -654,6 +665,35 @@ def test_launches_of_every_kind_in_a_row_share_one_scratch():
         _check_scratch_after(plan, shared, fresh=False)
         for row in range(plan.rows):
             assert torch.equal(got[row], want[row]), (step, row)
+
+
+@pytest.mark.parametrize(
+    "before", [(True, 8, 1), (False, 8, 2)], ids=["full", "sliding-16-rows"]
+)
+def test_a_plain_lse_word_with_the_bits_of_a_tag_is_no_lse_pair(before):
+    """Full layers and 16 rows of a sliding one store their LSE as plain FP32
+    words, 8 rows of a sliding one as tagged pairs. At step 2**24 the tag has
+    the bits of an FP32 value just above 2, which an LSE can have: with every
+    LSE word of the launch before at that value, the 8-row launch still waits
+    for its own LSE and publishes the z of the same launch on a fresh
+    scratch. (Its merge tasks on CTAs without an attn task poll long before
+    the attn tasks put.)"""
+    (first, *first_run), (plan, *run) = _shared_runs((before, (False, 8, 1)))
+    assert "part_zs" not in first.stage("attn").writes
+    assert "part_zs" in plan.stage("attn").writes
+    shared = torch.zeros(first.scratch_pairs, dtype=torch.int64, device="cuda")
+    _launch(first_run[0], first, shared, *first_run[1:], 5)
+    step = 2**24
+    for row in range(first.rows):
+        at = first.offset("lse") + row * first.row_pairs
+        words = shared[at : at + dict(first.regions)["lse"]].view(torch.int32)
+        assert words.any(), row
+        words[words != 0] = launch_tag(step, 0)
+    fresh = torch.zeros_like(shared)
+    want, _, _ = _launch(run[0], plan, fresh, *run[1:], step)
+    got, _, _ = _launch(run[0], plan, shared, *run[1:], step)
+    for row in range(plan.rows):
+        assert torch.equal(got[row], want[row]), row
 
 
 def _placed_at(t: torch.Tensor, first: int) -> torch.Tensor:

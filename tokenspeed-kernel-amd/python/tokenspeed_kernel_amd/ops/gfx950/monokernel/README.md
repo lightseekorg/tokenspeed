@@ -95,7 +95,10 @@ read the outputs with `payloads`.
   reader of a zero-sentinel word zeroes it again (fixed regions, below).
   Launches that share a buffer must share one region layout: the peer
   regions' two copies keep a rank a launch ahead off the copy a slower rank
-  reads only within one layout.
+  reads only within one layout. They must also agree on what each place
+  holds: tagged pairs, plain words (`store_words`) or zero-sentinel words. A
+  plain word can have the bits of a later launch's tag, so it must not lie
+  where another launch polls a pair.
 - `step` is an int32 `[1]` device counter. The caller changes it before each
   step, inside the CUDA graph. The launch tag is
   `step * LAYER_SLOTS + layer + 1`, so `layer < LAYER_SLOTS` (64).

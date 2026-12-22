@@ -359,7 +359,9 @@ def _regions(rows: int, check_parity: bool) -> tuple[tuple[str, int], ...]:
     deadlocked."""
     return (
         qkvg.REGIONS
-        + attention.regions(FULL_SPLITS)
+        # Sliding layers alone put tagged LSE pairs (SLIDING_SPLITS splits);
+        # FULL_SPLITS // 2 keep the attention's other regions in place.
+        + attention.regions(FULL_SPLITS, FULL_SPLITS // 2)
         + attn_tail.regions()
         + moe_route.regions()
         + moe_pool.regions()

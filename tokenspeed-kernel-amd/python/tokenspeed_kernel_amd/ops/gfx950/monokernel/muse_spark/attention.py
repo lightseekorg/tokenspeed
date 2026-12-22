@@ -127,11 +127,18 @@ MERGE_TASKS = Q_HEADS
 ZS_ROWS = 8
 
 
-def regions(splits: int) -> tuple[tuple[str, int], ...]:
+def regions(splits: int, zs_splits: int) -> tuple[tuple[str, int], ...]:
+    """The regions of a row of launches of up to ``splits`` splits, and of up
+    to ``zs_splits`` in launches with zero-sentinel words (:func:`stages`'
+    ``zs``). Those put their LSE as tagged pairs in ``lse_zs``, not in
+    ``lse``: a plain LSE word that another launch left there can have the
+    bits of a later launch's tag, and a poll would take its stale
+    neighbour."""
     heads, kv, group, head = int(Q_HEADS), int(KV_HEADS), int(GROUP), int(HEAD)
     return (
         ("part", splits * kv * group * head),  # FP32 words (half the region)
-        ("lse", splits * heads),  # FP32 words (half the region)
+        ("lse", splits * heads // 2),  # FP32 words
+        ("lse_zs", zs_splits * heads),  # FP32, tagged pairs
         ("pflag", splits * kv),  # a flag per attn task, in its request's first row
         ("z", heads * head // 2),  # BF16 pairs
     )
@@ -197,7 +204,7 @@ def stages(
         )
     head, attn, merge = placement(bases, ("head", "attn", "merge"))
     proj = ("qkvg",) if own else ()
-    out = ("part_zs", "lse") if zs else ("part", "lse", "pflag")
+    out = ("part_zs", "lse_zs") if zs else ("part", "lse", "pflag")
     return (
         Stage("head", int(HEAD_TASKS) * rows, head, reads=proj),
         Stage(
@@ -246,6 +253,12 @@ def _part_zs_fits(plan, splits):
     return plan.plan.rows * _zs_row_words(splits) <= 2 * dict(plan.plan.fixed).get(
         "part_zs", 0
     )
+
+
+@gluon.constexpr_function
+def _lse_zs_fits(plan, splits):
+    """Whether ``lse_zs`` holds a row's LSE pairs of ``splits`` splits."""
+    return splits * int(Q_HEADS) <= dict(plan.plan.regions).get("lse_zs", 0)
 
 
 @gluon.constexpr_function
@@ -1323,6 +1336,9 @@ def attn_stage(
             gl.static_assert(
                 _part_zs_fits(mb.plan, SPLITS), "part_zs holds ZS_ROWS rows of words"
             )
+            gl.static_assert(
+                _lse_zs_fits(mb.plan, SPLITS), "lse_zs holds a row's LSE pairs"
+            )
             # Zero-sentinel words, each its own flag (row r's start at word
             # r * _zs_row_words(SPLITS)), and the LSE as tagged pairs: no wait
             # for the stores, no barrier, no flag.
@@ -1335,7 +1351,7 @@ def attn_stage(
             )
             puts.put(
                 mb,
-                "lse",
+                "lse_zs",
                 mb.row_offset(base + qi // GROUP)
                 + s * Q_HEADS
                 + g * GROUP
@@ -1429,7 +1445,7 @@ def merge_stage(mb, task, SPLITS: gl.constexpr, STAGE: gl.constexpr):
                 mb.poll_many(("gate",), (gate_at,))
         ro = launch.row_offset(row)
         got = launch.poll_mixed(
-            ("gate", "lse", "part_zs"), (ro + gate_at, ro + s * Q_HEADS + h0, words)
+            ("gate", "lse_zs", "part_zs"), (ro + gate_at, ro + s * Q_HEADS + h0, words)
         )
         got_g = (got[0],)
         got_l = (got[1],)
