@@ -124,18 +124,50 @@ def _widen_logits_rows(logits: torch.Tensor) -> torch.Tensor:
 def _pad_index_heads(
     q: torch.Tensor, weights: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Adapt 16-head index scoring to DeepGEMM's 32/64-head ABI.
+    """Adapt 4-, 8-, or 16-head index scoring to DeepGEMM's 32/64-head ABI.
 
     Added heads carry zero queries and weights, leaving the caller's score
     scale and real-head contributions unchanged.
     """
-    if q.shape[1] != 16:
+    heads = q.shape[1]
+    if heads not in (4, 8, 16):
         return q, weights
     padded_q = q.new_zeros((q.shape[0], 32, q.shape[2]))
     padded_weights = weights.new_zeros((weights.shape[0], 32))
-    padded_q[:, :16].copy_(q)
-    padded_weights[:, :16].copy_(weights)
+    padded_q[:, :heads].copy_(q)
+    padded_weights[:, :heads].copy_(weights)
     return padded_q, padded_weights
+
+
+def _prepare_fp8_index_query(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    softmax_scale: float,
+    logits_dtype: torch.dtype,
+    q_scales: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize BF16 index queries or adapt pre-quantized FP8 queries for DeepGEMM."""
+    if q.dtype == torch.float8_e4m3fn:
+        if q_scales is not None:
+            scaled_weights = (
+                weights.float() * q_scales.float() * float(softmax_scale)
+            ).to(logits_dtype)
+        elif float(softmax_scale) != 1.0:
+            scaled_weights = (weights.float() * float(softmax_scale)).to(logits_dtype)
+        elif weights.dtype != logits_dtype:
+            scaled_weights = weights.to(logits_dtype)
+        else:
+            scaled_weights = weights
+        q_fp8, scaled_weights = _pad_index_heads(q, scaled_weights)
+        return q_fp8.contiguous(), scaled_weights.contiguous()
+    q, weights = _pad_index_heads(q, weights)
+    return quantize_index_query_weights(
+        q,
+        weights,
+        softmax_scale,
+        weights_out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
+    )
 
 
 @functools.cache
@@ -634,14 +666,12 @@ if _HAS_DEEP_GEMM:
                 _mxfp4_index_pages(index_k_cache, page_size), page_size
             )
         else:
-            q, weights = _pad_index_heads(q, weights)
-            q_fp8, weights = quantize_index_query_weights(
+            q_fp8, weights = _prepare_fp8_index_query(
                 q,
                 weights,
-                softmax_scale,
-                weights_out=torch.empty(
-                    weights.shape, dtype=logits_dtype, device=q.device
-                ),
+                softmax_scale=softmax_scale,
+                logits_dtype=logits_dtype,
+                q_scales=q_scales,
             )
             q_fp8 = q_fp8.unsqueeze(1)
             queries = (q_fp8, _query_scales(q_fp8))
@@ -704,6 +734,49 @@ if _HAS_DEEP_GEMM:
         },
         priority=Priority.PERFORMANT,
     )(deep_gemm_dsa_decode_topk)
+    # 4- and 8-head indexers (sparse MQA) quantize their queries to E4M3 and
+    # fold the scales into FP32 weights (quantize_index_query_weights_pow2).
+    # Only they accept folded queries here: wider indexers keep the BF16
+    # registration above, so their models' query precision does not change.
+    register_kernel(
+        "attention",
+        "dsa_decode_topk",
+        name="deep_gemm_dsa_decode_topk_narrow",
+        solution="deep_gemm",
+        features=PAGED_DECODE_TOPK_FEATURES | {"folded_query_weights"},
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 0),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(q_dtype),
+                    weights=dense_tensor_format(w_dtype),
+                )
+                for q_dtype, w_dtype in (
+                    (torch.bfloat16, torch.float32),
+                    (torch.bfloat16, torch.bfloat16),
+                    # E4M3 queries only with FP32 weights folding their scales,
+                    # so callers probing for scaled E4M3 queries with BF16
+                    # weights resolve as before.
+                    (torch.float8_e4m3fn, torch.float32),
+                )
+            }
+        ),
+        traits={
+            "deterministic_logits_dtype": DETERMINISTIC_DECODE_DTYPES,
+            "logits_dtype": _LOGITS_DTYPES,
+            "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
+            "index_heads": frozenset({4, 8}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "topk": frozenset({512, 1024, 2048}),
+            "index_k_format": frozenset({"fp8_scaled"}),
+            "index_k_layout": frozenset({"packed"}),
+        },
+        priority=Priority.PERFORMANT,
+    )(deep_gemm_dsa_decode_topk)
     register_kernel(
         "attention",
         "dsa_decode_topk",
@@ -747,19 +820,22 @@ if _HAS_DEEP_GEMM:
         signatures=frozenset(
             {
                 format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    weights=dense_tensor_format(torch.float32),
-                ),
-                # Raw indexer weights: the fused combine kernel upcasts.
-                format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    weights=dense_tensor_format(torch.bfloat16),
-                ),
+                    q=dense_tensor_format(q_dtype),
+                    weights=dense_tensor_format(w_dtype),
+                )
+                for q_dtype, w_dtype in (
+                    (torch.bfloat16, torch.float32),
+                    (torch.bfloat16, torch.bfloat16),
+                    # E4M3 queries only with FP32 weights folding their scales
+                    # (quantize_index_query_weights_pow2), so callers probing for
+                    # scaled E4M3 queries with BF16 weights resolve as before.
+                    (torch.float8_e4m3fn, torch.float32),
+                )
             }
         ),
         traits={
             "logits_dtype": _LOGITS_DTYPES,
-            "index_heads": frozenset({16, 32, 64}),
+            "index_heads": frozenset({4, 8, 16, 32, 64}),
             "head_dim": frozenset({128}),
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"fp8_scaled"}),
@@ -779,6 +855,7 @@ if _HAS_DEEP_GEMM:
         softmax_scale: float,
         index_k_cache: torch.Tensor | None = None,
         page_size: int | None = None,
+        q_scales: torch.Tensor | None = None,
         index_k_fp8: torch.Tensor | None = None,
         index_k_scale: torch.Tensor | None = None,
         max_logits_bytes: int | None = None,
@@ -790,14 +867,13 @@ if _HAS_DEEP_GEMM:
         local_tokens: int = 0,
         batch_invariant: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-
         q = q.contiguous()
-        q, weights = _pad_index_heads(q, weights)
-        q_fp8, scaled_weights = quantize_index_query_weights(
+        q_fp8, scaled_weights = _prepare_fp8_index_query(
             q,
             weights,
-            softmax_scale,
-            weights_out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
+            softmax_scale=softmax_scale,
+            logits_dtype=logits_dtype,
+            q_scales=q_scales,
         )
         if index_k_fp8 is None or index_k_scale is None:
             hd = q.shape[-1]
@@ -1164,6 +1240,7 @@ if _HAS_DEEP_GEMM:
         softmax_scale: float,
         initial_tokens: int,
         local_tokens: int,
+        q_scales: torch.Tensor | None = None,
         pages: DSAIndexCandidatePages | None = None,
         schedule: tuple[torch.Tensor, torch.Tensor] | None = None,
         scores_out: torch.Tensor | None = None,
@@ -1171,14 +1248,14 @@ if _HAS_DEEP_GEMM:
         # The quantizer reads strided rows, as a projection's column view.
         if q.stride(-1) != 1:
             q = q.contiguous()
-        q, weights = _pad_index_heads(q, weights)
-        q_fp8, weights = quantize_index_query_weights(
+        q_fp8, weights = _prepare_fp8_index_query(
             q,
             weights,
-            softmax_scale,
-            weights_out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
+            softmax_scale=softmax_scale,
+            logits_dtype=logits_dtype,
+            q_scales=q_scales,
         )
-        q_fp8 = q_fp8.view(q.shape[0], 1, q.shape[1], q.shape[2])
+        q_fp8 = q_fp8.view(q_fp8.shape[0], 1, q_fp8.shape[1], q_fp8.shape[2])
         return _deep_gemm_dsa_index_candidates_impl(
             (q_fp8, _query_scales(q_fp8)),
             weights,
@@ -1213,15 +1290,22 @@ if _HAS_DEEP_GEMM:
         signatures=frozenset(
             {
                 format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    weights=dense_tensor_format(dtype),
+                    q=dense_tensor_format(q_dtype),
+                    weights=dense_tensor_format(w_dtype),
                 )
-                for dtype in (torch.bfloat16, torch.float32)
+                for q_dtype, w_dtype in (
+                    (torch.bfloat16, torch.bfloat16),
+                    (torch.bfloat16, torch.float32),
+                    # E4M3 queries only with FP32 weights folding their scales
+                    # (quantize_index_query_weights_pow2), so callers probing for
+                    # scaled E4M3 queries with BF16 weights resolve as before.
+                    (torch.float8_e4m3fn, torch.float32),
+                )
             }
         ),
         traits={
             "logits_dtype": _LOGITS_DTYPES,
-            "index_heads": frozenset({16, 32, 64}),
+            "index_heads": frozenset({4, 8, 16, 32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
             "index_k_format": frozenset({"fp8_scaled"}),

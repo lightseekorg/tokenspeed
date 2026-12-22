@@ -64,11 +64,13 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     MLAPrologueOutput,
     MRope,
     MXFP8Scales,
+    PackedFP8Rows,
     PackedMXFP8Rows,
     PerTokenHeadPlanes,
     RelativeHeadNorm,
     RopeStyle,
     Rotary,
+    packed_fp8_row_bytes,
     packed_mxfp8_row_bytes,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -459,7 +461,7 @@ def latent_store(
     )
 
     check_latent_store(latent, cache)
-    if not 0 < kv_lora_rank < latent.shape[-1]:
+    if not 0 < kv_lora_rank <= latent.shape[-1]:
         raise ValueError(
             f"kv_lora_rank {kv_lora_rank} must split a {latent.shape[-1]}-wide row"
         )
@@ -483,7 +485,9 @@ __all__ = [
     "MLAPrologueOutput",
     "MRope",
     "MXFP8Scales",
+    "PackedFP8Rows",
     "PackedMXFP8Rows",
+    "packed_fp8_row_bytes",
     "packed_mxfp8_row_bytes",
     "PerTokenHeadPlanes",
     "RelativeHeadNorm",

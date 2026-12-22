@@ -3070,7 +3070,9 @@ def test_the_fused_kernel_declines_the_storeless_form():
             solution=None,
             override="triton_mla_prologue",
         )
-    with pytest.raises(ValueError, match="native or packed MXFP8 latent caches"):
+    with pytest.raises(
+        ValueError, match="native, packed FP8, or packed MXFP8 latent caches"
+    ):
         from tokenspeed_kernel.ops.attention.prologue import latent_store
 
         latent_store(

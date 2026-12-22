@@ -44,6 +44,9 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     Rotary,
 )
 from tokenspeed_kernel.ops.embedding import apply_rope, apply_rope_mla
+from tokenspeed_kernel.ops.kvcache._triton.fp8_packed_latent import (
+    store_fp8_packed_latent,
+)
 from tokenspeed_kernel.ops.kvcache._triton.mxfp8_latent import store_mxfp8_latent
 from tokenspeed_kernel.ops.kvcache.per_token_head import store_latent_per_token_head
 from tokenspeed_kernel.ops.kvcache.triton import (
@@ -348,6 +351,19 @@ def _write_latent(
 ) -> None:
     if cache.slots.numel() == 0:
         return
+    if cache.format is KVCacheFormat.FP8_PACKED:
+        packed = cache.kv_cache
+        store_fp8_packed_latent(
+            packed.rows,
+            cache.slots,
+            k_nope,
+            k_rope,
+            scale_floor=packed.scale_floor,
+            sanitize=cache.sanitize,
+            write_mask=cache.write_mask,
+            enable_pdl=enable_pdl,
+        )
+        return
     if cache.format is KVCacheFormat.MXFP8_PACKED:
         store_mxfp8_latent(
             cache.kv_cache.rows,
@@ -411,7 +427,9 @@ def _write_latent(
     traits={
         "expanded": BOOLS,
         "full_write": BOOLS,
-        "kv_format": frozenset({"native", "fp8", "fp8_per_token_head", "mxfp8_packed"}),
+        "kv_format": frozenset(
+            {"native", "fp8", "fp8_packed", "fp8_per_token_head", "mxfp8_packed"}
+        ),
         "kv_convert": BOOLS,
         "rope_style": ROPE_STYLES,
         "sanitize": BOOLS,
