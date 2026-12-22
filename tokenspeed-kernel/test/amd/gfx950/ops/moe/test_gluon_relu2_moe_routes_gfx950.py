@@ -47,7 +47,6 @@ GLOBAL_EXPERTS, LOCAL_EXPERTS, TOP_K, HIDDEN, INTER = 256, 32, 8, 8192, 4096
 START = 96
 # Decode rows of 1 to 64 requests of seven tokens (8 to 3584 routes).
 TOKENS = [1, 7, 14, 28, 56, 112, 224, 448]
-_FP4 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def _mxfp4(experts, n, k, seed):
@@ -62,7 +61,9 @@ def _mxfp4(experts, n, k, seed):
 
 
 def _dequantize(packed, scale):
-    positive = torch.tensor(_FP4, device=packed.device)
+    positive = torch.tensor(
+        (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), device=packed.device
+    )
     table = torch.cat((positive, -positive))
     nibbles = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
     gains = torch.exp2(scale.float() - 127).repeat_interleave(32, -1)
@@ -240,6 +241,39 @@ def test_expert_weight_offsets_above_int32():
     )
 
 
+def test_intermediate_past_2gib_matches_triton_bitwise():
+    # 40000 tokens of top-8, all local: the BF16 intermediate [routes, 4096]
+    # spans 2.6 GB, and its last tiles start past 2 GiB.
+    tokens, experts, hidden = 40000, 32, 128
+    if torch.cuda.mem_get_info()[0] < 8 << 30:
+        pytest.skip("An intermediate past 2 GiB needs 8 GiB of free memory")
+    up, up_scale = _mxfp4(experts, INTER, hidden, 7)
+    down, down_scale = _mxfp4(experts, hidden, INTER, 8)
+    gen = torch.Generator(device="cuda").manual_seed(9)
+    scores = torch.rand(tokens, experts, generator=gen, device="cuda")
+    ids = scores.topk(TOP_K, dim=1).indices.to(torch.int32).contiguous()
+    x = torch.randn(tokens, hidden, device="cuda", generator=gen).bfloat16()
+    actual = relu2_moe_routes(
+        x, ids, 0, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+    )
+    expected = triton_relu2_moe_routes(
+        x, ids, 0, up, down, up_scale, down_scale, torch.bfloat16
+    )
+    assert torch.equal(actual, expected)
+
+
+def test_input_of_2gib_is_rejected():
+    # The up projection gathers rows of x with 32-bit buffer offsets.
+    up, up_scale = _mxfp4(1, 128, HIDDEN, 10)
+    down, down_scale = _mxfp4(1, HIDDEN, 128, 11)
+    x = torch.empty((1 << 30) // HIDDEN, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ids = torch.zeros(x.size(0), 1, device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="smaller than 2 GiB"):
+        relu2_moe_routes(
+            x, ids, 0, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+        )
+
+
 def test_no_recompile_across_row_counts(ergo_weights):
     up, down, up_scale, down_scale = ergo_weights
 
@@ -251,7 +285,7 @@ def test_no_recompile_across_row_counts(ergo_weights):
         )
 
     # The projections specialize on the row-tile height only (16 rows up to
-    # 3072 routes, else 32), not on the route count.
+    # 3072 routes, 32 up to 4096), not on the route count.
     run(1)
     run(2)
     run(447)

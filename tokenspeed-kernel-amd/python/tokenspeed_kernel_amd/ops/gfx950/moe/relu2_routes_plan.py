@@ -31,14 +31,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
-__all__ = ["plan_relu2_routes_gfx950"]
-
-_WAVE = 64
-# Routes a program places per step, the program cap, and the output columns
-# a program zeroes.
-_BLOCK_ROUTES = 32
-_MAX_PROGRAMS = 256
-_BLOCK_HIDDEN = 1024
+__all__ = ["launch_gluon_relu2_moe_routes_plan_gfx950"]
 
 
 def _launch_metadata(grid, kernel, args):
@@ -55,30 +48,10 @@ def _launch_metadata(grid, kernel, args):
 
 
 @gluon.constexpr_function
-def _zero_layout(vec, block_h, num_warps):
-    """``[routes, columns]`` zero tile: a 16-byte vector a lane along the
-    columns, the waves spread over the columns first."""
-    column_warps = max(1, min(block_h // (_WAVE * vec), num_warps))
-    return gl.BlockedLayout(
-        [1, vec], [1, _WAVE], [num_warps // column_warps, column_warps], [1, 0]
-    )
-
-
-@gluon.constexpr_function
 def _vector_layout(block, num_warps):
     """A ``[block]`` tensor over every lane of the program, consecutive
     entries in a lane (one a lane when ``block`` is smaller)."""
-    return gl.BlockedLayout(
-        [max(1, block // (_WAVE * num_warps))], [_WAVE], [num_warps], [0]
-    )
-
-
-@gluon.constexpr_function
-def _rank_layout(block_e, num_warps):
-    """``[routes, experts]`` hit matrix: experts along the lanes, routes along
-    lanes and waves."""
-    lanes_e = min(block_e, _WAVE)
-    return gl.BlockedLayout([1, 1], [_WAVE // lanes_e, lanes_e], [num_warps, 1], [1, 0])
+    return gl.BlockedLayout([max(1, block // (64 * num_warps))], [64], [num_warps], [0])
 
 
 # `routes` follows the batch, so it must not key a compiled variant.
@@ -114,7 +87,12 @@ def gluon_relu2_moe_routes_plan_gfx950(
     exclusive end in the grid of BLOCK_M-row tiles.
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
-    zero_layout: gl.constexpr = _zero_layout(VEC, BLOCK_H, NUM_WARPS)
+    # The zero tile: a 16-byte vector a lane along the columns, the waves
+    # spread over the columns first.
+    COLUMN_WARPS: gl.constexpr = max(1, min(BLOCK_H // (64 * VEC), NUM_WARPS))
+    zero_layout: gl.constexpr = gl.BlockedLayout(
+        [1, VEC], [1, 64], [NUM_WARPS // COLUMN_WARPS, COLUMN_WARPS], [1, 0]
+    )
     block = gl.program_id(0)
     first_route = block * routes_per_program
     end_route = gl.minimum(first_route + routes_per_program, routes)
@@ -143,7 +121,12 @@ def gluon_relu2_moe_routes_plan_gfx950(
     if gl.program_id(1) == 0:
         expert_layout: gl.constexpr = _vector_layout(BLOCK_E, NUM_WARPS)
         count_layout: gl.constexpr = _vector_layout(COUNT_BLOCK, NUM_WARPS)
-        rank_layout: gl.constexpr = _rank_layout(BLOCK_E, NUM_WARPS)
+        # The [routes, experts] hit matrix: experts along the lanes, routes
+        # along the remaining lanes and the waves.
+        LANES_E: gl.constexpr = min(BLOCK_E, 64)
+        rank_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 1], [64 // LANES_E, LANES_E], [NUM_WARPS, 1], [1, 0]
+        )
         # Every local route by expert, and those before this program's slice.
         counts = gl.zeros([BLOCK_E], gl.int32, expert_layout)
         earlier = gl.zeros([BLOCK_E], gl.int32, expert_layout)
@@ -197,7 +180,7 @@ def gluon_relu2_moe_routes_plan_gfx950(
             offsets += gl.convert_layout(gl.sum(hits, 0), expert_layout)
 
 
-def plan_relu2_routes_gfx950(
+def launch_gluon_relu2_moe_routes_plan_gfx950(
     topk_ids: torch.Tensor,
     expert_start: int,
     local_experts: int,
@@ -238,12 +221,14 @@ def plan_relu2_routes_gfx950(
     sorted_routes = torch.empty(routes, dtype=torch.int32, device=device)
     starts = torch.empty(local_experts + 1, dtype=torch.int32, device=device)
     tile_ends = torch.empty(local_experts, dtype=torch.int32, device=device)
-    # Every program counts all routes, so the program cap keeps the plan
+    # Every program counts all routes, so capping them at 256 keeps the plan
     # linear in the route count; prefill-size batches count on more warps.
     count_block, num_warps = (512, 4) if routes <= 4096 else (2048, 8)
-    steps = triton.cdiv(routes, _BLOCK_ROUTES)
-    routes_per_program = triton.cdiv(steps, min(steps, _MAX_PROGRAMS)) * _BLOCK_ROUTES
-    grid = (triton.cdiv(routes, routes_per_program), triton.cdiv(hidden, _BLOCK_HIDDEN))
+    # Routes a program places per step, and output columns a program zeroes.
+    block_routes, block_hidden = 32, 1024
+    steps = triton.cdiv(routes, block_routes)
+    routes_per_program = triton.cdiv(steps, min(steps, 256)) * block_routes
+    grid = (triton.cdiv(routes, routes_per_program), triton.cdiv(hidden, block_hidden))
     gluon_relu2_moe_routes_plan_gfx950[grid](
         topk_ids.reshape(-1).contiguous(),
         sorted_routes,
@@ -257,9 +242,9 @@ def plan_relu2_routes_gfx950(
         EXPERTS=local_experts,
         BLOCK_E=triton.next_power_of_2(local_experts),
         BLOCK_M=block_rows,
-        BLOCK_R=_BLOCK_ROUTES,
+        BLOCK_R=block_routes,
         COUNT_BLOCK=count_block,
-        BLOCK_H=_BLOCK_HIDDEN,
+        BLOCK_H=block_hidden,
         # A 16-byte vector of output columns a lane.
         VEC=16 // outputs.element_size(),
         num_warps=num_warps,

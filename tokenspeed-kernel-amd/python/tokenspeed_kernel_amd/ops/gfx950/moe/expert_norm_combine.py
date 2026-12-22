@@ -43,9 +43,6 @@ from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 __all__ = ["launch_gluon_expert_norm_combine_gfx950"]
 
-_WAVE = 64
-_NUM_WARPS = 4
-
 
 def _launch_metadata(grid, kernel, args):
     """Expose the bytes a launch moves to Proton (an upper bound: every slot
@@ -57,32 +54,6 @@ def _launch_metadata(grid, kernel, args):
         "name": kernel.name,
         "bytes": tokens * top_k * hidden * (route_bytes + 4) + tokens * hidden * 4,
     }
-
-
-def _row_vector(hidden: int, block: int, element_size: int) -> int:
-    """Columns a lane holds in the Triton kernel's row layout.
-
-    Triton's coalescing gives each lane a 16-byte vector of the route row,
-    limited by the alignment of the row starts (the power of two dividing
-    ``hidden``) and by the columns each of the four waves' lanes has.
-    """
-    return max(
-        1,
-        min(16 // element_size, hidden & -hidden, block // (_WAVE * _NUM_WARPS)),
-    )
-
-
-@gluon.constexpr_function
-def _row_layout(vec):
-    """One route row over four waves, ``vec`` consecutive columns a lane:
-    the layout the Triton kernel's row load and mean-square reduction use."""
-    return gl.BlockedLayout([vec], [_WAVE], [_NUM_WARPS], [0])
-
-
-@gluon.constexpr_function
-def _slot_layout(slots):
-    """All of a token's ``slots`` ids or weights in every thread."""
-    return gl.BlockedLayout([slots], [_WAVE], [_NUM_WARPS], [0])
 
 
 @gluon.jit(launch_metadata=_launch_metadata)
@@ -108,14 +79,18 @@ def gluon_expert_norm_combine_gfx950(
     ``[START, START + EXPERTS)`` contribute zero. Row starts advance the base
     pointers in int64; the columns within a row are 32-bit buffer offsets.
     """
-    layout: gl.constexpr = _row_layout(VEC)
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    # One route row over the waves, VEC columns a lane: the Triton kernel's
+    # row load layout, so the mean square reduces in its order.
+    layout: gl.constexpr = gl.BlockedLayout([VEC], [64], [NUM_WARPS], [0])
     token = gl.program_id(0).to(gl.int64)
     col = gl.arange(0, BLOCK, layout=layout)
     total = gl.full([BLOCK], 0, gl.float32, layout)
-    # The token's ids and weights load together before its first slot, so
-    # the slots do not each wait for a scalar load. Every thread holds all
-    # of them; picking one is an in-register select.
-    slots = gl.arange(0, SLOTS, layout=_slot_layout(SLOTS))
+    # Every thread loads all of the token's ids and weights before its first
+    # slot, so no slot waits on a scalar load; a slot picks its in registers.
+    slots = gl.arange(
+        0, SLOTS, layout=gl.BlockedLayout([SLOTS], [64], [NUM_WARPS], [0])
+    )
     ids = gl.load(Ids + token * TOP_K + slots, mask=slots < TOP_K, other=0)
     # BF16 weights widen exactly, as the FP32 product would widen them.
     coefficients = gl.load(
@@ -123,12 +98,13 @@ def gluon_expert_norm_combine_gfx950(
     ).to(gl.float32)
     for slot in gl.static_range(TOP_K):
         route = token * TOP_K + slot
-        # The expert sets a buffer base, which must be provably wave-uniform.
-        expert = (
-            wave_uniform_i32(gl.sum(gl.where(slots == slot, ids, 0), 0).to(gl.int32))
-            - START
+        # Range-check in the ids' own width before narrowing; the expert sets a
+        # buffer base, which must be provably wave-uniform.
+        local = gl.sum(gl.where(slots == slot, ids, 0), 0) - START
+        expert = wave_uniform_i32(
+            gl.where((local >= 0) & (local < EXPERTS), local, -1).to(gl.int32)
         )
-        if (expert >= 0) & (expert < EXPERTS):
+        if expert >= 0:
             # A TP reduction can supply FP32 partial projections; the full
             # down projection rounds to BF16 before the per-expert RMSNorm.
             row = (
@@ -182,6 +158,11 @@ def launch_gluon_expert_norm_combine_gfx950(
         (ids.size(0), hidden), dtype=torch.float32, device=routes.device
     )
     if ids.size(0):
+        num_warps = 4
+        # The Triton kernel's lane vector of the row: 16 bytes, limited by the
+        # row starts' alignment and the columns a lane has.
+        lane_columns = max(1, block // (64 * num_warps))
+        vec = min(16 // routes.element_size(), hidden & -hidden, lane_columns)
         gluon_expert_norm_combine_gfx950[(ids.size(0),)](
             routes,
             ids,
@@ -194,9 +175,9 @@ def launch_gluon_expert_norm_combine_gfx950(
             H=hidden,
             TOP_K=ids.size(1),
             BLOCK=block,
-            VEC=_row_vector(hidden, block, routes.element_size()),
+            VEC=vec,
             SLOTS=triton.next_power_of_2(ids.size(1)),
-            num_warps=_NUM_WARPS,
+            num_warps=num_warps,
             # Each product and sum rounds separately, as in the Triton kernel.
             enable_fp_fusion=False,
             **extern_compile_options(),

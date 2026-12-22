@@ -76,28 +76,22 @@ def _inputs(
     return routes, ids, weights, scale
 
 
-def _torch_reference(routes, ids, weights, scale, start):
-    tokens, top_k = ids.shape
-    local_experts, hidden = scale.shape
-    expert = ids.long() - start
-    local = (expert >= 0) & (expert < local_experts)
-    rows = routes.view(tokens, top_k, hidden).bfloat16().float()
-    gains = scale[expert.clamp(0, local_experts - 1)]
-    normalized = (F.rms_norm(rows, (hidden,), eps=EPS) * gains).bfloat16().float()
-    weighted = normalized * weights.float().unsqueeze(-1) * local.unsqueeze(-1)
-    return weighted.sum(1)
-
-
 def _check(routes, ids, weights, scale, start):
     expected = triton_expert_norm_combine(routes, ids, weights, scale, start, EPS)
-    actual = launch_gluon_expert_norm_combine_gfx950(
-        routes, ids, weights, scale, start, EPS
-    )
+    actual = expert_norm_combine(routes, ids, weights, scale, start, EPS)
     assert actual.dtype == torch.float32 and actual.shape == expected.shape
     # Same reduction tree and rounding points as the Triton kernel.
     assert torch.equal(actual, expected)
     if ids.numel():
-        reference = _torch_reference(routes, ids, weights, scale, start)
+        tokens, top_k = ids.shape
+        local_experts, hidden = scale.shape
+        expert = ids.long() - start
+        local = (expert >= 0) & (expert < local_experts)
+        rows = routes.view(tokens, top_k, hidden).bfloat16().float()
+        gains = scale[expert.clamp(0, local_experts - 1)]
+        normalized = (F.rms_norm(rows, (hidden,), eps=EPS) * gains).bfloat16().float()
+        weighted = normalized * weights.float().unsqueeze(-1) * local.unsqueeze(-1)
+        reference = weighted.sum(1)
         torch.testing.assert_close(
             actual,
             reference,

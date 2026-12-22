@@ -4096,16 +4096,17 @@ are multiples of 128 (BF16 weights keep the Triton kernel), and
   `[tokens, top_k]`, packed E2M1 weights `up [E, I, H / 2]`,
   `down [E, H, I / 2]` with E8M0 scales `[E, I, H / 32]`, `[E, H, I / 32]`.
   Returns `[tokens * top_k, H]` in BF16 or FP32, with zero rows for routes to
-  other ranks' experts. `x` and the BF16 intermediate `[routes, I]` must hold
-  fewer than 2^31 elements (their copies use 32-bit buffer offsets); an
-  expert-major weight bank may exceed 2^31 bytes.
+  other ranks' experts. `x` must be smaller than 2 GiB (its row copies use
+  32-bit buffer offsets from its base); the BF16 intermediate and an
+  expert-major weight bank may exceed it.
 - The up projection rounds to BF16 before squaring its positive part in FP32
   and rounds back to BF16 for the down projection.
 - Combine: BF16 or FP32 routes `[tokens * top_k, H]`, ids and BF16 or FP32
   weights `[tokens, top_k]`, FP32 gains `[E, H]`; FP32 `[tokens, H]` out, bit
   for bit the Triton kernel's.
-- Token and route counts are runtime values: the grids follow them and no
-  kernel argument specializes on them.
+- Token and route counts are runtime values: the grids follow them, and only
+  the row-tile height and the plan's counting step, bucketed by the route
+  count, are compile-time.
 
 #### Algorithm
 
@@ -4128,11 +4129,15 @@ the output columns) whose B operand is the input tile, so the accumulator is
 `[BLOCK_N, BLOCK_M]` and route columns never mix; the K order of the
 accumulation is the Triton kernel's, hence identical sums. Masked copies read
 out of bounds, which the buffer loads turn into zeros; absent routes feed only
-accumulator columns that are never stored.
+accumulator columns that are never stored. The up projection gathers each
+route's token row of `x` and stores its activations in plan order; the down
+projection reads a tile's rows from one int64 base, so the intermediate has
+no 32-bit bound, and stores each output row by route.
 
-Three details keep the copies pipelined. The expert index goes through
-`readfirstlane`, since buffer descriptors built from a value the compiler
-cannot prove wave-uniform turn every load into a waterfall loop. Every
+Three details keep the copies pipelined. The expert index and the tile's
+first row go through `readfirstlane`, since buffer descriptors built from a
+value the compiler cannot prove wave-uniform turn every load into a waterfall
+loop. Every
 operand, the scales included, travels as a direct-to-LDS copy, and the loop
 peels its last `STAGES - 1` blocks instead of skipping copies conditionally:
 a register load or a conditional copy among the copies makes each

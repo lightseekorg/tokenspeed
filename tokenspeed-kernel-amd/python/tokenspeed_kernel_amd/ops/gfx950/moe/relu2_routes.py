@@ -26,7 +26,9 @@ by the gfx950 scaled conversion and multiplied with the BF16 input tile by a
 BF16 MFMA, accumulating in FP32 in K order as the portable Triton kernel
 (``tokenspeed_kernel/ops/moe/_triton/relu2.py``) does, so the projections match
 it bit for bit. Weight, scale and input tiles stream into LDS with
-direct-to-LDS loads, ``STAGES`` K blocks in flight.
+direct-to-LDS loads, ``STAGES`` K blocks in flight. The up projection stores
+its activations in plan order, so the down projection reads a tile's rows
+from one int64 base.
 """
 
 from __future__ import annotations
@@ -37,56 +39,27 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wave_uniform_i32
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.relu2_routes_plan import (
-    plan_relu2_routes_gfx950,
+    launch_gluon_relu2_moe_routes_plan_gfx950,
 )
 
 __all__ = ["launch_gluon_relu2_moe_routes_gfx950"]
 
-_NUM_WARPS = 4
-_MX_BLOCK = 32
-_MX_BLOCK_GL = gl.constexpr(_MX_BLOCK)
-# (BLOCK_N, BLOCK_K, STAGES, COPY_FIRST) of the up and down projections for
-# each row-tile height. Past 3072 routes an expert's routes span several
-# 16-row tiles that each stream its weights, so taller tiles take over.
-_TILES = {
-    16: ((64, 512, 2, True), (128, 256, 3, False)),
-    32: ((128, 256, 2, False), (128, 256, 2, False)),
-    64: ((128, 128, 2, False), (128, 128, 2, False)),
-}
-
-
-def _block_rows(routes: int) -> int:
-    """Return the row-tile height of the plan and the projections."""
-    if routes <= 3072:
-        return 16
-    return 32 if routes <= 4096 else 64
+_MX_BLOCK = gl.constexpr(32)
 
 
 def _launch_metadata(grid, kernel, args):
     """Expose the weight bytes of the projection to Proton, as an upper
     bound: every program of the static grid streams its weight tile."""
-    n, k = args["N"], args["K"]
+    k = args["K"]
     return {
         "name": kernel.name,
-        "bytes": grid[0] * args["BLOCK_N"] * (k // 2 + k // _MX_BLOCK),
+        "bytes": grid[0] * args["BLOCK_N"] * (k // 2 + k // 32),
     }
 
 
 @gluon.constexpr_function
 def _log2(n):
     return int(math.log2(n))
-
-
-@gluon.constexpr_function
-def _mfma_layout(instr_m, num_warps):
-    # Transposed MFMA: weight columns are the rows of the [BLOCK_N, BLOCK_M]
-    # accumulator, split across the warps.
-    return gl.amd.AMDMFMALayout(
-        version=4,
-        instr_shape=[instr_m, instr_m, 512 // instr_m],
-        transposed=True,
-        warps_per_cta=[num_warps, 1],
-    )
 
 
 @gluon.constexpr_function
@@ -176,15 +149,6 @@ def _scale_layout(block_n, groups, instr_m, num_warps):
     )
 
 
-@gluon.constexpr_function
-def _scale_copy_layout(block_n, groups, num_warps):
-    """Return the direct-to-LDS load layout of a [block_n, groups] E8M0 scale
-    tile: 4 bytes a lane (rows of K / 32 bytes stay 4-byte aligned since the
-    launcher requires K % 128 == 0), the lanes of a wave over whole rows."""
-    lanes_k = groups // 4
-    return gl.BlockedLayout([1, 4], [64 // lanes_k, lanes_k], [num_warps, 1], [1, 0])
-
-
 @gluon.jit
 def _copy_block(
     w_ptr,
@@ -213,7 +177,7 @@ def _copy_block(
     columns that are never stored.
     """
     byte0 = block * (BLOCK_K // 2)
-    group0 = block * (BLOCK_K // _MX_BLOCK_GL)
+    group0 = block * (BLOCK_K // _MX_BLOCK)
     k0 = block * BLOCK_K
     if K % BLOCK_K == 0:
         gl.amd.cdna4.async_copy.buffer_load_to_shared(w_slot, w_ptr, w_offsets + byte0)
@@ -229,7 +193,7 @@ def _copy_block(
             s_slot,
             s_ptr,
             s_offsets + group0,
-            mask=(s_groups < K // _MX_BLOCK_GL - group0)[None, :],
+            mask=(s_groups < K // _MX_BLOCK - group0)[None, :],
         )
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             x_slot,
@@ -272,7 +236,7 @@ def gluon_relu2_moe_routes_gfx950(
     K: gl.constexpr,
     EXPERTS: gl.constexpr,
     ROUTES_PER_INPUT: gl.constexpr,
-    APPLY_RELU2: gl.constexpr,
+    UP: gl.constexpr,
     BLOCK_E: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
@@ -281,42 +245,52 @@ def gluon_relu2_moe_routes_gfx950(
     INSTR_M: gl.constexpr,
     COPY_FIRST: gl.constexpr,
 ):
-    """Project local expert routes into their original output rows.
+    """Project one row tile of a local expert's routes onto BLOCK_N columns.
 
-    SortedRoutes lists flattened route indices in order of local expert.
-    ExpertStarts[e] and ExpertStarts[e + 1] delimit local expert e's slice,
-    and TileEnds[e] is its exclusive end in the grid of BLOCK_M-row tiles.
-    Route r reads input row X[r // ROUTES_PER_INPUT]. W holds packed MXFP4
-    weights [EXPERTS, N, K / 2] and S their E8M0 scales [EXPERTS, N, K / 32];
-    N is a multiple of BLOCK_N and K of 128.
-    With APPLY_RELU2 the BF16-rounded projection's positive part is squared.
-    Out rows are written in Out's dtype. COPY_FIRST starts each step's copies
-    before reading its stage from LDS, instead of after.
+    SortedRoutes lists flattened route indices in order of local expert (the
+    plan order). ExpertStarts[e] and ExpertStarts[e + 1] delimit local expert
+    e's slice, and TileEnds[e] is its exclusive end in the grid of
+    BLOCK_M-row tiles. W holds packed MXFP4 weights [EXPERTS, N, K / 2] and S
+    their E8M0 scales [EXPERTS, N, K / 32]; N is a multiple of BLOCK_N and K
+    of 128. The up projection (UP) reads route r's input row
+    X[r // ROUTES_PER_INPUT], squares the BF16-rounded projection's positive
+    part and stores the rows in plan order; the down projection reads X's
+    rows in plan order and stores route r's row at Out[r]. Out rows are
+    written in Out's dtype. COPY_FIRST starts each step's copies before
+    reading its stage from LDS, instead of after.
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
     N_BLOCKS: gl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
     K_BLOCKS: gl.constexpr = (K + BLOCK_K - 1) // BLOCK_K
     BLOCK_BYTES: gl.constexpr = BLOCK_K // 2
-    GROUPS: gl.constexpr = BLOCK_K // _MX_BLOCK_GL
+    GROUPS: gl.constexpr = BLOCK_K // _MX_BLOCK
     # Programs run tile-major so the active tiles, which come first, are
     # dispatched before the trailing programs of the static grid bound exit.
     tile = gl.program_id(0) // N_BLOCKS
     lookup: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     experts = gl.arange(0, BLOCK_E, layout=lookup)
     tile_ends = gl.load(TileEnds + experts, mask=experts < EXPERTS, other=0)
-    # The expert drives the buffer descriptors' bases, which must sit in
-    # SGPRs: a base the compiler cannot prove wave-uniform wraps every load
-    # in a readfirstlane loop.
+    # The expert and the first row set buffer bases, which must be provably
+    # wave-uniform, or every buffer load runs in a readfirstlane loop.
     expert = wave_uniform_i32(
         gl.sum(((tile >= tile_ends) & (experts < EXPERTS)).to(gl.int32), 0)
     )
     if expert < EXPERTS:
         first_tile = gl.load(TileEnds + expert - 1, mask=expert > 0, other=0)
-        first_row = gl.load(ExpertStarts + expert) + (tile - first_tile) * BLOCK_M
+        first_row = wave_uniform_i32(
+            gl.load(ExpertStarts + expert) + (tile - first_tile) * BLOCK_M
+        )
         end_row = gl.load(ExpertStarts + expert + 1)
         col0 = gl.program_id(0) % N_BLOCKS * BLOCK_N
 
-        mfma: gl.constexpr = _mfma_layout(INSTR_M, NUM_WARPS)
+        # Transposed MFMA: weight columns are the accumulator's rows, split
+        # across the warps.
+        mfma: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=4,
+            instr_shape=[INSTR_M, INSTR_M, 512 // INSTR_M],
+            transposed=True,
+            warps_per_cta=[NUM_WARPS, 1],
+        )
         dot_packed: gl.constexpr = gl.DotOperandLayout(
             operand_index=0, parent=mfma, k_width=4
         )
@@ -328,25 +302,33 @@ def gluon_relu2_moe_routes_gfx950(
         scale_layout: gl.constexpr = _scale_layout(BLOCK_N, GROUPS, INSTR_M, NUM_WARPS)
         w_load: gl.constexpr = packed_layouts[0]
         x_load: gl.constexpr = input_layouts[0]
-        s_load: gl.constexpr = _scale_copy_layout(BLOCK_N, GROUPS, NUM_WARPS)
+        # 4 scale bytes a lane: K % 128 == 0 keeps each scale row 4-byte aligned.
+        s_load: gl.constexpr = gl.BlockedLayout(
+            [1, 4], [64 // (GROUPS // 4), GROUPS // 4], [NUM_WARPS, 1], [1, 0]
+        )
 
         # Offsets inside one expert's weights fit int32; the expert-major
         # bank can exceed 2^31 bytes, so its base moves in int64.
         w_ptr = W + expert.to(gl.int64) * (N * (K // 2))
-        s_ptr = S + expert.to(gl.int64) * (N * (K // _MX_BLOCK_GL))
+        s_ptr = S + expert.to(gl.int64) * (N * (K // _MX_BLOCK))
         w_cols = col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, w_load))
         w_bytes = gl.arange(0, BLOCK_BYTES, layout=gl.SliceLayout(0, w_load))
         w_offsets = w_cols[:, None] * (K // 2) + w_bytes[None, :]
         s_cols = col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, s_load))
         s_groups = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, s_load))
-        s_offsets = s_cols[:, None] * (K // _MX_BLOCK_GL) + s_groups[None, :]
+        s_offsets = s_cols[:, None] * (K // _MX_BLOCK) + s_groups[None, :]
 
-        x_rows = first_row + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, x_load))
-        x_cols_ok = x_rows < end_row
-        x_route = gl.load(SortedRoutes + x_rows, mask=x_cols_ok, other=0)
+        x_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, x_load))
+        x_cols_ok = first_row + x_m < end_row
         x_k = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(1, x_load))
-        # The launcher bounds X below 2^31 elements, so input offsets fit int32.
-        x_offsets = (x_route // ROUTES_PER_INPUT)[None, :] * K + x_k[:, None]
+        if UP:
+            # The launcher keeps X below 2 GiB, the buffer loads' range.
+            x_ptr = X
+            x_route = gl.load(SortedRoutes + first_row + x_m, mask=x_cols_ok, other=0)
+            x_offsets = (x_route // ROUTES_PER_INPUT)[None, :] * K + x_k[:, None]
+        else:
+            x_ptr = X + first_row.to(gl.int64) * K
+            x_offsets = x_m[None, :] * K + x_k[:, None]
 
         w_smem = gl.allocate_shared_memory(
             W.dtype.element_ty, [STAGES, BLOCK_N, BLOCK_BYTES], packed_layouts[1]
@@ -368,7 +350,7 @@ def gluon_relu2_moe_routes_gfx950(
                     s_ptr,
                     s_offsets,
                     s_groups,
-                    X,
+                    x_ptr,
                     x_offsets,
                     x_cols_ok,
                     x_k,
@@ -381,13 +363,11 @@ def gluon_relu2_moe_routes_gfx950(
                 )
             gl.amd.cdna4.async_copy.commit_group()
         acc = gl.zeros([BLOCK_N, BLOCK_M], gl.float32, mfma)
-        # Every iteration starts one block's copies and the last STAGES - 1
-        # blocks run after the loop, so each wait counts a fixed number of
-        # copies in flight (a conditional copy would make it count none).
+        # Each iteration starts one block's copies and the last STAGES - 1
+        # blocks run after the loop, so every wait counts a fixed number.
         for block in range(K_BLOCKS - (STAGES - 1)):
-            # This block's copies are done; the compiler's barrier after the
-            # wait covers every wave's share and the stage the next copies
-            # overwrite.
+            # The compiler's barrier after the wait also guards the stage that
+            # the next copies overwrite.
             gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
             ahead = block + STAGES - 1
             if COPY_FIRST:
@@ -398,7 +378,7 @@ def gluon_relu2_moe_routes_gfx950(
                     s_ptr,
                     s_offsets,
                     s_groups,
-                    X,
+                    x_ptr,
                     x_offsets,
                     x_cols_ok,
                     x_k,
@@ -426,7 +406,7 @@ def gluon_relu2_moe_routes_gfx950(
                     s_ptr,
                     s_offsets,
                     s_groups,
-                    X,
+                    x_ptr,
                     x_offsets,
                     x_cols_ok,
                     x_k,
@@ -452,7 +432,7 @@ def gluon_relu2_moe_routes_gfx950(
                 )
                 acc = _accumulate(acc, packed, scales, x)
 
-        if APPLY_RELU2:
+        if UP:
             positive = gl.maximum(acc.to(gl.bfloat16).to(gl.float32), 0.0)
             acc = positive * positive
         # Store four consecutive columns of one route a lane.
@@ -460,26 +440,16 @@ def gluon_relu2_moe_routes_gfx950(
         result = gl.convert_layout(acc.to(Out.dtype.element_ty), store)
         rows = first_row + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, store))
         rows_ok = rows < end_row
-        route = gl.load(SortedRoutes + rows, mask=rows_ok, other=0).to(gl.int64)
+        if UP:
+            out_rows = rows.to(gl.int64)
+        else:
+            out_rows = gl.load(SortedRoutes + rows, mask=rows_ok, other=0).to(gl.int64)
         cols = col0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, store))
         gl.store(
-            Out + route[None, :] * N + cols[:, None],
+            Out + out_rows[None, :] * N + cols[:, None],
             result,
             mask=rows_ok[None, :] & (cols < N)[:, None],
         )
-
-
-def _check_sizes(x: torch.Tensor, routes: int, hidden: int, intermediate: int) -> None:
-    # 128-aligned widths also make every output width a multiple of the
-    # tiles' BLOCK_N, so only K tails are masked.
-    if hidden % 128 or intermediate % 128:
-        raise ValueError(
-            "Gluon relu2 routes need hidden and intermediate widths divisible by 128"
-        )
-    # Input offsets stay int32 in the copies (buffer loads take 32-bit
-    # offsets); both inputs are bounded here instead.
-    if max(x.numel(), routes * intermediate) >= 2**31:
-        raise ValueError("relu2 route inputs must hold fewer than 2^31 elements")
 
 
 def launch_gluon_relu2_moe_routes_gfx950(
@@ -500,7 +470,7 @@ def launch_gluon_relu2_moe_routes_gfx950(
     the direct-to-LDS copies.
 
     Args:
-        x: Contiguous BF16 input [tokens, H].
+        x: Contiguous BF16 input [tokens, H], smaller than 2 GiB.
         topk_ids: Global expert IDs [tokens, top_k], in route order.
         expert_start: Global ID of the first of the E consecutive local experts.
         up: Packed MXFP4 bytes [E, I, H / 2].
@@ -516,25 +486,40 @@ def launch_gluon_relu2_moe_routes_gfx950(
     """
     routes = topk_ids.numel()
     hidden = x.size(1)
-    _check_sizes(x, routes, hidden, up.size(1))
+    local_experts, intermediate = up.size(0), up.size(1)
+    # 128-aligned widths also make every output width a multiple of the
+    # tiles' BLOCK_N, so only K tails are masked.
+    if hidden % 128 or intermediate % 128:
+        raise ValueError(
+            "Gluon relu2 routes need hidden and intermediate widths divisible by 128"
+        )
+    # The up projection gathers rows of x with 32-bit buffer offsets.
+    if x.numel() * x.element_size() >= 2**31:
+        raise ValueError("Gluon relu2 routes need an input x smaller than 2 GiB")
     if routes == 0:
         return torch.empty((0, hidden), dtype=output_dtype, device=x.device)
-    # Each row tile streams its expert's weights once: decode batches (a few
-    # routes per expert) take 16- or 32-row tiles, prefill batches 64-row
-    # tiles.
-    block_rows = _block_rows(routes)
-    local_experts, intermediate = up.size(0), up.size(1)
-    outputs, sorted_routes, starts, tile_ends = plan_relu2_routes_gfx950(
-        topk_ids, expert_start, local_experts, block_rows, hidden, output_dtype
+    # Taller row tiles once an expert's routes span several 16-row tiles, each
+    # streaming its weights: past 3072 routes over 256 experts.
+    block_rows = 16 if routes <= 3072 else 32 if routes <= 4096 else 64
+    outputs, sorted_routes, starts, tile_ends = (
+        launch_gluon_relu2_moe_routes_plan_gfx950(
+            topk_ids, expert_start, local_experts, block_rows, hidden, output_dtype
+        )
     )
+    # The activations in plan order, at most one row a route.
     activated = torch.empty((routes, intermediate), device=x.device, dtype=x.dtype)
     # Each nonempty expert has at most one partial tile. A static upper bound
     # keeps the launch graph-capturable even when routes change every step.
     tile_bound = min(routes, routes // block_rows + local_experts)
-    up_tile, down_tile = _TILES[block_rows]
-    for inp, w, scale, dst, routes_per_input, relu2, tiles in (
-        (x, up, up_scale, activated, topk_ids.size(1), True, up_tile),
-        (activated, down, down_scale, outputs, 1, False, down_tile),
+    # (BLOCK_N, BLOCK_K, STAGES, COPY_FIRST) of the up and down projections.
+    up_tile, down_tile = {
+        16: ((64, 512, 2, True), (128, 256, 3, False)),
+        32: ((128, 256, 2, False), (128, 256, 2, False)),
+        64: ((128, 128, 2, False), (128, 128, 2, False)),
+    }[block_rows]
+    for inp, w, scale, dst, up_projection, tiles in (
+        (x, up, up_scale, activated, True, up_tile),
+        (activated, down, down_scale, outputs, False, down_tile),
     ):
         block_n, block_k, stages, copy_first = tiles
         gluon_relu2_moe_routes_gfx950[
@@ -550,17 +535,17 @@ def launch_gluon_relu2_moe_routes_gfx950(
             N=dst.size(1),
             K=inp.size(1),
             EXPERTS=local_experts,
-            ROUTES_PER_INPUT=routes_per_input,
-            APPLY_RELU2=relu2,
+            ROUTES_PER_INPUT=topk_ids.size(1),
+            UP=up_projection,
             BLOCK_E=triton.next_power_of_2(local_experts),
             BLOCK_M=block_rows,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
             STAGES=stages,
-            # 16x16x32 MFMAs for decode tiles, 32x32x16 for prefill tiles.
+            # 16x16x32 MFMAs for 16- and 32-row tiles, 32x32x16 for 64-row tiles.
             INSTR_M=32 if block_rows == 64 else 16,
             COPY_FIRST=copy_first,
-            num_warps=_NUM_WARPS,
+            num_warps=4,
             **extern_compile_options(),
         )
     return outputs

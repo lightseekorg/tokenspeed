@@ -104,6 +104,21 @@ def test_ids_outside_the_local_range_contribute_zero(start):
     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
+def test_int64_ids_past_int32_contribute_zero():
+    """int64 ids whose low 32 bits fall in the local range are not local."""
+    routes, ids, weights, scale, start = _inputs(
+        7, 8, 1024, 96, torch.int64, torch.float32, 3
+    )
+    ids[0, 0] = 2**32 + start
+    ids[1, 3] = 2**32 + start + 5
+    ids[2, 1] = -(2**32) + start + 1
+    got = launch_gluon_expert_norm_combine_gfx950(
+        routes, ids, weights, scale, start, EPS
+    )
+    want = triton_expert_norm_combine(routes, ids, weights, scale, start, EPS)
+    torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 def test_no_recompile_across_token_counts_with_six_slots():
     def run(tokens):
         routes, ids, weights, scale, start = _inputs(
