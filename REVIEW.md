@@ -150,10 +150,11 @@ deliberate deviations in the same change.
 
 ## Claude workflow setup and operation
 
-[The workflow](.github/workflows/claude-code-review.yml) runs both automatic
-reviews and `@claude` replies on the self-managed runner scale set
-`org-k8s-runner-cpu`. Grant this repository access to that runner set and install
-the [Claude GitHub App](https://github.com/apps/claude) for this repository.
+[The workflow](.github/workflows/claude-code-review.yml) runs only when someone
+mentions `@claude`; it does not review pull requests automatically. It runs on
+the self-managed runner scale set `org-k8s-runner-cpu`. Grant this repository
+access to that runner set and install the
+[Claude GitHub App](https://github.com/apps/claude) for this repository.
 The workflow uses the app's short-lived token for reviews and replies.
 
 As in the SMG workflow, provide `ANTHROPIC_API_KEY` through the runner pod's
@@ -163,12 +164,7 @@ Claude action. Do not commit the key or print it in logs. The runner needs Git,
 prerequisites for `anthropics/claude-code-action@v1`. The workflow installs the
 Linux AMD64 GitHub CLI (`gh`) if it is missing.
 
-Automatic reviews run for same-repository pull requests on `opened`,
-`synchronize` (new commits), and `reopened`, including drafts. The workflow
-skips fork PRs and runs triggered by `dependabot[bot]`. It also skips PR
-events when all changed paths match `*.md`, `docs/**`, or `*.lock`.
-
 Mention `@claude` in a new issue/PR conversation comment or inline PR review
-comment to request a reply. Both jobs load the official `pr-review-toolkit`
-plugin. This CPU runner reviews source and CI evidence. GPU tests remain in
-the repository's existing CI workflows.
+comment to request a review or a reply. The job loads the official
+`pr-review-toolkit` plugin. This CPU runner reviews source and CI evidence. GPU
+tests remain in the repository's existing CI workflows.
