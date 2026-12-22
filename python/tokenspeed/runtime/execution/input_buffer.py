@@ -48,6 +48,8 @@ from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 
 
@@ -88,9 +90,13 @@ class InputBuffers:
         # (_mean_context_len; 0 when no drafter reads it).
         self.mean_context_len = 0
         # Its decode rows' part: the mean cached length of the last decode
-        # batch the host read; the copies in flight, by staging parity.
+        # batch the host read; the copies in flight (event, summed seq lens,
+        # rows, tokens), by the parity of the staging that made them.
         self._decode_context = 0
-        self._context_copies: list[tuple | None] = [None, None]
+        self._context_copies: list[
+            tuple[torch.cuda.Event, torch.Tensor, int, int] | None
+        ] = [None, None]
+        # The stagings that read the estimate so far.
         self._stagings = 0
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
@@ -494,7 +500,11 @@ class InputBuffers:
         return decode_ids
 
     def _mean_context_len(
-        self, prefix_lens, input_lengths, batch_size: int, num_extends: int
+        self,
+        prefix_lens: Sequence[int],
+        input_lengths: Sequence[int],
+        batch_size: int,
+        num_extends: int,
     ) -> int:
         """The batch's mean cached length: each extend row's tokens through
         its chunk, and for the decode rows the mean the device held for the
@@ -526,6 +536,7 @@ class InputBuffers:
         total.copy_(self.seq_lens_buf[:batch_size].sum(), non_blocking=True)
         event = torch.cuda.Event()
         event.record()
+        # This staging's parity: _mean_context_len counted the staging.
         parity = (self._stagings - 1) % 2
         self._context_copies[parity] = (event, total, batch_size, total_tokens)
 

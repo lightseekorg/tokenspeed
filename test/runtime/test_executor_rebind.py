@@ -327,6 +327,30 @@ def test_the_drafter_hooks_take_the_pool_and_drop_what_named_the_old_one(monkeyp
         producer.set_cache_pool(None)
 
 
+@pytest.mark.parametrize("reads", [True, False])
+def test_arming_draft_trees_tells_the_input_buffers_whether_the_drafter_reads_the_context(
+    monkeypatch, reads
+):
+    """The input buffers estimate a batch's mean cached length only for a
+    drafter that reads it (an EAGLE-Harness table varying with context)."""
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cpu"
+    executor.config = SimpleNamespace(spec_topk=2, spec_num_steps=3, spec_num_tokens=8)
+    executor.runtime_states = Mock(
+        has_request_token_history=False, ngram_accepted_tokens=None
+    )
+    executor.sampling_backend = SimpleNamespace(supports_tree_verify=True)
+    executor.attn_backend, executor.draft_attn_backend = Mock(), Mock()
+    executor.drafter = Mock(reads_mean_context_len=reads)
+    executor.input_buffers = SimpleNamespace(reads_mean_context_len=not reads)
+    monkeypatch.setattr(module, "resolve_tree_support", lambda target, draft: None)
+
+    executor._init_tree_spec(max_bs=4)
+
+    executor.drafter.bind_tree.assert_called_once_with(executor.tree_spec)
+    assert executor.input_buffers.reads_mean_context_len is reads
+
+
 def test_a_drafter_that_captures_a_prefill_graph_declares_and_releases_it():
     for name in (
         "deepseek_v41_dspark",

@@ -196,7 +196,8 @@ only the draft's K/V (`[0]`: W=0 at every context). For example,
 96 below 3072 tokens of context. The host reads each round's entry, its cap
 or W=0, from the batch size and the batch's mean cached length, which it
 reads before the round without waiting for the device (a decode batch's from
-two forwards before). Large batches of short contexts gain from it when the
+two forwards before, so the two decode forwards after a prefill read the
+batch's mean from before the prefill joined it). Large batches of short contexts gain from it when the
 target's verify, not acceptance, bounds the throughput; the root verify's
 attention grows with the context, so at long contexts drafting wins again.
 
