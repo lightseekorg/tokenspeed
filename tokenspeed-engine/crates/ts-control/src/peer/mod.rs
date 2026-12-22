@@ -180,7 +180,7 @@ pub enum PeerError {
 pub struct PeerRound {
     /// The agreed peer clock.
     pub now_us: i64,
-    /// The holder's changes first, then the reader's answers and landings.
+    /// Reader feedback in agreed order. The offer protocol applies holder votes separately.
     pub events: Vec<PeerEventView>,
     /// Confirmed remote intervals for per-request usage attribution.
     pub landed: Vec<(String, i32, i32)>,

@@ -834,6 +834,52 @@ fn a_held_host_store_is_unplanned_work_until_a_plan_emits_it() {
     assert!(scheduler.can_clear_cache());
 }
 
+#[test]
+fn advance_peer_rejects_a_holder_lookup_without_applying_the_round() {
+    use ts_scheduler::{PeerEventKind, PeerEventView};
+
+    interpreter();
+    let code = HOLDING_SCHEDULER.replace(
+        "result = ts.Scheduler(cfg)",
+        r#"cfg.peer_config = ts.PeerConfig(
+    name="reader", incarnation=1, max_leases=8, soft_pin_us=1000, hard_pin_us=1000,
+    lookup_timeout_us=100, min_fetch_tokens=16, landing_tier=ts.PeerLandingTier.Host,
+    max_host_landing_bytes=64, host_ready_timeout_us=1000, versioned_shards=True,
+    host_block_bytes=[1], host_rank_count=1)
+result = ts.Scheduler(cfg)"#,
+    );
+    let mut reader = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    let mut request = spec("r", (1..=33).collect());
+    request.peer_holder = "holder".into();
+    reader.submit_requests(&[request]).unwrap();
+    reader.prepare_prefetch();
+    let lookup = reader.take_peer_lookups().pop().unwrap();
+    let miss = PeerEventView {
+        kind: PeerEventKind::LookupAnswered,
+        lease: lookup.lease,
+        prefix_hashes: Vec::new(),
+        tokens: Vec::new(),
+        max_tokens: 0,
+        pages: Vec::new(),
+        num_tokens: 0,
+        checkpoint: Vec::new(),
+        request_id: String::new(),
+    };
+    let query = PeerEventView {
+        kind: PeerEventKind::Lookup,
+        prefix_hashes: lookup.prefix_hashes,
+        tokens: lookup.tokens,
+        max_tokens: lookup.max_tokens,
+        ..miss.clone()
+    };
+    assert!(reader.advance_peer(2, &[miss.clone(), query]).is_err());
+    assert_eq!(reader.peer_stats().looking_requests, 1);
+
+    // Retry the same answer at an earlier time to check that the clock stayed put.
+    reader.advance_peer(1, &[miss]).unwrap();
+    assert_eq!(reader.peer_stats().looking_requests, 0);
+}
+
 /// A small scheduler with the L3 tier and its storage credits.
 const STORAGE_SCHEDULER: &str = r#"
 import tokenspeed_scheduler as ts

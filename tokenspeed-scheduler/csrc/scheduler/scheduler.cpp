@@ -175,7 +175,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     if (checkpoints_.retention.demote_superseded && has_state_group) {
         checkpoint_lineage_.emplace();
     }
-    coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value() || config_.peer_config.has_value());
+    coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value());
     if (config_.peer_config) {
         next_peer_lease_ = config_.peer_config->incarnation << 32;
     }

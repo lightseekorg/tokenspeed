@@ -269,20 +269,22 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
                     .lease = FromView(event.lease),
                     .num_tokens = event.num_tokens,
                     .checkpoint = {event.checkpoint.begin(), event.checkpoint.end()}});
-                break;
+                continue;
             case PeerEventKind::TargetRetired:
                 execution_event.With(tokenspeed::cache::PeerTargetRetired{.lease = FromView(event.lease)});
-                break;
+                continue;
             case PeerEventKind::FetchFrozen:
             case PeerEventKind::FetchDone:
                 execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
                                                                       .num_tokens = event.num_tokens,
                                                                       .lease = FromView(event.lease),
                                                                       .frozen = event.kind == PeerEventKind::FetchFrozen});
+                continue;
+            case PeerEventKind::Lookup:
                 break;
-            default:
-                throw std::invalid_argument("advance_peer requires reader feedback");
         }
+        // CXX also permits values outside the declared enum variants.
+        throw std::invalid_argument("advance_peer requires reader feedback");
     }
     scheduler.Advance(execution_event);
 }

@@ -1447,9 +1447,9 @@ impl Scheduler {
         ffi::apply_shared_l2_answers(self.pinned(), answers)
     }
 
-    /// Feed the round head's peer events back: the agreed peer clock, then
-    /// the events in the order the replica agreed on (peer prefix sharing,
-    /// `docs/rfcs/0004-peer-prefix-sharing.md`).
+    /// Advance the agreed peer clock, then apply reader feedback in order.
+    /// If the round includes a holder lookup, reject it before advancing
+    /// the clock or applying any feedback.
     pub fn advance_peer(
         &mut self,
         now_us: i64,
