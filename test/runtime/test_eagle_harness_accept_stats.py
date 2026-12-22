@@ -20,12 +20,11 @@
 
 """EAGLE-Harness acceptance curves (CPU)."""
 
-import itertools
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import pytest  # noqa: E402
 import torch  # noqa: E402
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
@@ -47,42 +46,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.offline_w import (  # no
     build_w_table,
     parse_accept_logs,
 )
-
-
-class _Event:
-    """A round open's timing event, recorded at ``t`` seconds."""
-
-    def __init__(self, t: float, done: bool = True) -> None:
-        self.t = t
-        self.done = done
-
-    def query(self) -> bool:
-        return self.done
-
-    def synchronize(self) -> None:
-        self.done = True
-
-    def elapsed_time(self, end: "_Event") -> float:
-        return 1000 * (end.t - self.t)
-
-
-def _clock(monkeypatch, times, done: bool = True) -> list[_Event]:
-    """Opens record events at ``times`` (seconds), which the device has
-    reached (``done``) or not; returns them."""
-    clock = iter(times)
-    events = []
-
-    def start() -> _Event:
-        events.append(_Event(next(clock), done))
-        return events[-1]
-
-    monkeypatch.setattr(accept_stats, "_round_start", start)
-    return events
-
-
-@pytest.fixture(autouse=True)
-def _rounds_of_10ms(monkeypatch):
-    _clock(monkeypatch, (0.01 * i for i in itertools.count()))
 
 
 def _stats() -> AcceptStats:
@@ -142,7 +105,10 @@ def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
     # One request's tree rounds rank flat (the policy's tiny batch): its
     # flattened scores are its own, so the curve counts them, and the
     # offline build makes the batch size's row from the logged curve.
-    _clock(monkeypatch, (0.02 * i for i in range(MIN_ROUNDS + 2)))
+    clock = iter(0.02 * i for i in range(MIN_ROUNDS + 2))
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
     stats = _stats()
     ranked = torch.arange(1, 9, dtype=torch.float32)
     stats.open_round(1, extends=False, skip=False)
@@ -187,7 +153,10 @@ def test_rounds_book_under_the_row_their_batch_reads():
 def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
     # 15 requests, cost data at 12 and 16: the rounds build row 12, which
     # 15 requests read (row 16 starts at 16).
-    _clock(monkeypatch, (0.02 * i for i in range(MIN_ROUNDS + 2)))
+    clock = iter(0.02 * i for i in range(MIN_ROUNDS + 2))
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
     cpu = torch.device("cpu")
     stats = AcceptStats(8, booked_batch_sizes((12, 16), 16), 16, cpu)
     ranked = torch.arange(1, 9, dtype=torch.float32)
@@ -274,7 +243,10 @@ def _clocked(monkeypatch, opens: list[tuple[int, bool, float]]) -> AcceptStats:
     times = []
     for _, _, ms in opens:
         times.append((times[-1] if times else 0.0) + ms / 1000)
-    _clock(monkeypatch, times)
+    clock = iter(times)
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
     stats = _stats()
     for bs, extends, _ in opens:
         stats.open_round(bs, extends=extends, skip=False)
@@ -283,24 +255,29 @@ def _clocked(monkeypatch, opens: list[tuple[int, bool, float]]) -> AcceptStats:
 
 
 def test_the_round_after_a_batch_change_books_no_time(monkeypatch):
-    """Settled rounds alone book: not the first clean round after a prefill
-    joined the batch, nor the round after a batch size change or the join
-    itself."""
+    """The host runs a forward ahead of the device: the first clean round
+    after a prefill joined the batch also holds the device time of the
+    join's verify (the full window), so it books nothing; nor does the
+    round after a batch size change or the join itself."""
     steady = [(3, False, 10.0)] * 3
     join = [(1, True, 12.0), (3, False, 6.0), (3, False, 40.0)]
     stats = _clocked(monkeypatch, steady + join + steady)
     # The 10 ms rounds alone book (3 requests book under row 4): not the
     # first (nothing settled before it), the join, the round it joined nor
-    # the first clean round after the join (40 ms).
+    # the 40 ms one holding the join's verify.
     assert stats.summary() == "bs4 w8 4r 10.00ms"
     shrink = [(3, False, 10.0)] * 3 + [(2, False, 30.0), (2, False, 30.0)]
     stats = _clocked(monkeypatch, shrink + [(2, False, 10.0)] * 2)
     assert stats.summary() == "bs2 w8 2r 10.00ms | bs4 w8 1r 10.00ms"
 
 
-def test_the_round_after_a_width_change_books_no_time():
-    """A round verified at another width than the round before it books
-    nothing."""
+def test_the_round_after_a_width_change_books_no_time(monkeypatch):
+    """A round's time holds the verify before it: a round verified at
+    another width than the round before it books nothing."""
+    clock = iter(0.01 * i for i in range(6))
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
     stats = _stats()
     for width in (8, 8, 8, 4, 4, 4):
         stats.open_round(2, extends=False, skip=False)
@@ -310,10 +287,14 @@ def test_the_round_after_a_width_change_books_no_time():
     assert stats.summary() == "bs2 w4 1r 10.00ms | bs2 w8 2r 10.00ms"
 
 
-def test_an_interrupted_round_books_no_time():
+def test_an_interrupted_round_books_no_time(monkeypatch):
     """A forward that opens no round (a prefill-only forward of mid-chunk
     extends) or a host sync logging the curves inside a round: neither the
     round nor the next books its time; the curve still books."""
+    clock = iter(0.01 * i for i in range(7))
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
     stats = _stats()
     flat = torch.zeros(1, dtype=torch.int32)
     stats.path[:2] = torch.tensor([[0] + [-1] * 7, [8] + [-1] * 7], dtype=torch.int32)
@@ -326,21 +307,3 @@ def test_an_interrupted_round_books_no_time():
     # Opens 0-6: the round opened at 2 is interrupted, the one at 3 unsettled.
     text = stats.summary()
     assert text.startswith("bs2 w8 3r 10.00ms 12q "), text
-
-
-def test_a_round_books_its_time_once_the_device_reaches_the_next_open(
-    monkeypatch,
-):
-    """Opens do not wait for the device: a round's time books once its next
-    open's event has completed, or at the summary, which waits."""
-    events = _clock(monkeypatch, (0.01 * i for i in range(5)), done=False)
-    stats = _stats()
-    for i in range(5):
-        stats.open_round(2, extends=False, skip=False)
-        stats.verify_width(8)
-        # The device reaches opens 0-3 before the next open.
-        events[-1].done = i < 4
-    # Opens 0-4: the rounds opened at 1 and 2 book (the first is unsettled),
-    # not the one at 3, whose next open the device has not reached.
-    assert stats._times == {(2, 8): [2, pytest.approx(0.02)]}
-    assert stats.summary() == "bs2 w8 3r 10.00ms"

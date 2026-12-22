@@ -244,10 +244,10 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --speculative-data-path RUN --sampling-backend triton > acc_c64.log 2>&1
    ```
 
-   It books the device time of settled rounds only (a round's drafting and
-   the verify of its tree, timed by events on the forward stream): the batch
-   size held, with no prefill, from the round before to the round after, at
-   one verify width.
+   It books the host time of settled rounds only: the batch size held, with
+   no prefill, from the round before to the round after, at one verify width
+   (the host runs a forward ahead of the device, so a round's time also holds
+   the verify before it).
 
    For W=0, also log W=0 rounds' time: the same runs with every round W=0
    (`TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}'`),

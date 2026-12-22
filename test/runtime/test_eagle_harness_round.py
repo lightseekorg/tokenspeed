@@ -2974,9 +2974,7 @@ def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
         round_(kind != "eager")
     assert booked[1] < NODES and booked[3] < NODES
     bucket = booked_bs[1]
-    # A round books its time only when the round before it verified at its
-    # width; the summary waits for the device's times.
-    stats.summary()
+    # A round's time holds the verify before it: it books only at that width.
     rounds_at = {}
     for before, width in zip(booked, booked[1:]):
         if width == before:
@@ -2987,7 +2985,6 @@ def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
     }
 
     def booked_rounds(mid_chunk: int | None) -> int:
-        stats.summary()
         before = sum(t[0] for t in stats._times.values())
         with monkeypatch.context() as m:
             # One full-window capacity: every round verifies at one width.
@@ -3002,7 +2999,6 @@ def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
                     drafter.input_buffers.all_extends_mid_chunk = True
                     drafter.finish_round(rounds.decode_ctx(1), None)
                     drafter.input_buffers.all_extends_mid_chunk = False
-        stats.summary()
         return sum(t[0] for t in stats._times.values()) - before
 
     booked_rounds(None)
