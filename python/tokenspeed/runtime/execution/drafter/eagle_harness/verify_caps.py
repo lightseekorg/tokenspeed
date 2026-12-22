@@ -299,25 +299,26 @@ def run_dir_w_table(window: int) -> str:
 # comment states: batches within it were timed on decode graphs, batches
 # past it eagerly, as they serve.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
-    # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, at capture size 256
-    # (--max-num-seqs 256), built from cost data to 16k tokens (8k from 192
-    # requests) and the curves of a chat (60 rounds, c1-c256) and an
-    # 8k-prefix (c32, c64) benchmark: width 16 below 24 requests (0.3-18%
-    # ahead of 8), at 24 below 7k tokens of context (within 1.1% of 8), and
-    # at 128 from 6k (within 0.2%); 8 elsewhere (3-17% ahead of 16 from 32 to
-    # 96 requests, within 0.9% at 128). W=0 from 192 requests below 6k tokens
-    # of context (+30% at 192 and +26% at 256 with no context; run eagerly
-    # at the default capture size of 80, +21% and +30%); at 96 it loses 10%.
-    # The build's W=0 at 128 below 2k (+3.5% with no context, a tie at 1k)
-    # is width 8 here: run eagerly, it is 21% slower than width 8.
+    # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, calibrated at capture size
+    # 256 equal to --max-num-seqs 256 (every batch on decode graphs), built
+    # from cost data to 16k tokens (8k from 192 requests) and the settled
+    # round times and curves of a chat (60 rounds, c1-c256) and an 8k-prefix
+    # (c32, c64) benchmark: width 16 below 12 requests (9-18% ahead of 8 at
+    # 1-4 and 8-11 requests; at 5-7 the two are within 5.2%, and 8 takes
+    # some contexts), 8 from 12 (1-14% ahead of the next width). W=0 from 192
+    # requests below 2k tokens of context (+7% at 192 and 256 with no
+    # context, +2.5% and +1.9% at 1k); with no context, at 128 it loses 5%
+    # and at 96 14%, more at longer contexts.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
         {
             "step": 1024,
             "caps": {
-                "24": [16, 16, 16, 16, 16, 16, 16, 8],
-                "32": [8],
-                "128": [8, 8, 8, 8, 8, 8, 16],
-                "192": [0, 0, 0, 0, 0, 0, 8],
+                "5": [16] * 8 + [8, 16, 16, 8],
+                "6": [16, 16, 8],
+                "7": [16] * 7 + [8],
+                "8": [16],
+                "12": [8],
+                "192": [0, 0, 8],
             },
             "window": 16,
             "capture_size": 256,
@@ -329,7 +330,9 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # at every context (8 also at 3 requests from 14k, 12 from 1k and 24 from
     # 11k, within 2.3% of 16). W=0 from 192 requests below 7k tokens of
     # context (+79% at 192 and +26% at 256 with no context); at 96 and 128
-    # it loses 7-28%.
+    # it loses 7-28%. Its logs also booked rounds that had not settled
+    # (right after a prefill or a batch size change, or at a verify width
+    # change), so its margins are less exact than H16's.
     ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
         {
             "step": 1024,

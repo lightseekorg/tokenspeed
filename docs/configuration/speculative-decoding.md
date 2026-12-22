@@ -288,15 +288,18 @@ run directory that serving reads (`--speculative-data-path RUN`):
    `--max-context` limits the table's contexts to those up to it (default:
    as far as the cost data measured). The shipped Qwen3.8-27B tables are
    such builds from chat (c1-c256) and 8k-prefix (c32, c64) curves (192 and
-   256 requests measured to 8k). H16 is built at
-   `--max-num-seqs 256 --max-cudagraph-capture-size 256`: W=0 from 192
-   requests below 6k tokens of context (eager W=0 wins there too at the
-   default capture size). The build's W=0 at 128 below 2k (+3.5%) ships as
-   width 8: an eager W=0 round of 128 requests takes 36 ms, against 27 ms
-   on graphs, and loses 21% to width 8. H32 is built at the default capture
-   size of 80 (window 32 runs out of memory capturing at 256): W=0 from 192
-   requests below 7k; at 96 and 128 it loses 7-28%. Batches that large need
-   `--max-num-seqs` above its default of 80.
+   256 requests measured to 8k). H16 is built with the capture size equal
+   to `--max-num-seqs` (`--max-num-seqs 256 --max-cudagraph-capture-size
+   256`, every batch on decode graphs): width 16 below 12 requests, 8 from
+   12, and W=0 from 192 requests below 2k tokens of context (+7% with no
+   context; at 128 it loses 5%). Serve it at that capture size: at a
+   capture size below 192, its W=0 rounds of 192 requests or more run
+   eagerly, which the build did not time, and the server warns at startup.
+   H32 is built at the default capture size of 80
+   (window 32 runs out of memory capturing at 256) from logs that also
+   booked rounds that had not settled: W=0 from 192 requests below 7k; at
+   96 and 128 it loses 7-28%. Batches that large need `--max-num-seqs`
+   above its default of 80.
 
 Serving then reads, the first that applies:
 
@@ -310,9 +313,9 @@ Serving then reads, the first that applies:
   EAGLE-4 on MI355X, at window 16 and 32:
 
   ```json
-  {"step": 1024, "caps": {"24": [16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
-   "128": [8, 8, 8, 8, 8, 8, 16], "192": [0, 0, 0, 0, 0, 0, 8]}, "window": 16,
-   "capture_size": 256}
+  {"step": 1024, "caps": {"5": [16, 16, 16, 16, 16, 16, 16, 16, 8, 16, 16, 8],
+   "6": [16, 16, 8], "7": [16, 16, 16, 16, 16, 16, 16, 8], "8": [16], "12": [8],
+   "192": [0, 0, 8]}, "window": 16, "capture_size": 256}
   {"step": 1024, "caps": {"3": [32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 8],
    "4": [16], "5": [32], "6": [16], "12": [16, 8], "16": [16],
    "24": [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 8], "32": [8],

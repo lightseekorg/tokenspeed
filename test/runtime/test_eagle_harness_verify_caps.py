@@ -182,18 +182,18 @@ def test_w_table_w0_priced_on_graphs_a_server_lacks() -> None:
 
 def test_measured_target_runs_its_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
-    caps = [table.cap(bs, 0, 16) for bs in (1, 23, 24, 31, 32, 127)]
+    caps = [table.cap(bs, 0, 16) for bs in (1, 4, 5, 11, 12, 191)]
     assert caps == [16, 16, 16, 16, 8, 8]
-    assert table.cap(24, 7 * 1024 - 1, 16) == 16 and table.cap(24, 7 * 1024, 16) == 8
-    assert table.cap(128, 6 * 1024 - 1, 16) == 8
-    assert table.cap(128, 6 * 1024, 16) == table.cap(191, 64 * 1024, 16) == 16
-    # W=0 from 192 requests below 6k tokens of context; width 8 at 128 below
-    # 2k, where a capture size below 128 would run W=0 eagerly.
+    assert table.cap(6, 2 * 1024 - 1, 16) == 16 and table.cap(6, 2 * 1024, 16) == 8
+    assert table.cap(7, 7 * 1024 - 1, 16) == 16 and table.cap(7, 64 * 1024, 16) == 8
+    assert table.cap(5, 8 * 1024, 16) == 8 and table.cap(5, 9 * 1024, 16) == 16
+    assert table.cap(11, 64 * 1024, 16) == 16 and table.cap(128, 64 * 1024, 16) == 8
+    # W=0 from 192 requests below 2k tokens of context.
     assert table.w0_from == 192
-    assert table.w0(192, 6 * 1024 - 1) and table.w0(256, 6 * 1024 - 1)
+    assert table.w0(192, 2 * 1024 - 1) and table.w0(256, 2 * 1024 - 1)
     assert not table.w0(128, 0) and not table.w0(191, 0)
-    assert not table.w0(192, 6 * 1024) and not table.w0(256, 6 * 1024)
-    assert table.cap(192, 6 * 1024, 16) == table.cap(128, 0, 16) == 8
+    assert not table.w0(192, 2 * 1024) and not table.w0(256, 2 * 1024)
+    assert table.cap(192, 2 * 1024, 16) == table.cap(128, 0, 16) == 8
     assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
 
