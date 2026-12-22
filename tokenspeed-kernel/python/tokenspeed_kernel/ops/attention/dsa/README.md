@@ -1319,9 +1319,13 @@ Zero-RoPE sparse multi-query attention (NemoChonk: `head_dim=256`, 1 KV head,
   `deep_gemm_dsa_index_candidates` accept these folded FP8 queries and pad
   4-, 8-, or 16-head inputs with zeros to DeepGEMM's 32-head ABI. For decode,
   `deep_gemm_dsa_decode_topk_narrow` and `triton_dsa_decode_topk_fp8_narrow`
-  serve 4 and 8 index heads and declare `folded_query_weights`, so a
-  `dsa_plan` built from the indexer's BF16 inputs accepts the folded queries
-  when the logits are FP32. The wider registrations keep BF16 queries only.
+  serve 4 and 8 index heads, take E4M3 queries with FP32 weights and declare
+  `folded_query_weights`. Build the decode plan from those folded inputs
+  (`DSADecodeTopKConfig(q_dtype=torch.float8_e4m3fn,
+  weights_dtype=torch.float32, logits_dtype=torch.float32, ...)`), as the DSA
+  backend does for `DSAConfig.index_query_fp8`: a plan built from BF16 inputs
+  can select a scorer that cannot take E4M3 queries (the gfx950 and gfx1250
+  Gluon scorers). The wider registrations keep BF16 queries only.
 * **Core attention leaves**: callers use `dsa_sparse_mqa_decode` /
   `dsa_sparse_mqa_prefill` (same arguments as `dsa_decode` / `dsa_prefill`,
   which never select sparse MQA) with native `[tokens, heads, 256]` BF16

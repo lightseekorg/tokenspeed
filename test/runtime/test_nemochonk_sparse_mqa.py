@@ -294,6 +294,7 @@ def test_sparse_mqa_fp8_indexer_requires_fp32_logits(
     plans for folded E4M3 queries."""
     from dataclasses import dataclass, replace
 
+    from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
     from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 
     @dataclass(frozen=True)
@@ -326,6 +327,21 @@ def test_sparse_mqa_fp8_indexer_requires_fp32_logits(
         return
     config = DSAConfig.generate(server_args, model_config)
     assert config.kv_cache_quant_method == "fp8_packed"
+
+    # The spec the DSA backend plans decode from carries the checkpoint's flag.
+    monkeypatch.setattr(
+        MLAConfig, "_spec_kwargs", classmethod(lambda cls, *args, **kwargs: {})
+    )
+    monkeypatch.setattr(
+        dsa_configs, "dsa_padded_prefill_replay", lambda *args, **kwargs: False
+    )
+    model_config.index_topk = 2048
+    model_config.index_head_dim = 128
+    model_config.index_n_heads = 4
+    model_config.index_k_format = "fp8_scaled"
+    spec = DSAConfig._spec_kwargs(server_args, model_config, False)
+    assert spec["index_query_fp8"] is fp8_indexer
+    assert spec["sparse_mqa"] is True
 
 
 def test_nemochonk_cache_refuses_a_bf16_gdp_state() -> None:
