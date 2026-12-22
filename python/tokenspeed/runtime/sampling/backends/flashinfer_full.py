@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.sampling.flashinfer import (
     top_p_renorm_prob,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
+    apply_penalties_logit_bias_inplace,
     gather_and_expand_scalars,
     min_p_renorm_prob,
 )
@@ -54,7 +55,6 @@ from tokenspeed.runtime.sampling.backends.flashinfer import (
     canonical_greedy_tokens,
     canonical_greedy_verify,
 )
-from tokenspeed.runtime.sampling.backends.full_base import counts_for_sampling_rows
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs
@@ -88,7 +88,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
       * Per-batch-row bf16 penalty scalars flowing through SamplingBatchInfo.
 
     sample() / verify() apply (in order, BEFORE temperature/softmax):
-      1. repetition (multiplicative): logits = where(count>0,
+      1. repetition (multiplicative), on counted and prompt tokens:
+         logits = where(count>0 | in_prompt,
          where(logits>0, logits/rep, logits*rep), logits)
       2. frequency + presence (additive):
          logits -= freq_pen * count + pres_pen * (count>0)
@@ -102,6 +103,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
 
     # verify() here adds penalties and logit processors with no tree path yet.
     supports_tree_verify = False
+    needs_prompt_tokens = True
 
     _SUPPORTS_DP_VERIFY = False
 
@@ -150,6 +152,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         self._rep_pen_pool = torch.full(
             (pool_rows,), 1.0, dtype=torch.bfloat16, device=config.device
         )
+        self._init_prompt_mask(pool_rows)
 
     # ------------------------------------------------------------------
     # Lifecycle hooks
@@ -170,6 +173,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         # Zero the slot's count row (history from the previous occupant is
         # no longer applicable).
         self._counts[pool_idx].fill_(0)
+        self._prompt_mask[pool_idx].fill_(0)
 
         # Zero + scatter logit_bias for the new rid. Zeroing the whole row
         # first rather than diffing because the previous occupant's bias
@@ -206,6 +210,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         return [
             *super().slot_state_rows(slot),
             self._counts[slot],
+            self._prompt_mask[slot],
             self._logit_bias[slot],
             self._min_p_pool[slot],
             self._freq_pen_pool[slot],
@@ -217,6 +222,16 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
     # Penalty + bias application (shared by sample and verify)
     # ------------------------------------------------------------------
 
+    def _penalty_input(self, logits: torch.Tensor) -> torch.Tensor:
+        """The tensor the in-place penalties may overwrite.
+
+        With ``--enable-output-logprobs`` the pre-penalty logits are read
+        after sampling (the sampled token's logprob, and the top logprobs via
+        ``next_token_logits``, which ``.float()`` does not copy for fp32
+        logits), so the penalties then run on a copy.
+        """
+        return logits.clone() if self.config.enable_output_logprobs else logits
+
     @nvtx_range("sampling:penalties", color="yellow")
     def _apply_penalties_and_bias(
         self,
@@ -224,39 +239,28 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         sampling_info: SamplingBatchInfo,
         candidates: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        pool_idx = sampling_info.req_pool_indices
-        if candidates is not None and candidates.shape[1] > 1:
-            pool_idx = torch.repeat_interleave(pool_idx, candidates.shape[1], dim=0)
-        counts = counts_for_sampling_rows(self._counts, pool_idx, candidates)
-        active = counts > 0
-        counts_f = counts.to(logits.dtype)
-        active_f = active.to(logits.dtype)
+        """Apply penalties and logit_bias to ``logits`` in place.
 
-        # Gather per-request penalty scalars from the pool. [bs*N] → [bs*N, 1]
-        # for broadcast against [bs*N, V] logits.
-        rep = (
-            self._rep_pen_pool.index_select(0, pool_idx).to(logits.dtype).unsqueeze(-1)
+        One fused pass (the kernel triton_full uses): it reads the packed
+        prompt mask only on rows whose repetition_penalty is not 1 and
+        allocates no [rows, vocab] temporaries. Callers that keep the raw
+        logits clone them first.
+        """
+        num_tokens_per_req = 1 if candidates is None else candidates.shape[1]
+        return apply_penalties_logit_bias_inplace(
+            logits,
+            self._req_pool_indices_for_kernels(
+                sampling_info.req_pool_indices, logits.shape[0] // num_tokens_per_req
+            ),
+            self._counts,
+            self._logit_bias,
+            self._freq_pen_pool,
+            self._pres_pen_pool,
+            self._rep_pen_pool,
+            num_tokens_per_req=num_tokens_per_req,
+            candidates=candidates,
+            prompt_mask=self._prompt_mask,
         )
-        freq = (
-            self._freq_pen_pool.index_select(0, pool_idx).to(logits.dtype).unsqueeze(-1)
-        )
-        presence = (
-            self._pres_pen_pool.index_select(0, pool_idx).to(logits.dtype).unsqueeze(-1)
-        )
-
-        # 1. Repetition (multiplicative). scales is 1.0 where count==0, else
-        # rep_pen. Apply as logits/scales where logits>0, logits*scales else.
-        scales = torch.where(active, rep.expand_as(logits), torch.ones_like(logits))
-        logits = torch.where(logits > 0, logits / scales, logits * scales)
-
-        # 2. Frequency + presence (additive). Fused into a single subtract.
-        logits = logits - freq * counts_f - presence * active_f
-
-        # 3. Per-token logit_bias (additive). Rows without a logit_bias are
-        # all-zero, so the add is a no-op for them.
-        logits = logits + self._logit_bias.index_select(0, pool_idx)
-
-        return logits
 
     @nvtx_range("sampling:accum_counts", color="yellow")
     def _accumulate_counts(
@@ -297,11 +301,13 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             )
 
         # Raw-distribution logprobs (pre-penalty, pre-temperature) when the
-        # server flag is on: keep the pre-penalty logits (the penalties return
-        # a new tensor) and gather once the sampled id is known.
+        # server flag is on: keep the pre-penalty logits (the penalties run
+        # on a copy, see _penalty_input) and gather once the sampled id is known.
         raw_logits = logits if self.config.enable_output_logprobs else None
 
-        logits = self._apply_penalties_and_bias(logits, sampling_info)
+        logits = self._apply_penalties_and_bias(
+            self._penalty_input(logits), sampling_info
+        )
 
         if self.config.sampling_stream == "per-request":
             batch_next_token_ids, top_ks = self._sample_per_request(
@@ -433,7 +439,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         raw_logits = logits if self.config.enable_output_logprobs else None
 
         logits = self._apply_penalties_and_bias(
-            logits,
+            self._penalty_input(logits),
             sampling_info,
             candidates=candidates,
         )

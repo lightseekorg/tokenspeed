@@ -80,6 +80,7 @@ from tokenspeed_kernel.ops.sampling.triton.min_p import (
 from tokenspeed_kernel.ops.sampling.triton.penalties import (
     accumulate_counts_inplace,
     apply_penalties_logit_bias_inplace,
+    set_prompt_mask_bits,
 )
 from tokenspeed_kernel.ops.sampling.triton.probability import min_p_renorm_prob
 from tokenspeed_kernel.ops.sampling.triton.rejection import (
@@ -150,6 +151,7 @@ __all__ = [
     "min_p_renorm_prob",
     "apply_penalties_logit_bias_inplace",
     "accumulate_counts_inplace",
+    "set_prompt_mask_bits",
     "selected_token_logprobs",
     "verify_chain_row_decisions",
     "verify_chain_target_sampled",

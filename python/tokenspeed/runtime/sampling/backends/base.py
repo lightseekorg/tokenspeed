@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.sampling import (
@@ -44,6 +45,7 @@ from tokenspeed.runtime.execution.slot_state import (
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+from tokenspeed.runtime.utils import is_pin_memory_available
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -207,6 +209,11 @@ class SamplingBackend(ABC):
     top_k_exclusive_max: int | None = 128
     # Backends whose verify() takes draft trees (tree=TreeVerifyBatch).
     supports_tree_verify: bool = False
+    # repetition_penalty covers each request's prompt (record_prompt_tokens):
+    # the host then sends whole prompts, prefixes reused from the cache too.
+    needs_prompt_tokens: bool = False
+    # int32 [pool rows, ceil(vocab / 32)], one bit per prompt token id.
+    _prompt_mask: torch.Tensor | None = None
     # Packed target rows use query_start_loc CSR offsets; candidates and
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
@@ -856,6 +863,66 @@ class SamplingBackend(ABC):
         """Scatter all per-slot persistent state for a newly-assigned slot.
         Called from prepare_step on flip. Stateful backends override."""
         raise NotImplementedError
+
+    def _init_prompt_mask(self, pool_rows: int) -> None:
+        self._prompt_mask = torch.zeros(
+            (pool_rows, math.ceil(self.config.vocab_size / 32)),
+            dtype=torch.int32,
+            device=self.config.device,
+        )
+
+    def record_prompt_tokens(
+        self, slots: Sequence[int], tokens: Sequence[Sequence[int]]
+    ) -> None:
+        """Mark ``tokens[i]`` as prompt tokens of pool slot ``slots[i]``.
+
+        Called after prepare_step, so a new occupant's row is already clear.
+        No-op for backends without a prompt mask.
+        """
+        if self._prompt_mask is None:
+            return
+        lengths = [len(t) for t in tokens]
+        if not sum(lengths):
+            return
+        # Only the CUDA full backends allocate a mask; they already call the
+        # portable Triton penalty kernel that reads it.
+        from tokenspeed_kernel.ops.sampling.triton import set_prompt_mask_bits
+
+        pin = self._prompt_mask.device.type != "cpu" and is_pin_memory_available()
+
+        def upload(values: np.ndarray) -> torch.Tensor:
+            host = torch.from_numpy(values)
+            return (host.pin_memory() if pin else host).to(
+                self._prompt_mask.device, non_blocking=True
+            )
+
+        set_prompt_mask_bits(
+            self._prompt_mask,
+            upload(np.repeat(np.asarray(slots, dtype=np.int32), lengths)),
+            upload(np.concatenate([np.asarray(t, dtype=np.int32) for t in tokens])),
+            self.config.vocab_size,
+        )
+
+    def warmup_prompt_mask(self) -> None:
+        """Compile the prompt-mask writer before the first penalized request.
+
+        Warm-up and the startup requests never record prompt tokens, so
+        without this the first request with ``repetition_penalty != 1``
+        compiles ``set_prompt_mask_bits`` on the forward thread. The launch
+        matches record_prompt_tokens' (int32 vectors) and writes no bit: its
+        one token id is outside the vocabulary. No-op without a prompt mask.
+        """
+        if self._prompt_mask is None:
+            return
+        from tokenspeed_kernel.ops.sampling.triton import set_prompt_mask_bits
+
+        device = self._prompt_mask.device
+        set_prompt_mask_bits(
+            self._prompt_mask,
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.full((1,), self.config.vocab_size, dtype=torch.int32, device=device),
+            self.config.vocab_size,
+        )
 
     def reset_capture_state(self) -> None:
         """Clear any per-pool state that warm-up iterations may have dirtied

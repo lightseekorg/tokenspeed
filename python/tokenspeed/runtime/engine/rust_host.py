@@ -2032,6 +2032,9 @@ class HostBootstrap:
                 if server_args.reasoning_parser
                 else None
             )
+            sampler_needs_prompt_tokens = get_sampling_backend_class(
+                server_args
+            ).needs_prompt_tokens
             self.config = HostConfig(
                 handshake_address=server_args.zmq_handshake_endpoint(),
                 engine_index=server_args.zmq_engine_index + dp_rank,
@@ -2055,9 +2058,15 @@ class HostBootstrap:
                 ),
                 require_remote_draft_probs=specs.require_remote_draft_probs,
                 ngram_context_len=ngram_context_len,
-                request_token_history=model_config.requires_request_token_history,
+                # The sampler may read whole prompts (repetition_penalty).
+                request_token_history=(
+                    model_config.requires_request_token_history
+                    or sampler_needs_prompt_tokens
+                ),
                 request_token_history_lookback=(
-                    resolve_history_seed_lookback(
+                    None
+                    if sampler_needs_prompt_tokens
+                    else resolve_history_seed_lookback(
                         model_config.model_profile,
                         (
                             draft_model_config.model_profile

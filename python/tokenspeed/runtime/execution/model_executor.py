@@ -64,6 +64,7 @@ from tokenspeed_kernel.workspace import (
 )
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.configs.model_profile import resolve_history_seed_lookback
 from tokenspeed.runtime.configs.utils import get_rope_parameters
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
@@ -674,6 +675,10 @@ class ModelExecutor:
     Orchestrates model forward execution.
     """
 
+    # Set in __init__ from the sampler and the model profiles.
+    _records_prompt_tokens: bool = False
+    _history_seed_lookback: int | None = None
+
     def __init__(
         self,
         config: ModelExecutorConfig,
@@ -701,6 +706,9 @@ class ModelExecutor:
         )
         self.model_runner = model_runner
         self.sampling_backend = sampling_backend
+        self._records_prompt_tokens = getattr(
+            sampling_backend, "needs_prompt_tokens", False
+        )
         from tokenspeed_kernel.ops.sampling import FullVocabTopK
 
         from tokenspeed.runtime.configs.numerics import BLOCKWISE_LOGPROB_ORDERS
@@ -795,6 +803,17 @@ class ModelExecutor:
                 if model_runner.model_config.requires_request_token_history
                 else 0
             )
+            if self._records_prompt_tokens:
+                # Seeds then carry whole prefixes; the history rows still take
+                # only the tail the models read.
+                self._history_seed_lookback = resolve_history_seed_lookback(
+                    model_runner.model_config.model_profile,
+                    (
+                        draft_model_runner.model_config.model_profile
+                        if draft_model_runner is not None
+                        else None
+                    ),
+                )
             # Per row of a forward (sized like InputBuffers.max_bs), whether
             # the device ended its request, and with a complete decode state:
             # the control plane's word for publishing a request's state.
@@ -1648,6 +1667,8 @@ class ModelExecutor:
         self.sampling_backend.warmup_sampling_offsets(
             self.runtime_states.valid_cache_lengths
         )
+        if self._records_prompt_tokens:
+            self.sampling_backend.warmup_prompt_mask()
 
         # The accepted-input commit of _update_runtime_state.
         tail = self.runtime_states.ngram_accepted_tokens
@@ -2158,6 +2179,49 @@ class ModelExecutor:
             logits_output.full_vocab_topk = packed
             logits_output.full_vocab_logprobs = sampled
         return output_tokens, accept_lengths
+
+    def _record_prompt_tokens(
+        self,
+        forward_op,
+        sampling_params_list: list[SamplingParams],
+        request_history_seeds: RequestHistorySeeds | None,
+        num_extends: int,
+    ) -> None:
+        """Hand the sampler the prompt tokens this step reveals.
+
+        Only for requests with a repetition_penalty. A prompt arrives as the
+        prefix not computed in this slot (a cache hit, PD landing or restore,
+        sent as a history seed) and as the inputs of each prefill chunk.
+        """
+        pool_indices = forward_op.request_pool_indices
+        penalized = {
+            slot
+            for slot, sp in zip(pool_indices, sampling_params_list, strict=True)
+            if sp.repetition_penalty != 1.0
+        }
+        if not penalized:
+            return
+        slots: list[int] = []
+        tokens: list = []
+        if request_history_seeds is not None:
+            for slot, seed in zip(
+                request_history_seeds.slots, request_history_seeds.tokens, strict=True
+            ):
+                if slot in penalized:
+                    slots.append(slot)
+                    tokens.append(seed)
+        input_ids = forward_op.input_ids
+        start = 0
+        for slot, length in zip(
+            pool_indices[:num_extends],
+            forward_op.input_lengths[:num_extends],
+            strict=True,
+        ):
+            if slot in penalized:
+                slots.append(slot)
+                tokens.append(input_ids[start : start + length])
+            start += length
+        self.sampling_backend.record_prompt_tokens(slots, tokens)
 
     def _sample_and_verify(
         self,
@@ -3345,8 +3409,22 @@ class ModelExecutor:
                         output_layout=output_layout,
                     )
 
-            if request_history_seeds is not None:
-                self.runtime_states.seed_request_token_history(request_history_seeds)
+            if (
+                request_history_seeds is not None
+                and self.runtime_states.has_request_token_history
+            ):
+                lookback = self._history_seed_lookback
+                self.runtime_states.seed_request_token_history(
+                    request_history_seeds
+                    if lookback is None
+                    else replace(
+                        request_history_seeds,
+                        tokens=tuple(
+                            t[max(len(t) - lookback, 0) :]
+                            for t in request_history_seeds.tokens
+                        ),
+                    )
+                )
             if self.drafter is not None:
                 self.drafter.prepare_request_state(
                     admission_ids,
@@ -3494,6 +3572,13 @@ class ModelExecutor:
                         sampling_params_list=sampling_params_list,
                         num_tokens_per_req=self.config.output_length,
                     )
+                    if self._records_prompt_tokens:
+                        self._record_prompt_tokens(
+                            forward_op,
+                            sampling_params_list,
+                            request_history_seeds,
+                            num_extends,
+                        )
                     if self.drafter is not None:
                         self.drafter.prepare_round_sampling(sampling_params_list)
                     if timing_enabled:
