@@ -181,6 +181,42 @@ def test_rank_without_local_routes_is_zero(routes_dtype):
     assert torch.equal(actual, torch.zeros_like(actual))
 
 
+def test_routes_past_2gib_match_triton_bitwise():
+    # 16385 tokens of top-8 BF16 routes span 2 GiB + 128 KiB; only the last
+    # token reaches local experts, so every route row read lies past 2 GiB.
+    tokens = (1 << 31) // (TOP_K * HIDDEN * 2) + 1
+    if torch.cuda.mem_get_info()[0] < 4 << 30:
+        pytest.skip("Routes past 2 GiB need 4 GiB of free memory")
+    routes, ids, weights, scale = _inputs(
+        1,
+        HIDDEN,
+        LOCAL_EXPERTS,
+        GLOBAL_EXPERTS,
+        TOP_K,
+        96,
+        torch.bfloat16,
+        torch.bfloat16,
+        torch.int32,
+        4,
+        "clustered",
+    )
+    all_routes = torch.zeros(
+        tokens * TOP_K, HIDDEN, device="cuda", dtype=torch.bfloat16
+    )
+    all_routes[-TOP_K:] = routes
+    # Expert 0 is outside this rank's experts 96 to 127.
+    all_ids = torch.zeros(tokens, TOP_K, device="cuda", dtype=torch.int32)
+    all_ids[-1] = ids[0]
+    all_weights = torch.zeros(tokens, TOP_K, device="cuda", dtype=torch.bfloat16)
+    all_weights[-1] = weights[0]
+    actual = launch_gluon_expert_norm_combine_gfx950(
+        all_routes, all_ids, all_weights, scale, 96, EPS
+    )
+    expected = triton_expert_norm_combine(routes, ids, weights, scale, 96, EPS)
+    assert torch.equal(actual[-1:], expected)
+    assert not actual[:-1].any()
+
+
 def test_no_recompile_across_token_counts():
     def run(tokens, routes_dtype):
         routes, ids, weights, scale = _inputs(

@@ -269,6 +269,28 @@ def test_intermediate_past_2gib_matches_triton_bitwise():
     assert torch.equal(actual, expected)
 
 
+def test_output_past_2gib_matches_triton_bitwise():
+    # 16385 tokens of top-8 make a 2 GiB + 128 KiB output: the last token's
+    # rows (one local, the rest zeroed by the plan) lie past 2 GiB.
+    tokens = (1 << 31) // (TOP_K * HIDDEN * 2) + 1
+    if torch.cuda.mem_get_info()[0] < 4 << 30:
+        pytest.skip("An output past 2 GiB needs 4 GiB of free memory")
+    up, up_scale = _mxfp4(1, 128, HIDDEN, 12)
+    down, down_scale = _mxfp4(1, HIDDEN, 128, 13)
+    x = torch.zeros(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    x[-1] = torch.randn(HIDDEN, device="cuda")
+    ids = torch.ones(tokens, TOP_K, device="cuda", dtype=torch.int32)
+    ids[-1, -1] = 0
+    actual = launch_gluon_relu2_moe_routes_gfx950(
+        x, ids, 0, up, down, up_scale, down_scale, torch.bfloat16
+    )
+    expected = triton_relu2_moe_routes(
+        x[-1:], ids[-1:], 0, up, down, up_scale, down_scale, torch.bfloat16
+    )
+    assert torch.equal(actual[-TOP_K:], expected)
+    assert not actual[:-TOP_K].any()
+
+
 def test_input_of_2gib_routes_through_the_op():
     # The Gluon launcher rejects an x of 2 GiB (32-bit copy offsets), so the op
     # takes another kernel; only the last token routes to the local expert.
