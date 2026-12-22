@@ -29,7 +29,6 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -487,6 +486,7 @@ public:
     PrefillBudget Budget() const override { return inner_.Budget(); }
     bool Eligible(const Request& request) const override { return inner_.Eligible(request); }
     bool PrefillAllowed(const Request& request) const override { return inner_.PrefillAllowed(request); }
+    std::chrono::steady_clock::time_point Now() const override { return inner_.Now(); }
     std::int32_t EstimateRemaining(Request& request) override { return inner_.EstimateRemaining(request); }
     std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override {
         return inner_.WholePromptTokens(request, resident_holder);
@@ -911,6 +911,7 @@ TEST_F(SchedulerTestSuite, DecodeRoleStopsWhenKvFullAndPreservesBypassWhenPagesR
 
 struct PrefillHooks {
     std::function<void()> before_schedule;
+    std::function<std::chrono::steady_clock::time_point()> now;
     std::function<void(Request&)> on_estimate_remaining;
     std::function<void(const PrefillAllocation&, const PrefillAdmission&)> on_admit;
 };
@@ -924,6 +925,7 @@ public:
     PrefillBudget Budget() const override { return inner_.Budget(); }
     bool Eligible(const Request& request) const override { return inner_.Eligible(request); }
     bool PrefillAllowed(const Request& request) const override { return inner_.PrefillAllowed(request); }
+    std::chrono::steady_clock::time_point Now() const override { return hooks_.now ? hooks_.now() : inner_.Now(); }
     std::int32_t EstimateRemaining(Request& request) override {
         const std::int32_t remaining = inner_.EstimateRemaining(request);
         if (hooks_.on_estimate_remaining) hooks_.on_estimate_remaining(request);
@@ -1036,30 +1038,37 @@ TEST_F(WaitTimeMidRoundPromotionTest, PromotesDuringProbingAndBetweenNextPicksWh
         SendFinish("evictor");
     }
 
+    const auto probe_base = std::chrono::steady_clock::now();
     std::vector<std::int32_t> pending_tokens = evicted_prefix;
     for (int i = 0; i < 16; ++i) pending_tokens.push_back(9000 + i);
     Submit(RequestSpec{.request_id = "pending-store", .tokens = pending_tokens, .max_new_tokens = 1});
     Submit(RequestSpec{.request_id = "long-probe", .tokens = MakeTokens(256, 10000), .max_new_tokens = 1});
     Submit(RequestSpec{.request_id = "mid", .tokens = MakeTokens(192, 20000), .max_new_tokens = 1});
 
-    std::chrono::steady_clock::time_point probe_deadline{};
-    bool waited_in_probe = false;
+    auto current_time = probe_base;
+    const auto probe_deadline = probe_base + std::chrono::milliseconds{40};
+    bool advanced_in_probe = false;
+    std::vector<std::string> attempted_admits;
+    hooks.now = [&] { return current_time; };
     hooks.before_schedule = [&] {
-        const auto now = std::chrono::steady_clock::now();
         const auto wait = std::chrono::seconds{cfg.short_prefill_wait_seconds};
-        SchedulerTestAccess::SetSubmissionTime(*scheduler_, "pending-store", now - wait - std::chrono::seconds{10});
-        probe_deadline = now + std::chrono::milliseconds{40};
+        SchedulerTestAccess::SetSubmissionTime(*scheduler_, "pending-store",
+                                               probe_base - wait - std::chrono::seconds{10});
         SchedulerTestAccess::SetSubmissionTime(*scheduler_, "long-probe", probe_deadline - wait);
     };
     hooks.on_estimate_remaining = [&](Request& req) {
         if (req.Id() == "mid") {
-            std::this_thread::sleep_until(probe_deadline + std::chrono::milliseconds{2});
-            waited_in_probe = true;
+            current_time = probe_deadline + std::chrono::milliseconds{2};
+            advanced_in_probe = true;
         }
+    };
+    hooks.on_admit = [&](const PrefillAllocation& alloc, const PrefillAdmission&) {
+        attempted_admits.push_back(alloc.candidate.request->Id());
     };
 
     const ExecutionPlan probe_plan = PlanOnce();
-    ASSERT_TRUE(waited_in_probe);
+    ASSERT_TRUE(advanced_in_probe);
+    EXPECT_EQ(attempted_admits, (std::vector<std::string>{"long-probe"}));
     const ForwardBatch* probe_batch = FindForwardBatch(probe_plan);
     ASSERT_NE(probe_batch, nullptr);
     EXPECT_EQ(probe_batch->request_ids, (std::vector<std::string>{"long-probe"}));
@@ -1071,31 +1080,31 @@ TEST_F(WaitTimeMidRoundPromotionTest, PromotesDuringProbingAndBetweenNextPicksWh
     next_cfg.max_scheduled_tokens = 64;
     ResetWithHooks(next_cfg, hooks);
 
+    const auto next_base = std::chrono::steady_clock::now();
     Submit(RequestSpec{.request_id = "long-first", .tokens = MakeTokens(128, 30000), .max_new_tokens = 1});
     Submit(RequestSpec{.request_id = "long-second", .tokens = MakeTokens(96, 40000), .max_new_tokens = 1});
     Submit(RequestSpec{.request_id = "mid-fresh", .tokens = MakeTokens(48, 50000), .max_new_tokens = 1});
     Submit(RequestSpec{.request_id = "short-fresh", .tokens = MakeTokens(16, 60000), .max_new_tokens = 1});
 
-    std::chrono::steady_clock::time_point expire_first{};
-    std::chrono::steady_clock::time_point expire_second{};
-    bool waited_on_short = false;
+    current_time = next_base;
+    const auto expire_second = next_base + std::chrono::milliseconds{30};
+    const auto expire_first = next_base + std::chrono::milliseconds{40};
+    bool advanced_on_short = false;
+    hooks.now = [&] { return current_time; };
     hooks.before_schedule = [&] {
-        const auto now = std::chrono::steady_clock::now();
         const auto wait = std::chrono::seconds{next_cfg.short_prefill_wait_seconds};
-        expire_second = now + std::chrono::milliseconds{30};
-        expire_first = now + std::chrono::milliseconds{40};
         SchedulerTestAccess::SetSubmissionTime(*scheduler_, "long-first", expire_first - wait);
         SchedulerTestAccess::SetSubmissionTime(*scheduler_, "long-second", expire_second - wait);
     };
     hooks.on_admit = [&](const PrefillAllocation& alloc, const PrefillAdmission&) {
         if (alloc.candidate.request->Id() == "short-fresh") {
-            std::this_thread::sleep_until(expire_first + std::chrono::milliseconds{2});
-            waited_on_short = true;
+            current_time = expire_first + std::chrono::milliseconds{2};
+            advanced_on_short = true;
         }
     };
 
     const ExecutionPlan next_plan = PlanOnce();
-    ASSERT_TRUE(waited_on_short);
+    ASSERT_TRUE(advanced_on_short);
     const ForwardBatch* next_batch = FindForwardBatch(next_plan);
     ASSERT_NE(next_batch, nullptr);
     EXPECT_EQ(next_batch->request_ids, (std::vector<std::string>{"short-fresh", "long-first"}));
@@ -1131,29 +1140,30 @@ TEST_F(WaitTimeMidRoundPromotionTest, PromotesOverduePromptDuringFill) {
     // `carry` (17) + `resident` yield (32) leave 15 tokens for Fill(); `too-big`
     // stops carry. `fill-overdue` (8) expires during `fill-first` (4) and must
     // beat `fill-mid` (6).
+    const auto fill_base = std::chrono::steady_clock::now();
     submit_p("carry", 17, 1000);
     submit_p("too-big", 20, 2000);
     submit_p("fill-overdue", 8, 3000);
     submit_p("fill-mid", 6, 4000);
     submit_p("fill-first", 4, 5000);
 
-    std::chrono::steady_clock::time_point fill_deadline{};
-    bool waited_in_fill = false;
+    auto current_time = fill_base;
+    const auto fill_deadline = fill_base + std::chrono::milliseconds{40};
+    bool advanced_in_fill = false;
+    hooks.now = [&] { return current_time; };
     hooks.before_schedule = [&] {
-        const auto now = std::chrono::steady_clock::now();
         const auto wait = std::chrono::seconds{cfg.short_prefill_wait_seconds};
-        fill_deadline = now + std::chrono::milliseconds{40};
         SchedulerTestAccess::SetSubmissionTime(*scheduler_, "fill-overdue", fill_deadline - wait);
     };
     hooks.on_admit = [&](const PrefillAllocation& alloc, const PrefillAdmission&) {
         if (alloc.candidate.request->Id() == "fill-first") {
-            std::this_thread::sleep_until(fill_deadline + std::chrono::milliseconds{2});
-            waited_in_fill = true;
+            current_time = fill_deadline + std::chrono::milliseconds{2};
+            advanced_in_fill = true;
         }
     };
 
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_TRUE(waited_in_fill);
+    ASSERT_TRUE(advanced_in_fill);
     const ForwardBatch* batch = FindForwardBatch(plan);
     ASSERT_NE(batch, nullptr);
     EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"carry", "fill-first", "fill-overdue", "resident"}));

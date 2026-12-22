@@ -187,7 +187,8 @@ private:
         return a.pos > b.pos;
     }
     static HeapEntry makeHeapEntry(ShortPrefillAging aging, const Request& request, std::int32_t remaining,
-                                   std::int32_t chunk, std::size_t pos) {
+                                   std::int32_t chunk, std::size_t pos,
+                                   std::chrono::steady_clock::time_point wait_cutoff) {
         switch (aging) {
             case ShortPrefillAging::kDisabled:
                 return HeapEntry{.primary = remaining, .secondary = 0, .pos = pos};
@@ -205,9 +206,15 @@ private:
                     .pos = pos,
                 };
             }
-            case ShortPrefillAging::kWaitTime:
-                // Overdue entries are promoted to primary = 0 on each popNext().
-                return HeapEntry{.primary = 1, .secondary = remaining, .pos = pos};
+            case ShortPrefillAging::kWaitTime: {
+                const bool overdue =
+                    remaining != std::numeric_limits<std::int32_t>::max() && request.SubmittedAt() <= wait_cutoff;
+                return HeapEntry{
+                    .primary = overdue ? 0 : 1,
+                    .secondary = overdue ? std::int64_t{0} : std::int64_t{remaining},
+                    .pos = pos,
+                };
+            }
         }
         throw std::invalid_argument("Scheduler: unhandled ShortPrefillAging mode");
     }
@@ -265,7 +272,7 @@ private:
                 break;
             }
         } else if (aging_ == ShortPrefillAging::kWaitTime && !wait_expirations_.empty()) {
-            const auto wait_cutoff = std::chrono::steady_clock::now() - std::chrono::seconds{wait_seconds_};
+            const auto wait_cutoff = context.Now() - std::chrono::seconds{wait_seconds_};
             while (!wait_expirations_.empty() && wait_expirations_.front().submitted_at <= wait_cutoff) {
                 std::pop_heap(wait_expirations_.begin(), wait_expirations_.end(), laterSubmission);
                 const std::size_t pos = wait_expirations_.back().pos;
@@ -297,24 +304,33 @@ private:
         const std::int32_t chunk = config.max_scheduled_tokens;
         const auto candidates = context.Candidates();
         candidates_.reserve(candidates.size());
-        rank_heap_.reserve(candidates.size());
-        if (aging_ == ShortPrefillAging::kWaitTime) {
-            wait_expirations_.reserve(candidates.size());
-        }
         for (std::size_t index = 0; index < candidates.size(); ++index) {
             Request* request = candidates[index];
             if (!request->Is<fsm::Submitted>() || !context.Eligible(*request)) continue;
-            const std::size_t pos = candidates_.size();
             const std::int32_t remaining = context.EstimateRemaining(*request);
             candidates_.push_back(Candidate{.request = request, .index = index, .remaining_tokens = remaining});
-            rank_heap_.push_back(makeHeapEntry(aging_, *request, remaining, chunk, pos));
-            if (aging_ == ShortPrefillAging::kWaitTime && remaining != std::numeric_limits<std::int32_t>::max()) {
-                wait_expirations_.push_back(WaitExpiration{.submitted_at = request->SubmittedAt(), .pos = pos});
+        }
+        const auto wait_cutoff = aging_ == ShortPrefillAging::kWaitTime
+                                     ? context.Now() - std::chrono::seconds{wait_seconds_}
+                                     : std::chrono::steady_clock::time_point{};
+        rank_heap_.reserve(candidates_.size());
+        if (aging_ == ShortPrefillAging::kWaitTime) {
+            wait_expirations_.reserve(candidates_.size());
+        }
+        for (std::size_t pos = 0; pos < candidates_.size(); ++pos) {
+            const Candidate& candidate = candidates_[pos];
+            rank_heap_.push_back(
+                makeHeapEntry(aging_, *candidate.request, candidate.remaining_tokens, chunk, pos, wait_cutoff));
+            if (aging_ == ShortPrefillAging::kWaitTime &&
+                candidate.remaining_tokens != std::numeric_limits<std::int32_t>::max() &&
+                candidate.request->SubmittedAt() > wait_cutoff) {
+                wait_expirations_.push_back(
+                    WaitExpiration{.submitted_at = candidate.request->SubmittedAt(), .pos = pos});
             }
         }
         active_.assign(candidates_.size(), 1);
         std::make_heap(rank_heap_.begin(), rank_heap_.end(), worseRank);
-        if (aging_ == ShortPrefillAging::kWaitTime) {
+        if (!wait_expirations_.empty()) {
             std::make_heap(wait_expirations_.begin(), wait_expirations_.end(), laterSubmission);
         }
     }

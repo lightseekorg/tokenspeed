@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -93,6 +94,7 @@ public:
     // scheduling a prefill for this request in the current round. False means
     // the gate is closed and the policy must skip this candidate.
     virtual bool PrefillAllowed(const Request& request) const = 0;
+    virtual std::chrono::steady_clock::time_point Now() const { return std::chrono::steady_clock::now(); }
     virtual std::int32_t EstimateRemaining(Request& request) = 0;
     virtual std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) = 0;
     virtual PrefillAdmission Admit(const PrefillAllocation& allocation) = 0;

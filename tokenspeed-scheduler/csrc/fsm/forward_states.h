@@ -270,8 +270,8 @@ struct ForwardResources {
     // One aligned input checkpoint and its non-replayable sliding windows.
     // Kept while the request holds pages: restricted State cannot publish a
     // decode frontier to replace it. Admission may release this optional hold
-    // for capacity, and retraction drops it (along with ForwardResources)
-    // before imaging the request.
+    // for capacity, and retraction clears it before imaging the request
+    // (`publishCompletedPrefix`).
     RetainedInputHold retained_input_checkpoint;
     std::vector<BlockTable> block_tables;
     // Per cache group, the copy-in blocks the request holds for its prompt
