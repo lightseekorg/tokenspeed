@@ -221,31 +221,14 @@ private:
 
     // Ordered parent key for packed tiers (packing > 1): oldest newest child
     // epoch first, with LCM parent id as a unique tie-break.
-    struct ParentOrder {
+    struct ParentEvictionKey {
         std::uint64_t newest_access_epoch{0};
         std::int32_t lcm_block_id{0};
 
-        auto operator<=>(const ParentOrder&) const noexcept = default;
+        auto operator<=>(const ParentEvictionKey&) const noexcept = default;
     };
 
-    using ParentOrderSet = std::set<ParentOrder>;
-    using ParentOrderIndex = HintedOrderIndex<ParentOrderSet>;
-
-    struct SuspendedParent {
-        const CacheEntries* owner{nullptr};
-        std::int32_t lcm_block_id{0};
-        // Engaged when suspended on a pinned slot; nullopt when waiting for an
-        // unpublished occupant in the parent to leave.
-        std::optional<std::int32_t> watched_slot;
-        ParentOrderSet::node_type node{};
-        CacheBlockUniqueObserver pin_observer;
-        std::pmr::list<SuspendedParent>::iterator self{};
-    };
-
-    struct ParentOrderLink {
-        ParentOrderSet::iterator order_it{};
-        SuspendedParent* suspended{nullptr};
-    };
+    using ParentEvictionSet = std::set<ParentEvictionKey>;
 
 public:
     // The part of an entry's metadata an eviction policy ranks it by. Epoch
@@ -288,7 +271,7 @@ public:
     class ParentEvictionCursor {
         friend class PrefixCacheIndex;
         const CacheEntries* cache_index_{nullptr};
-        ParentOrderSet::iterator next_{};
+        ParentEvictionSet::iterator next_{};
     };
 
     // Slice of one unpinned emptiable parent's entries inside a flat candidate buffer.
@@ -498,9 +481,7 @@ public:
         const std::size_t parent_slots = static_cast<std::size_t>(pool.NumLcmBlocks()) + 1;
         cache_index.parent_entries.resize(parent_slots);
         if (pool.Packing(group_id_) > 1) {
-            cache_index.parent_links.assign(
-                parent_slots, ParentOrderLink{.order_it = cache_index.parent_order.end(), .suspended = nullptr});
-            cache_index.parent_release_hook.Bind(pool, group_id_, resumeParentOnRelease, &cache_index);
+            cache_index.parent_eviction_order.Enable(pool, group_id_, cache_index.parent_entries);
         }
     }
 
@@ -846,8 +827,8 @@ public:
     ParentEvictionCursor MakeParentEvictionCursor(const BlockPool& pool) const {
         ParentEvictionCursor cursor;
         cursor.cache_index_ = findCacheEntries(pool);
-        if (cursor.cache_index_ != nullptr && !cursor.cache_index_->parent_links.empty()) {
-            cursor.next_ = cursor.cache_index_->parent_order.begin();
+        if (cursor.cache_index_ != nullptr && cursor.cache_index_->parent_eviction_order.Enabled()) {
+            cursor.next_ = cursor.cache_index_->parent_eviction_order.Begin();
         } else {
             cursor.cache_index_ = nullptr;
         }
@@ -857,7 +838,7 @@ public:
     // Lower bound on the next packed parent's newest_access_epoch without
     // reading parent slots.
     std::optional<std::uint64_t> PeekParentEpoch(const ParentEvictionCursor& cursor) const {
-        if (cursor.cache_index_ == nullptr || cursor.next_ == cursor.cache_index_->parent_order.end()) {
+        if (cursor.cache_index_ == nullptr || cursor.next_ == cursor.cache_index_->parent_eviction_order.End()) {
             return std::nullopt;
         }
         return cursor.next_->newest_access_epoch;
@@ -878,22 +859,20 @@ public:
             return std::nullopt;
         }
         const CacheEntries& cache_index = *cursor.cache_index_;
+        const ParentEvictionOrder& parent_order = cache_index.parent_eviction_order;
         const ConstCacheEntryIterator end_it = cache_index.entries.end();
-        while (cursor.next_ != cache_index.parent_order.end() &&
-               cursor.next_->newest_access_epoch <= max_access_epoch) {
+        while (cursor.next_ != parent_order.End() && cursor.next_->newest_access_epoch <= max_access_epoch) {
             const std::uint64_t epoch = cursor.next_->newest_access_epoch;
             const std::size_t initial_slices = slices_out.size();
-            while (cursor.next_ != cache_index.parent_order.end() && cursor.next_->newest_access_epoch == epoch) {
+            while (cursor.next_ != parent_order.End() && cursor.next_->newest_access_epoch == epoch) {
                 const auto current = cursor.next_++;
                 const std::int32_t parent_id = current->lcm_block_id;
                 const std::int32_t occupied = pool.OccupiedCount(parent_id);
                 const ParentEntries& parent = cache_index.parent_entries[static_cast<std::size_t>(parent_id)];
                 _assert(parent.count > 0 && parent.count <= occupied,
-                        "a tracked parent in parent_order holds at least one entry and at most occupied");
+                        "a tracked parent in parent_eviction_order holds at least one entry and at most occupied");
                 if (parent.count < occupied) {
-                    // An unpublished occupant prevents emptying this parent;
-                    // suspend until a Release() or Register() touches it.
-                    suspendParent(cache_index, parent_id, /*watched_slot=*/std::nullopt, /*pinned_block=*/nullptr);
+                    parent_order.SuspendUnpublished(parent_id);
                     continue;
                 }
                 const std::size_t first = candidates_out.size();
@@ -923,7 +902,7 @@ public:
                     candidates_out.resize(first);
                     discovered_pins.emplace_back(
                         group_id_, CacheBlockLocation{.lcm_block_id = parent_id, .slot_index = *pinned_slot});
-                    suspendParent(cache_index, parent_id, pinned_slot, pinned_block);
+                    parent_order.SuspendPinned(parent_id, *pinned_slot, *pinned_block);
                     continue;
                 }
                 const std::size_t found = candidates_out.size() - first;
@@ -1487,12 +1466,8 @@ public:
         entry_it->unique_observer.Reset();
         entry_it->use_observer.Reset();
         entry_it->pin_binding.Reset();
-        if (!cache_index->suspended_parents.empty()) [[unlikely]] {
-            const SuspendedParent* suspended =
-                cache_index->parent_links[static_cast<std::size_t>(from.lcm_block_id)].suspended;
-            if (suspended != nullptr && suspended->watched_slot == from.slot_index) {
-                resumeParent(*cache_index, from.lcm_block_id);
-            }
+        if (cache_index->parent_eviction_order.HasSuspended()) [[unlikely]] {
+            cache_index->parent_eviction_order.OnSlotRemoved(from.lcm_block_id, from.slot_index);
         }
         cache_index->by_location.Erase(from);
         if (entry_it->disk_common_order.Registered() && to->Location().lcm_block_id != from.lcm_block_id) {
@@ -1704,6 +1679,174 @@ private:
         const CacheKey& operator()(CacheEntryIterator entry) const noexcept { return entry->key; }
     };
 
+    // Packed-parent eviction order (packing > 1): keeps active parents sorted
+    // by newest_access_epoch, lazily suspending pinned or partially-unpublished
+    // parents during traversal and restoring them via RAII callbacks.
+    class ParentEvictionOrder {
+    public:
+        ParentEvictionOrder() = default;
+        ParentEvictionOrder(const ParentEvictionOrder&) = delete;
+        ParentEvictionOrder& operator=(const ParentEvictionOrder&) = delete;
+        ParentEvictionOrder(ParentEvictionOrder&&) = delete;
+        ParentEvictionOrder& operator=(ParentEvictionOrder&&) = delete;
+
+        void Enable(BlockPool& pool, std::uint32_t group_id, const std::vector<ParentEntries>& parent_entries) {
+            parent_entries_ = &parent_entries;
+            by_parent_.assign(parent_entries.size(), Registration{.position = order_.end(), .suspended = nullptr});
+            release_hook_.Bind(pool, group_id, onParentSlotReleased, this);
+        }
+
+        bool Enabled() const noexcept { return !by_parent_.empty(); }
+        bool HasSuspended() const noexcept { return !suspended_.empty(); }
+        ParentEvictionSet::iterator Begin() const noexcept { return order_.begin(); }
+        ParentEvictionSet::iterator End() const noexcept { return order_.end(); }
+
+        void Insert(std::int32_t parent_id, std::uint64_t epoch) {
+            if (by_parent_.empty()) {
+                return;
+            }
+            Registration& reg = by_parent_[static_cast<std::size_t>(parent_id)];
+            FatalCheck(reg.position == order_.end() && reg.suspended == nullptr,
+                       "an empty parent cannot already be indexed in parent_eviction_order");
+            reg.position = order_.Insert(ParentEvictionKey{.newest_access_epoch = epoch, .lcm_block_id = parent_id});
+        }
+
+        void Rekey(std::int32_t parent_id, std::uint64_t new_epoch) noexcept {
+            if (by_parent_.empty()) {
+                return;
+            }
+            Registration& reg = by_parent_[static_cast<std::size_t>(parent_id)];
+            if (reg.suspended != nullptr) {
+                reg.suspended->node.value().newest_access_epoch = new_epoch;
+                return;
+            }
+            FatalCheck(reg.position != order_.end(), "a non-empty unsuspended parent must be in parent_eviction_order");
+            auto node = order_.Extract(reg.position);
+            node.value().newest_access_epoch = new_epoch;
+            reg.position = order_.Insert(node);
+        }
+
+        [[gnu::cold, gnu::noinline]] void Erase(std::int32_t parent_id) noexcept {
+            if (by_parent_.empty()) {
+                return;
+            }
+            Registration& reg = by_parent_[static_cast<std::size_t>(parent_id)];
+            if (SuspendedParent* suspended = std::exchange(reg.suspended, nullptr)) {
+                suspended->pin_observer.Reset();
+                suspended_.erase(suspended->self);
+                return;
+            }
+            if (reg.position != order_.end()) {
+                order_.Erase(reg.position);
+                reg.position = order_.end();
+            }
+        }
+
+        void ResumeIfFullyCached(std::int32_t parent_id, const BlockPool& pool, std::int32_t cached_count) noexcept {
+            if (suspended_.empty()) {
+                return;
+            }
+            const SuspendedParent* suspended = by_parent_[static_cast<std::size_t>(parent_id)].suspended;
+            if (suspended != nullptr && !suspended->pinned_slot.has_value() &&
+                cached_count == pool.OccupiedCount(parent_id)) {
+                resume(parent_id);
+            }
+        }
+
+        [[gnu::cold, gnu::noinline]] void OnSlotRemoved(std::int32_t parent_id, std::int32_t slot_index) noexcept {
+            if (by_parent_.empty()) {
+                return;
+            }
+            const SuspendedParent* suspended = by_parent_[static_cast<std::size_t>(parent_id)].suspended;
+            if (suspended != nullptr && suspended->pinned_slot == slot_index) {
+                resume(parent_id);
+            }
+        }
+
+        // Lazy suspension during read-only eviction planning: hides parents
+        // known to be blocked until their blocker leaves.
+        void SuspendUnpublished(std::int32_t parent_id) const {
+            suspend(parent_id, /*pinned_slot=*/std::nullopt, /*pinned_block=*/nullptr);
+        }
+
+        void SuspendPinned(std::int32_t parent_id, std::int32_t pinned_slot, const CacheBlockRef& pinned_block) const {
+            suspend(parent_id, pinned_slot, &pinned_block);
+        }
+
+    private:
+        struct SuspendedParent {
+            const ParentEvictionOrder* owner{nullptr};
+            std::int32_t lcm_block_id{0};
+            std::optional<std::int32_t> pinned_slot;
+            ParentEvictionSet::node_type node{};
+            CacheBlockUniqueObserver pin_observer;
+            std::pmr::list<SuspendedParent>::iterator self{};
+        };
+
+        struct Registration {
+            ParentEvictionSet::iterator position{};
+            SuspendedParent* suspended{nullptr};
+        };
+
+        void suspend(std::int32_t parent_id, std::optional<std::int32_t> pinned_slot,
+                     const CacheBlockRef* pinned_block) const {
+            Registration& reg = by_parent_[static_cast<std::size_t>(parent_id)];
+            FatalCheck(reg.position != order_.end() && reg.suspended == nullptr,
+                       "only an active parent in parent_eviction_order can be suspended");
+            auto it = suspended_.emplace(suspended_.end());
+            SuspendedParent& suspended = *it;
+            suspended.owner = this;
+            suspended.lcm_block_id = parent_id;
+            suspended.pinned_slot = pinned_slot;
+            suspended.self = it;
+            suspended.node = order_.Extract(reg.position);
+            reg.position = order_.end();
+            reg.suspended = &suspended;
+            if (pinned_block != nullptr) {
+                suspended.pin_observer.Observe(*pinned_block, onPinReleased, &suspended);
+            }
+        }
+
+        void resume(std::int32_t parent_id) const noexcept {
+            Registration& reg = by_parent_[static_cast<std::size_t>(parent_id)];
+            SuspendedParent* suspended = std::exchange(reg.suspended, nullptr);
+            FatalCheck(suspended != nullptr, "only a suspended parent can be resumed");
+            suspended->pin_observer.Reset();
+            reg.position = order_.Insert(suspended->node);
+            suspended_.erase(suspended->self);
+        }
+
+        static void onPinReleased(void* context) noexcept {
+            auto* suspended = static_cast<SuspendedParent*>(context);
+            suspended->owner->resume(suspended->lcm_block_id);
+        }
+
+        static void onParentSlotReleased(void* context, std::int32_t parent_id,
+                                         std::int32_t remaining_occupied) noexcept {
+            const auto& self = *static_cast<const ParentEvictionOrder*>(context);
+            if (self.suspended_.empty() || parent_id <= 0 ||
+                static_cast<std::size_t>(parent_id) >= self.by_parent_.size()) {
+                return;
+            }
+            const SuspendedParent* suspended = self.by_parent_[static_cast<std::size_t>(parent_id)].suspended;
+            const ParentEntries& parent = (*self.parent_entries_)[static_cast<std::size_t>(parent_id)];
+            if (suspended != nullptr && !suspended->pinned_slot.has_value() && parent.count == remaining_occupied) {
+                self.resume(parent_id);
+            }
+        }
+
+        const std::vector<ParentEntries>* parent_entries_{nullptr};
+        // Destroyed in reverse order: release_hook_ disconnects first, then
+        // suspended_ unlinks pin_observers and drops extracted nodes while
+        // order_ and suspended_memory_ are still alive.
+        mutable FixedSlotResource suspended_memory_{SlotShape::ListNodeOf<SuspendedParent>(), 64,
+                                                    std::pmr::new_delete_resource()};
+        mutable HintedOrderIndex<ParentEvictionSet> order_;
+        mutable std::vector<Registration> by_parent_;
+        mutable std::pmr::list<SuspendedParent> suspended_{&suspended_memory_};
+        BlockPool::ParentReleaseHook release_hook_;
+    };
+
     struct CacheEntries {
         CacheEntries(std::int32_t packing, std::int32_t parents, std::int32_t first_parent)
             : by_location{packing, parents, entries.end(), first_parent} {}
@@ -1722,13 +1865,10 @@ private:
         // sorted by age; common_order keeps shared keys in source age order.
         // DeviceEvictionPlanner ranks Device entries within one access epoch.
         FixedSlotResource entry_memory{SlotShape::ListNodeOf<CacheEntry>(), 256, std::pmr::new_delete_resource()};
-        mutable FixedSlotResource suspended_parent_memory{SlotShape::ListNodeOf<SuspendedParent>(), 64,
-                                                          std::pmr::new_delete_resource()};
         // Registration destructors erase their nodes, so maps outlive entries.
         OrderIndex available_order;
         OrderIndex common_order;
         OrderIndex disk_common_order;
-        mutable ParentOrderIndex parent_order;
         CacheEntryList entries{&entry_memory};
         // Both lookups answer entries.end() for an absent entry.
         FlatPointerIndex<CacheEntryIterator, CacheKey, EntryKey, CacheKeyHash> by_key{entries.end()};
@@ -1764,16 +1904,9 @@ private:
         std::uint64_t qualifying_undemotions{0};
         // TrackParentEntries: by LCM block id; empty when not tracked.
         std::vector<ParentEntries> parent_entries;
-        // TrackParentEntries (packing > 1): per-parent link into parent_order
-        // or suspended_parents; empty for packing == 1 or untracked tiers.
-        mutable std::vector<ParentOrderLink> parent_links;
-        // Destroyed before `entries` and `parent_order` so every pin_observer
-        // unlinks before any CacheBlockRef is dropped and extracted nodes die
-        // before `parent_order`.
-        mutable std::pmr::list<SuspendedParent> suspended_parents{&suspended_parent_memory};
-        // Destroyed first: disconnects BlockPool::Release callbacks before any
-        // parent state or entry tears down.
-        BlockPool::ParentReleaseHook parent_release_hook;
+        // Declared after `entries` and `parent_entries` so its release hook
+        // and pin observers detach before either is destroyed.
+        ParentEvictionOrder parent_eviction_order;
     };
 
     void linkCommonEntry(CacheEntries& cache_index, CacheEntryIterator entry) {
@@ -1922,98 +2055,6 @@ private:
         }
     }
 
-    static void insertParentInOrder(const CacheEntries& cache_index, std::int32_t parent_id, std::uint64_t epoch) {
-        if (cache_index.parent_links.empty()) {
-            return;
-        }
-        ParentOrderLink& link = cache_index.parent_links[static_cast<std::size_t>(parent_id)];
-        FatalCheck(link.order_it == cache_index.parent_order.end() && link.suspended == nullptr,
-                   "an empty parent cannot already be indexed in parent_order");
-        link.order_it =
-            cache_index.parent_order.Insert(ParentOrder{.newest_access_epoch = epoch, .lcm_block_id = parent_id});
-    }
-
-    static void rekeyParentOrder(const CacheEntries& cache_index, std::int32_t parent_id,
-                                 std::uint64_t new_epoch) noexcept {
-        if (cache_index.parent_links.empty()) {
-            return;
-        }
-        ParentOrderLink& link = cache_index.parent_links[static_cast<std::size_t>(parent_id)];
-        if (link.suspended != nullptr) {
-            link.suspended->node.value().newest_access_epoch = new_epoch;
-            return;
-        }
-        FatalCheck(link.order_it != cache_index.parent_order.end(),
-                   "a non-empty unsuspended parent must be in parent_order");
-        auto node = cache_index.parent_order.Extract(link.order_it);
-        node.value().newest_access_epoch = new_epoch;
-        link.order_it = cache_index.parent_order.Insert(node);
-    }
-
-    [[gnu::cold, gnu::noinline]] static void eraseParentFromOrder(const CacheEntries& cache_index,
-                                                                  std::int32_t parent_id) noexcept {
-        if (cache_index.parent_links.empty()) {
-            return;
-        }
-        ParentOrderLink& link = cache_index.parent_links[static_cast<std::size_t>(parent_id)];
-        if (SuspendedParent* suspended = std::exchange(link.suspended, nullptr)) {
-            suspended->pin_observer.Reset();
-            cache_index.suspended_parents.erase(suspended->self);
-            return;
-        }
-        if (link.order_it != cache_index.parent_order.end()) {
-            cache_index.parent_order.Erase(link.order_it);
-            link.order_it = cache_index.parent_order.end();
-        }
-    }
-
-    static void resumeParent(const CacheEntries& cache_index, std::int32_t parent_id) noexcept {
-        ParentOrderLink& link = cache_index.parent_links[static_cast<std::size_t>(parent_id)];
-        SuspendedParent* suspended = std::exchange(link.suspended, nullptr);
-        FatalCheck(suspended != nullptr, "only a suspended parent can be resumed");
-        suspended->pin_observer.Reset();
-        link.order_it = cache_index.parent_order.Insert(suspended->node);
-        cache_index.suspended_parents.erase(suspended->self);
-    }
-
-    static void restoreParent(void* context) noexcept {
-        auto* suspended = static_cast<SuspendedParent*>(context);
-        resumeParent(*suspended->owner, suspended->lcm_block_id);
-    }
-
-    static void resumeParentOnRelease(void* context, std::int32_t parent_id, std::int32_t remaining_occupied) noexcept {
-        const auto& cache_index = *static_cast<const CacheEntries*>(context);
-        if (cache_index.suspended_parents.empty() || parent_id <= 0 ||
-            static_cast<std::size_t>(parent_id) >= cache_index.parent_links.size()) {
-            return;
-        }
-        const SuspendedParent* suspended = cache_index.parent_links[static_cast<std::size_t>(parent_id)].suspended;
-        const ParentEntries& parent = cache_index.parent_entries[static_cast<std::size_t>(parent_id)];
-        if (suspended != nullptr && !suspended->watched_slot.has_value() && parent.count == remaining_occupied) {
-            resumeParent(cache_index, parent_id);
-        }
-    }
-
-    static void suspendParent(const CacheEntries& cache_index, std::int32_t parent_id,
-                              std::optional<std::int32_t> watched_slot, const CacheBlockRef* pinned_block) {
-        ParentOrderLink& link = cache_index.parent_links[static_cast<std::size_t>(parent_id)];
-        FatalCheck(link.order_it != cache_index.parent_order.end() && link.suspended == nullptr,
-                   "only an active parent in parent_order can be suspended");
-        auto it = cache_index.suspended_parents.emplace(cache_index.suspended_parents.end());
-        SuspendedParent& suspended = *it;
-        suspended.owner = &cache_index;
-        suspended.lcm_block_id = parent_id;
-        suspended.watched_slot = watched_slot;
-        suspended.self = it;
-        suspended.node = cache_index.parent_order.Extract(link.order_it);
-        link.order_it = cache_index.parent_order.end();
-        link.suspended = &suspended;
-        if (pinned_block != nullptr) {
-            FatalCheck(watched_slot.has_value(), "a pin-suspended parent names its watched slot");
-            suspended.pin_observer.Observe(*pinned_block, restoreParent, &suspended);
-        }
-    }
-
     static void rescanParentNewest(const CacheEntries& cache_index, std::int32_t parent_id,
                                    ParentEntries& parent) noexcept {
         parent.newest_access_epoch = 0;
@@ -2053,22 +2094,17 @@ private:
         } else if (epoch == parent.newest_access_epoch) {
             ++parent.count_at_newest;
         }
-        if (cache_index.parent_links.empty()) {
+        if (!cache_index.parent_eviction_order.Enabled()) {
             return;
         }
         if (prior_count == 0) {
-            insertParentInOrder(cache_index, parent_id, parent.newest_access_epoch);
+            cache_index.parent_eviction_order.Insert(parent_id, parent.newest_access_epoch);
         } else {
             if (parent.newest_access_epoch != prior_newest) {
-                rekeyParentOrder(cache_index, parent_id, parent.newest_access_epoch);
+                cache_index.parent_eviction_order.Rekey(parent_id, parent.newest_access_epoch);
             }
-            if (!cache_index.suspended_parents.empty()) [[unlikely]] {
-                const SuspendedParent* suspended =
-                    cache_index.parent_links[static_cast<std::size_t>(parent_id)].suspended;
-                if (suspended != nullptr && !suspended->watched_slot.has_value() &&
-                    parent.count == pool.OccupiedCount(parent_id)) {
-                    resumeParent(cache_index, parent_id);
-                }
+            if (cache_index.parent_eviction_order.HasSuspended()) [[unlikely]] {
+                cache_index.parent_eviction_order.ResumeIfFullyCached(parent_id, pool, parent.count);
             }
         }
     }
@@ -2093,7 +2129,7 @@ private:
             rescanParentNewest(cache_index, parent_id, parent);
         }
         if (parent.newest_access_epoch != prior_newest) {
-            rekeyParentOrder(cache_index, parent_id, parent.newest_access_epoch);
+            cache_index.parent_eviction_order.Rekey(parent_id, parent.newest_access_epoch);
         }
     }
 
@@ -2102,19 +2138,7 @@ private:
         const std::uint64_t prior_newest = parent.newest_access_epoch;
         rescanParentNewest(cache_index, parent_id, parent);
         if (parent.newest_access_epoch != prior_newest) {
-            rekeyParentOrder(cache_index, parent_id, parent.newest_access_epoch);
-        }
-    }
-
-    [[gnu::cold, gnu::noinline]] static void resumeWatchedSlotOnUncount(const CacheEntries& cache_index,
-                                                                        std::int32_t parent_id,
-                                                                        std::int32_t slot_index) noexcept {
-        if (cache_index.parent_links.empty()) {
-            return;
-        }
-        const SuspendedParent* suspended = cache_index.parent_links[static_cast<std::size_t>(parent_id)].suspended;
-        if (suspended != nullptr && suspended->watched_slot == slot_index) {
-            resumeParent(cache_index, parent_id);
+            cache_index.parent_eviction_order.Rekey(parent_id, parent.newest_access_epoch);
         }
     }
 
@@ -2130,16 +2154,16 @@ private:
         ParentEntries& parent = cache_index.parent_entries[static_cast<std::size_t>(parent_id)];
         if (--parent.count == 0) {
             parent = ParentEntries{};
-            if (!cache_index.parent_links.empty()) {
-                eraseParentFromOrder(cache_index, parent_id);
+            if (cache_index.parent_eviction_order.Enabled()) {
+                cache_index.parent_eviction_order.Erase(parent_id);
             }
             return;
         }
         if (epoch == parent.newest_access_epoch && --parent.count_at_newest == 0) [[unlikely]] {
             rescanAndRekeyParent(cache_index, parent_id, parent);
         }
-        if (!cache_index.suspended_parents.empty()) [[unlikely]] {
-            resumeWatchedSlotOnUncount(cache_index, parent_id, location.slot_index);
+        if (cache_index.parent_eviction_order.HasSuspended()) [[unlikely]] {
+            cache_index.parent_eviction_order.OnSlotRemoved(parent_id, location.slot_index);
         }
     }
 
