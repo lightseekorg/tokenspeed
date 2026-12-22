@@ -83,23 +83,33 @@ def profile_available_cache_memory_bytes(
     return int(cache_gib * (1 << 30))
 
 
-def reserve_cache_budget(profiled_cache_bytes: int, graph_reserve_bytes: int) -> int:
+def reserve_cache_budget(
+    profiled_cache_bytes: int, graph_reserve_bytes: int, *, prefill_graphs: bool = False
+) -> int:
     """The profiled cache budget less the CUDA-graph reserve.
 
     The utilization headroom was already left out of the profile; it funds
     activations and fragmentation, and the reserve for the graphs and, on
     CUDA, what startup kept resident comes on top of it. A boot the reserve
-    leaves with no cache fails here.
+    leaves with no cache fails here; with ``prefill_graphs``, a boot that
+    captures prefill graphs, the refusal also names their flags.
     """
     cache_memory = profiled_cache_bytes - graph_reserve_bytes
     if graph_reserve_bytes and cache_memory <= 0:
+        fewer_graphs = (
+            "capture fewer prefill graphs (a lower --prefill-graph-max-tokens, "
+            "or --disable-prefill-graph), "
+            if prefill_graphs
+            else ""
+        )
         raise ValueError(
             f"no cache budget left: the memory profile left "
             f"{profiled_cache_bytes / (1 << 30):.2f} GiB after utilization headroom "
             f"and any extra reserve. CUDA graphs and startup allocations require "
             f"{graph_reserve_bytes / (1 << 30):.2f} GiB. "
-            "Lower --gpu-memory-reserve-gib if set, raise --gpu-memory-utilization, "
-            "or re-run with --disable-cudagraph-memory-reserve"
+            f"Lower --gpu-memory-reserve-gib if set, {fewer_graphs}raise "
+            "--gpu-memory-utilization, or re-run with "
+            "--disable-cudagraph-memory-reserve"
         )
     return cache_memory
 
@@ -113,10 +123,23 @@ def check_probe_cache_fits(probe_cache_bytes: int, profiled_cache_bytes: int) ->
     """
     if probe_cache_bytes <= profiled_cache_bytes:
         return
+    remedies = (
+        "lower --gpu-memory-reserve-gib if set, raise --gpu-memory-utilization, "
+        "or add GPUs (a larger --tensor-parallel-size)"
+    )
+    if profiled_cache_bytes > 0:
+        # The probe needs at least ceil(tokens / context length) rows.
+        # A shorter context can therefore increase the arena size.
+        remedies = (
+            "try lowering --max-num-seqs; if the forward token budget exceeds "
+            "the context length, reduce --chunked-prefill-size (or "
+            "--max-prefill-tokens without chunking) and any higher explicit "
+            "--prefill-graph-max-tokens; lower --max-model-len only if the "
+            f"model's workspace grows with context length; otherwise {remedies}"
+        )
     raise ValueError(
         f"the KV cache does not fit: its smallest arena needs "
         f"{probe_cache_bytes / (1 << 30):.2f} GiB but the memory profile left "
         f"{profiled_cache_bytes / (1 << 30):.2f} GiB after weights, utilization "
-        "headroom and any extra reserve. Lower --gpu-memory-reserve-gib if set, "
-        "raise --gpu-memory-utilization, or add GPUs (a larger --tensor-parallel-size)"
+        f"headroom and any extra reserve; {remedies}"
     )
