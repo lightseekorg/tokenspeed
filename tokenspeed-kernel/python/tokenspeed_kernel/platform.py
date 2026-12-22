@@ -479,12 +479,20 @@ def max_active_ctas(kernel) -> int:
     if backend == "cuda":
         library = ctypes.CDLL("libcuda.so.1")
         query = library.cuOccupancyMaxActiveBlocksPerMultiprocessor
+        # Triton requests a CUDA kernel's shared memory at launch as dynamic
+        # shared memory.
+        dynamic_shared = kernel.metadata.shared
     elif backend == "hip":
         from tokenspeed_kernel._triton import get_hip_runtime_path
 
         # Kernel handles belong to the runtime that loaded the Triton module.
         library = ctypes.CDLL(get_hip_runtime_path())
         query = library.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor
+        # On AMD, Triton allocates all LDS statically in the code object and
+        # launches with 0 bytes of dynamic shared memory. The query already
+        # counts the static LDS; passing it again as dynamic LDS counts it
+        # twice.
+        dynamic_shared = 0
     else:
         raise ValueError(f"Unsupported occupancy backend: {backend}")
     query.argtypes = [
@@ -499,7 +507,7 @@ def max_active_ctas(kernel) -> int:
         ctypes.byref(resident),
         kernel.function,
         kernel.metadata.num_warps * kernel.metadata.target.warp_size,
-        kernel.metadata.shared,
+        dynamic_shared,
     )
     if status != 0 or resident.value < 1:
         raise RuntimeError(
