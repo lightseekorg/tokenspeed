@@ -4707,6 +4707,45 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
     }
 }
 
+#[test]
+fn short_prefill_rejects_invalid_settings_on_every_rank() {
+    let gate = Some(PrefillDelay {
+        attempt_interval: 4,
+        any_interval: 8,
+        single_round: true,
+    });
+    let dp = Layout::Dp(2);
+    for (layout, prefill_delay, short_prefill, expected) in [
+        (Layout::Single, gate, (18, 0), "attention DP"),
+        (dp, None, (18, 0), "ALL and ANY intervals"),
+        (dp, gate, (1, 0), "threshold"),
+        (dp, gate, (0, 1), "threshold"),
+        (dp, gate, (18, 8), "release window"),
+    ] {
+        let (world, _, engines) = layout.sizes();
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay,
+                short_prefill,
+                ..Setup::default()
+            },
+            (0..engines).map(|_| vec![vec![]]).collect(),
+            no_reaction,
+        );
+        assert_eq!(ranks.len(), world);
+        for rank in ranks {
+            let error = rank.outcome.unwrap_err();
+            assert!(
+                error.contains(expected),
+                "{layout:?} {short_prefill:?}: {error}"
+            );
+        }
+    }
+}
+
 // Drive arrivals by scheduler turn, independently of the frontend socket and wall clock.
 fn short_prefill_script(
     min_tokens: i32,
