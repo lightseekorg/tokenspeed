@@ -40,7 +40,6 @@ from tokenspeed.runtime.execution.drafter.verify_calibration import (
 from tokenspeed.runtime.execution.drafter.verify_feedback import (
     FeedbackSnapshot,
     VerifyFeedback,
-    VerifyFeedbackBatch,
 )
 
 if TYPE_CHECKING:
@@ -450,9 +449,7 @@ class LocalVerifyBudgetTransport(VerifyBudgetTransport):
 
 class VerifyFeedbackCopy(Protocol):
     def is_ready(self) -> bool: ...
-    def read(
-        self,
-    ) -> VerifyFeedbackBatch | tuple[Sequence[Sequence[float]], Sequence[int]]: ...
+    def read(self) -> tuple[Sequence[Sequence[float]], Sequence[int]]: ...
 
 
 class AdaptiveVerifyProvider(Protocol):
@@ -496,21 +493,9 @@ class AdaptiveVerifyController:
     def poll(self) -> None:
         while self.pending and self.pending[0][1].is_ready():
             snapshot, copy = self.pending.pop(0)
-            result = copy.read()
-            batch = (
-                result
-                if isinstance(result, VerifyFeedbackBatch)
-                else VerifyFeedbackBatch(*result)
-            )
-            if batch.context_lengths and all(
-                length > 0 for length in batch.context_lengths
-            ):
-                self.feedback.publish(
-                    snapshot,
-                    batch.scores,
-                    context_lengths=batch.context_lengths,
-                    outcomes=batch.outcomes,
-                )
+            scores, contexts = copy.read()
+            if contexts and all(length > 0 for length in contexts):
+                self.feedback.publish(snapshot, scores, context_lengths=contexts)
 
     def prepare_requests(
         self, request_ids: Sequence[object], slots: Sequence[int], *, num_extends: int

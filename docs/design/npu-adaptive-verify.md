@@ -57,7 +57,8 @@ neither reserves query rows nor contributes observations.
 Startup replay updates registered ACLGraph KV lengths after staging each
 context, just as serving does. With memory saving enabled, feedback inputs
 belong to `runtime_states` and the feedback graphs follow the `acl_graph`
-policy. Graph release drops them before recapture.
+policy. Graph release also clears the native-only batch decisions and graph
+scope so recapture records proposal preparation before the next profile.
 
 The existing DSpark controller and native sampling graph remain separate.
 

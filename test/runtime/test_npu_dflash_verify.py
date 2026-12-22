@@ -671,22 +671,28 @@ def test_ascend_admission_accepts_builtin_chain_verifier():
     assert args.enable_adaptive_verify
 
 
-def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
+def _feedback_inputs(slots):
     from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
 
-    states = RuntimeStates(3, 2, 2, 8, "cpu")
+    bs, capacity = len(slots), max(slots)
+    states = RuntimeStates(capacity, 2, 2, 8, "cpu")
     states.init_draft_probs(spec_num_tokens=8, reject_threshold=DRAFT_REJECT_THRESHOLD)
     states.draft_probs[1:, :-1] = torch.tensor([0.75, 0.25])
-    buffers = InputBuffers(2, 16, 3, "cpu")
-    buffers.req_pool_indices_buf[:2] = torch.tensor([3, 1])
+    buffers = InputBuffers(bs, bs * 8, capacity, "cpu")
+    buffers.req_pool_indices_buf[:bs] = torch.tensor(slots)
     buffers.active_request_mask_buf.fill_(True)
     buffers.input_ids_buf.zero_()
     pools = SpeculativeSamplingPools(
-        torch.ones(4),
-        torch.full((4,), 2, dtype=torch.int32),
-        torch.ones(4),
-        torch.zeros(4, dtype=torch.int64),
+        torch.ones(capacity + 1),
+        torch.full((capacity + 1,), 2, dtype=torch.int32),
+        torch.ones(capacity + 1),
+        torch.zeros(capacity + 1, dtype=torch.int64),
     )
+    return states, buffers, pools
+
+
+def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
+    states, buffers, pools = _feedback_inputs([3, 1])
     provider.prepare_step(states, buffers, pools, bs=2, layout=None)
     initial = provider.online.pred_a[:2].clone()
     assert (initial < 1).all()
@@ -726,7 +732,11 @@ def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
     assert scores[1].isnan().all()
     assert not controller.feedback.slots[1].completed
     torch.testing.assert_close(scores[0], provider.online.logits[0])
-    assert controller.feedback.slots[3].completed[0] == tuple(scores[0].tolist())
+    for _ in range(2):
+        controller.prepare_requests(["valid", "isolated"], [3, 1], num_extends=0)
+    rows, forced, _ = controller.feedback.partial_rows([128, 128])
+    assert rows == (tuple(scores[0].tolist()), None)
+    assert forced == (False, True)
 
 
 def _adaptive_drafter(provider):
@@ -982,6 +992,69 @@ def test_profile_replays_current_npu_lengths(provider, monkeypatch, updates, cal
     provider._profile_variant(drafter, executor, "default")
     assert drafter._adaptive_verify.costs.profiles("default")
     assert not runner.input_buffers.active_request_mask_buf.any()
+
+
+def test_recapture_refreshes_full_width_feedback_before_reprofiling(
+    provider, monkeypatch
+):
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.verify_calibration import (
+        VerifyCalibration,
+    )
+    from tokenspeed.runtime.execution.drafter.verify_sync import configure_early_native
+
+    monkeypatch.setenv("TOKENSPEED_VERIFY_EARLY_NATIVE", "1")
+    provider.world_size = 2  # Simulate DP without a process group.
+    drafter = _adaptive_drafter(provider)
+    drafter.spec_num_tokens = 8
+    controller = drafter._adaptive_verify
+    runner = SimpleNamespace(
+        disable=False,
+        dp_local_graph=False,
+        dp_size=2,
+        capture_bs=(4,),
+        max_tokens_per_req=8,
+    )
+
+    def profile(packed_ms):
+        controller.costs.install(
+            "default",
+            (VerifyCalibration(4, 1, 128, 8, 10.0, ((16, packed_ms),), 8),),
+            policy_ms=0.0,
+        )
+        configure_early_native(provider, controller, runner)
+
+    ctx = ForwardContext(None, None, 4, 0, 32, ForwardMode.DECODE, None)
+    ctx.global_num_tokens = [32, 32]
+    ctx.all_decode_or_idle = True
+    profile(11.0)
+    assert provider.global_graph_batch(ctx, 4)
+    assert provider.is_native_full_batch(4)
+    drafter.release_round_graphs()
+
+    # Capture precedes the new timings. The full-width graph must refresh
+    # proposal features even if the old profile skipped this batch.
+    slots = [1, 2, 3, 4]
+    drafter.runtime_states, drafter.input_buffers, pools = _feedback_inputs(slots)
+    drafter._adaptive_sampler = SimpleNamespace(
+        speculative_sampling_pools=lambda: pools
+    )
+    drafter.prepare_decode_graph_token_capture_layout(bs=4, query_tokens=32)
+    drafter.set_decode_graph_query_extent(32)
+    with drafter.target_forward_context(ctx):
+        assert provider.online.feedback_logits(4).isfinite().all()
+    assert not provider.global_graph_batch(ctx, 4)
+
+    profile(6.0)
+    assert provider.global_graph_batch(ctx, 4)
+    assert not provider.is_native_full_batch(4)
+    controller.prepare_requests(range(4), slots, num_extends=0)
+    drafter.observe_round_outcomes(
+        ctx,
+        output_lengths=torch.full((4,), 3),
+        request_ends=torch.zeros(4, dtype=torch.bool),
+    )
+    assert provider.online.steps_since_refit.item() == 1
 
 
 def test_release_round_graphs_drops_feedback_graph(provider):

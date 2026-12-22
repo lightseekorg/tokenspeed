@@ -47,9 +47,6 @@ from tokenspeed.runtime.execution.drafter.dflash_verify import (
     proposal_statistics,
     seed_profile_sparse_proposals,
 )
-from tokenspeed.runtime.execution.drafter.verify_feedback import (
-    VerifyFeedbackBatch,
-)
 from tokenspeed.runtime.execution.drafter.verify_online import (
     OnlineVerifyCalibration,
     proposal_features,
@@ -188,7 +185,7 @@ class _FeedbackCopy:
         return self.event.query()
 
     def read(self):
-        return VerifyFeedbackBatch(self.scores.tolist(), self.lengths.tolist(), None)
+        return self.scores.tolist(), self.lengths.tolist()
 
 
 class DefaultDFlashVerifyProvider:
@@ -896,8 +893,11 @@ class DefaultDFlashVerifyProvider:
         self.feedback_cursor = (self.feedback_cursor + 1) % len(self.feedback_ring)
 
     def release_feedback_graphs(self) -> None:
-        """Drop captured online updates and the inputs whose addresses they retain."""
+        """Drop feedback graphs and decisions tied to the old graph profile."""
         self._feedback_graph = None
+        # Recapture must record proposal preparation before the next profile.
+        self._early_native_batches = frozenset()
+        self._global_graph_scope = None
 
     @torch.inference_mode()
     def profile_startup(self, drafter, executor):

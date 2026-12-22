@@ -32,7 +32,6 @@ class _RequestFeedback:
     generation: int
     completed: dict[int, tuple[float, ...]] = field(default_factory=dict)
     contexts: dict[int, int] = field(default_factory=dict)
-    greedy: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,89 +41,14 @@ class FeedbackSnapshot:
     generation: int
 
 
-@dataclass(frozen=True)
-class VerifyOutcome:
-    accepted_length: int
-    verified_width: int
-    ended: bool
-    greedy: bool
-
-
-@dataclass(frozen=True)
-class VerifyFeedbackBatch:
-    scores: Sequence[Sequence[float]]
-    context_lengths: Sequence[int]
-    outcomes: Sequence[VerifyOutcome] | None = None
-
-
-def _probability(logit: float) -> float:
-    value = math.exp(-abs(logit))
-    return 1 / (1 + value) if logit >= 0 else value / (1 + value)
-
-
-class _AcceptanceCalibration:
-    """Online conditional acceptance calibration, separate for greedy and sampling.
-
-    Only attempted draft positions supply Bernoulli outcomes. A cut at the
-    verify boundary is right-censored, not a rejection.
-    """
-
-    def __init__(self, width: int):
-        self.stats = {
-            greedy: [[0.0, 0.0, 0.0, 32.0] for _ in range(width)]
-            for greedy in (False, True)
-        }
-
-    def observe(self, rows: Sequence[tuple[Sequence[float], VerifyOutcome]]) -> None:
-        # Decay per completed observation batch, not per request, to avoid
-        # overweighting the last row in a large batch.
-        for greedy in (False, True):
-            counts = [[0.0, 0.0, 0.0] for _ in self.stats[greedy]]
-            for scores, outcome in rows:
-                if outcome.ended or outcome.greedy != greedy:
-                    continue
-                accepted, width = outcome.accepted_length, outcome.verified_width
-                if not 1 <= accepted <= width <= len(scores) + 1:
-                    continue
-                for pos in range(min(accepted, width - 1)):
-                    counts[pos][0] += 1
-                    counts[pos][1] += _probability(scores[pos])
-                    counts[pos][2] += pos < accepted - 1
-            for stats, new in zip(self.stats[greedy], counts, strict=True):
-                if new[0]:
-                    for j in range(3):
-                        stats[j] = 0.95 * stats[j] + new[j]
-                    stats[3] *= 0.95
-
-    def apply(self, scores: Sequence[float], *, greedy: bool) -> tuple[float, ...]:
-        calibrated = []
-        for raw, (count, predicted, observed, prior) in zip(
-            scores, self.stats[greedy], strict=True
-        ):
-            p = _probability(raw)
-            # The neutral shrinkage decays as evidence arrives. The monotone
-            # transform matches the observed conditional mean
-            # without losing the ranking within each draft position.
-            if observed < predicted:
-                p *= (observed + prior) / (predicted + prior)
-            elif observed > predicted:
-                p += (1 - p) * (observed - predicted) / (count - predicted + prior)
-            p = min(max(p, 1e-6), 1 - 1e-6)
-            calibrated.append(math.log(p / (1 - p)))
-        return tuple(calibrated)
-
-
 class VerifyFeedback:
-    def __init__(self, *, draft_width: int, calibrate_acceptance: bool = False):
+    def __init__(self, *, draft_width: int):
         if type(draft_width) is not int or draft_width < 1:
             raise ValueError("draft_width must be positive")
         self.draft_width = draft_width
         self.slots: dict[int, _RequestFeedback] = {}
         self.active: tuple[int, ...] = ()
         self.epoch = 0
-        self.calibration = (
-            _AcceptanceCalibration(draft_width) if calibrate_acceptance else None
-        )
 
     def prepare(
         self, request_ids: Sequence[object], slots: Sequence[int], *, num_extends: int
@@ -148,8 +72,7 @@ class VerifyFeedback:
                 previous.completed = {
                     g: scores
                     for g, scores in previous.completed.items()
-                    if g
-                    >= previous.generation - (3 if self.calibration is not None else 2)
+                    if g >= previous.generation - 2
                 }
 
                 previous.contexts = {
@@ -170,7 +93,6 @@ class VerifyFeedback:
         scores: Sequence[Sequence[float]],
         *,
         context_lengths: Sequence[int] | None = None,
-        outcomes: Sequence[VerifyOutcome] | None = None,
     ) -> None:
         """Publish only after the associated device-to-host copy has completed."""
         if len(snapshot) != len(scores):
@@ -180,9 +102,6 @@ class VerifyFeedback:
             or any(type(length) is not int or length < 1 for length in context_lengths)
         ):
             raise ValueError("feedback context lengths must be positive and aligned")
-        if outcomes is not None and len(outcomes) != len(scores):
-            raise ValueError("verification outcomes must align with feedback")
-        observations = []
         for index, (identity, row) in enumerate(zip(snapshot, scores, strict=True)):
             current = self.slots.get(identity.slot)
             if (
@@ -196,18 +115,9 @@ class VerifyFeedback:
                 continue
             if len(row) != self.draft_width or any(not math.isfinite(v) for v in row):
                 continue
-            if self.calibration is not None and outcomes is not None:
-                outcome = outcomes[index]
-                previous = current.completed.get(identity.generation - 1)
-                if previous is not None:
-                    observations.append((previous, outcome))
-                current.greedy = outcome.greedy
             current.completed[identity.generation] = tuple(row)
             if context_lengths is not None:
                 current.contexts[identity.generation] = context_lengths[index]
-
-        if self.calibration is not None:
-            self.calibration.observe(observations)
 
     def scores(self) -> tuple[tuple[float, ...], ...] | None:
         """Use exact N-2 per request; incomplete or stale feedback means fallback."""
@@ -217,11 +127,7 @@ class VerifyFeedback:
             scores = current.completed.get(current.generation - 2)
             if scores is None:
                 return None
-            result.append(
-                scores
-                if self.calibration is None
-                else self.calibration.apply(scores, greedy=current.greedy)
-            )
+            result.append(scores)
         return tuple(result) if result else None
 
     def partial_rows(self, safe_context_uppers):
@@ -245,11 +151,7 @@ class VerifyFeedback:
             if row is not None and length is not None:
                 if type(length) is not int or length <= 0:
                     return None
-                scores.append(
-                    row
-                    if self.calibration is None
-                    else self.calibration.apply(row, greedy=current.greedy)
-                )
+                scores.append(row)
                 force.append(False)
                 lower.append(length)
                 upper.append(length + 2 * (self.draft_width + 1))
@@ -282,5 +184,3 @@ class VerifyFeedback:
     def invalidate(self) -> None:
         self.slots.clear()
         self.active = ()
-        if self.calibration is not None:
-            self.calibration = _AcceptanceCalibration(self.draft_width)
