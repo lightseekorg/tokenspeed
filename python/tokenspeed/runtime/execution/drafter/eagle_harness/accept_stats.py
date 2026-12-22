@@ -32,14 +32,13 @@ requests of clean rounds (same batch as the round that drafted the tree, no
 prefill; not ranked flat across requests, unless there is only one), the
 actual accepted length at each width ``w <= W`` next to the policy's
 prediction (its ranked scores' prefix sums, which size the verify), and the
-settled rounds' host time (:meth:`AcceptStats.open_round`). W=0 rounds (the
-root alone) book their host time at width 1 (``bs<B> w1``), which
+settled rounds' device time (:meth:`AcceptStats.open_round`). W=0 rounds
+(the root alone) book their time at width 1 (``bs<B> w1``), which
 ``offline_w build`` reads as the W=0 round cost.
 """
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterable
 
 import torch
@@ -56,6 +55,14 @@ def booked_batch_sizes(cost_batch_sizes: Iterable[int], max_bs: int) -> list[int
     return [0] + [
         max((m for m in sizes if m <= bs), default=0) for bs in range(1, max_bs + 1)
     ]
+
+
+def _round_start() -> torch.cuda.Event:
+    """A timing event the current (the forward's) stream records at a
+    round's open."""
+    event = torch.cuda.Event(enable_timing=True)
+    event.record()
+    return event
 
 
 def _curve_widths(width: int) -> list[int]:
@@ -98,14 +105,19 @@ class AcceptStats:
         )
         # (cost batch size, verify width) -> its booked view.
         self._sums: dict[tuple[int, int], torch.Tensor] = {}
-        # (cost batch size, verify width) -> [rounds, host seconds].
+        # (cost batch size, verify width) -> [rounds, seconds].
         self._times: dict[tuple[int, int], list[float]] = {}
+        # Settled rounds whose time books once the device reaches the next
+        # open: (key, its open's event, the next open's).
+        self._timed: list[
+            tuple[tuple[int, int], torch.cuda.Event, torch.cuda.Event]
+        ] = []
         self._widths = torch.arange(1, window + 1, device=device)
         self._tree_bs: int | None = None
         self._verify_width: int | None = None
-        # The last open: (time, its batch size; None: a prefill round or an
-        # interrupted one, whose time books nothing; the width it consumed).
-        self._last: tuple[float, int | None, int | None] | None = None
+        # The last open: (its event, its batch size; None: a prefill round or
+        # an interrupted one, whose time books nothing; the width it consumed).
+        self._last: tuple[torch.cuda.Event, int | None, int | None] | None = None
         # Whether the round before the pending one was clean (its open and
         # the next at the same batch size, no prefill): the pending round, if
         # clean too, may book its time.
@@ -113,32 +125,41 @@ class AcceptStats:
 
     def open_round(self, bs: int, extends: bool, skip: bool) -> None:
         """At a round's start (the tree it drafts is verified by the next
-        forward); books the last round's host time at its verify width and
-        clears the pending width. A W=0 round (``skip``) drafts no tree: the
-        next verify forwards its roots alone, at whatever width, so it books
-        its time but no curve.
+        forward); books the last round's time at its verify width and clears
+        the pending width. A W=0 round (``skip``) drafts no tree: the next
+        verify forwards its roots alone, at whatever width, so it books its
+        time but no curve.
 
-        A round books its time when it is settled: it and the round before it
-        are clean (their open and the next at the same batch size, no
-        prefill) and verify at one width. The host runs a forward ahead of
-        the device, so a round's time also holds the device time of the
-        verify before it: after a batch change, the change's verify (a wider
-        one when requests joined, which a calibration at a large batch would
-        book as a round of two to three times the time); after a width
-        change, the verify at the old width."""
-        now = time.perf_counter()
+        A round's time is the device time from its open to the next, from
+        events the forward's stream records at each open, booked once the
+        device has reached the next: one round's drafting and the verify of
+        its tree, with any wait for the host. A round books its time when it
+        is settled: it and the round before it are clean (their open and the
+        next at the same batch size, no prefill) and verify at one width, so
+        the time is a steady round's at that batch size and width, which the
+        table prices, not one next to a change."""
+        now = _round_start()
         # Consumed: a verify that sets no width books nothing, not a stale one.
         width, self._verify_width = self._verify_width, None
         last, self._last = self._last, (now, None if extends else bs, width)
         clean = last is not None and last[1] == bs and not extends
         if clean and self._settled and width == last[2]:
             if width is not None and self.cost_batch_size[bs]:
-                key = (self.cost_batch_size[bs], width)
-                t = self._times.setdefault(key, [0, 0.0])
-                t[0] += 1
-                t[1] += now - last[0]
+                self._timed.append(((self.cost_batch_size[bs], width), last[0], now))
         self._settled = clean
         self._tree_bs = None if extends or skip else bs
+        self._book(wait=False)
+
+    def _book(self, wait: bool) -> None:
+        """Books the settled rounds' times the device has finished (with
+        ``wait``, every one: a host sync)."""
+        while self._timed and (wait or self._timed[0][2].query()):
+            key, start, end = self._timed.pop(0)
+            if wait:
+                end.synchronize()
+            t = self._times.setdefault(key, [0, 0.0])
+            t[0] += 1
+            t[1] += start.elapsed_time(end) / 1000
 
     def interrupt(self) -> None:
         """Host work the round's time must not hold ran since its open: a
@@ -188,7 +209,9 @@ class AcceptStats:
 
     def summary(self) -> str:
         """Per ``bs<B> w<W>``: rounds, mean round ms, and at the powers of two
-        up to W (and W) the actual / predicted accepted length per request."""
+        up to W (and W) the actual / predicted accepted length per request.
+        Waits for the device (a host sync)."""
+        self._book(wait=True)
         parts = []
         for key in sorted(set(self._sums) | set(self._times)):
             bucket, width = key
