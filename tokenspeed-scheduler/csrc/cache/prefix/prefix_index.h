@@ -2157,9 +2157,11 @@ private:
         }
         const std::int32_t parent_id = location.lcm_block_id;
         ParentEntries& parent = cache_index.parent_entries[static_cast<std::size_t>(parent_id)];
-        if (--parent.count == 0) [[unlikely]] {
+        if (--parent.count == 0) {
             parent = ParentEntries{};
-            eraseParentFromOrder(cache_index, parent_id);
+            if (!cache_index.parent_links.empty()) {
+                eraseParentFromOrder(cache_index, parent_id);
+            }
             return;
         }
         if (epoch == parent.newest_access_epoch && --parent.count_at_newest == 0) [[unlikely]] {

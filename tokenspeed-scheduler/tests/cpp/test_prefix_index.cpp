@@ -2099,6 +2099,93 @@ TEST(PrefixCacheIndexParentEntriesTest, PackedParentSuspensionHandlesPinRelocate
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 3);
 }
 
+TEST(PrefixCacheIndexParentEntriesTest, PackedParentInvalidatingWatchedSlotResumesAndClearsObserver) {
+    constexpr std::uint32_t kGroupId = 0;
+    constexpr std::int32_t kPacking = 4;
+    BlockPool pool(/*num_lcm_blocks=*/2, {kPacking});
+    PrefixCacheIndex index(kGroupId);
+    index.TrackParentEntries(pool);
+
+    const auto collect_parents = [&] {
+        std::vector<std::pair<std::uint64_t, std::int32_t>> out;
+        PrefixCacheIndex::ParentEvictionCursor cursor = index.MakeParentEvictionCursor(pool);
+        std::vector<PrefixCacheIndex::EvictionCandidate> candidates;
+        std::vector<PrefixCacheIndex::ParentCandidateSlice> slices;
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> pins;
+        while (const auto epoch = index.NextParentEpoch(pool, cursor, std::numeric_limits<std::uint64_t>::max(),
+                                                        candidates, slices, pins)) {
+            for (const auto& slice : slices) {
+                out.emplace_back(*epoch, candidates[slice.first].location.lcm_block_id);
+            }
+            candidates.clear();
+            slices.clear();
+        }
+        return out;
+    };
+
+    // Case 1: Parent 1 holds 3 cached slots with watched slot 0 pinned at the
+    // newest epoch. Invalidating an unwatched sibling must keep parent 1
+    // suspended; invalidating watched slot 0 while a sibling remains must hit
+    // resumeWatchedSlotOnUncount, rescan the epoch, and detach pin_observer.
+    CacheBlockRef b0 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef b1 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef b2 = pool.AcquireBlock(kGroupId);
+    ASSERT_EQ(b0->Location(), (CacheBlockLocation{1, 0}));
+    ASSERT_EQ(b1->Location(), (CacheBlockLocation{1, 1}));
+    ASSERT_EQ(b2->Location(), (CacheBlockLocation{1, 2}));
+    const CacheKey k0{.group_id = kGroupId, .content_hash = ContentHash{"watched-k0"}};
+    const CacheKey k1{.group_id = kGroupId, .content_hash = ContentHash{"sibling-k1"}};
+    const CacheKey k2{.group_id = kGroupId, .content_hash = ContentHash{"sibling-k2"}};
+    index.Register(pool, b0, k0, /*access_epoch=*/30, 0, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    index.Register(pool, b1, k1, /*access_epoch=*/20, 1, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    index.Register(pool, b2, k2, /*access_epoch=*/10, 2, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    b1.reset();
+    b2.reset();
+
+    // Suspend parent 1 on watched slot 0.
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    // Invalidating unwatched slot 1 must not resume parent 1.
+    ASSERT_TRUE(index.Invalidate(pool, k1));
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    // Invalidating watched slot 0 while k2 remains resumes parent 1 at k2's epoch (10).
+    ASSERT_TRUE(index.Invalidate(pool, k0));
+    EXPECT_EQ(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)), std::optional<std::uint64_t>{10});
+
+    // b0 is still held as an unpublished private occupant, so scanning suspends
+    // parent 1 for unpublished occupants (watched_slot == -1). Releasing b0 then
+    // wakes parent 1 via ParentReleaseHook without firing a stale pin_observer.
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+    b0.reset();
+    EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{10, 1}}));
+
+    ASSERT_TRUE(index.Evict(pool, {1, 2}).has_value());
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 2);
+
+    // Case 2: Dropping the invalidated watched ref immediately (with no
+    // intermediate scan) must not trigger a stale pin_observer callback.
+    CacheBlockRef c0 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef c1 = pool.AcquireBlock(kGroupId);
+    const std::int32_t parent_id = c0->Location().lcm_block_id;
+    ASSERT_EQ(c1->Location().lcm_block_id, parent_id);
+    const CacheKey m0{.group_id = kGroupId, .content_hash = ContentHash{"watched-m0"}};
+    const CacheKey m1{.group_id = kGroupId, .content_hash = ContentHash{"sibling-m1"}};
+    index.Register(pool, c0, m0, /*access_epoch=*/40, 0, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    index.Register(pool, c1, m1, /*access_epoch=*/15, 1, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    c1.reset();
+
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    ASSERT_TRUE(index.Invalidate(pool, m0));
+    EXPECT_EQ(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)), std::optional<std::uint64_t>{15});
+    c0.reset();
+    EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{15, parent_id}}));
+}
+
 TEST(PrefixCacheIndexParentEntriesTest, PackedIndexDestructionWithSuspendedPinnedParentIsClean) {
     BlockPool pool(/*num_lcm_blocks=*/2, {4});
     CacheBlockRef outliving_pin;

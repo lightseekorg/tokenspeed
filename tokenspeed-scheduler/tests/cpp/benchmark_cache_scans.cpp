@@ -24,13 +24,18 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory_resource>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "cache/core/block_placement_demand.h"
 #include "cache/core/block_pool.h"
 #include "cache/core/block_table.h"
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/parent_fit_eviction.h"
+#include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "prefix_hash_text.h"
 #include "cache/prefix/prefix_index.h"
@@ -703,39 +708,260 @@ void MeasureWriteBackPlan(std::int32_t admissions, std::int32_t iterations) {
               << ",rows_per_plan=" << copied_rows / static_cast<std::uint64_t>(iterations) << '\n';
 }
 
+// Measures PlanParentFitEviction over a full packing == 4 pool (16K parents =
+// 64K cached blocks) when a replayable group demands `blocks_needed / 4` empty
+// parents across `parents_per_epoch` distinct parents per access epoch. Covers
+// both small (32-block) and large (2048- and 8192-block) packed evictions.
+void MeasurePackedParentFitEviction(std::int32_t pool_parents, std::int32_t blocks_needed,
+                                    std::int32_t parents_per_epoch, std::int32_t iterations) {
+    if (blocks_needed <= 0 || blocks_needed % kPacking != 0 || parents_per_epoch <= 0) {
+        std::abort();
+    }
+    BlockPool pool(pool_parents, {kPacking, 1});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = kPacking, .block_granularity = 4},
+        CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                       .sliding_window = 4,
+                       .replayable = true,
+                       .cache_blocks_per_lcm_block = 1,
+                       .block_granularity = 4},
+    };
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, /*prefix_granularity=*/4, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
+                        /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    for (std::int32_t p = 0; p < pool_parents; ++p) {
+        std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, kPacking);
+        if (static_cast<std::int32_t>(blocks.size()) != kPacking) {
+            std::abort();
+        }
+        const std::uint64_t epoch = static_cast<std::uint64_t>(p / parents_per_epoch) + 1;
+        for (std::int32_t s = 0; s < kPacking; ++s) {
+            const std::int64_t block_idx = static_cast<std::int64_t>(p) * kPacking + s;
+            coordinator.GroupPrefixIndex(0).Register(
+                pool, blocks[static_cast<std::size_t>(s)],
+                CacheKey{.group_id = 0,
+                         .content_hash = ContentHash{"packed-evict-" + std::to_string(block_idx)},
+                         .page_offset = 0},
+                epoch, static_cast<std::int32_t>(block_idx), CacheBoundaryKind::kEndpoint,
+                /*newly_cached=*/nullptr, /*session=*/nullptr);
+        }
+    }
+    const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store);
+    block_demands[1].any_bucket_blocks = blocks_needed / kPacking;
+    std::pmr::monotonic_buffer_resource empty_arena;
+    const CacheEvictionCandidates::LocationSet empty_locations{&empty_arena};
+    const std::string workload = "packed_parent_fit_eviction_ppe_" + std::to_string(parents_per_epoch);
+    Measure(workload.c_str(), pool_parents, blocks_needed, iterations, [&] {
+        const ParentFitOutcome outcome =
+            PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, {}, empty_locations,
+                                  /*expand_state_siblings=*/false);
+        if (outcome.status != ParentFitStatus::kFit ||
+            outcome.eviction.members.size() != static_cast<std::size_t>(blocks_needed)) {
+            std::abort();
+        }
+        std::uint64_t checksum = outcome.eviction.members.size();
+        for (const auto& [group_id, location] : outcome.eviction.members) {
+            checksum += static_cast<std::uint64_t>(group_id) + static_cast<std::uint64_t>(location.lcm_block_id) * 17U +
+                        static_cast<std::uint64_t>(location.slot_index + 1);
+        }
+        return checksum;
+    });
+}
+
+// Measures AcquireMatched hit-path cost on a packing == 4 tracked index (16K
+// parents = 64K cached blocks). `stride_blocks == 1` hits all 4 children of
+// each touched parent (1 parent-order rekey per 4 blocks, typical prefix hit);
+// `stride_blocks == kPacking` hits 1 child per parent (1 rekey per block).
+void MeasurePackedHitPath(const char* workload, std::int32_t pool_parents, std::int32_t hit_blocks,
+                          std::int32_t stride_blocks, std::int32_t iterations) {
+    const std::int64_t total_blocks = static_cast<std::int64_t>(pool_parents) * kPacking;
+    if (hit_blocks <= 0 || stride_blocks <= 0 ||
+        static_cast<std::int64_t>(hit_blocks - 1) * stride_blocks >= total_blocks) {
+        std::abort();
+    }
+    BlockPool pool(pool_parents, {kPacking});
+    PrefixCacheIndex index(/*group_id=*/0);
+    index.TrackParentEntries(pool);
+    std::vector<CacheKey> hit_keys;
+    hit_keys.reserve(static_cast<std::size_t>(hit_blocks));
+    GroupPrefixProbe probe;
+    probe.hits.assign(static_cast<std::size_t>(hit_blocks), 1);
+    probe.location_pool = &pool;
+    probe.locations.reserve(static_cast<std::size_t>(hit_blocks));
+    for (std::int32_t p = 0; p < pool_parents; ++p) {
+        std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, kPacking);
+        if (static_cast<std::int32_t>(blocks.size()) != kPacking) {
+            std::abort();
+        }
+        const std::uint64_t init_epoch = static_cast<std::uint64_t>(p) + 1;
+        for (std::int32_t s = 0; s < kPacking; ++s) {
+            const std::int64_t block_idx = static_cast<std::int64_t>(p) * kPacking + s;
+            CacheKey key{.group_id = 0,
+                         .content_hash = ContentHash{"packed-hit-" + std::to_string(block_idx)},
+                         .page_offset = 0};
+            const CacheBlockLocation loc = blocks[static_cast<std::size_t>(s)]->Location();
+            index.Register(pool, blocks[static_cast<std::size_t>(s)], key, init_epoch,
+                           static_cast<std::int32_t>(block_idx), CacheBoundaryKind::kChunk,
+                           /*newly_cached=*/nullptr, /*session=*/nullptr);
+            if (block_idx % stride_blocks == 0 && static_cast<std::int32_t>(hit_keys.size()) < hit_blocks) {
+                hit_keys.push_back(std::move(key));
+                probe.locations.push_back(loc);
+            }
+        }
+    }
+    std::uint64_t access_epoch = static_cast<std::uint64_t>(pool_parents) + 1;
+    Measure(workload, pool_parents, hit_blocks, iterations, [&] {
+        ++access_epoch;
+        PrefixMatch match =
+            index.AcquireMatched(pool, hit_keys, /*begin_block=*/0, probe, access_epoch, /*session=*/nullptr);
+        if (static_cast<std::int32_t>(match.blocks.size()) != hit_blocks) {
+            std::abort();
+        }
+        const std::uint64_t checksum = ConsumeLocations(match.blocks);
+        match.blocks.clear();
+        return checksum;
+    });
+}
+
+// Measures Evict + Register steady-state maintenance cost on a packing == 4
+// tracked index (16K parents = 64K cached blocks).
+void MeasurePackedRegisterEvict(std::int32_t pool_parents, std::int32_t batch_parents, std::int32_t iterations) {
+    if (batch_parents <= 0 || batch_parents > pool_parents) {
+        std::abort();
+    }
+    BlockPool pool(pool_parents, {kPacking});
+    PrefixCacheIndex index(/*group_id=*/0);
+    index.TrackParentEntries(pool);
+    std::vector<CacheBlockLocation> target_locations;
+    target_locations.reserve(static_cast<std::size_t>(batch_parents) * kPacking);
+    for (std::int32_t p = 0; p < pool_parents; ++p) {
+        std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, kPacking);
+        if (static_cast<std::int32_t>(blocks.size()) != kPacking) {
+            std::abort();
+        }
+        const std::uint64_t init_epoch = static_cast<std::uint64_t>(p) + 1;
+        for (std::int32_t s = 0; s < kPacking; ++s) {
+            const std::int64_t block_idx = static_cast<std::int64_t>(p) * kPacking + s;
+            const CacheBlockLocation loc = blocks[static_cast<std::size_t>(s)]->Location();
+            index.Register(pool, blocks[static_cast<std::size_t>(s)],
+                           CacheKey{.group_id = 0,
+                                    .content_hash = ContentHash{"packed-reg-" + std::to_string(block_idx)},
+                                    .page_offset = 0},
+                           init_epoch, static_cast<std::int32_t>(block_idx), CacheBoundaryKind::kChunk,
+                           /*newly_cached=*/nullptr, /*session=*/nullptr);
+            if (p < batch_parents) {
+                target_locations.push_back(loc);
+            }
+        }
+    }
+    const std::int32_t batch_blocks = batch_parents * kPacking;
+    std::uint64_t next_epoch = static_cast<std::uint64_t>(pool_parents) + 1;
+    std::uint64_t next_id = static_cast<std::uint64_t>(pool_parents) * kPacking;
+    Measure("packed_register_evict", pool_parents, batch_blocks, iterations, [&] {
+        for (const CacheBlockLocation& loc : target_locations) {
+            if (!index.Evict(pool, loc)) {
+                std::abort();
+            }
+        }
+        target_locations.clear();
+        std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, batch_blocks);
+        if (static_cast<std::int32_t>(blocks.size()) != batch_blocks) {
+            std::abort();
+        }
+        ++next_epoch;
+        for (std::int32_t i = 0; i < batch_blocks; ++i) {
+            const CacheBlockLocation loc = blocks[static_cast<std::size_t>(i)]->Location();
+            target_locations.push_back(loc);
+            index.Register(pool, blocks[static_cast<std::size_t>(i)],
+                           CacheKey{.group_id = 0,
+                                    .content_hash = ContentHash{"packed-reg-" + std::to_string(++next_id)},
+                                    .page_offset = 0},
+                           next_epoch, i, CacheBoundaryKind::kChunk,
+                           /*newly_cached=*/nullptr, /*session=*/nullptr);
+        }
+        return ConsumeLocations(blocks);
+    });
+}
+
 }  // namespace
 }  // namespace tokenspeed
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string_view filter = argc > 1 ? std::string_view{argv[1]} : std::string_view{};
+    const auto matches = [&](std::string_view name) {
+        return filter.empty() || name.find(filter) != std::string_view::npos;
+    };
     std::cout << "workload,pool_size,demand,iterations,ns_per_op_median,checksum\n";
     for (const std::int32_t pool_size : tokenspeed::kPoolSizes) {
         const std::int32_t iterations = tokenspeed::IterationsFor(pool_size);
-        tokenspeed::MeasureAcquireBlocksPackingOne(pool_size, iterations);
-        tokenspeed::MeasureFragmentedAllocations(pool_size, iterations);
-        tokenspeed::MeasureFullAllocations(pool_size, iterations);
-        tokenspeed::MeasureLargeBatchControlMaintenance(pool_size, iterations);
-        tokenspeed::MeasureHostStyleAcquire(pool_size, iterations);
-        tokenspeed::MeasureEvictableCandidates(pool_size, iterations);
-        tokenspeed::MeasureAdmission(pool_size, iterations);
-        tokenspeed::MeasurePinnedAdmission(pool_size, std::min(iterations, 100));
-        tokenspeed::MeasureAvailableLcmBlocks(pool_size, iterations);
+        if (matches("acquire_blocks_packing_1")) tokenspeed::MeasureAcquireBlocksPackingOne(pool_size, iterations);
+        if (matches("acquire_blocks_packing_4_one_hole_per_parent"))
+            tokenspeed::MeasureFragmentedAllocations(pool_size, iterations);
+        if (matches("acquire_blocks_packing_4_full_parents")) tokenspeed::MeasureFullAllocations(pool_size, iterations);
+        if (matches("acquire_blocks_packing_4_large_batch_one_hole_per_parent"))
+            tokenspeed::MeasureLargeBatchControlMaintenance(pool_size, iterations);
+        if (matches("acquire_in_buckets_one_hole_per_parent"))
+            tokenspeed::MeasureHostStyleAcquire(pool_size, iterations);
+        if (matches("evictable_candidates")) tokenspeed::MeasureEvictableCandidates(pool_size, iterations);
+        if (matches("admit_no_demand_cached_pool") || matches("admit_small_demand_evict_and_restore"))
+            tokenspeed::MeasureAdmission(pool_size, iterations);
+        if (matches("admit_small_demand_all_pinned"))
+            tokenspeed::MeasurePinnedAdmission(pool_size, std::min(iterations, 100));
+        if (matches("num_available_lcm_blocks_cached_pool"))
+            tokenspeed::MeasureAvailableLcmBlocks(pool_size, iterations);
     }
     for (const std::int32_t pool_size : tokenspeed::kHostPoolSizes) {
         const std::int32_t iterations = std::max(3, 1000000 / pool_size);
-        tokenspeed::MeasureHostBlockAcquisition(pool_size, iterations);
-        tokenspeed::MeasureSparseHostBlockAcquisition(pool_size, iterations);
-        tokenspeed::MeasureMultiGroupHostBlockAcquisition(pool_size, iterations);
+        if (matches("acquire_host_blocks_full_cache")) tokenspeed::MeasureHostBlockAcquisition(pool_size, iterations);
+        if (matches("acquire_host_blocks_sparse_evictable"))
+            tokenspeed::MeasureSparseHostBlockAcquisition(pool_size, iterations);
+        if (matches("acquire_host_blocks_multi_group_full_cache"))
+            tokenspeed::MeasureMultiGroupHostBlockAcquisition(pool_size, iterations);
     }
     // Sessions of 24K and 157K tokens at 128 tokens a page.
-    for (const std::int32_t pages : {190, 1227}) {
-        tokenspeed::MeasureSessionWithoutDeviceCheckpointAdmission(pages, /*iterations=*/pages < 1000 ? 100 : 20);
+    if (matches("admit_session_without_device_checkpoint_k3_shape")) {
+        for (const std::int32_t pages : {190, 1227}) {
+            tokenspeed::MeasureSessionWithoutDeviceCheckpointAdmission(pages, /*iterations=*/pages < 1000 ? 100 : 20);
+        }
     }
-    for (const std::int32_t segments : {1, 2, 3}) {
-        tokenspeed::MeasureSegmentAdmission(/*write_back_evictions=*/true, segments, /*iterations=*/200);
-        tokenspeed::MeasureSegmentAdmission(/*write_back_evictions=*/false, segments, /*iterations=*/200);
+    if (matches("admit_by_segments_k3_shape") || matches("admit_by_blocks_k3_shape")) {
+        for (const std::int32_t segments : {1, 2, 3}) {
+            if (matches("admit_by_segments_k3_shape"))
+                tokenspeed::MeasureSegmentAdmission(/*write_back_evictions=*/true, segments, /*iterations=*/200);
+            if (matches("admit_by_blocks_k3_shape"))
+                tokenspeed::MeasureSegmentAdmission(/*write_back_evictions=*/false, segments, /*iterations=*/200);
+        }
     }
-    for (const std::int32_t admissions : {1, 2, 3, 4}) {
-        tokenspeed::MeasureWriteBackPlan(admissions, /*iterations=*/200);
+    if (matches("write_back_plan_k3_first_chunks")) {
+        for (const std::int32_t admissions : {1, 2, 3, 4}) {
+            tokenspeed::MeasureWriteBackPlan(admissions, /*iterations=*/200);
+        }
+    }
+    constexpr std::int32_t kPackedPoolParents = 16384;
+    if (matches("packed_parent_fit_eviction_ppe_1")) {
+        tokenspeed::MeasurePackedParentFitEviction(kPackedPoolParents, /*blocks_needed=*/32, /*parents_per_epoch=*/1,
+                                                   /*iterations=*/200);
+        tokenspeed::MeasurePackedParentFitEviction(kPackedPoolParents, /*blocks_needed=*/2048, /*parents_per_epoch=*/1,
+                                                   /*iterations=*/30);
+        tokenspeed::MeasurePackedParentFitEviction(kPackedPoolParents, /*blocks_needed=*/8192, /*parents_per_epoch=*/1,
+                                                   /*iterations=*/15);
+    }
+    if (matches("packed_parent_fit_eviction_ppe_8")) {
+        tokenspeed::MeasurePackedParentFitEviction(kPackedPoolParents, /*blocks_needed=*/8192, /*parents_per_epoch=*/8,
+                                                   /*iterations=*/15);
+    }
+    if (matches("packed_hit_path_sequential")) {
+        tokenspeed::MeasurePackedHitPath("packed_hit_path_sequential", kPackedPoolParents, /*hit_blocks=*/4096,
+                                         /*stride_blocks=*/1, /*iterations=*/200);
+    }
+    if (matches("packed_hit_path_scattered")) {
+        tokenspeed::MeasurePackedHitPath("packed_hit_path_scattered", kPackedPoolParents, /*hit_blocks=*/1024,
+                                         /*stride_blocks=*/tokenspeed::kPacking, /*iterations=*/200);
+    }
+    if (matches("packed_register_evict")) {
+        tokenspeed::MeasurePackedRegisterEvict(kPackedPoolParents, /*batch_parents=*/256, /*iterations=*/100);
     }
     return 0;
 }

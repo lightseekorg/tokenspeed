@@ -148,8 +148,8 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
                 row_planner.Minimize(block_demands);
                 victims = row_planner.TakeVictims();
                 const TierEvictionPlanner::Stats row_stats = row_planner.GetStats();
-                batch.stats.group_scans = std::max(whole_stats.group_scans, row_stats.group_scans);
-                batch.stats.block_candidates = std::max(whole_stats.block_candidates, row_stats.block_candidates);
+                batch.stats.group_scans = whole_stats.group_scans + row_stats.group_scans;
+                batch.stats.block_candidates = whole_stats.block_candidates + row_stats.block_candidates;
                 batch.stats.parent_candidates = row_stats.parent_candidates;
             }
         }

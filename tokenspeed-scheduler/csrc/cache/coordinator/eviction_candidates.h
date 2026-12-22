@@ -596,7 +596,6 @@ public:
             }
             const GroupRanking ranking = groupRanking(cache_group);
             const bool has_protected = !protected_locations_.empty();
-            children_pool_.reserve(children_pool_.size() + parent_candidates_scratch_.size());
             for (const PrefixCacheIndex::ParentCandidateSlice& slice : parent_slices_scratch_) {
                 if (has_protected) {
                     bool offered = true;
