@@ -1699,6 +1699,9 @@ def matmul(
             {
                 "N_TILES": n_tiles,
                 "REUSE_X": reuse_x,
+                # A fourth weight slot hides latency for intermediate batches.
+                # Keep the three activation slots and the existing tile shape.
+                "EXTRA_W": reuse_x and 48 * 16 <= M <= 90 * 16,
                 "W_CACHE_MODIFIER": _decode_w_cache_modifier(
                     int(b_torch.shape[0]) if b_torch.ndim == 3 else 1, K, N, M
                 ),

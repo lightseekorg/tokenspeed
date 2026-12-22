@@ -212,17 +212,18 @@ def _create_x_descriptor(
 
 
 @gluon.jit
-def _allocate_w_buffers(cfg: MoEConfig, w_desc):
+def _allocate_w_buffers(cfg: MoEConfig, w_desc, EXTRA_W: gl.constexpr = False):
+    slots: gl.constexpr = cfg.NUM_BUFFERS + (1 if EXTRA_W else 0)
     w_buffer = gl.allocate_shared_memory(
         w_desc.dtype,
-        shape=[cfg.NUM_BUFFERS, cfg.BLOCK_N, cfg.BLOCK_K // cfg.DIV_FACTOR_W],
+        shape=[slots, cfg.BLOCK_N, cfg.BLOCK_K // cfg.DIV_FACTOR_W],
         layout=cfg.shared_layout_w,
     )
     if cfg.WITH_W_MX_SCALE:
         w_scale_buffer = gl.allocate_shared_memory(
             gl.uint8,
             shape=[
-                cfg.NUM_BUFFERS,
+                slots,
                 cfg.BLOCK_N_PRESHUFFLED,
                 cfg.BLOCK_K_SCALE_PRESHUFFLED,
             ],
@@ -268,7 +269,7 @@ def _issue_w_loads(
     ksteps=None,
     cache_modifier: gl.constexpr = "",
 ):
-    buf = load_idx % cfg.NUM_BUFFERS
+    buf = load_idx % w_buffer.shape[0]
     # With ksteps, load_idx walks the K steps of consecutive N tiles.
     if ksteps is None:
         tile = 0
@@ -554,34 +555,32 @@ def _reuse_x_step(
     W_CACHE_MODIFIER: gl.constexpr,
 ):
     # Three K steps fit the entire activation in the three ring slots.
-    # The prologue and peeled step issued W0 W1 X0 X1 X2 W2. Each W is a
-    # weight and a scale transfer. Rotate only W for subsequent N tiles.
+    # Each W transfer loads the weights and their scales. Only W rotates.
+    lead: gl.constexpr = pgm.w_buffer.shape[0] - 1
     cfg = pgm.cfg
     gl.static_assert(cfg.NUM_BUFFERS == 3)
     gl.static_assert(not cfg.FUSE_X_W and not cfg.FUSE_W_W_SCALE)
     gl.static_assert(not cfg.WITH_X_MX_SCALE and cfg.WITH_W_MX_SCALE)
-    if i + 2 < steps:
+    if i + lead < steps:
         _issue_w_loads(
             cfg,
             pgm.w_desc,
             pgm.w_scale_desc,
             pgm.w_buffer,
             pgm.w_scale_buffer,
-            i + 2,
+            i + lead,
             1,
             3,
             cache_modifier=W_CACHE_MODIFIER,
         )
-    # X2, W2 and W3 follow X1. After that two W pairs follow the
-    # required pair until the final two steps drain the ring.
+    # At step one, X2 also follows X1. Each later step waits for the
+    # current W pair, leaving only the prefetched pairs outstanding.
     if i == 1:
-        gl.amd.cdna5.tdm.async_wait(5)
-    elif i + 2 < steps:
-        gl.amd.cdna5.tdm.async_wait(4)
-    elif i + 1 < steps:
-        gl.amd.cdna5.tdm.async_wait(2)
+        gl.amd.cdna5.tdm.async_wait(1 + 2 * lead)
+    elif i + lead < steps:
+        gl.amd.cdna5.tdm.async_wait(2 * lead)
     else:
-        gl.amd.cdna5.tdm.async_wait(0)
+        gl.amd.cdna5.tdm.async_wait(2 * (steps - 1 - i))
     x, w, scale_x, scale_w = pgm.issue_local_loads(i)
     return pgm.wmma(x, scale_x, w, scale_w, acc)
 
@@ -671,7 +670,9 @@ def _matmul_decode(
     W_KPLANE_ROWS: gl.constexpr = 0,
     W_CACHE_MODIFIER: gl.constexpr = "",
     Y_CACHE_MODIFIER: gl.constexpr = "",
+    EXTRA_W: gl.constexpr = False,
 ):
+    gl.static_assert(not EXTRA_W or REUSE_X)
     # Decode is a small-M, M-ragged MoE GEMM with a fixed baseline schedule.
     gl.static_assert(
         RAGGED_DIMENSION == "M",
@@ -798,7 +799,7 @@ def _matmul_decode(
         stride_w_mx_n,
         stride_w_mx_k,
     )
-    w_buffer, w_scale_buffer = _allocate_w_buffers(cfg, w_desc)
+    w_buffer, w_scale_buffer = _allocate_w_buffers(cfg, w_desc, EXTRA_W)
     for i in gl.static_range(NUM_BUFFERS - 1):
         if N_TILES > 1:
             _issue_w_loads(
@@ -939,7 +940,23 @@ def _matmul_decode(
                     ksteps,
                     cache_modifier=W_CACHE_MODIFIER,
                 )
-                gl.amd.cdna5.tdm.async_wait((NB - 2 - i) * NX + (i + 1) * LOADS)
+                if EXTRA_W:
+                    # W0 W1 X0 X1 X2 W2 W3. Once X0 is ready, X1, X2 and
+                    # the two remaining weight/scale pairs can still be in flight.
+                    _issue_w_loads(
+                        cfg,
+                        w_desc,
+                        w_scale_desc,
+                        w_buffer,
+                        w_scale_buffer,
+                        3,
+                        (3 < num_loads).to(gl.int32),
+                        3,
+                        cache_modifier=W_CACHE_MODIFIER,
+                    )
+                    gl.amd.cdna5.tdm.async_wait(6)
+                else:
+                    gl.amd.cdna5.tdm.async_wait((NB - 2 - i) * NX + (i + 1) * LOADS)
                 x, w, scale_x, scale_w = pgm.issue_local_loads(i)
                 acc = pgm.wmma(x, scale_x, w, scale_w, acc)
                 if i % ksteps == ksteps - 1:

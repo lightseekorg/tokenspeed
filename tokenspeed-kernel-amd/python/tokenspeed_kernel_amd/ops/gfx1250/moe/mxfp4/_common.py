@@ -1025,21 +1025,21 @@ class MoEPipelinedProgram:
         x = self.x_buffer.index(wmma_idx % cfg.NUM_BUFFERS).load(
             layout=cfg.dot_layout_x
         )
+        # Decode can prefetch an extra weight tile while reusing the same X.
+        w_slot = wmma_idx % self.w_buffer.shape[0]
         if cfg.W_TRANSPOSE:
             w = (
-                self.w_buffer.index(wmma_idx % cfg.NUM_BUFFERS)
+                self.w_buffer.index(w_slot)
                 .permute([1, 0])
                 .load(layout=cfg.dot_layout_w)
             )
         else:
-            w = self.w_buffer.index(wmma_idx % cfg.NUM_BUFFERS).load(
-                layout=cfg.dot_layout_w
-            )
+            w = self.w_buffer.index(w_slot).load(layout=cfg.dot_layout_w)
 
         if cfg.WITH_X_MX_SCALE:
             x_scale_buffer_slice = self.x_scale_buffer.index(wmma_idx % cfg.NUM_BUFFERS)
         if cfg.WITH_W_MX_SCALE:
-            w_scale_buffer_slice = self.w_scale_buffer.index(wmma_idx % cfg.NUM_BUFFERS)
+            w_scale_buffer_slice = self.w_scale_buffer.index(w_slot)
 
         if cfg.SCALE_PRESHUFFLE:
             if cfg.WITH_W_MX_SCALE:

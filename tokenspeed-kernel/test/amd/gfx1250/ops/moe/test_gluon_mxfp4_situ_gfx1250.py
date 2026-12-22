@@ -1120,9 +1120,10 @@ def test_decode_down_reuse_last_group_gfx1250(monkeypatch: pytest.MonkeyPatch) -
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
                 if kwargs["W_KPLANE_ROWS"] == 3584:
-                    launches.append((grid, kwargs["REUSE_X"]))
+                    launches.append((grid, kwargs["REUSE_X"], kwargs["EXTRA_W"]))
                     if reload_inputs:
                         kwargs["REUSE_X"] = False
+                        kwargs["EXTRA_W"] = False
                 return kernel[grid](*args, **kwargs)
 
             return launch
@@ -1131,7 +1132,7 @@ def test_decode_down_reuse_last_group_gfx1250(monkeypatch: pytest.MonkeyPatch) -
     # Give each expert one row, then give the first n - 56 experts 16
     # more. All 840 + n blocks are live, including the last group of
     # 2, 4, 6 or 8 blocks. Spreading each run over tokens keeps IDs unique.
-    for n in (66, 60, 78, 96, 252):
+    for n in (66, 60, 78, 90, 96, 252):
         counts = torch.ones(896, dtype=torch.int64)
         counts[: n - 56] += 16
         ids = torch.arange(896).repeat_interleave(counts)
@@ -1153,6 +1154,6 @@ def test_decode_down_reuse_last_group_gfx1250(monkeypatch: pytest.MonkeyPatch) -
         ref = apply().clone()
         reload_inputs = False
         got = apply()
-        assert launches == [(((840 + n) * 7,), True)] * 2
+        assert launches == [(((840 + n) * 7,), True, n <= 90)] * 2
         assert torch.isfinite(ref).all() and torch.count_nonzero(ref) > 0
         assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
