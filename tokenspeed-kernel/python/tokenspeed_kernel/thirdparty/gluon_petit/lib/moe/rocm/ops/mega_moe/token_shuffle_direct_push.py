@@ -1,4 +1,4 @@
-"""Native compact planner and source-push dispatch with fixed CTA roles."""
+"""Native compact planner and source-push dispatch with shared producer work."""
 
 from typing import NamedTuple
 
@@ -154,11 +154,16 @@ class DirectPushTokenShuffle(DeviceTemplate):
             self.AdmitLaunch(state, tid, epoch)
             self.PopulateSendCounters(state, tid, parity, expected)
             self.BuildDestinationPlan(state, tid, wid, wtid, parity, expected)
-        elif block <= self.kProducerBlocks:
+        else:
             self.WaitForOwnerAdmission(state, epoch, tid)
+        # A compute CTA can wait for a payload from any producer. Drain the
+        # producer queue before taking compute work, so progress never needs
+        # a particular producer CTA to become resident.
+        slot = self.NextProducer(state, tid)
+        while slot < self.kProducerBlocks:
             self.PushPayload(
                 state,
-                block - 1,
+                slot,
                 tid,
                 wid,
                 wtid,
@@ -166,7 +171,28 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 expected,
                 self.kProducerBlocks,
             )
+            slot = self.NextProducer(state, tid)
         return state, epoch
+
+    @device_method
+    def NextProducer(self, state, tid):
+        # BuildDestinationPlan resets both sets of work heads before opening
+        # the gate. Set zero holds the compute tickets.
+        slot = atomic_add(
+            state.workspace_.local_,
+            self.Workspace.DirectPushWorkHeadOffset(0, 1),
+            0,
+            1,
+            BufferResource.kAtomicScopeAgent,
+            tid == 0,
+        )
+        lds_store_masked(
+            state.shm_.payload_plan + l.full(tid.shape, 0, l.uint32, tid.type.layout),
+            slot,
+            tid == 0,
+        )
+        l.barrier()
+        return lds_load(state.shm_.payload_plan)
 
     @device_method
     def LoadLocalNumTokens(self, state, lane):
