@@ -48,6 +48,8 @@ SchedulePrefillFirstChunkEvent::operator()(Submitted&& state) {
         .token_container = token_container,
         .prefix_granularity = prefix_granularity,
         .req_pool_index = req_pool_allocator_->Allocate(),
+        .page_holder = std::move(page_holder_),
+        .retained_input_checkpoint = std::move(retained_input_checkpoint_),
         .block_tables = std::move(block_tables_),
         .copy_in_blocks = std::move(copy_in_blocks_),
         .cache_progress = std::move(cache_progress_),
@@ -264,6 +266,7 @@ Restoring ScheduleRestoreEvent::operator()(Retracted&& state) {
                 .token_container = state.token_container,
                 .prefix_granularity = state.prefix_granularity,
                 .req_pool_index = ReqPoolIndex{},  // the restore op holds the row until its ACK
+                .page_holder = std::move(page_holder_),
                 .block_tables = std::move(block_tables_),
                 .copy_in_blocks = std::move(copy_in_blocks_),
                 .cache_progress = std::move(state.cache_progress),

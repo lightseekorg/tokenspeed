@@ -151,6 +151,9 @@ public:
     }
     const PrefixCacheEvictionConfig& EvictionConfig() const { return eviction_config_; }
     bool WritesBackEvictions() const { return write_back_evictions_; }
+    // Whether Device pins are only released on the scheduler thread (false when
+    // peer cache exports can drop a pin off-thread before Close() runs).
+    bool ReusesDevicePins() const noexcept { return reuse_device_pins_; }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
     const RecoveryIndex& RecoveryDependencies() const { return recovery_index_; }
     GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
@@ -455,6 +458,7 @@ private:
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     GdsEvictionStats gds_stats_;
     bool write_back_evictions_;
+    bool reuse_device_pins_;
     PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
     BlockPool& pool_;
     BlockPool* const host_pool_;

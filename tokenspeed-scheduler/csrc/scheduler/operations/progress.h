@@ -103,10 +103,10 @@ inline std::int32_t NextSharedL2CoveredPrefixPages(const BoundaryTree& boundarie
 // the attempt commits, the advance is undone when this goes out of scope. The
 // hash chain only grows during an attempt (AdvanceRequestProgress appends the
 // completed pages' hashes), so undoing truncates it: an attempt no longer
-// works on a copy of the whole chain, one string per page. The other fields
-// are restored from copies, except the retained input checkpoint (admission
-// may release that optional hold for capacity, and the release stands when
-// the attempt fails anyway).
+// works on a copy of the whole chain, one string per page. The remaining
+// CacheProgress fields are restored from copies; the optional retained input
+// hold lives on ForwardResources so releasing it for capacity stands even when
+// the attempt fails.
 class StagedCacheProgress {
 public:
     explicit StagedCacheProgress(fsm::CacheProgress& live)

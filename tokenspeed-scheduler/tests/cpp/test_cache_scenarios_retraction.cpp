@@ -1044,7 +1044,7 @@ TEST(ExtendResultEvent, AwaitingResultAbsorbsEmptyIntermediateResults) {
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
                                                       /*load_pairs=*/{},
-                                                      /*awaits_result=*/true});
+                                                      /*awaits_result=*/true, LiveCountGuard{}});
     ASSERT_TRUE(request.Is<fsm::PrefillAwaitingResult>());
 
     // An older intermediate chunk's empty result.
@@ -1085,7 +1085,7 @@ TEST(ExtendResultEvent, AwaitingResultCarriesForwardsInFlightIntoPrefillDone) {
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
                                                       /*load_pairs=*/{},
-                                                      /*awaits_result=*/true});
+                                                      /*awaits_result=*/true, LiveCountGuard{}});
     request.TrackScheduledForward();
     ASSERT_TRUE(request.Is<fsm::Prefilling>());
     request.Apply(fsm::SchedulePrefillEvent{/*tokens_this_round=*/2, /*reserve_num_tokens_in_next_schedule_event=*/1,
@@ -1133,7 +1133,7 @@ TEST(SnapshotRetractEvent, StampsResumePriorityAndKeepsTheResumePoint) {
                                                       fsm::PrefillSource::kLocal, &coordinator, std::move(tables),
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
-                                                      /*load_pairs=*/{}, /*awaits_result=*/false});
+                                                      /*load_pairs=*/{}, /*awaits_result=*/false, LiveCountGuard{}});
     ASSERT_TRUE(request.Is<fsm::Prefilling>());
     request.TrackScheduledForward();
     request.NoteResultLanded();
@@ -1221,7 +1221,7 @@ TEST(RetractionHeadroom, ReservesOnlyTheRemainingGenerationBudget) {
                                                       fsm::PrefillSource::kLocal, &coordinator, std::move(tables),
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
-                                                      /*load_pairs=*/{}, /*awaits_result=*/false});
+                                                      /*load_pairs=*/{}, /*awaits_result=*/false, LiveCountGuard{}});
     request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
     request.Apply(fsm::ScheduleDecodeEvent{/*decode_input_tokens=*/1, DecodeSlotIndex{}});
     request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>(999, 7), /*await_destination=*/false});
@@ -1246,8 +1246,8 @@ TEST(RetractionHeadroom, ReservesOnlyTheRemainingGenerationBudget) {
     std::vector<GroupDemand> demands{GroupDemand{.table = &restored[0], .extent = DenseGrowth{0}, .reserve_tokens = 1}};
     ASSERT_TRUE(coordinator.Restore(request.GetIf<fsm::Retracted>()->image, demands,
                                     /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/1));
-    request.Apply(
-        fsm::ScheduleRestoreEvent{&coordinator, std::move(restored), /*copy_in_blocks=*/{}, /*restore_op=*/7});
+    request.Apply(fsm::ScheduleRestoreEvent{&coordinator, std::move(restored), /*copy_in_blocks=*/{}, /*restore_op=*/7,
+                                            LiveCountGuard{}});
     ASSERT_TRUE(request.Is<fsm::Restoring>());
     EXPECT_EQ(request.RemainingNewTokensAtAdmission(), 5000) << "what the readmission saw as open";
     EXPECT_TRUE(request.ReserveCoversGeneration(kSafeSteps)) << "two windows cover it: the readmission is exempt";
@@ -1285,7 +1285,7 @@ TEST(RetractionHeadroom, SpendingTheWindowNeverMakesItCoverTheRemainder) {
                                                       fsm::PrefillSource::kLocal, &coordinator, std::move(tables),
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
-                                                      /*load_pairs=*/{}, /*awaits_result=*/false});
+                                                      /*load_pairs=*/{}, /*awaits_result=*/false, LiveCountGuard{}});
     request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
     request.Apply(fsm::ScheduleDecodeEvent{/*decode_input_tokens=*/1, DecodeSlotIndex{}});
     request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>(4096, 7), /*await_destination=*/false});
@@ -2100,7 +2100,7 @@ TEST(CacheProgressTest, JunctionSurvivesPrefillRounds) {
                                                           .junction_tokens = 8,
                                                       },
                                                       /*copy_in_blocks=*/{},
-                                                      /*load_pairs=*/{}, /*awaits_result=*/false});
+                                                      /*load_pairs=*/{}, /*awaits_result=*/false, LiveCountGuard{}});
     ASSERT_TRUE(request.Is<fsm::Prefilling>());
     EXPECT_EQ(request.CacheProgress().junction_tokens, 8);
 
@@ -2129,7 +2129,6 @@ TEST(CacheProgressTest, AnAttemptThatDoesNotCommitRestoresWhatItAdvanced) {
         .state_checkpoint_tokens = 4,
         .state_checkpoint_blocks = {checkpoint},
         .published_state_checkpoint_blocks = {published},
-        .retained_input_checkpoint = {pool.AcquireBlock(0)},
     };
     {
         StagedCacheProgress staged{progress};
@@ -2139,11 +2138,9 @@ TEST(CacheProgressTest, AnAttemptThatDoesNotCommitRestoresWhatItAdvanced) {
         progress.published_state_checkpoint_blocks = std::move(progress.state_checkpoint_blocks);
         progress.state_checkpoint_blocks.clear();
         progress.state_checkpoint_tokens = 0;
-        // ...fields no attempt changes today, restored all the same...
+        // ...fields no attempt changes today, restored all the same.
         progress.access_epoch = 8;
         progress.resumed_tail_hash.reset();
-        // ...and admission's release of the optional hold before its retry.
-        progress.retained_input_checkpoint.clear();
     }
 
     EXPECT_EQ(progress.prefix_hashes, (std::vector<std::string>{"page0", "page1"}));
@@ -2153,8 +2150,7 @@ TEST(CacheProgressTest, AnAttemptThatDoesNotCommitRestoresWhatItAdvanced) {
     EXPECT_EQ(progress.state_checkpoint_tokens, 4);
     EXPECT_EQ(progress.state_checkpoint_blocks, std::vector<CacheBlockRef>{checkpoint});
     EXPECT_EQ(progress.published_state_checkpoint_blocks, std::vector<CacheBlockRef>{published});
-    EXPECT_TRUE(progress.retained_input_checkpoint.empty()) << "a released hold stays released";
-    EXPECT_EQ(pool.NumOccupiedSlots(), 2) << "the released hold's block went back to the pool";
+    EXPECT_EQ(pool.NumOccupiedSlots(), 2);
 }
 
 TEST(CacheProgressTest, ACommittedAttemptKeepsWhatItAdvanced) {
@@ -2754,7 +2750,7 @@ TEST(CacheProgressTest, RemotePrefillPreservesDecodeReserve) {
                                                       /*hit_tokens=*/0,
                                                       fsm::CacheProgress{.access_epoch = admission->access_epoch},
                                                       /*copy_in_blocks=*/{},
-                                                      /*load_pairs=*/{}, /*awaits_result=*/false});
+                                                      /*load_pairs=*/{}, /*awaits_result=*/false, LiveCountGuard{}});
     ASSERT_TRUE(request.Is<fsm::RemotePrefilling>());
 
     request.Apply(fsm::RemotePrefillDoneEvent{/*token=*/42});
@@ -2794,6 +2790,7 @@ TEST(RetractionStateFsmTest, ADecodingVictimSuspendsAndResumesDecodingWithTheSam
         /*copy_in_blocks=*/{},
         /*load_pairs=*/{},
         /*awaits_result=*/false,
+        LiveCountGuard{},
     });
     request.Apply(fsm::RemotePrefillDoneEvent{/*token=*/42});
     request.Apply(fsm::ScheduleDecodeEvent{/*decode_input_tokens=*/1, DecodeSlotIndex{}});
@@ -2821,8 +2818,8 @@ TEST(RetractionStateFsmTest, ADecodingVictimSuspendsAndResumesDecodingWithTheSam
         coordinator.Restore(retracted->image, demands, /*copy_in_point=*/std::nullopt, admission->access_epoch);
     ASSERT_TRUE(restore);
     ASSERT_EQ(restore->snapshot_pairs.size(), 2u) << "the 4 computed prompt tokens; the decode input has no KV yet";
-    request.Apply(
-        fsm::ScheduleRestoreEvent{&coordinator, std::move(restored), /*copy_in_blocks=*/{}, /*restore_op=*/3});
+    request.Apply(fsm::ScheduleRestoreEvent{&coordinator, std::move(restored), /*copy_in_blocks=*/{}, /*restore_op=*/3,
+                                            LiveCountGuard{}});
     ASSERT_TRUE(request.Is<fsm::Restoring>());
     EXPECT_TRUE(request.HoldsPages());
     EXPECT_EQ(request.ResultsInFlight(), 0);
@@ -2875,7 +2872,7 @@ TEST(SnapshotRetractEvent, APrefillDoneVictimResumesAsPrefillDone) {
                                                       /*hit_tokens=*/0,
                                                       fsm::CacheProgress{.access_epoch = admission->access_epoch},
                                                       /*copy_in_blocks=*/{},
-                                                      /*load_pairs=*/{}, /*awaits_result=*/false});
+                                                      /*load_pairs=*/{}, /*awaits_result=*/false, LiveCountGuard{}});
     ASSERT_TRUE(request.Is<fsm::PrefillDone>());
     EXPECT_EQ(request.CacheProgress().access_epoch, admission->access_epoch);
     ASSERT_LT(pool.NumEmptyLcmBlocks(), 8);
@@ -2903,8 +2900,8 @@ TEST(SnapshotRetractEvent, APrefillDoneVictimResumesAsPrefillDone) {
     };
     ASSERT_TRUE(
         coordinator.Restore(retracted->image, demands, /*copy_in_point=*/std::nullopt, admission->access_epoch));
-    request.Apply(
-        fsm::ScheduleRestoreEvent{&coordinator, std::move(restored), /*copy_in_blocks=*/{}, /*restore_op=*/1});
+    request.Apply(fsm::ScheduleRestoreEvent{&coordinator, std::move(restored), /*copy_in_blocks=*/{}, /*restore_op=*/1,
+                                            LiveCountGuard{}});
     request.Apply(fsm::RestoreDoneEvent{req_pool.Allocate(), DecodeSlotIndex{}});
     ASSERT_TRUE(request.Is<fsm::PrefillDone>());
     EXPECT_EQ(request.NumComputedTokens(), 4);

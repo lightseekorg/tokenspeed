@@ -108,6 +108,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
                        std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
     : write_back_evictions_{write_back_evictions},
+      reuse_device_pins_{reuse_device_pins},
       pool_{pool},
       host_pool_{host_pool},
       disk_pool_{disk_pool},

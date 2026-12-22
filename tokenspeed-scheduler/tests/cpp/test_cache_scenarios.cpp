@@ -2503,15 +2503,17 @@ TEST(EventFailurePath, ReqPoolExhaustionAtFirstChunkLeavesPoolBalanced) {
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     ASSERT_EQ(pool.NumEmptyLcmBlocks(), 27);
 
-    EXPECT_THROW(
-        request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/4,
-                                                          /*reserve_num_tokens_in_next_schedule_event=*/1, &req_pool,
-                                                          fsm::PrefillSource::kLocal, &coordinator, std::move(tables),
-                                                          /*hit_tokens=*/0,
-                                                          /*cache_progress=*/{},
-                                                          /*copy_in_blocks=*/{},
-                                                          /*load_pairs=*/{}, /*awaits_result=*/false}),
-        std::runtime_error);
+    LiveCounter page_holders;
+    EXPECT_THROW(request.Apply(fsm::SchedulePrefillFirstChunkEvent{
+                     /*tokens_this_round=*/4,
+                     /*reserve_num_tokens_in_next_schedule_event=*/1, &req_pool, fsm::PrefillSource::kLocal,
+                     &coordinator, std::move(tables),
+                     /*hit_tokens=*/0,
+                     /*cache_progress=*/{},
+                     /*copy_in_blocks=*/{},
+                     /*load_pairs=*/{}, /*awaits_result=*/false, page_holders.Acquire()}),
+                 std::runtime_error);
+    EXPECT_TRUE(page_holders.Empty()) << "a failed req-pool Allocate must release the page-holder registration";
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 31) << "a failed req-pool Allocate must not leak block-pool pages";
 
     EXPECT_NO_THROW(request.Apply(fsm::AbortEvent{&coordinator}));

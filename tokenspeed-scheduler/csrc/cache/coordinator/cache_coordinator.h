@@ -443,6 +443,11 @@ public:
     // Free pages (group page units) this group could still place, counting its
     // partially filled parents and every empty parent.
     std::int32_t GroupAvailablePages(std::int32_t group_index) const;
+    // Necessary O(num_groups) capacity check for admitting any Submitted
+    // prompt's first chunk (each group requires at least one fresh Device block
+    // with zero request reclaim). False guarantees no first-chunk admission can
+    // fit without releasing external holds or retracting a resident.
+    bool HasDeviceCapacityForAnyFirstChunk() const;
 
     // Registers an exact range, used for transferred prefix blocks and tests.
     // first_prefix_page is the logical prefix-page index of content_hashes[0].

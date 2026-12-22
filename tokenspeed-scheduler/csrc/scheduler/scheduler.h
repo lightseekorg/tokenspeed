@@ -45,6 +45,7 @@
 #include "cache/tier/peer_host_landings.h"
 #include "cache/tier/shared_l2_proxy.h"
 #include "cache/tier/storage_manager.h"
+#include "core/live_registry.h"
 #include "fsm/forward_events.h"
 #include "fsm/pd_events.h"
 #include "fsm/peer_events.h"
@@ -1065,6 +1066,8 @@ private:
     bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
+    bool hasDeviceCapacityForAnyFirstChunk() const;
+    fsm::RetainedInputHold makeRetainedInputHold(Request& request, std::vector<CacheBlockRef> blocks);
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                              bool new_prompts_sealed);
@@ -1180,6 +1183,11 @@ private:
     // no-progress abort resets it itself, its plan judged stalled before).
     std::int64_t stalled_rounds_{0};
 
+    // Live request trackers outlive `requests_` so RAII handles held inside
+    // ForwardResources and RetainedInputHold unregister before destruction.
+    LiveCounter page_holders_;
+    LiveRegistry<Request> device_retained_input_holders_;
+
     // Submission order -- the FIFO every scheduling phase walks, identical
     // on every rank because the mirrored schedulers receive identical
     // batches. The unique_ptr keeps each Request's address stable across
@@ -1187,7 +1195,7 @@ private:
     std::vector<std::unique_ptr<Request>> requests_;
     // What a request no other one holds pages beside does when its admission
     // or restore fails (docs/design/scheduler.md §1.4).
-    LoneRequestRecovery lone_requests_{coordinator_, tier_transfers_, requests_, config_, cache_group_ids_};
+    LoneRequestRecovery lone_requests_{coordinator_, tier_transfers_, page_holders_, config_, cache_group_ids_};
     std::unordered_map<std::string, Request*> requests_by_id_;
     // What the prefix index cannot tell us about a boundary: the token
     // descriptor the external event carries, and whether that event is

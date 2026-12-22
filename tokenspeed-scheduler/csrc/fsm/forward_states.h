@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <variant>
@@ -33,6 +34,7 @@
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/tier/storage_lease.h"
+#include "core/live_registry.h"
 #include "core/token_container.h"
 #include "resource/allocator/req_pool_allocator.h"
 #include "cache/tier/peer.h"
@@ -53,6 +55,38 @@ struct MaterializedCheckpoint {
     std::int32_t computed_tokens;
     std::vector<CacheBlockRef> blocks;
     std::shared_ptr<CheckpointLifecycle> lifecycle;
+};
+
+// Owns optional retained input-checkpoint blocks and their Device registration.
+class RetainedInputHold {
+public:
+    RetainedInputHold() noexcept = default;
+    RetainedInputHold(std::vector<CacheBlockRef> blocks, LiveHandle device_registration) noexcept
+        : blocks_{std::move(blocks)}, device_registration_{std::move(device_registration)} {
+        _assert(!blocks_.empty() || !device_registration_, "an empty retained input hold must not stay registered");
+    }
+    RetainedInputHold(const RetainedInputHold&) = delete;
+    RetainedInputHold& operator=(const RetainedInputHold&) = delete;
+    RetainedInputHold(RetainedInputHold&&) noexcept = default;
+    RetainedInputHold& operator=(RetainedInputHold&&) noexcept = default;
+    ~RetainedInputHold() = default;
+
+    bool empty() const noexcept { return blocks_.empty(); }
+    bool HasDeviceRegistration() const noexcept { return static_cast<bool>(device_registration_); }
+    std::span<CacheBlockRef> Blocks() noexcept { return blocks_; }
+    std::span<const CacheBlockRef> Blocks() const noexcept { return blocks_; }
+    std::vector<CacheBlockRef> TakeBlocks() noexcept {
+        device_registration_.reset();
+        return std::exchange(blocks_, {});
+    }
+    void Clear() noexcept {
+        blocks_.clear();
+        device_registration_.reset();
+    }
+
+private:
+    std::vector<CacheBlockRef> blocks_;
+    LiveHandle device_registration_;
 };
 
 struct CacheProgress {
@@ -97,11 +131,6 @@ struct CacheProgress {
     // zero without one. Kept after the blocks are let go: the finish reads it
     // (SchedulerConfig::demote_superseded_state_checkpoints).
     std::int32_t published_state_checkpoint_tokens{0};
-    // One aligned input checkpoint and its non-replayable sliding windows.
-    // Kept while the request runs: restricted State cannot publish a decode
-    // frontier to replace it. Admission may release this optional hold for
-    // capacity, and retraction drops it before imaging the request.
-    std::vector<CacheBlockRef> retained_input_checkpoint;
     // The boundary the first admission resumed from (its prefix hit; zero for
     // none). Never changes after the first admission. The pre-tail State
     // checkpoint makes the prompt end dead
@@ -237,6 +266,13 @@ struct ForwardResources {
     std::int32_t prefix_granularity{};
     ReqPoolIndex req_pool_index;
     DecodeSlotIndex decode_slot;
+    LiveCountGuard page_holder;
+    // One aligned input checkpoint and its non-replayable sliding windows.
+    // Kept while the request holds pages: restricted State cannot publish a
+    // decode frontier to replace it. Admission may release this optional hold
+    // for capacity, and retraction clears it before imaging the request
+    // (`publishCompletedPrefix`).
+    RetainedInputHold retained_input_checkpoint;
     std::vector<BlockTable> block_tables;
     // Per cache group, the copy-in blocks the request holds for its prompt
     // end, which its first decode publishes and keeps writing past: aligned

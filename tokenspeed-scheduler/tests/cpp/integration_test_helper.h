@@ -50,6 +50,10 @@ struct SchedulerTestAccess {
     static void BackdateSubmission(Scheduler& scheduler, const std::string& id, std::int32_t seconds) {
         scheduler.findRequest(id)->submitted_at_ -= std::chrono::seconds(seconds);
     }
+    static void SetSubmissionTime(Scheduler& scheduler, const std::string& id,
+                                  std::chrono::steady_clock::time_point submitted_at) {
+        scheduler.findRequest(id)->submitted_at_ = submitted_at;
+    }
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
     static const CacheCoordinator& Coordinator(const Scheduler& scheduler) { return scheduler.coordinator_; }
     static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
@@ -72,6 +76,11 @@ struct SchedulerTestAccess {
     // Whether the request's prompt prefix hashes have been computed.
     static bool PromptHashed(Scheduler& scheduler, const std::string& request_id) {
         return scheduler.findRequest(request_id)->prompt_prefix_hashes_.has_value();
+    }
+    static bool HasPreparedPrefixKeys(Scheduler& scheduler, const std::string& request_id) {
+        const Request* request = scheduler.findRequest(request_id);
+        const auto* submitted = request == nullptr ? nullptr : request->GetIf<fsm::Submitted>();
+        return submitted != nullptr && static_cast<bool>(submitted->admission.prefix_keys);
     }
     // A capacity retraction of a quiescent resident past its victim probe
     // (Scheduler::retractVictim), aborting it as its callers do when the image

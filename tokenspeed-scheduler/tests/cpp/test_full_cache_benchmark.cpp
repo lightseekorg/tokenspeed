@@ -190,7 +190,8 @@ TEST(HostStatsBenchmark, ValidatesCountsAcrossQueryAndMutationSamples) {
 }
 
 TEST(WaitingQueueBenchmark, DecodesActiveBatchWhileWaitingPromptsStayQueued) {
-    for (const auto mode : {WaitingQueueMode::kFullSlots, WaitingQueueMode::kKvFull}) {
+    for (const auto mode : {WaitingQueueMode::kFullSlots, WaitingQueueMode::kKvFull, WaitingQueueMode::kKvOneFreePage,
+                            WaitingQueueMode::kShortPrefillKvFull}) {
         const WaitingQueueConfig config{.active_requests = 4,
                                         .waiting_requests = 16,
                                         .context_tokens = 64,
@@ -199,7 +200,9 @@ TEST(WaitingQueueBenchmark, DecodesActiveBatchWhileWaitingPromptsStayQueued) {
                                         .mode = mode};
         WaitingQueueWorkload workload(config);
         for (int round = 0; round < config.num_rounds; ++round) {
-            const auto sample = workload.RunRound();
+            const auto sample = mode == WaitingQueueMode::kKvOneFreePage        ? workload.RunKvOneFreePageRound()
+                                : mode == WaitingQueueMode::kShortPrefillKvFull ? workload.RunShortPrefillKvFullRound()
+                                                                                : workload.RunRound();
             ExpectMeasured(sample.plan, 1, "waiting_plan");
             ExpectMeasured(sample.advance, 1, "waiting_advance");
             EXPECT_EQ(workload.WaitingSize(), 16U);
@@ -228,7 +231,8 @@ TEST(WaitingQueueBenchmark, ValidatesSyntheticTokenBudgetsWithoutOverflow) {
                  std::runtime_error);
     // Extreme round/active/decode bounds must reject cleanly without int32 or int64 overflow.
     const std::int32_t kMaxInt32 = std::numeric_limits<std::int32_t>::max();
-    for (const auto mode : {WaitingQueueMode::kFullSlots, WaitingQueueMode::kKvFull}) {
+    for (const auto mode : {WaitingQueueMode::kFullSlots, WaitingQueueMode::kKvFull, WaitingQueueMode::kKvOneFreePage,
+                            WaitingQueueMode::kShortPrefillKvFull}) {
         EXPECT_THROW((WaitingQueueConfig{.active_requests = 1,
                                          .waiting_requests = 1,
                                          .context_tokens = 16,
