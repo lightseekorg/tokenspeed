@@ -299,7 +299,11 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
     if batch_size > 2:
         # Compile the small launch tier before sweeping from the wide tier.
         verify(1, 0, scale=None)
-    with kernel_warmup(enabled=check_gate_alignment):
+    # CuTe tiers depend on the SM count, so one row fewer can select another tier
+    # than the full batch. Warm them all, as serving does, and leave that batch
+    # size unseen until the no-compile check.
+    cute_retained = kernel_supported("cute_dsl_gdn_decode_mtp_retained")
+    with kernel_warmup(enabled=check_gate_alignment or cute_retained):
         verify(batch_size, initial_accept, scale=None)
     platform = current_platform()
     full_wave_batch = 6 * platform.sm_count // value_heads
@@ -320,7 +324,7 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
                 gdn_retained_commit_kernel,
             )
         )
-        if kernel_supported("cute_dsl_gdn_decode_mtp_retained"):
+        if cute_retained:
             stack.enter_context(assert_no_cute_compile())
         if batch_size > 2:
             verify(batch_size - 1, 0, scale=None)
