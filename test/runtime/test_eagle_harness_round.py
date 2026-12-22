@@ -2905,6 +2905,22 @@ def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
     )
 
 
+@torch.inference_mode()
+def test_acceptance_curves_turn_the_round_stats_on(tmp_path) -> None:
+    """``ACCEPT_STATS`` logs with the round stats: every 200 rounds unless
+    ``ROUND_STATS`` sets the interval."""
+    root = str(tmp_path)
+    _write_cost_data(root)
+    for interval, logged in ((0, 200), (3, 3)):
+        with (
+            envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.override(1),
+            envs.TOKENSPEED_EAGLE_HARNESS_ROUND_STATS.override(interval),
+        ):
+            rounds = _rounds(root, late=None, forward_cycles=0, shape=_TREE)
+        assert rounds.drafter._round_stats.interval == logged
+        assert rounds.drafter._accept_stats is not None
+
+
 @needs_host_chain
 @torch.inference_mode()
 def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(

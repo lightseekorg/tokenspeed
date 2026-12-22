@@ -286,8 +286,12 @@ class EagleHarness(Eagle4):
         self._pools: SpeculativeSamplingPools | None = None
         self._sampled: dict[str, torch.Tensor] = {}
         self._sampled_q: DraftTreeQ | None = None
-        # Rank 0's round counts (TOKENSPEED_EAGLE_HARNESS_ROUND_STATS; None: off).
+        # Rank 0's round counts (TOKENSPEED_EAGLE_HARNESS_ROUND_STATS, else
+        # every 200 rounds while TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS logs
+        # with them; None: off).
         interval = envs.TOKENSPEED_EAGLE_HARNESS_ROUND_STATS.get()
+        if interval <= 0 and envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
+            interval = 200
         self._round_stats: RoundStats | None = (
             RoundStats(interval)
             if interval > 0 and self.draft_model_runner.mapping.rank == 0
@@ -340,8 +344,7 @@ class EagleHarness(Eagle4):
             elif self.draft_model_runner.mapping.rank == 0:
                 logger.warning(
                     "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS records "
-                    "no acceptance curves here (they need "
-                    "TOKENSPEED_EAGLE_HARNESS_ROUND_STATS, a cost-data policy and "
+                    "no acceptance curves here (they need a cost-data policy and "
                     "narrower verify graphs), but still turns the verify width "
                     "table off."
                 )

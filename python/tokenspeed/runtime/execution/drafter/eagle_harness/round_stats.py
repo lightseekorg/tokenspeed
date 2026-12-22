@@ -22,8 +22,9 @@
 knows of each round (its live batch size, and the table's width where the
 table decides it), never a device value.
 
-``TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`` (0, off, by default) makes rank 0
-log the counts every ``N`` rounds."""
+``TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`` (0, off, by default; 200 under
+``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``) makes rank 0 log the counts every
+``N`` rounds."""
 
 from __future__ import annotations
 

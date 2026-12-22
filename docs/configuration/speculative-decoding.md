@@ -228,15 +228,15 @@ run directory that serving reads (`--speculative-data-path RUN`):
    measure 128 with `--start-bs 128 --max-bs 128 --gpu-memory-utilization 0.75`.
 
 2. Calibrate the acceptance: serve on `RUN` with the acceptance curves
-   logged (`TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1`, which needs the round
-   stats on), and run a representative benchmark at the concurrencies you
-   serve; one log per run. Add the other flags you serve with, such as
-   `--max-num-seqs` and `--max-cudagraph-capture-size`. While it logs, the
-   server runs no table, so every round verifies uncapped (it logs so at
-   startup):
+   logged (`TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1`, which logs them with
+   the round stats every 200 rounds), and run a representative benchmark
+   at the concurrencies you serve; one log per run. Add the other flags you
+   serve with, such as `--max-num-seqs` and `--max-cudagraph-capture-size`.
+   While it logs, the server runs no table, so every round verifies
+   uncapped (it logs so at startup):
 
    ```bash
-   TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \
+   TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 \
        tokenspeed serve TARGET --speculative-algorithm EAGLE4 \
        --speculative-draft-model-path DRAFT --speculative-exec-mode 0 \
        --speculative-compute-intensity high_intensity \

@@ -20,7 +20,8 @@
 
 """EAGLE-Harness acceptance curves for tuning the verify width
 (``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``, off by default; logged with the
-round stats).
+round stats, every 200 rounds unless ``TOKENSPEED_EAGLE_HARNESS_ROUND_STATS``
+sets the interval).
 
 A verify tree lists its nodes in rank order (root first, every node after
 its ancestors), so the accepted path of a round verified at width ``W``

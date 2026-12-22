@@ -58,14 +58,12 @@ Calibrate, then build::
     # 2. serve on RUN logging the curves (ACCEPT_STATS turns the table off),
     #    at the batch sizes of interest (a benchmark at a few concurrencies),
     #    with the capture size the table will serve at:
-    TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \\
-        tokenspeed serve ... \\
+    TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 tokenspeed serve ... \\
         --speculative-data-path RUN > acc_c64.log
     #    and the W=0 round time at the same concurrencies, every round W=0
     #    (a table of one W=0 row; graphed or eager, as served):
     TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}' \\
-        TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 \\
-        TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 tokenspeed serve ... \\
+        TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 tokenspeed serve ... \\
         --speculative-data-path RUN > acc_w0_c64.log
     # 3. the table, into RUN/w_table_h<W>.json for verify window W (serving
     #    on RUN at that window then runs it), with the capture size C the
