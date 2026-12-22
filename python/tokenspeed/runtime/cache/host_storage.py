@@ -285,9 +285,6 @@ def validate_host_group_packing(packing: tuple[int, ...], *, cpu_group) -> None:
 class HostL2Allocator(Protocol):
     """A separate Host L2 pool shared by local ranks on the same host."""
 
-    # None lets the allocator's process memory policy choose the NUMA node.
-    numa_node: int | None
-
     def available_bytes(self, ranks: int) -> int:
         """Per-rank payload capacity, accounting for allocation granularity.
 

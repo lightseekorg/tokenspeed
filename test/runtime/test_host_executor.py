@@ -131,8 +131,6 @@ def _external_l2_rank(rank, rendezvous):
     )
 
     class Pool:
-        numa_node = 0
-
         def available_bytes(self, ranks):
             assert ranks == 2
             if unavailable and rank == 1:

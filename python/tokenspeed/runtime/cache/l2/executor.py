@@ -568,9 +568,9 @@ class HostCacheExecutor:
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
         # it is also a barrier: no rank pins before every rank read its share.
         if host_l2_allocator is not None:
-            ranks = _ranks_on_numa_node(
-                host_l2_allocator.numa_node, nprocs_per_node, world_cpu_group
-            )
+            # External pools in this interface are shared by all ranks on the
+            # host. Their placement policy is owned by the plugin.
+            ranks = nprocs_per_node
             try:
                 fitting_l2_blocks = (
                     host_l2_allocator.available_bytes(ranks) // host_lcm_block_bytes

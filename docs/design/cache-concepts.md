@@ -354,7 +354,7 @@ launch arguments and returns `None` for built-in allocation or a
 on every rank from launch arguments alone. The NPU startup handshake rejects
 mixed selections. If a local pool is absent or unreadable, raise `OSError`
 from `available_bytes` so all ranks finish the capacity check. The allocator reports the
-payload capacity per rank sharing its NUMA node, including any page rounding.
+payload capacity per rank sharing the external pool, including any page rounding.
 All ranks must agree on the block count and fit the full requested size.
 Snapshots and slot-state rows still count against ordinary Host memory.
 

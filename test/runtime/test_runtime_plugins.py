@@ -468,8 +468,6 @@ def test_external_host_l2_storage_and_views(isolated, monkeypatch):
             return True
 
     class Allocator:
-        numa_node = None
-
         def allocate(self, nbytes):
             return torch.arange(nbytes, dtype=torch.uint8, device="cpu").as_subclass(
                 PinnedTensor
