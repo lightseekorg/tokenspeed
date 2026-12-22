@@ -1414,8 +1414,16 @@ def _launch_wmma_tdm_dense_tiles(
         SIGMOID_COLUMNS=sigmoid_columns is not None,
         B_CACHE_MODIFIER=(
             ".cs"
-            if m >= _DENSE_STREAMED_MIN_ROWS
-            and (n, A.shape[1]) in _DENSE_STREAMED_WEIGHTS
+            if (
+                m >= _DENSE_STREAMED_MIN_ROWS
+                and (n, A.shape[1]) in _DENSE_STREAMED_WEIGHTS
+            )
+            or (
+                sigmoid_columns is not None
+                and (n, A.shape[1]) == (6288, 7168)
+                and sigmoid_columns[1] == 4608
+                and sigmoid_columns[0].shape[1] == 1536
+            )
             else ""
         ),
         ROLLED_K=rolled_k,

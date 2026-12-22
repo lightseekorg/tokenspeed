@@ -1173,6 +1173,10 @@ and stores BF16. The live row count and split-buffer stride are runtime
 arguments that do not specialize the producer or reduction, so warming a
 projection covers other batch sizes with the same model dimensions.
 
+The KDA QKVFAB projection streams the 6288 × 7168 weight matrix with the
+`.cs` cache hint when it also writes 1536 gate sigmoids starting at column
+4608. The 16-row tile uses the same hint across live row counts.
+
 The fused normalization kernels use the streaming cache hint (`.cs`) for
 weight loads in the 2–8 row tile at `K = 1536`. This applies to the gated
 output projection at `N = 7168` and to the query projection at `N = 6400`

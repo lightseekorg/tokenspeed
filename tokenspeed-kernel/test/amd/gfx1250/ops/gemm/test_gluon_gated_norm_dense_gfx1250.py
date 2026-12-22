@@ -25,7 +25,7 @@ the gated norm."""
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from utils import is_cdna5
+from utils import assert_no_triton_compile, is_cdna5
 
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     mm,
     mv_rmsnorm_gated,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm as mm_mod  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # noqa: E402
     gluon_wmma_tdm_gated_norm_dense_gfx1250,
 )
@@ -83,6 +84,19 @@ def _project(hidden, qkvfab):
         hidden, qkvfab, gate_sigmoid=(sigmoids, _GATE)
     )
     return kimi3_qkvfab_projection(hidden, qkvfab), with_sigmoids, sigmoids
+
+
+def test_qkvfab_gate_reuses_the_tile_across_decode_rows():
+    hidden, weight, *_ = _operands(16, 7168, 20261222)
+    reference, projected, gates = _project(hidden, weight)
+    assert torch.equal(projected, reference)
+    _project(hidden[:8], weight)
+    with assert_no_triton_compile(mm_mod._wmma_tdm_dense_kernel):
+        for m in (2, 6, 7, 9, 12, 15):
+            plain, gated, sigmoids = _project(hidden[:m], weight)
+            assert torch.equal(plain, reference[:m])
+            assert torch.equal(gated, reference[:m])
+            assert torch.equal(sigmoids, gates[:m])
 
 
 # The rows it serves at K3's TP8 width and a ragged column tile; 9-16 rows
