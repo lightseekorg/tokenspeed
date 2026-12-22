@@ -593,6 +593,14 @@ class DeviceHandle:
         event.record(self._executor.execution_stream)
         return event
 
+    def supports_cache_signals(self) -> bool:
+        """Whether the host can acknowledge cache transfers without Python."""
+        from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+
+        return (
+            not isinstance(self._l2, HostCacheExecutor) or self._l2.host_tails is None
+        )
+
     def attach_signal_poller(self, handle: Any) -> HostSignalEmitter | None:
         """Create and bind a ``HostSignalEmitter`` on CUDA/NPU devices.
 
@@ -1134,9 +1142,10 @@ class DeviceHandle:
             offload = getattr(arena, "offload", None)
             if offload is not None:
                 offload.clear_step_state()
-        attn_backend = getattr(self._executor, "attn_backend", None)
-        if attn_backend is not None and hasattr(attn_backend, "prepare_kv_release"):
-            attn_backend.prepare_kv_release()
+        for attn_backend in self._attention_backends():
+            if hasattr(attn_backend, "prepare_kv_release"):
+                attn_backend.prepare_kv_release()
+        self._release_attention_forward_caches()
         self._executor.device_module.synchronize()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
@@ -1145,6 +1154,21 @@ class DeviceHandle:
             release_host(synchronized=True)
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
+
+    def _attention_backends(self) -> list:
+        """The target's attention backend and a distinct draft backend (MTP or
+        a block drafter), which holds its own per-forward caches."""
+        backends = []
+        for name in ("attn_backend", "draft_attn_backend"):
+            backend = getattr(self._executor, name, None)
+            if backend is not None and all(backend is not seen for seen in backends):
+                backends.append(backend)
+        return backends
+
+    def _release_attention_forward_caches(self) -> None:
+        for attn_backend in self._attention_backends():
+            if hasattr(attn_backend, "release_forward_caches"):
+                attn_backend.release_forward_caches()
 
     def describe_resumed_peer_cache(self, weight_version: str) -> PeerGeometry:
         """Fence restored KV and describe the mappings the peer will register."""
@@ -1204,6 +1228,8 @@ class DeviceHandle:
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
+        # A weights-only sleep skips prepare_kv_release.
+        self._release_attention_forward_caches()
         controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
@@ -2616,6 +2642,9 @@ def build_device_side(
     # for (BreakableCapture.wait_before_segment).
     host_cache_executor = None
     host_cache = None
+    host_tails = None
+    host_plan = None
+    huffman_config = None
     host_tail_packing = {}
     contract = views.token_to_kv_pool.arena.runtime_contract
     if server_args.enable_kvstore or peer_outbox is not None:
@@ -2633,21 +2662,25 @@ def build_device_side(
             group_ids=tuple(spec.group_id for spec in contract.group_specs),
         )
     if server_args.enable_kvstore:
-        from tokenspeed.runtime.cache.host_storage import compute_host_group_packing
+        from tokenspeed.runtime.cache.host_storage import HostCachePlan
 
-        shards = {spec.group_id: spec.shard_count for spec in contract.group_specs}
+        host_plan = HostCachePlan.build(
+            layout,
+            group_specs=contract.group_specs,
+            block_alignment=host_block_alignment(server_args),
+        )
         host_tail_packing = {
-            group.group_id: packing * shards[group.group_id]
+            group.group_id: packing
             for group, packing in zip(
-                layout.groups,
-                compute_host_group_packing(
-                    layout,
-                    group_specs=contract.group_specs,
-                    block_alignment=host_block_alignment(server_args),
-                ),
-                strict=True,
+                layout.groups, host_plan.virtual_packing, strict=True
             )
         }
+        if server_args.kvstore_huffman_config is not None:
+            from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
+
+            huffman_config = HuffmanSettings.from_json(
+                server_args.kvstore_huffman_config
+            ).resolve(layout, contract.group_specs, parent_bytes=host_plan.parent_bytes)
     snapshot_pool = _retraction_pool_request(
         server_args,
         contract,
@@ -2748,7 +2781,10 @@ def build_device_side(
             nprocs_per_node=server_args.mapping.nprocs_per_node,
             cache_observation_capacity=cache_observation_capacity,
             world_cpu_group=cpu_group,
+            host_plan=host_plan,
+            huffman_config=huffman_config,
         )
+        host_tails = host_cache_executor.host_tails
     elif attn_tp_rank == 0:
         # With an executor the line comes from its resolved sizing.
         logger.info(
@@ -2790,6 +2826,7 @@ def build_device_side(
         host_cache = HostCacheResources(
             storage=host_cache_executor.host_storage,
             ownership=host_cache_executor.block_owners,
+            host_tails=host_tails,
             groups=host_cache_executor.layout.groups,
             memory_plan=views.token_to_kv_pool.arena.plan,
             attention_backend_name=attention.attention_backend_name,
@@ -2822,7 +2859,9 @@ def build_device_side(
             CacheTransferSchema,
             build_cache_transfer_schema,
         )
-        from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
+        from tokenspeed.runtime.pd.cache_protocol import (
+            build_peer_cache_transfer_contract,
+        )
 
         state_abi = attention.peer_state_abi
         model_namespace = server_args.served_model_name
@@ -2878,23 +2917,11 @@ def build_device_side(
             ]
             semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
             schema = CacheTransferSchema()
-        peer_specs = tuple(arena.cache_group_specs)
-        if (
-            server_args.enable_memory_saver
-            and server_args.disaggregation_mode == "null"
-        ):
-            from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
-                apply_pd_transfer_policies,
-            )
-
-            peer_specs = tuple(
-                default if spec.transfer_policy is None else spec
-                for spec, default in zip(
-                    peer_specs, apply_pd_transfer_policies(peer_specs)
-                )
-            )
-        transfer_contract = CacheTransferContract(
-            arena.plan, peer_specs, schema
+        transfer_contract = build_peer_cache_transfer_contract(
+            arena.plan,
+            arena.cache_group_specs,
+            schema,
+            disaggregation_mode=server_args.disaggregation_mode,
         ).to_wire_bytes()
 
         def describe_peer_geometry(digest: bytes) -> PeerGeometry:

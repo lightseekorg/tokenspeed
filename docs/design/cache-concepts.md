@@ -15,6 +15,12 @@ Compute precision, fusion, and parallelism are local choices. The transfer plann
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+Peer readers validate the offered pages against each group's transfer policy.
+Aggregated engines publish missing policies in the peer descriptor even when
+memory saving is disabled. Full-history and sliding-window groups transfer
+their retained pages (`full_suffix`), and state groups transfer one checkpoint
+(`latest_snapshot`). The local cache recipe stays unchanged.
+
 The registered descriptor declares whether the replica reads as well as holds.
 A single-member reader uses the same offer, grant and close as a sharded one.
 Reader and holder count their own members. A one-member vote is local.
@@ -284,6 +290,10 @@ bytes per cached token at an assumed State checkpoint density
 The scheduler receives their virtual packing explicitly, including each group's
 shard count. Enabling either Host pool requires `host_group_packing` with one
 value per group, in `cache_groups` order; Device packing is never a fallback.
+When prefix blocks use a different representation, supply the raw
+`snapshot_group_packing` separately. An empty vector means both pools
+share the same packing. Validate each tier's block IDs against its own
+parent count and packing before constructing the pools.
 A block reference's owner pool determines its exported block ID;
 the same location can encode different IDs on Device and Host. Placement,
 eviction's shadow fit and snapshot sizing all use the destination pool's
@@ -1126,6 +1136,56 @@ hold its tickets forever.
 A load-back's source is a published Host entry. L3 may return partial or
 missing objects before admission; publication requires complete rows and proven
 native retirement. The existing group matcher chooses the reusable boundary.
+
+### Lossless Host KV compression
+
+`HostCachePlan` derives raw packing and field offsets from the merged target
+and draft layout. The executor selects a `PrefixTransfer` once at startup.
+The executor takes an explicit compression configuration or `None` for raw
+prefixes. Both formats share the same streams, consumer tracking and ACK
+queue. Ordinary fields in a mixed batch use the same transfer backend policy
+as raw prefixes. The codec itself requires mapped Host access.
+
+`HuffmanPrefix` exposes two views of the same Host allocation. The scheduler
+binds each LCM parent to one group at a time, including a Host-only group
+for overflow slots. This group has no prefix keys and no Device counterpart.
+Allocation and eviction use the same calculation of required parents, with
+live or simulated holes respectively. Removing one KV block can free its
+primary parent and up to one parent per retained spill. The eviction planner
+uses this upper bound to decide when to recheck capacity.
+Placement updates the indexes for the primary blocks before placing the
+reserved slots in the same pool. Only the transfer layer interprets codec
+headers. The allocator sees slot references and the subset retained by each
+block.
+Flat overflow rows that straddle a parent boundary are left unused.
+The selected full-history group uses denser slots. Other groups and
+retraction snapshots keep raw packing. The [scheduler](scheduler.md)
+owns the spill slots through the references to each KV block.
+The executor reports actual spills after the write fence and before the
+first ACK in that batch. The rank keeps cache acknowledgments on the Python
+completion queue so the report runs before the scheduler receives the ACK.
+The forward stall check uses its own signal lane when async completion is enabled.
+A failed submission drains without acknowledging
+a partial copy.
+
+`HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
+in the memory saver's `cache_transfer` region. Each load copies ordinary
+fields first, using the transfer lane for its tracker index. This keeps
+in-flight block IDs separate while the codec reuses scratch in stream order.
+The load publishes each consumer after its last scatter, including consumers
+without KV fields. Image restores use separate lanes and wait for both tiers
+without publishing layer events.
+
+The pool loads a saved codebook or samples the first configured number of
+pages, excluding warmup. A worker waits for the histogram copy and builds
+the table while writes continue in raw format. A later write uploads the
+table on the writer stream before encoding. Its fence orders subsequent
+reads. Raw pages remain readable without a table.
+
+See [configuration and calibration](../configuration/cache-tiers.md#lossless-host-kv-compression)
+for setup. The
+[kernel README](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/README.md#huffman-coding-for-byte-pages)
+describes the page format.
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
@@ -4062,7 +4122,8 @@ starts with an empty history slot.
 
 Under pressure, `PublicationPreview` describes the completed components that
 the admission will publish. It reuses `CompletedBlockRanges` and the recovery
-resolver, and augments plan-local lineage and coverage. A new intermediate
+resolver. It keeps the hashes of recoverable checkpoints and the locations
+their routes need, without copying the completed token span. A new intermediate
 State can shorten a descendant's fallback and reduce its exclusive suffix
 before the next victim is chosen. The preview changes no live registration,
 stamp, watermark or reference count.

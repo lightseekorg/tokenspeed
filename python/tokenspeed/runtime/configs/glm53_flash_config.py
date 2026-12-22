@@ -154,6 +154,7 @@ class Glm53FlashTextConfig(PretrainedConfig):
         scoring_func: str = "sigmoid",
         topk_method: str = "noaux_tc",
         first_k_dense_replace: int = 3,
+        decode_monokernel: bool = False,
         **kwargs,
     ) -> None:
         self.vocab_size = vocab_size
@@ -282,6 +283,9 @@ class Glm53FlashTextConfig(PretrainedConfig):
         self.scoring_func = scoring_func
         self.topk_method = topk_method
         self.first_k_dense_replace = first_k_dense_replace
+        # --decode-monokernel: the MoE layers run their decode FFN halves as
+        # monokernel launches (set by ModelConfig, never by the checkpoint).
+        self.decode_monokernel = bool(decode_monokernel)
         super().__init__(
             pad_token_id=pad_token_id,
             bos_token_id=bos_token_id,

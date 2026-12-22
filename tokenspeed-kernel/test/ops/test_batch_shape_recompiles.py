@@ -110,10 +110,11 @@ def test_packed_qkv_complex_rotary_token_count():
         torch.testing.assert_close(k.float(), rotated[:, 1], rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(v, qkv.view(tokens, 3, heads, dim)[:, 2])
 
+    # One warm call covers every token count, including 1 and both
+    # divisibility-by-16 classes.
     run(32)
-    run(33)
     with assert_no_triton_compile(qkv_rotary._packed_qkv_complex_rotary_kernel):
-        for tokens in (48, 97, 130, 1483):
+        for tokens in (1, 8, 33, 48, 97, 130, 1483):
             run(tokens)
 
 
@@ -622,6 +623,101 @@ def test_dsv41_page_table_geometry():
                 run(rows, cols, col_stride, pages), expected, strict=True
             ):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_dsv41_selection_table_active_only_and_safe_metadata():
+    """Verify active-page selection_table and safe_metadata do not compile."""
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+
+    def check(rows, cols, col_stride, pages):
+        storage = torch.full(
+            (rows + 2, cols * col_stride), -1, device=DEVICE, dtype=torch.int32
+        )
+        table = storage[1 : rows + 1, ::col_stride]
+        base = torch.arange(cols, device=DEVICE, dtype=torch.int32)
+        for r in range(rows):
+            table[r] = ((base + r * 3) % (pages + 3)) - 1
+        positions = torch.tensor(
+            [-1, 62, 63, 64 * 2048 + 5] + [r * 97 for r in range(max(0, rows - 4))],
+            device=DEVICE,
+            dtype=torch.int32,
+        )[:rows]
+        # Group rows 1..3 under request 1 to exercise multi-token runs crossing
+        # 64-token page boundaries.
+        requests = torch.arange(rows, device=DEVICE, dtype=torch.int32)
+        if rows >= 4:
+            requests[1:4] = 1
+        active_sel, active_vis = dsv41.selection_table(
+            positions, requests, table, 1, active_only=True
+        )
+        full_sel, full_vis = dsv41.selection_table(
+            positions, requests, table, 1, active_only=False
+        )
+        torch.testing.assert_close(active_vis, full_vis, rtol=0, atol=0)
+        vis_list = active_vis.tolist()
+        req_list = requests.tolist()
+        for r, vis in enumerate(vis_list):
+            run_max = vis
+            k = r + 1
+            while k < len(req_list) and req_list[k] == req_list[r]:
+                run_max = max(run_max, vis_list[k])
+                k += 1
+            width = min(max((run_max + 63) // 64, 1), cols)
+            torch.testing.assert_close(
+                active_sel[r, :width], full_sel[r, :width], rtol=0, atol=0
+            )
+
+        cap = cols * 64
+        safe_tbl, safe_lens = dsv41.safe_metadata(table, active_vis, pages, cap, 64)
+        expected_lens = active_vis.clamp(0, cap).to(torch.int32)
+        torch.testing.assert_close(safe_lens, expected_lens, rtol=0, atol=0)
+        expected_tbl = table.masked_fill((table < 0) | (table >= pages), 0)
+        max_width = min(max((max(expected_lens.tolist()) + 63) // 64, 1), cols)
+        torch.testing.assert_close(
+            safe_tbl[:, :max_width], expected_tbl[:, :max_width], rtol=0, atol=0
+        )
+
+    check(4, 300, 1, 16)
+    with assert_no_triton_compile(
+        dsv41._selection_table_active_kernel,
+        dsv41._safe_metadata_max_pages,
+        dsv41._safe_metadata,
+    ):
+        for rows, cols, col_stride, pages in (
+            (1, 4, 1, 9),
+            (5, 320, 1, 32),
+            (17, 520, 2, 33),
+            (32, 1024, 1, 64),
+            (5, 2049, 1, 32),
+        ):
+            check(rows, cols, col_stride, pages)
+
+
+def test_dsv41_selection_table_warmup_covers_both_kernels_and_ratios():
+    """Decode active_only warmup compiles both selection_table kernels and RATIO=1."""
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    torch.cuda.synchronize()
+    dsv41._selection_table_kernel.device_caches.clear()
+    dsv41._selection_table_active_kernel.device_caches.clear()
+
+    table = torch.arange(32, device=DEVICE, dtype=torch.int32).view(2, 16)
+    positions = torch.tensor([12, 140], device=DEVICE, dtype=torch.int32)
+    requests = torch.tensor([0, 1], device=DEVICE, dtype=torch.int32)
+
+    with kernel_warmup(enabled=True):
+        dsv41.selection_table(positions, requests, table, 4, active_only=True)
+
+    with assert_no_triton_compile(
+        dsv41._selection_table_kernel,
+        dsv41._selection_table_active_kernel,
+    ):
+        for ratio in (1, 4):
+            for active_only in (True, False):
+                dsv41.selection_table(
+                    positions, requests, table, ratio, active_only=active_only
+                )
 
 
 def test_dsv41_cache_pack_row_count():

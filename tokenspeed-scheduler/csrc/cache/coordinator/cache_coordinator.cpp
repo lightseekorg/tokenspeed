@@ -216,7 +216,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
     }
     // This catches unindexed, non-storage Host owners as well as pins on an
     // indexed block shared by storage and an active request or tier transfer.
-    return locations.size() == static_cast<std::size_t>(pool->NumOccupiedSlots());
+    return locations.size() == static_cast<std::size_t>(pool->NumOccupiedBlocks());
 }
 
 void CacheCoordinator::ClearCacheRetainingStorage() {
@@ -378,12 +378,6 @@ bool CacheCoordinator::HasLowerTierBoundary(const ContentHash& content_hash) con
 
 std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabled) {
     return refreshBoundaryRoutesImpl<false>(disk_enabled, nullptr);
-}
-
-std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesForTest(bool disk_enabled,
-                                                                        BoundaryRouteRefreshStats& stats) {
-    stats = {};
-    return refreshBoundaryRoutesImpl<true>(disk_enabled, &stats);
 }
 
 template <bool TrackStats>
@@ -683,6 +677,10 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
     }
     return changed;
 }
+
+#ifdef TOKENSPEED_SCHEDULER_TESTING
+template std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl<true>(bool, BoundaryRouteRefreshStats*);
+#endif
 
 bool CacheCoordinator::HoldsStateCheckpoint(const ContentHash& content_hash) const {
     // A probe takes each State group's checkpoint from whichever tier holds

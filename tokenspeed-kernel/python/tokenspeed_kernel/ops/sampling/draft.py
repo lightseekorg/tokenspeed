@@ -125,7 +125,7 @@ def prepare_draft_anchor(
     Returns:
         A ``[batch, rank]`` tensor reused by subsequent sampled steps.
     """
-    if table.device.type == "cpu":
+    if table.device.type in ("cpu", "npu"):
         out.copy_(anchors.clamp_min(0))
         return table[out.long().clamp_max(table.shape[0] - 1)]
     from tokenspeed_kernel.ops.sampling.triton.draft import gather_draft_embedding

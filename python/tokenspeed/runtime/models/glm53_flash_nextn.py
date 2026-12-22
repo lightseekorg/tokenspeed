@@ -36,6 +36,7 @@ from tokenspeed.runtime.execution.context import (
 from tokenspeed.runtime.layers.attention.dsa.utils import (
     _prepare_dsa_topk_for_mtp_decode,
 )
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
@@ -197,6 +198,21 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
+
+    def quantize_lm_head(self, quantization: str) -> None:
+        """Project the draft steps through a quantized copy of the shared head.
+
+        Under ``--speculative-draft-lm-head-quantization fp8_weight_only``,
+        called once after the target shares its head (``set_embed_and_head``):
+        the draft's head becomes a weight-only FP8 copy of it (half the bytes
+        each draft step streams), and the target's verify keeps the BF16 head.
+
+        Args:
+            quantization: The flag's value, ``fp8_weight_only``.
+        """
+        if quantization != "fp8_weight_only":
+            raise ValueError(f"unknown draft LM head quantization {quantization!r}")
+        self.lm_head = Fp8WeightOnlyLMHead(self.lm_head)
 
     prepare_dsa_topk_for_mtp_decode = staticmethod(_prepare_dsa_topk_for_mtp_decode)
 

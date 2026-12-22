@@ -136,7 +136,9 @@ def test_npu_end_to_end_deferred_audit_graph_and_oov(enable_logprobs, dp_sharded
     out = LogitsProcessorOutput(
         next_token_logits=logits_work, logits_layout_plan=layout_plan
     )
-    info = SamplingBatchInfo(req_pool_indices=pool_indices)
+    q = torch.zeros((bs + 1, width, vocab), device="npu")
+    q[:, :-1, 7] = 1
+    info = SamplingBatchInfo(req_pool_indices=pool_indices, draft_probs=q)
 
     def step():
         guard.audit_logits(out, ctx)
@@ -170,7 +172,8 @@ def test_npu_end_to_end_deferred_audit_graph_and_oov(enable_logprobs, dp_sharded
 
 
 @pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
-def test_ascend_full_verify_mega_sampling_2d_and_3d_parity(monkeypatch):
+@pytest.mark.parametrize("width", [1, 8])
+def test_ascend_full_verify_mega_sampling_2d_and_3d_parity(monkeypatch, width):
     from tokenspeed_kernel.ops.sampling.ascend import has_mega_verify_sampling
 
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
@@ -185,7 +188,7 @@ def test_ascend_full_verify_mega_sampling_2d_and_3d_parity(monkeypatch):
         pytest.skip("custom::npu_mega_verify_sampling not available in flash_ops")
 
     dev = torch.device("npu")
-    bs, width, vocab = 4, 8, 250
+    bs, vocab = 4, 250
     tp_size, shard = 4, 64  # tp_size * shard = 256 > vocab (padded tail)
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
@@ -230,6 +233,12 @@ def test_ascend_full_verify_mega_sampling_2d_and_3d_parity(monkeypatch):
     pool_idx = torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=dev)
     cands = torch.randint(0, vocab, (bs, width), dtype=torch.int32, device=dev)
     info = SamplingBatchInfo(req_pool_indices=pool_idx, batch_row_offset=0)
+    if width > 1:
+        q = torch.zeros((9, width, vocab), device=dev)
+        q[1 : bs + 1, :-1] = torch.nn.functional.one_hot(
+            cands[:, 1:].long(), vocab
+        ).float()
+        info.draft_probs = q
     ctx = _decode_ctx(bs=bs, width=width)
 
     from tokenspeed.runtime.execution.nan_guard import NanGuard

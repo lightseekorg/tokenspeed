@@ -416,9 +416,15 @@ impl PythonDataPlane {
         shared_l2_handle: Py<shared_l2::Handle>,
         forward_lane: bool,
     ) -> Result<Self, String> {
-        // With cache event logging the cache ACKs keep the Python completion
-        // queues, whose polls also collect the copies' observations.
-        let signal_poller = Arc::new(SignalPoller::new(cache_events.is_none(), forward_lane));
+        // Python polls publish copy observations and Host overflow reports before ACKs.
+        let cache_lanes = cache_events.is_none()
+            && Python::attach(|py| {
+                plane
+                    .call_method0(py, "supports_cache_signals")
+                    .and_then(|value| value.extract::<bool>(py))
+                    .map_err(|error| describe(py, &error))
+            })?;
+        let signal_poller = Arc::new(SignalPoller::new(cache_lanes, forward_lane));
         let (guard, plane_control, plane_complete) = Python::attach(|py| {
             let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
                 .map_err(|error| describe(py, &error))?;

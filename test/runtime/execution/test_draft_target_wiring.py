@@ -1181,6 +1181,7 @@ def test_context_cache_ownership_preserves_prefix_lengths(
     drafter.attn_backend = object() if producer_owned else shared
     ctx = SimpleNamespace(
         dspark_context_producer=object() if producer_owned else None,
+        adaptive_verify_layout=None,
         bs=1,
         num_extends=num_extends,
         input_num_tokens=4,

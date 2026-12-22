@@ -52,16 +52,17 @@ def case(
     history_capacity=None,
     gdn_verify_backend="triton",
     *,
+    tokens=4,
+    state_dtype=torch.bfloat16,
     enable_memory_saver=False,
     preallocate_workspace=True,
-    tokens=4,
 ):
     return make_case(
         tokens=tokens,
         head_dim=128,
         value_head_dim=128,
         vheads=4,
-        state_dtype=torch.bfloat16,
+        state_dtype=state_dtype,
         replay=True,
         tree=False,
         defer_recurrent_state=defer,
@@ -1154,3 +1155,89 @@ def test_idle_replay_leaves_retained_history_untouched(backend):
     value.forward()
     for actual, expected in zip(tensors, before, strict=True):
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("tokens,history_capacity", [(4, 16), (6, 32), (8, 32)])
+def test_retained_history_selects_cute_dsl_and_does_not_recompile(
+    state_dtype, tokens, history_capacity, tmp_path
+):
+    import importlib.util
+    import json
+
+    from tokenspeed_kernel.profiling import ShapeCapture
+
+    if not current_platform().is_blackwell:
+        pytest.skip("CuTeDSL retained GDN requires NVIDIA Blackwell")
+
+    path = Path(__file__).resolve().parents[2] / "tokenspeed-kernel/test/utils.py"
+    spec = importlib.util.spec_from_file_location("gdn_kernel_test_utils", path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+
+    reference = case(False, tokens=tokens, state_dtype=state_dtype)
+    retained = case(False, history_capacity, tokens=tokens, state_dtype=state_dtype)
+
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    frontiers = [torch.zeros(10, device="cuda", dtype=torch.int32) for _ in range(2)]
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    accepted = torch.tensor(
+        [tokens - 1, min(tokens, 2)], device="cuda", dtype=torch.int32
+    )
+    refresh(reference, [1, 2])
+    refresh(retained, [1, 2])
+    expected = run(reference, slots, frontiers[0], stopped, accepted)
+
+    capture = ShapeCapture.get()
+    previous_capture = capture.enabled
+    capture.enabled = True
+    try:
+        actual = run(retained, slots, frontiers[1], stopped, accepted)
+    finally:
+        capture.enabled = previous_capture
+    trace = tmp_path / "retained_dispatch.json"
+    capture.dump(trace)
+    records = [
+        record
+        for record in json.loads(trace.read_text())
+        if record["mode"] == "gdn_decode_mtp"
+    ]
+    assert records
+    assert records[-1]["kernel_name"] == "cute_dsl_gdn_decode_mtp_retained"
+
+    torch.testing.assert_close(actual, expected, atol=8e-4, rtol=2e-2)
+    for frontier in frontiers:
+        frontier.index_add_(0, slots.long(), accepted)
+
+    with helper.assert_no_cute_compile():
+        for request_slots, lengths in (
+            ([1, 2], [tokens, 1]),
+            ([1], [tokens - 1, 0]),
+            ([2, 1], [2, tokens]),
+            ([1, 2], [tokens, tokens]),
+        ):
+            slots.copy_(
+                torch.tensor(
+                    [*request_slots, *([0] * (2 - len(request_slots)))],
+                    device="cuda",
+                    dtype=torch.int32,
+                )
+            )
+            accepted.copy_(torch.tensor(lengths, device="cuda", dtype=torch.int32))
+            refresh(reference, request_slots)
+            refresh(retained, request_slots)
+            expected = run(reference, slots, frontiers[0], stopped, accepted)
+            actual = run(retained, slots, frontiers[1], stopped, accepted)
+            torch.testing.assert_close(
+                actual[:, : len(request_slots) * tokens],
+                expected[:, : len(request_slots) * tokens],
+                atol=8e-4,
+                rtol=2e-2,
+            )
+            for frontier in frontiers:
+                frontier.index_add_(0, slots.long(), accepted)
+
+    fold(retained, (5, 1), (6, 2))
+    torch.testing.assert_close(
+        retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
+    )

@@ -155,6 +155,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_PYTHON)
 endif()
 
 if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
+    target_compile_definitions(tokenspeed_scheduler_core PRIVATE TOKENSPEED_SCHEDULER_TESTING)
     enable_testing()
     FetchContent_Declare(
         googletest
@@ -361,6 +362,16 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     )
 
     target_link_libraries(tokenspeed_scheduler_waiting_queue_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+
+    add_executable(tokenspeed_scheduler_hit_and_pinned_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_hit_and_pinned.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_hit_and_pinned_benchmark
         PRIVATE
             tokenspeed_scheduler_core
             GTest::gtest

@@ -99,6 +99,9 @@ inline ParentFitOutcome PlanParentFitEviction(
     _assert(request_reclaim_locations.size() == request_reclaim_candidates.size(),
             "every request reclaim location has its candidate");
 
+    // Spill slots have no prefix keys to enumerate by parent.
+    if (pool.HostTails()) return {.status = ParentFitStatus::kIneligible};
+
     ShadowOccupancy shadow{pool, groups};
     ParentFitEviction result;
     if (shadow.Fits(block_demands)) {

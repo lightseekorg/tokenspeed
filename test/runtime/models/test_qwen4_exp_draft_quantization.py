@@ -45,6 +45,8 @@ from tokenspeed.runtime.layers.quantization.mxfp4 import (
 )
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.utils.server_args import (
+    DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES,
+    DRAFT_MOE_QUANTIZATION_ARCHITECTURES,
     ServerArgs,
     draft_quantization_refusal,
 )
@@ -304,18 +306,25 @@ def test_draft_projects_through_the_fp8_copy_and_the_target_head_is_unchanged(
 # ---------------------------------------------------------------------------
 
 
-def test_draft_quantization_serves_only_qwen4_exp_mtp_drafts():
+@pytest.mark.parametrize(
+    "served",
+    [DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES, DRAFT_MOE_QUANTIZATION_ARCHITECTURES],
+    ids=["lm_head", "moe"],
+)
+def test_draft_quantization_serves_qwen4_exp_mtp_drafts(served):
     for arch in (
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4MoeForCausalLM",
         "Qwen4MoeForConditionalGeneration",
     ):
-        assert draft_quantization_refusal([arch], "MTP") is None
+        assert draft_quantization_refusal([arch], "MTP", served) is None
     assert "MTP drafts of" in draft_quantization_refusal(
-        ["Qwen4ExpForConditionalGeneration"], "EAGLE3"
+        ["Qwen4ExpForConditionalGeneration"], "EAGLE3", served
     )
-    assert "MTP drafts of" in draft_quantization_refusal(["Qwen3ForCausalLM"], "MTP")
+    assert "MTP drafts of" in draft_quantization_refusal(
+        ["Qwen3ForCausalLM"], "MTP", served
+    )
 
 
 @pytest.mark.parametrize(
