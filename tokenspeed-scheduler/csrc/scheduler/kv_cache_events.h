@@ -182,6 +182,8 @@ private:
         std::uint64_t operator()(const Node* node) const noexcept { return node->hash; }
     };
     struct HashU64 {
+        // Already applies a 64-bit Murmur3 finalizer across all bits.
+        struct is_avalanching {};
         std::size_t operator()(std::uint64_t key) const noexcept {
             key ^= key >> 33;
             key *= 0xff51afd7ed558ccdull;
@@ -189,6 +191,7 @@ private:
             return static_cast<std::size_t>(key);
         }
     };
+    static_assert(kIsAvalanchingHash<HashU64>);
     struct PendingEvent {
         std::int32_t depth{0};
         std::uint8_t medium{0};

@@ -32,12 +32,13 @@
 #include "cache/tier/storage.h"
 #include <vector>
 
+#include "cache/core/host_tail_pool.h"
 #include "cache/core/cache_config.h"
 #include "utils.h"
 
 namespace tokenspeed {
 
-enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled };
+enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled, kWaitTime };
 
 // Resolved once after startup validation. Legacy binding fields below remain
 // input adapters; production, publication and retention consume these contracts.
@@ -99,9 +100,17 @@ struct SchedulerConfig {
     std::optional<std::int32_t> debug_force_retraction_max_per_request;
 
     std::vector<CacheGroupConfig> cache_groups{};
-    // Virtual children per compact Host parent, shared by L2 and snapshots.
+    std::optional<HostTailConfig> host_tails;
+    // Virtual children per compact Host parent for L2 and Disk.
     // Required when either Host pool exists; no capacity is reserved by group.
     std::vector<std::int32_t> host_group_packing{};
+    // An empty override means the snapshot pool shares the compact layout.
+    // Encoded prefix blocks and raw snapshot blocks can have different sizes.
+    std::vector<std::int32_t> snapshot_group_packing{};
+
+    const std::vector<std::int32_t>& SnapshotGroupPacking() const {
+        return snapshot_group_packing.empty() ? host_group_packing : snapshot_group_packing;
+    }
 
     bool HasHostCache() const { return !disable_l2_cache && host_allocator.total_pages > 1; }
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
@@ -134,6 +143,32 @@ struct SchedulerConfig {
     bool StreamsDeviceCacheToHost() const {
         return HasHostCache() && role != Role::kD && host_write_policy == HostWritePolicy::kWriteThrough;
     }
+
+    // Whether the pinned Host stores of a local Host L2 exist, and with them
+    // the hold below: write-through streaming without a shared L2 pool (whose
+    // writes keep their own bound).
+    bool HoldsPinnedHostStores() const { return StreamsDeviceCacheToHost() && !shared_l2_config; }
+
+    // How long a pinned Host store (a write-through publication or finish,
+    // StoreSourceGuard::kPinnedUntilAck) may wait in the scheduler before a
+    // plan carries it (docs/design/scheduler.md §2). A decode-only plan
+    // holds it back, since a launched copy costs the decode step a fixed
+    // amount whatever its size; the next plan that already carries cache work
+    // or an extend, or has no forward, emits every held store in one batch.
+    // Both 0 emits every store in the plan that started it; otherwise both
+    // positive, on the fused role only (every prefill-role plan extends or
+    // has no forward, so it holds nothing). Required when
+    // HoldsPinnedHostStores; elsewhere unset or both 0 (the server passes 0
+    // and 0 whenever it streams write-through, even to an engine without
+    // Host pages). Negative caps are refused everywhere:
+    //   host_store_hold_max_plans   a held store goes out at the latest this
+    //                               many plans after the plan that started it
+    //                               (a finish's store counts from the plan
+    //                               before the finish settles).
+    //   host_store_hold_max_blocks  the plan whose held stores reach this many
+    //                               transfers (Device pages pinned) emits them.
+    std::optional<std::int32_t> host_store_hold_max_plans;
+    std::optional<std::int32_t> host_store_hold_max_blocks;
 
     // Whether a request's completed pages are published into the Device index
     // as it computes and when it finishes, for later admissions to match.
@@ -199,6 +234,7 @@ struct SchedulerConfig {
     // See docs/design/scheduler.md section 1.1.
     bool enable_short_prefill_first{false};
     ShortPrefillAging short_prefill_aging{ShortPrefillAging::kBypass};
+    std::int32_t short_prefill_wait_seconds{0};
 
     // The P and D roles ARE the cache-transfer PD protocol: there is no
     // disaggregated deployment without it, so everything PD-specific
@@ -270,6 +306,10 @@ struct SchedulerConfig {
     // means 16 * max_batch_size; at most kMaxCheckpointRetentionRequests.
     std::optional<std::int64_t> checkpoint_retention_requests;
     std::string prefix_cache_evict_policy{"lru"};
+    // Set both the target occupancy and the fraction of the free capacity
+    // deficit to recover per round. Omit both for demand-driven eviction only.
+    std::optional<double> kv_cache_proactive_eviction_watermark;
+    std::optional<double> kv_cache_proactive_eviction_fraction;
     bool evict_host_tail_checkpoints_first{false};
     std::optional<std::array<double, 2>> prefix_cache_gds_prefill_cost;
     std::vector<double> prefix_cache_gds_disk_block_costs;

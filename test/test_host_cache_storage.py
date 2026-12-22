@@ -23,6 +23,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tokenspeed.runtime.cache import host_allocation
 from tokenspeed.runtime.cache.host_storage import (
     HostCacheStorage,
     compute_host_group_packing,
@@ -53,6 +54,8 @@ def _cpu_pinned_allocation(monkeypatch):
 
     monkeypatch.setattr(torch, "empty", empty)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    # These stand-in buffers are plain CPU memory, never registered with a GPU.
+    monkeypatch.setattr(host_allocation, "pinned_pages_movable", lambda: False)
 
 
 def _kv(group_id, *, rows_per_page=1, entry_stride_tokens=1):

@@ -24,8 +24,6 @@ Run with torchrun --standalone --nproc-per-node=2 (or 4/8) and this file.
 Exercises the production collectives, candidate selection and attention merge.
 """
 
-from tokenspeed_kernel.ops.quantization import quantize_fp8
-
 
 def check_attention_merge(group) -> None:
     import torch
@@ -86,7 +84,10 @@ def main() -> None:
 
     import torch
     import torch.distributed as dist
-    from tokenspeed_kernel.ops.kvcache.triton import index_k_block_split_scatter
+    from tokenspeed_kernel.ops.kvcache.triton import (
+        index_k_block_split_scatter,
+        quantize_index_k_rows,
+    )
 
     from tokenspeed.runtime.distributed.comm_backend.registry import (
         initialize_comm_backend,
@@ -95,6 +96,7 @@ def main() -> None:
         process_group_manager,
     )
     from tokenspeed.runtime.layers.attention.dcp.indexer import (
+        build_dcp_index_metadata,
         select_dsa_topk,
     )
     from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
@@ -120,9 +122,7 @@ def main() -> None:
     torch.manual_seed(912)
     page_size, topk, pages = 64, 512, 17
     keys = torch.randn(pages * page_size, 128, device="cuda", dtype=torch.bfloat16)
-    values, scales = quantize_fp8(
-        keys, granularity="token_group", group_size=128, scale_encoding="float32"
-    )
+    values, scales = quantize_index_k_rows(keys, group_size=128)
     full = torch.zeros(pages * page_size, 132, device="cuda", dtype=torch.uint8)
     index_k_block_split_scatter(
         full,
@@ -151,78 +151,81 @@ def main() -> None:
         local_tokens=8,
         max_logits_bytes=1 << 20,
     )
-    reference, ref_lens = select_dsa_topk(
-        q,
-        w,
-        full,
-        table,
-        requests,
-        lengths,
-        placement=CachePlacement(64, pages, (rank,), 0),
-        **kw,
-        logits_dtype=torch.float32,
-    )
+
+    def select(cache, placement, **options):
+        metadata = build_dcp_index_metadata(
+            q,
+            w,
+            cache,
+            table,
+            requests,
+            lengths,
+            placement=placement,
+            page_size=page_size,
+            query_group_size=None,
+            logits_dtype=torch.float32,
+        )
+        return select_dsa_topk(q, w, cache, metadata, row_owner=False, **options)
+
+    unsharded = CachePlacement(64, pages, (rank,), 0)
+    sharded = CachePlacement(64, pages, group, rank)
+    reference, ref_lens = select(full, unsharded, **kw)
     local = (
         full.reshape(pages, 64, 132)[[0] + list(range(rank + 1, pages, len(group)))]
         .reshape(-1, 132)
         .contiguous()
     )
-    result, lens = select_dsa_topk(
-        q,
-        w,
-        local,
-        table,
-        requests,
-        lengths,
-        placement=CachePlacement(64, pages, group, rank),
-        **kw,
-        logits_dtype=torch.float32,
-    )
+    result, lens = select(local, sharded, **kw)
     # Mandatory candidates have equal scores; compare sets, not tie order.
     torch.testing.assert_close(
         result.sort(dim=-1).values, reference.sort(dim=-1).values
     )
     torch.testing.assert_close(lens, ref_lens)
     # Compare the global selection with the existing unsharded native indexer.
-    from tokenspeed_kernel.ops.attention.dsa import dsa_decode_topk, dsa_plan
+    from tokenspeed_kernel.ops.attention.dsa import (
+        DSADecodeTopKConfig,
+        dsa_decode_topk,
+        dsa_plan,
+    )
 
     seq2d = lengths.unsqueeze(1).contiguous()
+    decode_config = DSADecodeTopKConfig(
+        page_size=64,
+        index_k_format="fp8_scaled",
+        index_k_layout="packed",
+        index_heads=q.shape[1],
+        head_dim=q.shape[2],
+        topk=topk,
+        logits_dtype=torch.float32,
+        q_dtype=q.dtype,
+        weights_dtype=w.dtype,
+        slot_order="selection",
+        batch_invariant=False,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+    )
     native_slots, native_lens = dsa_decode_topk(
         q,
         w,
         lengths,
         table.expand(3, -1).contiguous(),
-        page_size=64,
-        topk=topk,
         softmax_scale=0.1,
-        batch_invariant=False,
         index_k_cache=full,
         seq_lens_2d=seq2d,
-        plan=dsa_plan(page_size=64, seq_lens_2d=seq2d),
-        solution="deep_gemm",
-        slot_order="selection",
-        logits_dtype=torch.float32,
+        plan=dsa_plan(config=decode_config, seq_lens_2d=seq2d, solution="deep_gemm"),
     )
-    # Main's native indexer has no forced-window arguments. Compare its
-    # unforced policy separately; the checks above exercise mandatory windows.
-    unforced, unforced_lens = select_dsa_topk(
-        q,
-        w,
-        local,
-        table,
-        requests,
-        lengths,
-        placement=CachePlacement(64, pages, group, rank),
-        **{**kw, "initial_tokens": 0, "local_tokens": 0},
-        logits_dtype=torch.float32,
+    # Match the native call's unforced policy after testing mandatory windows.
+    unforced, unforced_lens = select(
+        local, sharded, **{**kw, "initial_tokens": 0, "local_tokens": 0}
     )
     expected_slots = torch.where(
         unforced >= 0,
         table[0, unforced.clamp_min(0).long() // 64] * 64 + unforced % 64,
         -1,
     )
+    torch.testing.assert_close(unforced_lens, lengths.clamp_max(topk))
     torch.testing.assert_close(unforced_lens, native_lens)
-    for row, count in enumerate(lens.tolist()):
+    for row, count in enumerate(unforced_lens.tolist()):
         assert set(expected_slots[row, :count].tolist()) == set(
             native_slots[row, :count].tolist()
         )
@@ -232,28 +235,8 @@ def main() -> None:
     )
     # A second call with changed lengths verifies distributed masking and reuse.
     lengths.copy_(torch.tensor([25, 0, 511], device="cuda", dtype=torch.int32))
-    reference, ref_lens = select_dsa_topk(
-        q,
-        w,
-        full,
-        table,
-        requests,
-        lengths,
-        placement=CachePlacement(64, pages, (rank,), 0),
-        **kw,
-        logits_dtype=torch.float32,
-    )
-    result, lens = select_dsa_topk(
-        q,
-        w,
-        local,
-        table,
-        requests,
-        lengths,
-        placement=CachePlacement(64, pages, group, rank),
-        **kw,
-        logits_dtype=torch.float32,
-    )
+    reference, ref_lens = select(full, unsharded, **kw)
+    result, lens = select(local, sharded, **kw)
     # Mandatory candidates have equal scores; compare sets, not tie order.
     torch.testing.assert_close(
         result.sort(dim=-1).values, reference.sort(dim=-1).values
@@ -370,28 +353,8 @@ def main() -> None:
         lengths.copy_(
             end_length + torch.arange(-2, 1, device="cuda", dtype=torch.int32)
         )
-        reference, ref_lens = select_dsa_topk(
-            q,
-            w,
-            full,
-            table,
-            requests,
-            lengths,
-            placement=CachePlacement(64, pages, (rank,), 0),
-            **kw,
-            logits_dtype=torch.float32,
-        )
-        result, lens = select_dsa_topk(
-            q,
-            w,
-            local,
-            table,
-            requests,
-            lengths,
-            placement=CachePlacement(64, pages, group, rank),
-            **kw,
-            logits_dtype=torch.float32,
-        )
+        reference, ref_lens = select(full, unsharded, **kw)
+        result, lens = select(local, sharded, **kw)
         torch.testing.assert_close(result.sort(-1).values, reference.sort(-1).values)
         torch.testing.assert_close(lens, ref_lens)
         virtual_slots = torch.where(
@@ -418,16 +381,10 @@ def main() -> None:
         )
     print(f"rank {rank}: DSA verify and re-anchor matched unsharded", flush=True)
     # K3.1 verify geometry: one-tile, three-row-tile and unsharded metadata must agree.
-    from tokenspeed.runtime.layers.attention.dcp.indexer import (
-        build_dcp_index_metadata,
-    )
-
     torch.manual_seed(2048)
     blocks, q_len = 40, 8
     k31_keys = torch.randn(blocks * 128, 128, device="cuda", dtype=torch.bfloat16)
-    k31_values, k31_scales = quantize_fp8(
-        k31_keys, granularity="token_group", group_size=128, scale_encoding="float32"
-    )
+    k31_values, k31_scales = quantize_index_k_rows(k31_keys, group_size=128)
 
     def k31_plane(placement):
         local_blocks = -(-(blocks - 1) // len(placement.group)) + 1
@@ -468,63 +425,39 @@ def main() -> None:
         - (q_len - 1)
         + torch.arange(2 * q_len, device="cuda") % q_len
     )
-    k31_kw = dict(
-        page_size=64,
-        topk=2048,
-        softmax_scale=0.1,
-        initial_tokens=0,
-        local_tokens=0,
-        query_group_size=q_len,
-    )
-    metadata = build_dcp_index_metadata(
-        k31_q,
-        k31_w,
-        k31_local,
-        k31_table,
-        k31_requests,
-        k31_causal,
-        placement=k31_sharded,
-        page_size=64,
-        logits_dtype=torch.float32,
-        query_group_size=q_len,
-    )
-    single, single_lens = select_dsa_topk(
-        k31_q,
-        k31_w,
-        k31_local,
-        k31_table,
-        metadata.query_requests,
-        metadata.causal_lens,
-        placement=k31_sharded,
-        max_logits_bytes=None,
-        metadata=metadata,
-        **k31_kw,
-        logits_dtype=torch.float32,
-    )
-    tiled, tiled_lens = select_dsa_topk(
-        k31_q,
-        k31_w,
-        k31_local,
-        k31_table,
-        k31_requests,
-        k31_causal,
-        placement=k31_sharded,
-        max_logits_bytes=3 * 64 * 64 * 4,
-        **k31_kw,
-        logits_dtype=torch.float32,
-    )
-    reference, ref_lens = select_dsa_topk(
-        k31_q,
-        k31_w,
-        k31_full,
-        k31_table,
-        k31_requests,
-        k31_causal,
-        placement=k31_unsharded,
-        max_logits_bytes=None,
-        **k31_kw,
-        logits_dtype=torch.float32,
-    )
+
+    def select_verify(plane, placement, budget):
+        metadata = build_dcp_index_metadata(
+            k31_q,
+            k31_w,
+            plane,
+            k31_table,
+            k31_requests,
+            k31_causal,
+            placement=placement,
+            page_size=64,
+            logits_dtype=torch.float32,
+            topk=2048,
+            query_group_size=q_len,
+            max_logits_bytes=budget,
+        )
+        return select_dsa_topk(
+            k31_q,
+            k31_w,
+            plane,
+            metadata,
+            page_size=64,
+            topk=2048,
+            softmax_scale=0.1,
+            initial_tokens=0,
+            local_tokens=0,
+            row_owner=False,
+            max_logits_bytes=None,
+        )
+
+    single, single_lens = select_verify(k31_local, k31_sharded, None)
+    tiled, tiled_lens = select_verify(k31_local, k31_sharded, 3 * 64 * 64 * 4)
+    reference, ref_lens = select_verify(k31_full, k31_unsharded, None)
     torch.testing.assert_close(ref_lens, k31_causal.clamp(0, 2048).int())
     for result, lens in ((single, single_lens), (tiled, tiled_lens)):
         torch.testing.assert_close(lens, ref_lens)
@@ -532,22 +465,34 @@ def main() -> None:
             result.sort(-1).values, reference.sort(-1).values, rtol=0, atol=0
         )
     seq2d = k31_seq.repeat_interleave(q_len).unsqueeze(1).contiguous()
+    decode_config = DSADecodeTopKConfig(
+        page_size=64,
+        index_k_format="fp8_scaled",
+        index_k_layout="packed",
+        index_heads=k31_q.shape[1],
+        head_dim=k31_q.shape[2],
+        topk=2048,
+        logits_dtype=torch.float32,
+        q_dtype=k31_q.dtype,
+        weights_dtype=k31_w.dtype,
+        slot_order="selection",
+        batch_invariant=False,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+    )
     native_slots, native_lens = dsa_decode_topk(
         k31_q,
         k31_w,
         k31_seq,
         k31_table,
-        page_size=64,
-        topk=2048,
         softmax_scale=0.1,
-        batch_invariant=False,
-        q_len_per_req=q_len,
         index_k_cache=k31_full,
         seq_lens_2d=seq2d,
-        plan=dsa_plan(page_size=64, seq_lens_2d=seq2d.view(-1, q_len)),
-        solution="deep_gemm",
-        slot_order="selection",
-        logits_dtype=torch.float32,
+        plan=dsa_plan(
+            config=decode_config,
+            seq_lens_2d=seq2d.view(-1, q_len),
+            solution="deep_gemm",
+        ),
     )
     expected_slots = torch.where(
         single >= 0,

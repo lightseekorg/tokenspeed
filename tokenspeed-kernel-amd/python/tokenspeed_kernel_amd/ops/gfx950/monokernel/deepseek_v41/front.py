@@ -81,7 +81,6 @@ COLUMNS = gl.constexpr(32)  # columns of a wqb task
 IQ_HEADS = gl.constexpr(32)  # the indexer's heads (replicated on every rank)
 IQ_DIM = gl.constexpr(128)
 IQ_K = gl.constexpr(512)  # values of an iqw sum step
-SWA_GROUP = gl.constexpr(32)  # values of an SWA row's scale group
 SWA_SCALE_BYTES = gl.constexpr(16)
 
 

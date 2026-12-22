@@ -54,7 +54,7 @@ import mmap
 import os
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -65,7 +65,6 @@ from tokenspeed_engine.scheduler import Cache
 from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
     BlockTransferBatch,
-    HostTransferWorkspace,
     StagingBuffer,
     transfer_cache_blocks,
     wait_layer_ready,
@@ -81,12 +80,12 @@ from tokenspeed.runtime.cache.host_allocation import (
     registered_host_bytes,
 )
 from tokenspeed.runtime.cache.host_storage import (
+    HostCachePlan,
     HostCacheStorage,
-    compute_host_group_packing,
-    compute_host_lcm_block_bytes,
     validate_host_group_packing,
 )
 from tokenspeed.runtime.cache.l2.layerwise_load import LayerwiseLoadTracker
+from tokenspeed.runtime.cache.l2.prefix import PrefixLoad, PrefixTransfer, RawPrefix
 from tokenspeed.runtime.cache.l2.sizing import (
     RetractionPoolRequest,
     gigabytes_to_lcm_blocks,
@@ -129,6 +128,8 @@ from tokenspeed.runtime.utils.pinned_host_observation import (
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.cache.host_storage import HostL2Allocator
+    from tokenspeed.runtime.cache.l2.huffman.config import HuffmanConfig
+    from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
 
 logger = get_colorful_logger(__name__)
 device_module = get_device_module()
@@ -263,6 +264,7 @@ class _Ack(NamedTuple):
     timing: PendingCopyTiming | None = None
     transfer_timing: TransferTiming | None = None
     observed_ready_ns: int | None = None
+    report_write: Callable[[], None] | None = None
 
 
 def _num_host_lcm_blocks(
@@ -340,12 +342,14 @@ class HostCacheExecutor:
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
         io_backend: str,
+        huffman_config: HuffmanConfig | None,
         block_alignment: int,
         attn_tp_rank: int,
         kvp_rank: int,
         nprocs_per_node: int,
         world_cpu_group,
         cache_observation_capacity: int = 0,
+        host_plan: HostCachePlan | None = None,
     ):
         """
         Args:
@@ -390,6 +394,9 @@ class HostCacheExecutor:
                 of the Host memory the node has available.
             world_cpu_group: The gloo group of every rank, over which the Host
                 tier sizes are agreed and compared; None with a single rank.
+            host_plan: Merged layout already sized for the retraction budget, if available.
+            huffman_config: Pass None for raw prefixes. For a compressed group,
+                configure and bind the scheduler through host_tails before submission.
             cache_observation_capacity: Maximum completed CPU observations
                 retained between polls. Zero disables optional diagnostics;
                 overflow reports a loss without changing scheduler ACKs.
@@ -412,32 +419,33 @@ class HostCacheExecutor:
             draft_pool.cache_transfer_layout() if draft_pool is not None else None
         )
         contract = device_pool.arena.runtime_contract
-        scheduler_group_ids = tuple(spec.group_id for spec in contract.group_specs)
-        self.layout = combine_cache_transfer_layouts(
-            target_layout,
-            draft_layout,
-            group_ids=scheduler_group_ids or None,
-        )
-        host_lcm_block_bytes = compute_host_lcm_block_bytes(
-            self.layout,
-            group_specs=contract.group_specs,
-            block_alignment=block_alignment,
-        )
-        shard_by_id = {
-            spec.group_id: int(spec.shard_count) for spec in contract.group_specs
-        }
-        self.host_group_packing = tuple(
-            packing * shard_by_id[group.group_id]
-            for group, packing in zip(
-                self.layout.groups,
-                compute_host_group_packing(
-                    self.layout,
-                    group_specs=contract.group_specs,
-                    block_alignment=block_alignment,
-                ),
-                strict=True,
+        self.host_tails: HostTailBinding | None = None
+        huffman = None
+        if huffman_config is not None:
+            if not l2_tier or io_backend != "kernel":
+                raise ValueError("Huffman requires a kernel-backed L2 tier")
+            if (
+                nprocs_per_node != 1
+                or attn_tp_rank != 0
+                or kvp_rank != 0
+                or (world_cpu_group is not None and world_cpu_group.size() != 1)
+                or any(spec.shard_count != 1 for spec in contract.group_specs)
+            ):
+                raise ValueError("Huffman spill feedback requires a single rank")
+        if host_plan is None:
+            layout = combine_cache_transfer_layouts(
+                target_layout,
+                draft_layout,
+                group_ids=tuple(spec.group_id for spec in contract.group_specs) or None,
             )
-        )
+            host_plan = HostCachePlan.build(
+                layout,
+                group_specs=contract.group_specs,
+                block_alignment=block_alignment,
+            )
+        self.layout = host_plan.layout
+        host_lcm_block_bytes = host_plan.parent_bytes
+        self.host_group_packing = host_plan.virtual_packing
 
         # --- L2 prefix tier -------------------------------------------------
         host_lcm_blocks = 0
@@ -692,11 +700,15 @@ class HostCacheExecutor:
         self.host_storage: HostCacheStorage | None = None
         self.block_owners: BlockOwnerTranslation | None = None
         self._transfer_geometry = None
+        if huffman_config is not None:
+            # Validate the shared packing before allocating either pinned pool.
+            capacity = huffman_config.capacity(host_plan, total_parents=host_lcm_blocks)
         if l2_tier:
             with trace_pinned_host_allocation("prefix_l2", l2_bytes):
                 self.host_storage = HostCacheStorage(
                     self.layout,
                     group_specs=contract.group_specs,
+                    plan=host_plan,
                     num_host_lcm_blocks=host_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=align_host_buffer,
@@ -708,13 +720,41 @@ class HostCacheExecutor:
                         self.sleep_buffers if release_host_cache_on_sleep else None
                     ),
                 )
+            with self._memory_saver_adapter.named_region("cache_transfer"):
+                self._transfer_geometry = build_transfer_geometry(
+                    self.layout, self.host_storage, io_backend=io_backend
+                )
+            prefix_packing = self.host_storage.group_packing
+            if huffman_config is not None:
+                from tokenspeed.runtime.cache.l2.huffman.prefix import HuffmanPrefix
+
+                huffman = HuffmanPrefix(
+                    self.layout,
+                    self.host_storage,
+                    config=huffman_config,
+                    capacity=capacity,
+                    geometry=self._transfer_geometry,
+                    backend=self.transfer_backend,
+                    memory_saver=self._memory_saver_adapter,
+                )
+                self.host_tails = huffman.binding
+                prefix_packing = self.host_group_packing = huffman.group_packing
+                logger.info(
+                    f"Host Huffman L2 group={huffman_config.group_id} "
+                    f"parents={host_lcm_blocks} "
+                    f"packing={prefix_packing[huffman.group_index]} "
+                    f"parts={huffman_config.parts} slot_bytes={huffman_config.slot_bytes} "
+                    f"tail_slots_per_parent={huffman.capacity.tail_slots_per_parent} "
+                    f"chunk_blocks={huffman_config.chunk_blocks} "
+                    f"calibration={type(huffman_config.calibration).__name__}"
+                )
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
             self.block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,
                 contract,
                 num_host_lcm_blocks=host_lcm_blocks,
-                host_group_packing=self.host_storage.group_packing,
+                host_group_packing=prefix_packing,
                 rank=kvp_rank,
             )
         # The scheduler wire includes logical null LCMBlock 0 in its counts;
@@ -731,6 +771,7 @@ class HostCacheExecutor:
                 self.snapshot_storage = HostCacheStorage(
                     self.layout,
                     group_specs=contract.group_specs,
+                    plan=host_plan,
                     num_host_lcm_blocks=snapshot_lcm_blocks,
                     host_l2_allocator=None,
                     block_alignment=block_alignment,
@@ -778,7 +819,9 @@ class HostCacheExecutor:
         self._load_trackers = []
         if l2_tier:
             pool_layouts = [(device_pool, target_layout)]
-            if draft_pool is not None and self.layout is not target_layout:
+            if draft_pool is not None and len(self.layout.consumers) > len(
+                target_layout.consumers
+            ):
                 pool_layouts.append((draft_pool, draft_layout))
             for pool, layout in pool_layouts:
                 tracker = LayerwiseLoadTracker(len(layout.consumers))
@@ -805,14 +848,8 @@ class HostCacheExecutor:
         # launch; pure DMA transfers use copy engines only and stay overlapped.
         self.write_stream = new_cache_stream(None)
         self.load_stream = new_cache_stream(load_stream_priority())
-        # Both streams consume these immutable tables; the kernel backend
-        # publishes them to the Device once. One geometry per Host buffer.
-        with self._memory_saver_adapter.named_region("cache_transfer"):
-            if l2_tier:
-                self._transfer_geometry = build_transfer_geometry(
-                    self.layout, self.host_storage, io_backend=io_backend
-                )
-            if snapshot_lcm_blocks:
+        if snapshot_lcm_blocks:
+            with self._memory_saver_adapter.named_region("cache_transfer"):
                 self._snapshot_geometry = build_transfer_geometry(
                     self.layout, self.snapshot_storage, io_backend=io_backend
                 )
@@ -862,24 +899,29 @@ class HostCacheExecutor:
         self._restore_pool_lane = HostTransferLane(
             self._memory_saver_adapter, **load_lane_kwargs
         )
-        # A tracker waits for an event set's previous final-layer event before
-        # reusing its index. Aligning workspaces to those indices keeps each
-        # load's pinned and Device block-ID tables immutable until all
-        # consumers of that table have completed.
-        self._load_workspaces: tuple[HostTransferWorkspace, ...] = ()
+        # The tracker retires the final layer before reusing an index, so
+        # each in-flight load keeps its own pinned and Device block-ID tables.
+        self._load_lanes: tuple[HostTransferLane, ...] = ()
         if self._load_trackers:
-            load_workspace_count = len(self._load_trackers[0][0].event_sets)
+            load_lane_count = len(self._load_trackers[0][0].event_sets)
             if any(
-                len(tracker.event_sets) != load_workspace_count
+                len(tracker.event_sets) != load_lane_count
                 for tracker, _ in self._load_trackers
             ):
                 raise RuntimeError("target and draft Host-load event sets diverged")
-            self._load_workspaces = tuple(
-                HostTransferWorkspace() for _ in range(load_workspace_count)
+            self._load_lanes = tuple(
+                HostTransferLane(self._memory_saver_adapter, **load_lane_kwargs)
+                for _ in range(load_lane_count)
             )
-            if self._load_staging is not None:
-                for workspace in self._load_workspaces:
-                    workspace.bind_staging_buffer(self._load_staging)
+
+        self._prefix: PrefixTransfer | None = None
+        if l2_tier:
+            self._prefix = huffman or RawPrefix(
+                self.layout,
+                self.host_storage,
+                geometry=self._transfer_geometry,
+                backend=self.transfer_backend,
+            )
 
         # Submission runs on the forward thread and polling on the control
         # plane (event queries only). Every copy of every kind -- L2
@@ -895,40 +937,39 @@ class HostCacheExecutor:
         self._ready_load_acks: list[_Ack] = []
         self._unretired_write_event: Any = None
         self._unretired_load_event: Any = None
-        self._l2_uses_kernel_transfers: bool = False
+        self._l2_uses_kernel_transfers = (
+            self._prefix is not None and self._prefix.requires_kernel
+        )
         self._snapshot_uses_kernel_transfers: bool = False
 
         # Resolve each buffer binding on its eventual copy stream at startup,
         # so the first serving transfer only uploads its per-operation rows.
-        for is_l2, storage, write_workspaces, load_workspaces in (
+        for is_l2, storage, write_lanes, load_lanes in (
             (
                 True,
                 self.host_storage,
-                (
-                    self._ordered_write_lane.workspace,
-                    self._pinned_write_lane.workspace,
-                ),
-                (self._restore_l2_lane.workspace, *self._load_workspaces),
+                (self._ordered_write_lane, self._pinned_write_lane),
+                (self._restore_l2_lane, *self._load_lanes),
             ),
             (
                 False,
                 self.snapshot_storage,
-                (self._snapshot_write_lane.workspace,),
-                (self._restore_pool_lane.workspace,),
+                (self._snapshot_write_lane,),
+                (self._restore_pool_lane,),
             ),
         ):
             if storage is None:
                 continue
-            for stream, workspaces in (
-                (self.write_stream, write_workspaces),
-                (self.load_stream, load_workspaces),
+            for stream, lanes in (
+                (self.write_stream, write_lanes),
+                (self.load_stream, load_lanes),
             ):
                 with (
                     device_module.stream(stream),
                     self._memory_saver_adapter.named_region("cache_transfer"),
                 ):
-                    for workspace in workspaces:
-                        mode = workspace.prepare_backend(
+                    for lane in lanes:
+                        mode = lane.workspace.prepare_backend(
                             self.layout.buffers,
                             storage.host_buffer,
                             backend=self.transfer_backend,
@@ -964,6 +1005,8 @@ class HostCacheExecutor:
             l2_tier or snapshot_lcm_blocks or device.type == "npu"
         ) and io_backend == "kernel":
             self._warmup_restore_transfers()
+            if self._prefix is not None:
+                self._prefix.warmup()
 
     def _warmup_restore_transfers(self) -> None:
         """Warm each Host tier's unflagged and layer-ready transfers cleanly."""
@@ -1001,7 +1044,7 @@ class HostCacheExecutor:
                 if (
                     not warmed_layer_ready
                     and storage is self.host_storage
-                    and self._load_workspaces
+                    and self._load_lanes
                     and geometry.layer_slices
                 ):
                     warmed_layer_ready = True
@@ -1009,7 +1052,7 @@ class HostCacheExecutor:
 
     def _warmup_l2_layer_ready(self, group_index: int, storage, geometry) -> None:
         """Warm the L2 layer-ready H2D kernel and layer spin waiter at init."""
-        workspace = self._load_workspaces[0]
+        workspace = self._load_lanes[0].workspace
         device = self.layout.buffers[0].device
         num_blocks, _ = workspace.load_block_transfers(
             [(group_index, 1, 1)], geometry=geometry
@@ -1754,15 +1797,9 @@ class HostCacheExecutor:
         self.load_stream.wait_stream(prerequisite_stream)
         try:
             if l2_rows:
-                self._restore_l2_lane.start_h2d(
-                    l2_rows,
-                    device_buffers=self.layout.buffers,
-                    host_buffer=self.host_storage.host_buffer,
-                    geometry=self._transfer_geometry,
-                    stream=self.load_stream,
-                    prerequisite_stream=None,
-                    backend=self.transfer_backend,
-                )
+                # The joint ACK fences the entire image. No layer is consumed early.
+                assert self._prefix is not None
+                self._prefix.restore(l2_rows, self._restore_l2_lane, self.load_stream)
             if pool_rows:
                 self._restore_pool_lane.start_h2d(
                     pool_rows,
@@ -1835,14 +1872,9 @@ class HostCacheExecutor:
         transfer_timing = self._transfer_timing(
             "write_back", len(op_ids), transfers, ()
         )
-        finish = lane.start_d2h(
-            transfers,
-            device_buffers=self.layout.buffers,
-            host_buffer=self.host_storage.host_buffer,
-            geometry=self._transfer_geometry,
-            stream=self.write_stream,
-            prerequisite_stream=prerequisite_stream,
-            backend=self.transfer_backend,
+        assert self._prefix is not None
+        write = self._prefix.write_back(
+            transfers, lane, self.write_stream, prerequisite_stream=prerequisite_stream
         )
         if self._use_host_signal_poller():
             from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_WRITE
@@ -1855,14 +1887,15 @@ class HostCacheExecutor:
             )
         else:
             self._completions.push(
-                finish,
+                write.finish,
                 _Ack(
                     kind=_AckKind.WRITE_BACK,
+                    report_write=write.report,
                     op_ids=op_ids,
                     transfer_timing=transfer_timing,
                 ),
             )
-        return finish
+        return write.finish
 
     def _start_loading(
         self,
@@ -1924,7 +1957,6 @@ class HostCacheExecutor:
         # (Triton) or events (DMA) then keep model consumers from reading
         # partially restored cache state.
         load_index = None
-        finish = None
         flags = None
         used_kernel = False
         active_trackers = []
@@ -1945,103 +1977,35 @@ class HostCacheExecutor:
             if load_index is None:
                 raise RuntimeError("cache transfer layout has no layer consumers")
 
-            device = self.layout.buffers[0].device
-            workspace = self._load_workspaces[load_index]
-            num_blocks, _ = workspace.load_block_transfers(
-                transfers, geometry=self._transfer_geometry
-            )
-            layer_slices = self._transfer_geometry.layer_slices
-            # Resolve the transport before choosing the consumer wait protocol.
+            assert self._prefix is not None
+            # Until preparation succeeds, conservatively retire any kernels
+            # it may have enqueued before raising.
+            used_kernel = self._l2_uses_kernel_transfers
             with (
                 device_module.stream(self.load_stream),
                 self._memory_saver_adapter.named_region("cache_transfer"),
             ):
-                mode = workspace.prepare_backend(
-                    self.layout.buffers,
-                    self.host_storage.host_buffer,
-                    backend=self.transfer_backend,
+                load = self._prefix.prepare_load(
+                    transfers, self._load_lanes[load_index], self.load_stream
                 )
-                used_kernel = self.transfer_backend != "dma" and bool(
-                    mode.uses_device_tables
-                )
-                if mode.uses_device_tables:
-                    workspace.commit_block_transfers(
-                        num_blocks,
-                        device,
-                        non_blocking=True,
-                    )
-                if mode.layer_ready:
-                    flags = workspace.prepare_layer_ready(len(layer_slices), device)
-                    for load_events, _ in active_trackers:
-                        load_events.layer_ready_init_event.record(self.load_stream)
+            used_kernel = load.uses_kernel
+            flags = load.flags
+            if flags is not None:
+                for load_events, _ in active_trackers:
+                    load_events.layer_ready_init_event.record(self.load_stream)
             timing = None
             if self._cache_observations.enabled:
                 self._next_copy_batch_id += 1
                 timing = PendingCopyTiming(
                     batch_id=self._next_copy_batch_id,
-                    backend=mode.backend,
+                    backend=load.backend,
                     groups=self.layout.groups,
                     rows=transfers,
-                    device_kind=device.type,
+                    device_kind=self.layout.buffers[0].device.type,
                     device_module=device_module,
                     stream=self.load_stream,
                 )
-            if mode.layer_ready:
-                flag_offset = 0
-                for load_events, consumer_count in active_trackers:
-                    load_events.layer_ready_flags = flags[
-                        flag_offset : flag_offset + consumer_count
-                    ]
-                    load_events.wait_layer_ready = wait_layer_ready
-                    flag_offset += consumer_count
-                transfer_cache_blocks(
-                    "h2d",
-                    self.layout.buffers,
-                    self.host_storage.host_buffer,
-                    self._transfer_geometry,
-                    workspace,
-                    self.load_stream,
-                    num_blocks=num_blocks,
-                    geometry_offset=0,
-                    num_geometry_rows=self._transfer_geometry.num_field_rows,
-                    backend=self.transfer_backend,
-                    layer_ready_flags=flags,
-                    grid_cap=None,
-                )
-                finish = device_module.Event()
-                finish.record(self.load_stream)
-                for load_events, consumer_count in active_trackers:
-                    load_events.set_completion(finish)
-            else:
-                for load_events, _ in active_trackers:
-                    load_events.layer_ready_flags = None
-                    load_events.wait_layer_ready = None
-                flat_layer_index = 0
-                for load_events, consumer_count in active_trackers:
-                    for layer_index in range(consumer_count):
-                        geometry_offset, num_geometry_rows = layer_slices[
-                            flat_layer_index
-                        ]
-                        transfer_cache_blocks(
-                            "h2d",
-                            self.layout.buffers,
-                            self.host_storage.host_buffer,
-                            self._transfer_geometry,
-                            workspace,
-                            self.load_stream,
-                            num_blocks=num_blocks,
-                            geometry_offset=geometry_offset,
-                            num_geometry_rows=num_geometry_rows,
-                            backend=self.transfer_backend,
-                            grid_cap=None,
-                            layer_ready_flags=None,
-                        )
-                        finish = device_module.Event()
-                        finish.record(self.load_stream)
-                        load_events.layer_done_events[layer_index] = finish
-                        flat_layer_index += 1
-            if finish is None:
-                raise RuntimeError("cache transfer layout has no layer consumers")
+            finish = self._submit_prefix_load(load, active_trackers)
             if timing is not None and timing.finish is not None:
                 timing.finish.record(self.load_stream)
                 finish = timing.finish
@@ -2078,6 +2042,35 @@ class HostCacheExecutor:
                 fence_load_stream=used_kernel or flags is not None,
             )
             raise
+
+    def _submit_prefix_load(self, load: PrefixLoad, active_trackers):
+        """Bind target and draft consumers before launching the whole batch."""
+        if load.flags is not None:
+            offset = 0
+            for load_events, count in active_trackers:
+                load_events.layer_ready_flags = load.flags[offset : offset + count]
+                load_events.wait_layer_ready = wait_layer_ready
+                offset += count
+            load.submit(())
+            finish = device_module.Event()
+            finish.record(self.load_stream)
+            for load_events, _ in active_trackers:
+                load_events.set_completion(finish)
+            return finish
+
+        events = []
+        for load_events, count in active_trackers:
+            load_events.layer_ready_flags = None
+            load_events.wait_layer_ready = None
+            for index in range(count):
+                event = device_module.Event()
+                load_events.layer_done_events[index] = event
+                events.append(event)
+        if not events or len(events) != len(self.layout.consumers):
+            raise RuntimeError("Host-load trackers do not cover the transfer layout")
+        load.submit(events)
+        # Every transfer publishes in consumer order after its final scatter.
+        return events[-1]
 
     def _retire_failed_load(
         self,
@@ -2145,6 +2138,10 @@ class HostCacheExecutor:
             self._ready_load_acks.clear()
         for ack in self._completions.pop_ready(on_ready=self._observe_ready):
             if ack.kind is _AckKind.WRITE_BACK:
+                if ack.report_write is not None:
+                    # pop_ready has observed the D2H fence. Report the whole
+                    # batch before any constituent op can be acknowledged.
+                    ack.report_write()
                 results.extend(self._write_done(op_id) for op_id in ack.op_ids)
             elif ack.kind is _AckKind.LOAD_BACK:
                 results.extend(self._load_done(op_id) for op_id in ack.op_ids)
@@ -2201,3 +2198,5 @@ class HostCacheExecutor:
         with self._ack_lock:
             self._ready_load_acks.clear()
             self._cache_observations.clear()
+        if self._prefix is not None:
+            self._prefix.shutdown()

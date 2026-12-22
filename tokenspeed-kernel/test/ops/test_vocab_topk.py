@@ -92,10 +92,18 @@ def test_pairs_preserve_scores_and_global_ids(dtype, rows, device: str):
     assert torch.equal(out, expected)
 
 
-@pytest.mark.parametrize("k", [16, 10])
 @pytest.mark.parametrize("levels", [None, 2])
-@pytest.mark.parametrize("scale", [None, 0.1767766952966369])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+# k, the logit scale and the dtype each select a compiled variant; every pair
+# of their values is covered, and each variant runs with and without ties.
+@pytest.mark.parametrize(
+    "k,scale,dtype",
+    [
+        pytest.param(16, None, torch.bfloat16, id="16-None-bf16"),
+        pytest.param(16, 0.1767766952966369, torch.float32, id="16-scaled-fp32"),
+        pytest.param(10, None, torch.float32, id="10-None-fp32"),
+        pytest.param(10, 0.1767766952966369, torch.bfloat16, id="10-scaled-bf16"),
+    ],
+)
 def test_shard_topk_keeps_the_best_values_lowest_column_first(
     levels, scale, k, dtype, device: str
 ) -> None:

@@ -126,6 +126,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         ),
         slot_state_exporters=None,
         io_backend="kernel",
+        huffman_config=None,
         attn_tp_rank=rank,
         kvp_rank=rank,
         # These owner processes run sequentially without a process group.

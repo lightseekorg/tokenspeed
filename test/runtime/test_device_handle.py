@@ -40,7 +40,6 @@ from __future__ import annotations
 import functools
 import json
 import os
-import socket
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
@@ -190,6 +189,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
 
     model = SimpleNamespace(
         model=torch.nn.Module(),
+        drafter_impl=None,
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda count: None,
     )
@@ -360,8 +360,8 @@ def _handle(trace, *, fence_l2_transfers_before_forward: bool, **kwargs):
             default_stream=SimpleNamespace(
                 wait_stream=lambda stream: trace.append(("default waits", stream))
             ),
-            write_remote_spec_candidate_ids=lambda idx, ids: trace.append(
-                ("candidates", idx, list(ids))
+            write_remote_spec_candidate_ids=lambda idx, ids, probs: trace.append(
+                ("candidates", idx, list(ids), probs)
             ),
             mark_remote_cache_ready=lambda slot: trace.append(("ready", slot)),
             attn_backend=SimpleNamespace(
@@ -656,11 +656,11 @@ def test_unprofiled_forward_never_reads_profile_metadata(monkeypatch, missing_st
 def test_remote_prefill_landing_writes_both_on_the_device():
     trace: list = []
     _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
-        (7, [11, 12]), 7
+        (7, [11, 12], b"q"), 7
     )
     # The candidates precede the readiness arm: hydration reads the row the
     # candidates were just written into.
-    assert trace == [("candidates", 7, [11, 12]), ("ready", 7)]
+    assert trace == [("candidates", 7, [11, 12], b"q"), ("ready", 7)]
 
 
 def test_a_landing_without_device_work_touches_nothing():
@@ -676,9 +676,9 @@ def test_an_aborted_request_lands_its_candidates_without_arming():
     # moved: the candidates still land, the slot is not armed.
     trace: list = []
     _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
-        (7, [11, 12]), None
+        (7, [11, 12], None), None
     )
-    assert trace == [("candidates", 7, [11, 12])]
+    assert trace == [("candidates", 7, [11, 12], None)]
 
 
 # ----------------------------------------------------------------------
@@ -2045,6 +2045,8 @@ class _SleepExecutor:
         self.token_to_kv_pool = _SleepPool(trace)
         self.model_runner = None
         self.draft_model_runner = None
+        self.attn_backend = None
+        self.draft_attn_backend = None
 
     def complete_pending_drafting(self) -> None:
         # No drafter.
@@ -2152,6 +2154,63 @@ def test_replica_kv_resume_completes_clear_before_registration_and_reply():
         "peer.register",
         "device.synchronize",
     ]
+
+
+@pytest.mark.parametrize("draft", ["none", "distinct", "shared"])
+def test_every_release_drops_attention_forward_caches(draft):
+    """Both a KV release and a weights-only release drop the caches of past
+    forwards' ordinary allocations, before the weights pause, on the target's
+    attention backend and on a distinct draft backend (MTP or a block
+    drafter). A draft sharing the target's backend is released once."""
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+
+    def backend(name):
+        return SimpleNamespace(
+            prepare_kv_release=lambda: trace.append(f"{name}.prepare_kv_release"),
+            release_forward_caches=lambda: trace.append(
+                f"{name}.release_forward_caches"
+            ),
+        )
+
+    executor.attn_backend = backend("attn")
+    released = ["attn"]
+    if draft == "distinct":
+        executor.draft_attn_backend = backend("draft")
+        released.append("draft")
+    elif draft == "shared":
+        executor.draft_attn_backend = executor.attn_backend
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    adapter = SimpleNamespace(pause=lambda tag: trace.append(tag))
+    handle.release_weights(adapter)
+    for name in released:
+        assert trace.count(f"{name}.release_forward_caches") == 1
+        assert trace.index(f"{name}.release_forward_caches") < trace.index("weights")
+    trace.clear()
+    handle.prepare_kv_release()
+    for name in released:
+        assert trace.count(f"{name}.prepare_kv_release") == 1
+        assert trace.count(f"{name}.release_forward_caches") == 1
+
+
+def test_release_forward_caches_empties_resolved_write_slots():
+    """release_forward_caches leaves no resolved KVP write slots on the
+    backend's share. The memory-saver test in the sparse MQA PR checks the
+    ordinary allocator itself."""
+    from tokenspeed.runtime.layers.attention.backends.base import (
+        AttentionBackend,
+        SparseTopKShare,
+    )
+
+    backend = object.__new__(AttentionBackend)
+    backend._sparse_topk = SparseTopKShare()
+    slots = torch.arange(8)
+    backend._sparse_topk.write_slots.append(
+        (slots, 0, None, False, (slots, torch.ones(8, dtype=torch.bool)))
+    )
+    backend.release_forward_caches()
+    assert backend._sparse_topk.write_slots == []
 
 
 def test_host_sleep_follows_weights_and_failed_registration_blocks_wake():
@@ -2678,6 +2737,47 @@ def test_registered_communication_owner_graph_lifetime(monkeypatch, strict_sync_
     ] * 2 + ["dispose", "close"]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_prefill_recapture_keeps_layerwise_progress(monkeypatch):
+    from tokenspeed.runtime.execution import device as device_module
+    from tokenspeed.runtime.pd.utils import StepCounter
+
+    counter = StepCounter("cuda", torch.cuda.current_device())
+    executor = _SleepExecutor([])
+    executor.attn_backend = SimpleNamespace(step_counter=counter)
+    executor.model_runner = SimpleNamespace(model=object(), dp_linear_max_tokens=None)
+    executor.release_graphs = lambda: None
+    executor.forget_served_inputs = lambda: None
+
+    def capture_graphs(**kwargs):
+        # Emulate an eager attention break during graph reconstruction.
+        executor.attn_backend.step_counter.record_cache()
+
+    executor.capture_graphs = capture_graphs
+    handle = DeviceHandle(
+        executor,
+        kv_transfer=SimpleNamespace(mode="prefill"),
+        fence_l2_transfers_before_forward=False,
+    )
+    monkeypatch.setattr(device_module, "suspend_nccl_communicators", lambda: None)
+    monkeypatch.setattr(device_module, "resume_nccl_communicators", lambda: None)
+    monkeypatch.setattr(torch.random, "fork_rng", lambda **kw: nullcontext())
+    owner = SimpleNamespace(release=lambda: None, restore=lambda: None)
+    register_comm_lifecycle_owner(owner)
+    try:
+        for expected in (1, 2):
+            counter.record_cache()
+            torch.cuda.synchronize()
+            handle.suspend_nccl()
+            handle.resume_nccl()
+            handle.finish_memory_resume()
+            torch.cuda.synchronize()
+            assert counter.h_ready_cache_step.item() == expected
+            assert counter.d_ready_cache_step.item() == expected
+    finally:
+        unregister_comm_lifecycle_owner(owner)
+
+
 def _projection_handle(trace, record):
     executor = _SleepExecutor([])
     executor.model_runner = SimpleNamespace(
@@ -2789,7 +2889,7 @@ def _asymmetric_owner_worker(rank, port):
     dist = torch.distributed
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        store=dist.TCPStore("127.0.0.1", port, is_master=False),
         rank=rank,
         world_size=2,
         timeout=timedelta(seconds=30),
@@ -2864,10 +2964,12 @@ def _asymmetric_owner_worker(rank, port):
 
 
 def test_communication_owner_asymmetric_failure():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    torch.multiprocessing.spawn(_asymmetric_owner_worker, args=(port,), nprocs=2)
+    # The store listens here, so no other process can take its port before the
+    # workers start.
+    store = torch.distributed.TCPStore(
+        "127.0.0.1", 0, is_master=True, wait_for_workers=False
+    )
+    torch.multiprocessing.spawn(_asymmetric_owner_worker, args=(store.port,), nprocs=2)
 
 
 @pytest.mark.parametrize("fail_drain", [False, True])

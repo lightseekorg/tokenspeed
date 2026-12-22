@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Tests for vLLM-style CLI configuration arguments.
 
 Verifies that vLLM-style CLI args are correctly parsed and mapped
@@ -336,6 +356,7 @@ class TestCLIConfigCompat:
             sa.resolve_basic_defaults()
             sa.resolve_parallelism()
             sa.resolve_memory_and_scheduling()
+            assert sa.gpu_memory_reserve_gib == 0.0
             _pytest_first_1 = sa.gpu_memory_utilization
             _pytest_second_2 = 0.95
             _pytest_msg_3 = tp
@@ -349,6 +370,8 @@ class TestCLIConfigCompat:
                     "16",
                     "--gpu-memory-utilization",
                     "0.8",
+                    "--gpu-memory-reserve-gib",
+                    "3.5",
                 ]
             )
         )
@@ -356,6 +379,16 @@ class TestCLIConfigCompat:
         sa.resolve_parallelism()
         sa.resolve_memory_and_scheduling()
         assert (sa.gpu_memory_utilization) == (0.8)
+        assert sa.gpu_memory_reserve_gib == 3.5
+
+    @pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+    def test_invalid_gpu_memory_reserve(self, value):
+        args = self._parse_args(
+            ["--model", "test/model", "--gpu-memory-reserve-gib", value]
+        )
+        sa = self._from_cli_args_no_init(args)
+        with pytest.raises(ValueError, match="--gpu-memory-reserve-gib"):
+            sa.resolve_memory_and_scheduling()
 
     def _resolve_capture_cap(self, extra: list[str]) -> ServerArgs:
         sa = self._from_cli_args_no_init(
@@ -624,8 +657,12 @@ class TestCLIConfigCompat:
             ([], "requires --sampling-backend greedy"),
             *[
                 (["--sampling-backend", name], "requires --sampling-backend greedy")
-                for name in ("triton", "triton_full", "flashinfer", "flashinfer_full")
+                for name in ("triton", "triton_full", "flashinfer_full")
             ],
+            (
+                ["--sampling-backend", "flashinfer"],
+                "with sampled drafts requires a DSPARK, EAGLE3 or DFLASH chain",
+            ),
             (
                 ["--sampling-backend", "greedy", "--enable-output-logprobs"],
                 "does not support --enable-output-logprobs",
@@ -976,6 +1013,7 @@ class TestCLIConfigCompat:
         for name, value in overrides.items():
             setattr(sa, name, value)
         sa.resolve_parallelism()
+        sa.resolve_kernel_backends()
         sa.resolve_speculative_decoding()
         return sa
 

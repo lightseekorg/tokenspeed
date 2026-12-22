@@ -34,7 +34,7 @@ use ts_control::batch_log::BatchLogConfig;
 use ts_control::control::ControlConfig;
 use ts_control::event_loop::{
     DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
-    Subsystems,
+    SpeculativeLanding, Subsystems,
 };
 use ts_control::ingress::{Admission, IngressLimits, LogprobServability};
 use ts_control::output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput};
@@ -77,6 +77,7 @@ fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
         nan_flags: None,
         request_ends: None,
         next_input_ids: None,
+        draft_bootstrap_rows: Default::default(),
         serving_compiles: None,
         grammar_terminated_at: None,
         input_token_logprobs: None,
@@ -290,7 +291,11 @@ impl DataPlane for InstantDevice {
         Ok(())
     }
 
-    fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
+    fn land(
+        &mut self,
+        _: Option<SpeculativeLanding>,
+        _: Option<i32>,
+    ) -> Result<(), DataPlaneError> {
         unreachable!("no PD in the benchmark")
     }
 
@@ -436,6 +441,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
     LoopConfig {
         in_flight_depth: 1,
         prefill_delay: None,
+        required_draft_width: None,
         limits: IngressLimits {
             vocab_size: 1 << 17,
             eos_token_ids: vec![2],

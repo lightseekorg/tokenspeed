@@ -158,8 +158,11 @@ Where an MI355X command sets the following settings, they mean the same:
   prefill's high-priority side kernels can wait behind the forward's GEMMs.
 - `HSA_USERPTR_FOR_PAGED_MEM=0` takes the pinned host KV cache from the amdgpu
   GTT pool instead of registering pageable memory page by page, which can take
-  longer than the distributed startup timeout. The pool is about half the
-  node's memory, so keep the sum of the GPUs' `--kvstore-size` below it.
+  longer than the distributed startup timeout. GTT pages never move, so the
+  kernel's compaction cannot suspend the GPU queues to revalidate them (see
+  [pinned-memory registration](../configuration/scheduler-memory.md#pinned-memory-registration)).
+  The pool is about half the node's memory, so keep the sum of the GPUs'
+  `--kvstore-size` below it.
 
 ## All recipes
 

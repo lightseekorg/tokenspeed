@@ -52,6 +52,6 @@ that Kimi K3.1 replays (`semianalysisai/cc-traces-weka-062126` on Hugging Face):
 - DSA cases time KV-parallel rank 0. Index-K rows and queries are random. The
   KV-parallel decode's owned top-k is a multi-rank launch from 48 rows, timed
   on eight GPUs by `topk_gather_merge_bench.py` rather than here.
-- Not covered yet: DSA prefill (index top-k and the sparse prefill core), the
+- The suite doesn't cover DSA prefill (index top-k and the sparse prefill core), the
   RMSNorm GEMV that serves the stacked `[q_b; wq_b]` projection at 8 rows, the
   MoE layer tail, and the DSpark drafter.

@@ -208,6 +208,7 @@ def _capacity_metadata(source, bucket, checkpoints):
             scan_state_checkpoints=None,
             scan_checkpoint_rows=None,
             prefill_scan_plan=None,
+            plans_on_first_read=False,
         )
     )
     result = CapacityPrefillMetadata(

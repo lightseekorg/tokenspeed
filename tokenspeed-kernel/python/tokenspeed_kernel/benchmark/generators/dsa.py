@@ -1660,19 +1660,51 @@ def _owned_candidates(
     q, q_scales, weights = _index_queries(
         requests.numel(), config=config, generator=generator
     )
-    pages = dsa_ops.plan_dsa_index_candidates(
-        q,
-        weights,
-        plane,
-        local_table,
-        requests,
-        causal_lens,
-        page_size=config.kv_page_size,
-        solution=request.solution,
-        index_k_format=config.index_k_format,
-        logits_dtype=torch.float32,
-        query_group_size=q_len_per_req,
-    )
+    # Only the operation under measurement inherits a solution pin.
+    if request.mode == "dsa_index_candidates":
+        pages = dsa_ops.plan_dsa_index_candidates(
+            q,
+            weights,
+            plane,
+            local_table,
+            requests,
+            causal_lens,
+            page_size=config.kv_page_size,
+            solution=request.solution,
+            index_k_format=config.index_k_format,
+            logits_dtype=torch.float32,
+            query_group_size=q_len_per_req,
+        )
+        candidate_args = {"pages": pages, "query_group_size": q_len_per_req}
+    else:
+        pages = dsa_ops.DSAIndexCandidatePages.for_decode(
+            local_table,
+            requests,
+            causal_lens,
+            page_size=config.kv_page_size,
+            query_group_size=q_len_per_req,
+        )
+        try:
+            plan = dsa_ops.plan_dsa_decode_index_candidates(
+                q,
+                weights,
+                plane,
+                pages,
+                page_size=config.kv_page_size,
+                topk=config.topk_tokens,
+                logits_dtype=torch.float32,
+                index_k_format=config.index_k_format,
+                solution=(
+                    request.solution
+                    if request.mode == "dsa_decode_index_candidates"
+                    else None
+                ),
+            )
+        except NoKernelFoundError as error:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.NOT_APPLICABLE, str(error)
+            ) from error
+        candidate_args = {"plan": plan}
     return {
         "q": q,
         "q_scales": q_scales,
@@ -1682,7 +1714,7 @@ def _owned_candidates(
         "local_pages": local_pages,
         "requests": requests,
         "causal_lens": causal_lens,
-        "pages": pages,
+        "candidate_args": candidate_args,
     }
 
 
@@ -1690,7 +1722,6 @@ def _score_owned_candidates(
     request: BenchmarkRequest,
     config: _IndexerConfig,
     inputs: dict[str, object],
-    q_len_per_req: int,
     scores_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
@@ -1707,11 +1738,14 @@ def _score_owned_candidates(
         softmax_scale=config.index_score_scale,
         initial_tokens=0,
         local_tokens=0,
-        solution=request.solution,
-        pages=inputs["pages"],
+        solution=(
+            request.solution
+            if request.mode in ("dsa_index_candidates", "dsa_decode_index_candidates")
+            else None
+        ),
+        **inputs["candidate_args"],
         scores_out=scores_out,
         q_scales=inputs["q_scales"],
-        query_group_size=q_len_per_req,
         index_k_format=config.index_k_format,
         logits_dtype=torch.float32,
     )
@@ -1798,7 +1832,12 @@ def prepare_dsa_decode_topk(
         platform,
         "dsa_decode_topk",
         signature,
-        {**traits, "q_len": q_len_per_req, "topk": config.topk_tokens},
+        {
+            **traits,
+            "q_len": q_len_per_req,
+            "topk": config.topk_tokens,
+            "slot_order": _SLOT_ORDER,
+        },
     )
 
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
@@ -1813,9 +1852,26 @@ def prepare_dsa_decode_topk(
     seq_lens = torch.full((batch,), sequence_length, dtype=torch.int32, device="cuda")
     # The runtime builds the per-row request lengths and their plan once per forward.
     seq_lens_2d = seq_lens.repeat_interleave(q_len_per_req).unsqueeze(1)
-    plan = dsa_ops.dsa_plan(
+    decode_config = dsa_ops.DSADecodeTopKConfig(
         page_size=config.kv_page_size,
+        index_k_format=config.index_k_format,
+        index_k_layout="packed",
+        index_heads=config.index_heads,
+        head_dim=config.index_head_dim,
+        topk=config.topk_tokens,
+        q_dtype=q.dtype,
+        weights_dtype=weights.dtype,
+        logits_dtype=torch.float32,
+        slot_order=_SLOT_ORDER,
+        batch_invariant=False,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+    )
+    plan = dsa_ops.dsa_plan(
+        config=decode_config,
         seq_lens_2d=seq_lens_2d.view(batch, q_len_per_req),
+        solution=spec.solution,
+        platform=platform,
     )
     out = torch.empty((rows, config.topk_tokens), dtype=torch.int32, device="cuda")
     lens_out = torch.empty(rows, dtype=torch.int32, device="cuda")
@@ -1826,21 +1882,13 @@ def prepare_dsa_decode_topk(
             weights,
             seq_lens,
             block_table,
-            page_size=config.kv_page_size,
-            topk=config.topk_tokens,
             softmax_scale=config.index_score_scale,
-            batch_invariant=False,
-            q_len_per_req=q_len_per_req,
             index_k_cache=plane,
             q_scales=q_scales,
             seq_lens_2d=seq_lens_2d,
             plan=plan,
             out=out,
             lens_out=lens_out,
-            slot_order=_SLOT_ORDER,
-            solution=request.solution,
-            index_k_format=config.index_k_format,
-            logits_dtype=torch.float32,
         )
 
     return PreparedBenchmark(
@@ -1956,31 +2004,35 @@ def prepare_dsa_index_candidates(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
-    """Prepare one KVP rank's scoring of its owned pages for every verify
-    row, writing its candidates' scores where the all-gather reads them."""
+    """Prepare one rank's local positions and scores for a KVP verify step.
+
+    The decode mode reuses its bound schedule across invocations. The general
+    candidate mode exercises the same API used by unplanned callers.
+    """
 
     config = _resolve_indexer_config(request)
     batch, q_len_per_req, sequence_length = _verify_shape(request, config)
     kvp_size = _kvp_size(request)
     load_builtin_kernels()
-    signature, traits = _index_scorer_selection(config)
-    spec = _select_indexer_registration(
-        request, platform, "dsa_index_candidates", signature, traits
-    )
+    if request.mode == "dsa_index_candidates":
+        signature, traits = _index_scorer_selection(config)
+        spec = _select_indexer_registration(
+            request, platform, request.mode, signature, traits
+        )
 
     generator = _generator(request.seed)
     inputs = _owned_candidates(
         request, config, batch, q_len_per_req, sequence_length, kvp_size, generator
     )
+    if request.mode == "dsa_decode_index_candidates":
+        spec = inputs["candidate_args"]["plan"].kernel_plan.spec
     rows = batch * q_len_per_req
     scores_out = torch.empty(
         (rows, config.topk_tokens), dtype=torch.float32, device="cuda"
     )
 
     def invoke() -> object:
-        return _score_owned_candidates(
-            request, config, inputs, q_len_per_req, scores_out
-        )
+        return _score_owned_candidates(request, config, inputs, scores_out)
 
     return PreparedBenchmark(
         registration=spec,
@@ -2035,9 +2087,7 @@ def prepare_dsa_select_owned_candidates(
     rank_scores = torch.empty(
         (rows, config.topk_tokens), dtype=torch.float32, device="cuda"
     )
-    positions, _ = _score_owned_candidates(
-        request, config, inputs, q_len_per_req, rank_scores
-    )
+    positions, _ = _score_owned_candidates(request, config, inputs, rank_scores)
     scores, _ = _gathered_scores_and_query(
         config, rows, kvp_size, rank_scores, generator
     )
@@ -2113,9 +2163,7 @@ def prepare_dsa_decode_dcp_records(
     rank_scores = torch.empty(
         (rows, config.topk_tokens), dtype=torch.float32, device="cuda"
     )
-    positions, _ = _score_owned_candidates(
-        request, config, inputs, q_len_per_req, rank_scores
-    )
+    positions, _ = _score_owned_candidates(request, config, inputs, rank_scores)
     scores, q = _gathered_scores_and_query(
         config, rows, kvp_size, rank_scores, generator
     )
@@ -2128,7 +2176,7 @@ def prepare_dsa_decode_dcp_records(
         rank=0,
         topk=config.topk_tokens,
         page_size=config.kv_page_size,
-        solution=request.solution,
+        solution=None,
     )
     kv_cache = _randn(
         (inputs["local_pages"] * config.kv_page_size, 1, config.qk_head_dim),

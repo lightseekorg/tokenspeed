@@ -232,6 +232,11 @@ class CachePoolBinding:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
 
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        """Route unavailable MTP history rows to the padding slot in every cache group."""
+        for backend in self.child_backends():
+            backend.mask_draft_write_locations(missing)
+
     def replay_retirement_enabled(self) -> bool:
         """Whether the host must order request-exit replay before cache reuse."""
         return any(
@@ -508,6 +513,12 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.prepare_kv_release()
 
+    def release_forward_caches(self) -> None:
+        """Drop host-side caches of ordinary device allocations built for past
+        forwards, before any memory release (weights-only included)."""
+        for child in self.child_backends():
+            child.release_forward_caches()
+
     def prefetch_sparse_kv(
         self,
         layer: PagedAttention,
@@ -590,10 +601,7 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
-    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
-    # a draft's rows independently of the batch. Left False, the flag is
-    # never read: the launch would look right while the draft's decode
-    # attention stays batch-dependent, so a drafter refuses the pairing.
+    # Bitwise DFLASH requires batch-invariant decode on every attention path.
     supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
@@ -615,6 +623,12 @@ class AttentionBackend(CachePoolBinding, ABC):
         super()._init_pool_binding()
         self._sparse_topk = SparseTopKShare()
         self._prefill_request_layout: PrefillRequestLayout | None = None
+
+    def release_forward_caches(self) -> None:
+        # KVP-local write slots resolved by past rounds (and their ownership
+        # masks) would pin an ordinary allocator segment through the sleep.
+        self._sparse_topk.clear()
+        super().release_forward_caches()
 
     def prefill_request_layout(self) -> PrefillRequestLayout | None:
         """Return this forward's extend request layout, or None outside an extend.

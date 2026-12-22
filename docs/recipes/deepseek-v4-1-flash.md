@@ -15,6 +15,9 @@ speculative decoding, and Engram table settings.
     access to `deepseek-ai/DeepSeek-V4.1-Flash`. Prefill/decode
     disaggregation also needs RDMA between the trays and Mooncake on every
     tray.
+  - MI355X: four GPUs for the
+    [agentic configuration](#serve-agentic-traffic-on-mi355x) and access to
+    `deepseek-ai/DeepSeek-V4.1-Flash`.
 
 ## Launch the server
 
@@ -87,6 +90,30 @@ table:
   InfiniBand fabric. Automatic discovery also includes Ethernet RNICs, which
   can pair RoCE and InfiniBand endpoints that can't connect.
 
+## Serve agentic traffic on MI355X
+
+The **DSpark, decode monokernel** configuration serves one TP4 engine on four
+MI355X GPUs. Its settings are tuned on the InferenceX AgentX benchmark at 64
+concurrent sessions:
+
+- Up to 64 running requests, with a decode graph for each batch size from 1 to
+  32 and for 48 and 64.
+- `--decode-monokernel` runs each decoder layer as persistent kernels on
+  gfx950 in decode steps of up to 12 token rows (2 requests of 6 DSpark verify
+  rows). Larger steps take the regular path, which is faster from 3 requests
+  on at TP4.
+- `--deepseek-v41-indexer-query-parallel-size 4` splits the long-prefill
+  indexer's query projections and scoring over the four attention ranks. The
+  KV cache stays replicated.
+- 16,384-token prefill chunks. `--chunk-prefill-kv-size 1310720` caps the KV,
+  cached prefixes included, that one prefill batch reads.
+- With `--prefill-decode-interval 48`, up to 48 decode rounds run after each
+  prefill chunk. A longer interval raises the running requests' tokens per
+  second at the cost of a later first token for new requests.
+
+The command samples greedily, the AMD default, so requests' `temperature`,
+`top_p`, and `top_k` are ignored.
+
 ## Prefix replay and prefill graphs
 
 DeepSeek-V4.1 runs on its own FlatKV attention backend with a four-group KV
@@ -144,11 +171,18 @@ EP8 rank of an H20 with CUDA graph replay:
 
 ## Enable DSpark speculative decoding
 
-To use same-checkpoint DSpark decoding, turn on **DSpark speculative
-decoding**, which adds `--speculative-algorithm DSPARK`. No draft checkpoint
-is needed. The draft seeds its context windows from the decoder's kept rows.
-For adaptive verification, see
-[Adaptive DSpark verification](#adaptive-dspark-verification).
+Turn on **DSpark speculative decoding** (`--speculative-algorithm DSPARK`)
+to use the draft weights in the target checkpoint. The draft seeds its
+context windows from the decoder's kept rows and uses the first sampled
+token to propose a block when the prompt completes. For PD, run matching
+versions and block widths on both roles. The first block travels with its
+[proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
+so Decode can verify it on its first step.
+
+Fixed-width sampling supports attention TP greater than one with
+`--sampling-backend` set to `flashinfer`, `flashinfer_full`, or `sonic`.
+[Block verification](../configuration/speculative-decoding.md#block-verification-experimental)
+requires `flashinfer`.
 
 ## Adaptive DSpark verification
 
@@ -206,14 +240,13 @@ Before enabling adaptive verification, configure the deployment as follows:
    --dsv41-dspark-min-batch-size 4
    ```
 
-   Greedy sampling uses the target argmax verifier. Don't combine this
-   configuration with `--enable-speculative-sampling`.
+   Greedy sampling uses one-hot proposals and the target argmax.
 
    For sampled verification, add:
 
    ```bash
    --speculative-algorithm DSPARK --sampling-backend flashinfer \
-   --enable-speculative-sampling --enable-dsv41-adaptive-dspark \
+   --enable-dsv41-adaptive-dspark \
    --sampling-stream per-request --disable-prefill-graph \
    --dsv41-dspark-min-batch-size 4
    ```
@@ -249,21 +282,14 @@ verification. There is no online exploration or per-step timing calibration.
 Confidence feedback is updated asynchronously, and weight reload invalidates
 the costs.
 
-Greedy sampling uses the target argmax verifier. Sonic chain verification
-(`--sampling-backend sonic`, without `--enable-speculative-sampling`) uses
-Sonic's packed CSR (`query_start_loc`) kernels for target-distribution
-verification. Sampled speculative verification uses the FlashInfer / CuTe DSL
-probability sampler and DeepInfer-style chain rejection. For proposal
-distribution, acceptance, rejection, and random-number details, see
-[Sampled verification behavior](#sampled-verification-behavior).
-
 #### Sampled verification behavior
 
-The draft applies the request's temperature, top-k, and top-p filters and
-records its proposal distribution in `RuntimeStates`. The first
-decode after a PD landing has no local proposal distribution, so it draws from
-the full target distribution before generating local proposals. Retraction
-carries the recorded distributions with the existing slot state.
+With adaptive FlashInfer, the draft applies the request's temperature, top-k,
+and top-p filters and records its proposal distributions in `RuntimeStates`.
+After a PD handoff, Decode uses these distributions to verify the transferred
+block on its first step. If the request needs more tokens and the distributions
+are missing, Decode aborts the request. Retraction carries the recorded
+distributions with the existing slot state.
 
 Both full-width and packed execution use the same verifier. It accepts a
 proposal with probability `min(1, p(token)/q(token))`, samples a rejection from
@@ -318,15 +344,12 @@ MegaMoE retains expert communication across ranks, including ranks with no
 local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
-Fixed-width greedy verification, fixed-width Sonic verification, fixed-width
-Sonic sampled verification (`--sampling-backend sonic
---enable-speculative-sampling`), and fixed-width FlashInfer block or synthetic
-verification (`--sampling-backend flashinfer --enable-speculative-sampling`
-with `--speculative-rejection-sample-method block` or
-`--synthetic-acceptance-length`) can use the flag without adaptive
-verification. For the block verification rule and its costs, see
-[Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
-Sampled adaptive verification uses the existing requirements above, including
+Fixed-width greedy and Sonic verification can use this flag independently.
+Fixed-width FlashInfer supports DP-local graphs with
+`--speculative-rejection-sample-method block` or benchmark-only
+`--synthetic-acceptance-length`. For the block verification rule and its
+costs, see [Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
+Adaptive FlashInfer uses the existing requirements above, including
 recorded proposals and the per-request sampling stream. With adaptive DSpark
 enabled at attention TP1, DP-local graphs evaluate the budget policy directly
 on GPU in `finish_round` (`dsv41.select_verify_budget`) using a 3-`int32`

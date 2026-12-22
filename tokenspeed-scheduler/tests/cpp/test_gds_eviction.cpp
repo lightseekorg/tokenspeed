@@ -284,6 +284,21 @@ TEST_F(GdsEviction, AdmissionCommitsGdsMetadataWithoutPhysicalVictims) {
     cache.Free(tables);
 }
 
+TEST_F(GdsEviction, EvictionWatermarkUsesCheckpointPolicyWithoutARequest) {
+    Point r4{16}, r8{32};
+    Publish(r4);
+    Publish(r8);
+    Use(r4);
+    Use(r8);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{1, 1}, 0.98, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 1u);
+    EXPECT_GE(device.NumEmptyLcmBlocks(), 2);
+    EXPECT_GT(cache.DeviceEvictions().watermark.blocks, 0u);
+    EXPECT_EQ(cache.DeviceEvictions().admission.blocks, 0u);
+}
+
 TEST_F(GdsEviction, SharedPrefixChangesTheSizeWithoutRefreshingTheStamp) {
     Point r4{16}, r8{32};
     Publish(r4);
@@ -794,6 +809,16 @@ protected:
     }
 };
 
+TEST_F(GdsWriteBack, ZeroWatermarkDemandDoesNotCommitAnEmptyPlan) {
+    const Point point{16};
+    Publish(point);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{0, 0}, 0.95, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 0u);
+    EXPECT_TRUE(Holds(point));
+}
+
 TEST_F(GdsWriteBack, FreshLossChargesPublishedProductionOnlyAtCommit) {
     CompareHostLoss(16, 32, true, true);
 }
@@ -922,6 +947,26 @@ TEST_F(GdsEviction, CancelledImportDropsItsMetadataWithoutChangingResidency) {
     }
     EXPECT_EQ(tree.Size(), 0u);
     EXPECT_EQ(tree.PrefixSegments(), 0u);
+}
+
+TEST_F(GdsWriteBack, EvictionCountsOnlyCopiesStillOnTheOtherTier) {
+    const Point point{8};
+    Publish(point);
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+    const CacheKey last{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    for (const auto& key : {first, last}) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, first));
+    const auto location = CacheCoordinatorTestAccess::DeviceLocationOf(cache, 0, last);
+    ASSERT_TRUE(location);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *location));
+    EXPECT_EQ(cache.DeviceEvictions().admission.host_resident, 1u);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, last));
+    EXPECT_EQ(cache.Evictor().HostEvictions().lru.blocks, 2u);
+    EXPECT_EQ(cache.Evictor().HostEvictions().lru.device_resident, 1u);
 }
 
 TEST_F(GdsWriteBack, HostSuffixChangesInvalidateAndRepairIndexedRoutes) {

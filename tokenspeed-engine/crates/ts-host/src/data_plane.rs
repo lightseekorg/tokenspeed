@@ -46,7 +46,7 @@
 //! are the loader's finished loads, read without the GIL (`shared_l2.rs`).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{mpsc, Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
@@ -59,7 +59,7 @@ use pyo3::{
 };
 use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
-    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound},
+    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound, SpeculativeLanding},
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
@@ -115,7 +115,7 @@ enum Op {
     },
     Release(Vec<String>, Option<u64>),
     Land {
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     },
     IdleForward {
@@ -416,9 +416,15 @@ impl PythonDataPlane {
         shared_l2_handle: Py<shared_l2::Handle>,
         forward_lane: bool,
     ) -> Result<Self, String> {
-        // With cache event logging the cache ACKs keep the Python completion
-        // queues, whose polls also collect the copies' observations.
-        let signal_poller = Arc::new(SignalPoller::new(cache_events.is_none(), forward_lane));
+        // Python polls publish copy observations and Host overflow reports before ACKs.
+        let cache_lanes = cache_events.is_none()
+            && Python::attach(|py| {
+                plane
+                    .call_method0(py, "supports_cache_signals")
+                    .and_then(|value| value.extract::<bool>(py))
+                    .map_err(|error| describe(py, &error))
+            })?;
+        let signal_poller = Arc::new(SignalPoller::new(cache_lanes, forward_lane));
         let (guard, plane_control, plane_complete) = Python::attach(|py| {
             let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
                 .map_err(|error| describe(py, &error))?;
@@ -758,7 +764,7 @@ impl DataPlane for PythonDataPlane {
 
     fn land(
         &mut self,
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     ) -> Result<(), DataPlaneError> {
         self.queue(Op::Land {
@@ -1248,6 +1254,8 @@ fn run(
             spec_candidates,
             cache_slot,
         } => {
+            let spec_candidates = spec_candidates
+                .map(|(slot, ids, probs)| (slot, ids, probs.map(|p| PyBytes::new(plane.py(), &p))));
             plane
                 .call_method1("land", (spec_candidates, cache_slot))
                 .map_err(python)?;
@@ -1461,6 +1469,7 @@ type Completed = (
     )>,
     Option<Py<PyAny>>,
     Option<Vec<i32>>,
+    Option<BTreeMap<usize, Py<PyBytes>>>,
 );
 
 /// A launched forward's results, once they landed.
@@ -1476,6 +1485,7 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         logprobs,
         output_token_cumulative_probs,
         request_ends,
+        draft_bootstrap_rows,
     ): Completed = plane.call_method1("complete", (launched,))?.extract()?;
     let (input_token_logprobs, input_top_logprobs, output_top_logprobs, full_vocab_topk) =
         logprobs.unwrap_or_default();
@@ -1492,6 +1502,11 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         nan_flags,
         request_ends,
         next_input_ids,
+        draft_bootstrap_rows: draft_bootstrap_rows
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(row, probs)| (row, Bytes::copy_from_slice(probs.bind(py).as_bytes())))
+            .collect(),
         serving_compiles,
         grammar_terminated_at,
         input_token_logprobs: input_token_logprobs.map(floats).transpose()?,
