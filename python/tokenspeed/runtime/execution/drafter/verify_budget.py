@@ -26,7 +26,9 @@ or distributed operations belong in this policy.
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,7 @@ class VerifyBudgetPolicy:
     min_batch_size: int
     verify_width: int
     min_gain: float
+    reserve_padding_anchors: bool = field(kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -45,6 +48,8 @@ class VerifyBudgetPolicy:
             raise ValueError("verify_width must include an anchor and a draft token")
         if not math.isfinite(self.min_gain) or not 0 <= self.min_gain < 1:
             raise ValueError("min_gain must be finite and in [0, 1)")
+        if type(self.reserve_padding_anchors) is not bool:
+            raise ValueError("reserve_padding_anchors must be a boolean")
 
     def admits(self, *, batch_size: int, graph_batch_size: int | None) -> bool:
         """Check admission before reading scores or agreeing across TP ranks.
@@ -137,30 +142,42 @@ class VerifyBudgetPolicy:
                 raise ValueError("adaptive step costs must be finite and positive")
 
         # Costs describe the shared physical graph; rewards count only live
-        # requests. Padding retains a physical anchor, but earns no reward.
-        # An idle rank contributes neither anchors nor draft gains.
-        rewards = [float(sum(sizes))] * (full + 1)
-        for scores in rank_scores:
-            gains = []
-            for row in scores:
-                survival = 1.0
-                for score in row:
-                    exp = math.exp(-abs(score))
-                    survival *= 1 / (1 + exp) if score >= 0 else exp / (1 + exp)
-                    gains.append(survival)
-            gains.sort(reverse=True)
-            prefix = [0.0]
-            for gain in gains:
-                prefix.append(prefix[-1] + gain)
-            for q in range(padded, full + 1):
-                rewards[q] += prefix[min(q - padded, len(gains))]
+        # requests. DSpark reserves an anchor for every padded graph row, while
+        # DFlash reserves anchors only for active requests (matching
+        # verify_online.prefix_lengths). Idle ranks earn no reward.
+        capacities = sorted((q for q in adaptive_step_ms if q != full), reverse=True)
+        if not capacities:
+            return full
+        # Build all rank-local marginal prefix rewards in array operations.
+        queries = np.asarray([*capacities, full])
+        anchors = (
+            np.full(len(sizes), padded)
+            if self.reserve_padding_anchors
+            else np.asarray(sizes)
+        )
+        budgets = queries[None, :] - anchors[:, None]
+        rewards = np.full(len(queries), sum(sizes), dtype=np.float64)
+        values = np.full((len(rank_scores), bs, self.verify_width - 1), -np.inf)
+        for i, scores in enumerate(rank_scores):
+            if len(scores):
+                values[i, : len(scores)] = scores
+        exp = np.exp(-np.abs(values))
+        probabilities = np.where(values >= 0, 1 / (1 + exp), exp / (1 + exp))
+        gains = np.sort(
+            np.cumprod(probabilities, axis=2).reshape(len(rank_scores), -1), axis=1
+        )[:, ::-1]
+        prefix = np.concatenate(
+            (np.zeros((len(rank_scores), 1)), np.cumsum(gains, axis=1)), axis=1
+        )
+        # Sum in rank order, preserving the scalar policy's association.
+        indices = np.minimum(budgets, gains.shape[1])
+        for row, rank_indices in zip(prefix, indices, strict=True):
+            rewards += row[rank_indices]
         native_rate = rewards[-1] / native_step_ms
         best_q = full
         best_rate = native_rate * (1 + self.min_gain)
-        for q, step_ms in sorted(adaptive_step_ms.items(), reverse=True):
-            if q == full:
-                continue
-            rate = rewards[q] / (step_ms + policy_ms)
+        for q, reward in zip(capacities, rewards[:-1], strict=True):
+            rate = reward / (adaptive_step_ms[q] + policy_ms)
             if rate > best_rate:
                 best_q, best_rate = q, rate
         return best_q
