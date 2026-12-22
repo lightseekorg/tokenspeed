@@ -42,19 +42,28 @@ _QUERY_GROUP = 8
 _HEADS = 4
 _HEAD_DIM = 128
 _TOPK = 512
+_PAGE_SIZE = 64
+_MAX_CAPACITY = 2048 * _PAGE_SIZE
 _COMPILED = {}
 _WARMED = set()
 
 
+_Algorithm = Literal["small", "split", "prefill", "dense", "overlap"]
+_GroupLayout = Literal["aligned", "uniform", "ragged"]
+
+
 @dataclass(frozen=True)
 class StreamConfig:
-    algorithm: str
+    """Static kernel choices, including the logical dtype before DLPack conversion."""
+
+    key_dtype: torch.dtype
+    algorithm: _Algorithm
     splits: int
     keep: int
     compact_ids: bool
     linear_bins: bool
     partition_width: int
-    group_layout: Literal["aligned", "uniform", "ragged"]
+    group_layout: _GroupLayout
     query_group: int
     overlap_pipeline: tuple[int, int] | None
 
@@ -78,123 +87,117 @@ def _overlap_pipeline(query_group: int, capacity: int) -> tuple[int, int]:
     return (3, 784) if capacity >= 32768 else (2, 1120)
 
 
-def _configuration(
+def _small_grid_config(
+    rows: int,
+    capacity: int,
+    queries_per_request: int | None,
+    group_layout: _GroupLayout,
+) -> StreamConfig:
+    """Choose a BF16 split or independent-row kernel before checking scratch."""
+    if queries_per_request is not None and queries_per_request >= 8 and capacity > 8192:
+        splits = 1 << (((capacity + 4095) // 4096) - 1).bit_length()
+        return StreamConfig(
+            key_dtype=torch.bfloat16,
+            algorithm="split",
+            splits=splits,
+            keep=0,
+            compact_ids=False,
+            linear_bins=False,
+            partition_width=64,
+            group_layout=group_layout,
+            query_group=_QUERY_GROUP,
+            overlap_pipeline=None,
+        )
+
+    splits = 1 << (((capacity + 63) // 64) - 1).bit_length()
+    keep = 0
+    compact_ids = False
+    linear_bins = False
+    partition_width = 64
+    if capacity == 4096 and 2 <= rows <= 8:
+        linear_bins = True
+    elif capacity == 8192:
+        keep = 16
+        if rows == 1:
+            linear_bins = True
+            partition_width = 32
+    elif capacity > 8192:
+        keep = 8
+        compact_ids = rows <= 8
+    return StreamConfig(
+        key_dtype=torch.bfloat16,
+        algorithm="small",
+        splits=splits,
+        keep=keep,
+        compact_ids=compact_ids,
+        linear_bins=linear_bins,
+        partition_width=partition_width,
+        group_layout="aligned",  # Independent rows need only one specialization.
+        query_group=_QUERY_GROUP,
+        overlap_pipeline=None,
+    )
+
+
+def _overlap_query_group(
+    rows: int, queries_per_request: int | None, sm_count: int
+) -> int:
+    if queries_per_request is None:
+        return _QUERY_GROUP
+    # Four-query tiles double K lookahead. Use them when the extra CTAs fit
+    # in the same SM waves as eight-query tiles (one CTA per SM either way).
+    requests = rows // queries_per_request
+    groups_of_eight = requests * ((queries_per_request + 7) // 8)
+    waves_of_eight = (groups_of_eight + sm_count - 1) // sm_count
+    groups_of_four = requests * ((queries_per_request + 3) // 4)
+    return 4 if groups_of_four <= waves_of_eight * sm_count else 8
+
+
+def _stream_config(
     rows: int,
     capacity: int,
     queries_per_request: int | None,
     max_partial_bytes: int,
     sm_count: int,
+    key_dtype: torch.dtype,
 ) -> StreamConfig | None:
-    # Ownership and row counts choose among fixed tile geometries. Only that
-    # geometry and power-of-two capacity buckets specialize the JIT.
-    if rows < 1 or not 0 < capacity <= 131072:
+    """Select the same static geometry for warmup and live requests."""
+    if rows < 1 or not 0 < capacity <= _MAX_CAPACITY:
         return None
-    grouped = (
-        queries_per_request is not None
-        and queries_per_request >= 8
-        and rows % queries_per_request == 0
-    )
-    group_layout = (
-        "aligned"
-        if grouped and queries_per_request % _QUERY_GROUP == 0
-        else "uniform" if queries_per_request else "ragged"
-    )
-    if rows <= 128:
-        if grouped and capacity > 8192:
-            splits = 1 << (((capacity + 4095) // 4096) - 1).bit_length()
-            config = StreamConfig(
-                "split",
-                splits,
-                0,
-                False,
-                False,
-                64,
-                group_layout,
-                _QUERY_GROUP,
-                None,
-            )
-        else:
-            splits = 1 << (((capacity + 63) // 64) - 1).bit_length()
-            keep = 0
-            compact_ids = False
-            linear_bins = False
-            partition_width = 64
-            if capacity == 4096 and 2 <= rows <= 8:
-                linear_bins = True
-            elif capacity == 8192:
-                keep = 16
-                if rows == 1:
-                    linear_bins = True
-                    partition_width = 32
-            elif capacity > 8192:
-                keep = 8
-                compact_ids = rows <= 8
-            config = StreamConfig(
-                "small",
-                splits,
-                keep,
-                compact_ids,
-                linear_bins,
-                partition_width,
-                "aligned",  # Unused by the independent-row small-grid kernels.
-                _QUERY_GROUP,
-                None,
-            )
+    group_layout: _GroupLayout
+    if queries_per_request is None:
+        group_layout = "ragged"
+    elif queries_per_request % _QUERY_GROUP == 0:
+        group_layout = "aligned"
+    else:
+        group_layout = "uniform"
+
+    # Only overlap supports E4M3. BF16 can also use scratch-backed kernels
+    # on small grids or shorter pipelines on short page tables.
+    if key_dtype is torch.bfloat16 and rows <= 128:
+        config = _small_grid_config(rows, capacity, queries_per_request, group_layout)
         if _workspace_bytes(rows, config) <= max_partial_bytes:
             return config
-    if capacity <= 2048:
-        algorithm = "prefill"
-    elif capacity <= 4096:
-        algorithm = "dense"
-    else:
-        algorithm = "overlap"
-    return _grouped_config(
-        rows, capacity, queries_per_request, sm_count, group_layout, algorithm
-    )
 
-
-def _stream_config(rows, capacity, width, budget, sm_count, key_dtype):
-    if key_dtype is torch.bfloat16:
-        return _configuration(rows, capacity, width, budget, sm_count)
-    # Only the overlap kernel implements E4M3. Small inputs usually use
-    # materialized scores, but explicit stream or a zero budget must work.
-    if rows < 1 or not 0 < capacity <= 131072:
-        return None
-    layout = (
-        "ragged"
-        if width is None
-        else "aligned" if width % _QUERY_GROUP == 0 else "uniform"
-    )
-    return _grouped_config(rows, capacity, width, sm_count, layout, "overlap")
-
-
-def _grouped_config(
-    rows, capacity, queries_per_request, sm_count, group_layout, algorithm
-):
+    algorithm: _Algorithm
     query_group = _QUERY_GROUP
-    if algorithm == "overlap" and queries_per_request is not None:
-        # A four-query tile has twice the K lookahead. Wider requests may
-        # split into more CTAs when they still fit in the eight-query grid's
-        # SM waves. Shared memory limits either tile to one CTA per SM.
-        requests = rows // queries_per_request
-        groups_of_eight = requests * ((queries_per_request + 7) // 8)
-        waves_of_eight = (groups_of_eight + sm_count - 1) // sm_count
-        groups_of_four = requests * ((queries_per_request + 3) // 4)
-        if groups_of_four <= waves_of_eight * sm_count:
-            query_group = 4
-    overlap_pipeline = (
-        _overlap_pipeline(query_group, capacity) if algorithm == "overlap" else None
-    )
+    overlap_pipeline = None
+    if key_dtype is torch.float8_e4m3fn or capacity > 4096:
+        algorithm = "overlap"
+        query_group = _overlap_query_group(rows, queries_per_request, sm_count)
+        overlap_pipeline = _overlap_pipeline(query_group, capacity)
+    else:
+        algorithm = "prefill" if capacity <= 2048 else "dense"
     return StreamConfig(
-        algorithm,
-        1,
-        0,
-        False,
-        False,
-        64,
-        group_layout,
-        query_group,
-        overlap_pipeline,
+        key_dtype=key_dtype,
+        algorithm=algorithm,
+        splits=1,
+        keep=0,
+        compact_ids=False,
+        linear_bins=False,
+        partition_width=64,
+        group_layout=group_layout,
+        query_group=query_group,
+        overlap_pipeline=overlap_pipeline,
     )
 
 
@@ -263,7 +266,7 @@ def _compile(
             *(_meta(t, 1) for t in scratch),
             _meta(complete_blocks, 0),
             _meta(selected, 1),
-            int(page_table.shape[1] * 64),
+            int(page_table.shape[1] * _PAGE_SIZE),
             stream,
             options=options,
         )
@@ -291,7 +294,7 @@ def _compile(
                 config.query_group,
                 k_stages,
                 stream_tile,
-                fp8=keys.dtype is torch.uint8,
+                fp8=config.key_dtype is torch.float8_e4m3fn,
             )
         target = selected
     score = cute.compile(
@@ -305,7 +308,7 @@ def _compile(
         int(query.stride(0)),
         int(query.stride(1)),
         int(queries_per_request or 0),
-        64,
+        _PAGE_SIZE,
         stream,
         options=options,
     )
@@ -315,7 +318,7 @@ def _compile(
             _meta(target, 1),
             _meta(complete_blocks, 0),
             _meta(selected, 1),
-            int(page_table.shape[1] * 64),
+            int(page_table.shape[1] * _PAGE_SIZE),
             stream,
             options=options,
         )
@@ -336,7 +339,7 @@ def _get_compiled(
     enable_pdl,
 ):
     """Cache one static geometry for both startup and serving calls."""
-    key = (query.device.index, request_indices.dtype, keys.dtype, enable_pdl, config)
+    key = (query.device.index, request_indices.dtype, enable_pdl, config)
     compiled = _COMPILED.get(key)
     if compiled is None:
         compiled = _compile(
@@ -355,6 +358,53 @@ def _get_compiled(
     return compiled
 
 
+def _warmup_configs(
+    max_capacity: int, max_partial_bytes: int, sm_count: int, key_dtype: torch.dtype
+) -> dict[StreamConfig, tuple[int, int, int | None]]:
+    """Map each reachable specialization to one bounded sample shape."""
+    capacities = {max_capacity}
+    capacity = _PAGE_SIZE
+    while capacity <= max_capacity:
+        capacities.add(capacity)
+        if capacity > _PAGE_SIZE:
+            # Exact-capacity tactics can differ from the bucket interior.
+            capacities.add(capacity - _PAGE_SIZE)
+        capacity *= 2
+    configurations = {}
+    # Cover the BF16 row policies: singleton, both ends of 2..8,
+    # the first row above 8, and the small-grid limit 128. Above that limit,
+    # cover both aligned and partial query groups. Try ragged and
+    # whole-request ownership for each row count. Width eight also covers
+    # aligned four-query tiles when both halves fit in one SM wave.
+    for capacity in sorted(capacities):
+        for rows in (1, 2, 8, 9, 128, 135, 136):
+            for width in (None, 1, 8, rows):
+                if width is not None and rows % width:
+                    continue
+                config = _stream_config(
+                    rows,
+                    capacity,
+                    width,
+                    max_partial_bytes,
+                    sm_count,
+                    key_dtype,
+                )
+                if config is None:
+                    continue
+                shape = (rows, capacity, width)
+                configurations.setdefault(config, shape)
+                if config.query_group == 4 and width is not None and width > 4:
+                    # Larger grids can require eight-query tiles. Warm them
+                    # with the same bounded inputs, forcing only the tile size.
+                    wide = replace(
+                        config,
+                        query_group=8,
+                        overlap_pipeline=_overlap_pipeline(8, capacity),
+                    )
+                    configurations.setdefault(wide, shape)
+    return configurations
+
+
 def warmup(
     query, keys, request_indices, *, max_capacity, max_partial_bytes, enable_pdl
 ):
@@ -371,7 +421,7 @@ def warmup(
     Returns:
         None. Compiled configurations remain cached for subsequent calls.
     """
-    max_capacity = min(max_capacity, 131072)
+    max_capacity = min(max_capacity, _MAX_CAPACITY)
     key = (
         query.device.index,
         request_indices.dtype,
@@ -382,154 +432,42 @@ def warmup(
     )
     if key in _WARMED:
         return
-    capacities = {max_capacity}
-    capacity = 64
-    while capacity <= max_capacity:
-        capacities.add(capacity)
-        if capacity > 64:
-            # Exact-capacity tactics can differ from the bucket interior.
-            capacities.add(capacity - 64)
-        capacity *= 2
-    configurations = {}
-    # Cover _configuration's row policies: singleton, both ends of 2..8,
-    # the first row above 8, and the small-grid limit 128. Above that limit,
-    # cover both aligned and partial query groups. Try ragged and
-    # whole-request ownership for each row count. Width eight also covers
-    # aligned four-query tiles when both halves fit in one SM wave.
-    for capacity in sorted(capacities):
-        for rows in (1, 2, 8, 9, 128, 135, 136):
-            for width in (None, 1, 8, rows):
-                if width is not None and rows % width:
-                    continue
-                config = _stream_config(
-                    rows,
-                    capacity,
-                    width,
-                    max_partial_bytes,
-                    current_platform().sm_count,
-                    keys.dtype,
-                )
-                if config is not None:
-                    configurations.setdefault(config, (rows, capacity, width))
-                    if (
-                        config.algorithm == "overlap"
-                        and config.query_group == 4
-                        and width is not None
-                        and width > 4
-                    ):
-                        # Larger live grids still select eight-query tiles.
-                        # Compile them with these same bounded sample buffers.
-                        configurations.setdefault(
-                            replace(
-                                config,
-                                query_group=8,
-                                overlap_pipeline=_overlap_pipeline(8, capacity),
-                            ),
-                            (rows, capacity, width),
-                        )
     sample = query.new_zeros((136, _HEADS, _HEAD_DIM))
     table = torch.zeros(
-        (1, max_capacity // 64),
+        (1, max_capacity // _PAGE_SIZE),
         dtype=torch.int32,
         device=query.device,
     )
     requests = request_indices.new_zeros(136)
     complete = requests.new_zeros(136, dtype=torch.int32)
+    _validate_inputs(sample, keys, table, requests, complete, _PAGE_SIZE, _TOPK, None)
+    configurations = _warmup_configs(
+        max_capacity, max_partial_bytes, current_platform().sm_count, keys.dtype
+    )
     for config, (rows, capacity, width) in configurations.items():
-        selected = kernel(
+        _launch(
             sample[:rows],
             keys,
-            table[:, : capacity // 64],
+            table[:, : capacity // _PAGE_SIZE],
             requests[:rows],
             complete[:rows],
-            page_size=64,
-            block_topk=_TOPK,
             queries_per_request=width,
-            max_partial_bytes=max_partial_bytes,
+            config=config,
             enable_pdl=enable_pdl,
         )
-        if config != _stream_config(
-            rows,
-            capacity,
-            width,
-            max_partial_bytes,
-            current_platform().sm_count,
-            keys.dtype,
-        ):
-            q, k = _operands(sample[:rows], keys)
-            compiled = _get_compiled(
-                q,
-                k,
-                table[:, : capacity // 64],
-                requests[:rows],
-                complete[:rows],
-                selected,
-                [],
-                width,
-                config,
-                enable_pdl,
-            )
-            compiled[0](
-                q,
-                k,
-                table[:, : capacity // 64],
-                requests[:rows],
-                complete[:rows],
-                selected,
-                q.stride(0),
-                q.stride(1),
-                int(width or 0),
-            )
-        del selected
     _WARMED.add(key)
 
 
-def _operands(query, keys):
-    # Byte views keep DLPack independent of FP8 support. The kernel
-    # interprets the bytes as E4M3. Only Q needs conversion.
-    if keys.dtype is torch.float8_e4m3fn:
-        return query.to(keys.dtype).view(torch.uint8), keys.view(torch.uint8)
-    return query, keys
-
-
-def kernel(
+def _validate_inputs(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     page_table: torch.Tensor,
     request_indices: torch.Tensor,
     complete_blocks: torch.Tensor,
-    *,
     page_size: int,
     block_topk: int,
     queries_per_request: int | None,
-    max_partial_bytes: int,
-    enable_pdl: bool,
-) -> torch.Tensor:
-    """Select exact top-512 compressed blocks on Blackwell.
-
-    Args:
-        query: Aligned BF16 queries shaped ``[rows, 4, 128]``.
-        key_cache: Contiguous BF16 keys shaped ``[slots, 1, 128]`` with
-            complete 64-slot physical pages and fewer than ``2**31`` slots.
-        page_table: Aligned int32 physical pages shaped ``[requests, pages]``
-            with contiguous columns and a runtime row stride; at most 2048
-            pages per request, including speculative context padding.
-        request_indices: Contiguous int32 or int64 request id per query row.
-        complete_blocks: Contiguous int32 valid compressed-block count per row.
-            Counts are clamped to the page-table capacity on the device.
-        page_size: Compressed blocks per page; must be 64.
-        block_topk: Selected blocks per row; must be 512.
-        queries_per_request: Uniform consecutive query-run width, or ``None``
-            for ragged rows. Groups stop at request boundaries and mask tails.
-        max_partial_bytes: Budget for global scratch, excluding the output.
-            Grouped streaming needs none; split scoring respects this budget.
-        enable_pdl: Explicit programmatic dependent launch ordering.
-
-    Returns:
-        Int32 logical block ids shaped ``[rows, 512]``, padded with ``-1``.
-        Output order and equal-score block order are unspecified.
-    """
-
+) -> None:
     if query.ndim != 3 or key_cache.ndim != 3:
         raise ValueError(
             "CuTe QSA stream kernel expects rank-three Q/K tensors",
@@ -543,7 +481,7 @@ def kernel(
     same_device = all(tensor.device == query.device for tensor in tensors)
     if not query.is_cuda or not same_device:
         raise ValueError("CuTe QSA stream tensors must share one CUDA device")
-    if block_topk != _TOPK or page_size != 64:
+    if block_topk != _TOPK or page_size != _PAGE_SIZE:
         raise ValueError(
             "CuTe QSA stream kernel requires page_size=64 and topk=512",
         )
@@ -556,8 +494,8 @@ def kernel(
     if query.shape[1:] != (_HEADS, _HEAD_DIM):
         raise ValueError("CuTe QSA stream kernel requires H=4 and D=128")
     if (
-        key_cache.shape[0] < 64
-        or key_cache.shape[0] % 64
+        key_cache.shape[0] < _PAGE_SIZE
+        or key_cache.shape[0] % _PAGE_SIZE
         or key_cache.shape[1:] != (1, _HEAD_DIM)
     ):
         raise ValueError(
@@ -610,26 +548,26 @@ def kernel(
         raise ValueError(
             "CuTe QSA stream metadata must be contiguous and aligned",
         )
+
+
+def _launch(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    queries_per_request: int | None,
+    config: StreamConfig,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Run one selected configuration for either warmup or serving."""
+    rows = query.shape[0]
     selected = torch.empty(
         (rows, _TOPK),
         dtype=torch.int32,
         device=query.device,
     )
-    if rows == 0:
-        return selected
-    capacity = page_table.shape[1] * page_size
-    config = _stream_config(
-        rows,
-        capacity,
-        queries_per_request,
-        max_partial_bytes,
-        current_platform().sm_count,
-        key_cache.dtype,
-    )
-    if config is None:
-        raise ValueError(
-            "Unsupported CuTe QSA layout or insufficient workspace budget",
-        )
     scratch = []
     if config.algorithm == "split":
         scratch.append(
@@ -667,7 +605,12 @@ def kernel(
                 device=query.device,
             )
             scratch.extend((candidates, candidate_ids, discarded))
-    query, key_cache = _operands(query, key_cache)
+
+    # Only Q needs conversion. Byte views let DLPack transport E4M3 while
+    # the compiler and its cache retain the logical dtype in config.
+    if config.key_dtype is torch.float8_e4m3fn:
+        query = query.to(config.key_dtype).view(torch.uint8)
+        key_cache = key_cache.view(torch.uint8)
     compiled = _get_compiled(
         query,
         key_cache,
@@ -695,5 +638,83 @@ def kernel(
         *group_args,
     )
     if len(compiled) > 1:
-        compiled[1](*scratch, complete_blocks, selected, int(capacity))
+        compiled[1](
+            *scratch, complete_blocks, selected, int(page_table.shape[1] * _PAGE_SIZE)
+        )
     return selected
+
+
+def kernel(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    page_size: int,
+    block_topk: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Select exact top-512 compressed blocks on Blackwell.
+
+    Args:
+        query: Aligned BF16 queries shaped ``[rows, 4, 128]``.
+        key_cache: Contiguous BF16 or E4M3 keys shaped ``[slots, 1, 128]`` with
+            complete 64-slot physical pages and fewer than ``2**31`` slots.
+        page_table: Aligned int32 physical pages shaped ``[requests, pages]``
+            with contiguous columns and a runtime row stride; at most 2048
+            pages per request, including speculative context padding.
+        request_indices: Contiguous int32 or int64 request id per query row.
+        complete_blocks: Contiguous int32 valid compressed-block count per row.
+            Counts are clamped to the page-table capacity on the device.
+        page_size: Compressed blocks per page; must be 64.
+        block_topk: Selected blocks per row; must be 512.
+        queries_per_request: Uniform consecutive query-run width, or ``None``
+            for ragged rows. Groups stop at request boundaries and mask tails.
+        max_partial_bytes: Budget for global scratch, excluding the output.
+            Grouped streaming needs none; split scoring respects this budget.
+        enable_pdl: Explicit programmatic dependent launch ordering.
+
+    Returns:
+        Int32 logical block ids shaped ``[rows, 512]``, padded with ``-1``.
+        Output order and equal-score block order are unspecified.
+    """
+
+    _validate_inputs(
+        query,
+        key_cache,
+        page_table,
+        request_indices,
+        complete_blocks,
+        page_size,
+        block_topk,
+        queries_per_request,
+    )
+    rows = query.shape[0]
+    if rows == 0:
+        return torch.empty((0, _TOPK), dtype=torch.int32, device=query.device)
+    capacity = page_table.shape[1] * page_size
+    config = _stream_config(
+        rows,
+        capacity,
+        queries_per_request,
+        max_partial_bytes,
+        current_platform().sm_count,
+        key_cache.dtype,
+    )
+    if config is None:
+        raise ValueError(
+            "Unsupported CuTe QSA layout or insufficient workspace budget",
+        )
+    return _launch(
+        query,
+        key_cache,
+        page_table,
+        request_indices,
+        complete_blocks,
+        queries_per_request=queries_per_request,
+        config=config,
+        enable_pdl=enable_pdl,
+    )

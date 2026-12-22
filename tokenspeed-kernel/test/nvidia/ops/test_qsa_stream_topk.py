@@ -284,12 +284,13 @@ def test_stream_topk_request_tails_and_ragged_graph_replay(
         )
 
     selected = invoke()
-    config = stream_topk._configuration(
+    config = stream_topk._stream_config(
         rows,
         capacity,
         lengths[0] if uniform else None,
         0,
         sm_count=current_platform().sm_count,
+        key_dtype=keys.dtype,
     )
     assert config is not None
     assert config.algorithm == algorithm
@@ -297,7 +298,6 @@ def test_stream_topk_request_tails_and_ragged_graph_replay(
     assert (
         query.device.index,
         request_dtype,
-        keys.dtype,
         enable_pdl,
         config,
     ) in stream_topk._COMPILED
@@ -1479,12 +1479,13 @@ def test_stream_topk_startup_warms_algorithm_and_capacity_buckets(
     configurations = {}
     for pages in range(1, table_storage.shape[1] + 1):
         for rows, width in layouts:
-            config = stream_topk._configuration(
+            config = stream_topk._stream_config(
                 rows,
                 pages * 64,
                 width,
                 max_partial_bytes,
                 sm_count=current_platform().sm_count,
+                key_dtype=keys.dtype,
             )
             if config is not None:
                 configurations.setdefault(config, (rows, pages, width))
@@ -1826,8 +1827,13 @@ def test_stream_topk_respects_global_workspace_budget(
     table = torch.arange(pages, device=device, dtype=torch.int32)[None]
     requests = torch.zeros(rows, device=device, dtype=torch.int32)
     complete = torch.full((rows,), pages * 64, device=device, dtype=torch.int32)
-    config = stream_topk._configuration(
-        rows, pages * 64, width, 32 * 1024 * 1024, sm_count=current_platform().sm_count
+    config = stream_topk._stream_config(
+        rows,
+        pages * 64,
+        width,
+        32 * 1024 * 1024,
+        sm_count=current_platform().sm_count,
+        key_dtype=keys.dtype,
     )
     required = stream_topk._workspace_bytes(rows, config)
     allocations = []
@@ -1900,8 +1906,13 @@ def test_stream_topk_short_frontier_preserves_output_bounds(
     complete = complete_storage[:rows]
     output_storage = torch.empty((rows + 8, 512), device=device, dtype=torch.int32)
     selected = output_storage[:rows]
-    config = stream_topk._configuration(
-        rows, pages * 64, rows, 0, sm_count=current_platform().sm_count
+    config = stream_topk._stream_config(
+        rows,
+        pages * 64,
+        rows,
+        0,
+        sm_count=current_platform().sm_count,
+        key_dtype=keys.dtype,
     )
     compiled = stream_topk._compile(
         query, keys, table, requests, complete, selected, [], rows, config, True
@@ -2058,8 +2069,13 @@ def test_stream_topk_split_request_tails(device: str, remainder: int) -> None:
         max_partial_bytes=32 << 20,
         enable_pdl=True,
     )
-    config = stream_topk._configuration(
-        rows, capacity, width, 32 << 20, sm_count=current_platform().sm_count
+    config = stream_topk._stream_config(
+        rows,
+        capacity,
+        width,
+        32 << 20,
+        sm_count=current_platform().sm_count,
+        key_dtype=keys.dtype,
     )
     assert config is not None
     assert config.algorithm == "split"
@@ -2067,7 +2083,6 @@ def test_stream_topk_split_request_tails(device: str, remainder: int) -> None:
     assert (
         query.device.index,
         requests.dtype,
-        keys.dtype,
         True,
         config,
     ) in stream_topk._COMPILED
@@ -2523,8 +2538,13 @@ def test_stream_topk_key_offsets_exceed_int32(
     from utils import move_pages_past_int32
 
     torch.manual_seed(337)
-    config = stream_topk._configuration(
-        rows, pages * 64, width, 32 << 20, sm_count=current_platform().sm_count
+    config = stream_topk._stream_config(
+        rows,
+        pages * 64,
+        width,
+        32 << 20,
+        sm_count=current_platform().sm_count,
+        key_dtype=torch.bfloat16,
     )
     assert (config.algorithm, config.keep) == (algorithm, keep)
     query = torch.randn(rows, 4, 128, device=device, dtype=torch.bfloat16)
@@ -2551,8 +2571,13 @@ def test_stream_topk_query_offsets_exceed_int32(
 ) -> None:
     """Query vectors past 2**31 elements are read from the far storage end."""
     torch.manual_seed(347)
-    config = stream_topk._configuration(
-        rows, pages * 64, width, 32 << 20, sm_count=current_platform().sm_count
+    config = stream_topk._stream_config(
+        rows,
+        pages * 64,
+        width,
+        32 << 20,
+        sm_count=current_platform().sm_count,
+        key_dtype=torch.bfloat16,
     )
     assert (config.algorithm, config.keep) == (algorithm, keep)
     # Each stride fits its int32 argument; only the last row (or the last
@@ -2746,6 +2771,56 @@ def test_stream_topk_wide_requests_at_sm_wave_boundary(
             512,
         )
         counts = capacity - counts
+
+
+def test_stream_topk_warmup_keeps_both_key_dtypes(device, monkeypatch):
+    """Reuse the warmed overlap tiles for both key formats without another trace."""
+    from utils import assert_no_cute_compile
+
+    monkeypatch.setattr(stream_topk, "_COMPILED", {})
+    monkeypatch.setattr(stream_topk, "_WARMED", set())
+    capacity = 8192
+    width = 8
+    # Cross the four-query tile's one-wave limit with the same request width.
+    rows = (current_platform().sm_count // 2 + 1) * width
+    query = torch.ones(rows, 4, 128, device=device, dtype=torch.bfloat16)
+    requests = torch.zeros(rows, device=device, dtype=torch.int32)
+    table = torch.arange(capacity // 64, device=device, dtype=torch.int32)[None]
+    complete = torch.full_like(requests, capacity)
+    keys = torch.zeros(capacity, 1, 128, device=device, dtype=query.dtype)
+    keys[::16] = 1
+    caches = (keys, keys.roll(1, dims=0).to(torch.float8_e4m3fn))
+    for cache in caches:
+        stream_topk.warmup(
+            query,
+            cache,
+            requests,
+            max_capacity=capacity,
+            max_partial_bytes=0,
+            enable_pdl=False,
+        )
+
+    with assert_no_cute_compile():
+        for n in (width, rows):
+            for offset, cache in enumerate(caches):
+                selected = cute_dsl_qsa_stream_topk(
+                    query[:n],
+                    cache,
+                    table,
+                    requests[:n],
+                    complete[:n],
+                    page_size=64,
+                    block_topk=512,
+                    queries_per_request=width,
+                    max_partial_bytes=0,
+                    enable_pdl=False,
+                )
+                winners = torch.arange(
+                    offset, capacity, 16, device=device, dtype=torch.int32
+                )
+                torch.testing.assert_close(
+                    selected.sort(1).values, winners.expand(n, -1)
+                )
 
 
 @pytest.mark.parametrize(

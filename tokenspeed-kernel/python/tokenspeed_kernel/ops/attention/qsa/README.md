@@ -34,8 +34,7 @@ unscaled E4M3 keys (8 KiB per 64 × 128 page). Raw keys and verify staging
 keep their original precision. Triton and CuTe cast BF16 queries to E4M3
 and accumulate in FP32. On Triton, `triton_qsa_block_scores_fp8` produces
 logits and `triton_qsa_block_topk_stream_fp8` selects blocks directly.
-CuTe always uses the overlap kernel for E4M3,
-with a scoring tile adapted from SGLang's [prefill_stream_topk](https://github.com/sgl-project/sglang/blob/c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd/python/sglang/srt/layers/attention/qsa/prefill_stream_topk.py).
+CuTe uses the overlap kernel for E4M3 with a scoring tile adapted from SGLang's [prefill_stream_topk](https://github.com/sgl-project/sglang/blob/c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd/python/sglang/srt/layers/attention/qsa/prefill_stream_topk.py).
 
 ## Streaming block selection
 
@@ -110,9 +109,12 @@ multiplying by runtime strides, including for strided query views. Key-page
 and partial-score row addressing retain 64-bit offsets for large cache pools
 and scratch buffers. Logical slots and TMA coordinates require fewer than
 `2**31` key slots.
-Only static geometry, explicit algorithm parameters, and bucketed capacity
-specialize compilation. Graph replay refreshes the same input buffers as
-eager execution; no backend-private request state is introduced.
+
+Warmup and serving share the same algorithm selector and launch code. The
+compilation cache uses the original key dtype, even when E4M3 data crosses
+DLPack as bytes. Only static geometry, algorithm parameters and capacity
+buckets further specialize the kernel. Graph replay refreshes the same input
+buffers as eager execution without adding backend-private request state.
 
 ## Numerical contract and validation
 
