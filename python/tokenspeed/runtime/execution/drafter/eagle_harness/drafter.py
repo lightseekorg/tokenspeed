@@ -101,7 +101,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     VerifyCaps,
-    WTable,
     gpu_arch,
     resolve_verify_caps,
     run_dir_w_table,
@@ -297,7 +296,6 @@ class EagleHarness(Eagle4):
         # Rounds from this live batch size may be W=0 (0: none; bind_tree),
         # where the verify width table's entry for the context is W=0.
         self._w0_from = 0
-        self._w0_table: WTable | None = None
         # The next forward's inputs are a W=0 round's root-only trees.
         self._skip_inputs = False
         # The graph the forward replays drafted K/V only: its round is W=0.
@@ -324,7 +322,7 @@ class EagleHarness(Eagle4):
         logits_processor.do_argmax = False
         self._verify_caps = None
         self.policy = self._make_policy(config.num_nodes, topk, depth)
-        self._w0_from, self._w0_table = self._make_w0_from()
+        self._w0_from = self._make_w0_from()
         if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
             if (
                 self._round_stats is not None
@@ -611,9 +609,9 @@ class EagleHarness(Eagle4):
             w_table=caps.w_table,
         )
 
-    def _make_w0_from(self) -> tuple[int, WTable | None]:
-        """The live batch size from which rounds may be W=0 (0: none), and
-        the table its rounds read (None: none): the verify width table's
+    def _make_w0_from(self) -> int:
+        """The live batch size from which rounds may be W=0 (0: none; its
+        rounds read ``_verify_caps``' table): the verify width table's
         first row with a W=0 entry, with no other floor, wherever the host
         launches each round's depths and verifies at the table's widths (a
         device policy whose rounds ``_verify_full_only`` does not name, not
@@ -628,14 +626,14 @@ class EagleHarness(Eagle4):
         table = caps.w_table if caps is not None else None
         w0_from = table.w0_from if table is not None else 0
         if w0_from <= 0:
-            return 0, None
+            return 0
         if w0_from > self.input_buffers.max_bs:
             # No batch reaches the W=0 rows: capture no one-row graphs.
             logger.info(
                 f"EAGLE-Harness W=0 rounds from {w0_from} requests, above the "
                 f"{self.input_buffers.max_bs} the server runs: none"
             )
-            return 0, None
+            return 0
         if (
             not isinstance(self.policy, DevicePolicy)
             or self._verify_full_only()
@@ -647,7 +645,7 @@ class EagleHarness(Eagle4):
                 "rounds, exec mode 2, --enforce-eager, attention DP or sharded "
                 "decode logits); running without them"
             )
-            return 0, None
+            return 0
         if not self.tree_spec.root_verify_supported:
             logger.warning(
                 "EAGLE-Harness W=0 rounds verify each request's root alone, which "
@@ -655,7 +653,7 @@ class EagleHarness(Eagle4):
                 "committed prefix alone (--attention-backend mha does); running "
                 "without them"
             )
-            return 0, None
+            return 0
         graphed = max(self._graph_floors, default=0)
         if table.w0_priced_past(graphed, self.input_buffers.max_bs):
             logger.warning(
@@ -668,7 +666,7 @@ class EagleHarness(Eagle4):
                 "(offline_w build --capture-size)."
             )
         logger.info(f"EAGLE-Harness W=0 rounds from {w0_from} requests")
-        return w0_from, table
+        return w0_from
 
     def _serves_w0(self, bs: int) -> bool:
         """Whether the forwards of padded batch ``bs`` (a decode graph's, or
@@ -677,7 +675,8 @@ class EagleHarness(Eagle4):
         table row with a W=0 entry. Their one-row verify is then a width."""
         if not 0 < self._w0_from <= bs:
             return False
-        return self._w0_table.w0_between(self._graph_floors.get(bs, 0) + 1, bs)
+        table = self._verify_caps.w_table
+        return table.w0_between(self._graph_floors.get(bs, 0) + 1, bs)
 
     def _drafts_kv_only(self, query_width: int, graph_bs: int) -> bool:
         return query_width == 1 and self._serves_w0(graph_bs)
@@ -1010,8 +1009,7 @@ class EagleHarness(Eagle4):
         block tables' pages) rounds the device's mean cached length, the
         table's context axis, up to whole pages (the cost grows with the
         batch's K/V; one long request does not make a short batch draft)."""
-        table = self._w0_table
-        return 0 < self._w0_from <= bs and table is not None and table.w0(bs, ctx_len)
+        return 0 < self._w0_from <= bs and self._verify_caps.w_table.w0(bs, ctx_len)
 
     def _join_round_slots(self, bs: int, num_extends: int) -> None:
         """Before the round opens (its policy round not counted yet): the
