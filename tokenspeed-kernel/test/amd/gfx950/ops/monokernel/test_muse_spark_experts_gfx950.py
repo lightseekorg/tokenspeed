@@ -88,11 +88,14 @@ def experts_kernel(
 ):
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 8)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
-    # A CTA's ex1 and ex2 tasks run in parts (see moe_experts): both weight
-    # streams once routing names the experts, then the A operand (xq).
-    task, active = schedule.stage_task(PLAN, "slt")
-    if active:
-        moe_experts.slot_table_stage(mb, "slt")
+    # A CTA's ex1 and ex2 tasks run in parts, as in the layer kernel (see
+    # moe_experts): ex1's weights once routing names the experts, then the A
+    # operand (xq), ex1's products (and with the K split exr's sums), then
+    # ex2's weights ahead of ex2's poll.
+    if schedule.has_stage(PLAN, "slt"):
+        task, active = schedule.stage_task(PLAN, "slt")
+        if active:
+            moe_experts.slot_table_stage(mb, "slt")
     task, active = schedule.stage_task(PLAN, "xq")
     if active:
         moe_experts.xq_stage(mb, task, pre_gain, "xq")
@@ -100,16 +103,26 @@ def experts_kernel(
     task1 = gl.where(active1, task1, 0)
     task2, active2 = schedule.stage_task(PLAN, "ex2")
     task2 = gl.where(active2, task2, 0)
-    ids, e1, e2 = moe_experts.ex1_poll_routes(mb, task1, task2, active1, "ex1")
-    loads1 = moe_experts.ex1_issue(
-        task1, active1, e1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
-    )
-    loads2 = moe_experts.ex2_issue(
-        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, "ex2"
-    )
-    union = moe_experts.union_of(ids)
+    if not schedule.has_stage(PLAN, "slt"):
+        union, e2 = moe_experts.ex1_route_slots(mb, task2, active1, "ex1")
+        e1 = -1
+        loads1 = moe_experts.ex1_issue_items(
+            task1, active1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
+        )
+    elif schedule.has_stage(PLAN, "exr"):
+        ids, e1, e2 = moe_experts.ex1_poll_routes(mb, task1, task2, active1, "ex1")
+        loads1 = moe_experts.ex1_issue(
+            task1, active1, e1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
+        )
+        union = moe_experts.union_of(ids)
+    else:
+        ids, e1, e2 = moe_experts.ex1_poll_routes(mb, task1, task2, active1, "ex1")
+        union = moe_experts.union_of(ids)
+        loads1 = moe_experts.ex1_issue_tile0(
+            task1, active1, e1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
+        )
     table = moe_experts.cta_slots(PLAN, union)
-    pre1 = moe_experts.ex1_prefetch(PLAN, task1, active1, table, union, w13, s13_we)
+    pre1 = moe_experts.ex1_prefetch(PLAN, task1, active1, union, loads1, w13, s13_we)
     a1 = moe_experts.ex1_xq(mb, task1, active1, "ex1")
     if active1:
         moe_experts.ex1_finish(
@@ -129,9 +142,13 @@ def experts_kernel(
             s13_nb,
             "ex1",
         )
-    task, active = schedule.stage_task(PLAN, "exr")
-    if active:
-        moe_experts.exr_stage(mb, task, union, table, "exr")
+    if schedule.has_stage(PLAN, "exr"):
+        task, active = schedule.stage_task(PLAN, "exr")
+        if active:
+            moe_experts.exr_stage(mb, task, union, "exr")
+    loads2 = moe_experts.ex2_issue(
+        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, "ex2"
+    )
     if active2:
         moe_experts.ex2_finish(
             mb,
@@ -147,6 +164,7 @@ def experts_kernel(
             s2_nb,
             RANK,
             "ex2",
+            False,
         )
 
 
@@ -183,7 +201,8 @@ def _picks(g: torch.Generator, rows: int, distinct: int | None) -> torch.Tensor:
     """Each row's 8 picks, ``int32 [rows, 8]``. ``distinct`` None: random
     picks among the first ``RANDOM_EXPERTS`` experts. Otherwise exactly
     ``distinct`` experts over the launch (``distinct`` slots, lane ``l``
-    ``ceil((distinct - l) / 8)`` of them): random distinct experts, dealt to
+    ``ceil((distinct - l) / 8)`` of them, or from 5 to 8 rows with 33 to 44
+    slots moe_experts._lane_slot's): random distinct experts, dealt to
     the rows' picks in turn so each row's 8 differ and every one is picked."""
     if distinct is None:
         return torch.stack(
@@ -196,12 +215,167 @@ def _picks(g: torch.Generator, rows: int, distinct: int | None) -> torch.Tensor:
     return chosen[deal.gather(1, order)].to(torch.int32)
 
 
+def _plan(rows: int, split_k: bool, exr: int | None, exr_parts: int | None) -> Plan:
+    """The expert stages of ``rows`` rows on the layer's path ``split_k``,
+    with exr (the K split only) placed from CTA ``exr`` in ``exr_parts``
+    parts, as the layer places it (layer.BASES, CHAINED_BASES and
+    NEXT_BASES)."""
+    bases = {"slt": 255, "xq": 240, "ex1": 0, "exr": exr, "ex2": 0}
+    return Plan(
+        grid=256,
+        stages=moe_experts.stages(
+            {name: bases[name] for name in moe_experts.stage_names(split_k, rows)},
+            rows,
+            split_k,
+            exr_parts,
+        ),
+        regions=(("route", 2 * TOP_K), ("cg", POOLED // 2)) + moe_experts.regions(),
+        rows=rows,
+        chain=rows,
+        external=("route", "cg"),
+        world=WORLD,
+        peers=("cg",) + moe_experts.PEERS,
+    )
+
+
+def _h1_items(words: torch.Tensor, split_k: bool) -> torch.Tensor:
+    """A row's ``h1`` payloads (``moe_experts.h1_words(split_k)`` words a
+    pick) in one layout for both paths: int32 ``[TOP_K, INTER // 8 +
+    INTER // 32]``, a pick's E2M1 words, then a word an item holding its
+    scale byte. With the K split a scale word holds a 128-column block's two
+    items' bytes, lowest first; the high one keeps every bit above the low
+    byte, so a stray bit there fails the comparison with the whole K."""
+    words = words.view(TOP_K, moe_experts.h1_words(split_k))
+    values, scales = words[:, : INTER // 8], words[:, INTER // 8 :]
+    if split_k:
+        scales = torch.stack((scales & 0xFF, scales >> 8), dim=-1).flatten(1)
+    return torch.cat((values, scales), dim=1)
+
+
+def _launches(ctx, group, plan, me: int, rows: int, distinct, present):
+    """Two launches of ``plan`` on this process's rank, each on its own
+    inputs (:func:`_inputs`). Returns, a launch each, ``(pooled, gain, ids,
+    model, got, h1)``: the inputs, the ranks whose shards are nonzero, each
+    row's ``rr`` payloads (int32 ``[WORLD * TOP_K * OWNED // 2]``, the BF16
+    partials every source rank put here) and each row's ``h1`` payloads
+    (this rank's MXFP4 intermediates, :func:`_h1_items`)."""
+    device = torch.device(f"cuda:{me}")
+    scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+    if present is None:
+        rank, model, bases = me, ALL, group.bases
+    else:
+        rank, model = present[me], present
+        ghost = torch.zeros_like(scratch)
+        bases = standins.peer_bases(group.bases, present, me, scratch, ghost)
+    w13, s13, w2, s2 = _preprocessed(rank, device, model)
+    group.finish_prepare()
+    out = []
+    for launch in range(2):
+        step = 10 + launch
+        tag = launch_tag(step, 0)
+        pooled, gain, ids = _inputs(launch, rows, distinct)
+        if distinct is not None:
+            assert ids.unique().numel() == distinct
+        for row in range(rows):
+            route = torch.cat([ids[row], torch.full((TOP_K,), 0.125).view(torch.int32)])
+            fill(scratch, plan, "route", route.to(device), tag, row=row)
+            fill(
+                scratch,
+                plan,
+                "cg",
+                pooled[row].view(torch.int32).to(device),
+                tag,
+                copy=step & 1,
+                row=row,
+            )
+        if present is not None:
+            standins.standin_fill(
+                scratch,
+                plan,
+                present,
+                [(0, t) for t in range(rows)],
+                step,
+                0,
+                step & 1,
+                True,
+            )
+        experts_kernel[(plan.grid,)](
+            scratch,
+            torch.full((1,), step, dtype=torch.int32, device=device),
+            bases,
+            w13,
+            s13,
+            w2,
+            s2,
+            w13.stride(0),
+            s13.stride(0),
+            s13.stride(1),
+            s13.stride(2),
+            w2.stride(0),
+            s2.stride(0),
+            s2.stride(1),
+            s2.stride(2),
+            gain.to(device),
+            plan.key,
+            rank,
+            num_warps=8,
+            **extern_compile_options(),
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+        got = [
+            payloads(
+                scratch,
+                plan,
+                "rr",
+                WORLD * TOP_K * OWNED // 2,
+                tag,
+                row=row,
+                copy=step & 1,
+            ).cpu()
+            for row in range(rows)
+        ]
+        split_k = plan.has_stage("exr")
+        h1 = [
+            _h1_items(
+                payloads(
+                    scratch,
+                    plan,
+                    "h1",
+                    TOP_K * moe_experts.h1_words(split_k),
+                    tag,
+                    row=row,
+                ).cpu(),
+                split_k,
+            )
+            for row in range(rows)
+        ]
+        out.append((pooled, gain, ids, model, got, h1))
+        dist.barrier()
+    return out
+
+
+def _init(me: int, port: int, world: int):
+    torch.cuda.set_device(me)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=me,
+        world_size=world,
+        timeout=timedelta(seconds=600),
+    )
+    device = torch.device(f"cuda:{me}")
+    ctx = get_or_create_context(heap_size=256 << 20)
+    return ctx, IrisGroup(ctx, dist.group.WORLD, me, device)
+
+
 def _worker(
     me: int,
     port: int,
     rows: int,
-    exr: int,
-    exr_parts: int,
+    split_k: bool,
+    exr: int | None,
+    exr_parts: int | None,
     distinct: int | None,
     present,
 ) -> None:
@@ -209,99 +383,15 @@ def _worker(
     two rank programs that run (process ``me`` runs ``present[me]``) with
     the other ranks' expert shards zero, whose partials (exactly zero) the
     host writes before each launch."""
-    torch.cuda.set_device(me)
-    dist.init_process_group(
-        "gloo",
-        init_method=f"tcp://localhost:{port}",
-        rank=me,
-        world_size=WORLD if present is None else len(present),
-        timeout=timedelta(seconds=600),
-    )
+    ctx, group = _init(me, port, WORLD if present is None else len(present))
     try:
         device = torch.device(f"cuda:{me}")
-        ctx = get_or_create_context(heap_size=256 << 20)
-        group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        plan = Plan(
-            grid=256,
-            # The layer's placements of exr (layer.BASES, CHAINED_BASES and
-            # NEXT_BASES).
-            stages=moe_experts.stages(
-                {"slt": 255, "xq": 240, "ex1": 0, "exr": exr, "ex2": 0},
-                rows,
-                exr_parts,
-            ),
-            regions=(("route", 2 * TOP_K), ("cg", POOLED // 2)) + moe_experts.regions(),
-            rows=rows,
-            chain=rows,
-            external=("route", "cg"),
-            world=WORLD,
-            peers=("cg",) + moe_experts.PEERS,
-        )
-        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
-        if present is None:
-            rank, model, bases = me, ALL, group.bases
-        else:
-            rank, model = present[me], present
-            ghost = torch.zeros_like(scratch)
-            bases = standins.peer_bases(group.bases, present, me, scratch, ghost)
-        w13, s13, w2, s2 = _preprocessed(rank, device, model)
-        group.finish_prepare()
-        own = slice(rank * OWNED, (rank + 1) * OWNED)
-        for launch in range(2):
-            step = 10 + launch
-            tag = launch_tag(step, 0)
-            pooled, gain, ids = _inputs(launch, rows, distinct)
-            if distinct is not None:
-                assert ids.unique().numel() == distinct
-            for row in range(rows):
-                route = torch.cat(
-                    [ids[row], torch.full((TOP_K,), 0.125).view(torch.int32)]
-                )
-                fill(scratch, plan, "route", route.to(device), tag, row=row)
-                fill(
-                    scratch,
-                    plan,
-                    "cg",
-                    pooled[row].view(torch.int32).to(device),
-                    tag,
-                    copy=step & 1,
-                    row=row,
-                )
-            if present is not None:
-                standins.standin_fill(
-                    scratch,
-                    plan,
-                    present,
-                    [(0, t) for t in range(rows)],
-                    step,
-                    0,
-                    step & 1,
-                    True,
-                )
-            experts_kernel[(plan.grid,)](
-                scratch,
-                torch.full((1,), step, dtype=torch.int32, device=device),
-                bases,
-                w13,
-                s13,
-                w2,
-                s2,
-                w13.stride(0),
-                s13.stride(0),
-                s13.stride(1),
-                s13.stride(2),
-                w2.stride(0),
-                s2.stride(0),
-                s2.stride(1),
-                s2.stride(2),
-                gain.to(device),
-                plan.key,
-                rank,
-                num_warps=8,
-                **extern_compile_options(),
-            )
-            torch.cuda.synchronize()
-            dist.barrier()
+        plan = _plan(rows, split_k, exr, exr_parts)
+        own_rank = me if present is None else present[me]
+        own = slice(own_rank * OWNED, (own_rank + 1) * OWNED)
+        for pooled, gain, ids, model, got, _ in _launches(
+            ctx, group, plan, me, rows, distinct, present
+        ):
             # Each source rank's partials in FP64 and a bound on the kernel's
             # (its two MXFP4 quantizations can step a code where the FP32 error
             # reaches a rounding boundary: ref.expert_partials_bounded).
@@ -319,77 +409,157 @@ def _worker(
                 for src in range(WORLD)
             ]
             for row in range(rows):
-                got = payloads(
-                    scratch,
-                    plan,
-                    "rr",
-                    WORLD * TOP_K * OWNED // 2,
-                    tag,
-                    row=row,
-                    copy=step & 1,
-                )
-                got = got.view(torch.bfloat16).float().view(WORLD, TOP_K, OWNED).cpu()
+                values = got[row].view(torch.bfloat16).float().view(WORLD, TOP_K, OWNED)
                 for src in range(WORLD):
                     exact, bound = (t[row] for t in want[src])
-                    err = (got[src].double() - exact).abs()
+                    err = (values[src].double() - exact).abs()
                     assert torch.all(err <= bound), float((err / bound).max())
-            dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize(
-    "rows, exr, exr_parts, distinct",
-    [
-        (1, 192, 1, None),
-        # 2 to 7 rows (2 to 4 pad the 16 MFMA rows in several blocks): 8
-        # distinct experts leave every lane without a second slot (its
-        # prefetch masked off), 12 mix lanes with and without one.
-        (2, 0, 4, 8),
-        (2, 0, 4, 12),
-        (3, 0, 4, None),
-        (6, 0, 4, None),
-        (8, 0, 4, None),
-        (8, 128, 2, None),
-        (8, 0, 4, 64),
-        (16, 0, 4, None),
-        (16, 128, 2, None),
-        # Past 8 rows, by the lanes' slot counts: 1 each (the next slot's
-        # expert is -1 from the first), 1 or 2, 8 each (no second ex2 batch),
-        # 9 on lane 0 only, 9 each, 12 or 13, 16 each.
-        (16, 0, 4, 8),
-        (16, 0, 4, 13),
-        (16, 0, 4, 64),
-        (16, 0, 4, 65),
-        (16, 128, 2, 65),
-        (16, 0, 4, 72),
-        (16, 0, 4, 100),
-        (16, 128, 2, 128),
-    ],
-)
-def test_experts_match_the_regular_path_math_on_its_weight_layout(
-    rows: int, exr: int, exr_parts: int, distinct: int | None
-):
-    if torch.cuda.device_count() < WORLD:
-        pytest.skip(f"requires {WORLD} GPUs")
+def _bitwise_worker(me: int, port: int, rows: int, distinct: int | None) -> None:
+    """The same launches through the K split (exr from CTA 0 in EXR_PARTS
+    parts) and the whole-K ex1: every row's ``h1`` values and scale bytes
+    (ex1's, and exr's with the split; the two paths lay the scales out
+    differently, :func:`_h1_items`) and ``rr`` payloads from every source
+    rank must be equal bit for bit."""
+    ctx, group = _init(me, port, WORLD)
+    try:
+        split = _launches(
+            ctx,
+            group,
+            _plan(rows, True, 0, int(moe_experts.EXR_PARTS)),
+            me,
+            rows,
+            distinct,
+            None,
+        )
+        whole = _launches(
+            ctx, group, _plan(rows, False, None, None), me, rows, distinct, None
+        )
+        for launch, (a, b) in enumerate(zip(split, whole)):
+            for row in range(rows):
+                assert torch.equal(a[5][row], b[5][row]), ("h1", launch, row)
+                assert torch.equal(a[4][row], b[4][row]), ("rr", launch, row)
+    finally:
+        dist.destroy_process_group()
+
+
+def _spawn(worker, nprocs: int, *args) -> None:
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
-    mp.spawn(
-        _worker,
-        args=(port, rows, exr, exr_parts, distinct, None),
-        nprocs=WORLD,
-        join=True,
-    )
+    mp.spawn(worker, args=(port, *args), nprocs=nprocs, join=True)
+
+
+@pytest.mark.parametrize(
+    "rows, split_k, exr, exr_parts, distinct",
+    [
+        # The K split (the layer's up to moe_experts.KSPLIT_ROWS rows), at
+        # the layer's placements of exr: 8 distinct experts leave every lane
+        # without a second slot (its prefetch masked off), 12 mix lanes with
+        # and without one.
+        (1, True, 192, 1, None),
+        (2, True, 0, 4, 8),
+        (2, True, 0, 4, 12),
+        (2, True, 128, 2, None),
+        # The whole K: 3 to 7 rows pad the 16 MFMA rows in several blocks; 8
+        # rows by the CTAs' tiles (items dealt by CTA): 8 distinct, a lone
+        # first tile on CTAs 0 .. 127 and none past; 35 and 38, a lone second
+        # tile on CTAs 0 .. 47 and 0 .. 95; 56, a second tile of two on CTAs
+        # 0 .. 127 and a lone one past; 64, two tiles of two on every CTA.
+        (3, False, None, None, None),
+        (6, False, None, None, None),
+        (8, False, None, None, None),
+        (8, False, None, None, 8),
+        (8, False, None, None, 35),
+        (8, False, None, None, 38),
+        (8, False, None, None, 56),
+        (8, False, None, None, 64),
+        # From 33 to 44 slots (5 to 8 rows) the lanes of lone slots take
+        # those first (moe_experts._lane_slot); 35 and 38 above, and 33 at 5
+        # rows (one lone lane), 41 (five, which also take slots 24 .. 31)
+        # and 44.
+        (5, False, None, None, 33),
+        (8, False, None, None, 41),
+        (8, False, None, None, 44),
+        (16, False, None, None, None),
+        # Past 8 rows, by the lanes' slot counts: 1 each (the next tile's
+        # experts are -1 from the first), 1 or 2, 7 each (2 tiles on both
+        # halves, the second half of the h = 1 CTAs' last tile masked), 8
+        # each (no second ex2 batch), 9 on lane 0 only (its h = 0 CTAs run
+        # one more tile), 9 each, 12 or 13, 16 each (4 tiles, a second slot
+        # past the lane's 16).
+        (16, False, None, None, 8),
+        (16, False, None, None, 13),
+        (16, False, None, None, 56),
+        (16, False, None, None, 64),
+        (16, False, None, None, 65),
+        (16, False, None, None, 72),
+        (16, False, None, None, 100),
+        (16, False, None, None, 128),
+    ],
+)
+def test_experts_match_the_regular_path_math_on_its_weight_layout(
+    rows: int, split_k: bool, exr: int | None, exr_parts: int | None, distinct
+):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    _spawn(_worker, WORLD, rows, split_k, exr, exr_parts, distinct, None)
+
+
+@pytest.mark.parametrize(
+    "rows, distinct",
+    [
+        (3, None),
+        (8, 8),
+        (8, 35),
+        (8, 38),
+        (8, 56),
+        (8, 64),
+        (16, 13),
+        (16, 56),
+        (16, 64),
+        (16, 65),
+        (16, 128),
+    ],
+)
+def test_whole_k_ex1_matches_the_k_split_bitwise(rows: int, distinct: int | None):
+    """ex1 summing the whole K of its items (no exr) gives the K split's
+    results bit for bit: each K quarter's product from zero, the quarters
+    added in exr's order, the same SwiGLU and requantization. Up to 8 rows
+    (items dealt by CTA, no slot table stage) the cases cover a lone first
+    tile (8 distinct), a lone second tile with quarters 1 and 3 in one tile
+    (35 and 38, the parity bench's slot counts; 56 past CTA 127) and second
+    tiles of two (56 up to CTA 127, 64). Past 8 rows (dealt by lane) they
+    cover lanes with no item on their h = 1 CTAs (8 distinct), odd slot
+    counts, where a tile's second half is masked (13; 56: 7 each, the
+    h = 1 CTAs' last tile), lane 0 alone past 8 slots (65: its h = 0 CTAs
+    run one more tile) and 16 slots a lane (128: 4 tiles, the second ex2
+    batch)."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    _spawn(_bitwise_worker, WORLD, rows, distinct)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
 @pytest.mark.parametrize(
-    "rows, exr, exr_parts, distinct",
-    [(1, 192, 1, None), (8, 0, 4, None), (16, 0, 4, None), (16, 128, 2, 128)],
+    "rows, split_k, exr, exr_parts, distinct",
+    [
+        (1, True, 192, 1, None),
+        (8, False, None, None, None),
+        (16, False, None, None, None),
+        (16, False, None, None, 128),
+    ],
 )
 def test_experts_match_the_regular_path_math_on_two_gpus(
-    rows: int, exr: int, exr_parts: int, distinct: int | None, present
+    rows: int,
+    split_k: bool,
+    exr: int | None,
+    exr_parts: int | None,
+    distinct: int | None,
+    present,
 ):
     """As :func:`test_experts_match_the_regular_path_math_on_its_weight_layout`
     with the production rank programs ``present`` on two GPUs and the other
@@ -400,12 +570,4 @@ def test_experts_match_the_regular_path_math_on_two_gpus(
     muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _worker,
-        args=(port, rows, exr, exr_parts, distinct, present),
-        nprocs=2,
-        join=True,
-    )
+    _spawn(_worker, 2, rows, split_k, exr, exr_parts, distinct, present)

@@ -82,8 +82,8 @@ SLIDING_SPLITS = 16
 FULL_SPLITS = 128
 WINDOW = attention.WINDOW
 
-# The first placement: weight-heavy stages on the CTAs that finish their
-# earlier tasks first. The trace decides the next one.
+# One row: the weight-heavy stages sit on the CTAs that finish their earlier
+# tasks first.
 BASES = {
     "qkvg": 0,
     "gate": 0,
@@ -95,14 +95,16 @@ BASES = {
     "router": 136,
     "topk": 152,
     "pool": 192,
-    # The slot table, once, on a topk CTA (after its topk task).
+    # The slot table (with the K split, and past 8 rows:
+    # moe_experts.slot_table), once, on a topk CTA (after its topk task).
     "slt": 152,
     # The expert input, once (up to 16 tasks): on ex1's last lane, which runs
     # the fewest slots, past pool's CTAs (past one row, pool's own).
     "xq": 240,
     "ex1": 0,
-    # The K sums on the CTAs of ex1's last lanes, which run the fewest slots
-    # at one row (8 slots: one each). Past one row they spread over every CTA
+    # The K sums (up to moe_experts.KSPLIT_ROWS rows; past them ex1 sums the
+    # whole K) on the CTAs of ex1's last lanes, which run the fewest slots at
+    # one row (8 slots: one each). Past one row they spread over every CTA
     # (CHAINED_BASES, moe_experts.EXR_PARTS).
     "exr": 192,
     "ex2": 0,
@@ -120,8 +122,8 @@ BASES = {
 # moves past the router's CTAs: its input lands late.
 # The merge (16 tasks per row) leaves oproj's CTAs 0 .. 127: oproj streams
 # its 128 KiB of weights before it polls z, and behind a merge task that
-# stream would start only at the merge's end. exr spreads over every CTA
-# (moe_experts.EXR_PARTS).
+# stream would start only at the merge's end. Past one row exr spreads over
+# every CTA (moe_experts.EXR_PARTS).
 CHAINED_BASES = {
     **BASES,
     "tail": 64,
@@ -132,7 +134,7 @@ CHAINED_BASES = {
     # Up to 8 rows the comb tasks (8 a row, at most 64) take CTAs 0 .. 63;
     # past 8 rows WIDE moves them to 192. At 8 or 16 rows the 128 unpool
     # tasks (moe_tail.unpool_halves) take CTAs 64 .. 191, after ex2 tasks
-    # only: behind a comb task an unpool poll also waited for comb's cmb
+    # only: behind a comb task an unpool poll would also wait for comb's cmb
     # puts to the 8 ranks to be acknowledged (vmcnt counts stores in order).
     "comb": 0,
     "unpool": 64,
@@ -143,10 +145,11 @@ CHAINED_BASES = {
 # expert tasks first (ex2's last lanes) or run only comb before (CTAs 0 .. 63
 # at 8 rows); the out tasks (8 a row) move to 96 .. 159, after comb or unpool,
 # so no qnext weight stream waits behind an out task.
-# exr runs in 2 parts on CTAs 128 .. 255, not spread over every CTA: spread,
-# its tasks on qnext's CTAs hold their qnext weight streams back. In one part
-# on 64 CTAs, the ex2 tasks behind it end after the others: the tail follows
-# the exr work, so halving each CTA's share removes it.
+# Past one row exr runs in 2 parts on CTAs 128 .. 255, not spread over every
+# CTA: spread, its tasks on qnext's CTAs hold their qnext weight streams
+# back. In one part on 64 CTAs, the ex2 tasks behind it end after the
+# others: the tail follows the exr work, so halving each CTA's share removes
+# it. (Past moe_experts.KSPLIT_ROWS rows there is no exr.)
 NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
 
 # Past 8 rows (two requests) the attention tail takes CTAs 64 .. 191 (8 tasks
@@ -160,20 +163,12 @@ NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
 # The comb tasks (128) take CTAs 192 .. 255 and 0 .. 63, so that unpool's
 # CTAs 64 .. 191 follow ex2 tasks only (see CHAINED_BASES).
 WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "comb": 192}
-# exr's base and parts in a launch of more than 8 rows that ends with qnext:
-# spread over every CTA. From CTA 128 in 2 parts (the 8-row qnext placement),
-# exr would share CTAs 128 .. 255 with ex2's lanes 4 .. 7, whose ex2 then
-# starts only as their own exr task ends, well after the lane's last
-# intermediate.
-WIDE_NEXT_EXR = (0, 4)
 
 
 def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
     table = NEXT_BASES if next_qkvg else BASES if rows == 1 else CHAINED_BASES
     if rows > 8:
         table = {**table, **WIDE}
-        if next_qkvg:
-            table = {**table, "exr": WIDE_NEXT_EXR[0]}
     return {name: table[name] for name in names}
 
 
@@ -212,10 +207,12 @@ def _gate_halves(full: bool, rows: int, chain: int) -> int:
 
 
 def _exr_parts(rows: int, next_qkvg: bool) -> int:
+    """exr's parts (moe_experts.stages) with the K split (up to
+    moe_experts.KSPLIT_ROWS rows)."""
     if rows == 1:
         return 1
     if next_qkvg:
-        return WIDE_NEXT_EXR[1] if rows > 8 else 2
+        return 2
     return int(moe_experts.EXR_PARTS)
 
 
@@ -295,6 +292,9 @@ def layer_plan(
         + ((("parity", 1),) if check_parity else ())
     )
     nq = next_qkvg
+    # Up to KSPLIT_ROWS rows ex1 splits K and exr sums the quarters; past
+    # them ex1 sums the whole K (moe_experts).
+    split_k = rows <= moe_experts.KSPLIT_ROWS
     stages = (
         (Stage("code", CODE_TASKS, 0),)
         + qkvg.stages(
@@ -307,9 +307,10 @@ def layer_plan(
         + moe_route.stages(_bases(rows, nq, "router", "topk"), rows)
         + moe_pool.stages(_bases(rows, nq, "pool"), rows)
         + moe_experts.stages(
-            _bases(rows, nq, "slt", "xq", "ex1", "exr", "ex2"),
+            _bases(rows, nq, *moe_experts.stage_names(split_k, rows)),
             rows,
-            _exr_parts(rows, next_qkvg),
+            split_k,
+            _exr_parts(rows, next_qkvg) if split_k else None,
         )
         + ((Stage("warm", WARM_TASKS, 0),) if warm_next else ())
         + moe_tail.stages(
@@ -567,28 +568,50 @@ def gluon_muse_spark_layer_gfx950(
     task, active = schedule.stage_task(PLAN, "pool")
     if active:
         moe_pool.pool_stage(mb, task, w_pool, RANK, "pool")
-    task, active = schedule.stage_task(PLAN, "slt")
-    if active:
-        moe_experts.slot_table_stage(mb, "slt")
+    if schedule.has_stage(PLAN, "slt"):
+        task, active = schedule.stage_task(PLAN, "slt")
+        if active:
+            moe_experts.slot_table_stage(mb, "slt")
     task, active = schedule.stage_task(PLAN, "xq")
     if active:
         moe_experts.xq_stage(mb, task, pre_exp_gain, "xq")
     # A CTA's ex1 and ex2 tasks run in parts (see moe_experts): ex1's weights
     # once routing names the experts, the A operand meanwhile (from xq),
-    # ex1's products, the K sums (exr),
-    # then ex2's weights ahead of ex2's poll.
+    # ex1's products (with the K split, then exr's K sums), then ex2's
+    # weights ahead of ex2's poll.
     task1, active1 = schedule.stage_task(PLAN, "ex1")
     task1 = gl.where(active1, task1, 0)
     task2, active2 = schedule.stage_task(PLAN, "ex2")
     task2 = gl.where(active2, task2, 0)
-    ids, e1, e2 = moe_experts.ex1_poll_routes(mb, task1, task2, active1, "ex1")
-    loads1 = moe_experts.ex1_issue(
-        task1, active1, e1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
-    )
-    union = moe_experts.union_of(ids)
+    if not schedule.has_stage(PLAN, "slt"):
+        # Up to 8 rows without the K split: no slot table stage. The CTA
+        # builds the slots from the routes itself, and its first tile's
+        # weights go out from them (no first slot of the K split: e1 -1).
+        union, e2 = moe_experts.ex1_route_slots(mb, task2, active1, "ex1")
+        e1 = -1
+        loads1 = moe_experts.ex1_issue_items(
+            task1, active1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
+        )
+    elif schedule.has_stage(PLAN, "exr"):
+        # The K split: the lane's first slot is the route's, so its weights
+        # issue before the slot table is read.
+        ids, e1, e2 = moe_experts.ex1_poll_routes(mb, task1, task2, active1, "ex1")
+        loads1 = moe_experts.ex1_issue(
+            task1, active1, e1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
+        )
+        union = moe_experts.union_of(ids)
+    else:
+        # The whole K past 8 rows: the first tile's second slot comes from
+        # the table, so the first weights wait for its words (a load and
+        # union_of); with the K split they stream meanwhile.
+        ids, e1, e2 = moe_experts.ex1_poll_routes(mb, task1, task2, active1, "ex1")
+        union = moe_experts.union_of(ids)
+        loads1 = moe_experts.ex1_issue_tile0(
+            task1, active1, e1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
+        )
     # Every CTA, outside the task branches: it ends in a barrier.
     slot_lds = moe_experts.cta_slots(PLAN, union)
-    pre1 = moe_experts.ex1_prefetch(PLAN, task1, active1, slot_lds, union, w13, s13_we)
+    pre1 = moe_experts.ex1_prefetch(PLAN, task1, active1, union, loads1, w13, s13_we)
     a1 = moe_experts.ex1_xq(mb, task1, active1, "ex1")
     if active1:
         moe_experts.ex1_finish(
@@ -608,9 +631,10 @@ def gluon_muse_spark_layer_gfx950(
             s13_nb,
             "ex1",
         )
-    task, active = schedule.stage_task(PLAN, "exr")
-    if active:
-        moe_experts.exr_stage(mb, task, union, slot_lds, "exr")
+    if schedule.has_stage(PLAN, "exr"):
+        task, active = schedule.stage_task(PLAN, "exr")
+        if active:
+            moe_experts.exr_stage(mb, task, union, "exr")
     loads2 = moe_experts.ex2_issue(
         mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, "ex2"
     )

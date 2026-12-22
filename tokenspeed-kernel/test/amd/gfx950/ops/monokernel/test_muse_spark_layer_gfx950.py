@@ -52,6 +52,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     draft_context,
     layer,
+    moe_experts,
     moe_tail,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.qkvg import (  # noqa: E402
@@ -1365,7 +1366,7 @@ def _serving_order_worker(rank: int, port: int) -> None:
             for i, (index, offset, _) in enumerate(order):
                 if i and offset != order[i - 1][1]:
                     step.add_(1)
-                # The serving hand-off of the next layer's projection.
+                # The serving handoff of the next layer's projection.
                 proj_in = proj[index & 1] if index - 1 in fused else None
                 proj_out = proj[(index + 1) & 1] if index + 1 in fused else None
                 h_out = torch.empty(rows, OWNED, device=dev)
@@ -1640,6 +1641,50 @@ def test_peer_regions_split_into_rank_ordered_blocks_without_gaps(
             assert pairs > 0 and pairs % WORLD == 0, (name, start, pairs)
             at = start + pairs
         assert at == sizes[name], (name, at, sizes[name])
+
+
+@pytest.mark.parametrize("next_qkvg", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rows", [1, 2, 3, 8, 9, layer.MAX_ROWS])
+def test_ex1_splits_k_for_exr_only_up_to_ksplit_rows(rows: int, full: bool, next_qkvg):
+    """Up to moe_experts.KSPLIT_ROWS rows ex1 publishes K-quarter partials
+    and exr sums them into h1; past them ex1 sums the whole K and writes h1
+    itself, and no launch (qnext or not) has an exr stage. The slot table
+    stage comes with the K split and past 8 rows; without it ex1 reads the
+    routes alone."""
+    if rows == 1 and next_qkvg:
+        pytest.skip("qnext runs past one row")
+    plan = layer.layer_plan(
+        full=full,
+        rows=rows,
+        chain=rows,
+        warm_next=False,
+        own_qkvg=True,
+        next_qkvg=next_qkvg,
+        check_parity=False,
+    )
+    split = rows <= moe_experts.KSPLIT_ROWS
+    table = split or rows > 8
+    assert plan.has_stage("exr") == split
+    assert plan.has_stage("slt") == table
+    assert plan.stage("ex1").writes == (("p1",) if split else ("h1",))
+    assert plan.stage("ex1").reads == (("slt", "sltf") if table else ()) + (
+        "xq",
+        "xqf",
+        "route",
+    )
+    assert plan.stage("ex2").reads == ("route", "h1")
+
+
+def test_the_expert_stages_take_exr_parts_only_with_the_k_split():
+    """exr's parts select its placement: they come with the K split and only
+    with it, never a default."""
+    bases = dict.fromkeys(moe_experts.stage_names(False, 8), 0)
+    with pytest.raises(ValueError):
+        moe_experts.stages(bases, 8, False, int(moe_experts.EXR_PARTS))
+    bases = dict.fromkeys(moe_experts.stage_names(True, 2), 0)
+    with pytest.raises(ValueError):
+        moe_experts.stages(bases, 2, True, None)
 
 
 # Every count of present GPUs with every launch width (one row, a request's
