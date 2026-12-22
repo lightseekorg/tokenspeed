@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
+from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry, Priority
@@ -52,6 +53,7 @@ __all__ = [
     "gather_moe_routes",
     "moe_finalize_add_shared",
     "COMBINE_ORDERS",
+    "RouterBiasSpace",
     "ExpertDispatch",
     "EplbDispatch",
     "MegaMoEStagingBuffers",

@@ -105,14 +105,13 @@ def test_clamped_relu2_compiles_once_across_shapes_and_scales() -> None:
             clamped_relu2(x[:rows, :cols], clamp_scale=scale)
 
 
-def test_clamped_relu2_contract_and_cpu() -> None:
+def test_clamped_relu2_contract() -> None:
     x_gpu = torch.randn(0, 64, device="cuda", dtype=torch.bfloat16)
     assert clamped_relu2(x_gpu, clamp_scale=16.0).shape == (0, 64)
 
-    x_cpu = torch.randn(4, 64, dtype=torch.bfloat16) * 5.0
-    assert torch.equal(
-        clamped_relu2(x_cpu, clamp_scale=16.0), torch_clamped_relu2(x_cpu, 16.0)
-    )
+    # The numerical reference is torch_clamped_relu2; this op is GPU-only.
+    with pytest.raises(ValueError, match="GPU"):
+        clamped_relu2(torch.randn(4, 64, dtype=torch.bfloat16), clamp_scale=16.0)
 
     x = torch.randn(3, 64, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="positive"):

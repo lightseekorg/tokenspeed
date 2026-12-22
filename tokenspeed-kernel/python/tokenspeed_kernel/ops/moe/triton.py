@@ -53,10 +53,7 @@ from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
 from tokenspeed_kernel.ops.moe._triton.latent_input import (
     triton_latent_input_packed,
 )
-from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
-    RouterBiasSpace,
-    minimax_biased_grouped_topk,
-)
+from tokenspeed_kernel.ops.moe._triton.minimax_topk import minimax_biased_grouped_topk
 from tokenspeed_kernel.ops.moe._triton.mxfp4 import _moe as _triton_mxfp4_moe_impl
 from tokenspeed_kernel.ops.moe._triton.sigmoid_topk_routing import (
     triton_sigmoid_bias_topk_routing,
@@ -65,6 +62,7 @@ from tokenspeed_kernel.ops.moe._triton.softmax_topk import triton_softmax_topk
 from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
     triton_sqrt_softplus_topk,
 )
+from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, pdl_enabled
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (

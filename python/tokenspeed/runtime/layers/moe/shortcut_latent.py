@@ -34,7 +34,7 @@ from functools import partial
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.moe._triton.minimax_topk import RouterBiasSpace
+from tokenspeed_kernel.ops.moe import RouterBiasSpace
 from torch import nn
 
 from tokenspeed.runtime.distributed.comm_ops import all_reduce

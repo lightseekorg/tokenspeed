@@ -20,15 +20,15 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 
-RouterBiasSpace = Literal["logit", "score"]
 _VALID_BIAS_SPACES = frozenset({"logit", "score"})
 
-__all__ = ["RouterBiasSpace", "minimax_biased_grouped_topk"]
+__all__ = ["minimax_biased_grouped_topk"]
 
 
 def _validate_bias_space(bias_space: str) -> bool:

@@ -2367,6 +2367,8 @@ def clamped_relu2(
     """
     if isinstance(clamp_scale, bool) or clamp_scale <= 0.0:
         raise ValueError(f"clamp_scale must be positive, got {clamp_scale!r}")
+    if not x.is_cuda:
+        raise ValueError("clamped_relu2 requires a GPU tensor")
     if x.ndim == 0 or x.stride(-1) != 1:
         raise ValueError("clamped_relu2 requires >= 1D input with stride(-1) == 1")
     if out is None:
@@ -2378,13 +2380,6 @@ def clamped_relu2(
             raise ValueError("out must have stride(-1) == 1")
     if x.numel() == 0:
         return out
-    if not x.is_cuda:
-        inv_scale = 1.0 / float(clamp_scale)
-        clamped = float(clamp_scale) * torch.tanh(x.float() * inv_scale)
-        y = torch.relu(clamped).square().to(x.dtype)
-        out.copy_(y)
-        return out
-
     cols = x.shape[-1]
     if x.ndim == 2:
         flat_x = x

@@ -22,13 +22,10 @@
 
 from __future__ import annotations
 
-from typing import Literal
-
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 from tokenspeed_kernel.platform import current_platform
-
-RouterBiasSpace = Literal["logit", "score"]
 
 
 @triton.jit
