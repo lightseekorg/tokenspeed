@@ -276,7 +276,7 @@ with `NextExecutionPlan` and `Advance`. Build the target as described in
 Pass arguments in the following order:
 
 ```text
-ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS full_slots|kv_full|kv_one_free_page
+ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS full_slots|kv_full|kv_one_free_page|short_prefill_kv_full
 ```
 
 The final argument selects the capacity condition:
@@ -291,6 +291,10 @@ The final argument selects the capacity condition:
   while every waiting prompt requires more pages than that single free page, so
   no prompt fits yet head-of-line bypass cannot stop early and the scan must stay
   linear across the waiting queue.
+- `short_prefill_kv_full` exercises the same full-KV pressure under
+  `kShortPrefillFirst` with `kWaitTime` aging and all queued prompts overdue,
+  verifying `O(N)` overdue heap construction and stopping after the first
+  capacity-blocked admission.
 
 ## Benchmark prefix hit reacquisition and all-pinned rejection
 
@@ -330,8 +334,10 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   calls (`SubmitRequests`, `NextExecutionPlan`, and `Advance`) and in
   `CacheCoordinator::Admit` on reduced full-cache, decode, and waiting-queue
   (`full_slots` and `kv_full`) workloads, plus
-  `WaitingQueueWorkload::RunKvOneFreePageRound` with `CacheCoordinator::Admit`
-  for the single-free-page bypass scan. It also counts instructions in `HostStatsWorkload::RunQueryStep`,
+  `WaitingQueueWorkload::RunKvOneFreePageRound` and
+  `WaitingQueueWorkload::RunShortPrefillKvFullRound` with
+  `CacheCoordinator::Admit` for single-free-page bypass and overdue
+  `kShortPrefillFirst` full-KV pressure. It also counts instructions in `HostStatsWorkload::RunQueryStep`,
   including an inclusive check on `HostCache::NumPinnedHostCachedBlocks`, and
   `HostStatsWorkload::RunMutationStep`, including
   `HostCache::CacheHostBlock`, for Host L2 summaries and writes. On multi-group

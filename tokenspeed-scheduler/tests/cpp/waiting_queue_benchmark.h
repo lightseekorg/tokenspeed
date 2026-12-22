@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -48,6 +49,10 @@ enum class WaitingQueueMode {
     // bypass) and must scale linearly rather than quadratically across the
     // waiting queue.
     kKvOneFreePage,
+    // Same full-KV pressure as kKvFull, under kShortPrefillFirst with
+    // kWaitTime aging and all queued prompts overdue: heap construction stays
+    // O(N) and admission stops after the first capacity-blocked prompt.
+    kShortPrefillKvFull,
 };
 
 struct WaitingQueueConfig {
@@ -64,7 +69,8 @@ struct WaitingQueueConfig {
     static constexpr std::int32_t kOpenExtraSlots = 8;
 
     bool IsKvConstrained() const {
-        return mode == WaitingQueueMode::kKvFull || mode == WaitingQueueMode::kKvOneFreePage;
+        return mode == WaitingQueueMode::kKvFull || mode == WaitingQueueMode::kKvOneFreePage ||
+               mode == WaitingQueueMode::kShortPrefillKvFull;
     }
 
     void Validate() const {
@@ -142,6 +148,11 @@ inline SchedulerConfig MakeWaitingQueueSchedulerConfig(const WaitingQueueConfig&
     config.enable_l3_storage = false;
     config.enable_kv_cache_events = false;
     config.enable_short_prefill_first = false;
+    if (workload.mode == WaitingQueueMode::kShortPrefillKvFull) {
+        config.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirst;
+        config.short_prefill_aging = ShortPrefillAging::kWaitTime;
+        config.short_prefill_wait_seconds = 60;
+    }
     config.enable_mixed_prefill_decode = true;
     config.role = Role::kFused;
     config.disable_prefix_cache = false;
@@ -233,6 +244,12 @@ public:
                 .request_id = "waiting-" + std::to_string(i), .tokens = std::move(tokens), .max_new_tokens = 16});
         }
         scheduler_.SubmitRequests(waiting_specs);
+        if (config_.mode == WaitingQueueMode::kShortPrefillKvFull) {
+            const auto overdue_at = std::chrono::steady_clock::now() - std::chrono::seconds{70};
+            for (std::int32_t i = 0; i < config_.waiting_requests; ++i) {
+                SchedulerTestAccess::SetSubmissionTime(scheduler_, "waiting-" + std::to_string(i), overdue_at);
+            }
+        }
         Require(scheduler_.WaitingSize() == static_cast<std::size_t>(config_.waiting_requests),
                 "all waiting requests must remain queued after submission");
         Require(scheduler_.DecodingSize() == static_cast<std::size_t>(config_.active_requests),
@@ -252,6 +269,12 @@ public:
     [[gnu::noinline]] WaitingQueueSample RunKvOneFreePageRound() {
         Require(config_.mode == WaitingQueueMode::kKvOneFreePage,
                 "RunKvOneFreePageRound requires kv_one_free_page mode");
+        return RunRound();
+    }
+
+    [[gnu::noinline]] WaitingQueueSample RunShortPrefillKvFullRound() {
+        Require(config_.mode == WaitingQueueMode::kShortPrefillKvFull,
+                "RunShortPrefillKvFullRound requires short_prefill_kv_full mode");
         return RunRound();
     }
 

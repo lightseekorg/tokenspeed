@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -42,7 +43,16 @@ void Run(const WaitingQueueConfig& config, int warmups, int repeats, std::string
     const double fill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_start).count();
     std::cerr << "Ready in " << fill_seconds << " s; measuring " << repeats << " decode rounds.\n";
     const auto run_round = [&] {
-        return config.mode == WaitingQueueMode::kKvOneFreePage ? workload.RunKvOneFreePageRound() : workload.RunRound();
+        switch (config.mode) {
+            case WaitingQueueMode::kKvOneFreePage:
+                return workload.RunKvOneFreePageRound();
+            case WaitingQueueMode::kShortPrefillKvFull:
+                return workload.RunShortPrefillKvFullRound();
+            case WaitingQueueMode::kFullSlots:
+            case WaitingQueueMode::kKvFull:
+                return workload.RunRound();
+        }
+        throw std::invalid_argument("unhandled WaitingQueueMode");
     };
     for (int i = 0; i < warmups; ++i) {
         (void)run_round();
@@ -71,17 +81,19 @@ int main(int argc, char** argv) {
         namespace bench = tokenspeed::benchmark;
         bench::Require(argc == 8,
                        "usage: benchmark ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS "
-                       "full_slots|kv_full|kv_one_free_page");
+                       "full_slots|kv_full|kv_one_free_page|short_prefill_kv_full");
         const int warmups = bench::ParseNonnegative(argv[5]);
         const int repeats = bench::ParseNonnegative(argv[6]);
         bench::Require(repeats > 0, "rounds must be positive");
         bench::Require(warmups <= std::numeric_limits<int>::max() - repeats, "warmups + rounds must fit int");
         const std::string_view mode_name = argv[7];
-        bench::Require(mode_name == "full_slots" || mode_name == "kv_full" || mode_name == "kv_one_free_page",
-                       "mode must be full_slots, kv_full, or kv_one_free_page");
-        const auto mode = mode_name == "full_slots" ? bench::WaitingQueueMode::kFullSlots
-                          : mode_name == "kv_full"  ? bench::WaitingQueueMode::kKvFull
-                                                    : bench::WaitingQueueMode::kKvOneFreePage;
+        bench::Require(mode_name == "full_slots" || mode_name == "kv_full" || mode_name == "kv_one_free_page" ||
+                           mode_name == "short_prefill_kv_full",
+                       "mode must be full_slots, kv_full, kv_one_free_page, or short_prefill_kv_full");
+        const auto mode = mode_name == "full_slots"         ? bench::WaitingQueueMode::kFullSlots
+                          : mode_name == "kv_full"          ? bench::WaitingQueueMode::kKvFull
+                          : mode_name == "kv_one_free_page" ? bench::WaitingQueueMode::kKvOneFreePage
+                                                            : bench::WaitingQueueMode::kShortPrefillKvFull;
         bench::Run(bench::WaitingQueueConfig{.active_requests = bench::ParseNonnegative(argv[1]),
                                              .waiting_requests = bench::ParseNonnegative(argv[2]),
                                              .context_tokens = bench::ParseNonnegative(argv[3]),

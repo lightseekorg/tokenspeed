@@ -81,6 +81,9 @@ HOST_REGISTER_FUNCTION = "tokenspeed::HostCache::CacheHostBlock("
 WAITING_KV_ONE_FREE_PAGE_FUNCTIONS = (
     "tokenspeed::benchmark::WaitingQueueWorkload::RunKvOneFreePageRound(",
 )
+WAITING_SHORT_PREFILL_KV_FULL_FUNCTIONS = (
+    "tokenspeed::benchmark::WaitingQueueWorkload::RunShortPrefillKvFullRound(",
+)
 AGED_ADMIT_FUNCTIONS = ("tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(",)
 HIT_REACQUIRE_FUNCTIONS = (
     "tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(",
@@ -404,6 +407,24 @@ INSTRUCTION_CASES = (
         WAITING_KV_ONE_FREE_PAGE_METRICS,
     ),
     InstructionCase(
+        "waiting_short_prefill_kv_full_256",
+        WAITING_QUEUE,
+        ("8", "256", "256", "1", "short_prefill_kv_full"),
+        2,
+        6,
+        WAITING_SHORT_PREFILL_KV_FULL_FUNCTIONS,
+        WAITING_KV_ONE_FREE_PAGE_METRICS,
+    ),
+    InstructionCase(
+        "waiting_short_prefill_kv_full_1024",
+        WAITING_QUEUE,
+        ("8", "1024", "256", "1", "short_prefill_kv_full"),
+        2,
+        6,
+        WAITING_SHORT_PREFILL_KV_FULL_FUNCTIONS,
+        WAITING_KV_ONE_FREE_PAGE_METRICS,
+    ),
+    InstructionCase(
         "aged_cache_128_dspark",
         AGED_CACHE,
         ("128", "dspark", "128", "2048", "2", "20", "1024"),
@@ -712,6 +733,22 @@ SCALING_CHECKS = (
         "waiting_kv_one_free_page_1024",
         4.50,
         "kv_one_free_page bypass scan scales at most linearly with waiting queue length",
+    ),
+    ScalingCheck(
+        "waiting_queue_short_prefill_kv_full_admit",
+        "admit",
+        "waiting_short_prefill_kv_full_256",
+        "waiting_short_prefill_kv_full_1024",
+        1.10,
+        "short_prefill_first kv_full stops scanning queued prompts after the first capacity-blocked admission",
+    ),
+    ScalingCheck(
+        "waiting_queue_short_prefill_kv_full_step",
+        "step",
+        "waiting_short_prefill_kv_full_256",
+        "waiting_short_prefill_kv_full_1024",
+        4.50,
+        "short_prefill_first overdue kv_full decode rounds scale at most linearly with waiting queue length",
     ),
     ScalingCheck(
         "aged_cache_admit_vs_parents",
