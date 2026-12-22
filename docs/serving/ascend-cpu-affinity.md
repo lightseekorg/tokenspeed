@@ -124,7 +124,7 @@ placement on Ascend.
 export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=false
 ```
 
-Ascend and NVIDIA share this switch, which defaults to `true`. Each platform
+Ascend, NVIDIA and ROCm share this switch, which defaults to `true`. Each platform
 sets affinity before starting each scheduler or encode worker. NVIDIA uses the
 visible GPU's NUMA-local CPU list, respecting the order in `CUDA_VISIBLE_DEVICES`.
 A shutdown signal during NVIDIA locality discovery stops the headless launcher's
@@ -133,8 +133,11 @@ If the locality query fails for one visible device, its worker inherits the
 launcher's CPU mask and the other
 workers use their available GPU-local masks. When a taskset or container
 cpuset already restricts the launcher, all NVIDIA workers inherit that mask.
-Ascend partitions its allowed CPUs as described below. ROCm workers inherit
-the launcher's mask.
+Ascend partitions its allowed CPUs as described below. ROCm workers divide the
+allowed CPUs that are local to their GPUs: each worker gets an equal number of
+whole physical cores, also inside a taskset or container cpuset. When the
+allowed CPUs cannot give each ROCm worker a local core, or a GPU's local CPUs
+are unknown, all ROCm workers inherit the launcher's mask.
 
 When upgrading, replace `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` with
 `TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` in Ascend launch scripts. Ascend

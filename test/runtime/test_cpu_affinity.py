@@ -23,8 +23,10 @@ import signal
 import time
 from contextlib import contextmanager, nullcontext
 from test.ci_system.ci_register import register_cuda_ci
+from types import SimpleNamespace
 
 import pytest
+from tokenspeed_kernel import _amd_worker_affinity as amd_affinity
 from tokenspeed_kernel import _nvidia_worker_affinity as nvidia_affinity
 from tokenspeed_kernel import platform as kernel_platform
 
@@ -127,16 +129,12 @@ def test_gpu_spawn_uses_node_local_visible_id(monkeypatch, nvidia_launcher):
     assert nvidia_launcher == set(range(8))
 
 
-@pytest.mark.parametrize(
-    "mode", ["off", "restricted", "late_taskset", "rocm", "unknown"]
-)
+@pytest.mark.parametrize("mode", ["off", "restricted", "late_taskset", "unknown"])
 def test_gpu_preserves_inherited_mask(monkeypatch, nvidia_launcher, mode):
     if mode == "off":
         monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
     if mode == "restricted":
         nvidia_launcher.difference_update({0, 1})
-    if mode == "rocm":
-        monkeypatch.setattr(kernel_platform.torch.version, "hip", "7")
     mapping = Mapping(rank=0, world_size=1, base_gpu_id=2 if mode == "unknown" else 0)
     start = prepare_worker_start_context("cuda", mapping, 1, nullcontext)
     if mode == "late_taskset":
@@ -145,6 +143,89 @@ def test_gpu_preserves_inherited_mask(monkeypatch, nvidia_launcher, mode):
     with start(mapping):
         assert nvidia_launcher == expected
     assert nvidia_launcher == expected
+
+
+@pytest.fixture
+def amd_launcher(tmp_path, monkeypatch, nvidia_cpus):
+    """A ROCm build on two host nodes with two GPUs and four 2-thread cores
+    each: core c holds CPUs c and c + 8, and cores 0-3 are on node 0."""
+    nvidia_cpus.update(range(16))
+    monkeypatch.setattr(kernel_platform.torch.version, "cuda", None)
+    monkeypatch.setattr(kernel_platform.torch.version, "hip", "7")
+    for cpu in range(16):
+        topology = tmp_path / f"cpu{cpu}" / "topology"
+        topology.mkdir(parents=True)
+        siblings = f"{cpu % 8},{cpu % 8 + 8}\n"
+        (topology / "thread_siblings_list").write_text(siblings)
+    monkeypatch.setattr(amd_affinity, "_CPU_ROOT", tmp_path)
+    nodes = [[*range(0, 4), *range(8, 12)], [*range(4, 8), *range(12, 16)]]
+    monkeypatch.setattr(
+        amd_affinity,
+        "run_device_probe",
+        lambda _, ids, *, stop_requested: [nodes[i // 2] for i in ids],
+    )
+    return nvidia_cpus
+
+
+def _amd_worker_masks(launcher, world_size=4):
+    start = prepare_worker_start_context(
+        "cuda", Mapping(world_size=world_size), world_size, nullcontext
+    )
+    before = launcher.copy()
+    masks = []
+    for rank in range(world_size):
+        with start(Mapping(rank=rank, world_size=world_size)):
+            masks.append(launcher.copy())
+        assert launcher == before
+    return masks
+
+
+@pytest.mark.parametrize(
+    "allowed,expected",
+    [
+        (range(16), [{0, 1, 8, 9}, {2, 3, 10, 11}, {4, 5, 12, 13}, {6, 7, 14, 15}]),
+        # A restricted launcher: node 0 has one thread per core, node 1 a spare core.
+        ([0, 1, 4, 5, 6, 12, 13, 14], [{0}, {1}, {4, 12}, {5, 13}]),
+    ],
+    ids=["unrestricted", "restricted"],
+)
+def test_rocm_workers_divide_the_allowed_cpus_near_their_gpu(
+    amd_launcher, allowed, expected
+):
+    amd_launcher.intersection_update(allowed)
+    assert _amd_worker_masks(amd_launcher) == expected
+
+
+@pytest.mark.parametrize("mode", ["off", "one_core_for_two", "remote_only", "no_probe"])
+def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
+    monkeypatch, amd_launcher, mode
+):
+    if mode == "off":
+        monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
+    if mode == "one_core_for_two":
+        amd_launcher.difference_update({1, 2, 3, 9, 10, 11})
+    if mode == "remote_only":
+        amd_launcher.difference_update({*range(4), *range(8, 12)})
+    if mode == "no_probe":
+        monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: None)
+    assert _amd_worker_masks(amd_launcher) == [amd_launcher] * 4
+
+
+def test_rocm_local_cpus_follow_the_visible_device_order(tmp_path, monkeypatch):
+    # Visible device 0 is the GPU at the higher PCI address.
+    for bus, cpus in ((0x16, "0-1,4\n"), (0xF6, "2-3\n")):
+        device = tmp_path / f"0000:{bus:02x}:00.0"
+        device.mkdir()
+        (device / "local_cpulist").write_text(cpus)
+    monkeypatch.setattr(amd_affinity, "_PCI_ROOT", tmp_path)
+    monkeypatch.setattr(
+        kernel_platform.torch.cuda,
+        "get_device_properties",
+        lambda i: SimpleNamespace(
+            pci_domain_id=0, pci_bus_id=(0xF6, 0x16)[i], pci_device_id=0
+        ),
+    )
+    assert amd_affinity._read_local_cpus((0, 1)) == [[2, 3], [0, 1, 4]]
 
 
 def test_nvidia_permission_errors_propagate(monkeypatch, nvidia_launcher):
