@@ -34,6 +34,11 @@ if ! command -v cargo > /dev/null 2>&1; then
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
             sh -s -- -y --profile minimal --default-toolchain stable
     fi
+    # Select the minimal toolchain so rustup won't fetch rustfmt and clippy for
+    # the wheel. Also do this when reusing an earlier install, because the wheel
+    # cache key includes this variable. Runners with cargo already on PATH must
+    # keep the environment used to compute their key.
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
 cargo --version
