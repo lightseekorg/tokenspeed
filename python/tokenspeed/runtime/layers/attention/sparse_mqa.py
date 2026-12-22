@@ -52,6 +52,7 @@ KV cache storage (through ``PagedAttention.store_latent`` -> attention prologue)
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
@@ -131,18 +132,18 @@ class SparseMQAPrefillGeometry:
         placement: The cache placement it was built for, which scores no
             workspace; ``None`` for an unsharded cache.
         num_tokens: Extend tokens (query rows).
-        seq_lens: Per-request visible length, prefix plus extend.
-        max_seq_len: Longest ``seq_lens``.
+        max_seq_len: Longest per-request visible length, prefix plus extend.
         row_starts: Per-row start of its request in the flattened history.
         row_ends: Per-row end (exclusive) of its visible candidates.
         kv_seq_lens: Per-row visible candidates (causal).
         row_requests: Per-row request index.
         candidate_lens_cpu: ``kv_seq_lens`` on the host.
         page_table: Index-K page table cut to ``max_seq_len``.
-        every_candidate: Every row has at most ``index_topk`` candidates.
-        kv_workspace_slots: Per-history-token slots for scoring, or ``None``
-            under a placement or when every row keeps all candidates and the
-            paged path maps them.
+        selection: On an unsharded cache where every row has at most
+            ``index_topk`` candidates, every row's top-k slots and counts,
+            which are the same for every layer; ``None`` otherwise.
+        kv_workspace_slots: Per-history-token slots when the layers score
+            their top-k on an unsharded cache; ``None`` otherwise.
         dcp_index: Under a placement, the rows' KVP index metadata, which is
             layer-invariant (:class:`DCPIndexMetadata`); ``None`` otherwise.
     """
@@ -151,7 +152,6 @@ class SparseMQAPrefillGeometry:
     index_topk: int
     placement: CachePlacement | None
     num_tokens: int
-    seq_lens: torch.Tensor
     max_seq_len: int
     row_starts: torch.Tensor
     row_ends: torch.Tensor
@@ -159,7 +159,7 @@ class SparseMQAPrefillGeometry:
     row_requests: torch.Tensor
     candidate_lens_cpu: torch.Tensor
     page_table: torch.Tensor
-    every_candidate: bool
+    selection: tuple[torch.Tensor, torch.Tensor] | None
     kv_workspace_slots: torch.Tensor | None
     dcp_index: DCPIndexMetadata | None
 
@@ -225,27 +225,40 @@ def _build_prefill_geometry(
         device=device, dtype=torch.int32
     )
     every_candidate = int(candidate_lens_cpu.max().item()) <= index_topk
-    # A placement maps its positions through the page table. Unscored rows do
-    # too when the top-k width admits prefill_topk_to_global_slots's paged path
-    # (a multiple of 64); scoring reads the history's slots.
-    kv_workspace_slots = (
-        None
-        if placement is not None or (every_candidate and index_topk % 64 == 0)
-        else build_prefill_kv_workspace_slots(
-            page_table=page_table,
-            seq_lens=seq_lens,
-            max_seq_len=max_seq_len,
-            page_size=page_size,
-            device=device,
-            num_tokens=int(seq_lens_cpu.sum().item()),
-        )
+    workspace = partial(
+        build_prefill_kv_workspace_slots,
+        page_table=page_table,
+        seq_lens=seq_lens,
+        max_seq_len=max_seq_len,
+        page_size=page_size,
+        device=device,
+        num_tokens=int(seq_lens_cpu.sum().item()),
     )
+    selection = None
+    kv_workspace_slots = None
+    if placement is None and every_candidate:
+        # Every candidate is the selection whatever the layer. Positions map
+        # through the page table alone when the top-k width admits
+        # prefill_topk_to_global_slots's paged path (a multiple of 64).
+        positions, topk_lens = _select_every_candidate(row_starts, row_ends, index_topk)
+        topk_slots = prefill_topk_to_global_slots(
+            positions=positions,
+            kv_workspace_slots=None if index_topk % 64 == 0 else workspace(),
+            row_starts=row_starts,
+            page_table=page_table,
+            page_size=page_size,
+            row_requests=row_requests,
+        )
+        selection = (topk_slots, topk_lens)
+    elif placement is None:
+        # Scoring reads the history's slots; a placement maps its positions
+        # through the page table.
+        kv_workspace_slots = workspace()
     return SparseMQAPrefillGeometry(
         source=chunk_meta,
         index_topk=index_topk,
         placement=placement,
         num_tokens=num_tokens,
-        seq_lens=seq_lens,
         max_seq_len=max_seq_len,
         row_starts=row_starts,
         row_ends=row_ends,
@@ -253,7 +266,7 @@ def _build_prefill_geometry(
         row_requests=row_requests,
         candidate_lens_cpu=candidate_lens_cpu,
         page_table=page_table,
-        every_candidate=every_candidate,
+        selection=selection,
         kv_workspace_slots=kv_workspace_slots,
         dcp_index=None,
     )
@@ -899,16 +912,13 @@ class Mistral5SparseMQAAttention(nn.Module):
                 row_requests=row_requests,
             )
         else:
-            kv_workspace_slots = geometry.kv_workspace_slots
-            if geometry.every_candidate:
-                positions, topk_lens = _select_every_candidate(
-                    row_starts, row_ends, self.index_topk
-                )
+            if geometry.selection is not None:
+                topk_slots, topk_lens = geometry.selection
             else:
                 positions, topk_lens = dsa_prefill_topk(
                     q_idx,
                     w_idx,
-                    kv_workspace_slots,
+                    geometry.kv_workspace_slots,
                     row_starts,
                     row_ends,
                     logits_dtype=self.indexer_logits_dtype,
@@ -922,14 +932,14 @@ class Mistral5SparseMQAAttention(nn.Module):
                     slot_order=self.slot_order,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
                 )
-            topk_slots = prefill_topk_to_global_slots(
-                positions=positions,
-                kv_workspace_slots=kv_workspace_slots,
-                row_starts=row_starts,
-                page_table=page_table,
-                page_size=page_size,
-                row_requests=row_requests,
-            )
+                topk_slots = prefill_topk_to_global_slots(
+                    positions=positions,
+                    kv_workspace_slots=geometry.kv_workspace_slots,
+                    row_starts=row_starts,
+                    page_table=page_table,
+                    page_size=page_size,
+                    row_requests=row_requests,
+                )
 
         return ctx.attn_backend.forward_sparse_prefill(
             q=q,

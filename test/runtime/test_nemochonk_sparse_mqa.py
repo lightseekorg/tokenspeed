@@ -33,12 +33,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
+    SparseTopKShare,
+)
 from tokenspeed.runtime.layers.attention.backends.paged.dsa import (  # noqa: E402
     DSABackend,
 )
@@ -399,6 +403,147 @@ def test_sparse_mqa_kvp_decode_index_is_reused_only_for_the_same_rows() -> None:
     ):
         assert _reusable_decode_index(record, **{**same, **change}) is None
     assert _reusable_decode_index(None, **same) is None
+
+
+_KVP_TOPK = 16
+_KVP_PLACEMENT = CachePlacement(
+    block_granularity=64, virtual_block_count=8, group=(0, 1), rank=0
+)
+
+
+@pytest.fixture
+def kvp_recorded(monkeypatch):
+    """Count KVP index builds and record what every select receives; the
+    kernels the GPU-less host lacks return fixed shapes."""
+    import tokenspeed.runtime.layers.attention.sparse_mqa as sparse_mqa_module
+
+    builds, selects = [], []
+
+    def build(q, weights, index_k_cache, page_table, requests, causal, **kwargs):
+        metadata = DCPIndexMetadata(
+            page_table=page_table,
+            local_page_table=page_table.clone(),
+            query_requests=requests.contiguous(),
+            causal_lens=causal.contiguous(),
+            pages=None,
+            placement=kwargs["placement"],
+            logits_dtype=kwargs["logits_dtype"],
+        )
+        builds.append(metadata)
+        return metadata
+
+    def select(q, weights, index_k_cache, metadata, **kwargs):
+        selects.append(metadata)
+        rows = q.shape[0]
+        return (
+            torch.zeros((rows, _KVP_TOPK), dtype=torch.int32, device=q.device),
+            torch.zeros(rows, dtype=torch.int32, device=q.device),
+        )
+
+    def expand(seq_lens, *, k, requests_out, ends_out):
+        requests_out.copy_(
+            torch.arange(seq_lens.numel(), device=seq_lens.device).repeat_interleave(k)
+        )
+        ends_out.copy_(seq_lens.repeat_interleave(k))
+
+    def to_global(**kwargs):
+        positions = kwargs.get("positions", kwargs.get("local_topk_offsets"))
+        lens = torch.zeros(positions.shape[0], dtype=torch.int32)
+        return positions if "positions" in kwargs else (positions, lens)
+
+    monkeypatch.setattr(sparse_mqa_module, "build_dcp_index_metadata", build)
+    monkeypatch.setattr(sparse_mqa_module, "select_dsa_topk", select)
+    monkeypatch.setattr(sparse_mqa_module, "expand_k_row_requests", expand)
+    monkeypatch.setattr(sparse_mqa_module, "local_topk_to_global_slots", to_global)
+    monkeypatch.setattr(sparse_mqa_module, "prefill_topk_to_global_slots", to_global)
+    return builds, selects
+
+
+def _kvp_layer(layer_id: int) -> Mistral5SparseMQAAttention:
+    """A sparse MQA layer with the fields its top-k reads, without weights."""
+    layer = object.__new__(Mistral5SparseMQAAttention)
+    nn.Module.__init__(layer)
+    layer.attn = SimpleNamespace(layer_id=layer_id)
+    layer.index_topk = _KVP_TOPK
+    layer.indexer_logits_dtype = torch.float32
+    layer.num_local_heads = 2
+    layer.head_dim = 8
+    return layer
+
+
+def _kvp_ctx(device: str, *, decode_metadata=None, chunk_meta=None):
+    """The routed backend surface sparse MQA reads, for one forward under a
+    two-rank placement; its sparse attention returns the queries."""
+    backend = SimpleNamespace(
+        forward_decode_metadata=decode_metadata,
+        chunked_prefill_metadata=chunk_meta,
+        cache_placement=lambda layer: _KVP_PLACEMENT,
+        sparse_topk=SparseTopKShare(),
+        is_draft=False,
+        history_prefill_plan=lambda: None,
+        forward_sparse_decode=lambda **kw: kw["q"].flatten(1),
+        forward_sparse_prefill=lambda **kw: kw["q"].flatten(1),
+    )
+    pool = SimpleNamespace(
+        get_index_k_buffer=lambda layer_id: torch.zeros(1, dtype=torch.uint8),
+        index_k_page_size=64,
+        index_k_format="fp8_scaled",
+    )
+    return SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool, num_extends=0)
+
+
+def _kvp_inputs(rows: int, device: str):
+    q = torch.zeros(rows, 2, 8, device=device)
+    q_idx = torch.zeros(rows, 4, 128, device=device)
+    w_idx = torch.zeros(rows, 4, device=device)
+    return {"q": q, "q_idx": q_idx, "w_idx": w_idx, "idx_scale": 1.0}
+
+
+def test_sparse_mqa_kvp_decode_builds_its_index_once_per_forward(kvp_recorded):
+    """Two sparse MQA layers of one KVP decode share the first one's index
+    metadata; the next forward's metadata builds its own."""
+    builds, selects = kvp_recorded
+    seq_lens = torch.tensor([9, 300], dtype=torch.int32)
+    page_table = torch.arange(2, 12, dtype=torch.int32).view(2, 5)
+
+    def forward():
+        metadata = SimpleNamespace(
+            page_table=page_table, seq_lens_k=seq_lens, num_extends=0
+        )
+        ctx = _kvp_ctx("cpu", decode_metadata=metadata)
+        ctx.bs = 2
+        for layer_id in (1, 3):
+            _kvp_layer(layer_id)._forward_decode(ctx=ctx, **_kvp_inputs(4, "cpu"))
+
+    forward()
+    assert len(builds) == 1
+    assert selects == [builds[0], builds[0]]
+    forward()
+    assert len(builds) == 2
+    assert selects[2:] == [builds[1], builds[1]]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="uploads through pinned memory"
+)
+def test_sparse_mqa_kvp_prefill_builds_its_index_once_per_forward(kvp_recorded):
+    """Two sparse MQA layers of one KVP prefill share the first one's row
+    geometry and index metadata, and score no workspace."""
+    builds, selects = kvp_recorded
+    chunk_meta = SimpleNamespace(
+        page_table=torch.arange(2, 12, dtype=torch.int32, device="cuda").view(2, 5),
+        extend_prefix_lens_cpu=[0, 4],
+        extend_prefix_lens=None,
+        extend_seq_lens_cpu=[3, 5],
+    )
+    ctx = _kvp_ctx("cuda", chunk_meta=chunk_meta)
+    for layer_id in (1, 3):
+        _kvp_layer(layer_id)._forward_prefill(ctx=ctx, **_kvp_inputs(8, "cuda"))
+    geometry = ctx.attn_backend.sparse_topk.prefill
+    assert len(builds) == 1
+    assert selects == [builds[0], builds[0]]
+    assert geometry.dcp_index is builds[0]
+    assert geometry.kv_workspace_slots is None and geometry.selection is None
 
 
 def test_nemochonk_cache_refuses_a_bf16_gdp_state() -> None:
@@ -990,9 +1135,13 @@ def test_sparse_mqa_batched_prefill_vs_reference(
     assert workspaces == ([sum(lens)] if scored else [])
 
     # A later layer of the same forward reads the rows the first one built:
-    # it scores its own top-k but builds no second geometry or workspace.
+    # it scores its own top-k (or takes the shared selection) but builds no
+    # second geometry or workspace.
     geometry = router.sparse_topk.prefill
     assert isinstance(geometry, SparseMQAPrefillGeometry)
+    # Rows that keep every candidate share one selection across layers.
+    assert (geometry.selection is None) is scored
+    assert (geometry.kv_workspace_slots is not None) is scored
     out_later = mixer(torch.cat(xs), positions, ctx)
     assert router.sparse_topk.prefill is geometry
     torch.testing.assert_close(out_later[: lens[0]], refs[0], rtol=2e-2, atol=2e-2)
@@ -1102,6 +1251,20 @@ def _check_nemochonk_memory_release_resume() -> None:
             ext_pre = torch.tensor([0], dtype=torch.int64, device=device)
             pos_pre = torch.arange(prefill_len, dtype=torch.int64, device=device)
             pos_dec = torch.tensor([prefill_len], dtype=torch.int64, device=device)
+            # A second request past the top-k width, on its own pages: its
+            # layers score, so the forward's prefill geometry holds a workspace.
+            scored_len = 2095
+            scored_pages_cpu = torch.arange(
+                4,
+                4 + math.ceil(scored_len / NEMOCHONK_PREFIX_GRANULARITY),
+                dtype=torch.int32,
+            ).unsqueeze(0)
+            scored_pages = scored_pages_cpu.to(device)
+            scored_req = torch.tensor([2], dtype=torch.int64, device=device)
+            x_scored = torch.randn(scored_len, 512, dtype=torch.bfloat16, device=device)
+            seq_scored = torch.tensor([scored_len], dtype=torch.int32, device=device)
+            ext_scored = torch.tensor([scored_len], dtype=torch.int64, device=device)
+            pos_scored = torch.arange(scored_len, dtype=torch.int64, device=device)
 
         kv_ptr = pool.get_key_buffer(1).data_ptr()
         idx_ptr = pool.get_index_k_buffer(1).data_ptr()
@@ -1163,11 +1326,47 @@ def _check_nemochonk_memory_release_resume() -> None:
             del out
             return result
 
+        def run_scored_prefill() -> None:
+            """A prefill that leaves its geometry, with a workspace, on the
+            share when it ends, as a forward before a release does."""
+            router.init_forward_metadata(
+                1,
+                1,
+                scored_req,
+                seq_scored,
+                ForwardMode.EXTEND,
+                block_tables={FULL_ATTENTION: scored_pages},
+                block_tables_cpu={FULL_ATTENTION: scored_pages_cpu},
+                extend_seq_lens=ext_scored,
+                extend_seq_lens_cpu=ext_scored.cpu(),
+                extend_prefix_lens=ext_pre,
+                extend_prefix_lens_cpu=ext_pre.cpu(),
+                extend_with_prefix=False,
+                extend_replay_lens_cpu=torch.zeros(1, dtype=torch.int64),
+                extend_prompt_lens_cpu=ext_scored.cpu(),
+                query_shard=None,
+            )
+            ctx_scored = ForwardContext(
+                forward_mode=ForwardMode.EXTEND,
+                bs=1,
+                num_extends=1,
+                input_num_tokens=scored_len,
+                output_layout=None,
+                token_to_kv_pool=pool,
+                attn_backend=router,
+            )
+            out = mixer(x_scored, pos_scored, ctx_scored)
+            del out
+            assert router.sparse_topk.prefill.kv_workspace_slots is not None
+
         with kernel_warmup(enabled=True):
             expected_dec = run_prefill_and_decode()
+            run_scored_prefill()
 
         for cycle in range(3):
+            run_scored_prefill()
             router.prepare_kv_release()
+            assert router.sparse_topk.prefill is None
             torch.cuda.synchronize()
             torch._C._cuda_clearCublasWorkspaces()
             torch.cuda.empty_cache()
