@@ -485,7 +485,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
     const auto hashes = request->PromptPrefixHashes().first(static_cast<std::size_t>(candidate_prefix_pages));
     match.candidate_prefix_hashes = hashes;
     auto& prepared_keys = request->GetIf<fsm::Submitted>()->admission.prefix_keys;
-    if (!prepared_keys) {
+    if (!coordinator_.Prober().PreparedKeysCover(prepared_keys, hashes.size())) {
         prepared_keys = coordinator_.Prober().PreparePrefixKeys(hashes);
     }
     // The KV walk stops at the probe bound; the D role also reads the prompt's

@@ -25,37 +25,110 @@
 //! it: fixed-width little-endian values, flags as one byte, and sequences
 //! after their length as a `u64`.
 
-/// Builds a payload.
+use sha2::{Digest as _, Sha256};
+
+/// Streaming byte sink backing [`SinkWriter`].
+pub(crate) trait ByteSink {
+    fn push_byte(&mut self, byte: u8);
+    fn push_bytes(&mut self, bytes: &[u8]);
+    fn reserve_bytes(&mut self, _additional: usize) {}
+}
+
+impl ByteSink for Vec<u8> {
+    fn push_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn reserve_bytes(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+}
+
+/// Zero-heap-allocation streaming SHA-256 sink so digest computation shares the
+/// exact same canonical serialization code as [`Writer`]. Delegates buffering
+/// directly to `sha2::Sha256`'s internal 64-byte block buffer.
+#[derive(Default)]
+pub(crate) struct Sha256Sink(Sha256);
+
+impl Sha256Sink {
+    fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+impl ByteSink for Sha256Sink {
+    #[inline]
+    fn push_byte(&mut self, byte: u8) {
+        self.0.update([byte]);
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+}
+
+/// Builds a payload into any [`ByteSink`].
 #[derive(Debug, Default)]
-pub(crate) struct Writer(Vec<u8>);
+pub(crate) struct SinkWriter<S>(S);
+
+/// Builds an in-memory payload.
+pub(crate) type Writer = SinkWriter<Vec<u8>>;
+
+/// Computes the canonical SHA-256 digest without allocating a frame buffer.
+pub(crate) type Sha256Writer = SinkWriter<Sha256Sink>;
 
 impl Writer {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl Sha256Writer {
+    pub(crate) fn new_sha256() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn finish_sha256(self) -> [u8; 32] {
+        self.0.finish()
+    }
+}
+
+impl<S: ByteSink> SinkWriter<S> {
     pub(crate) fn u8(&mut self, value: u8) {
-        self.0.push(value);
+        self.0.push_byte(value);
     }
 
     pub(crate) fn fixed(&mut self, value: &[u8]) {
-        self.0.extend_from_slice(value);
+        self.0.push_bytes(value);
     }
 
     pub(crate) fn flag(&mut self, value: bool) {
-        self.0.push(u8::from(value));
+        self.0.push_byte(u8::from(value));
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.push_bytes(&value.to_le_bytes());
     }
 
     pub(crate) fn u64(&mut self, value: u64) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.push_bytes(&value.to_le_bytes());
     }
 
     pub(crate) fn i64(&mut self, value: i64) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.push_bytes(&value.to_le_bytes());
     }
 
     /// A sequence's length.
@@ -66,26 +139,39 @@ impl Writer {
     /// Bytes, after their length.
     pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.count(bytes.len());
-        self.0.extend_from_slice(bytes);
+        self.0.push_bytes(bytes);
     }
 
     pub(crate) fn i32s(&mut self, values: &[i32]) {
         self.count(values.len());
-        for value in values {
-            self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.reserve_bytes(values.len().saturating_mul(4));
+        let mut chunks = values.chunks_exact(16);
+        let mut block = [0u8; 64];
+        for chunk in &mut chunks {
+            for (slot, &value) in block.chunks_exact_mut(4).zip(chunk) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            self.0.push_bytes(&block);
+        }
+        for &value in chunks.remainder() {
+            self.0.push_bytes(&value.to_le_bytes());
         }
     }
 
     pub(crate) fn f64s(&mut self, values: &[f64]) {
         self.count(values.len());
+        self.0.reserve_bytes(values.len().saturating_mul(8));
         for value in values {
-            self.0.extend_from_slice(&value.to_le_bytes());
+            self.0.push_bytes(&value.to_le_bytes());
         }
     }
 
     pub(crate) fn flags(&mut self, values: &[bool]) {
         self.count(values.len());
-        self.0.extend(values.iter().map(|&value| u8::from(value)));
+        self.0.reserve_bytes(values.len());
+        for &value in values {
+            self.0.push_byte(u8::from(value));
+        }
     }
 
     /// `value` behind a presence flag.
@@ -94,10 +180,6 @@ impl Writer {
         if let Some(value) = value {
             write(self, value);
         }
-    }
-
-    pub(crate) fn finish(self) -> Vec<u8> {
-        self.0
     }
 }
 
@@ -202,6 +284,10 @@ impl<'a> Reader<'a> {
         self.0.is_empty()
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
     /// `value`, if nothing is left to read.
     pub(crate) fn finish<T>(self, value: T) -> Option<T> {
         self.0.is_empty().then_some(value)
@@ -214,6 +300,7 @@ mod tests {
 
     #[test]
     fn values_round_trip_and_a_cut_payload_does_not_read() {
+        let long_i32s: Vec<i32> = (-20..20).collect();
         let mut out = Writer::new();
         out.u8(7);
         out.flag(true);
@@ -222,6 +309,7 @@ mod tests {
         out.i64(-5);
         out.bytes(b"abc");
         out.i32s(&[-1, 2]);
+        out.i32s(&long_i32s);
         out.f64s(&[0.5]);
         out.flags(&[true, false]);
         out.option(Some(3_i64), Writer::i64);
@@ -237,6 +325,7 @@ mod tests {
                 reader.u64()?,
                 reader.i64()?,
                 reader.bytes()?.to_vec(),
+                reader.i32s()?,
                 reader.i32s()?,
                 reader.f64s()?,
                 reader.flags()?,
@@ -255,6 +344,7 @@ mod tests {
                 -5,
                 b"abc".to_vec(),
                 vec![-1, 2],
+                long_i32s,
                 vec![0.5],
                 vec![true, false],
                 Some(3),
@@ -278,5 +368,35 @@ mod tests {
         out.count(1);
         out.u8(2);
         assert_eq!(Reader::new(&out.finish()).flags(), None);
+    }
+
+    #[test]
+    fn sha256_sink_matches_writer_across_block_boundaries() {
+        let cases: &[&[&[u8]]] = &[
+            // Exact 64-byte SHA-256 block fill followed by single-byte push_byte.
+            &[&[0x11; 64], &[0x22]],
+            // Partial block + exact complement to 64 bytes + single-byte push_byte.
+            &[&[0x33; 19], &[0x44; 45], &[0x55]],
+            // Large multi-block push_bytes aligned and unaligned to 64-byte blocks.
+            &[&[0x66; 4096]],
+            &[&[0x77; 17], &[0x88; 4096], &[0x99; 5000], &[0xAA; 13]],
+            // Single-byte push_byte interleaved with large multi-block push_bytes.
+            &[&[0xAB; 4095], &[0xCD], &[0xEF; 4097]],
+        ];
+        for chunks in cases {
+            let mut w = Writer::new();
+            let mut s = Sha256Writer::new_sha256();
+            for chunk in *chunks {
+                if chunk.len() == 1 {
+                    w.u8(chunk[0]);
+                    s.u8(chunk[0]);
+                } else {
+                    w.fixed(chunk);
+                    s.fixed(chunk);
+                }
+            }
+            let expected: [u8; 32] = Sha256::digest(w.finish()).into();
+            assert_eq!(s.finish_sha256(), expected);
+        }
     }
 }
