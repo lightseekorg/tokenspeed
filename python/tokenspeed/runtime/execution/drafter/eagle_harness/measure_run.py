@@ -62,8 +62,12 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_query_dtype,
     tree_window_attention,
 )
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_sampled_max_rows,
+)
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    TREE_REJECTION_SAMPLING_BACKENDS,
     check_chain_measure_shape,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
@@ -523,6 +527,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             check_chain_measure_shape(args.num_steps, args.num_draft_tokens)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    sampled_rows = eagle_harness_sampled_max_rows()
+    if (
+        args.sampling_backend in TREE_REJECTION_SAMPLING_BACKENDS
+        and args.max_bs * args.topk > sampled_rows
+    ):
+        # The engine refuses it too, but only once the driver has loaded.
+        raise SystemExit(
+            f"--max-bs * --topk must be <= {sampled_rows} under --sampling-backend "
+            f"{args.sampling_backend} (the rows a sampled round draws per depth), "
+            f"got {args.max_bs} * {args.topk}: lower --max-bs or measure argmax "
+            "rounds with --sampling-backend greedy"
+        )
     return args
 
 

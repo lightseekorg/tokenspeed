@@ -342,6 +342,38 @@ def test_measure_run_engine_samples_as_serving() -> None:
         assert samples_trees(server_args) is (backend != "greedy")
 
 
+def test_measure_run_refuses_sampled_rows_past_the_limit_up_front(
+    monkeypatch,
+) -> None:
+    """Under a tree rejection sampling backend, measure_run refuses more
+    --max-bs * --topk rows than a sampled round draws per depth before its
+    engine starts (the engine refuses them once the driver has loaded);
+    --sampling-backend greedy measures them."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    # AMD CDNA's tree cap, so the row limit binds on every platform.
+    monkeypatch.setattr(measure_run, "max_batch_size", lambda intensity: 256)
+    argv = [
+        "--model", "test/model", "--draft-model", "test/draft", "--run-dir", "/run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "8", "--num-steps", "13",
+        "--num-draft-tokens", "64", "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    assert measure_run.eagle_harness_sampled_max_rows() == 1024
+    assert measure_run.parse_args(argv + ["--max-bs", "128"]).max_bs == 128
+    for backend in ("triton", "flashinfer"):
+        with pytest.raises(
+            SystemExit,
+            match=r"got 256 \* 8: lower --max-bs or measure argmax rounds with "
+            "--sampling-backend greedy",
+        ):
+            measure_run.parse_args(
+                argv + ["--max-bs", "256", "--sampling-backend", backend]
+            )
+    greedy = argv + ["--max-bs", "256", "--sampling-backend", "greedy"]
+    assert measure_run.parse_args(greedy).max_bs == 256
+
+
 @pytest.mark.parametrize(
     ("gpu_memory_mib", "capture_size"),
     [(192_000, DEFAULT_SPECULATIVE_CAPTURE_SIZE), (16_000, 8)],
