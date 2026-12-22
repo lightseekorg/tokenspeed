@@ -18,27 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Compare GVR through owned slots on four GPUs, excluding MQA and MLA."""
+"""Four SM103 GPUs: torchrun --standalone --nproc-per-node=4 test_dsa_multicast.py."""
 
 import os
-from statistics import median
 
+import pytest
 import torch
 import torch.distributed as dist
-from lamport import PAGE, RANK_BYTES, RANKS, ROWS, TOPK, compile_kernels
-from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection import (
-    cute_dsl_select_owned_from_gathered,
-)
-from tokenspeed_kernel.ops.attention.dsa.cute_dsl import _gvr_host, gvr_workspace
-from tokenspeed_kernel.ops.attention.dsa.deep_gemm import _select_dcp_index_candidates
-from tokenspeed_kernel.ops.communication.cute_dsl import (
-    create_ll_exchange_state,
-    cute_dsl_ll_all_gather_floats,
-)
-from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
-from tokenspeed_kernel.platform import pdl_enabled
-
-WIDTH = 160 * 1024 // RANKS
 
 
 def capture(forward, group):
@@ -51,45 +37,41 @@ def capture(forward, group):
     return graph, result
 
 
-def measure(graph, group):
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    for _ in range(8):
-        graph.replay()
-    start.record()
-    for _ in range(160):
-        graph.replay()
-    end.record()
-    end.synchronize()
-    us = torch.tensor(start.elapsed_time(end) * 1000 / 160, dtype=torch.float64)
-    dist.all_reduce(us, op=dist.ReduceOp.MAX, group=group)
-    return us.item()
+def check(group, device):
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast import (
+        PAGE,
+        RANKS,
+        ROWS,
+        TOPK,
+    )
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection import (
+        cute_dsl_select_owned_from_gathered,
+    )
+    from tokenspeed_kernel.ops.attention.dsa.cute_dsl import create_multicast_selection
+    from tokenspeed_kernel.ops.communication.cute_dsl import (
+        create_ll_exchange_state,
+        cute_dsl_ll_all_gather_floats,
+    )
+    from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 
-
-def bench(group, device):
-    if group.size() != RANKS or not pdl_enabled():
-        raise RuntimeError("Requires four ranks and PDL")
+    WIDTH = 160 * 1024 // RANKS
     rank = group.rank()
     gather_fabric_map()
     state = create_ll_exchange_state(
         group,
         device,
         cap_bytes=16,
-        float_cap_bytes=RANK_BYTES,
+        float_cap_bytes=8 << 20,
         score_cap_bytes=0,
         timeout_ns=30_000_000_000,
         eligible=True,
     )
-    if (
-        not state
-        or not state.float_multicast_ptr
-        or state.float_cap_bytes != RANK_BYTES
-    ):
-        raise RuntimeError(
-            "Requires symmetric multicast with one score matrix per rank"
-        )
-    send, receive = compile_kernels(device)
-    workspace = _gvr_host.kernel_view(gvr_workspace(device))
+    assert state is not None
+    os.environ["TOKENSPEED_DSA_MULTICAST"] = str(int(rank != 0))
+    assert create_multicast_selection(group, state) is None
+    os.environ["TOKENSPEED_DSA_MULTICAST"] = "1"
+    selection = create_multicast_selection(group, state)
+    assert selection is not None
     torch.manual_seed(710 + rank)
     logits = torch.randn(ROWS, WIDTH, device=device, dtype=torch.bfloat16)
     starts = torch.zeros(ROWS, device=device, dtype=torch.int32)
@@ -99,7 +81,6 @@ def bench(group, device):
     virtual = (pages * RANKS + rank).expand(ROWS, -1).contiguous()
     table = starts.new_full((ROWS // 6, WIDTH // PAGE * RANKS), -1)
     table[:, rank::RANKS] = pages + 1
-    local = logits.new_empty((ROWS, TOPK))
     gathered = logits.new_empty((RANKS, ROWS, TOPK))
 
     def select(scores, positions):
@@ -116,48 +97,14 @@ def bench(group, device):
             lens_out=torch.empty_like(lengths),
         )
 
-    def baseline():
-        positions, scores = _select_dcp_index_candidates(
-            logits,
-            virtual,
-            lengths,
-            lengths,
-            topk=TOPK,
-            page_size=PAGE,
-            initial_tokens=0,
-            local_tokens=0,
-            scores_out=local,
-        )
-        return positions, *select(scores, positions)
-
     def fused():
-        positions = starts.new_empty((ROWS, TOPK))
-        out, counts = torch.empty_like(positions), torch.empty_like(lengths)
-        ctrl = state.float_ctrl.data_ptr()
-        send(
-            logits,
-            lengths,
-            positions,
-            virtual,
-            state.float_multicast_ptr + rank * RANK_BYTES,
-            ctrl,
-            workspace,
-            starts,
-        )
-        receive(
-            state.float_workspace.data_ptr(),
-            ctrl,
-            state.timeout_ns,
-            rank,
-            positions,
-            table,
-            requests,
-            out,
-            counts,
+        out, counts = starts.new_empty((ROWS, TOPK)), torch.empty_like(lengths)
+        positions = selection.select(
+            logits, lengths, virtual, starts, table, requests, out, counts
         )
         return positions, out, counts
 
-    graphs = {"baseline": capture(baseline, group), "fused": capture(fused, group)}
+    graph, (pos, out, counts) = capture(fused, group)
     # GVR may reorder tied candidates between launches. Reconstruct the
     # scores for this exact emission before comparing the ordered slots.
     columns = torch.arange(WIDTH, device=device)
@@ -175,7 +122,6 @@ def bench(group, device):
                 ).repeat(8)
             )
             logits.masked_fill_(columns[None] >= lengths[:, None], torch.nan)
-        graph, (pos, out, counts) = graphs["fused"]
         for _ in range(3):
             graph.replay()
         offsets = pos.clamp_min(0) // (RANKS * PAGE) * PAGE + pos % PAGE
@@ -193,29 +139,30 @@ def bench(group, device):
         )
         ref_out, ref_counts = select(scores, pos)
         assert torch.equal(out, ref_out) and torch.equal(counts, ref_counts), case
-        assert state.float_ctrl[1].item() == 0
-        assert (state.float_workspace == 255).all()
+        assert selection.ctrl[1].item() == 0
+        assert (selection.buffer[:-16] == 255).all()
         dist.barrier(group=group)
 
-    lengths.fill_(WIDTH)
-    samples = {key: [] for key in graphs}
-    for trial in range(12):
-        logits.normal_()
-        for key in (reversed(graphs) if trial % 2 else graphs):
-            samples[key].append(measure(graphs[key][0], group))
-    if rank == 0:
-        print("Median µs per replay:", {k: median(v) for k, v in samples.items()})
 
-
-if __name__ == "__main__":
-    if not __debug__:
-        raise RuntimeError("Correctness checks require Python assertions")
+@pytest.mark.skipif(
+    os.getenv("WORLD_SIZE") != "4", reason="requires torchrun with four ranks"
+)
+def test_dsa_multicast():
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
+    previous = os.environ.get("TOKENSPEED_DSA_MULTICAST")
     try:
         group = dist.new_group(backend="gloo")
         with torch.no_grad(), torch.cuda.stream(torch.cuda.Stream()):
-            bench(group, device)
+            check(group, device)
     finally:
+        if previous is None:
+            os.environ.pop("TOKENSPEED_DSA_MULTICAST", None)
+        else:
+            os.environ["TOKENSPEED_DSA_MULTICAST"] = previous
         dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    test_dsa_multicast()

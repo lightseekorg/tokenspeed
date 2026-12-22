@@ -191,6 +191,10 @@ class CommBackend(ABC):
         """
         self.all_gather_single(output, input, group)
 
+    def multicast_selection(self, group: Group):
+        """Prepared owned-score multicast for this group, if available."""
+        return None
+
     def prepare_score_gather(
         self,
         shape: tuple[int, int],

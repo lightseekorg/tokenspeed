@@ -139,6 +139,7 @@ class AutoBackend(CommBackend):
         self._shard_exchanges: dict[tuple[Group, int], object] = {}
         # One-hop LL exchanges of small payloads (prepare_small_exchange).
         self._small_exchanges: dict[Group, object] = {}
+        self._multicast_selections: dict[Group, object] = {}
         # One-hop LL broadcasts from a group's first rank (prepare_broadcast).
         self._broadcasts: dict[Group, object] = {}
 
@@ -914,12 +915,16 @@ class AutoBackend(CommBackend):
             )
         if len(group) < 2 or not current_platform().is_nvidia:
             return False
+        from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
+            create_multicast_selection,
+        )
         from tokenspeed_kernel.ops.communication.cute_dsl import (
             create_ll_exchange_state,
         )
 
+        coordination = pg_manager.get_process_group("gloo", group)
         state = create_ll_exchange_state(
-            pg_manager.get_process_group("gloo", group),
+            coordination,
             torch.device("cuda", torch.cuda.current_device()),
             cap_bytes=cap_bytes,
             float_cap_bytes=float_cap_bytes,
@@ -929,8 +934,14 @@ class AutoBackend(CommBackend):
         )
         if state is None:
             return False
+        selection = create_multicast_selection(coordination, state)
+        if selection is not None:
+            self._multicast_selections[group] = selection
         self._small_exchanges[group] = state
         return True
+
+    def multicast_selection(self, group: Group):
+        return self._multicast_selections.get(group)
 
     def owned_scores(self, nbytes: int, group: Group) -> PeerScores | None:
         state = self._small_exchanges.get(group)

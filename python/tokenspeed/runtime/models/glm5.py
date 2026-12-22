@@ -1057,6 +1057,11 @@ class GlmDsaSparseAttentionMixin:
                     local_tokens=0,
                     rider=query_rider,
                     rider_ready=rider_ready,
+                    rider_fork=(
+                        self.decode_topk_fork
+                        if rider_ready is not None and writes_full_workspace
+                        else None
+                    ),
                     q_scales=q_scales,
                     query_group_size=q_len_per_req,
                     out=topk_slice,

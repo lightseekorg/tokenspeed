@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GVR multicast and fused receive/owned selection for the DCP4 benchmark."""
+"""GVR multicast and fused receive/owned selection for DCP4 decode."""
 
 import cutlass
 import cutlass.cute as cute
@@ -27,11 +27,13 @@ from cutlass import Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from tokenspeed_kernel.ops.attention.dsa.cute_dsl import _gvr_host as host
+from tokenspeed_kernel.ops.attention.dsa.cute_dsl import gvr_workspace
 from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
     _finish,
     _globaltimer,
     _load_count,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling import (
     GvrMainKernel,
 )
@@ -115,7 +117,7 @@ class MulticastGVR(GvrMainKernel):
             prefill=True,
             dtype=cutlass.BFloat16,
             pdl=True,
-            staged_k=TOPK
+            staged_k=TOPK,
         )
         self.bounds, self.tail = bounds, tail
 
@@ -309,7 +311,7 @@ class ReceiveOwned:
 
 
 def compile_kernels(device):
-    """Compile the two benchmark launches before graph capture."""
+    """Compile both launches once at group setup, never during capture."""
     sms, sm = host._unpack_device_profile(host._device_profile_key(device.index))
     wave = host._prefill_wave_sms(sms, sm)
     bucket = 32768
@@ -343,7 +345,7 @@ def compile_kernels(device):
             dtype,
             shape,
             stride_order=tuple(reversed(range(len(shape)))),
-            assumed_align=16,
+            assumed_align=4 if dtype == Int32 else 16,
         )
 
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -367,7 +369,12 @@ def compile_kernels(device):
         Int64(0),
         Int32(0),
         tensor(Int32, ROWS, TOPK),
-        tensor(Int32, cute.sym_int(), cute.sym_int()),
+        cute.runtime.make_fake_tensor(
+            Int32,
+            (cute.sym_int(), cute.sym_int()),
+            stride=(cute.sym_int64(), 1),
+            assumed_align=4,
+        ),
         tensor(Int32, ROWS),
         tensor(Int32, ROWS, TOPK),
         tensor(Int32, ROWS),
@@ -375,3 +382,134 @@ def compile_kernels(device):
         options="--enable-tvm-ffi",
     )
     return send, receive
+
+
+class MulticastSelection:
+    """A score mailbox separate from the query stream's LL slots and clock."""
+
+    def __init__(self, group, exchange):
+        self.exchange = exchange
+        self.send, self.receive = compile_kernels(exchange.device)
+        # Two parities of [sender, row, pair], then the call count and CTA
+        # ticket. A fast rank cannot send n+2 before all ranks sent n+1,
+        # which is after each of them cleared n. No per-step host reset.
+        self.buffer, self.handle, _ = exchange._workspace(
+            group, RANK_BYTES, 0xFF, exchange.device, tail_bytes=16
+        )
+        self.ctrl = self.buffer[-16:].view(torch.int64).zero_()
+        self.dst = int(self.handle.multicast_ptr) + exchange.rank * RANK_BYTES
+        torch.cuda.synchronize(exchange.device)
+        torch.distributed.barrier(group=group)
+
+    def supports(
+        self,
+        q,
+        scales,
+        pages,
+        query,
+        *,
+        page_size,
+        topk,
+        query_group_size,
+        logits_dtype,
+        index_k_format
+    ):
+        """Only the measured verify geometry; decide before either stream sends."""
+        return (
+            pages is not None
+            and pages.kernel == "deep_gemm_dsa_index_candidates_mxfp4"
+            and pages.decode_page_size == page_size == PAGE
+            and pages.query_group_size == query_group_size == 6
+            and pages.pages.shape[0] == ROWS
+            and pages.pages.shape[1] * PAGE >= 32768
+            and topk == TOPK
+            and index_k_format == "mxfp4"
+            and logits_dtype == torch.bfloat16
+            and q.shape == (ROWS, 32, 64)
+            and q.dtype == torch.uint8
+            and scales is not None
+            and scales.dtype == torch.int32
+            and scales.shape == q.shape[:2]
+            and query.shape == (ROWS, 24 * 576)
+            and self.exchange.serves(query.nbytes, floats=True)
+            and pdl_enabled()
+        )
+
+    def score_and_select(
+        self,
+        q,
+        scales,
+        weights,
+        index_k_cache,
+        softmax_scale,
+        pages,
+        table,
+        requests,
+        out,
+        counts,
+    ):
+        from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
+            _dcp_gvr_rows,
+            _dcp_index_logits,
+            _mxfp4_candidate_inputs,
+            _zero_row_starts,
+        )
+
+        scores = _dcp_index_logits(
+            *_mxfp4_candidate_inputs(
+                q, scales, weights, index_k_cache, softmax_scale, torch.bfloat16, PAGE
+            ),
+            pages.scoring_lengths,
+            pages.pages,
+            pages.scoring_plan,
+            PAGE,
+            pages.query_group_size,
+        )
+        logits = _dcp_gvr_rows(scores)
+        if logits is None:
+            raise RuntimeError("DeepGEMM must return vector-aligned BF16 rows")
+        self.select(
+            logits,
+            pages.lengths,
+            pages.positions,
+            _zero_row_starts(ROWS, q.device),
+            table,
+            requests,
+            out,
+            counts,
+        )
+
+    def gather_query(self, query):
+        """Run on the query producer's stream, before the attention join."""
+        heads = query.new_empty((ROWS, RANKS, query.shape[1]))
+        if query.data_ptr() % 16:
+            query = query.clone()
+        self.exchange.launch(
+            query[:0], heads[:0], gather=True, floats=True, query=(query, heads)
+        )
+        return heads.transpose(0, 1)
+
+    def select(self, logits, lengths, pages, starts, table, requests, out, counts):
+        positions = torch.empty_like(out)
+        self.send(
+            logits,
+            lengths.reshape(-1),
+            positions,
+            pages,
+            self.dst,
+            self.ctrl.data_ptr(),
+            host.kernel_view(gvr_workspace(logits.device)),
+            starts,
+        )
+        self.receive(
+            self.buffer.data_ptr(),
+            self.ctrl.data_ptr(),
+            self.exchange.timeout_ns,
+            self.exchange.rank,
+            positions,
+            table,
+            requests,
+            out,
+            counts,
+        )
+        return positions

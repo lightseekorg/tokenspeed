@@ -49,6 +49,7 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     virtual_pages_to_local_table,
 )
 
+from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather,
@@ -61,6 +62,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
+from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
 # Some leaves offset logits rows in int32: a tile's padded logits stay < 2**31.
 _MAX_TILE_LOGITS = 1 << 31
@@ -843,6 +845,7 @@ def select_owned_dsa_topk(
     query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
+    rider_fork: StreamFork | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """This rank's share of :func:`select_dsa_topk`'s selection over
     ``metadata``'s rows, as local cache slots, for rows that
@@ -881,6 +884,8 @@ def select_owned_dsa_topk(
             as in :func:`select_dsa_topk`.
         out: Preallocated int32 ``[rows, topk]`` local slots.
         lens_out: Preallocated int32 ``[rows]`` counts.
+        rider_fork: The open fork producing the rider. A multicast selection
+            can continue the query exchange there beside scoring.
 
     Returns:
         ``out``: int32 ``[rows, topk]`` local slots, this rank's selected
@@ -943,6 +948,41 @@ def select_owned_dsa_topk(
             lens_out=lens_out,
         )
     score_dtype = metadata.logits_dtype
+    if (
+        rider_fork is not None
+        and rider is not None
+        and not (initial_tokens or local_tokens)
+    ):
+        selection = get_global_backend().multicast_selection(group)
+        if selection is not None and selection.supports(
+            q,
+            q_scales,
+            metadata.pages,
+            rider,
+            page_size=page_size,
+            topk=topk,
+            query_group_size=query_group_size,
+            logits_dtype=score_dtype,
+            index_k_format=metadata.index_k_format,
+        ):
+            # Only the query uses the regular exchange. The score mailbox
+            # has its own clock, so neither stream waits for the other here.
+            with rider_fork.branch():
+                gathered_rider = selection.gather_query(rider)
+            selection.score_and_select(
+                q,
+                q_scales,
+                weights,
+                index_k_cache,
+                softmax_scale,
+                metadata.pages,
+                metadata.local_page_table,
+                metadata.query_requests,
+                out,
+                lens_out,
+            )
+            rider_fork.join()
+            return out, lens_out, gathered_rider
     if len(group) > 1:
         local, gather = prepare_score_gather((rows, topk), score_dtype, q, group, rider)
     else:
