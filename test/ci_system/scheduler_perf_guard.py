@@ -128,6 +128,7 @@ HYBRID_POLICY_METRICS: tuple[tuple[str, str | None], ...] = (
     ("step", None),
     ("gds", GDS_EVICTION_FUNCTION),
 )
+HYBRID_LRU_METRICS: tuple[tuple[str, str | None], ...] = (("step", None),)
 FORWARD_BATCH_METRICS: tuple[tuple[str, str | None], ...] = (("build", None),)
 BLOCK_POOL_METRICS: tuple[tuple[str, str | None], ...] = (
     ("total", None),
@@ -505,6 +506,24 @@ INSTRUCTION_CASES = (
         HYBRID_POLICY_METRICS,
     ),
     InstructionCase(
+        "hybrid_lru_none_128",
+        HYBRID_POLICY,
+        ("lru", "none", "128", "4"),
+        2,
+        12,
+        HYBRID_POLICY_FUNCTIONS,
+        HYBRID_LRU_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_lru_none_512",
+        HYBRID_POLICY,
+        ("lru", "none", "512", "4"),
+        2,
+        12,
+        HYBRID_POLICY_FUNCTIONS,
+        HYBRID_LRU_METRICS,
+    ),
+    InstructionCase(
         "forward_batch_4k",
         FORWARD_BATCH,
         ("64", "4096"),
@@ -709,6 +728,14 @@ SCALING_CHECKS = (
         "hybrid_gds_partial_512",
         1.25,
         "hybrid GDS admission planning with partial Host mirroring stays bounded as checkpoints grow 4x",
+    ),
+    ScalingCheck(
+        "hybrid_lru_none_vs_checkpoints",
+        "step",
+        "hybrid_lru_none_128",
+        "hybrid_lru_none_512",
+        1.25,
+        "hybrid LRU parent-fit admission planning stays bounded as checkpoints grow 4x",
     ),
     ScalingCheck(
         "forward_batch_vs_released_prefix",

@@ -93,6 +93,7 @@ def _results(
     gds_intervals_wb_256_plan: float = 105.0,
     gds_intervals_wt_256_plan: float = 105.0,
     hybrid_gds_partial_512_step: float = 205.0,
+    hybrid_lru_none_512_step: float = 205.0,
     forward_batch_16k_build: float = 102.0,
     block_pool_6144_acquire: float = 110.0,
     block_pool_6144_release: float = 110.0,
@@ -125,6 +126,7 @@ def _results(
     results["gds_intervals_wb_256"]["plan"] = gds_intervals_wb_256_plan
     results["gds_intervals_wt_256"]["plan"] = gds_intervals_wt_256_plan
     results["hybrid_gds_partial_512"]["step"] = hybrid_gds_partial_512_step
+    results["hybrid_lru_none_512"]["step"] = hybrid_lru_none_512_step
     results["forward_batch_16k"]["build"] = forward_batch_16k_build
     results["block_pool_frag_6144"]["acquire"] = block_pool_6144_acquire
     results["block_pool_frag_6144"]["release"] = block_pool_6144_release
@@ -296,6 +298,7 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         "gds_intervals_wb_vs_checkpoints",
         "gds_intervals_wt_vs_checkpoints",
         "hybrid_gds_partial_vs_checkpoints",
+        "hybrid_lru_none_vs_checkpoints",
         "forward_batch_vs_released_prefix",
         "block_pool_acquire_vs_parents",
         "block_pool_release_vs_parents",
@@ -308,6 +311,7 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         ("gds_intervals_wb_vs_checkpoints", {"gds_intervals_wb_256_plan": 350.0}),
         ("gds_intervals_wt_vs_checkpoints", {"gds_intervals_wt_256_plan": 350.0}),
         ("hybrid_gds_partial_vs_checkpoints", {"hybrid_gds_partial_512_step": 350.0}),
+        ("hybrid_lru_none_vs_checkpoints", {"hybrid_lru_none_512_step": 350.0}),
         ("forward_batch_vs_released_prefix", {"forward_batch_16k_build": 350.0}),
         ("block_pool_acquire_vs_parents", {"block_pool_6144_acquire": 350.0}),
         ("block_pool_release_vs_parents", {"block_pool_6144_release": 350.0}),
@@ -339,6 +343,14 @@ def test_instruction_case_commands_place_samples_in_cli_positions(tmp_path):
         str(tmp_path / guard.HYBRID_POLICY),
         "gds",
         "partial",
+        "128",
+        "12",
+        "4",
+    ]
+    assert cases_by_name["hybrid_lru_none_128"].command(tmp_path, 12) == [
+        str(tmp_path / guard.HYBRID_POLICY),
+        "lru",
+        "none",
         "128",
         "12",
         "4",
@@ -600,6 +612,7 @@ printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) 
     for prefix in (
         "gds_intervals_",
         "hybrid_gds_",
+        "hybrid_lru_",
         "forward_batch_",
         "block_pool_",
         "group_allocator_",
