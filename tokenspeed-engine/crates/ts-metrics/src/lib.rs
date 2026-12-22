@@ -39,6 +39,8 @@
 pub enum RequestMetricKind {
     /// Role-local first-token latency.
     Ttft,
+    /// Output chunk gap per new token.
+    Tpot,
     /// Input length of an ended request.
     PromptTokens,
 }
@@ -1522,6 +1524,7 @@ impl EngineMetrics {
         if value.is_finite() && value >= 0.0 {
             let metric = match kind {
                 RequestMetricKind::Ttft => &self.classified_ttft,
+                RequestMetricKind::Tpot => &self.classified_tpot,
                 RequestMetricKind::PromptTokens => &self.classified_prompt_tokens,
             };
             metric.observe(&self.classified_labels(media), value);
@@ -1589,8 +1592,17 @@ impl EngineMetrics {
         }
     }
 
+    /// Observe one already normalized per-token duration in seconds.
+    pub fn observe_time_per_output_token(&self, seconds: f64) {
+        self.observe_tpot_sample(TpotSample {
+            interval_seconds: seconds,
+            num_tokens: 1,
+            media: None,
+        });
+    }
+
     /// Count each emitted token at its chunk's mean, preserving the full gap once.
-    pub fn observe_time_per_output_token(&self, sample: TpotSample) {
+    pub fn observe_tpot_sample(&self, sample: TpotSample) {
         let TpotSample {
             interval_seconds,
             num_tokens,
