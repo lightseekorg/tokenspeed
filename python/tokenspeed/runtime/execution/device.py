@@ -741,6 +741,42 @@ class DeviceHandle:
             done = Cache.StateCommitDoneEvent()
             done.op_id = fence
             self._state_commits.push(committed, done)
+        if (
+            l2 is not None
+            and cache_ops
+            and planned is not None
+            and self._role is DeviceRole.PLAIN
+            and self._peer_outbox is None
+            and remote_prefill is None
+            and not copies
+            and not folds
+            and fence is None
+            and not self._fence_l2_transfers_before_forward
+        ):
+            from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+
+            if (
+                isinstance(l2, HostCacheExecutor)
+                and planned.forward_op is not None
+                and planned.forward_op.num_extends()
+            ):
+                duplex = l2.plan_duplex(cache_ops)
+                if duplex is not None:
+                    # A load destination is never zeroed. Only its old bytes
+                    # can be saved behind the layer's existing load wait.
+                    executor.default_stream.wait_stream(executor.execution_stream)
+                    l2.fence_unpaired(
+                        duplex,
+                        prerequisite_stream=executor.execution_stream,
+                        fence_stream=executor.default_stream,
+                    )
+                    if pages:
+                        executor.zero_cache_pages(pages)
+                    with l2.duplex_load(
+                        duplex, prerequisite_stream=executor.default_stream
+                    ):
+                        return self._launch_forward(planned)
+
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the

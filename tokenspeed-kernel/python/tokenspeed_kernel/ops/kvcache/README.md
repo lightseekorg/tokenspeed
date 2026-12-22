@@ -243,3 +243,14 @@ On Ascend 950, monolithic arena clears across groups share one launch.
 A step uploads validated page IDs and per-group field-table addresses, then
 tiles over just those pages on the clearing stream. All offsets are in bytes.
 The arena owns the field tables for the lifetime of its backing allocation.
+
+## CUDA duplex Host transfers
+
+For raw prefix exchange, `duplex.split_duplex` pairs local Device IDs
+within each group. It excludes overlapping Host parents across groups.
+The submitter uses the same layer slices, block strides, Host packing and
+payload lengths as `host_transfer`. It copies the old bytes to pinned
+memory before each tile is overwritten. CUDA batch copies within a single
+call have no ordering guarantee, so the two directions use distinct calls
+and a stream event between them. The worker records the consumer event
+after the last field, including any additional unpaired loads.
