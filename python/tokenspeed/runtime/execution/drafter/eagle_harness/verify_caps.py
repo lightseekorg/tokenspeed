@@ -263,9 +263,10 @@ def run_dir_w_table(window: int) -> str:
 
 
 # (target model_type, hidden size, layers, verify window, GPU arch) -> verify
-# width table measured (offline_w build, verbatim), each at the capture size
-# (--max-cudagraph-capture-size) its comment states: batches within it were
-# timed on decode graphs, batches past it eagerly, as they serve.
+# width table measured (offline_w build, verbatim unless its comment says
+# otherwise), each at the capture size (--max-cudagraph-capture-size) its
+# comment states: batches within it were timed on decode graphs, batches
+# past it eagerly, as they serve.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, at capture size 256
     # (--max-num-seqs 256), built from cost data to 16k tokens (8k from 192
@@ -273,16 +274,18 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # 8k-prefix (c32, c64) benchmark: width 16 below 24 requests (0.3-18%
     # ahead of 8), at 24 below 7k tokens of context (within 1.1% of 8), and
     # at 128 from 6k (within 0.2%); 8 elsewhere (3-17% ahead of 16 from 32 to
-    # 96 requests, within 0.9% at 128). W=0 from 128 requests below 2k tokens
-    # of context (+3.5% with no context, a tie at 1k) and from 192 below 6k
-    # (+30% at 192 and +26% at 256 with no context); at 96 it loses 10%.
+    # 96 requests, within 0.9% at 128). W=0 from 192 requests below 6k tokens
+    # of context (+30% at 192 and +26% at 256 with no context; run eagerly
+    # at the default capture size of 80, +21% and +30%); at 96 it loses 10%.
+    # The build's W=0 at 128 below 2k (+3.5% with no context, a tie at 1k)
+    # is width 8 here: run eagerly, it is 21% slower than width 8.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
         {
             "step": 1024,
             "caps": {
                 "24": [16, 16, 16, 16, 16, 16, 16, 8],
                 "32": [8],
-                "128": [0, 0, 8, 8, 8, 8, 16],
+                "128": [8, 8, 8, 8, 8, 8, 16],
                 "192": [0, 0, 0, 0, 0, 0, 8],
             },
             "window": 16,

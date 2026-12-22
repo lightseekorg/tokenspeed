@@ -272,15 +272,16 @@ run directory that serving reads (`--speculative-data-path RUN`):
 
    `--max-context` limits the table's contexts to those up to it (default:
    as far as the cost data measured). The shipped Qwen3.8-27B tables are
-   such builds, verbatim, from chat (c1-c256) and 8k-prefix (c32, c64)
-   curves (192 and 256 requests measured to 8k). H16 is built at
-   `--max-num-seqs 256 --max-cudagraph-capture-size 256`: W=0 from 128
-   requests below 2k tokens of context and from 192 below 6k. H32 is built
-   at the default capture size of 80 (window 32 runs out of memory capturing
-   at 256): W=0 from 192 requests below 7k; at 96 and 128 it loses 7-28%.
-   Batches that large need `--max-num-seqs` above its default of 80; at H16
-   they also need the capture size the table was built at: an eager W=0
-   round of 128 requests takes 36 ms, against 27 ms on graphs.
+   such builds from chat (c1-c256) and 8k-prefix (c32, c64) curves (192 and
+   256 requests measured to 8k). H16 is built at
+   `--max-num-seqs 256 --max-cudagraph-capture-size 256`: W=0 from 192
+   requests below 6k tokens of context (eager W=0 wins there too at the
+   default capture size). The build's W=0 at 128 below 2k (+3.5%) ships as
+   width 8: an eager W=0 round of 128 requests takes 36 ms, against 27 ms
+   on graphs, and loses 21% to width 8. H32 is built at the default capture
+   size of 80 (window 32 runs out of memory capturing at 256): W=0 from 192
+   requests below 7k; at 96 and 128 it loses 7-28%. Batches that large need
+   `--max-num-seqs` above its default of 80.
 
 Serving then reads, the first that applies:
 
@@ -295,7 +296,7 @@ Serving then reads, the first that applies:
 
   ```json
   {"step": 1024, "caps": {"24": [16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
-   "128": [0, 0, 8, 8, 8, 8, 16], "192": [0, 0, 0, 0, 0, 0, 8]}, "window": 16}
+   "128": [8, 8, 8, 8, 8, 8, 16], "192": [0, 0, 0, 0, 0, 0, 8]}, "window": 16}
   {"step": 1024, "caps": {"3": [32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 8],
    "4": [16], "5": [32], "6": [16], "12": [16, 8], "16": [16],
    "24": [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
