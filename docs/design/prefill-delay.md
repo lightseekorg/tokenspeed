@@ -23,36 +23,6 @@ same few rounds. The gate is the control-plane half of the mechanism; the
 scheduler half is `Scheduler::PlanOptions::allow_prefill` and
 `Scheduler::ProbePrefillGate`.
 
-The **Prefill Delay** CLI group controls both the regular gate and an
-optional early window for short prefills. Neither short-prefill setting
-enables the gate on its own. No peer transfer service is required.
-
-| Worker option | Default | Effect |
-| --- | --- | --- |
-| `--prefill-attempt-interval` | unset | Frequency of ALL attempts |
-| `--prefill-any-attempt-interval` | unset | Frequency of ANY attempts |
-| `--prefill-single-round` | off | Limit consecutive prefill rounds during decode |
-| `--prefill-delay-min-tokens` | 0 | Suffixes strictly below the threshold can request early admission. Zero disables the optimization |
-| `--prefill-delay-release-window` | 0 | Number of scheduling rounds after an empty ANY point that allow a late vote. Zero keeps only ALL opportunities |
-
-For example, enable early votes for suffixes of 1–511 tokens:
-
-```bash
---prefill-attempt-interval 4 --prefill-any-attempt-interval 8 \
---prefill-delay-min-tokens 512 --prefill-delay-release-window 6
-```
-
-The corresponding `ServerArgs` fields are `prefill_delay_min_tokens`
-and `prefill_delay_release_window`. A suffix of 512 tokens follows the
-ordinary gate. Shorter suffixes still need a matching vote and capacity.
-
-Older launchers can keep `--prefill-delay-peer-max-tokens` and
-`--prefill-delay-peer-grace-rounds`, or the original
-`--peer-prefill-max-tokens` and `--peer-prefill-grace-rounds`, including
-their underscore forms. These retain the peer-only, inclusive limit.
-For example, switching from an old maximum of 512 to a new minimum of
-513 preserves the numeric boundary and also opts in ordinary prompts.
-
 <a id="1-the-two-attempt-points"></a>
 <a id="_1-the-two-attempt-points"></a>
 ## The two attempt points
@@ -193,41 +163,3 @@ is `--max-num-seqs` divided by the attention-DP size, and a full batch
 already defers prefill silently (`PlanBuild::Full`). A deployment that wants
 the gate to choose *when* to prefill, rather than have a full batch choose
 for it, must leave slots free.
-
-## Optional early window for a short prompt
-
-With fused attention DP and Prefill Delay enabled, an idle replica can
-ask to start one short prefill while other replicas decode. The ordinary
-ALL and ANY votes, capacity checks and local scheduling policy take
-precedence. Only a single submitted prompt below the watermark qualifies.
-
-- For an ordinary prompt, count the remaining tokens after the cached
-  prefix. The vote uses the submission estimate. If admission depends on
-  cached pages, the scheduler probes them again at plan time with the same
-  replay and prompt-logprob limits. A cancelled request cannot pass its
-  vote to another admission, even if its public request ID is reused.
-- A prompt with a peer landing must still have a matching live Host lease.
-  The suffix starts at the confirmed Host boundary. A short prompt cannot
-  bypass a missing or expired lease by claiming a local hit.
-
-In the existing demand word, 0 means no demand, 1 means regular demand
-and 2 plus the replica leader's global rank identifies a short candidate.
-The admission ID or lease stays local. At a closed ALL point exactly one
-replica may advance a prompt. All its TP members must vote for that
-replica and no other demand may be present. Each member rechecks its own
-candidate at plan time. No extra collective or device allocation is needed.
-
-`--prefill-delay-release-window` also permits a vote in the first N
-scheduling rounds after an ANY point with no prefill demand. For example,
-6 covers offsets 1 through 6. It does not impose a minimum gap between
-prefills. Set it below the ANY interval. With zero, only closed ALL points
-can grant an extra attempt.
-
-A successful extra prefill resets the ordinary age, so all
-ranks also carry the previous ANY deadline until it passes, a normal prefill
-runs or the group becomes idle. This deadline still requires a gathered
-demand vote. With single-round mode, a supplemental admission immediately
-before ANY is skipped to avoid consecutive prefill rounds during decode.
-Rejected or unused votes never consume the window. An extra
-slot may move a mixed round earlier and split requests that would have
-batched. Check decode throughput and first-token latency before enabling it.

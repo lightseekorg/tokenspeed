@@ -1142,8 +1142,6 @@ mod ffi {
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
         fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
-        fn sole_local_prefill(scheduler: &Scheduler, max_suffix_tokens: i32, recheck: bool) -> u64;
-        fn sole_peer_prefill(scheduler: &Scheduler, max_suffix_tokens: i32) -> u64;
         fn cache_group_pages(scheduler: &Scheduler, group_id: &str) -> CacheGroupPages;
         #[namespace = "tokenspeed"]
         type KvEventBatch;
@@ -1712,25 +1710,6 @@ impl Scheduler {
     pub fn probe_prefill_gate(&self) -> PrefillGateProbe {
         let _span = profile::span("Scheduler::probe_prefill_gate");
         ffi::probe_prefill_gate(self.get())
-    }
-
-    /// Local admission generation of one short prompt. Check cache residency
-    /// again before committing an early window.
-    pub fn sole_local_prefill(
-        &self,
-        max_suffix_tokens: i32,
-        recheck: bool,
-    ) -> Option<std::num::NonZeroU64> {
-        std::num::NonZeroU64::new(ffi::sole_local_prefill(
-            self.get(),
-            max_suffix_tokens,
-            recheck,
-        ))
-    }
-
-    /// Local Host lease of a single waiting peer prompt within the suffix budget.
-    pub fn sole_peer_prefill(&self, max_suffix_tokens: i32) -> Option<std::num::NonZeroU64> {
-        std::num::NonZeroU64::new(ffi::sole_peer_prefill(self.get(), max_suffix_tokens))
     }
 
     /// One cache group's page counts.

@@ -795,33 +795,7 @@ impl HostConfig {
                              {attempt_interval} and {any_interval}"
                         )));
                     }
-                    // Older Python bootstraps use the same delay tuple without peer fields.
-                    let include_local = config
-                        .getattr_opt("prefill_delay_include_local")?
-                        .map(|v| v.extract::<bool>())
-                        .transpose()?
-                        .unwrap_or_default();
-                    let max_early_tokens = config
-                        .getattr_opt("peer_prefill_max_tokens")?
-                        .map(|v| v.extract::<i32>())
-                        .transpose()?
-                        .unwrap_or_default();
-                    let release_window = config
-                        .getattr_opt("peer_prefill_grace_rounds")?
-                        .map(|v| v.extract::<u64>())
-                        .transpose()?
-                        .unwrap_or_default();
-                    if max_early_tokens < 0
-                        || (max_early_tokens > 0 && release_window >= any_interval)
-                    {
-                        return Err(pyo3::exceptions::PyValueError::new_err(
-                            "invalid prefill delay token limit or release window",
-                        ));
-                    }
                     Some(PrefillDelay {
-                        max_early_tokens,
-                        include_local,
-                        release_window,
                         attempt_interval,
                         any_interval,
                         single_round,

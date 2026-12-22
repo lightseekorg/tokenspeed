@@ -2513,9 +2513,7 @@ wait expiration. A timing notification for a sibling Host reservation can
 accompany successful completions. The gate reports it after publication.
 A batch with other decisions or failures stays intact ahead of newer feedback
 for that round. Multi-member readers still deliver feedback together there.
-Earlier visibility alone leaves prefill policy unchanged. The optional
-[early prefill window](./prefill-delay.md#optional-early-window-for-a-landed-peer-prompt)
-is a separate admission decision.
+Earlier visibility leaves the existing prefill admission policy unchanged.
 
 ### Sharded peer lookups during a forward
 
