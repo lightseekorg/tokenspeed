@@ -538,6 +538,7 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs(record_uncut)
         assert cute_out[-1] != expected[-1].argmax()
         assert torch.equal(out[:, step], cute_out)
     finally:
+        draft_probs = None
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
