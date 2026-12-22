@@ -69,6 +69,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa:
 )
 from tokenspeed.runtime.layers.attention.sparse_mqa import (  # noqa: E402
     Mistral5SparseMQAAttention,
+    SparseMQAPrefillGeometry,
 )
 from tokenspeed.runtime.layers.layernorm import LayerNorm  # noqa: E402
 from tokenspeed.runtime.layers.paged_attention import bind_cache_groups  # noqa: E402
@@ -931,6 +932,40 @@ def test_sparse_mqa_batched_prefill_vs_reference(
     assert budgets == ([1024 * 1024] if scored else [])
     # Rows that keep every candidate map through the page table: no workspace.
     assert workspaces == ([sum(lens)] if scored else [])
+
+    # A later layer of the same forward reads the rows the first one built:
+    # it scores its own top-k but builds no second geometry or workspace.
+    geometry = router.sparse_topk.prefill
+    assert isinstance(geometry, SparseMQAPrefillGeometry)
+    out_later = mixer(torch.cat(xs), positions, ctx)
+    assert router.sparse_topk.prefill is geometry
+    torch.testing.assert_close(out_later[: lens[0]], refs[0], rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out_later[lens[0] :], refs[1], rtol=2e-2, atol=2e-2)
+    assert budgets == ([1024 * 1024] * 2 if scored else [])
+    assert workspaces == ([sum(lens)] if scored else [])
+
+    # The next forward's metadata drops it; its first layer builds its own.
+    router.init_forward_metadata(
+        2,
+        2,
+        req_pool_idx,
+        seq_lens,
+        ForwardMode.EXTEND,
+        block_tables={FULL_ATTENTION: pages},
+        block_tables_cpu={FULL_ATTENTION: pages_cpu},
+        extend_seq_lens=extend_seq,
+        extend_seq_lens_cpu=extend_seq_cpu,
+        extend_prefix_lens=extend_prefix,
+        extend_prefix_lens_cpu=extend_prefix.cpu(),
+        extend_with_prefix=False,
+        extend_replay_lens_cpu=torch.zeros(2, dtype=torch.int64),
+        extend_prompt_lens_cpu=extend_seq_cpu,
+        query_shard=None,
+    )
+    assert router.sparse_topk.prefill is None
+    mixer(torch.cat(xs), positions, ctx)
+    assert router.sparse_topk.prefill is not geometry
+    assert workspaces == ([sum(lens)] * 2 if scored else [])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
