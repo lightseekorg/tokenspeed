@@ -75,8 +75,9 @@ class TestAutoBackendTopology:
 
     @pytest.mark.parametrize("deterministic", [False, True])
     @pytest.mark.parametrize("batch_invariant", [False, True])
+    @pytest.mark.parametrize("routed_top_k", [None, 6])
     def test_mhc_fusion_honors_deterministic_backend(
-        self, backend, monkeypatch, deterministic, batch_invariant
+        self, backend, monkeypatch, deterministic, batch_invariant, routed_top_k
     ):
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -88,7 +89,9 @@ class TestAutoBackendTopology:
         )
         args = (Mock(),) * 6 + (1e-6, (0, 1, 2, 3))
         norm_weight = torch.empty(5120, dtype=torch.bfloat16)
-        supported = backend.supports_all_reduce_mhc_norm(args[0], norm_weight, args[7])
+        supported = backend.supports_all_reduce_mhc_norm(
+            args[0], norm_weight, args[7], routed_top_k=routed_top_k
+        )
         if deterministic or batch_invariant:
             assert supported is False
             backend._trtllm_ar.supports_all_reduce_mhc_norm.assert_not_called()
@@ -99,11 +102,13 @@ class TestAutoBackendTopology:
                 is backend._trtllm_ar.supports_all_reduce_mhc_norm.return_value
             )
             backend._trtllm_ar.supports_all_reduce_mhc_norm.assert_called_once_with(
-                args[0], norm_weight, args[7]
+                args[0], norm_weight, args[7], routed_top_k=routed_top_k
             )
             result = backend.all_reduce_mhc_norm(*args)
             assert result is backend._trtllm_ar.all_reduce_mhc_norm.return_value
-            backend._trtllm_ar.all_reduce_mhc_norm.assert_called_once_with(*args)
+            backend._trtllm_ar.all_reduce_mhc_norm.assert_called_once_with(
+                *args, fp8_out=None
+            )
 
     def test_mhc_execution_error_propagates_without_fallback(self, backend):
         backend._trtllm_ar.all_reduce_mhc_norm.side_effect = RuntimeError(

@@ -36,7 +36,7 @@ use std::{
 use ts_metrics::{
     DiskExecutorStats, DiskMetrics, DiskSchedulerStats, EngineLabels, EngineMetrics, Exporter,
     KvTransferMetrics, L3ExecutorSnapshot, L3Labels, L3Metrics, L3OperationSnapshot,
-    L3SchedulerStats, Metric, MetricEvent, MetricsConfig, PdPhase,
+    L3SchedulerStats, Metric, MetricEvent, MetricsConfig, PdPhase, TpotSample,
 };
 
 fn fixtures() -> PathBuf {
@@ -91,6 +91,13 @@ fn run_scenario(directory: &Path) -> Arc<Exporter> {
     engine.observe_request_time(1.5);
     engine.observe_decode_time(1.2);
     engine.observe_time_per_output_token(0.02);
+    for (interval_seconds, num_tokens) in [(f64::INFINITY, 1), (-0.02, 1), (0.02, 0), (0.02, 7)] {
+        engine.observe_tpot_sample(TpotSample {
+            interval_seconds,
+            num_tokens,
+            media: None,
+        });
+    }
     engine.observe_e2e_time_per_output_token(0.03);
     engine.record_completion_tokens(5);
     engine.observe_request_completion_tokens(0);
@@ -1360,11 +1367,15 @@ fn classified_samples_keep_video_separate_from_images_and_text() {
             assert!(text.contains(&format!("tokenspeed:classified_{metric}_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} 1.0")), "{text}");
         }
     }
-    for value in [0.003, 0.009] {
-        engine.observe_classified_request(RequestMetricKind::Tpot, value, RequestMedia::Text);
+    for (interval_seconds, num_tokens) in [(0.021, 7), (0.009, 1)] {
+        engine.observe_tpot_sample(TpotSample {
+            interval_seconds,
+            num_tokens,
+            media: Some(RequestMedia::Text),
+        });
     }
     let text = render(&directory).unwrap();
-    for (bound, count) in [("0.002", 0), ("0.005", 1), ("0.01", 2)] {
+    for (bound, count) in [("0.002", 0), ("0.005", 7), ("0.01", 8)] {
         assert!(text.contains(&format!(
             "tokenspeed:classified_tpot_seconds_bucket{{app_key=\"\",dp_rank=\"0\",le=\"{bound}\",model_name=\"m\",request_type=\"text\"}} {count}.0"
         )), "{text}");

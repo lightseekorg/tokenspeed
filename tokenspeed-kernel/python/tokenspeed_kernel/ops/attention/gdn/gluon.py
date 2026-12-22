@@ -88,6 +88,8 @@ if current_platform().is_amd:
             "padding_safe": frozenset({False, True}),
             "strided_qkv": frozenset({False, True}),
             "strided_state": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
         },
     )
     def gluon_gdn_decode_step_gfx950(
@@ -101,6 +103,8 @@ if current_platform().is_amd:
         b: torch.Tensor,
         initial_state: torch.Tensor,
         initial_state_indices: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         scale: float | None,
         output_state_indices: torch.Tensor | None,
         use_qk_l2norm: bool,
@@ -110,6 +114,17 @@ if current_platform().is_amd:
 
         One token needs no chunk algebra, so the step keeps its own per-token
         kernel rather than the verify's chunk form."""
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "gfx950 Gluon GDN decode supports only num_householder=1 and "
+                f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if b.ndim == 4:
+            b = b.squeeze(3)
         return launch_gluon_gdn_decode_step_gfx950(
             q,
             k,
@@ -151,6 +166,8 @@ if current_platform().is_amd:
             "separate_output_state": frozenset({False, True}),
             "strided_qkv": frozenset({False, True}),
             "strided_state": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
         },
     )
     def gluon_gdn_decode_mtp_gfx950(
@@ -164,6 +181,8 @@ if current_platform().is_amd:
         b: torch.Tensor,
         initial_state: torch.Tensor,
         initial_state_indices: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         scale: float | None,
         disable_state_update: bool,
         use_qk_l2norm: bool,
@@ -179,6 +198,17 @@ if current_platform().is_amd:
         ``gdn_decode_mtp`` passes ``output_norm`` only when it is set; the
         kernel then applies the gated RMSNorm to each head's output.
         """
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "gfx950 Gluon GDN verify supports only num_householder=1 and "
+                f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if b.ndim == 4:
+            b = b.squeeze(3)
         if tree_ancestors is not None or replay_payload is not None:
             raise NotImplementedError("the gfx950 GDN verify kernel follows a chain")
         # Per-token rows (in output_state, default the pool itself) or the
@@ -225,6 +255,8 @@ if current_platform().is_amd:
             "output_h": frozenset({False}),
             "qk_l2norm": frozenset({False, True}),
             "state_checkpoints": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False, True}),
         },
     )
     def gluon_gdn_chunk_prefill_gfx950(
@@ -237,6 +269,8 @@ if current_platform().is_amd:
         scale: float | None,
         initial_state: torch.Tensor,
         cu_seqlens: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         qk_l2norm: bool = False,
         output_final_state: bool = True,
         output_h: bool = False,
@@ -250,6 +284,19 @@ if current_platform().is_amd:
         ``prepare_chunk_indices``, which reads the host chunk-count hint the
         runtime binds to ``cu_seqlens`` instead of synchronizing.
         """
+        if num_householder != 1:
+            raise ValueError(
+                "gfx950 Gluon GDN prefill supports only num_householder=1, "
+                f"got {num_householder}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if beta.ndim == 4:
+            beta = beta.squeeze(3)
+        if decay_lower_bound is not None:
+            g = g.clamp_min(decay_lower_bound)
         if output_h:
             raise NotImplementedError("gfx950 GDN prefill returns no checkpoints h")
         chunk_size = GDN_CHUNK_PREFILL_CHUNK_SIZE

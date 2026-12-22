@@ -292,6 +292,7 @@ class TestDeepseekV4Config:
             "_compute_topk_output",
             "_forward_routed_experts",
             "_forward_shared_experts",
+            "_normal_expert_rows",
             "forward_mega_moe",
             "forward_normal",
             "forward_normal_split",

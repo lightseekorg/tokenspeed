@@ -745,7 +745,11 @@ expert shard; the caller owns dispatch and combines the ranks' partial outputs.
 EP1 execution also supports DWDP's full-expert views over sharded weight storage.
 
 The apply uses one fixed tactic (256-row routing tiles, 2-CTA clusters) and
-the fused, atomic finalize; it always finalizes. On GB300 at K3 prefill shapes
+always finalizes. `plan["cutlass_fused_finalize"]` (on by default, off under
+`--no-moe-cutlass-fused-finalize` and `--numerics rl-bitwise`) picks FlashInfer's
+fused finalize, which adds routes into BF16 rows with atomics in arrival order,
+so repeated calls differ in the last bits, or the separate finalize, which sums
+each row's routes in FP32 in slot order and repeats bit for bit. On GB300 at K3 prefill shapes
 (896 experts, top-16, uniform routing) the routed MoE layer is 5-6% faster than
 TRT-LLM-Gen at 16K rows and 11% faster at 24K rows beside a peer weight copy.
 
@@ -1316,9 +1320,9 @@ without an uncaptured launch first raises. Token counts are passed unpadded:
 DeepGEMM specializes only on the configuration its heuristic picks for a count,
 so warmup compiles one representative count per configuration
 (`mega_gate_warmup_token_counts`) across `[MEGA_GATE_MIN_TOKENS,
-MEGA_GATE_MAX_TOKENS]` (`1024..65536`). Batches outside that span take the
+MEGA_GATE_MAX_TOKENS]` (`48..65536`). Batches outside that span take the
 unfused router (`tokens_min` and `tokens_max` traits), avoiding a decode CG
-regression on small token counts.
+regression on tiny token counts.
 
 ## Masked expert load recording (`record_expert_load`)
 
@@ -1520,6 +1524,17 @@ row count stays runtime, with M1 and capacity-8 kernels built together before
 capture. The native tile is a temporary CUDA implementation preserving the
 validated arithmetic; no AOT files or task-specific loader are needed.
 
+## Small-batch SwiGLU routing on NVIDIA
+
+For small SwiGLU MXFP4 calls with precomputed routes and deferred finalization,
+the MXFP8 quantizer generates the routing metadata for eligible inputs.
+It accepts up to 32 contiguous unpadded BF16 rows with group-32 channels.
+FlashInfer still selects the tile with its own autotuner. BF16-only activations,
+calls that need padding and autotuning retain the existing producer.
+After tactic selection, startup looks up the serving tile for each small
+row count and warms the routing kernel even when the startup batch exceeds
+32 rows. This step runs no expert GEMMs and retains no GPU buffers.
+
 ## AMD NVFP4 checkpoint experts
 
 The in-tree `gluon` provider on gfx950 reads canonical concatenated NVFP4
@@ -1540,3 +1555,38 @@ execution are rejected. The aligner requires fewer than 2^24 tokens, at most
 
 Prepare weights inside the caller's CPU-backed weights region. The provider
 retains no auxiliary device bank and requires no external expert library.
+
+## FlashInfer CuTe DSL and Triton MXFP4 ClampedRelu2 (`flashinfer_cutedsl.py`, `_triton/relu2.py`)
+
+NemoChonk Flash and Nano routed experts are non-gated packed MXFP4 (`w1`, `w2`)
+with tanh-clamped squared ReLU (`relu(L * tanh(x / L)) ** 2`, `L = 16.0`) and
+precomputed FP32 top-k routing (in `"logit"` bias space for Flash and `"score"`
+bias space for Nano).
+
+- On SM100/SM103, `flashinfer_cutedsl_mxfp4_clamped_relu2_routed_moe_apply`
+  (`solution="flashinfer_cutedsl"`, `Priority.SPECIALIZED`) quantizes BF16 latent
+  inputs to MXFP8 (`mxfp8_quantize`, linear E8M0 scales) and runs FlashInfer's
+  `cute_dsl_fused_moe` with `quant_mode="w4a8"`, `ActivationType.ClampedRelu2`,
+  `swap_ab=True`, and `local_expert_offset` for EP. Its weight preprocessor
+  swizzles linear E8M0 scales into expert-major 128x4 MMA tile storage read via
+  `convert_sf_to_mma_layout(..., sf_vec_size=32)`, and stores all persistent
+  tensors (`cutedsl_w*_alpha`, `cutedsl_clamped_relu2_limit`) as parameters so
+  they live in the memory-saver `weights` region. Tactics are bucketed by mean
+  routes per expert (`tile_size` 16/32/64/128). The atomic fused finalize
+  is not run-to-run reproducible; `plan["cutlass_fused_finalize"] = False`
+  always takes the deterministic non-fused finalize, and SM103 takes it above
+  1024 tokens regardless. `_tokenspeed_warmup` compiles every reachable `(tactic,
+  use_fused_finalize)` combination up to `max_num_tokens`.
+- On SM90, AMD, and as a GPU reference (`solution="triton"`,
+  `Priority.PORTABLE`), `triton_mxfp4_clamped_relu2_moe_apply` extends
+  `_triton/relu2.py` with the tanh clamp (rounding the clamped activation to
+  BF16 before `relu` and square, as the checkpoint's MoE does) and a slot-order FP32 route combine.
+
+## Biased sigmoid top-k bias space
+
+`moe_topk(..., score_function="sigmoid", bias_space=...)`,
+`_moe_sigmoid_bias_topk`, and `minimax_biased_grouped_topk` accept an explicit
+`bias_space` (`"score"` for `sigmoid(logits) + bias`, or `"logit"` for
+`logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
+selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
+feature so kernels that implement only `"score"` are excluded automatically.

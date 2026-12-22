@@ -562,14 +562,16 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
-V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
-and scales, and its fused router the routes, straight into MegaMoE's buffer
-(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
-unpadded and see (1, 1); captured decode graphs and prefill graph segments
-stage through the kernel. Under expert placement the kernel still stages the
-routes, mapping and counting them. The fused router allocates its per-stream
-barrier at its first uncaptured launch on a stream, inside the persistent
-workspace region, so a capture must follow a warmup on its stream.
+V4.1 can skip activation staging: its MegaMHC join writes the FFN input's FP8
+codes and scales straight into MegaMoE's buffer (`MegaMoEStagingBuffers`) on
+uncaptured forwards and captured decode graphs above `_MHC_FFN_MAX_ROWS`, and
+the fused router writes the routes directly on uncaptured forwards without
+expert placement. Captured decode graphs and prefill graph segments still stage
+routing through the kernel so padded replays mask filler rows via
+`mega_moe_live_requests`; under expert placement the kernel also maps and
+counts the routes. The fused router allocates its per-stream barrier at its
+first uncaptured launch on a stream, inside the persistent workspace region, so
+a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
@@ -3438,7 +3440,11 @@ Retraction images continue to carry q, the request parameters and the committed
 frontier through their existing owners. Batch-local round offsets are rebuilt
 from that frontier before each proposal round, including after a slot move.
 
-The DSA wrapper refreshes mixed-forward indexer metadata through the same
-per-batch-size buffers as decode. Context rows, causal KV lengths and the
-retained plan allocate on first use; later forwards overwrite them in place.
-Only decode rows enter a mixed-forward indexer plan.
+The DSA wrapper publishes per-token context rows and causal KV lengths.
+For replicated decode, `dsa_plan` uses the scorer pinned at initialization
+or selects one for the current forward. Every layer uses this forward plan.
+The plan contains a GPU schedule only when the scorer needs one. In a
+mixed batch, the plan covers just the decode rows. The backend refreshes
+the plan and schedule storage in place for graph replay, single-row Eagle
+steps and full-width MTP updates. KVP prepares the candidate metadata for
+each tile once per forward.

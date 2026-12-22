@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
@@ -82,6 +84,7 @@ def torch_softmax_topk(
     signatures=format_signatures(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
+    features=frozenset({"logit_bias_space"}),
     priority=Priority.PORTABLE,
 )
 def torch_sigmoid_bias_topk(
@@ -91,16 +94,27 @@ def torch_sigmoid_bias_topk(
     topk: int,
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
+    bias_space: Literal["logit", "score"],
     weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """PyTorch implementation matching Kimi's existing routing path."""
+    """PyTorch reference for biased-sigmoid routing in score or logit space."""
+    if bias_space not in ("logit", "score"):
+        raise ValueError(f"bias_space must be 'logit' or 'score', got {bias_space!r}")
     scores = router_logits.sigmoid()
-    topk_ids = torch.topk(
-        scores + correction_bias.unsqueeze(0), topk, dim=-1, sorted=False
-    ).indices
+    choice_scores = (
+        router_logits + correction_bias.unsqueeze(0)
+        if bias_space == "logit"
+        else scores + correction_bias.unsqueeze(0)
+    )
+    topk_ids = torch.topk(choice_scores, topk, dim=-1, sorted=False).indices
     topk_weights = scores.gather(1, topk_ids)
     if normalize_topk_weights:
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+        # As the fused kernels do: an all-underflowed row keeps zero weights
+        # instead of dividing by a zero sum.
+        weights_sum = topk_weights.sum(dim=-1, keepdim=True)
+        topk_weights = topk_weights / torch.where(
+            weights_sum != 0, weights_sum, torch.ones_like(weights_sum)
+        )
     topk_weights = topk_weights * routed_scaling_factor
     return topk_weights.to(weights_dtype), topk_ids.to(torch.int32)
 

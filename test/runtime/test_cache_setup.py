@@ -518,7 +518,7 @@ def _ns_config(*, spec, **fields):
     )
 
 
-def _tiny_linear_attn():
+def _tiny_linear_attn(num_householder: int = 1):
     """Tiny GDN component whose state payloads (conv 8B, ssm 8B) keep the
     shared planes aligned with the 512-byte KV page stride."""
     from tokenspeed.runtime.layers.attention.configs.linear_attn import (
@@ -533,7 +533,30 @@ def _tiny_linear_attn():
         conv_kernel_size=2,
         layer_ids=(0,),
         tp_size=1,
+        num_householder=num_householder,
+        decay_lower_bound=None,
     )
+
+
+@pytest.mark.parametrize(
+    "num_householder, decay_lower_bound", [(3, None), (1, -20.0), (3, -20.0)]
+)
+def test_flashinfer_verify_refuses_gdp_linear_attention(
+    num_householder, decay_lower_bound
+) -> None:
+    """The FlashInfer retained verify implements the GDN recurrence only, so a
+    GDP component (Householder products or a decay floor) refuses it at
+    startup instead of at its first verify."""
+    import dataclasses
+
+    gdn = dataclasses.replace(_tiny_linear_attn(), gdn_verify_backend="flashinfer")
+    assert gdn.gdn_verify_backend == "flashinfer"
+    with pytest.raises(ValueError, match="flashinfer requires a GDN model"):
+        dataclasses.replace(
+            gdn,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
+        )
 
 
 def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
@@ -657,6 +680,25 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
 
 
 @pytest.mark.parametrize(
+    ("topk", "expected_replay", "expected_workspace_bytes"),
+    # GDP (n=3) conv state is 10 bf16 channels (20B), staged for 8 rows: 160.
+    # A replayed chain adds 6 payload rows of 3 keys + 6 values + 8 gates in
+    # bf16 (6 * 17 * 2) and the fp32 A_log/dt_bias pairs: 160 + 204 + 16. A
+    # draft tree has no GDP replay, so it stages conv+ssm: 8 * (20 + 8).
+    ((1, True, 380), (2, False, 224)),
+)
+def test_qwen_recipe_sizes_gdp_replay_payload(
+    monkeypatch, topk: int, expected_replay: bool, expected_workspace_bytes: int
+) -> None:
+    setup, attn_config = _qwen_replay_verify_setup(
+        monkeypatch, True, True, topk, 3, "float32", num_householder=3
+    )
+    linear_attn = attn_config.component(LinearAttnConfig)
+    assert linear_attn.replay_ssm is expected_replay
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+
+
+@pytest.mark.parametrize(
     ("mamba_ssm_dtype", "expected_workspace_bytes"),
     # With gfx950's bounds, a 4-node tree verifies step by step over an fp32
     # state, adding one 8-byte state per node (208 + 2 * 4 * 8), and chunked
@@ -682,6 +724,7 @@ def _qwen_replay_verify_setup(
     topk: int,
     draft_tokens: int,
     mamba_ssm_dtype: str,
+    num_householder: int = 1,
 ):
     """Qwen GDN cache setup of a tiny target and MTP draft for verify workspace sizing."""
     from math import ceil
@@ -695,7 +738,7 @@ def _qwen_replay_verify_setup(
     )
     monkeypatch.setattr(
         "tokenspeed_kernel.ops.attention.gdn.gdn_replay_commit_supported",
-        lambda dtype: replay_supported,
+        lambda dtype, *, num_householder, decay_lower_bound: replay_supported,
     )
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(text_config=SimpleNamespace()),
@@ -710,7 +753,7 @@ def _qwen_replay_verify_setup(
         cache_layer_types=(LINEAR_ATTENTION, FULL_ATTENTION),
     )
     attn_config = AttnConfig(
-        components=(target_spec, _tiny_linear_attn()),
+        components=(target_spec, _tiny_linear_attn(num_householder)),
         speculative_num_draft_tokens=draft_tokens,
         **_model_wide_kwargs(device="cuda"),
     )
@@ -977,6 +1020,8 @@ def _wide_draft_ple_recipe(*, pp_size: int, device: str) -> CacheRecipe:
             conv_kernel_size=4,
             layer_ids=(0, 1),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=1,
         head_dim=32,
@@ -1112,6 +1157,8 @@ def test_qwen4_exp_ple_shares_planes_unless_a_pipeline_stage_grows(
             conv_kernel_size=4,
             layer_ids=(0,),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=2,
         head_dim=256,
@@ -1194,6 +1241,8 @@ def test_qwen4_exp_served_shape_ple_state_costs_no_parents(
                     if layer_type == LINEAR_ATTENTION
                 ),
                 tp_size=1,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
             num_kv_heads=2,
             head_dim=256,
@@ -1834,6 +1883,8 @@ def _qwen_gdn_setup(
                     if label == LINEAR_ATTENTION
                 ),
                 tp_size=1,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
         )
     attn_config = AttnConfig(
