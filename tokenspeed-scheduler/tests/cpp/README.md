@@ -5,6 +5,12 @@ include dependencies, reproduce sanitizer builds, and run the custom
 `clang-tidy` checks. Run commands from the repository root unless the command
 specifies a different working directory.
 
+The route refresh and KV event tests count visited nodes using the same
+algorithms as the scheduler. Only builds with
+`TOKENSPEED_SCHEDULER_BUILD_TESTS=ON` instantiate the versions that collect
+these counters. The standalone wheel and embedded scheduler use the
+uninstrumented versions.
+
 ## Benchmark admission with a full prefix cache
 
 The `tokenspeed_scheduler_full_cache_benchmark` target measures a batch of
@@ -287,6 +293,34 @@ The final argument selects the capacity condition:
 - `kv_full` leaves request slots open while pinning all remaining Device
   pages, causing queued prompts to hit sustained KV capacity rejection.
 
+## Benchmark prefix hit reacquisition and all-pinned rejection
+
+The `tokenspeed_scheduler_hit_and_pinned_benchmark` target populates a fused
+scheduler with `BRANCHES` disjoint chains of `PAGES_PER_BRANCH` pages mirrored
+on Device and local Host L2. Build the target as described in
+[Build the full-cache benchmark](#build-the-full-cache-benchmark), but use
+`tokenspeed_scheduler_hit_and_pinned_benchmark` as the target. Pass arguments
+in the following order:
+
+```text
+BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE WARMUPS REPEATS hit_reacquire|all_pinned_reject|all_pinned_reject_write_through
+```
+
+- `hit_reacquire` uses write-back, frees setup handles, and repeatedly probes,
+  admits, and releases 100% Device prefix hits, exercising Device touch and
+  paired Host recency refresh with zero evictions.
+- `all_pinned_reject` uses write-back and keeps every setup handle alive so
+  100% of Device capacity is pinned. With one prefix-closed write-back group,
+  Device segment ranking with pin reuse is active, so steady-state rejected
+  admissions guard the O(groups) pinned-counter short-circuit
+  (`NumEntries - NumPinnedEntries == 0`) and protect against walking ranked
+  segments.
+- `all_pinned_reject_write_through` uses write-through (pin reuse disabled) and
+  keeps every setup handle alive so 100% of Device capacity is pinned. Sample 1
+  lazily suspends every pinned entry out of `available_order`, and steady-state
+  rejected admissions guard O(groups) rejection via
+  `PotentiallyEvictableEntries() == 0` without rescanning pinned entries.
+
 ## Run the CI performance guard
 
 The `.github/workflows/scheduler-perf-guard.yml` workflow runs on every
@@ -302,9 +336,21 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   `HostCache::CacheHostBlock`, for Host L2 summaries and writes. On multi-group
   packed aged caches, it counts instructions in
   `AgedCacheWorkload::RunAdmitStep` while checking `CacheCoordinator::Admit`.
-  Each case runs twice with different sample counts and takes the difference
-  to cancel setup. The counts are exact, so a change of more than 2% fails the
-  job.
+  On mirrored Device+Host caches (write-back and write-through), it counts
+  instructions in `HitAndPinnedWorkload::RunHitReacquireStep`,
+  `HitAndPinnedWorkload::RunAllPinnedRejectStep`, and
+  `HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep`, collecting the
+  whole step plus an inclusive check on `CacheCoordinator::Admit`. It further
+  covers GDS eviction planning (`PlanGdsEviction` on single-chain recovery,
+  `RunGdsIntervalsStep` / `PlanTieredDeviceEviction` on 12-group tiered
+  write-back and write-through caches, and `RunHybridPolicyStep` /
+  `PlanGdsEviction` on hybrid caches with partial Host mirroring), compact
+  `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
+  allocation and release (`RunBlockPoolAcquireStep` and
+  `RunBlockPoolReleaseStep`), and sparse `GroupAllocator` steady-state appends
+  (`RunGroupAllocatorStep`). Each case runs twice with different sample counts
+  and takes the difference to cancel setup. The counts are exact, so a change
+  of more than 2% fails the job.
 
   As part of the `instructions` suite, scaling checks also fail the job when
   the candidate regresses and the base does not, including on a new
@@ -315,7 +361,18 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   mutations must not regress to scanning the Host index. Queued prompts must
   not trigger `Admit` or superlinear planning when request slots are full.
   Multi-group packed eviction in an aged cache must stay bounded as parent
-  count grows 4x.
+  count grows 4x. Mirrored prefix-hit reacquisition (both `Admit` and the full
+  probe/admit/release step) must not scale with total cache size (16K to 64K
+  pages), write-back all-pinned rejection must short-circuit via pinned
+  counters without walking ranked segments, and write-through all-pinned
+  rejection must lazily suspend pinned entries once and stay O(groups) without
+  rescanning them. Single-chain GDS eviction planning must scale at most
+  linearly with chain depth, while 12-group tiered GDS planning (write-back
+  and write-through) and hybrid GDS admission planning with partial Host
+  mirroring must stay bounded across 4x more checkpoints. `ForwardBatch`
+  construction and steady-state sparse `GroupAllocator` appends must not scale
+  with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
+  must stay logarithmic across 4x more parents.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
@@ -366,16 +423,23 @@ value is empty, which disables sanitizers.
 CI (`.github/workflows/scheduler-cpp-test.yml`) runs the whole C++ suite in the
 following configurations on every scheduler change:
 
-- `gcc` uses default flags and
-  `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON`. Any test failure or compiler
-  warning fails the job.
+- `gcc` uses `-O1` and `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON`. Any test
+  failure or compiler warning fails the job.
 - `asan-ubsan` uses `-O1 -g1` and `address;undefined`. AddressSanitizer,
   LeakSanitizer, and UBSan reports fail the job.
 - `tsan` uses `-O1 -g1` and `thread`. ThreadSanitizer reports fail the job,
   including data races, lock-order inversions, and races on freed memory.
 
-The sanitized jobs build without `NDEBUG`, so they also run debug-only
-invariant checks.
+All three jobs build without `NDEBUG`, so they run debug-only invariant checks.
+
+CI runs `./tokenspeed_scheduler_tests` directly across parallel GoogleTest
+shards (`GTEST_TOTAL_SHARDS` set to the worker's CPU count, respecting cgroup
+CPU quotas, with `GTEST_SHARD_INDEX=0..N-1`) instead of spawning one process per
+test through `ctest`. This avoids per-test sanitizer startup overhead while
+preserving `ASAN_OPTIONS`, `UBSAN_OPTIONS`, and `TSAN_OPTIONS`. The `asan-ubsan`
+job also inspects the per-shard JSON reports to verify that
+`FixedSlotResource.FreeSlotsArePoisonedUntilHandedOut` ran and passed rather
+than being skipped.
 
 ### Reproduce ASan and UBSan locally
 
@@ -399,15 +463,20 @@ UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   ctest --output-on-failure -j 8
 ```
 
+To mirror CI's faster sharded execution locally, run `tokenspeed_scheduler_tests`
+across `GTEST_TOTAL_SHARDS=4` (or your core count) with `GTEST_SHARD_INDEX` set
+from `0` to `GTEST_TOTAL_SHARDS - 1` under the same `ASAN_OPTIONS` and
+`UBSAN_OPTIONS`.
+
 ASan stops at its first report, and LeakSanitizer reports leaks at exit.
 UBSan only prints reports unless you set `halt_on_error=1`. Install the
 compiler's sanitizer runtime libraries before running these commands.
 
 If your environment sets `LD_PRELOAD`, put the compiler's `libasan` first in
 that variable; otherwise, ASan refuses to start because its runtime does not
-come first. CTest lists tests when it runs
-(`gtest_discover_tests(... DISCOVERY_MODE PRE_TEST)`), so the build itself never
-runs a sanitized binary.
+come first. CTest still registers individual tests
+(`gtest_discover_tests(... DISCOVERY_MODE PRE_TEST)`) for local `ctest` use
+without running a sanitized binary at build time.
 
 ### Reproduce TSan locally
 
@@ -429,7 +498,8 @@ GCC 13's ThreadSanitizer can abort at startup with
 `FATAL: ThreadSanitizer: unexpected memory mapping` on kernels with 32 bits of
 mmap randomization (`vm.mmap_rnd_bits`), including recent Ubuntu releases.
 `setarch -R` disables address-space randomization for the run without root. CI
-instead lowers `vm.mmap_rnd_bits` to 28.
+runs `tsan` on `ubuntu-latest` (writable `/proc/sys`), lowers
+`vm.mmap_rnd_bits` to 28, and verifies the setting took effect.
 
 ### Verify ASan poisoning coverage
 
@@ -441,8 +511,8 @@ detects ASan from the compiler (`__SANITIZE_ADDRESS__` or Clang's
 reports a read through a stale pointer to the freed node.
 
 The test uses `__asan_address_is_poisoned` to check that freed slots are
-poisoned and handed-out slots are not. Confirm that the run reports this test
-as passed, not skipped.
+poisoned and handed-out slots are not. CI's `asan-ubsan` job enforces that
+this test runs and passes rather than being skipped; confirm the same locally.
 
 ## Compiler warnings
 
@@ -495,6 +565,20 @@ into the existing `clang-tidy` pass:
   diverge across mirrored ranks; iterate in a deterministic order or suppress
   with `NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration)` and an
   order-independence reason.
+- `tokenspeed-incremental-reserve`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, the check flags additive self-reserves such
+  as `v.reserve(v.size() + n)` or `v.reserve(v.capacity() + n)` (including
+  `length()`, `std::size`, `std::ssize`, `std::ranges::size`, and single-value
+  `const` local aliases) on `std::vector` and `std::basic_string` (including
+  `std::pmr::` and type-aliased equivalents). Reserving exact `size() + n`
+  defeats geometric capacity growth and turns repeated appends into O(n^2)
+  reallocations. Omit `reserve` for incremental appends, or reserve
+  geometrically (`std::max(needed, 2 * v.capacity())`) when preallocating a
+  batch. Hash tables and custom containers with their own growth policy are not
+  flagged. `const` local alias tracing is flow-insensitive, so one-shot rebuild
+  patterns such as saving `v.size() + incoming`, clearing `v`, and then calling
+  `v.reserve(total)` should suppress with
+  `NOLINTNEXTLINE(tokenspeed-incremental-reserve)`.
 
 ### Build and run the plugin
 
@@ -517,4 +601,16 @@ python3 tokenspeed-scheduler/tests/clang_tidy/run.py --changed
 # Check a specific file. Add --all-checks to run the full .clang-tidy suite.
 python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
   tokenspeed-scheduler/csrc/scheduler/scheduler.cpp
+
+# Check all tracked translation units with the full suite and a per-TU cache
+# keyed on clang-tidy version, plugin binary, .clang-tidy configs, compile
+# flags, and every transitively included header (the same mode CI uses).
+python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
+  --all-files --all-checks --cache-dir tokenspeed-scheduler/build/tidy-cache
 ```
+
+`tokenspeed-scheduler/tests/.clang-tidy` disables `clang-analyzer-*` for tests
+and benchmarks while keeping it active for production code in `csrc/` and
+`bindings/`. GoogleTest assertion macros expand into dense branch trees that
+dominate symbolic-execution time, whereas tests already run under ASan, UBSan,
+and TSan and production headers are analyzed through `csrc/` and `bindings/`.

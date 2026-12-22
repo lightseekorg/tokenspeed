@@ -34,8 +34,8 @@ Usage:
 """
 
 import os
-import socket
 import sys
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -52,12 +52,6 @@ register_cuda_ci(est_time=90, suite="runtime-2gpu", exclusive_group="process-gro
 SHARD = 3000
 CAP = 30.0
 BS, N, POOL = 3, 8, 8
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
 
 
 def _bitmask(allowed: torch.Tensor) -> torch.Tensor:
@@ -334,13 +328,13 @@ def _check_sonic_warmup(rank, world_size, device, group):
         )
 
 
-def _worker(rank, world_size, port, test_fn, error_dict):
+def _worker(rank, world_size, rendezvous, test_fn, error_dict):
     try:
         device = torch.device(f"cuda:{rank}")
         torch.cuda.set_device(device)
         dist.init_process_group(
             backend="nccl",
-            init_method=f"tcp://localhost:{port}",
+            init_method=rendezvous,
             rank=rank,
             world_size=world_size,
         )
@@ -364,7 +358,7 @@ def _run(world_size, test_fn):
     error_dict = mp.Manager().dict()
     mp.spawn(
         _worker,
-        args=(world_size, _get_open_port(), test_fn, error_dict),
+        args=(world_size, file_rendezvous(), test_fn, error_dict),
         nprocs=world_size,
         join=True,
     )

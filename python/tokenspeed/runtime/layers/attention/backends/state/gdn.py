@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
+    GdnFlashInferReplay,
     GdnPendingReplay,
     GdnRetainedReplay,
     gdn_chunk_prefill_capturable,
@@ -44,6 +45,9 @@ from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.slot_state import stream_scope
+from tokenspeed.runtime.layers.attention.backends.state.gdn_fi_history import (
+    GdnFlashInferHistory,
+)
 from tokenspeed.runtime.layers.attention.backends.state.gdn_retained import (
     GdnRetainedHistory,
 )
@@ -103,13 +107,15 @@ class GdnAttnBackend(CapacityPrefillBackend):
     ) -> None:
         super().__init__(config, spec)
         linear_attn = config.component(LinearAttnConfig)
-        self._scan_geometry: dict[str, int | bool] = {
+        self._scan_geometry: dict[str, int | bool | float | None] = {
             "head_dim": linear_attn.head_k_dim,
             "value_head_dim": linear_attn.head_v_dim,
             "num_q_heads": linear_attn.num_k_heads // linear_attn.tp_size,
             "num_v_heads": linear_attn.num_v_heads // linear_attn.tp_size,
             # Both chunk-prefill kernels admit either norm setting, which the fold decides per call.
             "qk_l2norm": True,
+            "num_householder": linear_attn.num_householder,
+            "decay_lower_bound": linear_attn.decay_lower_bound,
         }
         # A captured scan of a server writing in-forward checkpoints stores
         # them, so the kernel that does must read its bounds on device too.
@@ -123,7 +129,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._defer_recurrent_state = defer_recurrent_state
         self._history_capacity = linear_attn.history_capacity
         self._pending_state: GdnPendingState | None = None
-        self._retained_history: GdnRetainedHistory | None = None
+        # An unknown backend name fails here instead of selecting Triton.
+        self._history_type = {
+            "triton": GdnRetainedHistory,
+            "flashinfer": GdnFlashInferHistory,
+        }[linear_attn.gdn_verify_backend]
+        self._retained_history: GdnRetainedHistory | GdnFlashInferHistory | None = None
         self._request_stopped: torch.Tensor | None = None
         self._request_slot_count = RequestSlotLayout(
             config.max_resident_requests
@@ -196,6 +207,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         decode_traits = {
             "head_dim": self._head_k_dim,
             "value_head_dim": self._head_v_dim,
+            "num_householder": self._num_householder,
+            "decay_lower_bound": self._decay_lower_bound is not None,
             "strided_state": not ssm_state.is_contiguous(),
         }
         self._decode_traits = decode_traits
@@ -267,6 +280,26 @@ class GdnAttnBackend(CapacityPrefillBackend):
             self._narrow_verify_traits[verify_tokens] = traits
         return traits
 
+    def _prefill_supports_strided_qkv(self) -> bool:
+        # GDP prefill reads strided views from the packed causal_conv1d_fn
+        # output directly inside triton_gdn_chunk_prefill without a separate
+        # qkv_split launch.
+        return self._num_householder > 1
+
+    @property
+    def supports_packed_verify(self) -> bool:
+        # Packed verification assumes one update per token and unclamped decay.
+        return (
+            self.state_paging_active
+            and self._num_householder == 1
+            and self._decay_lower_bound is None
+            and not self.is_draft
+            and not self.draft_tree
+            and self.deferred_state_commit
+            and self._history_capacity is None
+            and not self._defer_recurrent_state
+        )
+
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable
 
@@ -322,14 +355,18 @@ class GdnAttnBackend(CapacityPrefillBackend):
         history_capacity = self._history_capacity
         assert history_capacity is not None
         if history_capacity < draft_token_num or not gdn_retained_replay_supported(
-            self.dtype, state_dtype=states[0][1].dtype, verify_width=draft_token_num
+            self.dtype,
+            state_dtype=states[0][1].dtype,
+            verify_width=draft_token_num,
+            num_householder=self._num_householder,
+            decay_lower_bound=self._decay_lower_bound,
         ):
             raise ValueError(
                 "unsupported GDN retained history capacity, verify width or dtype"
             )
         group_index = {group: index for index, group in enumerate(self._state_groups())}
         with self._verify_workspace_region():
-            history = GdnRetainedHistory(
+            history = self._history_type(
                 states,
                 [group_index[self._state_group_for(layer)] for layer in layers],
                 len(group_index),
@@ -344,7 +381,11 @@ class GdnAttnBackend(CapacityPrefillBackend):
     def _allocate_pending_state(self, draft_token_num: int) -> None:
         replay = self._gdn_replay
         if draft_token_num != 4 or not gdn_pending_replay_supported(
-            self.dtype, geometry=replay.geometry, state_dtype=replay.state_dtype
+            self.dtype,
+            geometry=replay.geometry,
+            state_dtype=replay.state_dtype,
+            num_householder=self._num_householder,
+            decay_lower_bound=self._decay_lower_bound,
         ):
             return
         from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
@@ -509,6 +550,20 @@ class GdnAttnBackend(CapacityPrefillBackend):
                 device_slots = slots.pin_memory().to(self.device, non_blocking=True)
                 history.materialize(group_pages, group_pages, device_slots)
 
+    def init_forward_metadata_capture_cuda_graph(
+        self,
+        bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        forward_mode: ForwardMode,
+        **kwargs,
+    ):
+        super().init_forward_metadata_capture_cuda_graph(
+            bs, req_pool_indices, seq_lens, forward_mode, **kwargs
+        )
+        if self._retained_history is not None:
+            self._retained_history.skip_round(bs)
+
     def refresh_decode_metadata(
         self,
         bs: int,
@@ -534,15 +589,19 @@ class GdnAttnBackend(CapacityPrefillBackend):
             **kwargs,
         )
         history = self._retained_history
-        if history is not None and self._verify_commit_ctx is not None:
-            assert self._execution_slots is not None
-            history.prepare(
-                self._execution_slots[num_extends : num_extends + bs],
-                req_pool_indices[:bs],
-                self.state_in_tables[bs - 1],
-                self.state_out_tables[bs - 1],
-                actual_bs=actual_bs,
-            )
+        if history is None:
+            return
+        if self._verify_commit_ctx is None:
+            history.skip_round(bs)
+            return
+        assert self._execution_slots is not None
+        history.prepare(
+            self._execution_slots[num_extends : num_extends + bs],
+            req_pool_indices[:bs],
+            self.state_in_tables[bs - 1],
+            self.state_out_tables[bs - 1],
+            actual_bs=actual_bs,
+        )
 
     def _prepare_prefill_state_inputs(
         self,
@@ -672,7 +731,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
 
     def _pending_replay_descriptor(
         self, layer_id: int, batch: int
-    ) -> GdnPendingReplay | GdnRetainedReplay | None:
+    ) -> GdnPendingReplay | GdnRetainedReplay | GdnFlashInferReplay | None:
         if self._retained_history is not None:
             index = self._state_layer_ids().index(layer_id)
             return self._retained_history.descriptor(index, batch)

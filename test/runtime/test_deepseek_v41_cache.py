@@ -34,6 +34,7 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
+from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -452,6 +453,132 @@ def test_decode_swa_written_early_is_the_attention_write(monkeypatch, rope):
     assert backend._prepared_swa_writes
     _refresh_decode(backend, tables, 2, [9, 70])
     assert not backend._prepared_swa_writes
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_write_decode_swa_with_q_norm_matches_separate_fused_decode(monkeypatch):
+    """write_decode_swa_with_q_norm writes the decode SWA rows for fused decode.
+
+    The returned q-latent quantization and SWA cache bytes match separate
+    rmsnorm_quantize_fp8_group32 and forward_v41 bit for bit, and forward_v41
+    consumes the prepared write without scattering SWA rows again.
+    """
+    device = torch.device("cuda:0")
+    probe = torch.empty((1, 1280), dtype=torch.bfloat16, device=device)
+    if not dsv41.has_rmsnorm_quantize_fp8_group32_swa_scatter(probe):
+        pytest.skip("fused q-norm + SWA scatter kernel is not registered here")
+
+    backend = _backend(device, 2)
+    tables = _tables(device)
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        torch.tensor([9, 70], dtype=torch.int32, device=device),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    meta = backend.query_metadata(ForwardMode.DECODE)
+    n = meta.positions.numel()
+    torch.manual_seed(19)
+    qkv = torch.randn(n, 1280 + 512, dtype=torch.bfloat16, device=device)
+    qr, swa = qkv.split((1280, 512), dim=-1)
+    q_weight = torch.randn(1280, dtype=torch.bfloat16, device=device)
+    swa_weight = torch.randn(512, dtype=torch.bfloat16, device=device)
+    q = torch.randn(n, 64, 512, dtype=torch.bfloat16, device=device)
+    rope_table = torch.randn(256, 64, dtype=torch.float32, device=device)
+    sink = torch.zeros(64, dtype=torch.float32, device=device)
+
+    monkeypatch.setattr(
+        dsv41,
+        "selected_attention_fp8",
+        lambda q_in, *args, out=None, **kwargs: (q_in, q_in) if out is None else out,
+    )
+
+    # Separate baseline: rmsnorm_quantize_fp8_group32 + forward_v41 scatter.
+    backend.cache_pool.arena.buffer.zero_()
+    backend.begin_indexer_forward()
+    want_norm, want_codes, want_scales = rmsnorm_quantize_fp8_group32(
+        qr,
+        q_weight,
+        1e-6,
+        scale_layout="packed",
+        return_normalized=False,
+        override=None,
+        solution="triton",
+    )
+    backend.forward_v41(
+        q,
+        swa,
+        layer_id=1,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.DECODE,
+        index_q=None,
+        index_weights=None,
+        attn_sink=sink,
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=rope_table,
+        swa_norm_weight=swa_weight,
+        swa_norm_eps=1e-6,
+        fused_decode_groups=8,
+        key_rows=None,
+    )
+    backend.end_indexer_forward()
+    want_cache = backend.cache_pool.swa(1).clone()
+
+    # Fused path: write_decode_swa_with_q_norm + forward_v41 (no second write).
+    backend.cache_pool.arena.buffer.zero_()
+    backend.begin_indexer_forward()
+    fused = backend.write_decode_swa_with_q_norm(
+        1,
+        swa,
+        qr,
+        q_weight,
+        1e-6,
+        "packed",
+        False,
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.DECODE,
+        swa_rope_cache=rope_table,
+        swa_norm_weight=swa_weight,
+        swa_norm_eps=1e-6,
+    )
+    assert fused is not None
+    got_norm, got_codes, got_scales = fused
+    assert torch.equal(backend.cache_pool.swa(1), want_cache)
+    # Overwrite swa in place before forward_v41: if forward_v41 scattered again,
+    # the cached bytes would change away from want_cache.
+    swa.zero_()
+    backend.forward_v41(
+        q,
+        swa,
+        layer_id=1,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.DECODE,
+        index_q=None,
+        index_weights=None,
+        attn_sink=sink,
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=rope_table,
+        swa_norm_weight=swa_weight,
+        swa_norm_eps=1e-6,
+        fused_decode_groups=8,
+        key_rows=None,
+    )
+    backend.end_indexer_forward()
+    assert not backend._prepared_swa_writes
+    assert got_norm is None and want_norm is None
+    assert torch.equal(got_codes.view(torch.uint8), want_codes.view(torch.uint8))
+    assert torch.equal(got_scales.contiguous(), want_scales.contiguous())
+    assert torch.equal(backend.cache_pool.swa(1), want_cache)
+    assert want_cache.any()
 
 
 def _tables(device):
@@ -2270,6 +2397,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         ),
         slot_state_exporters=None,
         io_backend="kernel",
+        huffman_config=None,
         attn_tp_rank=0,
         kvp_rank=0,
         nprocs_per_node=1,
@@ -2324,6 +2452,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=bucket,
+        enable_adaptive_verify=False,
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,

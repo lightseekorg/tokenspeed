@@ -13,6 +13,12 @@ section on this page). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
 
+On Blackwell, V4.1 fused decode can write the sliding-window KV rows
+during Q-latent normalization and FP8 quantization. When an index source
+can run its indexer on an auxiliary stream, the main stream writes those
+rows after Q projection so the write overlaps the indexer. Both paths
+hand FlashMLA an unrotated query and reuse the completed cache write.
+
 For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
 can write the query prefix directly from FP32 accumulation to FP8. The same
 MLA prologue entry completes its activation-dtype tail and writes latent KV

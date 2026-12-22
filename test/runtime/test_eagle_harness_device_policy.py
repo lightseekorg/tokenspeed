@@ -810,6 +810,44 @@ def test_chain_cost_widths_the_stop_test_does_not_price_are_refused(tmp_path) ->
         )
 
 
+def _chain_policy_at(model_ratio: float) -> DevicePolicy:
+    ratio = [1.0, 1.0, 1.0, 1.2, 1.3, 1.35, 1.4, 1.45, 1.5]
+    target = IntervalCost(value=[1.0] * 9, ratio=ratio, index=_CHAIN_LLM_WIDTHS)
+    draft = IntervalCost(value=[1.0], ratio=[1.0], index=[0])
+    batch = BatchCost(
+        intervals=[(target, draft)], cache_length_step=1000, model_ratio=[model_ratio]
+    )
+    return _policy(
+        dict.fromkeys((1, 2, 4), batch),
+        topk=1,
+        depth=6,
+        verify=16,
+        intensity="chain_intensity",
+    )
+
+
+@pytest.mark.parametrize("model_ratio", [2.0, 150.0])
+def test_chain_model_cost_ratios_need_no_tree_bound(model_ratio: float) -> None:
+    """A chain prices its draft steps at 1 / ratio with none of EAGLE-4's
+    tree bounds (5 to 100): depth 2's step cost is two draft steps plus
+    widths 4 to 6's verify cost step."""
+    policy = _chain_policy_at(model_ratio)
+    chain_f64 = policy._tables.chain_f64
+    assert torch.isfinite(chain_f64).all()
+    step_cost = chain_f64[0, 0, 0, 2, device_policy._STEP_COST].item()
+    assert step_cost == 1.0 / model_ratio * 2 + (1.2 - 1.0)
+
+
+@pytest.mark.parametrize("model_ratio", [0.0, -1.0, math.inf, math.nan])
+def test_chain_model_cost_ratios_not_finite_and_positive_are_refused(
+    model_ratio: float,
+) -> None:
+    """No draft cost (-1.0, ``load_cost_data``'s marker) or a broken
+    measurement (0.0, inf, NaN)."""
+    with pytest.raises(ValueError, match="not finite and positive"):
+        _chain_policy_at(model_ratio)
+
+
 def _ratio_13_model_ratio() -> float:
     """A model cost ratio m whose tiny batch size ratio
     max(1.0, 1.0 / ((20 / m + 1) / 2)) is exactly 1.3."""

@@ -1642,7 +1642,7 @@ def _gated_fp8_quantize_kernel(
     tl.store(scale_ptr + row * groups + group, scale, valid_group)
 
 
-@triton.jit(do_not_specialize=["M", "X0", "SA"])
+@triton.jit(do_not_specialize=["M", "SA"])
 def _rmsnorm_fp8_group32_ue8m0(
     X,
     W,
@@ -1995,7 +1995,7 @@ register_triton_warmup(
 )
 
 
-@triton.jit(do_not_specialize=["X0"])
+@triton.jit
 def _silu_and_mul_fp8_group32_ue8m0(
     X,
     Q,
@@ -2083,7 +2083,7 @@ def _fp8_swizzled_scale_offset(row, column, K_TILES: tl.constexpr):
 
 
 @triton.jit(
-    do_not_specialize=["M", "X0"],
+    do_not_specialize=["M"],
 )
 def _fp8_group32_ue8m0_quantize_swizzled(
     X,

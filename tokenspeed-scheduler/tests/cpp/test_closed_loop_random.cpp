@@ -18,14 +18,14 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Randomized closed loops over the prefill (P) and fused roles' scheduler with
-// a Host tier, driven as the event loop does: a plan is built up to the
-// overlap depth before the results of the plans ahead of it land, a live
-// request is now and then aborted midway, and every cache op is acknowledged
-// zero to three plans late. On the P role the transfer peer bootstraps
-// waiting prompts and acknowledges or fails each hand-off; the fused role
-// decodes its own prompts, finishing (now and then aborting) each at its
-// token limit or by chance, and an op of a plan that only restores is
+// Randomized closed loops over the prefill (P), fused and decode (D) roles'
+// scheduler with a Host tier, driven as the event loop does: a plan is built
+// up to the overlap depth before the results of the plans ahead of it land, a
+// live request is now and then aborted midway, and every cache op is
+// acknowledged zero to three plans late. On the P role the transfer peer
+// bootstraps waiting prompts and acknowledges or fails each hand-off; the
+// fused role decodes its own prompts, finishing (now and then aborting) each
+// at its token limit or by chance, and an op of a plan that only restores is
 // acknowledged two to five plans late. Prompts share system prefixes, repeat
 // live ones and continue finished ones (on the fused role with what they
 // generated), on pools small enough to evict. Each seed draws its
@@ -55,6 +55,11 @@
 // twice, alike on mirrored ranks. Once everything is acknowledged, no Host
 // entry is pinned and nothing is in flight.
 //
+// Every few plans, and after a flush that arrives between plans, the cache
+// bookkeeping is recounted from scratch (scheduler_invariants_oracle.h). On
+// the D role the prefill peer lands or fails each admitted prompt. Once
+// drained, a clear leaves every pool and tree empty.
+//
 // The demotion runs turn superseded checkpoint demotion on, with the
 // in-forward checkpoints it requires (so the dead prompt ends and finishes
 // they skip as well), and draw conversations: most prompts are the next turn
@@ -72,6 +77,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -88,12 +94,14 @@
 #include <vector>
 
 #include "integration_test_helper.h"
+#include "scheduler_invariants_oracle.h"
 
 namespace tokenspeed::test {
 namespace {
 
 constexpr std::int32_t kP = 8;
 constexpr std::int32_t kRounds = 300;
+constexpr std::int32_t kInvariantCheckRounds = 25;
 
 // What a run changes in its seed's draws. The defaults change nothing: every
 // draw is still made, so a seed keeps its random stream.
@@ -141,6 +149,13 @@ struct LoopKnobs {
     bool drop_short_prompt_ends{false};
     std::optional<double> eviction_watermark;
     std::optional<double> eviction_fraction;
+    // Local Disk pool pages (0: off); requires write_back.
+    std::int32_t disk_pages{0};
+    // Abort victims in the same step a plan emits SnapshotStoreBatch or
+    // SnapshotRestoreBatch (before SnapshotDone/RestoreDone lands).
+    bool abort_retracting{false};
+    std::optional<std::int32_t> force_retraction_interval;
+    std::optional<std::int32_t> device_pages_override;
 };
 
 struct ClosedLoop {
@@ -171,6 +186,9 @@ struct ClosedLoop {
     // One per rank: every event goes to each, and each builds every plan.
     std::vector<std::unique_ptr<Scheduler>> schedulers;
     std::int32_t round{0};
+    // Its own stream, so a seed keeps its other draws.
+    std::mt19937 clear_rng;
+    std::uint64_t flushes{0};
 
     std::vector<std::vector<std::int32_t>> systems;
     struct Live {
@@ -193,13 +211,18 @@ struct ClosedLoop {
     std::vector<std::vector<std::int32_t>> done;
     std::deque<ExecutionPlan> pending;
     // An unacknowledged cache op: the round its ACK is due, and its kind.
-    enum class Kind : std::uint8_t { kWriteBack, kLoad, kSnapshot, kRestore };
+    enum class Kind : std::uint8_t { kWriteBack, kLoad, kSnapshot, kRestore, kDiskWrite, kDiskRead };
     struct Ack {
         std::int32_t due;
         std::uint32_t op_id;
         Kind kind;
     };
     std::vector<Ack> acks;
+    std::int64_t storage_now_us{1000};
+    std::vector<std::string> just_retracted;
+    std::uint64_t disk_writes{0};
+    std::uint64_t disk_reads{0};
+    std::uint64_t retraction_aborts{0};
     std::int32_t next_id{0};
     std::int32_t next_token{5000};
 
@@ -293,15 +316,20 @@ struct ClosedLoop {
     }
 
     ClosedLoop(unsigned seed, Role loop_role, bool mirrored_ranks, LoopKnobs loop_knobs)
-        : rng(seed), role(loop_role), mirrored(mirrored_ranks), knobs(std::move(loop_knobs)) {
+        : rng(seed), role(loop_role), mirrored(mirrored_ranks), knobs(std::move(loop_knobs)), clear_rng(seed + 3) {
         // value_or's argument is evaluated either way: the draw is made.
         write_back = knobs.write_back.value_or(Rand(0, 2) == 0);
-        if (role == Role::kFused) {
+        if (role != Role::kP) {
             overlap_depth = 1;
-            mixed = Rand(0, 2) == 0;
+            mixed = role == Role::kFused && Rand(0, 2) == 0;
             const int retraction = Rand(0, 4);
             capacity_retraction = retraction == 1;
-            force_retraction_interval = std::vector<std::int32_t>{0, 0, 3, -3}[retraction];
+            const std::int32_t forced_prefill_interval = role == Role::kD ? 3 : -3;
+            force_retraction_interval = std::vector<std::int32_t>{0, 0, 3, forced_prefill_interval}[retraction];
+            if (knobs.force_retraction_interval.has_value()) {
+                capacity_retraction = false;
+                force_retraction_interval = *knobs.force_retraction_interval;
+            }
         } else {
             overlap_depth = Rand(0, 2);
             // From a stream of its own, so the seed keeps its other draws.
@@ -326,7 +354,8 @@ struct ClosedLoop {
         const bool in_forward = knobs.in_forward.value_or(Rand(0, 2) == 0) || knobs.state_grain > 1;
         const std::int32_t host_pages = std::vector<std::int32_t>{9, 17, 33}[Rand(0, 3)];
         kv_shards = std::vector<std::int32_t>{1, 2, 4, 8}[Rand(0, 4)];
-        const std::int32_t device_pages = std::vector<std::int32_t>{24, 40, 64}[Rand(0, 3)] * knobs.device_pages_factor;
+        const std::int32_t device_pages = knobs.device_pages_override.value_or(
+            std::vector<std::int32_t>{24, 40, 64}[Rand(0, 3)] * knobs.device_pages_factor);
         // A parent holds at least one history block per shard.
         const std::int32_t packing = std::max(4, kv_shards);
         SchedulerConfig cfg{};
@@ -388,10 +417,10 @@ struct ClosedLoop {
                                                         .transfer_policy = CacheTransferPolicy::FullSuffix});
         }
         SetTestSnapshotPool(cfg);
-        if (role == Role::kFused && !capacity_retraction && force_retraction_interval == 0) {
+        if (role != Role::kP && !capacity_retraction && force_retraction_interval == 0) {
             cfg.snapshot_allocator.total_pages = 1;
             cfg.max_retracted_requests = 0;
-        } else if (role == Role::kFused && force_retraction_interval != 0) {
+        } else if (role != Role::kP && force_retraction_interval != 0) {
             // Too small for some of the images the knob takes: those are
             // refused by their plan.
             cfg.snapshot_allocator.total_pages = 17;
@@ -401,6 +430,20 @@ struct ClosedLoop {
         if (hold_plans > 0) {
             cfg.host_store_hold_max_plans = hold_plans;
             cfg.host_store_hold_max_blocks = hold_blocks;
+        }
+        if (knobs.disk_pages > 0) {
+            cfg.disk_allocator.total_pages = knobs.disk_pages;
+            const std::int32_t max_host_blocks = std::min<std::int32_t>(32, (host_pages - 1) * packing);
+            cfg.disk_config = DiskConfig{
+                .max_operations = 4,
+                .max_blocks_per_operation = 32,
+                .max_host_blocks = max_host_blocks,
+                .max_write_host_blocks = max_host_blocks,
+                .max_queued_cleanings = 64,
+                .min_prefetch_tokens = 1,
+                .wait_timeout_us = 1000,
+                .ready_timeout_us = 1000,
+            };
         }
         schedulers.push_back(std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg)));
         if (mirrored) {
@@ -420,6 +463,70 @@ struct ClosedLoop {
     void Advance(const ExecutionEvent& event) {
         for (const std::unique_ptr<Scheduler>& scheduler : schedulers) {
             scheduler->Advance(event);
+        }
+    }
+
+    void TickStorage() {
+        if (knobs.disk_pages <= 0) {
+            return;
+        }
+        storage_now_us += 250;
+        ExecutionEvent tick;
+        tick.With(cache::StorageTick{.now_us = storage_now_us,
+                                     .allow_forward = true,
+                                     .allow_storage = true,
+                                     .pressure = StoragePressure{0, 0, 0}});
+        Advance(tick);
+    }
+
+    void CheckInvariants() const {
+        for (const std::unique_ptr<Scheduler>& scheduler : schedulers) {
+            const std::vector<std::string> violations = SchedulerInvariantViolations(*scheduler);
+            if (!violations.empty()) {
+                throw std::logic_error("round " + std::to_string(round) + ": " + violations.front());
+            }
+        }
+    }
+
+    // A flush (Device only, or Device and Host) can arrive between any two
+    // plans with requests in flight. Its preflight must predict whether it
+    // runs, alike on mirrored ranks.
+    void MaybeFlush() {
+        const double draw = std::uniform_real_distribution<double>(0.0, 1.0)(clear_rng);
+        if (draw >= 0.04) {
+            return;
+        }
+        const bool device_only = draw < 0.02;
+        std::optional<bool> first_cleared;
+        for (const std::unique_ptr<Scheduler>& scheduler : schedulers) {
+            const bool clearable = device_only ? scheduler->CanClearL1Cache() : scheduler->CanClearCache();
+            const bool cleared = device_only ? scheduler->ClearL1Cache() : scheduler->ClearCache();
+            if (clearable != cleared) {
+                throw std::logic_error("round " + std::to_string(round) + ": the flush preflight mispredicted");
+            }
+            if (first_cleared && *first_cleared != cleared) {
+                throw std::logic_error("round " + std::to_string(round) + ": mirrored ranks flushed apart");
+            }
+            first_cleared = cleared;
+        }
+        flushes += *first_cleared ? 1 : 0;
+        DrainKvEvents();
+        CheckInvariants();
+    }
+
+    // Once drained, a clear must leave every pool and tree empty.
+    void ClearDrainedCache() {
+        for (const std::unique_ptr<Scheduler>& scheduler : schedulers) {
+            if (!scheduler->CanClearCache() || !scheduler->ClearCache()) {
+                throw std::logic_error("a drained scheduler refused to clear its cache");
+            }
+        }
+        DrainKvEvents();
+        for (const std::unique_ptr<Scheduler>& scheduler : schedulers) {
+            const std::vector<std::string> violations = ClearedCacheViolations(*scheduler);
+            if (!violations.empty()) {
+                throw std::logic_error("after the final clear: " + violations.front());
+            }
         }
     }
 
@@ -490,7 +597,7 @@ struct ClosedLoop {
             if (state != live.end()) {
                 state->second.computed = true;
             }
-            if (role != Role::kFused || state == live.end() || state->second.finished) {
+            if (role == Role::kP || state == live.end() || state->second.finished) {
                 continue;  // a finished request's delayed row
             }
             state->second.out.push_back(token);
@@ -510,6 +617,36 @@ struct ClosedLoop {
             }
         }
         Advance(results);
+    }
+
+    void DrainStopping(ExecutionEvent& events, bool& any) {
+        for (auto it = stopping.begin(); it != stopping.end();) {
+            if (Uniform() < 0.5) {
+                events.With(pd::TransferStoppedEvent{*it});
+                it = stopping.erase(it);
+                any = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void AbortLive(const std::string& id) {
+        const auto it = live.find(id);
+        const bool transfer_open = role == Role::kP || (it != live.end() && it->second.transferring);
+        ExecutionEvent abort;
+        abort.With(forward::Abort{.request_id = id});
+        if (transfer_open) {
+            abort.With(pd::FailedEvent{id});
+        }
+        Advance(abort);
+        if (it != live.end()) {
+            live.erase(it);
+        }
+        if (transfer_open) {
+            stopping.insert(id);
+        }
+        ++aborts;
     }
 
     // The transfer peer: bootstraps waiting prompts, and acknowledges (or
@@ -552,17 +689,57 @@ struct ClosedLoop {
                 any = true;
             }
         }
-        for (auto it = stopping.begin(); it != stopping.end();) {
-            if (Uniform() < 0.5) {
-                events.With(pd::TransferStoppedEvent{*it});
-                it = stopping.erase(it);
-                any = true;
-            } else {
-                ++it;
-            }
-        }
+        DrainStopping(events, any);
         if (any) {
             Advance(events);
+        }
+    }
+
+    void PrefillPeer(const ExecutionPlan* plan) {
+        ExecutionEvent events;
+        bool any = false;
+        if (plan != nullptr && plan->remote_prefill.has_value()) {
+            for (const std::string& id : plan->remote_prefill->request_ids) {
+                live[id].transferring = true;
+            }
+        }
+        for (auto& [id, state] : live) {
+            if (!state.bootstrapped && Uniform() < 0.7) {
+                events.With(pd::BootstrappedEvent{id});
+                state.bootstrapped = true;
+                any = true;
+            }
+            if (!state.transferring || Uniform() >= 0.5) {
+                continue;
+            }
+            state.transferring = false;
+            any = true;
+            if (Uniform() < 0.1) {
+                events.With(pd::FailedEvent{id});
+                stopping.insert(id);
+                state.finished = true;
+                continue;
+            }
+            const std::int32_t token = ++next_token;
+            events.With(pd::RemotePrefillDoneEvent{id, token});
+            state.out.push_back(token);
+            ++handoffs;
+            if (static_cast<std::int32_t>(state.out.size()) >= state.max_new) {
+                events.With(forward::Finish{.request_id = id});
+                state.finished = true;
+            }
+        }
+        DrainStopping(events, any);
+        if (any) {
+            Advance(events);
+        }
+    }
+
+    void Peers(const ExecutionPlan* plan) {
+        if (role == Role::kP) {
+            Peer(plan);
+        } else if (role == Role::kD) {
+            PrefillPeer(plan);
         }
     }
 
@@ -578,6 +755,9 @@ struct ClosedLoop {
             }
         }
         DrainKvEvents();
+        if (round % kInvariantCheckRounds == 0) {
+            CheckInvariants();
+        }
         if (role == Role::kP) {
             // The prompts waiting for their destination are exactly the
             // computed live ones without one; none under early allocation.
@@ -604,6 +784,7 @@ struct ClosedLoop {
             }
         }
         std::vector<std::pair<std::uint32_t, Kind>> ops;
+        just_retracted.clear();
         bool restores = false;
         for (const Operation& operation : plan.Operations()) {
             const auto* cache_operation = std::get_if<CacheOperation>(&operation);
@@ -631,11 +812,27 @@ struct ClosedLoop {
                 for (const std::uint32_t op_id : snapshot->op_ids) {
                     ops.emplace_back(op_id, Kind::kSnapshot);
                 }
+                if (knobs.abort_retracting) {
+                    just_retracted.insert(just_retracted.end(), snapshot->request_ids.begin(),
+                                          snapshot->request_ids.end());
+                }
             } else if (const auto* restore = std::get_if<SnapshotRestoreBatch>(cache_operation)) {
                 for (const std::uint32_t op_id : restore->op_ids) {
                     ops.emplace_back(op_id, Kind::kRestore);
                 }
+                if (knobs.abort_retracting) {
+                    just_retracted.insert(just_retracted.end(), restore->request_ids.begin(),
+                                          restore->request_ids.end());
+                }
                 restores = true;
+            } else if (const auto* disk = std::get_if<DiskOperation>(cache_operation)) {
+                if (disk->kind == DiskOpKind::kWrite) {
+                    ops.emplace_back(disk->op_id, Kind::kDiskWrite);
+                    ++disk_writes;
+                } else {
+                    ops.emplace_back(disk->op_id, Kind::kDiskRead);
+                    ++disk_reads;
+                }
             }
         }
         const ForwardBatch* batch = FindForwardBatch(plan);
@@ -759,7 +956,9 @@ struct ClosedLoop {
         }
         ExecutionEvent batch;
         for (const Ack& ack : due) {
-            const int deliveries = !mirrored && Uniform() < 0.05 ? 2 : 1;
+            const bool disk_op = ack.kind == Kind::kDiskWrite || ack.kind == Kind::kDiskRead;
+            const int deliveries = !mirrored && !disk_op && Uniform() < 0.05 ? 2 : 1;
+            const bool disk_ok = !disk_op || everything || Uniform() >= 0.1;
             for (int delivery = 0; delivery < deliveries; ++delivery) {
                 ExecutionEvent single;
                 ExecutionEvent& event = mirrored ? batch : single;
@@ -775,6 +974,10 @@ struct ClosedLoop {
                         break;
                     case Kind::kRestore:
                         event.With(cache::RestoreDone{.op_id = ack.op_id});
+                        break;
+                    case Kind::kDiskWrite:
+                    case Kind::kDiskRead:
+                        event.With(cache::DiskDone{.op_id = ack.op_id, .success = disk_ok});
                         break;
                 }
                 if (!mirrored) {
@@ -819,12 +1022,19 @@ struct ClosedLoop {
             if (Uniform() < 0.3) {
                 Submit(Rand(1, 4));
             }
-            if (role == Role::kP) {
-                Peer(nullptr);
-            }
+            Peers(nullptr);
+            TickStorage();
             pending.push_back(NextPlan());
-            if (role == Role::kP) {
-                Peer(&pending.back());
+            Peers(&pending.back());
+            if (knobs.abort_retracting && !just_retracted.empty()) {
+                for (const std::string& id : just_retracted) {
+                    const auto it = live.find(id);
+                    if (it == live.end() || it->second.finished || (retraction_aborts > 0 && Uniform() >= 0.5)) {
+                        continue;
+                    }
+                    AbortLive(id);
+                    ++retraction_aborts;
+                }
             }
             // Now and then a live request is aborted: before its admission,
             // while it prefills (its admission's write-back maybe not
@@ -841,19 +1051,7 @@ struct ClosedLoop {
             if (!abortable.empty() &&
                 (Uniform() < 0.05 || (role == Role::kFused && aborts == 0 && round >= kRounds / 2))) {
                 const std::string id = abortable[static_cast<std::size_t>(Rand(0, static_cast<int>(abortable.size())))];
-                ExecutionEvent abort;
-                abort.With(forward::Abort{.request_id = id});
-                if (role == Role::kP) {
-                    // The simulated peer has stopped reading; delayed local
-                    // forwards still land below before the pages are released.
-                    abort.With(pd::FailedEvent{id});
-                }
-                Advance(abort);
-                live.erase(id);
-                if (role != Role::kFused) {
-                    stopping.insert(id);
-                }
-                ++aborts;
+                AbortLive(id);
             }
             while (static_cast<std::int32_t>(pending.size()) > overlap_depth) {
                 Land(pending.front());
@@ -866,6 +1064,7 @@ struct ClosedLoop {
             }
             Reap();
             Acknowledge(/*everything=*/false);
+            MaybeFlush();
         }
         // No new prompt: land what is out and acknowledge everything, round
         // after round, until every request left and a plan has nothing to run.
@@ -874,13 +1073,10 @@ struct ClosedLoop {
                 Land(pending.front());
             }
             Acknowledge(/*everything=*/true);
-            if (role == Role::kP) {
-                Peer(nullptr);
-            }
+            Peers(nullptr);
+            TickStorage();
             const ExecutionPlan plan = NextPlan();
-            if (role == Role::kP) {
-                Peer(&plan);
-            }
+            Peers(&plan);
             Reap();
             const ForwardBatch* batch = FindForwardBatch(plan);
             const bool has_cache_operation = std::ranges::any_of(plan.Operations(), [](const Operation& operation) {
@@ -888,6 +1084,8 @@ struct ClosedLoop {
             });
             if (live.empty() && stopping.empty() && (batch == nullptr || batch->request_ids.empty()) &&
                 !has_cache_operation && !plan.remote_decode.has_value() && acks.empty()) {
+                CheckInvariants();
+                ClearDrainedCache();
                 return;
             }
             pending.push_back(plan);
@@ -896,22 +1094,217 @@ struct ClosedLoop {
     }
 };
 
+struct YieldVariant {
+    const char* test_name{""};
+    const char* label{""};
+    LoopKnobs knobs{};
+};
+
+const std::vector<YieldVariant>& PrefillChunkYieldVariants() {
+    static const std::vector<YieldVariant> kVariants = [] {
+        const LoopKnobs short_budget{
+            .continue_below = 0.7, .extend_always = true, .chunk_budget = 24, .yield_tokens = 12};
+        LoopKnobs short_budget_kv_events = short_budget;
+        short_budget_kv_events.kv_events = true;
+        LoopKnobs full_attention = short_budget;
+        full_attention.full_attention_only = true;
+        LoopKnobs short_budget_ranked = short_budget;
+        short_budget_ranked.short_prefill_first = true;
+        LoopKnobs short_budget_ranked_fill_only = short_budget_ranked;
+        short_budget_ranked_fill_only.yield_tokens = 0;
+        return std::vector<YieldVariant>{
+            {"Drawn", "drawn", LoopKnobs{.yield_tokens = 24}},
+            {"InForward", "in-forward", LoopKnobs{.in_forward = true, .yield_tokens = 24}},
+            {"Budget24", "24-token budget", short_budget},
+            {"Budget24KvEvents", "24-token budget, KV events", short_budget_kv_events},
+            {"FullAttention", "full attention", full_attention},
+            {"DrawnKvEvents", "drawn, KV events", LoopKnobs{.yield_tokens = 24, .kv_events = true}},
+            {"RestrictedStateGroups", "restricted State groups", LoopKnobs{.yield_tokens = 24, .state_grain = 2 * kP}},
+            {"ShortPrefillFirst", "short prefill first", LoopKnobs{.yield_tokens = 24, .short_prefill_first = true}},
+            {"Budget24ShortPrefillFirst", "24-token budget, short prefill first", short_budget_ranked},
+            {"Budget24ShortPrefillFirstNoYield", "24-token budget, short prefill first, no yield",
+             short_budget_ranked_fill_only},
+        };
+    }();
+    return kVariants;
+}
+
 }  // namespace
 
-// 64 seeds, each of its own configuration, acknowledged op by op. Without
-// prefill_chunk_yield_tokens no chunk gives way, but whole prompts still fill
-// the budget a chunk leaves.
-TEST(ClosedLoopRandomTest, PrefillRoleNeverRaisesAndDrains) {
+struct SeedRange {
+    unsigned begin{0};
+    unsigned end{0};
+};
+
+struct RoleSeedRange {
+    Role role{Role::kP};
+    SeedRange seeds{};
+};
+
+struct WatermarkCase {
+    const char* name{""};
+    const char* policy{""};
+    Role role{Role::kP};
+    SeedRange seeds{};
+};
+
+struct RoleWriteBackCase {
+    const char* name{""};
+    Role role{Role::kP};
+    bool write_back{false};
+};
+
+namespace {
+
+template <std::size_t kShards>
+consteval std::array<SeedRange, kShards> SplitSeedRange(SeedRange range) {
+    static_assert(kShards > 0);
+    if (range.end <= range.begin || (range.end - range.begin) % static_cast<unsigned>(kShards) != 0) {
+        throw std::invalid_argument("seed range must divide evenly into non-empty shards");
+    }
+    const unsigned width = (range.end - range.begin) / static_cast<unsigned>(kShards);
+    std::array<SeedRange, kShards> shards{};
+    for (std::size_t i = 0; i < kShards; ++i) {
+        const unsigned offset = static_cast<unsigned>(i) * width;
+        shards[i] = SeedRange{range.begin + offset, range.begin + offset + width};
+    }
+    return shards;
+}
+
+constexpr SeedRange kPrefillRoleSeeds{0, 64};
+constexpr SeedRange kMirroredPrefillSeeds{16, 48};
+constexpr SeedRange kPrefillDropShortSeeds{0, 32};
+constexpr SeedRange kFusedRoleSeeds{0, 64};
+constexpr SeedRange kMirroredFusedSeeds{64, 80};
+constexpr SeedRange kDecodeRoleSeeds{0, 32};
+
+constexpr auto kPrefillRoleShards = SplitSeedRange<4>(kPrefillRoleSeeds);
+constexpr auto kMirroredPrefillShards = SplitSeedRange<4>(kMirroredPrefillSeeds);
+constexpr auto kPrefillDropShortShards = SplitSeedRange<4>(kPrefillDropShortSeeds);
+constexpr auto kFusedRoleShards = SplitSeedRange<8>(kFusedRoleSeeds);
+constexpr auto kMirroredFusedShards = SplitSeedRange<4>(kMirroredFusedSeeds);
+constexpr auto kDecodeRoleShards = SplitSeedRange<4>(kDecodeRoleSeeds);
+
+std::string SeedRangeName(const ::testing::TestParamInfo<SeedRange>& info) {
+    return "Seeds" + std::to_string(info.param.begin) + "To" + std::to_string(info.param.end - 1);
+}
+
+std::string RoleSeedRangeName(const ::testing::TestParamInfo<RoleSeedRange>& info) {
+    const std::string role_name = info.param.role == Role::kP ? "Prefill" : "Fused";
+    return role_name + "Seeds" + std::to_string(info.param.seeds.begin) + "To" +
+           std::to_string(info.param.seeds.end - 1);
+}
+
+std::string WatermarkCaseName(const ::testing::TestParamInfo<WatermarkCase>& info) {
+    return info.param.name;
+}
+
+std::string RoleWriteBackCaseName(const ::testing::TestParamInfo<RoleWriteBackCase>& info) {
+    return info.param.name;
+}
+
+std::string YieldVariantName(const ::testing::TestParamInfo<std::size_t>& info) {
+    return PrefillChunkYieldVariants()[info.param].test_name;
+}
+
+}  // namespace
+
+// Verifies that the union of each sharded suite's contiguous seed ranges draws
+// every policy, shard count, deferred-allocation, retraction, and store-hold
+// configuration that the shards guard conditionally per drawn bucket.
+TEST(ClosedLoopRandomTest, SeedConfigurationsCoverAllPoliciesAndShards) {
+    {
+        std::map<std::int32_t, std::uint64_t> wb_seeds;
+        std::uint64_t deferred_seeds = 0;
+        for (unsigned seed = kPrefillRoleSeeds.begin; seed < kPrefillRoleSeeds.end; ++seed) {
+            const ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/false, LoopKnobs{});
+            if (loop.write_back) {
+                ++wb_seeds[loop.kv_shards];
+            }
+            deferred_seeds += loop.deferred ? 1u : 0u;
+        }
+        for (const std::int32_t shards : {1, 2, 4, 8}) {
+            EXPECT_GT(wb_seeds[shards], 0u) << "prefill shards " << shards;
+        }
+        EXPECT_GT(deferred_seeds, 0u);
+    }
+    {
+        std::map<std::int32_t, std::uint64_t> wb_seeds;
+        for (unsigned seed = kMirroredPrefillSeeds.begin; seed < kMirroredPrefillSeeds.end; ++seed) {
+            const ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/false, LoopKnobs{});
+            if (loop.write_back) {
+                ++wb_seeds[loop.kv_shards];
+            }
+        }
+        for (const std::int32_t shards : {1, 2, 4, 8}) {
+            EXPECT_GT(wb_seeds[shards], 0u) << "mirrored prefill shards " << shards;
+        }
+    }
+    {
+        std::uint64_t wb_seeds = 0;
+        for (unsigned seed = kPrefillDropShortSeeds.begin; seed < kPrefillDropShortSeeds.end; ++seed) {
+            const ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/false, LoopKnobs{.drop_short_prompt_ends = true});
+            wb_seeds += loop.write_back ? 1u : 0u;
+        }
+        EXPECT_GT(wb_seeds, 0u);
+    }
+    {
+        std::map<std::int32_t, std::uint64_t> wb_seeds;
+        std::uint64_t forced_retraction_seeds = 0;
+        std::uint64_t held_seeds = 0;
+        for (unsigned seed = kFusedRoleSeeds.begin; seed < kFusedRoleSeeds.end; ++seed) {
+            const ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/false, LoopKnobs{});
+            if (loop.write_back) {
+                ++wb_seeds[loop.kv_shards];
+            }
+            forced_retraction_seeds += loop.force_retraction_interval != 0 ? 1u : 0u;
+            held_seeds += loop.hold_plans > 0 ? 1u : 0u;
+        }
+        for (const std::int32_t shards : {1, 2, 4, 8}) {
+            EXPECT_GT(wb_seeds[shards], 0u) << "fused shards " << shards;
+        }
+        EXPECT_GT(forced_retraction_seeds, 0u);
+        EXPECT_GT(held_seeds, 0u);
+    }
+    {
+        std::uint64_t wb_seeds = 0;
+        std::uint64_t forced_retraction_seeds = 0;
+        std::uint64_t held_seeds = 0;
+        for (unsigned seed = kMirroredFusedSeeds.begin; seed < kMirroredFusedSeeds.end; ++seed) {
+            const ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/false, LoopKnobs{});
+            wb_seeds += loop.write_back ? 1u : 0u;
+            forced_retraction_seeds += loop.force_retraction_interval != 0 ? 1u : 0u;
+            held_seeds += loop.hold_plans > 0 ? 1u : 0u;
+        }
+        EXPECT_GT(wb_seeds, 0u);
+        EXPECT_GT(forced_retraction_seeds, 0u);
+        EXPECT_GT(held_seeds, 0u);
+    }
+}
+
+class PrefillRoleClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
+
+// 64 seeds (sharded across four 16-seed ranges), each of its own
+// configuration, acknowledged op by op. Without prefill_chunk_yield_tokens no
+// chunk gives way, but whole prompts still fill the budget a chunk leaves.
+TEST_P(PrefillRoleClosedLoopTest, NeverRaisesAndDrains) {
+    const SeedRange seeds = GetParam();
     // Per write policy and shard count: the eviction write-backs and the
     // prefix loads the runs made.
     std::map<std::pair<bool, std::int32_t>, std::pair<std::uint64_t, std::uint64_t>> exercised;
+    std::map<std::int32_t, std::uint64_t> wb_seeds;
+    std::uint64_t deferred_seeds = 0;
     std::uint64_t aborts = 0;
     std::uint64_t handoffs = 0;
     std::uint64_t filled = 0;
     std::uint64_t waiting_plans = 0;
     std::uint64_t waiting_grants = 0;
-    for (unsigned seed = 0; seed < 64; ++seed) {
+    for (unsigned seed = seeds.begin; seed < seeds.end; ++seed) {
         ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/false, LoopKnobs{});
+        if (loop.write_back) {
+            ++wb_seeds[loop.kv_shards];
+        }
+        deferred_seeds += loop.deferred ? 1u : 0u;
         SCOPED_TRACE(::testing::Message()
                      << "seed " << seed << (loop.write_back ? " write-back" : " write-through") << " overlap "
                      << loop.overlap_depth << " shards " << loop.kv_shards << (loop.deferred ? " deferred" : " early"));
@@ -934,8 +1327,11 @@ TEST(ClosedLoopRandomTest, PrefillRoleNeverRaisesAndDrains) {
         waiting_plans += loop.waiting_plans;
         waiting_grants += loop.waiting_grants;
     }
-    // Write-back evicted, wrote back and loaded back at every shard count.
+    // Write-back evicted, wrote back and loaded back at every drawn shard count.
     for (const std::int32_t shards : {1, 2, 4, 8}) {
+        if (wb_seeds[shards] == 0) {
+            continue;
+        }
         const auto& [write_backs, loads] = exercised[{true, shards}];
         EXPECT_GT(write_backs, 0u) << "shards " << shards;
         EXPECT_GT(loads, 0u) << "shards " << shards;
@@ -945,18 +1341,30 @@ TEST(ClosedLoopRandomTest, PrefillRoleNeverRaisesAndDrains) {
     EXPECT_GT(filled, 0u) << "whole prompts filled the budget a chunk left";
     // Under deferred allocation computed prompts waited for their
     // destinations and got them.
-    EXPECT_GT(waiting_plans, 0u);
-    EXPECT_GT(waiting_grants, 0u);
+    if (deferred_seeds > 0) {
+        EXPECT_GT(waiting_plans, 0u);
+        EXPECT_GT(waiting_grants, 0u);
+    }
 }
 
-// 32 seeds, each driving two schedulers as the ranks of one replica. Seeds 16
-// to 47 draw write-back at every shard count.
-TEST(ClosedLoopRandomTest, MirroredPrefillSchedulersPlanAlike) {
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, PrefillRoleClosedLoopTest, ::testing::ValuesIn(kPrefillRoleShards),
+                         SeedRangeName);
+
+class MirroredPrefillClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
+
+// 32 seeds (sharded across four 8-seed ranges), each driving two schedulers as
+// the ranks of one replica. Seeds 16 to 47 draw write-back at every shard count.
+TEST_P(MirroredPrefillClosedLoopTest, SchedulersPlanAlike) {
+    const SeedRange seeds = GetParam();
     // Per write policy and shard count: the eviction write-backs and the
     // prefix loads the runs made.
     std::map<std::pair<bool, std::int32_t>, std::pair<std::uint64_t, std::uint64_t>> exercised;
-    for (unsigned seed = 16; seed < 48; ++seed) {
+    std::map<std::int32_t, std::uint64_t> wb_seeds;
+    for (unsigned seed = seeds.begin; seed < seeds.end; ++seed) {
         ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/true, LoopKnobs{});
+        if (loop.write_back) {
+            ++wb_seeds[loop.kv_shards];
+        }
         SCOPED_TRACE(::testing::Message() << "seed " << seed << (loop.write_back ? " write-back" : " write-through")
                                           << " overlap " << loop.overlap_depth << " shards " << loop.kv_shards);
         try {
@@ -974,23 +1382,35 @@ TEST(ClosedLoopRandomTest, MirroredPrefillSchedulersPlanAlike) {
         write_backs += stats.eviction_stores.ops;
         loads += stats.prefix_loads.ops;
     }
-    // Write-back evicted, wrote back and loaded back at every shard count.
+    // Write-back evicted, wrote back and loaded back at every drawn shard count.
     for (const std::int32_t shards : {1, 2, 4, 8}) {
+        if (wb_seeds[shards] == 0) {
+            continue;
+        }
         const auto& [write_backs, loads] = exercised[{true, shards}];
         EXPECT_GT(write_backs, 0u) << "shards " << shards;
         EXPECT_GT(loads, 0u) << "shards " << shards;
     }
 }
 
-// 32 seeds of the P role with the in-forward checkpoints on and short
-// prompts' ends dropped, each otherwise of its own configuration; every
-// fourth drives two schedulers as the ranks of one replica.
-TEST(ClosedLoopRandomTest, PrefillRoleDroppingShortPromptEndsNeverRaisesAndDrains) {
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, MirroredPrefillClosedLoopTest,
+                         ::testing::ValuesIn(kMirroredPrefillShards), SeedRangeName);
+
+class PrefillRoleDroppingShortPromptEndsClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
+
+// 32 seeds (sharded across four 8-seed ranges) of the P role with the
+// in-forward checkpoints on and short prompts' ends dropped, each otherwise of
+// its own configuration; every fourth drives two schedulers as the ranks of one
+// replica.
+TEST_P(PrefillRoleDroppingShortPromptEndsClosedLoopTest, NeverRaisesAndDrains) {
+    const SeedRange seeds = GetParam();
     // The eviction write-backs the write-back runs made.
     std::uint64_t write_backs = 0;
-    for (unsigned seed = 0; seed < 32; ++seed) {
+    std::uint64_t wb_seeds = 0;
+    for (unsigned seed = seeds.begin; seed < seeds.end; ++seed) {
         const bool mirrored = seed % 4 == 3;
         ClosedLoop loop(seed, Role::kP, mirrored, LoopKnobs{.drop_short_prompt_ends = true});
+        wb_seeds += loop.write_back ? 1u : 0u;
         SCOPED_TRACE(::testing::Message()
                      << "seed " << seed << (loop.write_back ? " write-back" : " write-through") << " overlap "
                      << loop.overlap_depth << " shards " << loop.kv_shards << (mirrored ? " mirrored" : ""));
@@ -1006,68 +1426,102 @@ TEST(ClosedLoopRandomTest, PrefillRoleDroppingShortPromptEndsNeverRaisesAndDrain
         }
         write_backs += loop.schedulers[0]->GetHostCacheStats().eviction_stores.ops;
     }
-    EXPECT_GT(write_backs, 0u);
+    if (wb_seeds > 0) {
+        EXPECT_GT(write_backs, 0u);
+    }
 }
 
-// 64 seeds of the fused role, each of its own configuration, acknowledged op
-// by op.
-TEST(ClosedLoopRandomTest, GdsHybridPressureKeepsMirroredRanksAndWriteBackConsistent) {
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, PrefillRoleDroppingShortPromptEndsClosedLoopTest,
+                         ::testing::ValuesIn(kPrefillDropShortShards), SeedRangeName);
+
+class GdsHybridPressureClosedLoopTest : public ::testing::TestWithParam<RoleSeedRange> {};
+
+// 32 seeds per role (sharded across eight 8-seed role slices), mirrored ranks
+// under GDS eviction with KV cache events.
+TEST_P(GdsHybridPressureClosedLoopTest, KeepsMirroredRanksAndWriteBackConsistent) {
+    const RoleSeedRange param = GetParam();
     std::uint64_t evicted = 0;
     std::uint64_t rejected = 0;
-    for (Role role : {Role::kP, Role::kFused}) {
-        for (unsigned seed = 0; seed < 32; ++seed) {
-            ClosedLoop loop(seed, role, /*mirrored_ranks=*/true,
-                            LoopKnobs{.eviction_policy = "gds", .kv_events = true});
-            SCOPED_TRACE(::testing::Message() << "GDS seed " << seed << " role " << static_cast<int>(role));
-            ASSERT_NO_THROW(loop.Run());
-            for (const auto& scheduler : loop.schedulers) {
-                EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
-                EXPECT_TRUE(scheduler->CanClearCache());
-                const auto stats = scheduler->GetHostCacheStats().gds_evictions;
-                evicted += stats.evicted_units;
-                rejected += stats.retention_rejections;
-            }
+    for (unsigned seed = param.seeds.begin; seed < param.seeds.end; ++seed) {
+        ClosedLoop loop(seed, param.role, /*mirrored_ranks=*/true,
+                        LoopKnobs{.eviction_policy = "gds", .kv_events = true});
+        SCOPED_TRACE(::testing::Message() << "GDS seed " << seed << " role " << static_cast<int>(param.role));
+        ASSERT_NO_THROW(loop.Run());
+        for (const auto& scheduler : loop.schedulers) {
+            EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
+            EXPECT_TRUE(scheduler->CanClearCache());
+            const auto stats = scheduler->GetHostCacheStats().gds_evictions;
+            evicted += stats.evicted_units;
+            rejected += stats.retention_rejections;
         }
     }
     EXPECT_GT(evicted, 0u);
     EXPECT_GT(rejected, 0u);
 }
 
-TEST(ClosedLoopRandomTest, EvictionWatermarkKeepsHybridRanksAndWriteBackConsistent) {
-    for (const auto* policy : {"lru", "gds"}) {
-        std::uint64_t evicted = 0;
-        for (Role role : {Role::kP, Role::kFused}) {
-            for (unsigned seed = 0; seed < 8; ++seed) {
-                SCOPED_TRACE(::testing::Message() << policy << " seed " << seed << " role " << static_cast<int>(role));
-                ClosedLoop loop(seed, role, /*mirrored_ranks=*/true,
-                                LoopKnobs{.eviction_policy = policy,
-                                          .kv_events = true,
-                                          .eviction_watermark = 0.9,
-                                          .eviction_fraction = 0.5});
-                ASSERT_NO_THROW(loop.Run());
-                for (const auto& scheduler : loop.schedulers) {
-                    EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
-                    EXPECT_TRUE(scheduler->CanClearCache());
-                    evicted += scheduler->GetHostCacheStats().device_evictions.watermark.blocks;
-                }
-            }
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, GdsHybridPressureClosedLoopTest,
+                         ::testing::Values(RoleSeedRange{Role::kP, {0, 8}}, RoleSeedRange{Role::kP, {8, 16}},
+                                           RoleSeedRange{Role::kP, {16, 24}}, RoleSeedRange{Role::kP, {24, 32}},
+                                           RoleSeedRange{Role::kFused, {0, 8}}, RoleSeedRange{Role::kFused, {8, 16}},
+                                           RoleSeedRange{Role::kFused, {16, 24}},
+                                           RoleSeedRange{Role::kFused, {24, 32}}),
+                         RoleSeedRangeName);
+
+class EvictionWatermarkClosedLoopTest : public ::testing::TestWithParam<WatermarkCase> {};
+
+// 8 seeds per (eviction policy, role) shard, mirrored ranks with proactive
+// eviction watermark enabled.
+TEST_P(EvictionWatermarkClosedLoopTest, KeepsHybridRanksAndWriteBackConsistent) {
+    const WatermarkCase param = GetParam();
+    std::uint64_t evicted = 0;
+    for (unsigned seed = param.seeds.begin; seed < param.seeds.end; ++seed) {
+        SCOPED_TRACE(::testing::Message()
+                     << param.policy << " seed " << seed << " role " << static_cast<int>(param.role));
+        ClosedLoop loop(seed, param.role, /*mirrored_ranks=*/true,
+                        LoopKnobs{.eviction_policy = param.policy,
+                                  .kv_events = true,
+                                  .eviction_watermark = 0.9,
+                                  .eviction_fraction = 0.5});
+        ASSERT_NO_THROW(loop.Run());
+        for (const auto& scheduler : loop.schedulers) {
+            EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
+            EXPECT_TRUE(scheduler->CanClearCache());
+            evicted += scheduler->GetHostCacheStats().device_evictions.watermark.blocks;
         }
-        EXPECT_GT(evicted, 0u) << policy;
     }
+    EXPECT_GT(evicted, 0u) << param.policy;
 }
 
-TEST(ClosedLoopRandomTest, FusedRoleNeverRaisesAndDrains) {
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, EvictionWatermarkClosedLoopTest,
+                         ::testing::Values(WatermarkCase{"LruPrefill", "lru", Role::kP, {0, 8}},
+                                           WatermarkCase{"LruFused", "lru", Role::kFused, {0, 8}},
+                                           WatermarkCase{"GdsPrefill", "gds", Role::kP, {0, 8}},
+                                           WatermarkCase{"GdsFused", "gds", Role::kFused, {0, 8}}),
+                         WatermarkCaseName);
+
+class FusedRoleClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
+
+// 64 seeds (sharded across eight 8-seed ranges) of the fused role, each of its
+// own configuration, acknowledged op by op.
+TEST_P(FusedRoleClosedLoopTest, NeverRaisesAndDrains) {
+    const SeedRange seeds = GetParam();
     // Per write policy and shard count: the eviction write-backs and the
     // prefix loads the runs made.
     std::map<std::pair<bool, std::int32_t>, std::pair<std::uint64_t, std::uint64_t>> exercised;
+    std::map<std::int32_t, std::uint64_t> wb_seeds;
+    std::uint64_t total_wb_seeds = 0;
+    std::uint64_t forced_retraction_seeds = 0;
     std::uint64_t images = 0;
     std::uint64_t restores = 0;
     std::uint64_t decode_only_write_backs = 0;
     std::uint64_t aborts = 0;
-    std::uint64_t held_seeds = 0;
-    for (unsigned seed = 0; seed < 64; ++seed) {
+    for (unsigned seed = seeds.begin; seed < seeds.end; ++seed) {
         ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/false, LoopKnobs{});
-        held_seeds += loop.hold_plans > 0;
+        if (loop.write_back) {
+            ++wb_seeds[loop.kv_shards];
+            ++total_wb_seeds;
+        }
+        forced_retraction_seeds += loop.force_retraction_interval != 0 ? 1u : 0u;
         SCOPED_TRACE(::testing::Message()
                      << "seed " << seed << (loop.write_back ? " write-back" : " write-through") << " mixed "
                      << loop.mixed << " capacity retraction " << loop.capacity_retraction << " knob "
@@ -1091,28 +1545,96 @@ TEST(ClosedLoopRandomTest, FusedRoleNeverRaisesAndDrains) {
         decode_only_write_backs += loop.decode_only_write_backs;
         aborts += loop.aborts;
     }
-    // Write-back evicted, wrote back and loaded back at every shard count.
+    // Write-back evicted, wrote back and loaded back at every drawn shard count.
     for (const std::int32_t shards : {1, 2, 4, 8}) {
+        if (wb_seeds[shards] == 0) {
+            continue;
+        }
         const auto& [write_backs, loads] = exercised[{true, shards}];
         EXPECT_GT(write_backs, 0u) << "shards " << shards;
         EXPECT_GT(loads, 0u) << "shards " << shards;
     }
-    EXPECT_GT(images, 0u);
-    EXPECT_GT(restores, 0u);
-    EXPECT_GT(decode_only_write_backs, 0u);
+    if (forced_retraction_seeds > 0) {
+        EXPECT_GT(images, 0u);
+        EXPECT_GT(restores, 0u);
+    }
+    if (total_wb_seeds > 0) {
+        EXPECT_GT(decode_only_write_backs, 0u);
+    }
     EXPECT_GT(aborts, 0u);
-    EXPECT_GT(held_seeds, 0u);
 }
 
-// 16 seeds of the fused role, each driving two schedulers as the ranks of one
-// replica.
-TEST(ClosedLoopRandomTest, MirroredFusedSchedulersPlanAlike) {
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, FusedRoleClosedLoopTest, ::testing::ValuesIn(kFusedRoleShards),
+                         SeedRangeName);
+
+class DecodeRoleClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
+
+// 32 seeds (sharded across four 8-seed ranges) of the D role: remote prefills
+// land or fail, landed requests decode to their limit, capacity or forced
+// retraction suspends decodes into the snapshot pool, and flushes arrive
+// between plans.
+TEST_P(DecodeRoleClosedLoopTest, NeverRaisesAndDrains) {
+    const SeedRange seeds = GetParam();
+    std::uint64_t retraction_seeds = 0;
+    std::uint64_t wb_seeds = 0;
+    std::uint64_t images = 0;
+    std::uint64_t restores = 0;
+    std::uint64_t write_backs = 0;
+    std::uint64_t landings = 0;
+    std::uint64_t aborts = 0;
+    std::uint64_t flushes = 0;
+    for (unsigned seed = seeds.begin; seed < seeds.end; ++seed) {
+        ClosedLoop loop(seed, Role::kD, /*mirrored_ranks=*/false, LoopKnobs{});
+        retraction_seeds += loop.capacity_retraction || loop.force_retraction_interval != 0 ? 1u : 0u;
+        wb_seeds += loop.write_back ? 1u : 0u;
+        SCOPED_TRACE(::testing::Message() << "seed " << seed << (loop.write_back ? " write-back" : " write-through")
+                                          << " capacity retraction " << loop.capacity_retraction << " knob "
+                                          << loop.force_retraction_interval << " shards " << loop.kv_shards);
+        try {
+            loop.Run();
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << "raised: " << error.what();
+            continue;
+        }
+        const Scheduler& scheduler = *loop.schedulers[0];
+        EXPECT_EQ(scheduler.HostPoolPinnedBlocks(), 0);
+        const HostCacheStats stats = scheduler.GetHostCacheStats();
+        images += stats.retraction_stores.ops;
+        restores += stats.restore_loads.ops;
+        write_backs += stats.eviction_stores.ops;
+        landings += loop.handoffs;
+        aborts += loop.aborts;
+        flushes += loop.flushes;
+    }
+    EXPECT_GT(landings, 0u);
+    EXPECT_GT(aborts, 0u);
+    EXPECT_GT(flushes, 0u);
+    if (retraction_seeds > 0) {
+        EXPECT_GT(images, 0u);
+        EXPECT_GT(restores, 0u);
+    }
+    if (wb_seeds > 0) {
+        EXPECT_GT(write_backs, 0u);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, DecodeRoleClosedLoopTest, ::testing::ValuesIn(kDecodeRoleShards),
+                         SeedRangeName);
+
+class MirroredFusedClosedLoopTest : public ::testing::TestWithParam<SeedRange> {};
+
+// 16 seeds (sharded across four 4-seed ranges) of the fused role, each driving
+// two schedulers as the ranks of one replica.
+TEST_P(MirroredFusedClosedLoopTest, SchedulersPlanAlike) {
+    const SeedRange seeds = GetParam();
+    std::uint64_t wb_seeds = 0;
+    std::uint64_t forced_retraction_seeds = 0;
     std::uint64_t write_backs = 0;
     std::uint64_t restores = 0;
-    std::uint64_t held_seeds = 0;
-    for (unsigned seed = 64; seed < 80; ++seed) {
+    for (unsigned seed = seeds.begin; seed < seeds.end; ++seed) {
         ClosedLoop loop(seed, Role::kFused, /*mirrored_ranks=*/true, LoopKnobs{});
-        held_seeds += loop.hold_plans > 0;
+        wb_seeds += loop.write_back ? 1u : 0u;
+        forced_retraction_seeds += loop.force_retraction_interval != 0 ? 1u : 0u;
         SCOPED_TRACE(::testing::Message()
                      << "seed " << seed << (loop.write_back ? " write-back" : " write-through") << " mixed "
                      << loop.mixed << " capacity retraction " << loop.capacity_retraction << " knob "
@@ -1132,144 +1654,212 @@ TEST(ClosedLoopRandomTest, MirroredFusedSchedulersPlanAlike) {
         write_backs += stats.eviction_stores.ops;
         restores += stats.restore_loads.ops;
     }
-    EXPECT_GT(write_backs, 0u);
-    EXPECT_GT(restores, 0u);
-    EXPECT_GT(held_seeds, 0u);
+    if (wb_seeds > 0) {
+        EXPECT_GT(write_backs, 0u);
+    }
+    if (forced_retraction_seeds > 0) {
+        EXPECT_GT(restores, 0u);
+    }
 }
+
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, MirroredFusedClosedLoopTest, ::testing::ValuesIn(kMirroredFusedShards),
+                         SeedRangeName);
+
+class DemotionChainsClosedLoopTest : public ::testing::TestWithParam<RoleWriteBackCase> {};
 
 // Superseded checkpoint demotion on conversations: 16 seeds per role and
-// write policy, every fourth with mirrored ranks, with in-forward checkpoints
-// and a Device four times the drawn size, so a conversation's checkpoints
-// often outlive its next two turns; three prompts in four are a finished
-// prompt's next turn. Under write-back the demoted entries an eviction drops
-// count among the drain's outcomes.
-TEST(ClosedLoopRandomTest, DemotionChainsNeverRaiseAndDrain) {
-    // Per role and write policy: the entries demoted, and those an eviction
-    // dropped instead of writing them back.
-    std::map<std::pair<Role, bool>, std::pair<std::uint64_t, std::uint64_t>> demoted;
-    for (const Role role : {Role::kP, Role::kFused}) {
-        for (const bool write_back : {false, true}) {
-            for (unsigned seed = 0; seed < 16; ++seed) {
-                ClosedLoop loop(seed, role, /*mirrored_ranks=*/seed % 4 == 3,
-                                LoopKnobs{.demote = true,
-                                          .write_back = write_back,
-                                          .in_forward = true,
-                                          .repeat_below = 0.05,
-                                          .continue_below = 0.8,
-                                          .conversations = true,
-                                          .device_pages_factor = 4});
-                SCOPED_TRACE(::testing::Message()
-                             << "seed " << seed << (role == Role::kP ? " P" : " fused")
-                             << (write_back ? " write-back" : " write-through") << " shards " << loop.kv_shards);
-                try {
-                    loop.Run();
-                } catch (const std::exception& error) {
-                    ADD_FAILURE() << "raised: " << error.what();
-                    continue;
-                }
-                for (const std::unique_ptr<Scheduler>& scheduler : loop.schedulers) {
-                    EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
-                    EXPECT_TRUE(scheduler->CanClearCache());
-                }
-                const Scheduler& scheduler = *loop.schedulers[0];
-                auto& [entries, dropped] = demoted[{role, write_back}];
-                entries += scheduler.DemotedCheckpointEntries();
-                dropped += scheduler.GetHostCacheStats().demoted_entries_not_written_back;
-            }
+// write policy (one shard per pair), every fourth with mirrored ranks, with
+// in-forward checkpoints and a Device four times the drawn size, so a
+// conversation's checkpoints often outlive its next two turns; three prompts
+// in four are a finished prompt's next turn. Under write-back the demoted
+// entries an eviction drops count among the drain's outcomes.
+TEST_P(DemotionChainsClosedLoopTest, NeverRaiseAndDrain) {
+    const RoleWriteBackCase param = GetParam();
+    std::uint64_t entries = 0;
+    std::uint64_t dropped = 0;
+    for (unsigned seed = 0; seed < 16; ++seed) {
+        ClosedLoop loop(seed, param.role, /*mirrored_ranks=*/seed % 4 == 3,
+                        LoopKnobs{.demote = true,
+                                  .write_back = param.write_back,
+                                  .in_forward = true,
+                                  .repeat_below = 0.05,
+                                  .continue_below = 0.8,
+                                  .conversations = true,
+                                  .device_pages_factor = 4});
+        SCOPED_TRACE(::testing::Message()
+                     << "seed " << seed << (param.role == Role::kP ? " P" : " fused")
+                     << (param.write_back ? " write-back" : " write-through") << " shards " << loop.kv_shards);
+        try {
+            loop.Run();
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << "raised: " << error.what();
+            continue;
         }
+        for (const std::unique_ptr<Scheduler>& scheduler : loop.schedulers) {
+            EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
+            EXPECT_TRUE(scheduler->CanClearCache());
+        }
+        const Scheduler& scheduler = *loop.schedulers[0];
+        entries += scheduler.DemotedCheckpointEntries();
+        dropped += scheduler.GetHostCacheStats().demoted_entries_not_written_back;
     }
-    for (const Role role : {Role::kP, Role::kFused}) {
-        for (const bool write_back : {false, true}) {
-            SCOPED_TRACE(::testing::Message()
-                         << (role == Role::kP ? "P" : "fused") << (write_back ? " write-back" : " write-through"));
-            const auto& [entries, dropped] = demoted[{role, write_back}];
-            EXPECT_GT(entries, 0u) << "the runs formed demotion chains";
-            if (write_back) {
-                EXPECT_GT(dropped, 0u) << "and evicted demoted entries";
-            } else {
-                EXPECT_EQ(dropped, 0u);
-            }
-        }
+    SCOPED_TRACE(::testing::Message() << (param.role == Role::kP ? "P" : "fused")
+                                      << (param.write_back ? " write-back" : " write-through"));
+    EXPECT_GT(entries, 0u) << "the runs formed demotion chains";
+    if (param.write_back) {
+        EXPECT_GT(dropped, 0u) << "and evicted demoted entries";
+    } else {
+        EXPECT_EQ(dropped, 0u);
     }
 }
 
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, DemotionChainsClosedLoopTest,
+                         ::testing::Values(RoleWriteBackCase{"PrefillWriteThrough", Role::kP, false},
+                                           RoleWriteBackCase{"PrefillWriteBack", Role::kP, true},
+                                           RoleWriteBackCase{"FusedWriteThrough", Role::kFused, false},
+                                           RoleWriteBackCase{"FusedWriteBack", Role::kFused, true}),
+                         RoleWriteBackCaseName);
+
+class PrefillChunkYieldClosedLoopTest : public ::testing::TestWithParam<std::size_t> {};
+
 // prefill_chunk_yield_tokens on the P role, at half the chunk budget: 16
-// seeds per variant -- drawn configurations; in-forward checkpoints; with a
-// 24-token budget and prompts that mostly continue finished ones, State
-// groups as drawn (also with the KV event feed checked after every plan) and
-// full attention alone; drawn configurations with the KV event feed;
-// restricted State groups of a two-page grain; and, with
-// enable_short_prefill_first, drawn configurations and the 24-token budget,
-// where new prompts and the fill follow the ranking, the latter also with no
-// yield, where only the fill runs prompts beside a chunk -- every fourth with
-// mirrored ranks. Besides draining with nothing pinned, no plan leaves two
-// prefills incomplete or runs a completing prefill after the incomplete one
-// (NextPlan), so every prompt carried beside a chunk that gave way completes
-// in its round, ahead of that chunk. Such a chunk ends on a page unless a
-// junction or the final-window rule cuts it; with full attention alone
+// seeds per variant (one shard per variant) -- drawn configurations;
+// in-forward checkpoints; with a 24-token budget and prompts that mostly
+// continue finished ones, State groups as drawn (also with the KV event feed
+// checked after every plan) and full attention alone; drawn configurations
+// with the KV event feed; restricted State groups of a two-page grain; and,
+// with enable_short_prefill_first, drawn configurations and the 24-token
+// budget, where new prompts and the fill follow the ranking, the latter also
+// with no yield, where only the fill runs prompts beside a chunk -- every
+// fourth with mirrored ranks. Besides draining with nothing pinned, no plan
+// leaves two prefills incomplete or runs a completing prefill after the
+// incomplete one (NextPlan), so every prompt carried beside a chunk that gave
+// way completes in its round, ahead of that chunk. Such a chunk ends on a page
+// unless a junction or the final-window rule cuts it; with full attention alone
 // neither does, and restricted State groups end it on a whole segment.
-TEST(ClosedLoopRandomTest, PrefillChunkYieldNeverRaisesAndDrains) {
-    const LoopKnobs short_budget{.continue_below = 0.7, .extend_always = true, .chunk_budget = 24, .yield_tokens = 12};
-    LoopKnobs short_budget_kv_events = short_budget;
-    short_budget_kv_events.kv_events = true;
-    LoopKnobs full_attention = short_budget;
-    full_attention.full_attention_only = true;
-    LoopKnobs short_budget_ranked = short_budget;
-    short_budget_ranked.short_prefill_first = true;
-    LoopKnobs short_budget_ranked_fill_only = short_budget_ranked;
-    short_budget_ranked_fill_only.yield_tokens = 0;
-    const struct {
-        const char* name;
-        LoopKnobs knobs;
-    } variants[] = {
-        {"drawn", LoopKnobs{.yield_tokens = 24}},
-        {"in-forward", LoopKnobs{.in_forward = true, .yield_tokens = 24}},
-        {"24-token budget", short_budget},
-        {"24-token budget, KV events", short_budget_kv_events},
-        {"full attention", full_attention},
-        {"drawn, KV events", LoopKnobs{.yield_tokens = 24, .kv_events = true}},
-        {"restricted State groups", LoopKnobs{.yield_tokens = 24, .state_grain = 2 * kP}},
-        {"short prefill first", LoopKnobs{.yield_tokens = 24, .short_prefill_first = true}},
-        {"24-token budget, short prefill first", short_budget_ranked},
-        {"24-token budget, short prefill first, no yield", short_budget_ranked_fill_only},
-    };
-    for (const auto& variant : variants) {
-        std::uint64_t yielding_chunks = 0;
-        std::uint64_t on_page = 0;
-        std::uint64_t carried = 0;
-        std::uint64_t kv_stored_events = 0;
-        for (unsigned seed = 0; seed < 16; ++seed) {
-            ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/seed % 4 == 3, variant.knobs);
-            SCOPED_TRACE(::testing::Message()
-                         << variant.name << " seed " << seed << (loop.write_back ? " write-back" : " write-through")
-                         << " overlap " << loop.overlap_depth << " shards " << loop.kv_shards);
-            try {
-                loop.Run();
-            } catch (const std::exception& error) {
-                ADD_FAILURE() << "raised: " << error.what();
-                continue;
-            }
-            for (const std::unique_ptr<Scheduler>& scheduler : loop.schedulers) {
-                EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
-                EXPECT_TRUE(scheduler->CanClearCache());
-            }
-            yielding_chunks += loop.yielding_chunks;
-            on_page += loop.yielding_chunks_on_page;
-            carried += loop.carried_prompts;
-            kv_stored_events += loop.kv_stored_events;
+TEST_P(PrefillChunkYieldClosedLoopTest, NeverRaisesAndDrains) {
+    const YieldVariant& variant = PrefillChunkYieldVariants()[GetParam()];
+    std::uint64_t yielding_chunks = 0;
+    std::uint64_t on_page = 0;
+    std::uint64_t carried = 0;
+    std::uint64_t kv_stored_events = 0;
+    for (unsigned seed = 0; seed < 16; ++seed) {
+        ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/seed % 4 == 3, variant.knobs);
+        SCOPED_TRACE(::testing::Message()
+                     << variant.label << " seed " << seed << (loop.write_back ? " write-back" : " write-through")
+                     << " overlap " << loop.overlap_depth << " shards " << loop.kv_shards);
+        try {
+            loop.Run();
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << "raised: " << error.what();
+            continue;
         }
-        SCOPED_TRACE(variant.name);
-        EXPECT_GT(yielding_chunks, 0u) << "whole prompts ran beside a chunk";
-        EXPECT_GE(carried, yielding_chunks);
-        if (variant.knobs.full_attention_only || variant.knobs.state_grain > 1) {
-            EXPECT_EQ(on_page, yielding_chunks) << "every chunk that gave way ended on a page or segment";
-        } else {
-            EXPECT_GT(on_page, 0u);
+        for (const std::unique_ptr<Scheduler>& scheduler : loop.schedulers) {
+            EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
+            EXPECT_TRUE(scheduler->CanClearCache());
         }
-        if (variant.knobs.kv_events) {
-            EXPECT_GT(kv_stored_events, 0u) << "the feed reported stored blocks";
-        }
+        yielding_chunks += loop.yielding_chunks;
+        on_page += loop.yielding_chunks_on_page;
+        carried += loop.carried_prompts;
+        kv_stored_events += loop.kv_stored_events;
+    }
+    SCOPED_TRACE(variant.label);
+    EXPECT_GT(yielding_chunks, 0u) << "whole prompts ran beside a chunk";
+    EXPECT_GE(carried, yielding_chunks);
+    if (variant.knobs.full_attention_only || variant.knobs.state_grain > 1) {
+        EXPECT_EQ(on_page, yielding_chunks) << "every chunk that gave way ended on a page or segment";
+    } else {
+        EXPECT_GT(on_page, 0u);
+    }
+    if (variant.knobs.kv_events) {
+        EXPECT_GT(kv_stored_events, 0u) << "the feed reported stored blocks";
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, PrefillChunkYieldClosedLoopTest,
+                         ::testing::Range<std::size_t>(0, PrefillChunkYieldVariants().size()), YieldVariantName);
+
+class DiskTierClosedLoopTest : public ::testing::TestWithParam<RoleSeedRange> {};
+
+// Local Disk under write-back: Host writes clean to Disk, Disk prefetches feed
+// Host hits or expire under StorageTick, Disk completions fail randomly, and
+// mid-run plus final clears leave all four pools empty.
+TEST_P(DiskTierClosedLoopTest, NeverRaisesAndDrains) {
+    const RoleSeedRange param = GetParam();
+    std::uint64_t writes = 0;
+    std::uint64_t reads = 0;
+    std::uint64_t flushes = 0;
+    for (unsigned seed = param.seeds.begin; seed < param.seeds.end; ++seed) {
+        ClosedLoop loop(seed, param.role, /*mirrored_ranks=*/seed % 4 == 0,
+                        LoopKnobs{.write_back = true, .disk_pages = 33});
+        SCOPED_TRACE(::testing::Message()
+                     << (param.role == Role::kP ? "P" : "fused") << " seed " << seed << " shards " << loop.kv_shards);
+        try {
+            loop.Run();
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << "raised: " << error.what();
+            continue;
+        }
+        for (const std::unique_ptr<Scheduler>& scheduler : loop.schedulers) {
+            EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
+            EXPECT_FALSE(scheduler->StoragePending());
+        }
+        writes += loop.disk_writes;
+        reads += loop.disk_reads;
+        flushes += loop.flushes;
+    }
+    EXPECT_GT(writes, 0u);
+    EXPECT_GT(reads, 0u);
+    EXPECT_GT(flushes, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, DiskTierClosedLoopTest,
+                         ::testing::Values(RoleSeedRange{Role::kFused, SeedRange{0, 8}},
+                                           RoleSeedRange{Role::kP, SeedRange{0, 8}}),
+                         RoleSeedRangeName);
+
+class RetractionAbortPressureClosedLoopTest : public ::testing::TestWithParam<RoleSeedRange> {};
+
+// High-pressure tight pool with short-prefill-first (fused), KV events, and
+// same-step Retraction x Abort injection before SnapshotDone/RestoreDone land.
+TEST_P(RetractionAbortPressureClosedLoopTest, NeverRaisesAndDrains) {
+    const RoleSeedRange param = GetParam();
+    std::uint64_t retraction_aborts = 0;
+    std::uint64_t kv_stored = 0;
+    for (unsigned seed = param.seeds.begin; seed < param.seeds.end; ++seed) {
+        ClosedLoop loop(seed, param.role, /*mirrored_ranks=*/seed % 4 == 0,
+                        LoopKnobs{.short_prefill_first = param.role == Role::kFused,
+                                  .kv_events = true,
+                                  .abort_retracting = true,
+                                  .force_retraction_interval = param.role == Role::kD || seed % 2 == 0 ? 3 : -3,
+                                  .device_pages_override = 20});
+        SCOPED_TRACE(::testing::Message()
+                     << (param.role == Role::kD ? "D" : "fused") << " seed " << seed
+                     << (loop.write_back ? " write-back" : " write-through") << " shards " << loop.kv_shards);
+        try {
+            loop.Run();
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << "raised: " << error.what();
+            continue;
+        }
+        for (const std::unique_ptr<Scheduler>& scheduler : loop.schedulers) {
+            EXPECT_EQ(scheduler->HostPoolPinnedBlocks(), 0);
+        }
+        retraction_aborts += loop.retraction_aborts;
+        kv_stored += loop.kv_stored_events;
+    }
+    EXPECT_GT(retraction_aborts, 0u);
+    EXPECT_GT(kv_stored, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, RetractionAbortPressureClosedLoopTest,
+                         ::testing::Values(RoleSeedRange{Role::kFused, SeedRange{0, 8}},
+                                           RoleSeedRange{Role::kFused, SeedRange{8, 16}},
+                                           RoleSeedRange{Role::kD, SeedRange{0, 8}}),
+                         [](const ::testing::TestParamInfo<RoleSeedRange>& info) {
+                             const std::string role = info.param.role == Role::kD ? "Decode" : "Fused";
+                             return role + "Seeds" + std::to_string(info.param.seeds.begin) + "To" +
+                                    std::to_string(info.param.seeds.end - 1);
+                         });
 
 }  // namespace tokenspeed::test

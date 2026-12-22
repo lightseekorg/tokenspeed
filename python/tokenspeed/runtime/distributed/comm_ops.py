@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed
 from tokenspeed_kernel.ops.communication import (
+    DeferredExpertRows,
     allgather_dual_rmsnorm,
     allreduce_residual_rmsnorm,
 )
@@ -42,6 +43,7 @@ from tokenspeed_kernel.ops.communication import (
     quantized_allreduce_residual_rmsnorm_heap_bytes,
     reducescatter_residual_rmsnorm,
 )
+from tokenspeed_kernel.ops.quantization import MXFP8Rows
 
 from tokenspeed.runtime.distributed.comm_backend import (
     CommBackend,
@@ -439,7 +441,11 @@ def all_reduce_sconv(
 
 
 def supports_all_reduce_mhc_norm(
-    x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    group: Group,
+    *,
+    routed_top_k: int | None = None,
 ) -> bool:
     """Select fusion before scheduling the producer's ordinary all-reduce.
 
@@ -450,24 +456,38 @@ def supports_all_reduce_mhc_norm(
     between this query and execution. Only the shape, dtype, device and
     contiguity of norm_weight are inspected. It may be a producer norm with
     equivalent storage; execution uses the consumer's own weight and epsilon.
+    With routed_top_k, require the reduction to finalize the routed experts.
     This query does not read tensor values, retain tensors or launch GPU work.
     """
-    return get_global_backend().supports_all_reduce_mhc_norm(x, norm_weight, group)
+    return get_global_backend().supports_all_reduce_mhc_norm(
+        x, norm_weight, group, routed_top_k=routed_top_k
+    )
 
 
 def all_reduce_mhc_norm(
-    x, residual, post, comb, pre, weight, eps, group: Group
+    x: torch.Tensor | DeferredExpertRows,
+    residual,
+    post,
+    comb,
+    pre,
+    weight,
+    eps,
+    group: Group,
+    *,
+    fp8_out: MXFP8Rows | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Execute fusion selected by supports_all_reduce_mhc_norm.
 
-    x is BF16 [T,H], residual BF16 [T,4,H], post/pre FP32 [T,4], comb
+    x is a BF16 [T,H] contribution or admitted deferred expert rows.
+    The latter can additionally write the normalized rows to fp8_out.
+    residual is BF16 [T,4,H], post/pre FP32 [T,4], comb
     FP32 [T,4,4], and weight BF16 [H]. All tensors are contiguous and on the
     same CUDA device; eps is positive and group is the admitted prepared group.
     Returns updated residual and normalized input. Contract violations and
     execution errors propagate; this operation never requests a fallback.
     """
     return get_global_backend().all_reduce_mhc_norm(
-        x, residual, post, comb, pre, weight, eps, group
+        x, residual, post, comb, pre, weight, eps, group, fp8_out=fp8_out
     )
 
 

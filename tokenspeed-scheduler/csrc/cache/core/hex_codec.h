@@ -102,10 +102,10 @@ inline void WriteLowercaseHex(std::span<const std::uint8_t> bytes, char* out) no
     if (i < bytes.size()) {
         // A short last word goes through zero-padded scratch.
         std::array<std::uint8_t, 4> word{};
-        std::array<char, 8> text;
+        char text[8];
         std::copy(bytes.begin() + static_cast<std::ptrdiff_t>(i), bytes.end(), word.begin());
-        hex_codec_detail::EncodeWord(word.data(), text.data());
-        std::copy_n(text.begin(), 2 * (bytes.size() - i), out + 2 * i);
+        hex_codec_detail::EncodeWord(word.data(), text);
+        std::copy_n(text, 2 * (bytes.size() - i), out + 2 * i);
     }
 }
 
@@ -125,12 +125,11 @@ inline bool ReadLowercaseHex(std::string_view text, std::span<std::uint8_t> out)
     }
     if (i < out.size()) {
         // A short last word goes through scratch padded with valid digits.
-        std::array<char, 8> word;
-        word.fill('0');
-        std::array<std::uint8_t, 4> bytes;
+        std::array<char, 8> word{'0', '0', '0', '0', '0', '0', '0', '0'};
+        std::uint8_t bytes[4];
         std::copy(text.begin() + static_cast<std::ptrdiff_t>(2 * i), text.end(), word.begin());
-        invalid |= hex_codec_detail::DecodeWord(word.data(), bytes.data());
-        std::copy_n(bytes.begin(), out.size() - i, out.begin() + static_cast<std::ptrdiff_t>(i));
+        invalid |= hex_codec_detail::DecodeWord(word.data(), bytes);
+        std::copy_n(bytes, out.size() - i, out.begin() + static_cast<std::ptrdiff_t>(i));
     }
     return invalid == 0;
 }
