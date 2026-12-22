@@ -7579,6 +7579,202 @@ def test_refresh_decode_metadata_dirty_block_table_tracking():
     check_tables(2, 2, tables)
 
 
+def test_refresh_decode_metadata_compact_windowed_tracking():
+    """Compact windowed decode refresh matches dense copies across transitions.
+
+    Covers window slides, batch shrinks and grows, dense/idle transitions,
+    self-alias refreshes, and cache-pool rebinds.
+    """
+    from tokenspeed.runtime.engine.scheduler_utils import CompactWindowTable
+    from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+        BatchBlockTables,
+    )
+
+    backend = _backend("cpu", 4)
+    assert backend.compact_decode_block_table_groups() == frozenset({SWA, TAIL})
+    backend.warmup_decode_kernels()
+
+    def make_compact(rows, r1_cols, r2_cols, swa_starts, tail_starts, width, fill):
+        dense = {
+            R1: torch.full((rows, r1_cols), fill, dtype=torch.int32),
+            R2: torch.full((rows, r2_cols), fill + 1, dtype=torch.int32),
+        }
+        swa_win = torch.full((rows, width), fill + 2, dtype=torch.int32)
+        tail_win = torch.full((rows, width), fill + 3, dtype=torch.int32)
+        swa_fc = torch.tensor(swa_starts, dtype=torch.int32)
+        tail_fc = torch.tensor(tail_starts, dtype=torch.int32)
+        compact = {
+            SWA: CompactWindowTable(
+                windows=swa_win,
+                first_cols=swa_fc,
+                columns=max(swa_starts) + width if swa_starts else width,
+            ),
+            TAIL: CompactWindowTable(
+                windows=tail_win,
+                first_cols=tail_fc,
+                columns=max(tail_starts) + width if tail_starts else width,
+            ),
+        }
+        spans = {
+            gid: np.zeros((rows, 2), dtype=np.int32) for gid in (R1, R2, SWA, TAIL)
+        }
+        return BatchBlockTables(dense, spans, compact)
+
+    def check_compact(bs, actual_bs, bt):
+        meta = backend.query_metadata(ForwardMode.DECODE)
+        for gid in (R1, R2):
+            dst = meta.block_tables[gid]
+            src = bt[gid]
+            assert dst.shape[0] == bs
+            if actual_bs > 0:
+                torch.testing.assert_close(
+                    dst[:actual_bs, : src.shape[1]], src[:actual_bs], rtol=0, atol=0
+                )
+            if src.shape[1] < dst.shape[1]:
+                assert (dst[:, src.shape[1] :] == 0).all()
+            if actual_bs < bs:
+                assert (dst[actual_bs:, :] == 0).all()
+        for gid in (SWA, TAIL):
+            dst = meta.block_tables[gid]
+            cw = bt.compact_windows[gid]
+            expected = torch.zeros_like(dst)
+            for r in range(actual_bs):
+                s = int(cw.first_cols[r].item())
+                w = cw.windows.shape[1]
+                expected[r, s : s + w] = cw.windows[r]
+            torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+
+    # 1. Compact write at high columns for 4 rows.
+    bt1 = make_compact(4, 3, 2, [1, 2, 4, 5], [10, 40, 80, 120], 3, 11)
+    backend.refresh_decode_metadata(
+        4,
+        4,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=bt1,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_compact(4, 4, bt1)
+
+    # 2. Shrink bs to 2 and slide windows; rows 2..3 keep tracked dirty spans.
+    bt2 = make_compact(2, 2, 1, [3, 6], [12, 50], 2, 21)
+    backend.refresh_decode_metadata(
+        2,
+        1,
+        torch.arange(2, dtype=torch.int64),
+        torch.full((2,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=bt2,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_compact(2, 1, bt2)
+
+    # 3. Grow bs back to 4; stale high columns from step 1 in rows 2..3 clear.
+    bt3 = make_compact(4, 2, 2, [0, 1, 2, 3], [0, 4, 8, 12], 2, 31)
+    backend.refresh_decode_metadata(
+        4,
+        3,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=bt3,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_compact(4, 3, bt3)
+
+    # 4. Self-alias refresh (packed target) preserves compact rows.
+    meta_before = {
+        gid: t.clone()
+        for gid, t in backend.query_metadata(ForwardMode.DECODE).block_tables.items()
+    }
+    backend.refresh_decode_metadata(
+        4,
+        4,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=backend.query_metadata(ForwardMode.DECODE).block_tables,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    for gid, expected in meta_before.items():
+        torch.testing.assert_close(
+            backend.query_metadata(ForwardMode.DECODE).block_tables[gid],
+            expected,
+            rtol=0,
+            atol=0,
+        )
+
+    # 5. Transition compact -> dense idle clears all tracked spans.
+    dense_idle = {
+        gid: torch.zeros((4, 1), dtype=torch.int32) for gid in (R1, R2, SWA, TAIL)
+    }
+    backend.refresh_decode_metadata(
+        4,
+        0,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=dense_idle,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    for gid in (R1, R2, SWA, TAIL):
+        assert (backend.query_metadata(ForwardMode.DECODE).block_tables[gid] == 0).all()
+
+    # 6. Transition dense (live) -> compact clears dense rectangle first.
+    dense_live = {
+        gid: torch.full((4, 5), 77, dtype=torch.int32) for gid in (R1, R2, SWA, TAIL)
+    }
+    backend.refresh_decode_metadata(
+        4,
+        4,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=dense_live,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    bt6 = make_compact(4, 2, 2, [2, 3, 4, 5], [20, 30, 40, 50], 2, 51)
+    backend.refresh_decode_metadata(
+        4,
+        4,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=bt6,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_compact(4, 4, bt6)
+
+    # 6b. A partial alias of the persistent decode table is rejected explicitly.
+    partial_alias = {
+        gid: tbl[:2] for gid, tbl in backend._decode_buffers.block_tables.items()
+    }
+    with pytest.raises(ValueError, match="aliases persistent decode storage"):
+        backend.refresh_decode_metadata(
+            4,
+            2,
+            torch.arange(4, dtype=torch.int64),
+            torch.full((4,), 64, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=partial_alias,
+            num_extends=0,
+            for_graph_replay=True,
+        )
+
+    # 7. Pool rebind clears windowed dirty tracking cleanly.
+    backend.set_cache_pool(_pool(_recipe("cpu"), "cpu"))
+    assert backend._windowed_dirty_spans == {}
+    assert backend._windowed_dirty == {}
+
+
 @pytest.mark.parametrize("rank", [0, 1, 7])
 def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
     from tokenspeed.runtime.execution.query_shard import QueryShardPlan

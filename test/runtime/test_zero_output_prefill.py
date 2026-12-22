@@ -42,6 +42,9 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import DpForwardMetadata
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.logits_processor_output import (
     LogitsProcessorOutput as Output,
@@ -872,6 +875,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         "__call__",
         owner="ForwardStepRunner",
         nullcontext=nullcontext,
+        BatchBlockTables=BatchBlockTables,
         live_graph_outputs=load_symbol(
             RUNTIME + "execution/forward_step.py", "live_graph_outputs"
         ),
