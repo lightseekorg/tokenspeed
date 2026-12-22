@@ -2129,3 +2129,23 @@ def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
             ),
             solution="cute_dsl",
         )
+
+    # 7. Strided A_log or dt_bias must raise ValueError before dispatch.
+    strided_A_log = torch.repeat_interleave(A_log, 2)[::2]
+    assert not strided_A_log.is_contiguous()
+    with pytest.raises(ValueError, match="contiguous"):
+        gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=strided_A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=state,
+            initial_state_indices=live_indices,
+            tree_ancestors=None,
+            pending_replay=GdnRetainedReplay(
+                records.clone(), slots, prev_rows, prev_lens
+            ),
+        )

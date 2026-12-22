@@ -1220,6 +1220,11 @@ def gdn_decode_mtp(
     if retained:
         if output_norm is not None:
             raise ValueError("the retained GDN kernel returns unnormalized outputs")
+        for parameter in (A_log, dt_bias):
+            if parameter.shape != (v.shape[2],) or not parameter.is_contiguous():
+                raise ValueError(
+                    "retained GDN verify requires contiguous [HV] A_log and dt_bias"
+                )
         op = "gdn_decode_mtp_retained"
         traits = {
             "state_dtype": initial_state.dtype,
@@ -1244,8 +1249,6 @@ def gdn_decode_mtp(
                 and b.dtype in (torch.bfloat16, torch.float16, torch.float32)
                 and A_log.dtype in (torch.bfloat16, torch.float16, torch.float32)
                 and dt_bias.dtype in (torch.bfloat16, torch.float16, torch.float32)
-                and A_log.is_contiguous()
-                and dt_bias.is_contiguous()
             ),
         }
     kernel = select_kernel(
