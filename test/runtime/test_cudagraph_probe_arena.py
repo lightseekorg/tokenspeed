@@ -90,6 +90,8 @@ _NO_FIXTURE = {
     "qwen4_exp",
     "inkling",
     "mamba2",
+    # Its arena is built end to end by test_nemochonk_sparse_mqa's fixtures.
+    "nemochonk",
 }
 
 

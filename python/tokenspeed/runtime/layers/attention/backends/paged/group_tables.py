@@ -627,6 +627,11 @@ class GroupTableStacks:
             self.extend_locs[:, total : self._forward_total].copy_(tail)
             self.extend_locs[:, self._forward_total :].zero_()
 
+    def clear_transient_spans(self) -> None:
+        """Drop transient extend spans before memory release so no fresh tensor pins a segment."""
+        self._extend_span = None
+        self._decode_tail = None
+
     def padded_extend_span(self, group_id: str, rows: int) -> torch.Tensor:
         """The forward's rows (the extend span, then a MIXED round's decode rows)
         widened to ``rows`` with the dummy slot 0: a view of the buffer's zero

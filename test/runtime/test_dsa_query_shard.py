@@ -1424,6 +1424,33 @@ _NVIDIA_PREFILL_CORES = {
 }
 
 
+@pytest.mark.parametrize("platform", ["amd", "nvidia"])
+def test_a_sparse_mqa_kvp_leaf_keeps_the_sharded_arm(monkeypatch, platform):
+    """Sparse MQA's indexer selects over the sharded arm's placement only, so
+    its KVP prefill never runs over gathered histories: not on AMD, where every
+    other DSA leaf does, and not on NVIDIA with prefill throwaway."""
+    from dataclasses import replace
+
+    from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setattr(
+        dsa_configs,
+        "current_platform",
+        lambda: SimpleNamespace(
+            is_amd=platform == "amd", is_nvidia=platform == "nvidia"
+        ),
+    )
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(global_server_args_dict, "enable_prefill_throwaway", True)
+    config = _attn_config("fp8_scaled", qcp=False, context_len=37)
+    assert dsa_configs.dsa_kvp_history_prefill(config)
+    (spec,) = config.components
+    mqa = replace(config, components=(replace(spec, sparse_mqa=True),))
+    assert not dsa_configs.dsa_kvp_history_prefill(mqa)
+    assert not dsa_configs.dsa_kvp_history_rows_sharded(mqa)
+
+
 @pytest.mark.parametrize("core", sorted(_NVIDIA_PREFILL_CORES))
 def test_an_nvidia_kvp_leaf_gathers_histories_only_where_its_core_shards_rows(
     monkeypatch, core

@@ -4619,6 +4619,7 @@ def _index_k_layernorm_fp8_scatter_row(
     FP8_MAX: tl.constexpr,
     MXFP4: tl.constexpr,
     UE8M0: tl.constexpr,
+    POW2_SCALE: tl.constexpr = False,
 ):
     tl.static_assert(not MXFP4 or (HD == 128 and GROUP == 32))
     g = tl.arange(0, BLOCK_NG)[:, None]
@@ -4665,6 +4666,11 @@ def _index_k_layernorm_fp8_scatter_row(
         )
     else:
         scale = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-10) / FP8_MAX
+        if POW2_SCALE:
+            # The power of two at or above the scale, in any word encoding.
+            bits = scale.to(tl.int32, bitcast=True)
+            exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            scale = (exponent << 23).to(tl.float32, bitcast=True)
         # The plane's scale-word encoding (kvcache/index_k_scale.py).
         scale, word = index_k_scale_word(scale, UE8M0)
         codes = tl.clamp(y / scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -4703,6 +4709,7 @@ def _index_k_layernorm_fp8_scatter_kernel(
     FP8_MAX: tl.constexpr,
     MXFP4: tl.constexpr,
     UE8M0: tl.constexpr,
+    POW2_SCALE: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -4729,6 +4736,7 @@ def _index_k_layernorm_fp8_scatter_kernel(
         FP8_MAX,
         MXFP4,
         UE8M0,
+        POW2_SCALE,
     )
 
 
@@ -4915,6 +4923,7 @@ def index_k_layernorm_fp8_scatter(
     group_size: int,
     write_mask: torch.Tensor | None,
     index_k_format: str = "fp8_scaled",
+    scale_pow2: bool = False,
 ) -> None:
     """LayerNorm pre-norm index keys and write them as fp8_scaled rows.
 
@@ -4943,6 +4952,8 @@ def index_k_layernorm_fp8_scatter(
             the low nibble) and then each row's four UE8M0 exponents of
             ``2**ceil(log2(max(amax, 6 * 2**-126) / 6))``. mxfp4 needs
             ``head_dim`` 128 and ``group_size`` 32.
+        scale_pow2: Round each fp8_scaled group scale up to a power of two
+            on every device, not only where the plane stores UE8M0 words.
 
     Returns:
         None; ``buf`` is written in place.
@@ -4959,12 +4970,15 @@ def index_k_layernorm_fp8_scatter(
         write_mask=write_mask,
         index_k_format=index_k_format,
     )
+    if scale_pow2 and index_k_format != "fp8_scaled":
+        raise ValueError("scale_pow2 applies to fp8_scaled index keys")
     if index_k.shape[0] == 0:
         return
     use_pdl = _use_pdl(None)
     _index_k_layernorm_fp8_scatter_kernel[(index_k.shape[0],)](
         *args,
         **constexprs,
+        POW2_SCALE=scale_pow2,
         ENABLE_PDL=use_pdl,
         num_warps=1,
         **({"launch_pdl": True} if use_pdl else {}),

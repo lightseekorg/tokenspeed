@@ -147,7 +147,8 @@ def _local_topk_to_global_slots_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token_idx = tl.program_id(0)
+    # int64: token_idx * stride (input, output, page table) can pass 2**31.
+    token_idx = tl.program_id(0).to(tl.int64)
     req_idx = token_idx // q_len_per_req
     count = tl.zeros((), dtype=tl.int32)
     seq_len = tl.full((), block_table_cols * block_size, dtype=tl.int32)
@@ -407,8 +408,8 @@ register_triton_warmup(
 def prefill_topk_to_global_slots(
     *,
     positions: torch.Tensor,
-    kv_workspace_slots: torch.Tensor,
-    row_starts: torch.Tensor,
+    kv_workspace_slots: torch.Tensor | None,
+    row_starts: torch.Tensor | None,
     out: torch.Tensor | None = None,
     page_table: torch.Tensor | None = None,
     page_size: int = 0,
@@ -419,6 +420,8 @@ def prefill_topk_to_global_slots(
     The page table maps positions directly. With no table or a narrow tile,
     use ``kv_workspace_slots[row_starts[i] + p]`` for position p in query row i.
     An int16 position is unsigned with 0xFFFF reserved for invalid entries.
+    A caller with a page table may pass no workspace (``kv_workspace_slots``
+    and ``row_starts`` None) when its top-k width admits the paged path.
     """
     if positions.dtype not in (torch.int32, torch.int16):
         raise TypeError(f"positions must be int32 or int16, got {positions.dtype}")
@@ -426,7 +429,7 @@ def prefill_topk_to_global_slots(
         raise ValueError(
             f"positions must be [tokens, topk], got {tuple(positions.shape)}"
         )
-    if kv_workspace_slots.dim() != 1:
+    if kv_workspace_slots is not None and kv_workspace_slots.dim() != 1:
         raise ValueError(
             f"kv_workspace_slots must be 1-D, got {tuple(kv_workspace_slots.shape)}"
         )
@@ -476,6 +479,11 @@ def prefill_topk_to_global_slots(
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     else:
+        if kv_workspace_slots is None or row_starts is None:
+            raise ValueError(
+                "positions need kv_workspace_slots and row_starts unless a page "
+                f"table maps them (top-k {topk} needs a paged block of 64)"
+            )
         kv_workspace_slots = kv_workspace_slots.to(
             device=positions.device,
             dtype=torch.int64,
@@ -858,6 +866,8 @@ def _quantize_index_query_heads(
     heads,
     DIM: tl.constexpr,
 ):
+    # int64: a strided view's head stride times the head index can pass 2**31.
+    head = head.to(tl.int64)
     head_mask = head < heads
     cols = tl.arange(0, DIM)
     y = tl.load(
@@ -995,6 +1005,143 @@ def quantize_index_query_weights(
             *args,
             DIM=q.shape[2],
             HEADS_PER_PROGRAM=per_program,
+            ENABLE_PDL=enable_pdl,
+            num_warps=1 if per_program == 1 else 4,
+            num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    return q_fp8, folded
+
+
+@triton.jit(
+    do_not_specialize=[
+        "softmax_scale",
+        "amax_floor",
+        "q_row_stride",
+        "q_head_stride",
+        "weights_row_stride",
+        "heads",
+    ]
+)
+def _quantize_index_query_weights_pow2_kernel(
+    q_ptr,
+    weights_ptr,
+    q_out_ptr,
+    weights_out_ptr,
+    softmax_scale,
+    amax_floor,
+    q_row_stride,
+    q_head_stride,
+    weights_row_stride,
+    heads,
+    DIM: tl.constexpr,
+    HEADS_PER_PROGRAM: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    # int64: a strided view's head stride times the head index can pass 2**31.
+    head = (tl.program_id(1) * HEADS_PER_PROGRAM + tl.arange(0, HEADS_PER_PROGRAM)).to(
+        tl.int64
+    )
+    head_mask = head < heads
+    cols = tl.arange(0, DIM)
+    y = tl.load(
+        q_ptr + row * q_row_stride + head[:, None] * q_head_stride + cols[None, :],
+        mask=head_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    # Ceil-pow2 FP32 scale per (token, head).
+    amax = tl.maximum(tl.max(tl.abs(y), axis=1), amax_floor.to(tl.float32))
+    scale = amax / FP8_MAX
+    tl.static_assert(scale.dtype == tl.float32)
+    scale = ((scale.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000).to(
+        tl.float32, bitcast=True
+    )
+    quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+    y_q = tl.clamp(y * quant_scale[:, None], -FP8_MAX, FP8_MAX).to(
+        q_out_ptr.dtype.element_ty
+    )
+    tl.store(
+        q_out_ptr + (row * heads + head[:, None]) * DIM + cols[None, :],
+        y_q,
+        mask=head_mask[:, None],
+    )
+    w = tl.load(weights_ptr + row * weights_row_stride + head, mask=head_mask)
+    tl.store(
+        weights_out_ptr + row * heads + head,
+        w.to(tl.float32) * scale * softmax_scale,
+        mask=head_mask,
+    )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def quantize_index_query_weights_pow2(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    *,
+    amax_floor: float,
+    weights_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize index queries to E4M3 with ceil-pow2 per-(token, head) scales
+    and fold each scale and ``softmax_scale`` into the head weights.
+
+    Matches the NemoChonk indexer quantization:
+    ``scale = ceil_pow2(max(amax, amax_floor) / 448)``,
+    ``q_fp8 = clamp(q / scale, -448, 448).to(e4m3)``, and
+    ``weights_out = weights.float() * scale * softmax_scale``.
+
+    Args:
+        q: ``[tokens, heads, 128]`` BF16/FP16 index queries, unit last stride.
+        weights: ``[tokens, heads]`` head weights, unit last stride.
+        softmax_scale: Score scale folded into weights (``head_dim**-0.5 * heads**-0.5``).
+        amax_floor: Finite non-negative floor on per-head amax.
+        weights_out: Optional contiguous combined-weight output; otherwise FP32.
+
+    Returns:
+        ``[tokens, heads, 128]`` contiguous E4M3 queries and ``[tokens, heads]``
+        contiguous combined weights in ``weights_out``'s dtype, or FP32.
+    """
+    if not (math.isfinite(amax_floor) and amax_floor >= 0.0):
+        raise ValueError(
+            f"amax_floor must be finite and non-negative, got {amax_floor!r}"
+        )
+    tokens, heads, dim = q.shape
+    if dim != 128 or q.stride(-1) != 1 or weights.stride(-1) != 1:
+        raise ValueError("expects [tokens, heads, 128] queries and unit-stride rows")
+    if weights.shape != (tokens, heads):
+        raise ValueError(f"weights must have shape {(tokens, heads)}")
+    q_fp8 = torch.empty(
+        (tokens, heads, dim), dtype=torch.float8_e4m3fn, device=q.device
+    )
+    folded = (
+        torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+        if weights_out is None
+        else weights_out
+    )
+    if tokens:
+        per_program = 1 if tokens * heads <= 4096 else 8
+        enable_pdl = pdl_enabled()
+        _quantize_index_query_weights_pow2_kernel[
+            (tokens, triton.cdiv(heads, per_program))
+        ](
+            q,
+            weights,
+            q_fp8,
+            folded,
+            float(softmax_scale),
+            float(amax_floor),
+            q.stride(0),
+            q.stride(1),
+            weights.stride(0),
+            heads,
+            DIM=dim,
+            HEADS_PER_PROGRAM=per_program,
+            FP8_MAX=float(torch.finfo(torch.float8_e4m3fn).max),
             ENABLE_PDL=enable_pdl,
             num_warps=1 if per_program == 1 else 4,
             num_stages=1,
@@ -1294,7 +1441,19 @@ def combine_topk_weights(
     return out
 
 
-@triton.jit(do_not_specialize=["block_table_stride", "logits_stride", "max_seq_len"])
+# CUDA caps grid.y at 65,535 blocks; launches step by a multiple of 16 below
+# it so every block_base shares one integer specialization.
+_MAX_GRID_Y_BLOCKS = 65_520
+
+
+@triton.jit(
+    do_not_specialize=[
+        "block_table_stride",
+        "logits_stride",
+        "max_seq_len",
+        "block_base",
+    ]
+)
 def _dsa_decode_logits_fp8_kernel(
     q,
     index_k_fp8,
@@ -1313,6 +1472,8 @@ def _dsa_decode_logits_fp8_kernel(
     row_bytes: tl.constexpr,
     page_stride_bytes: tl.constexpr,
     max_seq_len,
+    # First key block of this launch (see _MAX_GRID_Y_BLOCKS).
+    block_base,
     num_heads: tl.constexpr,
     head_dim: tl.constexpr,
     UE8M0: tl.constexpr,
@@ -1326,7 +1487,9 @@ def _dsa_decode_logits_fp8_kernel(
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     token = tl.program_id(0)
-    block_id = tl.program_id(1)
+    # int64: (token * num_heads + head) * head_dim can pass 2**31.
+    token_base = token.to(tl.int64) * num_heads
+    block_id = block_base + tl.program_id(1)
     offsets = block_id * BLOCK_N + tl.arange(0, BLOCK_N)
     if EXPLICIT_ROWS:
         # seq_lens is per token here; indexing it by req would read past the
@@ -1338,6 +1501,8 @@ def _dsa_decode_logits_fp8_kernel(
         base = tl.load(seq_lens + req).to(tl.int32)
         seq_len = base - (q_len_per_req - 1) + (token % q_len_per_req)
     seq_len = tl.maximum(seq_len, 0)
+    # int64: req * block_table_stride can pass 2**31 for wide page tables.
+    table_row = block_table + req.to(tl.int64) * block_table_stride
     valid = offsets < seq_len
     block_idx = offsets // page_size
     block_offset = offsets - block_idx * page_size
@@ -1346,14 +1511,14 @@ def _dsa_decode_logits_fp8_kernel(
         # An aligned tile fits within one page, so its ownership is uniform.
         start = block_id * BLOCK_N
         page = tl.load(
-            block_table + req * block_table_stride + start // page_size,
+            table_row + start // page_size,
             mask=(start < seq_len) & (start < max_seq_len),
             other=-1,
         ).to(tl.int64)
         has_valid = page >= 0
     else:
         page = tl.load(
-            block_table + req * block_table_stride + block_idx,
+            table_row + block_idx,
             mask=valid,
             other=-1,
         ).to(tl.int64)
@@ -1373,12 +1538,12 @@ def _dsa_decode_logits_fp8_kernel(
 
         dim_offsets = tl.arange(0, BLOCK_D)
         for head in tl.static_range(0, num_heads):
-            head_weight = tl.load(weights + token * num_heads + head).to(tl.float32)
+            head_weight = tl.load(weights + token_base + head).to(tl.float32)
             head_score = tl.zeros((BLOCK_N,), tl.float32)
             for dim_start in tl.static_range(0, head_dim, BLOCK_D):
                 dims = dim_start + dim_offsets
                 q_vals = tl.load(
-                    q + (token * num_heads + head) * head_dim + dims,
+                    q + (token_base + head) * head_dim + dims,
                     mask=dims < head_dim,
                     other=0.0,
                 ).to(tl.float32)
@@ -1408,7 +1573,7 @@ def _dsa_decode_logits_fp8_kernel(
         scores = tl.where(forced, float("inf"), scores)
         scores = tl.where(valid & (scores == scores), scores, -float("inf"))
     tl.store(
-        logits + token * logits_stride + offsets,
+        logits + token.to(tl.int64) * logits_stride + offsets,
         scores,
         mask=offsets < max_seq_len,
     )
@@ -1430,6 +1595,9 @@ def _dsa_prefill_logits_fp8_kernel(
     # address arithmetic, so a runtime value is equivalent.
     logits_stride,
     seq_len_sum,
+    # First key block of this launch: grid.y is capped, so long workspaces
+    # take several launches.
+    block_base,
     page_size: tl.constexpr,
     row_bytes: tl.constexpr,
     page_stride_bytes: tl.constexpr,
@@ -1445,7 +1613,7 @@ def _dsa_prefill_logits_fp8_kernel(
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     token = tl.program_id(0)
-    block_id = tl.program_id(1)
+    block_id = block_base + tl.program_id(1)
     positions = block_id.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
     row_start = tl.load(row_starts + token).to(tl.int64)
     row_end = tl.load(row_ends + token)
@@ -1621,7 +1789,8 @@ def _dsa_logits_topk_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    # int64: row * logits_stride can pass 2**31 for wide logits.
+    row = tl.program_id(0).to(tl.int64)
     row_cols = _topk_row_length(seq_lens, row, seq_lens_stride, n_cols)
     # Valid columns have a positive index key, so zero is an invalid sentinel.
     acc = tl.zeros((1, topk), dtype=tl.uint64)
@@ -1680,7 +1849,8 @@ def _dsa_radix_hist_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    # int64: row * logits_stride can pass 2**31 for wide logits.
+    row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     row_cols = _topk_row_length(seq_lens, row, seq_lens_stride, n_cols)
     if tile * BLOCK_N < row_cols:
@@ -1723,7 +1893,8 @@ def _dsa_radix_update_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    # int64: row * hist_tiles * 16 can pass 2**31 for many wide rows.
+    row = tl.program_id(0).to(tl.int64)
     row_cols = _topk_row_length(seq_lens, row, seq_lens_stride, n_cols)
     tile_offsets = tl.arange(0, BLOCK_TILES)
     # Histogram tiles outside this row's frontier were never written.
@@ -1781,7 +1952,8 @@ def _dsa_radix_scatter_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    # int64: row * logits_stride can pass 2**31 for wide logits.
+    row = tl.program_id(0).to(tl.int64)
     row_cols = _topk_row_length(seq_lens, row, seq_lens_stride, n_cols)
     top_offsets = tl.arange(0, topk)
     tl.store(out_values + row * out_stride + top_offsets, -float("inf"))
@@ -1850,7 +2022,9 @@ def _dsa_radix_sort_selected_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    # int64: row * stride passes 2**31 once rows * topk does (2**20 rows at
+    # topk 2048).
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, topk)
     vals = tl.load(values + row * stride + offsets)
     idx = tl.load(indices + row * stride + offsets).to(tl.int32)
@@ -2129,45 +2303,52 @@ def dsa_decode_topk_fp8(
     q = q.contiguous()
     weights = weights.contiguous()
     seq_lens = seq_lens.to(device=q.device, dtype=torch.int32).contiguous()
-    block_table = block_table.to(device=q.device, dtype=torch.int32).contiguous()
+    block_table = block_table.to(device=q.device, dtype=torch.int32)
+    # The kernel reads rows through stride(0) and needs only unit columns, so
+    # a row-strided table (a view of a wider one) is used as is.
+    if block_table.stride(1) != 1:
+        block_table = block_table.contiguous()
     max_seq_len = int(block_table.shape[1]) * int(page_size)
     logits = torch.empty(
         (q.shape[0], max_seq_len), dtype=torch.float32, device=q.device
     )
     block_n = 64
-    grid = (q.shape[0], triton.cdiv(max_seq_len, block_n))
+    key_blocks = triton.cdiv(max_seq_len, block_n)
     enable_pdl = pdl_enabled()
-    _dsa_decode_logits_fp8_kernel[grid](
-        q,
-        index_k_cache.view(torch.float8_e4m3fn),
-        index_k_cache.view(torch.int32),
-        weights,
-        seq_lens,
-        block_table,
-        logits,
-        block_table.stride(0),
-        logits.stride(0),
-        None,
-        EXPLICIT_ROWS=False,
-        INITIAL_TOKENS=0,
-        LOCAL_TOKENS=0,
-        page_size=int(page_size),
-        row_bytes=row_bytes,
-        page_stride_bytes=page_stride_bytes,
-        max_seq_len=max_seq_len,
-        num_heads=q.shape[1],
-        head_dim=q.shape[2],
-        UE8M0=index_k_scale_ue8m0(),
-        num_groups=q.shape[2] // 128,
-        softmax_scale=float(softmax_scale),
-        q_len_per_req=q_len_per_req,
-        BLOCK_N=block_n,
-        BLOCK_D=64,
-        ENABLE_PDL=enable_pdl,
-        num_warps=4,
-        num_stages=1,
-        **({"launch_pdl": True} if enable_pdl else {}),
-    )
+    for block_base in range(0, key_blocks, _MAX_GRID_Y_BLOCKS):
+        grid = (q.shape[0], min(_MAX_GRID_Y_BLOCKS, key_blocks - block_base))
+        _dsa_decode_logits_fp8_kernel[grid](
+            q,
+            index_k_cache.view(torch.float8_e4m3fn),
+            index_k_cache.view(torch.int32),
+            weights,
+            seq_lens,
+            block_table,
+            logits,
+            block_table.stride(0),
+            logits.stride(0),
+            None,
+            EXPLICIT_ROWS=False,
+            INITIAL_TOKENS=0,
+            LOCAL_TOKENS=0,
+            page_size=int(page_size),
+            row_bytes=row_bytes,
+            page_stride_bytes=page_stride_bytes,
+            max_seq_len=max_seq_len,
+            block_base=block_base,
+            num_heads=q.shape[1],
+            head_dim=q.shape[2],
+            UE8M0=index_k_scale_ue8m0(),
+            num_groups=q.shape[2] // 128,
+            softmax_scale=float(softmax_scale),
+            q_len_per_req=q_len_per_req,
+            BLOCK_N=block_n,
+            BLOCK_D=64,
+            ENABLE_PDL=enable_pdl,
+            num_warps=4,
+            num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
     local_topk_offsets = _topk_with_padding(
         logits, int(topk), seq_lens=None, enable_pdl=enable_pdl
     )
@@ -2251,33 +2432,36 @@ def dsa_prefill_topk_fp8(
         logits = torch.empty(
             (end - start, seq_len_sum), dtype=torch.float32, device=q.device
         )
-        grid = (end - start, triton.cdiv(seq_len_sum, block_n))
-        _dsa_prefill_logits_fp8_kernel[grid](
-            q[start:end],
-            index_k_cache.view(torch.float8_e4m3fn),
-            index_k_cache.view(torch.int32),
-            weights[start:end],
-            kv_workspace_slots,
-            row_starts[start:end],
-            row_ends[start:end],
-            logits,
-            logits.stride(0),
-            seq_len_sum=seq_len_sum,
-            page_size=int(page_size),
-            row_bytes=row_bytes,
-            page_stride_bytes=page_stride_bytes,
-            num_heads=q.shape[1],
-            head_dim=q.shape[2],
-            UE8M0=index_k_scale_ue8m0(),
-            num_groups=q.shape[2] // 128,
-            softmax_scale=float(softmax_scale),
-            BLOCK_N=block_n,
-            BLOCK_D=64,
-            ENABLE_PDL=enable_pdl,
-            num_warps=4,
-            num_stages=1,
-            **({"launch_pdl": True} if enable_pdl else {}),
-        )
+        key_blocks = triton.cdiv(seq_len_sum, block_n)
+        for block_base in range(0, key_blocks, _MAX_GRID_Y_BLOCKS):
+            grid = (end - start, min(_MAX_GRID_Y_BLOCKS, key_blocks - block_base))
+            _dsa_prefill_logits_fp8_kernel[grid](
+                q[start:end],
+                index_k_cache.view(torch.float8_e4m3fn),
+                index_k_cache.view(torch.int32),
+                weights[start:end],
+                kv_workspace_slots,
+                row_starts[start:end],
+                row_ends[start:end],
+                logits,
+                logits.stride(0),
+                seq_len_sum=seq_len_sum,
+                block_base=block_base,
+                page_size=int(page_size),
+                row_bytes=row_bytes,
+                page_stride_bytes=page_stride_bytes,
+                num_heads=q.shape[1],
+                head_dim=q.shape[2],
+                UE8M0=index_k_scale_ue8m0(),
+                num_groups=q.shape[2] // 128,
+                softmax_scale=float(softmax_scale),
+                BLOCK_N=block_n,
+                BLOCK_D=64,
+                ENABLE_PDL=enable_pdl,
+                num_warps=4,
+                num_stages=1,
+                **({"launch_pdl": True} if enable_pdl else {}),
+            )
         positions = _topk_with_padding(
             logits, int(topk), seq_lens=candidate_lens[start:end], enable_pdl=enable_pdl
         )
@@ -2298,6 +2482,7 @@ def _triton_dsa_decode_topk_fp8_impl(
     topk_layout: str = "global_slots",
     block_table_base_offsets: torch.Tensor | None = None,
     index_k_cache: torch.Tensor | None = None,
+    q_scales: torch.Tensor | None = None,
     seq_lens_2d: torch.Tensor | None = None,
     plan: object | None = None,
     out: torch.Tensor | None = None,
@@ -2307,6 +2492,10 @@ def _triton_dsa_decode_topk_fp8_impl(
         raise RuntimeError("Triton DSA paged top-k requires packed FP8 index_k_cache")
     if weights.dtype != torch.float32:
         weights = weights.float()
+    if q.dtype == torch.float8_e4m3fn:
+        if q_scales is not None:
+            weights = weights * q_scales.float()
+        q = q.to(torch.bfloat16)
     return dsa_decode_topk_fp8(
         q,
         index_k_cache,
@@ -2335,6 +2524,7 @@ def _triton_dsa_prefill_topk_fp8_impl(
     softmax_scale: float,
     index_k_cache: torch.Tensor | None = None,
     page_size: int | None = None,
+    q_scales: torch.Tensor | None = None,
     max_logits_bytes: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
@@ -2345,6 +2535,10 @@ def _triton_dsa_prefill_topk_fp8_impl(
         )
     if weights.dtype != torch.float32:
         weights = weights.float()
+    if q.dtype == torch.float8_e4m3fn:
+        if q_scales is not None:
+            weights = weights * q_scales.float()
+        q = q.to(torch.bfloat16)
     return dsa_prefill_topk_fp8(
         q,
         index_k_cache,
@@ -2373,5 +2567,6 @@ __all__ = [
     "local_topk_to_global_slots",
     "mark_forced_initial_local_logits",
     "quantize_index_query_weights",
+    "quantize_index_query_weights_pow2",
     "prefill_topk_to_global_slots",
 ]

@@ -44,6 +44,8 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_prefill_dcp_records,
     dsa_prefill_dcp_records_supported,
     dsa_select_owned_candidates_supported,
+    dsa_sparse_mqa_decode,
+    dsa_sparse_mqa_prefill,
     plan_dsa_topk,
     select_dsa_prefill_topk_for_rows,
 )
@@ -390,6 +392,8 @@ class DSABackend(PagedAttentionBackend):
     _history_prefill: bool = False
     _history_rows_sharded: bool = False
     history_prefill: HistoryPrefillPlan | None = None
+    sparse_mqa: bool = False
+    _uses_packed_fp8_kv: bool = False
 
     def __init__(self, config: AttnConfig, spec: DSAConfig, *, kernel_page_size: int):
         if len(config.kvp_group) > 1 and (
@@ -403,6 +407,12 @@ class DSABackend(PagedAttentionBackend):
         )
         self.kvp_group = tuple(config.kvp_group)
         self.kvp_rank = config.kvp_rank
+        if spec.sparse_mqa:
+            # Sparse MQA's 4/8-head DeepGEMM scorer needs a decode table that
+            # covers index_topk keys even when the context is shorter.
+            self._dense_backend.max_num_pages = max(
+                self.max_num_pages, -(-spec.index_topk // kernel_page_size)
+            )
         # The grouped scorer strides by one verify token. Keep request rows
         # contiguous and preserve the dense delegate's page alignment.
         alignment = math.lcm(
@@ -440,6 +450,13 @@ class DSABackend(PagedAttentionBackend):
         self.qk_nope_head_dim = spec.qk_nope_head_dim
         self.qk_rope_head_dim = spec.qk_rope_head_dim
         self.v_head_dim = spec.v_head_dim
+        self.sparse_mqa: bool = spec.sparse_mqa
+        self._uses_packed_fp8_kv: bool = config.kv_cache_quant_method == "fp8_packed"
+        if self._uses_packed_fp8_kv and config.kv_cache_dtype is not torch.uint8:
+            raise ValueError(
+                "fp8_packed DSA KV cache requires kv_cache_dtype=torch.uint8, "
+                f"got {config.kv_cache_dtype}"
+            )
         self.kv_row_elements = dsa_kv_cache_row_elements(config)
         self.scaling = spec.scaling
         self.data_type = config.kv_cache_dtype
@@ -470,6 +487,7 @@ class DSABackend(PagedAttentionBackend):
         self._row_shard_prefill: bool = (
             platform.is_nvidia
             and not self.batch_invariant
+            and not self.sparse_mqa
             and spec.attn_tp_size > 1
             and len(self.attn_tp_group) == spec.attn_tp_size
             and len(self.kvp_group) == 1
@@ -499,19 +517,21 @@ class DSABackend(PagedAttentionBackend):
                 "kv_lora_rank": self.kv_lora_rank,
                 "qk_rope_head_dim": self.qk_rope_head_dim,
                 "page_size": self.kernel_page_size,
-                "has_kv_cache": True,
-                "has_sparse_kv_cache": False,
+                "has_kv_cache": not self._uses_packed_fp8_kv,
+                "has_sparse_kv_cache": self._uses_packed_fp8_kv,
                 "logit_cap": False,
                 "topk_layout": "global_slots",
                 "slot_order": self.slot_order,
+                "sparse_mqa": self.sparse_mqa,
                 "return_lse": frozenset({False, len(self.kvp_group) > 1}),
             }
+            mqa_feature = frozenset({"sparse_mqa"}) if self.sparse_mqa else frozenset()
             variable = frozenset({"batch_size", "tokens", "topk", "max_seqlen_k"})
             self.prefill_kernel_plan = KernelPlan.select(
                 "attention",
                 "dsa_prefill",
                 signature,
-                features=frozenset({"batch_invariant"}),
+                features=frozenset({"batch_invariant"}) | mqa_feature,
                 static_traits={**traits, "q_len": 1},
                 variable_traits=variable,
                 solution=None,
@@ -546,9 +566,9 @@ class DSABackend(PagedAttentionBackend):
                 "dsa_decode",
                 signature,
                 features=(
-                    frozenset()
+                    mqa_feature
                     if self._non_bitwise_decode_escape
-                    else frozenset({"batch_invariant"})
+                    else frozenset({"batch_invariant"}) | mqa_feature
                 ),
                 static_traits=decode_traits,
                 variable_traits=decode_variable,
@@ -857,6 +877,7 @@ class DSABackend(PagedAttentionBackend):
             len(self.kvp_group) <= 1
             or self.prefill_kernel_plan is not None
             or self.data_type != torch.float8_e4m3fn
+            or self.sparse_mqa
         ):
             return False
         if current_platform().is_npu:
@@ -898,6 +919,7 @@ class DSABackend(PagedAttentionBackend):
             len(self.kvp_group) <= 1
             or plan is not None
             or self.data_type != torch.float8_e4m3fn
+            or self.sparse_mqa
             or current_platform().is_npu
         ):
             return False
@@ -930,6 +952,7 @@ class DSABackend(PagedAttentionBackend):
             len(self.kvp_group) <= 1
             or self.decode_kernel_plan is not None
             or self.data_type != torch.float8_e4m3fn
+            or self.sparse_mqa
             or current_platform().is_npu
         ):
             return False
@@ -977,13 +1000,18 @@ class DSABackend(PagedAttentionBackend):
             "qk_rope_head_dim": self.qk_rope_head_dim,
             "page_size": self.kernel_page_size,
             "topk": self.index_topk + (0 if kpool is None else kpool.pool_size - 1),
-            "has_kv_cache": True,
-            "has_sparse_kv_cache": False,
+            "has_kv_cache": not self._uses_packed_fp8_kv,
+            "has_sparse_kv_cache": self._uses_packed_fp8_kv,
             "logit_cap": False,
             "topk_layout": "global_slots",
             "slot_order": self.slot_order,
+            "sparse_mqa": self.sparse_mqa,
         }
         probes = []
+        # A KVP core attends the group's gathered heads.
+        decode_heads = self.num_local_heads * len(self.kvp_group)
+        # Sparse MQA prefill cores bound their head count, as decode cores do.
+        prefill_heads = {"num_heads": decode_heads} if self.sparse_mqa else {}
         prefill_lse = {use_dcp} | (
             {False} if len(self.qcp_group) > 1 or self._history_prefill else set()
         )
@@ -993,13 +1021,11 @@ class DSABackend(PagedAttentionBackend):
                     f"dsa_prefill(q_len=1, return_lse={return_lse})",
                     "dsa_prefill",
                     signature,
-                    {**traits, "q_len": 1, "return_lse": return_lse},
+                    {**traits, **prefill_heads, "q_len": 1, "return_lse": return_lse},
                     self.kernel_solution,
                     self.prefill_kernel_plan,
                 )
             )
-        # A KVP decode's core attends the group's gathered heads.
-        decode_heads = self.num_local_heads * len(self.kvp_group)
         for q_len in sorted({1, self.spec_num_tokens}):
             probes.append(
                 (
@@ -1055,8 +1081,21 @@ class DSABackend(PagedAttentionBackend):
         (``TOKENSPEED_KERNEL_OVERRIDE_*`` included) and caches it for the
         forward.
         """
+        required_features = (
+            frozenset({"sparse_mqa"})
+            if self.sparse_mqa and mode in ("dsa_prefill", "dsa_decode")
+            else None
+        )
         if plan is not None:
-            plan.validate("attention", mode, signature, traits, None, solution, None)
+            plan.validate(
+                "attention",
+                mode,
+                signature,
+                traits,
+                required_features,
+                solution,
+                None,
+            )
             return plan.kernel.name, True
         if mode == "dsa_index_candidates" and self.index_k_format not in (
             "fp8_scaled",
@@ -1067,13 +1106,23 @@ class DSABackend(PagedAttentionBackend):
                 "DSA index candidates require fp8_scaled or mxfp4 Index-K "
                 f"storage, index_k_format is {self.index_k_format!r}"
             )
-        kernel = select_kernel(
-            "attention",
-            mode,
-            signature,
-            traits=traits,
-            solution=solution,
-        )
+        if required_features is not None:
+            kernel = select_kernel(
+                "attention",
+                mode,
+                signature,
+                traits=traits,
+                features=required_features,
+                solution=solution,
+            )
+        else:
+            kernel = select_kernel(
+                "attention",
+                mode,
+                signature,
+                traits=traits,
+                solution=solution,
+            )
         return kernel.name, False
 
     def _log_sparse_leaves(self) -> None:
@@ -1443,6 +1492,11 @@ class DSABackend(PagedAttentionBackend):
 
     def override_num_extends(self, num_extends: int):
         return self._dense_backend.override_num_extends(num_extends)
+
+    def prepare_kv_release(self) -> None:
+        """Drop transient prefill metadata on both this wrapper and its dense leaf."""
+        self.history_prefill = None
+        self._dense_backend.prepare_kv_release()
 
     def init_cuda_graph_state(self, max_bs: int) -> None:
         # The last overlapping token row can extend past the last request.
@@ -2556,10 +2610,11 @@ class DSABackend(PagedAttentionBackend):
                 live_heads = gathered_heads
             elif not keep_all_heads:
                 q_view = gather_query_heads(q_view, self.kvp_group)
-        out = dsa_prefill(
+        dense_kv, packed_kv = self._split_kv_cache_args(kv_cache)
+        out = (dsa_sparse_mqa_prefill if self.sparse_mqa else dsa_prefill)(
             q=q_view,
-            kv_cache=kv_cache,
-            sparse_kv_cache=None,
+            kv_cache=dense_kv,
+            sparse_kv_cache=packed_kv,
             topk_slots=topk_slots,
             topk_lens=topk_lens,
             kv_seq_lens=(
@@ -2737,6 +2792,14 @@ class DSABackend(PagedAttentionBackend):
             ),
         )
 
+    def _split_kv_cache_args(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Route a packed FP8 cache to ``sparse_kv_cache`` and native caches to ``kv_cache``."""
+        if self._uses_packed_fp8_kv:
+            return None, kv_cache
+        return kv_cache, None
+
     def _prefill_rows(
         self,
         layer,
@@ -2751,10 +2814,11 @@ class DSABackend(PagedAttentionBackend):
         # This call mirrors the unsharded arm's: every kernel facade option
         # the unsharded call passes (the slot-order selection included) must
         # be passed here too.
-        return dsa_prefill(
+        dense_kv, packed_kv = self._split_kv_cache_args(kv)
+        return (dsa_sparse_mqa_prefill if self.sparse_mqa else dsa_prefill)(
             q=q,
-            kv_cache=kv,
-            sparse_kv_cache=None,
+            kv_cache=dense_kv,
+            sparse_kv_cache=packed_kv,
             topk_slots=topk_slots,
             topk_lens=topk_lens,
             kv_seq_lens=kv_seq_lens,
@@ -3179,10 +3243,11 @@ class DSABackend(PagedAttentionBackend):
                 q_view = gather_query_heads_padded(q_view, self.kvp_group, core_heads)
             elif not keep_all_heads:
                 q_view = gather_query_heads(q_view, self.kvp_group)
-        out = dsa_decode(
+        dense_kv, packed_kv = self._split_kv_cache_args(kv_cache)
+        out = (dsa_sparse_mqa_decode if self.sparse_mqa else dsa_decode)(
             q=q_view,
-            kv_cache=kv_cache,
-            sparse_kv_cache=None,
+            kv_cache=dense_kv,
+            sparse_kv_cache=packed_kv,
             topk_slots=topk_slots,
             topk_lens=topk_lens,
             max_seqlen_k=max_seqlen_k,

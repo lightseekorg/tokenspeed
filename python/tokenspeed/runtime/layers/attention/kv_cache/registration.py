@@ -65,6 +65,10 @@ _RECIPES.update(
             "tokenspeed.runtime.layers.attention.kv_cache.recipes.deepseek_v41",
             "DeepseekV41Recipe",
         ),
+        "nemochonk": ImportRef(
+            "tokenspeed.runtime.layers.attention.kv_cache.recipes.nemochonk",
+            "NemoChonkRecipe",
+        ),
     }
 )
 
@@ -101,5 +105,8 @@ _POOL_FACTORIES: dict[str, Callable] = {
     ),
     "deepseek_v41": ImportRef(
         "tokenspeed.runtime.layers.attention.kv_cache.factory", "_deepseek_v41_pool"
+    ),
+    "nemochonk": ImportRef(
+        "tokenspeed.runtime.layers.attention.kv_cache.factory", "_nemochonk_pool"
     ),
 }
