@@ -3240,42 +3240,44 @@ def _dspark_workspace_kernel(
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    request = tl.program_id(0).to(tl.int64)
-    col_base = tl.program_id(1).to(tl.int64) * COL_TILE
-    total_cols = HISTORY + BLOCK
+    # Each request gets tiled history copies followed by one program per draft token.
+    history_tiles = tl.cdiv(HISTORY, COL_TILE)
+    programs_per_request = history_tiles + BLOCK
+    pid = tl.program_id(0)
+    request = (pid // programs_per_request).to(tl.int64)
+    unit = (pid % programs_per_request).to(tl.int64)
+    dst = OUT + request * O0
     d = tl.arange(0, 512)
-    # Each program writes up to COL_TILE workspace rows. History is already
-    # decoded; only current rows pass through normalization, RoPE and the codec.
-    for i in range(COL_TILE):
-        column = col_base + i
-        if column < total_cols:
-            if column < HISTORY:
-                # Preserve dummy-page contents; selection masks visibility.
-                page = tl.load(PAGE + request * P0 + column * P1).to(tl.int64)
-                row = tl.load(ROW + request * R0 + column * R1).to(tl.int64)
-                valid = (page >= 0) & (page < PAGES) & (row >= 0) & (row < PAGE_ROWS)
-                tl.device_assert(
-                    valid, "DSpark workspace history address is outside its field"
-                )
-                value = tl.load(WINDOW + page * W0 + row * W1 + d, valid, 0)
-            else:
-                token = request * BLOCK + column - HISTORY
-                value = _dspark_row_value(
-                    X,
-                    NORM,
-                    POS,
-                    CS,
-                    token,
-                    X0,
-                    POS0,
-                    CS0,
-                    MAX_POS,
-                    ROTARY,
-                    EPS,
-                    HAS_NORM,
-                    HAS_ROPE,
-                )
-            tl.store(OUT + request * O0 + column * 512 + d, value)
+    if unit < history_tiles:
+        col = unit * COL_TILE + tl.arange(0, COL_TILE)
+        live = col < HISTORY
+        page = tl.load(PAGE + request * P0 + col * P1, live, 0).to(tl.int64)
+        row = tl.load(ROW + request * R0 + col * R1, live, 0).to(tl.int64)
+        valid = (page >= 0) & (page < PAGES) & (row >= 0) & (row < PAGE_ROWS)
+        tl.device_assert(
+            ~live | valid, "DSpark workspace history address is outside its field"
+        )
+        src = WINDOW + (page * W0 + row * W1)[:, None] + d[None, :]
+        history = tl.load(src, (live & valid)[:, None], 0)
+        tl.store(dst + col[:, None] * 512 + d[None, :], history, live[:, None])
+    else:
+        cur = unit - history_tiles
+        value = _dspark_row_value(
+            X,
+            NORM,
+            POS,
+            CS,
+            request * BLOCK + cur,
+            X0,
+            POS0,
+            CS0,
+            MAX_POS,
+            ROTARY,
+            EPS,
+            HAS_NORM,
+            HAS_ROPE,
+        )
+        tl.store(dst + (HISTORY + cur) * 512 + d, value)
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -3405,8 +3407,9 @@ def triton_dsv41_dspark_workspace(
             kernel(values, w_arg, pos_arg, cs_arg, window, page, row, out)
             return out
         enable_pdl = pdl_enabled()
-        col_tile = 4
-        _dspark_workspace_kernel[(batch, triton.cdiv(history + block_size, col_tile))](
+        col_tile = 8
+        programs = triton.cdiv(history, col_tile) + block_size
+        _dspark_workspace_kernel[(batch * programs,)](
             values,
             norm_weight if norm_weight is not None else values,
             positions if has_rope else values,
@@ -4445,6 +4448,9 @@ def index_k_layernorm_scatter_and_pack_query(
     return data, scales
 
 
+_ACTIVE_PAGE_TILE = 2048
+
+
 @triton.jit(
     do_not_specialize=["length_stride", "num_rows", "table_cols", "capacity"],
 )
@@ -4485,6 +4491,7 @@ def _safe_metadata_max_pages(
 
 @triton.jit(
     do_not_specialize=["T0", "T1", "L0", "TC", "NP", "CAP"],
+    do_not_specialize_on_alignment=["T"],
 )
 def _safe_metadata(
     T,
@@ -4580,7 +4587,7 @@ def safe_metadata(table, lengths, pages, capacity, page_size):
             pages,
             capacity,
             page_size,
-            256,
+            _ACTIVE_PAGE_TILE,
             enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -6618,13 +6625,14 @@ def selection_table(
             "enable_pdl": enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         }
+        active = {**kwargs, "BLOCK": _ACTIVE_PAGE_TILE}
         if bool(active_only):
             if is_warming_up() and not _IS_NPU:
                 compile_registered_variants(_selection_table_kernel, *args, **kwargs)
-            kernel_launcher(_selection_table_active_kernel, (n,))(*args, **kwargs)
+            kernel_launcher(_selection_table_active_kernel, (n,))(*args, **active)
             return out, lengths
         if is_warming_up() and not _IS_NPU:
-            compile_registered_variants(_selection_table_active_kernel, *args, **kwargs)
+            compile_registered_variants(_selection_table_active_kernel, *args, **active)
         kernel_launcher(
             _selection_table_kernel, (n, max(1, triton.cdiv(table.shape[1], block)))
         )(*args, **kwargs)

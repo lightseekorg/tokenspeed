@@ -637,7 +637,7 @@ def test_dsv41_selection_table_active_only_and_safe_metadata():
         for r in range(rows):
             table[r] = ((base + r * 3) % (pages + 3)) - 1
         positions = torch.tensor(
-            [-1, 62, 63, 64 * 260 + 5] + [r * 97 for r in range(max(0, rows - 4))],
+            [-1, 62, 63, 64 * 2048 + 5] + [r * 97 for r in range(max(0, rows - 4))],
             device=DEVICE,
             dtype=torch.int32,
         )[:rows]
@@ -687,6 +687,7 @@ def test_dsv41_selection_table_active_only_and_safe_metadata():
             (5, 320, 1, 32),
             (17, 520, 2, 33),
             (32, 1024, 1, 64),
+            (5, 2049, 1, 32),
         ):
             check(rows, cols, col_stride, pages)
 
