@@ -184,22 +184,11 @@ Verify CAP matrix): caps per (live batch size, mean cached length bucket),
 `{"step": 1024, "caps": {"BS": [W_0, W_1, ...]}}`. A batch reads the row of
 the largest `BS` not above it (no cap below the first row) and the entry of
 its mean cached length `// step` (the last one for longer contexts); the
-round's verify floor is no wider than that entry either. The table is
-built offline; there is no online tuning.
-
-An entry of 0 is W=0: rounds of that batch size and context draft nothing
-and each request verifies its root alone (plain decode, one token per
-request; on a one-row graph, or eagerly for a batch past
-`--max-cudagraph-capture-size`), and the draft step of that forward writes
-only the draft's K/V (`[0]`: W=0 at every context). For example,
-`{"24": [8], "96": [0, 0, 0, 8]}` is width 8 from 24 requests, and W=0 from
-96 below 3072 tokens of context. The host reads each round's entry, its cap
-or W=0, from the batch size and the batch's mean cached length, which it
-reads before the round without waiting for the device (a decode batch's from
-two forwards before, so the two decode forwards after a prefill read the
-batch's mean from before the prefill joined it). Large batches of short contexts gain from it when the
-target's verify, not acceptance, bounds the throughput; the root verify's
-attention grows with the context, so at long contexts drafting wins again.
+round's verify floor is no wider than that entry either. The host reads
+the batch's mean cached length before the round without waiting for the
+device (a decode batch's from two forwards before, so the two decode
+forwards after a prefill read the batch's mean from before the prefill
+joined it). The table is built offline; there is no online tuning.
 
 Build it before serving, once per (target, draft, GPU, draft shape), into the
 run directory that serving reads (`--speculative-data-path RUN`):
@@ -250,30 +239,18 @@ run directory that serving reads (`--speculative-data-path RUN`):
    (the host runs a forward ahead of the device, so a round's time also holds
    the verify before it).
 
-   For W=0, also log W=0 rounds' time: the same runs with every round W=0
-   (`TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}'`),
-   at the same concurrencies (`acc_w0_c128.log`, ...) and capture size: a
-   batch within `--max-cudagraph-capture-size` times its one-row decode
-   graph, a batch past it its eager one-row decode, as serving runs them.
-   Without these logs no entry is W=0.
-
 3. Build the table into `RUN/w_table_h16.json` (`h<W>` is the verify window,
    `--speculative-num-draft-tokens`). It scores each width by the
    accepted tokens per round millisecond and prints the table: the
    acceptance curves and the settled round times come from the logs, and
    measure_run's costs only add the verify cost differences between widths
-   and contexts (W=0 accepts the root alone in its logged round time; its
-   context cost is the one-row root decode that measure_run times under
-   `--attention-backend mha`). Each context bucket is W=0 from the smallest
-   batch size from which W=0 wins it in every row whose cost data times a
-   root verify, graphed or eager; no other batch size bounds it. Batch
-   sizes the cost data records as verifying the full window cap nothing
-   and are never W=0 (in cost data from before the record: those past 80,
+   and contexts. Batch sizes the cost data records as verifying the full
+   window cap nothing (in cost data from before the record: those past 80,
    which its engine ran eagerly):
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
-       build --run-dir RUN --accept-log acc_*.log --capture-size 80
+       build --run-dir RUN --accept-log acc_*.log
    ```
 
    The build warns where a well-measured round time exceeds a larger batch
@@ -284,24 +261,15 @@ run directory that serving reads (`--speculative-data-path RUN`):
    concurrency of the batch size, or check the logs, before serving the
    table.
 
-   `--capture-size` records the `--max-cudagraph-capture-size` the logs were
-   served at (`"capture_size"`): a server that captures fewer batches warns
-   at startup when larger ones read its W=0 entries, which it runs eagerly.
    `--max-context` limits the table's contexts to those up to it (default:
    as far as the cost data measured). The shipped Qwen3.8-27B tables are
    such builds from chat (c1-c256) and 8k-prefix (c32, c64) curves (192 and
    256 requests measured to 8k). H16 is built with the capture size equal
    to `--max-num-seqs` (`--max-num-seqs 256 --max-cudagraph-capture-size
    256`, every batch on decode graphs): width 16 below 12 requests, 8 from
-   12, and W=0 from 192 requests below 2k tokens of context (+7% with no
-   context; at 128 it loses 5%). Serve it at that capture size: at a
-   capture size below 192, its W=0 rounds of 192 requests or more run
-   eagerly, which the build did not time, and the server warns at startup.
-   H32 is built at the default capture size of 80
-   (window 32 runs out of memory capturing at 256) from logs that also
-   booked rounds that had not settled: W=0 from 192 requests below 7k; at
-   96 and 128 it loses 7-28%. Batches that large need `--max-num-seqs`
-   above its default of 80.
+   12. H32 is built at the default capture size of 80 (window 32 runs out
+   of memory capturing at 256) from logs that also booked rounds that had
+   not settled.
 
 Serving then reads, the first that applies:
 
@@ -315,12 +283,12 @@ Serving then reads, the first that applies:
 
   ```json
   {"step": 1024, "caps": {"5": [16, 16, 16, 16, 16, 16, 16, 16, 8, 16, 16, 8],
-   "6": [16, 16, 8], "7": [16, 16, 16, 16, 16, 16, 16, 8], "8": [16], "12": [8],
-   "192": [0, 0, 8]}, "window": 16, "capture_size": 256}
+   "6": [16, 16, 8], "7": [16, 16, 16, 16, 16, 16, 16, 8], "8": [16], "12": [8]},
+   "window": 16}
   {"step": 1024, "caps": {"3": [32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 8],
    "4": [16], "5": [32], "6": [16], "12": [16, 8], "16": [16],
-   "24": [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
-   "192": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 32, "capture_size": 80}
+   "24": [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 8], "32": [8]},
+   "window": 32}
   ```
 
 - none: tree rounds verify uncapped, and the server warns that the run
@@ -343,18 +311,10 @@ window 32 runs out of memory capturing its decode graphs at capture size 256
 The server logs the table it runs (`EAGLE-Harness verify width table`).
 Chains and platforms whose rounds chain on the device (CUDA) always verify
 the full window, and no table caps their trees. `--enforce-eager` (or a
-backend without decode graphs) runs the table as a graphed server does, W=0
-included; its W=0 rounds verify eagerly, which costs more than the one-row
-decode graphs the table priced them on. Attention DP and vocabulary-sharded or DP-sampled logits
-verify the full window too, but an explicit
-`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees. W=0 rounds also
-need a target attention backend that decodes a root over the committed
-prefix alone (`--attention-backend mha`); with another the server warns and
-drafts every round. Wherever W=0 rounds do not run, a round at a W=0 entry
-drafts, and the entry reads as the nearest lower row's entry. Sampled trees take
-W=0 rounds as greedy ones do: a root alone has no draft token to accept, so
-its verify samples the root's token from the target's distribution, as a
-plain decode does.
+backend without decode graphs) runs the table as a graphed server does.
+Attention DP and vocabulary-sharded or DP-sampled logits verify the full
+window too, but an explicit `TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps
+their trees.
 
 ## Draft-prob rejection sampling
 

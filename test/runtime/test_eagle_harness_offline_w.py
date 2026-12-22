@@ -63,13 +63,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (  
 )
 
 
-def _cost(
-    ms_per_width: list[dict[int, float]],
-    step: int = 1024,
-    root_decode: list[float] | None = None,
-) -> BatchCost:
+def _cost(ms_per_width: list[dict[int, float]], step: int = 1024) -> BatchCost:
     """Cost data with one interval per ``ms_per_width`` entry (its target
-    verify ms per width) and, if given, its one-row ``root_decode`` (us)."""
+    verify ms per width)."""
     intervals = []
     for ms in ms_per_width:
         widths = sorted(ms)
@@ -83,7 +79,6 @@ def _cost(
         intervals=intervals,
         cache_length_step=step,
         model_ratio=[1.0] * len(intervals),
-        root_decode=root_decode,
     )
 
 
@@ -263,140 +258,6 @@ def test_build_costs_a_full_window_batchs_verifies_at_the_full_window() -> None:
     assert table.rows == ((16, (32, 32)),)
 
 
-def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
-    # Root verify (width 1) 5 ms, 1 ms dearer in the second interval.
-    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
-    data = {bs: _cost(costs) for bs in (8, 64, 96, 128)}
-    al = {1: 1.0, 8: 3.0, 16: 3.1}
-
-    def logs(bs: int, w0_ms: float | None) -> dict:
-        e = {8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al}}
-        if w0_ms is not None:
-            # W=0 rounds: time at width 1, no curve.
-            e[1] = {"rounds": 100, "ms": w0_ms, "requests": 0, "al": {}}
-        return e
-
-    # Buckets 0, 1 read interval 0, buckets 2-4 interval 1. Width 8 wins
-    # the drafting widths: 3.0 / 30 ms (31 ms in interval 1), so W=0 wins
-    # below 10 ms (below 31 / 3 ms with its root verify 1 ms dearer).
-    accept = {
-        8: logs(8, 9.5),
-        64: logs(64, 8.5),
-        96: logs(96, 9.4),
-        128: logs(128, 8.0),
-    }
-    kw = {"verify_num": 16, "max_context": 4096, "full_window": ()}
-    table, report = build_w_table(data, accept, **kw)
-    # Every row wins interval 0: buckets 0 and 1 are W=0 from 8. bs8 loses
-    # interval 1 (10.5 ms), bs64 wins it, but bs96 does not (10.4 ms):
-    # buckets 2-4 are W=0 from 128.
-    short = (0, 0, 8, 8, 8)
-    assert table.rows == ((8, short), (64, short), (96, short), (128, (0,) * 5))
-    assert table.w0_from == 8 and table.w0(96, 2047) and not table.w0(96, 2048)
-    assert report[128][2][0] == (1.0, 9.0, round(1000 * 128 / 9.0, 1))
-    accept[96] = logs(96, 8.9)
-    table, _ = build_w_table(data, accept, **kw)
-    assert compact_w_table(table, 16) == WTable(
-        step=1024, rows=((8, (0, 0, 8)), (64, (0,)))
-    )
-    # Without W=0 logs (or too few rounds) no entry is W=0.
-    accept[128][1]["rounds"] = 5
-    assert build_w_table(data, accept, **kw)[0].w0_from == 0
-    for bs in accept:
-        accept[bs].pop(1, None)
-    assert build_w_table(data, accept, **kw)[0].w0_from == 0
-
-
-def _w0_logs(bs: int, w0_ms: float) -> dict:
-    """A batch's logs: width 8 at 30 ms accepting 3.0 (8: 3.0, 16: 3.1), and
-    W=0 rounds at ``w0_ms`` (logged at width 1, no curve)."""
-    al = {1: 1.0, 8: 3.0, 16: 3.1}
-    return {
-        8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al},
-        1: {"rounds": 100, "ms": w0_ms, "requests": 0, "al": {}},
-    }
-
-
-def test_build_prices_w0_at_every_batch_size_graphed_or_eager() -> None:
-    # Rows 1 and 16 run on decode graphs, 96 and 256 past the default capture
-    # size of 80, eagerly at the graphs' widths (their cost data's record is
-    # not the full window): every row with a logged W=0 time is priced the
-    # same way, and only the table's wins bound W=0, at any batch size.
-    # Width 8 scores 3.0 per 30 ms (one cost interval: both buckets read
-    # it), so W=0 wins below 10 ms.
-    costs = [{1: 5.0, 8: 10.0, 16: 12.0}]
-    data = {bs: _cost(costs) for bs in (1, 16, 96, 256)}
-    kw = {"verify_num": 16, "max_context": 1024, "full_window": ()}
-    accept = {bs: _w0_logs(bs, 9.0) for bs in data}
-    table, _ = build_w_table(data, accept, **kw)
-    assert table.rows == tuple((bs, (0, 0)) for bs in data)
-    assert table.w0_from == 1
-    # W=0 loses at 16 (12 ms): the eager rows above it alone are W=0, each
-    # at its own logged (eager) time.
-    accept[16] = _w0_logs(16, 12.0)
-    accept[256] = _w0_logs(256, 9.5)
-    table, report = build_w_table(data, accept, **kw)
-    assert table.rows == ((1, (8, 8)), (16, (8, 8)), (96, (0, 0)), (256, (0, 0)))
-    assert report[16][0][0] == (1.0, 12.0, round(1000 * 16 / 12.0, 1))
-    assert report[256][0][0] == (1.0, 9.5, round(1000 * 256 / 9.5, 1))
-    assert table.w0_from == 96 and not table.w0(95, 0)
-    # An eager W=0 round dearer than drafting at 256 (10.5 ms) leaves the
-    # bucket W=0 from no batch size: no entry is W=0.
-    accept[256] = _w0_logs(256, 10.5)
-    assert build_w_table(data, accept, **kw)[0].w0_from == 0
-
-
-def test_build_prices_w0_context_from_the_one_row_root_decode() -> None:
-    # The width-1 verify (the 4-row graph's tree decode) is 1 ms dearer in
-    # the second interval; the one-row root decode a W=0 round serves, 0.2
-    # ms. Width 8 scores 3.0 per 30 ms (31 ms in interval 1).
-    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
-    accept = {bs: _w0_logs(bs, ms) for bs, ms in ((8, 9.5), (64, 8.5), (96, 9.4))}
-    kw = {"verify_num": 16, "max_context": 4096, "full_window": ()}
-    # Priced on width 1, bs96's W=0 round costs 10.4 ms in interval 1 and
-    # loses it to width 8 (10.33 ms per accepted token): buckets 2-4 draft.
-    data = {bs: _cost(costs) for bs in accept}
-    table, report = build_w_table(data, accept, **kw)
-    assert table.rows[-1] == (96, (0, 0, 8, 8, 8))
-    assert report[96][2][0] == (1.0, 10.4, round(1000 * 96 / 10.4, 1))
-    # Priced on the root decode, it costs 9.6 ms and wins every bucket.
-    data = {bs: _cost(costs, root_decode=[2000.0, 2200.0]) for bs in accept}
-    table, report = build_w_table(data, accept, **kw)
-    assert table.rows[-1] == (96, (0,) * 5)
-    assert report[96][2][0] == (1.0, 9.6, round(1000 * 96 / 9.6, 1))
-    assert report[96][0][0] == (1.0, 9.4, round(1000 * 96 / 9.4, 1))
-
-
-def test_build_leaves_full_window_rows_out_of_w0() -> None:
-    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
-    data = {bs: _cost(costs) for bs in (64, 128, 256)}
-    al = {1: 1.0, 8: 3.0, 16: 3.1}
-    accept = {
-        bs: {8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al}}
-        for bs in data
-    }
-    # bs64 and bs128 win W=0 everywhere (8.5, 8 ms); bs256 logged no W=0
-    # round, so as a narrow-verify row it loses W=0 and no row is W=0.
-    # Measured at the full window (full_window: _verify_full_only),
-    # its cost data times no root verify: the row keeps the full window and
-    # leaves the rows below it their W=0 entries.
-    for bs, ms in ((64, 8.5), (128, 8.0)):
-        accept[bs][1] = {"rounds": 100, "ms": ms, "requests": 0, "al": {}}
-    kw = {"verify_num": 16, "max_context": 4096}
-    table, _ = build_w_table(data, accept, full_window=(), **kw)
-    assert table.w0_from == 0
-    table, _ = build_w_table(data, accept, full_window={256}, **kw)
-    assert table.rows == ((64, (0,) * 5), (128, (0,) * 5), (256, (16,) * 5))
-
-
-def test_parse_accept_logs_reads_w0_rounds(tmp_path) -> None:
-    log = tmp_path / "w0.log"
-    log.write_text("x EAGLE-Harness accept curves: bs96 w1 300r 25.00ms\n")
-    assert parse_accept_logs([str(log)]) == {
-        96: {1: {"rounds": 300, "ms": 25.0, "requests": 0, "al": {}}}
-    }
-
-
 def test_build_needs_a_well_measured_curve() -> None:
     data = {4: _cost([{1: 10.0, 8: 11.0}])}
     accept = {4: {8: {"rounds": 5, "ms": 20.0, "requests": 20, "al": _AL}}}
@@ -412,12 +273,12 @@ def test_nonmonotone_round_times_lists_times_above_a_larger_batch_size() -> None
         return {"rounds": rounds, "ms": ms, "requests": 0, "al": {}}
 
     # bs192's rounds at width 8 logged dearer than bs256's (say rounds holding
-    # other work); W=0 (width 1) within the 10% slack; bs256's width 4 is
-    # not well measured, so bs192's is not checked against it.
+    # other work); width 16 within the 10% slack; bs256's width 4 is not
+    # well measured, so bs192's is not checked against it.
     accept = {
-        128: {8: logged(100.0), 1: logged(40.0)},
-        192: {8: logged(253.0), 4: logged(120.0), 1: logged(60.0)},
-        256: {8: logged(191.0), 4: logged(100.0, rounds=5), 1: logged(56.0)},
+        128: {8: logged(100.0), 16: logged(140.0)},
+        192: {8: logged(253.0), 4: logged(120.0), 16: logged(300.0)},
+        256: {8: logged(191.0), 4: logged(100.0, rounds=5), 16: logged(280.0)},
     }
     assert _nonmonotone_round_times(accept, MIN_ROUNDS) == [
         "bs192 w8 253.00ms > bs256's 191.00ms"
@@ -480,35 +341,17 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     assert loaded == [os.path.join(str(run), "cost")]
     written = json.loads((run / run_dir_w_table(16)).read_text())
     assert written["step"] == 1024 and written["caps"] == {"16": [8]}
-    assert written["window"] == 16 and "capture_size" not in written
+    assert written["window"] == 16
     assert written["meta"]["accept_logs"] == ["acc_c16.log"]
     assert written["meta"]["verify_num"] == 16
     assert written["meta"]["full_window_batch_sizes"] == []
-    # No timed root decode: W=0's context cost comes from width 1, as logged.
-    assert written["meta"]["width1_root_batch_sizes"] == [1, 16]
-    printed = capsys.readouterr().out
-    assert "width-1 verify at batch sizes [1, 16]" in printed
     # The served table reads the same file.
     table = parse_w_table(str(run / run_dir_w_table(16)))
     assert table == WTable(step=1024, rows=((16, (8,)),), window=16)
     for name in ("W_TABLE", "ACCEPT_STATS"):
         monkeypatch.delenv(f"TOKENSPEED_EAGLE_HARNESS_{name}", raising=False)
     assert resolve_verify_caps((), 16, "", str(run)) == VerifyCaps(table, "run_dir")
-    assert "bs16" in printed
-    # The capture size the logs were served at, recorded.
-    offline_w.main(
-        ["build", "--run-dir", str(run), "--accept-log", str(log)]
-        + ["--capture-size", "256"]
-    )
-    table = parse_w_table(str(run / run_dir_w_table(16)))
-    assert table == WTable(step=1024, rows=((16, (8,)),), window=16, capture_size=256)
-    # A table a server would refuse is not written.
-    with pytest.raises(SystemExit):
-        offline_w.main(
-            ["build", "--run-dir", str(run), "--accept-log", str(log)]
-            + ["--capture-size", "0"]
-        )
-    assert parse_w_table(str(run / run_dir_w_table(16))) == table
+    assert "bs16" in capsys.readouterr().out
     # -: stdout only.
     (run / run_dir_w_table(16)).unlink()
     offline_w.main(
@@ -559,52 +402,18 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
     assert written["meta"]["full_window_batch_sizes"] == [16]
 
 
-def test_build_cli_prices_w0_past_the_capture_size(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    # Cost data whose engine verified 128 requests eagerly at the graphs'
-    # widths (past the default capture size of 80; its record says so):
-    # the build prices its logged W=0 rounds as a graphed row's.
-    data = {bs: _cost([{1: 5.0, 8: 10.0, 16: 12.0}]) for bs in (16, 128)}
-    monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
-    for bs in data:
-        write_full_window(str(tmp_path / "run" / "cost" / f"bs_{bs}"), False)
-    logs = []
-    for bs, w0_ms in ((16, 12.0), (128, 9.0)):
-        logged = _w0_logs(bs, w0_ms)
-        log = tmp_path / f"acc_c{bs}.log"
-        log.write_text(
-            "x EAGLE-Harness accept curves: "
-            + _curves(bs, 8, 100, 30.0, logged[8]["al"])
-            + f" | bs{bs} w1 100r {w0_ms:.2f}ms\n"
-        )
-        logs.append(str(log))
-    run = tmp_path / "run"
-    offline_w.main(["build", "--run-dir", str(run), "--accept-log", *logs])
-    written = json.loads((run / run_dir_w_table(16)).read_text())
-    assert written["caps"] == {"16": [8], "128": [0]}
-    assert written["meta"]["full_window_batch_sizes"] == []
-    # The build flags bs16's W=0 time above bs128's (a warning).
-    assert written["meta"]["nonmonotone_round_times"] == [
-        "bs16 w1 12.00ms > bs128's 9.00ms"
-    ]
-    assert "warning: round time not monotone in the batch size: bs16 w1" in (
-        capsys.readouterr().err
-    )
-
-
 def test_build_cli_keeps_an_unscored_full_window_row(tmp_path, monkeypatch) -> None:
     # Cost data from before the full-window record: 96 requests, past the
     # default capture size of 80, were verified at the full window (16). Its
     # curve stops at width 8, so the full window scores nothing there; its
-    # row still caps nothing, not reading 64's W=0 below it.
+    # row still caps nothing, not reading 64's cap of 8 below it.
     data = {bs: _cost([{1: 5.0, 8: 10.0, 16: 12.0}]) for bs in (64, 96)}
     monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
     log = tmp_path / "acc.log"
     log.write_text(
         "x EAGLE-Harness accept curves: "
-        + _curves(64, 8, 100, 30.0, _w0_logs(64, 9.0)[8]["al"])
-        + " | bs64 w1 100r 9.00ms | "
+        + _curves(64, 8, 100, 30.0, {1: 1.0, 8: 3.0, 16: 3.1})
+        + " | "
         + _curves(96, 8, 100, 30.0, {1: 1.0, 8: 3.0})
         + "\n"
     )
@@ -613,9 +422,9 @@ def test_build_cli_keeps_an_unscored_full_window_row(tmp_path, monkeypatch) -> N
     offline_w.main(["build", "--run-dir", str(run), "--accept-log", str(log)])
     written = json.loads((run / run_dir_w_table(16)).read_text())
     assert written["meta"]["full_window_batch_sizes"] == [96]
-    assert written["caps"] == {"64": [0], "96": [16]}
+    assert written["caps"] == {"64": [8], "96": [16]}
     table = WTable.from_json(written)
-    assert table.w0(64, 0) and not table.w0(96, 0) and table.cap(96, 0, 16) == 16
+    assert table.cap(64, 0, 16) == 8 and table.cap(96, 0, 16) == 16
 
 
 def test_the_builder_loads_no_device_kernels() -> None:

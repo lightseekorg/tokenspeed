@@ -395,11 +395,8 @@ def _stable_topk_desc_kernel(
         tl.store(out_indices_ptr + out, i.to(tl.int64), mask=keep)
 
 
-# verify_num_ptr: the policy's verify_num sits inside its state buffer (any
-# 4-byte alignment), a W=0 round's is a tensor of its own.
 @triton.jit(
-    do_not_specialize=["ranked_stride", "node_stride", "input_stride", "parent_stride"],
-    do_not_specialize_on_alignment=["verify_num_ptr"],
+    do_not_specialize=["ranked_stride", "node_stride", "input_stride", "parent_stride"]
 )
 def _write_verify_tree_kernel(
     ranked_ptr,

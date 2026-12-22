@@ -1045,9 +1045,6 @@ class ModelExecutor:
         )
         self.attn_backend.bind_tree_verify(verify_inputs)
         self.tree_spec.verify_inputs = verify_inputs
-        self.tree_spec.root_verify_supported = (
-            self.attn_backend.root_verify_decode_supported()
-        )
         self.drafter.bind_tree(self.tree_spec)
         self.input_buffers.reads_mean_context_len = self.drafter.reads_mean_context_len
 
@@ -1514,8 +1511,6 @@ class ModelExecutor:
                             ),
                             graph_phase=False,
                         )
-                if self.drafter is not None and not self.config.prefill_only:
-                    self._warm_eager_root_verify()
                 if (
                     tune
                     and hipblaslt_autotune_enabled()
@@ -1541,33 +1536,6 @@ class ModelExecutor:
             save_autotune_cache(cache_path, cpu_group, owner_rank)
 
         logger.info(f"Kernel startup warmup finished in {time.time() - tic:.1f}s")
-
-    def _warm_eager_root_verify(self) -> None:
-        """A one-row verify (each request's root alone: EAGLE-Harness W=0
-        rounds) of a batch no decode graph replays runs eagerly through
-        kernels the full-window warmups never reach, such as the linear
-        attention's single-token decode step: warm it once, at the smallest
-        such batch, on the dummy decode's padding rows, so the first one
-        served compiles nothing. A batch a graph replays warms it in the
-        graph's capture."""
-        drafter, step = self.drafter, self.forward_step
-        bs = next(
-            (
-                bs
-                for bs in range(1, step.max_decode_bs + 1)
-                if not step.replays_graph(bs)
-                and bs in drafter.decode_graph_query_capacities(bs)
-            ),
-            None,
-        )
-        if bs is None:
-            return
-        logger.info(
-            f"Kernel startup warmup of the eager one-row verify at {bs} requests"
-        )
-        step.warmup_decode_path(
-            batch_sizes=(bs,), graph_phase=False, rows_per_request=1
-        )
 
     def _warm_extend(self, num_tokens: int) -> None:
         """One dummy extend of ``num_tokens`` through the target and draft."""

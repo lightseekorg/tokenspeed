@@ -56,9 +56,9 @@ def test_counterfactual_curve():
     stats = _stats()
     # The batch's round before, at the same width (settled: the next round
     # books its time).
-    stats.open_round(2, extends=False, skip=False)
+    stats.open_round(2, extends=False)
     stats.verify_width(8)
-    stats.open_round(2, extends=False, skip=False)
+    stats.open_round(2, extends=False)
     stats.verify_width(8)
     # Request 0 accepts slots 0, 2, 5; request 1 slots 0, 1 (flat indices b * 8 + slot).
     stats.path[:2] = torch.tensor(
@@ -69,7 +69,7 @@ def test_counterfactual_curve():
     stats.accepted(2, 0, ranked, torch.zeros(1, dtype=torch.int32))
     # Booked into the sums allocated with the drafter: nothing allocates here.
     assert stats._sums[(2, 8)].data_ptr() == stats._all_sums[1, 7].data_ptr()
-    stats.open_round(2, extends=False, skip=False)
+    stats.open_round(2, extends=False)
     text = stats.summary()
     assert text.startswith("bs2 w8 1r")
     # Width 1: 1 + 1, width 2: 1 + 2, width 4: 2 + 2, width 8: 3 + 2 (per request / 2).
@@ -84,10 +84,10 @@ def test_skips_unclean_rounds():
     # so only the round's state skips it.
     stats.verify_width(4)
     stats.accepted(2, 0, ranked, flat)
-    stats.open_round(2, extends=True, skip=False)
+    stats.open_round(2, extends=True)
     stats.verify_width(4)
     stats.accepted(2, 0, ranked, flat)
-    stats.open_round(3, extends=False, skip=False)
+    stats.open_round(3, extends=False)
     # The round's open consumed the width: a verify that set none books nothing.
     stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
     assert stats.summary() == ""
@@ -111,14 +111,14 @@ def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
     )
     stats = _stats()
     ranked = torch.arange(1, 9, dtype=torch.float32)
-    stats.open_round(1, extends=False, skip=False)
+    stats.open_round(1, extends=False)
     stats.verify_width(8)
     for _ in range(MIN_ROUNDS):
-        stats.open_round(1, extends=False, skip=False)
+        stats.open_round(1, extends=False)
         stats.verify_width(8)
         stats.path[0] = torch.tensor([0, 2, 5, -1, -1, -1, -1, -1], dtype=torch.int32)
         stats.accepted(1, 0, ranked, torch.ones(1, dtype=torch.int32))
-    stats.open_round(1, extends=False, skip=False)
+    stats.open_round(1, extends=False)
     text = stats.summary()
     assert text == (
         f"bs1 w8 {MIN_ROUNDS}r 20.00ms {MIN_ROUNDS}q "
@@ -163,14 +163,14 @@ def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
     # Every request accepts slots 0, 2, 5 (flat indices b * 8 + slot).
     slots = torch.tensor([0, 2, 5, -1, -1, -1, -1, -1], dtype=torch.int32)
     path = torch.where(slots >= 0, slots + 8 * torch.arange(15)[:, None], -1)
-    stats.open_round(15, extends=False, skip=False)
+    stats.open_round(15, extends=False)
     stats.verify_width(8)
     for _ in range(MIN_ROUNDS):
-        stats.open_round(15, extends=False, skip=False)
+        stats.open_round(15, extends=False)
         stats.verify_width(8)
         stats.path[:15] = path
         stats.accepted(15, 0, ranked, torch.zeros(1, dtype=torch.int32))
-    stats.open_round(15, extends=False, skip=False)
+    stats.open_round(15, extends=False)
     text = stats.summary()
     assert text.startswith(f"bs12 w8 {MIN_ROUNDS}r 20.00ms")
     log = tmp_path / "acc_c15.log"
@@ -191,18 +191,18 @@ def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
 
 def test_a_batch_booked_nowhere_books_nothing():
     stats = AcceptStats(8, [0, 0], 1, torch.device("cpu"))
-    stats.open_round(1, extends=False, skip=False)
+    stats.open_round(1, extends=False)
     stats.verify_width(8)
     stats.path[0, :2] = torch.tensor([0, 1], dtype=torch.int32)
     ranked = torch.arange(1, 9, dtype=torch.float32)
     stats.accepted(1, 0, ranked, torch.zeros(1, dtype=torch.int32))
-    stats.open_round(1, extends=False, skip=False)
+    stats.open_round(1, extends=False)
     assert stats.summary() == "" and stats._all_sums.numel() == 0
 
 
 def test_curve_reaches_a_window_of_32():
     stats = AcceptStats(32, [0, 1], 1, torch.device("cpu"))
-    stats.open_round(1, extends=False, skip=False)
+    stats.open_round(1, extends=False)
     stats.verify_width(32)
     # Accepts slots 0, 3, 20.
     stats.path[0] = -1
@@ -213,28 +213,6 @@ def test_curve_reaches_a_window_of_32():
         "1q [1:1.000/1.000 2:1.000/1.000 4:2.000/1.000 8:2.000/1.000 "
         "16:2.000/1.000 32:3.000/1.000]"
     ), text
-
-
-def test_w0_rounds_book_time_and_no_curve():
-    """A W=0 round's verify forwards the roots alone (one row per request,
-    or the next width when the batch left W=0): its time is booked at that
-    width, never a curve, which would read every width's accepted length as
-    1."""
-    flat = torch.zeros(1, dtype=torch.int32)
-    roots = torch.tensor([[0] + [-1] * 7, [8] + [-1] * 7], dtype=torch.int32)
-    for width in (1, 4):
-        stats = _stats()
-        stats.open_round(2, extends=False, skip=False)
-        stats.verify_width(width)
-        stats.open_round(2, extends=False, skip=True)
-        stats.verify_width(width)
-        stats.path[:2] = roots
-        stats.accepted(2, 0, torch.ones(8), flat)
-        stats.open_round(2, extends=False, skip=False)
-        text = stats.summary()
-        assert text.startswith(f"bs2 w{width} 1r ") and text.endswith("ms"), text
-        assert "q [" not in text, text
-        assert not stats._all_sums.any()
 
 
 def _clocked(monkeypatch, opens: list[tuple[int, bool, float]]) -> AcceptStats:
@@ -249,7 +227,7 @@ def _clocked(monkeypatch, opens: list[tuple[int, bool, float]]) -> AcceptStats:
     )
     stats = _stats()
     for bs, extends, _ in opens:
-        stats.open_round(bs, extends=extends, skip=False)
+        stats.open_round(bs, extends=extends)
         stats.verify_width(8)
     return stats
 
@@ -280,7 +258,7 @@ def test_the_round_after_a_width_change_books_no_time(monkeypatch):
     )
     stats = _stats()
     for width in (8, 8, 8, 4, 4, 4):
-        stats.open_round(2, extends=False, skip=False)
+        stats.open_round(2, extends=False)
         stats.verify_width(width)
     # The first round has no clean round before it; of the rest, all but the
     # first width 4 round book.
@@ -300,7 +278,7 @@ def test_an_interrupted_round_books_no_time(monkeypatch):
     stats.path[:2] = torch.tensor([[0] + [-1] * 7, [8] + [-1] * 7], dtype=torch.int32)
     for i in range(7):
         stats.accepted(2, 0, torch.ones(8), flat)
-        stats.open_round(2, extends=False, skip=False)
+        stats.open_round(2, extends=False)
         stats.verify_width(8)
         if i == 2:
             stats.interrupt()

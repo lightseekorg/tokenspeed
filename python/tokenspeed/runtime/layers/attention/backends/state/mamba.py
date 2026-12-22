@@ -895,19 +895,6 @@ class MambaAttnBackend(AttentionBackend):
         window). Cleared by the next verify metadata refresh."""
         self._verify_payload_width = rows_per_request
 
-    def _decodes_root_verify(self, bs: int, q_len_per_req: int) -> bool:
-        """A one-row tree verify (each request's root alone: an EAGLE-Harness
-        W=0 round; every other tree verify forwards two rows or more) runs
-        the plain decode step: it reads the committed state page and writes
-        the live one, exactly what the commit of the root, always accepted,
-        would write."""
-        return (
-            bs > 0
-            and q_len_per_req == 1
-            and self.tree_verify is not None
-            and self.deferred_state_commit
-        )
-
     def _verify_node_states(self, bs: int, nodes: int) -> torch.Tensor | None:
         """Per-node recurrent states a ``nodes``-node tree verify writes, or
         None where its kernel needs none (or the workspace is off): the
@@ -1038,12 +1025,6 @@ class MambaAttnBackend(AttentionBackend):
         ``accepted_path`` is the accepted draft-tree path, ``None`` for a chain."""
         ctx = self._verify_commit_ctx
         if ctx is None:
-            return
-        if self._verify_payload_width == 1 and self.tree_verify is not None:
-            # The root-only verify already wrote the live state pages
-            # (_decodes_root_verify).
-            self._verify_commit_ctx = None
-            self._verify_payload_width = None
             return
         _, draft_token_num, read_pages_by_group = ctx
         bs = accepted_length.shape[0]
@@ -1927,10 +1908,7 @@ class MambaAttnBackend(AttentionBackend):
         # the multi-token kernel path in forward_extend. `q` is None for
         # hybrid linear-attn layers; the token count comes from mixed_qkv.
         q_len_per_req = kwargs["mixed_qkv"].shape[0] // bs if bs > 0 else 1
-        if q_len_per_req > 1 or (
-            self.deferred_state_commit
-            and not self._decodes_root_verify(bs, q_len_per_req)
-        ):
+        if q_len_per_req > 1 or self.deferred_state_commit:
             kwargs.setdefault("seq_len", kwargs["mixed_qkv"].shape[0])
             return self.forward_extend(
                 q,

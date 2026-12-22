@@ -822,10 +822,9 @@ class DevicePolicy:
         and verify_num) is the entry of ``cap_batch_size`` requests (None:
         its own; a prefill-only round's requests join a decode batch, whose
         next verify reads their trees) at the context bucket of mean context
-        length ``context_len`` (None: the first), the host's estimate that
-        also decides W=0 (the drafter's). A load or cap write (on change) is
-        enqueued on the current stream, which each later ``begin_round``
-        follows.
+        length ``context_len`` (None: the first), the drafter's host estimate.
+        A load or cap write (on change) is enqueued on the current stream,
+        which each later ``begin_round`` follows.
 
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.

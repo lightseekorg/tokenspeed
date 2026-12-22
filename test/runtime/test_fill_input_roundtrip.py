@@ -323,10 +323,10 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
 
 
 def test_mean_context_len_reads_the_cached_lengths(buffers):
-    """The host's mean cached length of a batch (EAGLE-Harness W=0 rounds and
-    verify caps read it): an extend row's tokens through its chunk, and the
-    decode rows' device lengths of the batch staged two forwards before (any
-    staging counts), copied without a wait; 0 when no drafter reads it."""
+    """The host's mean cached length of a batch (EAGLE-Harness verify caps
+    read it): an extend row's tokens through its chunk, and the decode rows'
+    device lengths of the batch staged two forwards before (any staging
+    counts), copied without a wait; 0 when no drafter reads it."""
     ib, runtime = buffers
     if ib.device == "cpu":
         pytest.skip("decode rows' lengths come over a device copy")
