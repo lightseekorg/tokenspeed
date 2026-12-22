@@ -59,7 +59,7 @@ MAX_LEASES = 4096
 # A reader whose read failed holds the landing's blocks this long before
 # reusing them, so an in-flight READ cannot land in another request's block.
 QUARANTINE_S = 5.0
-# A holder forgets a lease's record this long after its last request.
+# Kept for the engine host's settings API. Registered offers use their own deadlines.
 RECORD_LIFETIME_S = 60.0
 # How long a holder may take to push its Disk pages into a reader's landing
 # (docs/rfcs/0006-disk-tier.md); it posts no write past it, and a reader
@@ -345,7 +345,7 @@ class PeerSharingSettings:
         answer_timeout_s: How long a landing waits for each answer.
         quarantine_s: How long a failed landing's blocks stay unused.
         push_timeout_s: How long a holder may take to push its Disk pages.
-        record_lifetime_s: How long a holder keeps a lease's record.
+        record_lifetime_s: Legacy value passed to the host for compatibility.
         library: The transfer engine library.
         local_ip: The address the transfer engine starts on.
         push_host: The host other replicas reach this rank's push endpoint

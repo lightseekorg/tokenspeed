@@ -125,7 +125,7 @@ pub struct PeerSettings {
     pub weight_version: String,
     /// The waits a landing allows itself.
     pub timeouts: Timeouts,
-    /// How long a holder keeps a lease's record past its last request.
+    /// Kept for settings compatibility. Registered offers use their own deadlines.
     pub record_lifetime: Duration,
 }
 

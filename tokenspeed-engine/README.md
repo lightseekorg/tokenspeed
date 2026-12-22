@@ -209,8 +209,11 @@ The holder APIs added on Git main after the `tokenspeed-scheduler` 0.1.0
 crate release have moved to the registered offer protocol. Rebuild the Rust
 crates and bundled scheduler together. The wire format is unchanged.
 
-* Upgrade the Python runtime and native engine together. For both
-  `tokenspeed_engine.scheduler` and `tokenspeed_scheduler`, remove the
+* Upgrade the Python runtime and native engine together. Mixing versions
+  across this change in either direction raises `TypeError` when peer
+  sharing starts. For a source install, run `pip install -e tokenspeed-engine`
+  from the same checkout as the Python runtime.
+* For both `tokenspeed_engine.scheduler` and `tokenspeed_scheduler`, remove the
   `soft_pin_us` and `hard_pin_us` arguments and attribute reads from
   `PeerConfig` callers. The offer protocol controls pin lifetime.
   The reader's `lookup_timeout_us` and `host_ready_timeout_us` still apply.
