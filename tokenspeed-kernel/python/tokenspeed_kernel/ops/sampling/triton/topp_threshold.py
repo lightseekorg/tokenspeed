@@ -120,7 +120,27 @@ def _rank_key_value(key):
 @triton.jit
 def _fixed_mass(s, row_max):
     """A token's mass ``exp(s - max)`` in 2**-40 fixed point."""
-    return (tl.exp(s - row_max) * 1099511627776.0).to(tl.int64)
+    mass = tl.exp(s - row_max)
+    # NaN fails the comparison: as an int64 it would corrupt the bin of a key.
+    mass = tl.where(mass <= 1.0, mass, 0.0)
+    return (mass * 1099511627776.0).to(tl.int64)
+
+
+@triton.jit
+def _fixed_target(top_p, total):
+    """The nucleus mass, ``top_p`` of a row's fixed-point ``total``, in fp64."""
+    return top_p.to(tl.float64) * total.to(tl.float64)
+
+
+@triton.jit
+def _tied_tokens_kept(target, above, value, row_max):
+    """How many tokens at the boundary's scaled logit ``value`` the nucleus
+    keeps, lowest ids first, after the fixed-point mass ``above`` of the
+    tokens ranked above them. At least one, and at most 4e18 so that the
+    conversion stays within int64."""
+    tie_mass = _fixed_mass(value, row_max).to(tl.float64)
+    need = tl.ceil((target - above.to(tl.float64)) / tie_mass)
+    return tl.minimum(tl.maximum(need, 1.0), 4.0e18).to(tl.int64)
 
 
 @triton.jit
@@ -360,7 +380,9 @@ def _top_p_threshold_exact_kernel(
     RARE_SEARCH: tl.constexpr,
 ):
     """The single-program search over the whole row, for rare rows past the
-    histogram slots."""
+    histogram slots. It sums the histograms' fixed-point masses against the
+    same fp64 target and keeps ties by the same rule, so a row's boundary does
+    not depend on which of the two paths it takes."""
     row = tl.program_id(0)
     if tl.load(rare_ptr + row) == RARE_SEARCH:
         pool_idx = tl.load(req_pool_indices_ptr + row // NUM_TOKENS_PER_REQ).to(
@@ -391,13 +413,13 @@ def _top_p_threshold_exact_kernel(
         # Bracket (lo, hi] around the boundary's scaled logit, with the mass
         # and count of the tokens above each end. Nothing is above the max.
         hi = row_max
-        hi_mass = tl.full((), 0.0, tl.float32)
+        hi_mass = tl.full((), 0, tl.int64)
         hi_count = tl.full((), 0, tl.int32)
         below_min = _next_below(row_min)
         lo = below_min
-        lo_mass = tl.full((), 0.0, tl.float32)
+        lo_mass = tl.full((), 0, tl.int64)
         lo_count = tl.full((), 0, tl.int32)
-        target = tl.full((), 0.0, tl.float32)
+        target = tl.full((), 0.0, tl.float64)
         state = tl.full((), 0, tl.int32)  # 0 search, 1 sort, 2 one value left
         rounds = tl.full((), 0, tl.int32)
         while (state == 0) & (rounds < MAX_ROUNDS):
@@ -412,7 +434,7 @@ def _top_p_threshold_exact_kernel(
             even_pivots = hi - step * (pivot_ids + 1).to(tl.float32)
             pivots = tl.where(rounds == 0, first_pivots, even_pivots)
 
-            masses = tl.zeros((NUM_PIVOTS,), tl.float32)
+            masses = tl.zeros((NUM_PIVOTS,), tl.int64)
             counts = tl.zeros((NUM_PIVOTS,), tl.int32)
             for start in tl.range(0, vocab_size, BLOCK_SIZE):
                 cols = start + offs
@@ -421,26 +443,26 @@ def _top_p_threshold_exact_kernel(
                     tl.float32
                 )
                 s = s / temperature
-                w = tl.where(mask, tl.exp(s - row_max), 0.0)
+                w = tl.where(mask, _fixed_mass(s, row_max), 0)
                 above = mask[:, None] & (s[:, None] > pivots[None, :])
-                masses += tl.sum(tl.where(above, w[:, None], 0.0), axis=0)
+                masses += tl.sum(tl.where(above, w[:, None], 0), axis=0)
                 counts += tl.sum(above.to(tl.int32), axis=0)
             if rounds == 0:
-                total = tl.max(tl.where(pivot_ids == NUM_PIVOTS - 1, masses, 0.0))
-                target = top_p * total
+                total = tl.max(tl.where(pivot_ids == NUM_PIVOTS - 1, masses, 0))
+                target = _fixed_target(top_p, total)
 
             # Pivots descend, so masses ascend: the first pivot whose mass
             # above reaches the target is the bracket's new low end.
-            j = tl.min(tl.where(masses >= target, pivot_ids, NUM_PIVOTS))
+            j = tl.min(tl.where(masses.to(tl.float64) >= target, pivot_ids, NUM_PIVOTS))
             at_j = pivot_ids == j
             at_prev = pivot_ids == j - 1
             if j < NUM_PIVOTS:
                 lo = tl.max(tl.where(at_j, pivots, float("-inf")))
-                lo_mass = tl.max(tl.where(at_j, masses, 0.0))
+                lo_mass = tl.max(tl.where(at_j, masses, 0))
                 lo_count = tl.max(tl.where(at_j, counts, 0))
             if j > 0:
                 hi = tl.max(tl.where(at_prev, pivots, float("-inf")))
-                hi_mass = tl.max(tl.where(at_prev, masses, 0.0))
+                hi_mass = tl.max(tl.where(at_prev, masses, 0))
                 hi_count = tl.max(tl.where(at_prev, counts, 0))
             if lo_count - hi_count <= CAP:
                 state = 1
@@ -500,21 +522,28 @@ def _top_p_threshold_exact_kernel(
             keys = tl.sort(keys, descending=True)
             s, ids = _rank_key_value(keys)
             valid = lanes < base
-            w = tl.where(valid, tl.exp(s - row_max), 0.0)
-            # Compare within the bracket. Adding hi_mass before subtracting
-            # w can round even the first token's prefix up to the target.
-            before = tl.cumsum(w, axis=0) - w
-            remaining = target - hi_mass
-            last = tl.sum((valid & (before < remaining)).to(tl.int32), axis=0) - 1
-            threshold = tl.max(tl.where(lanes == last, s, float("-inf")))
+            w = tl.where(valid, _fixed_mass(s, row_max), 0)
+            # As the histograms walk their bins: the boundary is the first
+            # value whose mass, with all above it, reaches the target, and
+            # its ties keep the lowest ids by _tied_tokens_kept.
+            reach = valid & ((hi_mass + tl.cumsum(w, axis=0)).to(tl.float64) >= target)
+            first = tl.min(tl.where(reach, lanes, CAP), axis=0)
+            threshold = tl.max(tl.where(lanes == first, s, float("-inf")))
+            higher = valid & (s > threshold)
+            above = hi_mass + tl.sum(tl.where(higher, w, 0), axis=0)
+            ties = tl.sum((valid & (s == threshold)).to(tl.int64), axis=0)
+            kept = tl.minimum(
+                _tied_tokens_kept(target, above, threshold, row_max), ties
+            )
+            last = tl.sum(higher.to(tl.int64), axis=0) + kept - 1
             limit = tl.max(tl.where(lanes == last, ids, -1))
         else:
             # Every bracket token has scaled logit hi (or the search ran out
-            # of rounds): keep the lowest ids among them until the mass
-            # reaches the target, bisecting the id of the last one.
-            w_tie = tl.exp(hi - row_max)
-            need = tl.ceil((target - hi_mass) / w_tie).to(tl.int32)
-            need = tl.minimum(tl.maximum(need, 1), lo_count - hi_count)
+            # of rounds): keep the lowest ids among them, as many as the
+            # histograms would, bisecting the id of the last one.
+            need = tl.minimum(
+                _tied_tokens_kept(target, hi_mass, hi, row_max), lo_count - hi_count
+            )
             id_lo = tl.full((), -1, tl.int32)
             id_hi = tl.full((), vocab_size - 1, tl.int32)
             while id_hi - id_lo > 1:
@@ -658,7 +687,7 @@ def _top_p_rare_level_kernel(
         )
         if LEVEL == 2:
             total = tl.sum(tl.load(mass_hist + tl.arange(0, BINS)), axis=0)
-            target = top_p.to(tl.float64) * total.to(tl.float64)
+            target = _fixed_target(top_p, total)
             bin1, above = _scan_mass_descending(
                 mass_hist, tl.full((), 0, tl.int64), target, BINS
             )
@@ -671,11 +700,7 @@ def _top_p_rare_level_kernel(
                 mass_hist + 2 * BINS, above, target, BINS
             )
             value = (mid << 8) | bin3.to(tl.uint32)
-            # Ties share one fixed-point mass: keep the lowest ids among them
-            # until the mass reaches the target.
-            tie_mass = _fixed_mass(_from_ordered_bits(value), row_max).to(tl.float64)
-            need = tl.maximum(tl.ceil((target - above.to(tl.float64)) / tie_mass), 1.0)
-            need = need.to(tl.int64)
+            need = _tied_tokens_kept(target, above, _from_ordered_bits(value), row_max)
         if LEVEL == 5:
             bin4, below = _scan_count_ascending(
                 count_hist, tl.full((), 0, tl.int64), need, BINS
