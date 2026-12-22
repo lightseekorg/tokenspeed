@@ -44,9 +44,12 @@ from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.kpool import KPoolRuntime
 from tokenspeed.runtime.layers.dense import unquant
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
+from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
+from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.models import glm53_flash
 from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK
 from tokenspeed.runtime.models.glm53_flash import (
@@ -63,6 +66,11 @@ from tokenspeed.runtime.models.glm53_flash_nextn import (
 from tokenspeed.runtime.multimodal.inputs import Modality
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.server_args import (
+    DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES,
+    DRAFT_MOE_QUANTIZATION_ARCHITECTURES,
+    draft_quantization_refusal,
+)
 
 
 class _FakeBackbone(nn.Module):
@@ -768,3 +776,66 @@ def test_nextn_fused_qkv_fp8_scale_uses_block_row_offset() -> None:
     model.load_weights([(f"{kv_a}.weight_scale", loaded_scale)])
 
     assert calls == [(scale, loaded_scale, 12)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_nextn_drafts_through_an_fp8_copy_of_the_shared_head(monkeypatch) -> None:
+    mapping = Mapping(rank=0, world_size=1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "attention_backend", "dsa")
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    checkpoint_config = _tiny_config().to_dict()
+    # A head wide enough for the registered FP8-weight GEMV (K >= 64).
+    vocab, hidden = 1024, 256
+    checkpoint_config["text_config"].update(vocab_size=vocab, hidden_size=hidden)
+    draft = Glm53FlashForConditionalGenerationNextN(
+        Glm53FlashConfig.from_dict(checkpoint_config), mapping
+    )
+    torch.manual_seed(7)
+    target = ParallelLMHead(
+        vocab, hidden, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1, tp_group=(0,)
+    ).cuda()
+    with torch.no_grad():
+        target.weight.copy_(torch.randn_like(target.weight) * 0.05)
+    source = target.weight.detach().clone()
+    embed = torch.randn(vocab, hidden, device="cuda", dtype=torch.bfloat16)
+    draft.set_embed_and_head(embed, target.weight)
+    draft.quantize_lm_head("fp8_weight_only")
+
+    head = draft.lm_head
+    assert isinstance(head, Fp8WeightOnlyLMHead)
+    hidden_states = torch.randn(6, hidden, device="cuda", dtype=torch.bfloat16)
+    metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+    logits = draft.logits_processor._get_logits(
+        hidden_states, head, metadata, require_full_vocab=False
+    )
+    exact = (
+        hidden_states.double()
+        @ (head.weight.double() * head.weight_scale.double()[:, None]).T
+    )
+    torch.testing.assert_close(logits, exact.bfloat16(), rtol=2**-7, atol=1e-3)
+    # The copy dequantizes to the shared rows within E4M3's half-ULP, and the
+    # target's verify keeps its BF16 head, untouched.
+    dequantized = head.weight.float() * head.weight_scale[:, None]
+    torch.testing.assert_close(dequantized, source.float(), rtol=2**-4, atol=1e-6)
+    assert target.weight.dtype == torch.bfloat16 and torch.equal(target.weight, source)
+    with pytest.raises(ValueError, match="unknown draft LM head quantization"):
+        draft.quantize_lm_head("fp4")
+
+
+def test_glm53_flash_mtp_takes_only_the_draft_head_quantization() -> None:
+    for arch in (
+        "Glm53FlashForConditionalGeneration",
+        "Glm5NextForConditionalGeneration",
+    ):
+        assert (
+            draft_quantization_refusal(
+                [arch], "MTP", DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES
+            )
+            is None
+        )
+        # The draft's experts are not re-quantized: the MoE flag stays refused
+        # rather than silently ignored.
+        assert "MTP drafts of" in draft_quantization_refusal(
+            [arch], "MTP", DRAFT_MOE_QUANTIZATION_ARCHITECTURES
+        )

@@ -77,6 +77,11 @@ def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]
         cache_entries.append((args, kwargs, result))
         return result
 
+    def cache_clear() -> None:
+        nonlocal cache_entries
+        cache_entries = []
+
+    wrapper.cache_clear = cache_clear
     return wrapper
 
 

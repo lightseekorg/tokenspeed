@@ -528,6 +528,8 @@ def _qwen4_exp_recipe(*, flat, device, kv_dtype, state_layers, draft_num_kv_head
             conv_kernel_size=4,
             layer_ids=tuple(range(state_layers)),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=1,
         head_dim=64,
@@ -604,6 +606,8 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
                 i for i, kind in enumerate(layer_types) if kind == LINEAR_ATTENTION
             ),
             tp_size=2,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=4,
         head_dim=128,
