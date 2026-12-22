@@ -44,10 +44,6 @@ from tokenspeed.runtime.utils.server_args import (
     ServerArgs,
 )
 
-# The narrowest width a batched draft-tree verify packs (EAGLE-Harness
-# ``BATCH_MIN_VERIFY_WIDTH``); narrower widths run padded to it.
-PACKED_TREE_VERIFY_MIN_NODES = BATCH_MIN_VERIFY_WIDTH
-
 
 def packed_tree_verify(server_args: ServerArgs) -> bool:
     """Whether a batch's draft-tree verify may run packed at narrower widths:
@@ -92,11 +88,11 @@ def tree_node_state_nodes(
         return num_nodes
     if (
         packed_verify
-        and num_nodes > PACKED_TREE_VERIFY_MIN_NODES
-        and gdn_tree_verify_needs_node_states(PACKED_TREE_VERIFY_MIN_NODES, **dtypes)
+        and num_nodes > BATCH_MIN_VERIFY_WIDTH
+        and gdn_tree_verify_needs_node_states(BATCH_MIN_VERIFY_WIDTH, **dtypes)
         and not eagle_harness_device_chain_available()
     ):
-        return PACKED_TREE_VERIFY_MIN_NODES
+        return BATCH_MIN_VERIFY_WIDTH
     return 0
 
 

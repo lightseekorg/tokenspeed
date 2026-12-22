@@ -58,12 +58,14 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_device_chain_available,
 )
 
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    BATCH_MIN_VERIFY_WIDTH,
+)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     MambaAttnBackend,
 )
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (
-    PACKED_TREE_VERIFY_MIN_NODES,
     packed_tree_verify,
     tree_node_state_nodes,
 )
@@ -577,7 +579,7 @@ def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
     low = gdn_tree_verify_chunked_min_nodes(state_dtype, torch.bfloat16)
     draft_tokens = {
         "3": 3,
-        "packed": PACKED_TREE_VERIFY_MIN_NODES,
+        "packed": BATCH_MIN_VERIFY_WIDTH,
         "below": low - 1,
         "min": low,
         "16": 16,
@@ -593,11 +595,11 @@ def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
     if (
         packed
         and chunked(draft_tokens)
-        and draft_tokens > PACKED_TREE_VERIFY_MIN_NODES
-        and not chunked(PACKED_TREE_VERIFY_MIN_NODES)
+        and draft_tokens > BATCH_MIN_VERIFY_WIDTH
+        and not chunked(BATCH_MIN_VERIFY_WIDTH)
         and not eagle_harness_device_chain_available()
     ):
-        node_states = PACKED_TREE_VERIFY_MIN_NODES
+        node_states = BATCH_MIN_VERIFY_WIDTH
     conv, recurrent = _initial_pools(state_dtype=state_dtype)
     backend, _ = _make_backend(
         conv,

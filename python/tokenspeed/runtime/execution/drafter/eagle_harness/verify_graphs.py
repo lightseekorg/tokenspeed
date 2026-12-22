@@ -66,7 +66,7 @@ MIN_VERIFY_WIDTH = 8
 # verify is weight-bound up to about 128 rows. A W=0 round's root-only verify
 # instead runs one row per request on the backends' decode path (the drafter's
 # decode_graph_query_capacities adds it). Linear attention packs a batch's
-# tree verify from width 4 (PACKED_TREE_VERIFY_MIN_NODES).
+# tree verify from width 4 (tree_node_state_nodes).
 BATCH_MIN_VERIFY_WIDTH = 4
 
 
