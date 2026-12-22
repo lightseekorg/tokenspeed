@@ -83,6 +83,9 @@ takes those so.
 
 Without W=0 logs no entry is W=0.
 
+The build warns of logged round times not monotone in the batch size
+(:func:`_nonmonotone_round_times`; in the table's meta too).
+
 Batch sizes the logs or the cost data miss get no row (a batch reads its
 nearest lower row), except full-window batches with cost data, which keep an
 uncapped row; rows equal to the one below them, leading uncapped rows
@@ -116,6 +119,8 @@ __all__ = ["build_w_table", "compact_w_table", "main", "parse_accept_logs"]
 
 # Rounds a (batch size, verify width)'s logged time needs to count.
 MIN_ROUNDS = 20
+# How far a logged round time may exceed a larger batch size's at its width.
+MONOTONE_SLACK = 0.1
 
 _ACCEPT = re.compile(r"bs(\d+) w(\d+) (\d+)r(?: ([\d.]+)ms)?(?: (\d+)q \[([^\]]*)\])?")
 
@@ -167,6 +172,34 @@ def parse_accept_logs(paths: list[str]) -> dict[int, dict[int, dict]]:
                 ),
             }
     return merged
+
+
+def _nonmonotone_round_times(
+    accept: dict[int, dict[int, dict]], min_rounds: int
+) -> list[str]:
+    """Each well-measured logged round time (``min_rounds``) above the
+    smallest of the larger batch sizes' at its width (W=0's: width 1) by more
+    than ``MONOTONE_SLACK``, one line per (batch size, width) naming that
+    batch size. A round of more requests at one width takes no less time,
+    unless other work ran inside its rounds or its logs ran at a longer mean
+    context (say long-prefix runs at only some concurrencies)."""
+    by_width: dict[int, list[tuple[int, float]]] = {}
+    for bs in sorted(accept):
+        for width, e in accept[bs].items():
+            if e["rounds"] >= min_rounds and e["ms"] > 0:
+                by_width.setdefault(width, []).append((bs, e["ms"]))
+    lines = []
+    for width, times in sorted(by_width.items()):
+        for i, (bs, ms) in enumerate(times):
+            larger = times[i + 1 :]
+            if not larger:
+                continue
+            low_bs, low_ms = min(larger, key=lambda t: t[1])
+            if ms > low_ms * (1 + MONOTONE_SLACK):
+                lines.append(
+                    f"bs{bs} w{width} {ms:.2f}ms > bs{low_bs}'s {low_ms:.2f}ms"
+                )
+    return lines
 
 
 def _verify_ms(cost: BatchCost, interval: int) -> dict[int, float]:
@@ -441,9 +474,16 @@ def main(argv: list[str] | None = None) -> None:
             recorded = bs > DEFAULT_SPECULATIVE_CAPTURE_SIZE
         if recorded:
             full_window.add(bs)
+    accept = parse_accept_logs(a.accept_log)
+    suspect = _nonmonotone_round_times(accept, a.min_rounds)
+    for line in suspect:
+        print(
+            f"warning: round time not monotone in the batch size: {line}",
+            file=sys.stderr,
+        )
     table, report = build_w_table(
         cost_data,
-        parse_accept_logs(a.accept_log),
+        accept,
         verify_num=verify_num,
         step=a.step,
         max_context=a.max_context,
@@ -471,6 +511,8 @@ def main(argv: list[str] | None = None) -> None:
         "full_window_batch_sizes": sorted(full_window),
         # The cost data batch sizes without a timed root decode.
         "width1_root_batch_sizes": width1_root,
+        # Logged round times above a larger batch size's (warnings).
+        "nonmonotone_round_times": suspect,
     }
     print(json.dumps(data))
     if a.out != "-":

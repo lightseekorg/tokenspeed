@@ -274,6 +274,14 @@ run directory that serving reads (`--speculative-data-path RUN`):
        build --run-dir RUN --accept-log acc_*.log --capture-size 80
    ```
 
+   The build warns where a well-measured round time exceeds a larger batch
+   size's at the same width by more than 10% (`"nonmonotone_round_times"` in
+   the table's meta). Other work inside its rounds can cause it, and so can
+   a longer mean context in its logs (such as 8k-prefix runs at only some
+   concurrencies): recalibrate those batch sizes, for example at a
+   concurrency of the batch size, or check the logs, before serving the
+   table.
+
    `--capture-size` records the `--max-cudagraph-capture-size` the logs were
    served at (`"capture_size"`): a server that captures fewer batches warns
    at startup when larger ones read its W=0 entries, which it runs eagerly.

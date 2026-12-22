@@ -44,6 +44,8 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (  # noqa: E
     IntervalCost,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.offline_w import (  # noqa: E402
+    MIN_ROUNDS,
+    _nonmonotone_round_times,
     build_w_table,
     compact_w_table,
     parse_accept_logs,
@@ -405,6 +407,34 @@ def test_build_needs_a_well_measured_curve() -> None:
     ].rows == ((4, (8, 8)),)
 
 
+def test_nonmonotone_round_times_lists_times_above_a_larger_batch_size() -> None:
+    def logged(ms: float, rounds: int = 100) -> dict:
+        return {"rounds": rounds, "ms": ms, "requests": 0, "al": {}}
+
+    # bs192's rounds at width 8 logged dearer than bs256's (say rounds holding
+    # other work); W=0 (width 1) within the 10% slack; bs256's width 4 is
+    # not well measured, so bs192's is not checked against it.
+    accept = {
+        128: {8: logged(100.0), 1: logged(40.0)},
+        192: {8: logged(253.0), 4: logged(120.0), 1: logged(60.0)},
+        256: {8: logged(191.0), 4: logged(100.0, rounds=5), 1: logged(56.0)},
+    }
+    assert _nonmonotone_round_times(accept, MIN_ROUNDS) == [
+        "bs192 w8 253.00ms > bs256's 191.00ms"
+    ]
+    assert _nonmonotone_round_times(accept, 5) == [
+        "bs192 w4 120.00ms > bs256's 100.00ms",
+        "bs192 w8 253.00ms > bs256's 191.00ms",
+    ]
+    # The smallest of the larger batch sizes' times bounds a time.
+    accept[160] = {8: logged(150.0)}
+    accept[224] = {8: logged(240.0)}
+    assert _nonmonotone_round_times(accept, MIN_ROUNDS) == [
+        "bs192 w8 253.00ms > bs256's 191.00ms",
+        "bs224 w8 240.00ms > bs256's 191.00ms",
+    ]
+
+
 def test_compact_drops_what_reads_the_same() -> None:
     table = WTable(
         step=1024,
@@ -529,7 +559,9 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
     assert written["meta"]["full_window_batch_sizes"] == [16]
 
 
-def test_build_cli_prices_w0_past_the_capture_size(tmp_path, monkeypatch) -> None:
+def test_build_cli_prices_w0_past_the_capture_size(
+    tmp_path, monkeypatch, capsys
+) -> None:
     # Cost data whose engine verified 128 requests eagerly at the graphs'
     # widths (past the default capture size of 80; its record says so):
     # the build prices its logged W=0 rounds as a graphed row's.
@@ -552,6 +584,13 @@ def test_build_cli_prices_w0_past_the_capture_size(tmp_path, monkeypatch) -> Non
     written = json.loads((run / run_dir_w_table(16)).read_text())
     assert written["caps"] == {"16": [8], "128": [0]}
     assert written["meta"]["full_window_batch_sizes"] == []
+    # The build flags bs16's W=0 time above bs128's (a warning).
+    assert written["meta"]["nonmonotone_round_times"] == [
+        "bs16 w1 12.00ms > bs128's 9.00ms"
+    ]
+    assert "warning: round time not monotone in the batch size: bs16 w1" in (
+        capsys.readouterr().err
+    )
 
 
 def test_build_cli_keeps_an_unscored_full_window_row(tmp_path, monkeypatch) -> None:
