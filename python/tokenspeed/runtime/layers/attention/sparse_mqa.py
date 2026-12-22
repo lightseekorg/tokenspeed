@@ -51,7 +51,7 @@ KV cache storage (through ``PagedAttention.store_latent`` -> attention prologue)
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
@@ -66,19 +66,19 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
 from tokenspeed_kernel.ops.metadata import expand_k_row_requests
 from torch import nn
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
-    HybridLinearAttnBackend,
-)
-from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
-from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
 from tokenspeed.runtime.layers.attention.dcp.indexer import (
+    DCPIndexMetadata,
     build_dcp_index_metadata,
     select_dsa_topk,
 )
-from tokenspeed.runtime.layers.attention.dcp.placement import resolve_write_slots
+from tokenspeed.runtime.layers.attention.dcp.placement import (
+    CachePlacement,
+    resolve_write_slots,
+)
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
@@ -92,6 +92,7 @@ from tokenspeed.runtime.layers.linear import (
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -127,7 +128,8 @@ class SparseMQAPrefillGeometry:
         source: The chunked-prefill metadata it was built from; a share whose
             source differs (another forward, a draft backend) is rebuilt.
         index_topk: The top-k width ``kv_workspace_slots`` was decided for.
-        placed: Built for a cache placement, which scores no workspace.
+        placement: The cache placement it was built for, which scores no
+            workspace; ``None`` for an unsharded cache.
         num_tokens: Extend tokens (query rows).
         seq_lens: Per-request visible length, prefix plus extend.
         max_seq_len: Longest ``seq_lens``.
@@ -141,11 +143,13 @@ class SparseMQAPrefillGeometry:
         kv_workspace_slots: Per-history-token slots for scoring, or ``None``
             under a placement or when every row keeps all candidates and the
             paged path maps them.
+        dcp_index: Under a placement, the rows' KVP index metadata, which is
+            layer-invariant (:class:`DCPIndexMetadata`); ``None`` otherwise.
     """
 
     source: object
     index_topk: int
-    placed: bool
+    placement: CachePlacement | None
     num_tokens: int
     seq_lens: torch.Tensor
     max_seq_len: int
@@ -157,6 +161,7 @@ class SparseMQAPrefillGeometry:
     page_table: torch.Tensor
     every_candidate: bool
     kv_workspace_slots: torch.Tensor | None
+    dcp_index: DCPIndexMetadata | None
 
 
 def _build_prefill_geometry(
@@ -166,7 +171,7 @@ def _build_prefill_geometry(
     num_tokens: int,
     page_size: int,
     index_topk: int,
-    placed: bool,
+    placement: CachePlacement | None,
     device: torch.device,
 ) -> SparseMQAPrefillGeometry:
     prefix_lens = chunk_meta.extend_prefix_lens_cpu
@@ -225,7 +230,7 @@ def _build_prefill_geometry(
     # (a multiple of 64); scoring reads the history's slots.
     kv_workspace_slots = (
         None
-        if placed or (every_candidate and index_topk % 64 == 0)
+        if placement is not None or (every_candidate and index_topk % 64 == 0)
         else build_prefill_kv_workspace_slots(
             page_table=page_table,
             seq_lens=seq_lens,
@@ -238,7 +243,7 @@ def _build_prefill_geometry(
     return SparseMQAPrefillGeometry(
         source=chunk_meta,
         index_topk=index_topk,
-        placed=placed,
+        placement=placement,
         num_tokens=num_tokens,
         seq_lens=seq_lens,
         max_seq_len=max_seq_len,
@@ -250,7 +255,58 @@ def _build_prefill_geometry(
         page_table=page_table,
         every_candidate=every_candidate,
         kv_workspace_slots=kv_workspace_slots,
+        dcp_index=None,
     )
+
+
+@dataclass(frozen=True)
+class SparseMQADecodeIndex:
+    """KVP decode index metadata one forward's sparse MQA layers share.
+
+    The first layer under a cache placement builds it; later layers reuse it
+    when it came from the same decode metadata, page table and rows, in the
+    same capture state, as GLM DSA's decode does (``GlmMoeDsaAttention.
+    _reusable_dcp_index``): an eager build must not be baked into a captured
+    graph, whose replays refresh lengths in place.
+    """
+
+    dcp_index: DCPIndexMetadata
+    source: object
+    q_len_per_req: int
+    capturing: bool
+
+
+def _reusable_decode_index(
+    record: object,
+    *,
+    is_draft: bool,
+    metadata: object,
+    placement: CachePlacement,
+    page_table: torch.Tensor,
+    rows: int,
+    q_len_per_req: int,
+    capturing: bool,
+) -> DCPIndexMetadata | None:
+    """The forward's earlier layer's KVP decode index, when it fits this layer.
+
+    A draft backend carries the share across draft steps whose lengths advance
+    in place, so it always rebuilds.
+    """
+    if is_draft or not isinstance(record, SparseMQADecodeIndex):
+        return None
+    index = record.dcp_index
+    if (
+        record.source is not metadata
+        or record.capturing != capturing
+        or record.q_len_per_req != q_len_per_req
+        or index.placement != placement
+        or index.query_requests.shape[0] != rows
+        or index.page_table.data_ptr() != page_table.data_ptr()
+        or index.page_table.shape != page_table.shape
+        or index.page_table.stride() != page_table.stride()
+    ):
+        return None
+    return index
 
 
 def _select_every_candidate(
@@ -265,20 +321,6 @@ def _select_every_candidate(
     offsets = torch.arange(topk, dtype=row_starts.dtype, device=row_starts.device)
     selected = torch.where(offsets < lens.unsqueeze(1), offsets, -1)
     return selected, lens
-
-
-def _resolve_dsa_backend(backend, layer: PagedAttention) -> DSABackend:
-    """Unwrap hybrid and router wrappers to the layer's concrete ``DSABackend``."""
-    if isinstance(backend, HybridLinearAttnBackend):
-        backend = backend.full_attn_backend
-    if isinstance(backend, CacheGroupRouter):
-        backend = backend._leaf_for(layer)
-    if not isinstance(backend, DSABackend):
-        raise TypeError(
-            "Mistral5SparseMQAAttention requires DSABackend, got "
-            f"{type(backend).__name__}"
-        )
-    return backend
 
 
 class Mistral5SparseMQAIndexer(nn.Module):
@@ -439,6 +481,16 @@ class Mistral5SparseMQAAttention(nn.Module):
         self.fp8_kv_cache: bool = bool(fp8_kv_cache)
         self.layer_id: int = int(layer_id)
         self.scaling: float = self.head_dim**-0.5
+        # The indexer settings the DSA backend plans with, from the same
+        # server arguments (``DSAConfig``, ``DSABackend``).
+        self.indexer_logits_dtype: torch.dtype = {
+            "float32": torch.float32,
+            "bfloat16": torch.bfloat16,
+        }[global_server_args_dict["indexer_logits_dtype"]]
+        self.batch_invariant: bool = (
+            global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+        )
+        self.slot_order: str = global_server_args_dict["dsa_slot_order"]
 
         tp_rank = mapping.attn.tp_rank
         tp_size = mapping.attn.tp_size
@@ -511,7 +563,6 @@ class Mistral5SparseMQAAttention(nn.Module):
         if num_tokens == 0 or ctx.forward_mode.is_idle():
             return hidden_states.new_empty((num_tokens, self.hidden_size))
 
-        dsa_backend = _resolve_dsa_backend(ctx.attn_backend, self.attn)
         qkv, _ = self.qkv_proj(hidden_states)
         q = qkv[:, : self.q_size].view(num_tokens, self.num_local_heads, self.head_dim)
         # QKVParallelLinear lays out [Q | K | V], so qkv[:, q_size:] is [K | V] zero-copy.
@@ -527,7 +578,6 @@ class Mistral5SparseMQAAttention(nn.Module):
             k_idx=k_idx,
             idx_scale=idx_scale,
             ctx=ctx,
-            dsa_backend=dsa_backend,
         )
         output, _ = self.o_proj(attn_output)
         return output
@@ -543,7 +593,6 @@ class Mistral5SparseMQAAttention(nn.Module):
         k_idx: torch.Tensor,
         idx_scale: float,
         ctx: ForwardContext,
-        dsa_backend: DSABackend,
     ) -> torch.Tensor:
         num_tokens = q.shape[0]
         # Write [K | V] through the attention prologue and index-K through the pool.
@@ -572,12 +621,9 @@ class Mistral5SparseMQAAttention(nn.Module):
                 w_idx=w_idx,
                 idx_scale=idx_scale,
                 ctx=ctx,
-                dsa_backend=dsa_backend,
             )
 
-        num_decode_tokens = self._resolve_num_decode_tokens(
-            ctx, dsa_backend, num_tokens
-        )
+        num_decode_tokens = self._resolve_num_decode_tokens(ctx, num_tokens)
         num_prefill_tokens = num_tokens - num_decode_tokens
         if num_decode_tokens == 0:
             return self._forward_prefill(
@@ -586,7 +632,6 @@ class Mistral5SparseMQAAttention(nn.Module):
                 w_idx=w_idx,
                 idx_scale=idx_scale,
                 ctx=ctx,
-                dsa_backend=dsa_backend,
             )
 
         prefill_out = self._forward_prefill(
@@ -595,7 +640,6 @@ class Mistral5SparseMQAAttention(nn.Module):
             w_idx=w_idx[:num_prefill_tokens],
             idx_scale=idx_scale,
             ctx=ctx,
-            dsa_backend=dsa_backend,
         )
         decode_out = self._forward_decode(
             q=q[num_prefill_tokens:],
@@ -603,15 +647,12 @@ class Mistral5SparseMQAAttention(nn.Module):
             w_idx=w_idx[num_prefill_tokens:],
             idx_scale=idx_scale,
             ctx=ctx,
-            dsa_backend=dsa_backend,
         )
         return torch.cat((prefill_out, decode_out), dim=0)
 
     @staticmethod
-    def _resolve_num_decode_tokens(
-        ctx: ForwardContext, dsa_backend: DSABackend, total_tokens: int
-    ) -> int:
-        metadata = dsa_backend.forward_decode_metadata
+    def _resolve_num_decode_tokens(ctx: ForwardContext, total_tokens: int) -> int:
+        metadata = ctx.attn_backend.forward_decode_metadata
         if metadata is None or metadata.seq_lens_k is None:
             return 0
         num_extends = int(metadata.num_extends or 0)
@@ -621,7 +662,7 @@ class Mistral5SparseMQAAttention(nn.Module):
         )
         if num_decode_reqs <= 0:
             return 0
-        spec_width = int(dsa_backend.spec_num_tokens or 1)
+        spec_width = int(ctx.attn_backend.spec_num_tokens or 1)
         return min(total_tokens, num_decode_reqs * spec_width)
 
     def _forward_decode(
@@ -632,9 +673,8 @@ class Mistral5SparseMQAAttention(nn.Module):
         w_idx: torch.Tensor,
         idx_scale: float,
         ctx: ForwardContext,
-        dsa_backend: DSABackend,
     ) -> torch.Tensor:
-        metadata = dsa_backend.forward_decode_metadata
+        metadata = ctx.attn_backend.forward_decode_metadata
         if (
             metadata is None
             or metadata.page_table is None
@@ -663,29 +703,48 @@ class Mistral5SparseMQAAttention(nn.Module):
         placement = ctx.attn_backend.cache_placement(self.attn)
 
         if placement is not None:
-            requests = torch.empty(num_tokens, device=q.device, dtype=torch.int32)
-            causal_lens = torch.empty_like(requests)
-            expand_k_row_requests(
-                seq_lens,
-                k=q_len_per_req,
-                requests_out=requests,
-                ends_out=causal_lens,
-            )
-            dcp_index = build_dcp_index_metadata(
-                q_idx,
-                w_idx,
-                index_k_cache,
-                page_table,
-                requests,
-                causal_lens,
-                query_group_size=q_len_per_req,
-                logits_dtype=dsa_backend.indexer_logits_dtype,
+            capturing = is_current_stream_capturing(q.device)
+            share = ctx.attn_backend.sparse_topk
+            dcp_index = _reusable_decode_index(
+                share.decode,
+                is_draft=ctx.attn_backend.is_draft,
+                metadata=metadata,
                 placement=placement,
-                page_size=page_size,
-                topk=self.index_topk,
-                max_logits_bytes=None,
-                index_k_format=ctx.token_to_kv_pool.index_k_format,
+                page_table=page_table,
+                rows=num_tokens,
+                q_len_per_req=q_len_per_req,
+                capturing=capturing,
             )
+            if dcp_index is None:
+                requests = torch.empty(num_tokens, device=q.device, dtype=torch.int32)
+                causal_lens = torch.empty_like(requests)
+                expand_k_row_requests(
+                    seq_lens,
+                    k=q_len_per_req,
+                    requests_out=requests,
+                    ends_out=causal_lens,
+                )
+                dcp_index = build_dcp_index_metadata(
+                    q_idx,
+                    w_idx,
+                    index_k_cache,
+                    page_table,
+                    requests,
+                    causal_lens,
+                    query_group_size=q_len_per_req,
+                    logits_dtype=self.indexer_logits_dtype,
+                    placement=placement,
+                    page_size=page_size,
+                    topk=self.index_topk,
+                    max_logits_bytes=None,
+                    index_k_format=ctx.token_to_kv_pool.index_k_format,
+                )
+                share.decode = SparseMQADecodeIndex(
+                    dcp_index=dcp_index,
+                    source=metadata,
+                    q_len_per_req=q_len_per_req,
+                    capturing=capturing,
+                )
             offsets, _ = select_dsa_topk(
                 q_idx,
                 w_idx,
@@ -725,7 +784,7 @@ class Mistral5SparseMQAAttention(nn.Module):
                 seq_lens_2d=seq_lens_2d,
             )
 
-        return dsa_backend.forward_sparse_decode(
+        return ctx.attn_backend.forward_sparse_decode(
             q=q,
             layer=self.attn,
             token_to_kv_pool=ctx.token_to_kv_pool,
@@ -742,15 +801,14 @@ class Mistral5SparseMQAAttention(nn.Module):
         w_idx: torch.Tensor,
         idx_scale: float,
         ctx: ForwardContext,
-        dsa_backend: DSABackend,
     ) -> torch.Tensor:
         num_tokens = q.shape[0]
-        if dsa_backend.history_prefill_plan() is not None:
+        if ctx.attn_backend.history_prefill_plan() is not None:
             # dsa_kvp_history_prefill keeps sparse MQA on the sharded arm.
             raise NotImplementedError(
                 "sparse MQA has no KVP prefill over gathered histories"
             )
-        chunk_meta = dsa_backend.chunked_prefill_metadata
+        chunk_meta = ctx.attn_backend.chunked_prefill_metadata
         if chunk_meta is None or chunk_meta.page_table is None:
             raise RuntimeError(
                 "Mistral5SparseMQAAttention prefill requires chunked_prefill_metadata"
@@ -764,7 +822,7 @@ class Mistral5SparseMQAAttention(nn.Module):
             isinstance(geometry, SparseMQAPrefillGeometry)
             and geometry.source is chunk_meta
             and geometry.index_topk == self.index_topk
-            and geometry.placed == (placement is not None)
+            and geometry.placement == placement
         ):
             geometry = _build_prefill_geometry(
                 chunk_meta,
@@ -772,9 +830,26 @@ class Mistral5SparseMQAAttention(nn.Module):
                 num_tokens=num_tokens,
                 page_size=page_size,
                 index_topk=self.index_topk,
-                placed=placement is not None,
+                placement=placement,
                 device=q.device,
             )
+            if placement is not None:
+                geometry = replace(
+                    geometry,
+                    dcp_index=build_dcp_index_metadata(
+                        q_idx,
+                        w_idx,
+                        ctx.token_to_kv_pool.get_index_k_buffer(self.attn.layer_id),
+                        geometry.page_table,
+                        geometry.row_requests,
+                        geometry.kv_seq_lens,
+                        query_group_size=None,
+                        logits_dtype=self.indexer_logits_dtype,
+                        placement=placement,
+                        page_size=page_size,
+                        index_k_format=ctx.token_to_kv_pool.index_k_format,
+                    ),
+                )
             share.prefill = geometry
         elif geometry.num_tokens != num_tokens:
             raise RuntimeError(
@@ -800,24 +875,11 @@ class Mistral5SparseMQAAttention(nn.Module):
 
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn.layer_id)
         if placement is not None:
-            dcp_index = build_dcp_index_metadata(
-                q_idx,
-                w_idx,
-                index_k_cache,
-                page_table,
-                row_requests,
-                kv_seq_lens,
-                query_group_size=None,
-                logits_dtype=dsa_backend.indexer_logits_dtype,
-                placement=placement,
-                page_size=page_size,
-                index_k_format=ctx.token_to_kv_pool.index_k_format,
-            )
             positions, topk_lens = select_dsa_topk(
                 q_idx,
                 w_idx,
                 index_k_cache,
-                dcp_index,
+                geometry.dcp_index,
                 page_size=page_size,
                 topk=self.index_topk,
                 softmax_scale=idx_scale,
@@ -849,15 +911,15 @@ class Mistral5SparseMQAAttention(nn.Module):
                     kv_workspace_slots,
                     row_starts,
                     row_ends,
-                    logits_dtype=dsa_backend.indexer_logits_dtype,
+                    logits_dtype=self.indexer_logits_dtype,
                     topk=self.index_topk,
                     softmax_scale=idx_scale,
-                    batch_invariant=dsa_backend.batch_invariant,
+                    batch_invariant=self.batch_invariant,
                     index_k_cache=index_k_cache,
                     page_size=page_size,
                     candidate_lens_cpu=geometry.candidate_lens_cpu,
                     max_logits_bytes=max_logits_bytes,
-                    slot_order=dsa_backend.slot_order,
+                    slot_order=self.slot_order,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
                 )
             topk_slots = prefill_topk_to_global_slots(
@@ -869,7 +931,7 @@ class Mistral5SparseMQAAttention(nn.Module):
                 row_requests=row_requests,
             )
 
-        return dsa_backend.forward_sparse_prefill(
+        return ctx.attn_backend.forward_sparse_prefill(
             q=q,
             layer=self.attn,
             token_to_kv_pool=ctx.token_to_kv_pool,

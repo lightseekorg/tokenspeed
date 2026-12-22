@@ -80,6 +80,10 @@ class HybridLinearAttnBackend(AttentionBackend):
         return self.full_attn_backend.spec_num_tokens
 
     @property
+    def is_draft(self) -> bool:
+        return self.full_attn_backend.is_draft
+
+    @property
     def chunked_prefill_metadata(self):
         return self.full_attn_backend.chunked_prefill_metadata
 
@@ -144,6 +148,12 @@ class HybridLinearAttnBackend(AttentionBackend):
 
     def forward_sparse_prefill(self, *args, **kwargs):
         return self.full_attn_backend.forward_sparse_prefill(*args, **kwargs)
+
+    def forward_sparse_decode(self, *args, **kwargs):
+        return self.full_attn_backend.forward_sparse_decode(*args, **kwargs)
+
+    def history_prefill_plan(self):
+        return self.full_attn_backend.history_prefill_plan()
 
     def forward_extend_chunked(self, *args, **kwargs):
         return self.full_attn_backend.forward_extend_chunked(*args, **kwargs)
