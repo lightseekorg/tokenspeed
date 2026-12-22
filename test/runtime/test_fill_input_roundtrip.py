@@ -328,14 +328,7 @@ def test_mean_context_len_counts_the_pages_requests_hold(buffers):
     forward's tokens included, times the tokens per page."""
     ib, runtime = buffers
     assert ib.mean_context_len == 0
-    ib = InputBuffers(
-        max_bs=MAX_BS,
-        max_num_tokens=MAX_TOKENS,
-        state_write_padding_pool_index=PAD_POOL,
-        device=ib.device,
-        reads_state_checkpoints=False,
-        context_group=("full_attention", 4),
-    )
+    ib.context_group = ("full_attention", 4)
     scheduler = _scheduler(token_budget=32, mixed=False)
     _submit(scheduler, "a", list(range(10)))
     _submit(scheduler, "b", list(range(100, 108)))

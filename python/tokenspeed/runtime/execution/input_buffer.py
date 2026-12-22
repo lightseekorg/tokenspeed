@@ -69,12 +69,12 @@ class InputBuffers:
         state_write_padding_pool_index: int,
         device: str = "cuda",
         reads_state_checkpoints: bool = False,
-        context_group: tuple[str, int] | None = None,
     ):
         self.device = device
         # The cache group whose block table spans estimate a staged batch's
-        # context: (group id, tokens per page); None: no estimate.
-        self.context_group = context_group
+        # context: (group id, tokens per page); None: no estimate. The
+        # executor sets it for its bound pools.
+        self.context_group: tuple[str, int] | None = None
         # Whether the scheduler may give extend rows in-forward State
         # checkpoints (--enable-state-checkpoint-in-forward), so the batch
         # carries extend_state_checkpoint_lens (a scheduler build without the

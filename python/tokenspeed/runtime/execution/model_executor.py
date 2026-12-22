@@ -1098,9 +1098,6 @@ class ModelExecutor:
         self.drafter.bind_tree(self.tree_spec)
         if self.drafter.root_verify_decodes:
             self.attn_backend.set_root_verify_decode(True)
-        self.input_buffers.context_group = _context_group(
-            self._cache_runtime_contract, self.drafter
-        )
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
@@ -1117,7 +1114,11 @@ class ModelExecutor:
         )
 
     def _configure_for_pools(self) -> None:
-        """Publish the bound pools to the backends and the model's layers."""
+        """Publish the bound pools to the backends and the model's layers,
+        and their context group to the input buffers."""
+        self.input_buffers.context_group = _context_group(
+            self._cache_runtime_contract, self.drafter
+        )
         with self.memory_saver_adapter.named_region("attention_state"):
             self.attn_backend.configure_runtime(
                 request_slot_capacity=self.config.max_req_pool_size + 1,
@@ -1211,9 +1212,6 @@ class ModelExecutor:
                 attn_backend=self.attn_backend, kv_pool=token_to_kv_pool
             )
         self._cache_runtime_contract = token_to_kv_pool.arena.runtime_contract
-        self.input_buffers.context_group = _context_group(
-            self._cache_runtime_contract, self.drafter
-        )
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         if self.drafter is not None:
             self.drafter.set_cache_pool(draft_token_to_kv_pool)
