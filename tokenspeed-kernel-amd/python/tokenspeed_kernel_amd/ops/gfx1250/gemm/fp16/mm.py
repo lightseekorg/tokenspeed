@@ -2436,7 +2436,9 @@ def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
         EVEN_N=n % _RMSNORM_DENSE_BLOCK_N == 0,
         B_CACHE_MODIFIER=(
             ".cs"
-            if m <= 8 and (n, k, kv_width) == (6400, 1536, 512) and index_query is None
+            if m <= 8
+            and (n, k, kv_width) == (6400, 1536, 512)
+            and (index_query is None or m == 8)
             else ""
         ),
         **query_args,

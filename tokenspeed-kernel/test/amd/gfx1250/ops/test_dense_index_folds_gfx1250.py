@@ -160,7 +160,7 @@ def test_index_key_reduce_writes_the_fused_plane(rows, masked, keys):
     assert not torch.equal(got, plane)
 
 
-@pytest.mark.parametrize("rows", [8, 64])
+@pytest.mark.parametrize("rows", [7, 8, 9, 64])
 def test_index_query_epilogue_packs_the_fused_codes(rows):
     g = torch.Generator(device="cuda").manual_seed(100 + rows)
     x = torch.randn(rows, _Q_LORA, device="cuda", generator=g)
@@ -194,9 +194,18 @@ def test_index_query_epilogue_packs_the_fused_codes(rows):
         for extra in ({}, {"index_query": pack}):
             out = torch.empty(rows, _Q_B, device="cuda", dtype=torch.bfloat16)
             x_norm, normed_kv = torch.empty_like(x), kv.clone()
+            # Decode projects the query and KV latents from the same packed rows.
+            q = x
+            if extra:
+                packed = x.new_zeros((rows, _PACKED))
+                q = packed[:, :_Q_LORA].copy_(x)
+                normed_kv = packed[:, _Q_LORA : _Q_LORA + 512].copy_(kv)
             gluon_wmma_tdm_rmsnorm_dense_gfx1250(
-                x, norm_weight, weight, out, x_norm, _EPS, normed_kv, kv_weight, **extra
+                q, norm_weight, weight, out, x_norm, _EPS, normed_kv, kv_weight, **extra
             )
+            if extra:
+                assert torch.equal(_bits(q), _bits(x))
+                assert not packed[:, _Q_LORA + 512 :].count_nonzero().item()
             outputs.append((out, x_norm, normed_kv))
         for got, want in zip(outputs[1], outputs[0]):
             assert torch.equal(_bits(got), _bits(want))
