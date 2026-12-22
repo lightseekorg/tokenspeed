@@ -31,7 +31,7 @@ def detect_amd():
     def detect(arch):
         props = SimpleNamespace(
             gcnArchName=arch,
-            name="AMD Radeon AI PRO R9700",
+            name="AMD GPU",
             total_memory=32 * 1024**3,
             multi_processor_count=32,
             max_shared_memory_per_block=64 * 1024,
@@ -49,12 +49,20 @@ def detect_amd():
     return detect
 
 
-@pytest.mark.parametrize("arch", ["gfx1201", "gfx1201:sramecc-:xnack-"])
-def test_gfx1201_detection(detect_amd, arch):
-    platform = detect_amd(arch)
+@pytest.mark.parametrize("suffix", ["", ":sramecc-:xnack-"])
+@pytest.mark.parametrize(
+    "arch,version,generation",
+    [
+        ("gfx1151", ArchVersion(11, 5), "RDNA 3.5"),
+        ("gfx1201", ArchVersion(12, 0), "RDNA4"),
+    ],
+)
+def test_rdna_detection(detect_amd, arch, version, generation, suffix):
+    platform = detect_amd(arch + suffix)
     assert platform.is_amd
-    assert platform.arch_version == ArchVersion(12, 0)
-    assert platform.generation_name == "RDNA4"
+    assert platform.arch_version == version
+    assert platform.generation_name == generation
+    assert platform.is_rdna4 == (arch == "gfx1201")
     assert platform.sm_features == frozenset()
     assert platform.max_shared_memory_per_sm == 64 * 1024
     assert platform.interconnect.topology == "single_gpu"
@@ -64,9 +72,13 @@ def test_gfx1201_detection(detect_amd, arch):
     assert not platform.is_cdna5_plus
 
 
-def test_gfx1201_uses_portable_capabilities(detect_amd):
-    platform = detect_amd("gfx1201")
+@pytest.mark.parametrize("arch", ["gfx1151", "gfx1201"])
+def test_rdna_uses_portable_capabilities(detect_amd, arch):
+    platform = detect_amd(arch)
     assert CapabilityRequirement(vendors=frozenset({"amd"})).satisfied_by(platform)
+    assert CapabilityRequirement(
+        vendors=frozenset({"amd"}), min_arch_version=ArchVersion(12, 0)
+    ).satisfied_by(platform) == (arch == "gfx1201")
     for feature in (
         "tensor_core:f16",
         "tensor_core:f8",
@@ -76,9 +88,9 @@ def test_gfx1201_uses_portable_capabilities(detect_amd):
         assert not CapabilityRequirement(
             required_features=frozenset({feature})
         ).satisfied_by(platform)
-    for arch in (ArchVersion(9, 5), ArchVersion(12, 5)):
+    for version in (ArchVersion(9, 5), ArchVersion(12, 5)):
         assert not CapabilityRequirement(
-            min_arch_version=arch, max_arch_version=arch
+            min_arch_version=version, max_arch_version=version
         ).satisfied_by(platform)
 
 
@@ -100,8 +112,9 @@ def test_cdna_detection_is_preserved(detect_amd, arch, version, generation, cdna
     )
 
 
-def test_unknown_amd_architecture_is_rejected(detect_amd):
+@pytest.mark.parametrize("arch", ["gfx1150", "gfx9999"])
+def test_unknown_amd_architecture_is_rejected(detect_amd, arch):
     with pytest.raises(
-        RuntimeError, match="unsupported AMD GPU architecture 'gfx9999'"
+        RuntimeError, match=f"unsupported AMD GPU architecture '{arch}'"
     ):
-        detect_amd("gfx9999")
+        detect_amd(arch)
