@@ -4123,7 +4123,9 @@ exit after reading the tile ends. A program owns `BLOCK_M` routes of one
 expert (16 rows up to 3072 routes, 32 up to 4096, else 64) and `BLOCK_N`
 output columns, and streams K in `BLOCK_K` blocks: the packed weights, their
 E8M0 scales and the gathered input rows go straight to LDS (`buffer_load ...
-lds`, `STAGES` blocks in flight). Each block upcasts the weights with
+lds`, `STAGES` blocks in flight), into the padded operand layouts of
+`compute_efficient_padded_shared_layout`; each wave's copy fills one
+contiguous KiB of them. Each block upcasts the weights with
 `v_cvt_scalef32_pk_bf16_fp4` into the A operand of a transposed BF16 MFMA
 (16x16x32 for 16- and 32-row tiles, 32x32x16 for 64-row tiles, warps along
 the output columns) whose B operand is the input tile, so the accumulator is
@@ -4142,11 +4144,8 @@ loop. Every
 operand, the scales included, travels as a direct-to-LDS copy, and the loop
 peels its last `STAGES - 1` blocks instead of skipping copies conditionally:
 a register load or a conditional copy among the copies makes each
-`wait_group` wait for all of them. The tile table sets whether a step starts
-its successor's copies before or after reading its own stage from LDS
-(`COPY_FIRST`): with two stages only one block is in flight, so the 16-row
-up projection starts the copies first; the deeper down projection reads
-first.
+`wait_group` wait for all of them. A step starts its successor's copies before
+reading its own stage from LDS.
 
 The combine runs one program per token over its `top_k` slots in order:
 BF16 rounding, the RMS reduction in the Triton kernel's per-lane layout, the

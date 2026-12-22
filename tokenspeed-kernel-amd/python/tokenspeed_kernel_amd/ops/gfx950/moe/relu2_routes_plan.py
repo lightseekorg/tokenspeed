@@ -18,13 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Grouping of local expert routes for ``relu2_moe_routes``, for gfx950.
-
-One launch produces the routes of the local experts sorted by expert and then
-by route index, each expert's start in that order and its exclusive end in the
-grid of row tiles, and zeroed output rows for the routes of other ranks'
-experts.
-"""
+"""Grouping of local expert routes for ``relu2_moe_routes``, for gfx950."""
 
 from __future__ import annotations
 
@@ -45,13 +39,6 @@ def _launch_metadata(grid, kernel, args):
         + grid[0] * routes * ids_bytes
         + routes * 4,
     }
-
-
-@gluon.constexpr_function
-def _vector_layout(block, num_warps):
-    """A ``[block]`` tensor over every lane of the program, consecutive
-    entries in a lane (one a lane when ``block`` is smaller)."""
-    return gl.BlockedLayout([max(1, block // (64 * num_warps))], [64], [num_warps], [0])
 
 
 # `routes` follows the batch, so it must not key a compiled variant.
@@ -76,34 +63,45 @@ def gluon_relu2_moe_routes_plan_gfx950(
 ):
     """Group the local routes by expert and zero the other routes' output rows.
 
-    Ids holds the flattened global expert ID of each of the routes. Program b
-    owns routes [b * routes_per_program, (b + 1) * routes_per_program).
-    Program (b, c) zeroes columns [c * BLOCK_H, (c + 1) * BLOCK_H) of the H-wide
-    Out rows of its nonlocal routes. Program (b, 0) also places its local routes
-    into SortedRoutes, ordered by local expert and then by route index. It
-    counts all routes, COUNT_BLOCK at a time, to find the expert boundaries, so
-    the order needs no communication between programs. Program (0, 0) also
-    writes ExpertStarts (EXPERTS + 1 entries) and TileEnds, each expert's
-    exclusive end in the grid of BLOCK_M-row tiles.
+    Ids holds the flattened global expert ID of each route; route r is local
+    when e = Ids[r] - expert_start lies in [0, EXPERTS). Program (b, c) owns
+    routes R = [b * routes_per_program, (b + 1) * routes_per_program) and
+    output columns C = [c * BLOCK_H, (c + 1) * BLOCK_H)::
+
+        for r in R:                           # BLOCK_R routes a step
+            if r is not local: Out[r, C] = 0
+        if c == 0:
+            counts[e] = local routes of expert e     # COUNT_BLOCK a step
+            earlier[e] = those of them before R
+            starts = exclusive_cumsum(counts)
+            for r in R, in order, with local expert e:
+                SortedRoutes[starts[e] + earlier[e]] = r
+                earlier[e] += 1
+            if b == 0:
+                ExpertStarts = starts, then sum(counts)
+                TileEnds = cumsum(cdiv(counts, BLOCK_M))
+
+    Every placing program counts all the routes itself, so the order needs no
+    communication between programs.
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
-    # The zero tile: a 16-byte vector a lane along the columns, the waves
-    # spread over the columns first.
+    # The [BLOCK_R, BLOCK_H] output block a step clears: a 16-byte vector a lane
+    # along the columns, the waves spread over the columns first.
     COLUMN_WARPS: gl.constexpr = max(1, min(BLOCK_H // (64 * VEC), NUM_WARPS))
-    zero_layout: gl.constexpr = gl.BlockedLayout(
+    clear_layout: gl.constexpr = gl.BlockedLayout(
         [1, VEC], [1, 64], [NUM_WARPS // COLUMN_WARPS, COLUMN_WARPS], [1, 0]
     )
     block = gl.program_id(0)
     first_route = block * routes_per_program
     end_route = gl.minimum(first_route + routes_per_program, routes)
     col = gl.program_id(1) * BLOCK_H + gl.arange(
-        0, BLOCK_H, layout=gl.SliceLayout(0, zero_layout)
+        0, BLOCK_H, layout=gl.SliceLayout(0, clear_layout)
     )
-    step = gl.arange(0, BLOCK_R, layout=gl.SliceLayout(1, zero_layout))
-    zeros = gl.zeros([BLOCK_R, BLOCK_H], Out.dtype.element_ty, zero_layout)
+    step = gl.arange(0, BLOCK_R, layout=gl.SliceLayout(1, clear_layout))
+    zeros = gl.zeros([BLOCK_R, BLOCK_H], Out.dtype.element_ty, clear_layout)
     # Row offsets inside a BLOCK_R-route step stay below BLOCK_R * H; the
     # step's first row advances the base in int64.
-    tile = step[:, None] * H + col[None, :]
+    clear_offsets = step[:, None] * H + col[None, :]
     for first in range(first_route, end_route, BLOCK_R):
         route = first + step
         # No `other`: a masked-off route reads 0 and `route < end_route` drops
@@ -115,12 +113,17 @@ def gluon_relu2_moe_routes_plan_gfx950(
         gl.amd.cdna4.buffer_store(
             zeros,
             Out + first.to(gl.int64) * H,
-            tile,
+            clear_offsets,
             mask=nonlocal_route[:, None] & (col < H)[None, :],
         )
     if gl.program_id(1) == 0:
-        expert_layout: gl.constexpr = _vector_layout(BLOCK_E, NUM_WARPS)
-        count_layout: gl.constexpr = _vector_layout(COUNT_BLOCK, NUM_WARPS)
+        # Vectors over every lane of the program, consecutive entries in a lane.
+        expert_layout: gl.constexpr = gl.BlockedLayout(
+            [max(1, BLOCK_E // (64 * NUM_WARPS))], [64], [NUM_WARPS], [0]
+        )
+        count_layout: gl.constexpr = gl.BlockedLayout(
+            [max(1, COUNT_BLOCK // (64 * NUM_WARPS))], [64], [NUM_WARPS], [0]
+        )
         # The [routes, experts] hit matrix: experts along the lanes, routes
         # along the remaining lanes and the waves.
         LANES_E: gl.constexpr = min(BLOCK_E, 64)

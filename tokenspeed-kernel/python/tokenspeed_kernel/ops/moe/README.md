@@ -9,17 +9,13 @@ backend-specific contracts.
 rounds the up projection to BF16 before squaring its positive part. Weights
 may be BF16 or packed E2M1 with an E8M0 scale per 32 input values. The
 Triton kernel decodes packed weights tile by tile. The output has one row per
-selected route, with zero-filled rows for experts owned by other EP ranks. The
-op passes the weight format (`weight_dtype`, `bf16` or `mxfp4`) and the hidden
-and intermediate widths as selection traits, and whether `x` is smaller than
-2 GiB (`buffer_offsets_fit_int32`): on gfx950 the Gluon solution serves MXFP4
-weights whose widths are multiples of 128 and such inputs, with the same bits.
+selected route, with zero-filled rows for experts owned by other EP ranks.
 
 Ergo uses `expert_norm_combine` to apply each expert's FP32 RMSNorm scale
 to its complete down projection. Normalized rows round to BF16 before the
 weighted FP32 sum. With TP, the runtime first reduces the FP32 partial
 projections across the TP/EP group. With pure EP, it reduces the per-token
-weighted sum. On gfx950 the Gluon solution returns the Triton kernel's bits.
+weighted sum.
 
 ## Original block-scaled expert rows
 

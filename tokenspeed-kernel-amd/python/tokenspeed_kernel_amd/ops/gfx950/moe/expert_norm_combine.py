@@ -18,24 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Per-expert RMSNorm and weighted sum of expert routes, for gfx950.
-
-The Gluon kernel of ``expert_norm_combine`` (Ergo's routed-expert output
-norm). It follows the portable Triton kernel ``_expert_norm_combine``
-(``tokenspeed_kernel/ops/moe/_triton/relu2.py``) step for step, so the two
-agree bitwise:
-
-* program ``t`` owns token ``t`` and visits its ``TOP_K`` slots in order;
-* a slot whose expert is local rounds its route row to BF16, takes the mean
-  square in FP32 with the reduction tree of the Triton kernel's layout (eight
-  consecutive BF16 or four FP32 columns a lane, as its vectorized row load
-  places them), and scales by ``rsqrt(mean + eps)`` and the expert's gain;
-* the normalized row rounds to BF16 before its routing weight multiplies it,
-  and the products add in slot order into the FP32 sum without FMA
-  contraction.
-"""
+"""Per-expert RMSNorm and weighted sum of expert routes, for gfx950."""
 
 from __future__ import annotations
+
+import math
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wave_uniform_i32
@@ -75,16 +62,25 @@ def gluon_expert_norm_combine_gfx950(
     """Program ``t``: the FP32 weighted sum of token ``t``'s local routes.
 
     Route ``r = t * TOP_K + slot`` indexes a row of Routes and the matching
-    entries of the flattened Ids and Weights. Experts outside
-    ``[START, START + EXPERTS)`` contribute zero. Row starts advance the base
-    pointers in int64; the columns within a row are 32-bit buffer offsets.
+    entries of the flattened Ids and Weights. The program visits the slots in
+    order; a slot whose expert lies in ``[START, START + EXPERTS)``:
+
+    * rounds its route row to BF16 and takes the row's mean square in FP32;
+    * scales the row by ``rsqrt(mean + EPS)`` and the expert's gain from
+      Scales, then rounds it to BF16;
+    * multiplies it by the slot's routing weight and adds the product to the
+      FP32 sum.
+
+    Other slots contribute zero. Row starts advance the base pointers in int64;
+    the columns within a row are 32-bit buffer offsets.
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
-    # One route row over the waves, VEC columns a lane: the Triton kernel's
-    # row load layout, so the mean square reduces in its order.
+    # One route row over the waves, VEC consecutive columns a lane; the layout
+    # also fixes the order in which the mean square is summed.
     layout: gl.constexpr = gl.BlockedLayout([VEC], [64], [NUM_WARPS], [0])
     token = gl.program_id(0).to(gl.int64)
     col = gl.arange(0, BLOCK, layout=layout)
+    in_row = col < H
     total = gl.full([BLOCK], 0, gl.float32, layout)
     # Every thread loads all of the token's ids and weights before its first
     # slot, so no slot waits on a scalar load; a slot picks its in registers.
@@ -105,23 +101,21 @@ def gluon_expert_norm_combine_gfx950(
             gl.where((local >= 0) & (local < EXPERTS), local, -1).to(gl.int32)
         )
         if expert >= 0:
-            # A TP reduction can supply FP32 partial projections; the full
-            # down projection rounds to BF16 before the per-expert RMSNorm.
-            row = (
-                gl.amd.cdna4.buffer_load(Routes + route * H, col, mask=col < H, other=0)
-                .to(gl.bfloat16)
-                .to(gl.float32)
+            row = gl.amd.cdna4.buffer_load(
+                Routes + route * H, col, mask=in_row, other=0
             )
+            # Round to BF16, then compute in FP32: FP32 rows (sums of TP partial
+            # projections) round as a complete BF16 projection would.
+            row = row.to(gl.bfloat16).to(gl.float32)
             gamma = gl.amd.cdna4.buffer_load(
-                Scales + expert.to(gl.int64) * H, col, mask=col < H, other=0
+                Scales + expert.to(gl.int64) * H, col, mask=in_row, other=0
             )
-            normalized = (row * gl.rsqrt(gl.sum(row * row, 0) / H + EPS) * gamma).to(
-                gl.bfloat16
-            )
+            inv_rms = gl.rsqrt(gl.sum(row * row, 0) / H + EPS)
+            normalized = (row * inv_rms * gamma).to(gl.bfloat16)
             # -0.0 is the exact additive identity, so the pick is exact.
             weight = gl.sum(gl.where(slots == slot, coefficients, -0.0), 0)
             total += normalized.to(gl.float32) * weight
-    gl.amd.cdna4.buffer_store(total, Out + token * H, col, mask=col < H)
+    gl.amd.cdna4.buffer_store(total, Out + token * H, col, mask=in_row)
 
 
 def launch_gluon_expert_norm_combine_gfx950(
@@ -133,8 +127,6 @@ def launch_gluon_expert_norm_combine_gfx950(
     eps: float,
 ) -> torch.Tensor:
     """Normalize complete expert outputs and sum their weighted contributions.
-
-    Bit for bit the portable Triton ``triton_expert_norm_combine``.
 
     Args:
         routes: Contiguous BF16 or FP32 down projections [tokens * top_k, hidden].
@@ -152,34 +144,33 @@ def launch_gluon_expert_norm_combine_gfx950(
     """
     if routes.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("expert routes must be BF16 or FP32")
-    hidden = scale.size(1)
+    tokens, hidden = ids.size(0), scale.size(1)
+    outputs = torch.empty((tokens, hidden), dtype=torch.float32, device=routes.device)
+    if tokens == 0:
+        return outputs
     block = triton.next_power_of_2(hidden)
-    outputs = torch.empty(
-        (ids.size(0), hidden), dtype=torch.float32, device=routes.device
+    num_warps = 4
+    # A lane reads VEC consecutive columns of a row: at most 16 bytes, a divisor
+    # of the row width (so row starts stay aligned) and no more than it holds.
+    lane_columns = max(1, block // (64 * num_warps))
+    vec = min(math.gcd(16 // routes.element_size(), hidden), lane_columns)
+    gluon_expert_norm_combine_gfx950[(tokens,)](
+        routes,
+        ids,
+        weights,
+        scale,
+        outputs,
+        EPS=eps,
+        START=expert_start,
+        EXPERTS=scale.size(0),
+        H=hidden,
+        TOP_K=ids.size(1),
+        BLOCK=block,
+        VEC=vec,
+        SLOTS=triton.next_power_of_2(ids.size(1)),
+        num_warps=num_warps,
+        # Each product and sum rounds separately (no FMA contraction).
+        enable_fp_fusion=False,
+        **extern_compile_options(),
     )
-    if ids.size(0):
-        num_warps = 4
-        # The Triton kernel's lane vector of the row: 16 bytes, limited by the
-        # row starts' alignment and the columns a lane has.
-        lane_columns = max(1, block // (64 * num_warps))
-        vec = min(16 // routes.element_size(), hidden & -hidden, lane_columns)
-        gluon_expert_norm_combine_gfx950[(ids.size(0),)](
-            routes,
-            ids,
-            weights,
-            scale,
-            outputs,
-            EPS=eps,
-            START=expert_start,
-            EXPERTS=scale.size(0),
-            H=hidden,
-            TOP_K=ids.size(1),
-            BLOCK=block,
-            VEC=vec,
-            SLOTS=triton.next_power_of_2(ids.size(1)),
-            num_warps=num_warps,
-            # Each product and sum rounds separately, as in the Triton kernel.
-            enable_fp_fusion=False,
-            **extern_compile_options(),
-        )
     return outputs

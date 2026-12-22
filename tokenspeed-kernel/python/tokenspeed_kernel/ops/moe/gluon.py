@@ -4399,7 +4399,8 @@ if platform.is_amd:
             "weight_dtype": frozenset({"mxfp4"}),
             # The up projection gathers rows of x with 32-bit buffer offsets.
             "buffer_offsets_fit_int32": frozenset({True}),
-            # Scale rows of the direct-to-LDS copies must be 4-byte aligned.
+            # Hidden and per-partition intermediate (ispp) widths divisible by
+            # 128 keep each weight row's K / 32 scale bytes 4-byte aligned.
             "hidden_alignment": frozenset({128}),
             "ispp_alignment": frozenset({128}),
         },
@@ -4415,8 +4416,7 @@ if platform.is_amd:
         down_scale: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Project MXFP4 expert routes with scaled upcasts into BF16 MFMAs,
-        bit for bit the portable Triton kernel's result."""
+        """Project MXFP4 expert routes with scaled upcasts into BF16 MFMAs."""
         return launch_gluon_relu2_moe_routes_gfx950(
             x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
         )
@@ -4453,8 +4453,7 @@ if platform.is_amd:
         expert_start: int,
         eps: float,
     ) -> torch.Tensor:
-        """Normalize each local route and sum the weighted rows per token, bit
-        for bit the portable Triton kernel's result."""
+        """Normalize each local route and sum the weighted rows per token."""
         return launch_gluon_expert_norm_combine_gfx950(
             routes, ids, weights, scale, expert_start, eps
         )
