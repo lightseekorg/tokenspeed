@@ -1474,8 +1474,37 @@ def gdn_decode_mtp(
     if retained:
         if output_norm is not None:
             raise ValueError("the retained GDN kernel returns unnormalized outputs")
+        for parameter in (A_log, dt_bias):
+            if parameter.shape != (v.shape[2],) or not parameter.is_contiguous():
+                raise ValueError(
+                    "retained GDN verify requires contiguous [HV] A_log and dt_bias"
+                )
         op = "gdn_decode_mtp_retained"
-        traits = {"state_dtype": initial_state.dtype, "verify_tokens": q.shape[1]}
+        traits = {
+            "state_dtype": initial_state.dtype,
+            "verify_tokens": q.shape[1],
+            "head_dim": head_dim,
+            "value_head_dim": v.shape[-1],
+            "history_capacity_32": pending_replay.records.shape[1] <= 32,
+            "dense_chain_rows": _chain_rows_dense(q, k, v, a, b),
+            "aligned_tma_state": (
+                initial_state.data_ptr() % 16 == 0
+                and initial_state.stride(0) >= v.shape[2] * v.shape[3] * head_dim
+                and initial_state.stride(0) * initial_state.element_size() % 16 == 0
+            ),
+            "aligned_qk": (
+                q.data_ptr() % 8 == 0
+                and k.data_ptr() % 8 == 0
+                and q.stride(1) * q.element_size() % 8 == 0
+                and k.stride(1) * k.element_size() % 8 == 0
+            ),
+            "supported_gate_params": (
+                a.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and b.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and A_log.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and dt_bias.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            ),
+        }
     kernel = select_kernel(
         "attention",
         op,
