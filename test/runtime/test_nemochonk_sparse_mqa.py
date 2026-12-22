@@ -50,6 +50,12 @@ from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig  # noqa: E
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (  # noqa: E402
     LinearAttnConfig,
 )
+from tokenspeed.runtime.layers.attention.dcp.indexer import (  # noqa: E402
+    DCPIndexMetadata,
+)
+from tokenspeed.runtime.layers.attention.dcp.placement import (  # noqa: E402
+    CachePlacement,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.factory import (  # noqa: E402
     create_cache_arena,
     create_cache_pool,
@@ -69,7 +75,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa:
 )
 from tokenspeed.runtime.layers.attention.sparse_mqa import (  # noqa: E402
     Mistral5SparseMQAAttention,
+    SparseMQADecodeIndex,
     SparseMQAPrefillGeometry,
+    _reusable_decode_index,
 )
 from tokenspeed.runtime.layers.layernorm import LayerNorm  # noqa: E402
 from tokenspeed.runtime.layers.paged_attention import bind_cache_groups  # noqa: E402
@@ -343,6 +351,54 @@ def test_sparse_mqa_fp8_indexer_requires_fp32_logits(
     spec = DSAConfig._spec_kwargs(server_args, model_config, False)
     assert spec["index_query_fp8"] is fp8_indexer
     assert spec["sparse_mqa"] is True
+
+
+def test_sparse_mqa_kvp_decode_index_is_reused_only_for_the_same_rows() -> None:
+    """A later layer of the forward reuses the KVP decode index the first one
+    built; a draft backend, another forward's metadata, a capture after an
+    eager build, other rows or another page table rebuild it."""
+    placement = CachePlacement(
+        block_granularity=64, virtual_block_count=8, group=(0, 1), rank=0
+    )
+    page_table = torch.arange(8, dtype=torch.int32).view(2, 4)
+    rows = 4
+    index = DCPIndexMetadata(
+        page_table=page_table,
+        local_page_table=page_table,
+        query_requests=torch.tensor([0, 0, 1, 1], dtype=torch.int32),
+        causal_lens=torch.tensor([9, 10, 5, 6], dtype=torch.int32),
+        pages=None,
+        placement=placement,
+        logits_dtype=torch.float32,
+    )
+    metadata = object()
+    record = SparseMQADecodeIndex(
+        dcp_index=index, source=metadata, q_len_per_req=2, capturing=False
+    )
+    same = dict(
+        is_draft=False,
+        metadata=metadata,
+        placement=placement,
+        page_table=page_table,
+        rows=rows,
+        q_len_per_req=2,
+        capturing=False,
+    )
+    assert _reusable_decode_index(record, **same) is index
+    other_rank = CachePlacement(
+        block_granularity=64, virtual_block_count=8, group=(0, 1), rank=1
+    )
+    for change in (
+        {"is_draft": True},
+        {"metadata": object()},
+        {"capturing": True},
+        {"q_len_per_req": 1},
+        {"rows": 2},
+        {"page_table": page_table.clone()},
+        {"placement": other_rank},
+    ):
+        assert _reusable_decode_index(record, **{**same, **change}) is None
+    assert _reusable_decode_index(None, **same) is None
 
 
 def test_nemochonk_cache_refuses_a_bf16_gdp_state() -> None:

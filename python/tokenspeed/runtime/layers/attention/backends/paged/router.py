@@ -1321,6 +1321,11 @@ class CacheGroupRouter(AttentionBackend):
             *args, **kwargs
         )
 
+    def forward_sparse_decode(self, *args, **kwargs):
+        return self._sole_leaf("forward_sparse_decode").forward_sparse_decode(
+            *args, **kwargs
+        )
+
     # ------------------------------------------------------------------
     # DSA query-shard surface: a sparse-attention model's own top-k over KVP
     # pages reads the sharded extend's request groups and gathers each
