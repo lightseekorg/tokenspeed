@@ -136,6 +136,9 @@ class SamplingBackendConfig:
     tp_group: tuple[int, ...] | None = None
     enable_tp_sync: bool = True
 
+    # Optional peer role. Standalone samplers have no PD peer.
+    disaggregation_mode: str | None = None
+
     @classmethod
     def from_server_args(
         cls,
@@ -163,6 +166,7 @@ class SamplingBackendConfig:
             ),
             sampling_stream=server_args.sampling_stream,
             logprob_order=server_args.logprob_order,
+            disaggregation_mode=server_args.disaggregation_mode,
             npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
             enable_nan_detection=server_args.enable_nan_detection,
             enable_output_logprobs=server_args.enable_output_logprobs,
@@ -646,6 +650,24 @@ class SamplingBackend(ABC):
         Stateless or unsupported backends ignore this; DP-capable backends
         override it to initialize backend-local communication buffers.
         """
+
+    def create_draft_sampler(
+        self, *, runtime_states, input_buffers, spec_num_tokens, vocab_map
+    ):
+        """Pair the proposal writer with the verifier and its random streams."""
+        from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+            DraftProposalSampler,
+        )
+
+        return DraftProposalSampler(
+            pools=self.speculative_sampling_pools(),
+            runtime_states=runtime_states,
+            input_buffers=input_buffers,
+            spec_num_tokens=spec_num_tokens,
+            sampling_stream=self.config.sampling_stream,
+            vocab_map=vocab_map,
+            device=runtime_states.draft_probs.device,
+        )
 
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
         """The pool-indexed scalars a chain drafter samples its proposals with.

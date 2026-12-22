@@ -2776,13 +2776,6 @@ class ServerArgs:
 
     def _validate_speculative_sampling(self):
         """Check capabilities that are known before loading the draft model."""
-        if (
-            self.sampling_backend == "ascend_full"
-            and self.speculative_num_draft_tokens > 1
-        ):
-            raise ValueError(
-                "ascend_full has no chain verifier that reads draft probabilities"
-            )
         if self.speculative_draft_tree and self.sampling_backend not in (
             "flashinfer",
             "triton",

@@ -227,14 +227,11 @@ class BaseDrafter:
                 f"one token per step from its own distribution; "
                 f"{type(self).__name__} proposes a whole block greedily"
             )
-        self.draft_sampler = DraftProposalSampler(
-            pools=sampling_backend.speculative_sampling_pools(),
+        self.draft_sampler = sampling_backend.create_draft_sampler(
             runtime_states=self.runtime_states,
             input_buffers=self.input_buffers,
             spec_num_tokens=self.spec_num_tokens,
-            sampling_stream=sampling_backend.config.sampling_stream,
             vocab_map=self.draft_vocab_map(),
-            device=self.runtime_states.draft_probs.device,
         )
         self.require_full_draft_logits()
 
