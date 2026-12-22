@@ -524,6 +524,7 @@ def _rounds(
             max_requests=MAX_BS,
             decode_graph_floors=shape.graph_floors,
             target=(),
+            dp_sampling=False,
         )
     drafter = EagleHarness(
         spec_num_tokens=nodes,
@@ -2131,6 +2132,9 @@ def test_requests_verify_the_full_window_where_widths_cannot_narrow(
         vocab_sharded=vocab_sharded, dp_sampling=dp_sampling
     )
     drafter.wire_target(target)
+    # The drafter reads --dp-sampling from its config, before the executor
+    # sets the target's DP sampling layout up.
+    drafter.harness = replace(drafter.harness, dp_sampling=dp_sampling)
     assert drafter.decode_graph_query_capacities(1) == capacities
     # A batch narrows (at width 4 too) or keeps the full window as one
     # request does.

@@ -190,6 +190,8 @@ class EagleHarnessConfig:
     decode_graph_floors: tuple[tuple[int, int], ...]
     # The target's (model_type, hidden size, layers), keying its default verify caps.
     target: tuple
+    # --dp-sampling: the target's decode logits come in the DP sampling layout.
+    dp_sampling: bool
 
     @classmethod
     def from_server_args(
@@ -210,6 +212,7 @@ class EagleHarnessConfig:
             max_requests=server_args.max_num_seqs,
             decode_graph_floors=decode_graph_floors(server_args),
             target=target_key(model_config.hf_text_config),
+            dp_sampling=server_args.dp_sampling,
         )
 
 

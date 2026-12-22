@@ -1164,13 +1164,8 @@ class EagleHarness(Eagle4):
             self.harness.compute_intensity == "chain_intensity"
             or self._device_chain_available
             or self.draft_model_runner.mapping.attn.dp_size > 1
-            or (
-                processor is not None
-                and (
-                    processor.sampled_logits_vocab_sharded
-                    or processor.dp_sampling_enabled
-                )
-            )
+            or self.harness.dp_sampling
+            or (processor is not None and processor.sampled_logits_vocab_sharded)
         )
 
     @override
