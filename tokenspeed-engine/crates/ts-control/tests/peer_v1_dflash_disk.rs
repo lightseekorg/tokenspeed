@@ -1433,7 +1433,6 @@ result = ts.Scheduler(cfg)
                 tokens: Vec::new(),
                 max_tokens: 0,
                 pages: Vec::new(),
-                demote: false,
                 num_tokens: 24,
                 checkpoint: Vec::new(),
                 request_id: String::new(),

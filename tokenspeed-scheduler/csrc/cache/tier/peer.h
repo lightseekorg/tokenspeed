@@ -82,9 +82,9 @@ struct PeerConfig {
     // lease of the reader it replaced. Nonzero and 32-bit: the ids count up
     // from incarnation << 32.
     std::uint64_t incarnation{0};
-    // Holder: leases held at once. A lookup past it is answered with a miss.
+    // Maximum number of simultaneously pinned offers on this member.
     std::int32_t max_leases{0};
-    // Holder: how long a soft pin (a lookup's) and a hard pin last.
+    // Retained for configuration compatibility. Rust owns offer deadlines.
     std::int64_t soft_pin_us{0};
     std::int64_t hard_pin_us{0};
     // Reader: how long a request waits for a lookup's answer.
@@ -151,19 +151,11 @@ struct PeerLookupRequest {
     bool operator==(const PeerLookupRequest&) const = default;
 };
 
-enum class PeerAnswerKind { kLookup, kPin, kRelease };
-
-// Holder -> reader, answered at once from the holder's cache as it stands,
-// without a scheduling round: a lookup's answer carries the boundary the
-// holder can resume the prompt at (0: a miss) and the pages to read; a pin's,
-// whether those pages are still the ones (held: true); a release's, whether
-// the pages stayed untouched from the pin to the release.
+// A read-only lookup result. Only an exact PIN acquires the listed pages.
 struct PeerAnswer {
     PeerLeaseId lease;
-    PeerAnswerKind kind{PeerAnswerKind::kLookup};
     std::int32_t num_tokens{0};
     std::vector<PeerPage> pages;
-    bool held{false};
 
     bool operator==(const PeerAnswer&) const = default;
 };
@@ -187,36 +179,17 @@ struct PeerFetchOperation {
 
 namespace cache {
 
-// The peer clock, agreed by the replica's members; it times leases and waits.
-// Setting expire=false advances peer_now_us_ without sweeping leases/waits yet
-// so holder events answered against the pre-tick state (Lookup, Pin, Release)
-// can be applied at now_us before expiration runs.
+// The replica's agreed clock advances reader waits and Host ready holds.
 struct PeerTick {
     std::int64_t now_us{0};
-    bool expire{true};
 };
 
-// Holder: a reader's lookup, pin and release, as every member applies them
-// at the head of the round after the holder answered them: the lookup's soft
-// pin, the pin's block references, the release's demotion.
+// A holder probes the prompt and revalidates the offered checkpoint at PIN.
 struct PeerLookup {
     PeerLeaseId lease;
     std::vector<std::string> prefix_hashes;
     std::vector<std::int32_t> tokens;
     std::int32_t max_tokens{0};
-};
-struct PeerPin {
-    PeerLeaseId lease;
-    // The boundary and pages the holder told the reader it may read: the pin
-    // holds exactly these, or nothing.
-    std::int32_t num_tokens{0};
-    std::vector<PeerPage> pages;
-};
-struct PeerRelease {
-    PeerLeaseId lease;
-    // The reader read and published the whole pinned prefix: the holder's
-    // copy becomes the spare one.
-    bool demote{false};
 };
 
 // Reader: a lookup's answer, and a landing's outcome: the end of the prefix
