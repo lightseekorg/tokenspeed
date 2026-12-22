@@ -540,6 +540,31 @@ def test_build_cli_prices_w0_past_the_capture_size(tmp_path, monkeypatch) -> Non
     assert written["meta"]["full_window_batch_sizes"] == []
 
 
+def test_build_cli_keeps_an_unscored_full_window_row(tmp_path, monkeypatch) -> None:
+    # Cost data from before the full-window record: 96 requests, past the
+    # default capture size of 80, were verified at the full window (16). Its
+    # curve stops at width 8, so the full window scores nothing there; its
+    # row still caps nothing, not reading 64's W=0 below it.
+    data = {bs: _cost([{1: 5.0, 8: 10.0, 16: 12.0}]) for bs in (64, 96)}
+    monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
+    log = tmp_path / "acc.log"
+    log.write_text(
+        "x EAGLE-Harness accept curves: "
+        + _curves(64, 8, 100, 30.0, _w0_logs(64, 9.0)[8]["al"])
+        + " | bs64 w1 100r 9.00ms | "
+        + _curves(96, 8, 100, 30.0, {1: 1.0, 8: 3.0})
+        + "\n"
+    )
+    run = tmp_path / "run"
+    run.mkdir()
+    offline_w.main(["build", "--run-dir", str(run), "--accept-log", str(log)])
+    written = json.loads((run / run_dir_w_table(16)).read_text())
+    assert written["meta"]["full_window_batch_sizes"] == [96]
+    assert written["caps"] == {"64": [0], "96": [16]}
+    table = WTable.from_json(written)
+    assert table.w0(64, 0) and not table.w0(96, 0) and table.cap(96, 0, 16) == 16
+
+
 def test_the_builder_loads_no_device_kernels() -> None:
     """offline_w runs on hosts without an accelerator: importing it must not
     load tokenspeed_kernel's platform or ops (they need a device)."""

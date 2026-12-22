@@ -82,7 +82,8 @@ takes those so.
 Without W=0 logs no entry is W=0.
 
 Batch sizes the logs or the cost data miss get no row (a batch reads its
-nearest lower row); rows equal to the one below them, leading uncapped rows
+nearest lower row), except full-window batches with cost data, which keep an
+uncapped row; rows equal to the one below them, leading uncapped rows
 and trailing equal buckets are dropped (the table reads the same).
 """
 
@@ -227,8 +228,8 @@ def build_w_table(
     instead (the widths past it ran on wider graphs). A batch in
     ``full_window`` (the batch sizes the cost data measured at the full
     window) forwards the full window at every width, so it scores the full
-    window alone (its curve must reach ``verify_num``), and its row caps
-    nothing.
+    window alone, and its row caps nothing (also when its curve does not
+    reach ``verify_num``).
     A W=0 round (logged at width 1, well measured) accepts the root alone in
     its logged time plus ``root(L) - root(0)``, the one-row root decode's
     cost (``BatchCost.root_decode``; ``cost(1, L) - cost(1, 0)`` on cost
@@ -342,6 +343,15 @@ def build_w_table(
             if not rows[i][2][k]:
                 break
             table_rows[i][1][k] = 0
+    # A full-window batch caps nothing, scored or not (say its curve stops
+    # short of the window): its row keeps the caps and W=0 below it out.
+    scored = {bs for bs, _ in table_rows}
+    table_rows += [
+        (bs, [verify_num] * buckets)
+        for bs in cost_data
+        if bs in full_window and bs not in scored
+    ]
+    table_rows.sort()
     return (
         WTable(step=step, rows=tuple((bs, tuple(row)) for bs, row in table_rows)),
         report,
