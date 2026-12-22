@@ -26,6 +26,9 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import os
+import subprocess
+import sys
+import textwrap
 from datetime import timedelta
 
 import muse_spark_reference as ref
@@ -51,6 +54,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     attention,
+    attn_tail,
     draft_context,
     layer,
     moe_experts,
@@ -884,6 +888,7 @@ def _zero_shard_worker(
             own_qkvg=True,
             next_qkvg=False,
             check_parity=False,
+            standins=standins.absent_ranks(present),
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         ghost = torch.zeros_like(scratch)
@@ -936,6 +941,7 @@ def _zero_shard_worker(
             stuck_rec=None,
             check_parity=False,
             compile_only=False,
+            standins=standins.absent_ranks(present),
         )
         torch.cuda.synchronize()
         dist.barrier()
@@ -1100,8 +1106,10 @@ def _two_requests_worker(
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, dev)
         me = rank
+        absent = ()
         if present is not None:
             rank = present[me]  # the rank program this process runs
+            absent = standins.absent_ranks(present)
         plan = layer.layer_plan(
             full=full,
             rows=2 * rows,
@@ -1156,6 +1164,7 @@ def _two_requests_worker(
                     own_qkvg=True,
                     next_qkvg=False,
                     check_parity=False,
+                    standins=absent,
                 )
                 lay = 1 if full else 2
                 standins.standin_fill(
@@ -1196,6 +1205,7 @@ def _two_requests_worker(
                 # Repeats one layer between barriers (see _worker).
                 check_parity=False,
                 compile_only=False,
+                standins=absent,
             )
             torch.cuda.synchronize()
             dist.barrier()
@@ -1707,6 +1717,309 @@ def test_graph_replays_match_eager_launches():
         mp.spawn(_graph_worker, args=(init_method, 3000), nprocs=WORLD, join=True)
 
 
+# (rows, chain) of the launches of _widths_worker, back to back on one
+# scratch, the kinds of layer alternating: two requests' 16 rows, one's 8, one
+# decode row. The fixed regions (layer.FIXED) do not move with the rows, so
+# each launch finds ffz, ffzs and rz as the one before left them: every ffz
+# and rz word zero (each out or comb task zeroes the words it read), and the
+# sums of the last launch's rows still set in ffzs, until this launch's
+# comb1 zeroes them.
+_WIDTHS = ((16, 8), (8, 8), (16, 8), (1, 1), (16, 8))
+
+
+def _widths_worker(rank: int, init_method: str, first_full: bool, out: str) -> None:
+    """Run the launches of _WIDTHS twice on every rank: each alone on a
+    zeroed scratch, with barriers around it; then all back to back on one
+    scratch with nothing between them, so a rank may start the next launch
+    while its peers still finish the last. Past one row a launch ends with
+    the next layer's projection (qnext, 8 out tasks a row that publish), as
+    served; a decode row has 16 out tasks a row. Each launch's outputs and
+    KV cache writes must match. Saves rank 0's scratch after the back to
+    back launches to ``out`` (the stale-sums fault of
+    test_launches_of_every_width_back_to_back_match_fresh_scratch)."""
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=WORLD,
+        timeout=timedelta(seconds=900),
+    )
+    try:
+        dev = torch.device(f"cuda:{rank}")
+        ctx = get_or_create_context(heap_size=256 << 20)
+        group = IrisGroup(ctx, dist.group.WORLD, rank, dev)
+        widest = max(rows for rows, _ in _WIDTHS)
+        lengths = (3000, 3100)  # request b's length before its rows
+        ends = [n + widest - 1 for n in lengths]
+        sh = inputs.layer_shared(42, lengths[0], widest)
+        packs = {
+            full: _pack(rank, dev, sh, max(ends), full, FULL_MODEL)
+            for full in (False, True)
+        }
+        w = inputs.layer_rank_weights(rank, 3 * max(ends))
+        cos_sin = ref.rope_table(max(ends) + 1).to(dev)
+        own = slice(rank * OWNED, (rank + 1) * OWNED)
+        proj = torch.zeros(2, widest, int(PROJ_WORDS), dtype=torch.int32, device=dev)
+        launches = []
+        for i, (rows, chain) in enumerate(_WIDTHS):
+            requests = rows // chain
+            g = inputs.layer_shared(100 + i, lengths[0], rows)
+            # Request b's pages follow request b - 1's.
+            tables, first = [], 1
+            for b in range(requests):
+                pages = (lengths[b] + chain - 1 + 63) // 64
+                tables.append(torch.arange(first, first + pages, dtype=torch.int32))
+                first += pages
+            table = torch.zeros(
+                requests, max(len(t) for t in tables), dtype=torch.int32
+            )
+            for b, t in enumerate(tables):
+                table[b, : len(t)] = t
+            pos = torch.cat(
+                [
+                    torch.arange(lengths[b] - 1, lengths[b] - 1 + chain)
+                    for b in range(requests)
+                ]
+            )
+            slot = torch.cat(
+                [
+                    t[q // 64].long() * 64 + q % 64
+                    for t, q in zip(tables, pos.view(requests, chain))
+                ]
+            )
+            launches.append(
+                dict(
+                    rows=rows,
+                    chain=chain,
+                    full=first_full == (i % 2 == 0),
+                    layer=i + 1,  # the peer regions' parity alternates
+                    h=g["h"][:, own].contiguous().to(dev),
+                    a=g["a_in"].to(dev),
+                    seq_len=(pos + 1).to(torch.int32).to(dev),
+                    slot=slot.to(dev),
+                    page_table=table.to(dev),
+                )
+            )
+        plan = layer.layer_plan(
+            full=first_full,
+            rows=widest,
+            chain=8,
+            warm_next=False,
+            own_qkvg=True,
+            next_qkvg=True,
+            check_parity=True,
+        )
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+
+        def launch(x, step, caches, compile_only=False):
+            qnext = x["rows"] > 1
+            h_out = torch.empty(x["rows"], OWNED, device=dev)
+            a_out = torch.empty(x["rows"], HIDDEN, dtype=torch.bfloat16, device=dev)
+            layer.launch_gluon_muse_spark_layer_gfx950(
+                packs[x["full"]],
+                h=x["h"],
+                a=x["a"],
+                h_out=h_out,
+                a_out=a_out,
+                seq_len=x["seq_len"],
+                slot=x["slot"],
+                page_table=x["page_table"],
+                k_cache=caches[0],
+                v_cache=caches[1],
+                cos_sin=cos_sin,
+                scratch=scratch,
+                step=step,
+                peer_bases=group.bases,
+                layer=x["layer"],
+                chain=x["chain"],
+                whole_rows=False,
+                tap=None,
+                tap_slot=None,
+                # qnext projects with this layer's weights: nothing reads it.
+                warm_next=packs[x["full"]] if qnext else None,
+                proj_in=None,
+                proj_out=proj[x["layer"] & 1] if qnext else None,
+                trace_buf=None,
+                stuck_rec=None,
+                check_parity=True,
+                compile_only=compile_only,
+            )
+            return h_out, a_out
+
+        def fresh_caches():
+            return [[w["k_cache"].to(dev), w["v_cache"].to(dev)] for _ in launches]
+
+        group.finish_prepare()
+        step = torch.full((1,), 3, dtype=torch.int32, device=dev)
+        # Every rank compiles before any launches (a launch polls its peers).
+        for x, caches in zip(launches, fresh_caches()):
+            launch(x, step, caches, compile_only=True)
+        torch.cuda.synchronize()
+        dist.barrier()
+        alone_caches, want = fresh_caches(), []
+        for x, caches in zip(launches, alone_caches):
+            scratch.zero_()
+            torch.cuda.synchronize()
+            dist.barrier()
+            want.append(launch(x, step, caches))
+            torch.cuda.synchronize()
+            dist.barrier()
+        scratch.zero_()
+        torch.cuda.synchronize()
+        dist.barrier()
+        # Back to back under the next step's tags.
+        step.fill_(4)
+        chained_caches = fresh_caches()
+        got = [launch(x, step, c) for x, c in zip(launches, chained_caches)]
+        torch.cuda.synchronize()
+        dist.barrier()
+        for i, x in enumerate(launches):
+            name = f"launch {i}: {x['rows']} rows, full {x['full']}"
+            assert torch.equal(got[i][0], want[i][0]), f"{name}: residual"
+            assert torch.equal(got[i][1], want[i][1]), f"{name}: next input"
+            for c in range(2):
+                assert torch.equal(chained_caches[i][c], alone_caches[i][c]), name
+        # The out tasks zeroed every ffz word they read, and the 8-row
+        # launch's comb tasks every rz word (no launch leaves a word of either
+        # set); the last launch's 16 rows of ffzs hold the sums.
+        words = scratch.view(torch.int32)
+        for region in moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS:
+            n = moe_tail.fixed_row_words(region)
+            at = 2 * plan.offset(region)
+            held = words[at : at + layer.MAX_ROWS * n].view(-1, n)
+            if region == "ffzs":
+                assert torch.all(held != 0), int((held == 0).sum())
+            else:
+                assert not held.any(), (region, int(held.count_nonzero()))
+        if rank == 0:
+            torch.save(scratch.cpu(), os.path.join(out, "scratch0.pt"))
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+# The stale-sums fault of
+# test_launches_of_every_width_back_to_back_match_fresh_scratch: the out
+# tasks of the next 16-row launch on rank 0's scratch as the back to back
+# launches left it (the sums of the last launch still in ffzs), with alpha h'
+# of every row in ffz (tail2's, which comes before comb1) but no p word.
+# The out tasks must not complete: their spin waits for p, so they trap and
+# record the p words they waited for.
+_STALE_SUMS = textwrap.dedent("""
+    import sys
+    import torch
+    from tokenspeed_kernel_amd._extern import extern_compile_options
+    from tokenspeed_kernel_amd._triton import gl, gluon
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, stuck
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
+        attn_tail,
+        layer,
+        moe_tail,
+    )
+
+    @gluon.jit
+    def _out_kernel(scratch, step_ptr, rec, gains, a_out, h_next, PLAN: gl.constexpr):
+        mb = mailbox.Mailbox(
+            scratch, mailbox.launch_tag(step_ptr, 6), PLAN, None, None, rec
+        )
+        task, active = schedule.stage_task(PLAN, "out")
+        if active:
+            moe_tail.out_stage(
+                mb, task, gains, gains, gains, a_out, h_next, h_next, 0, 0,
+                0, False, False, 8, True, "out",
+            )
+
+    full = sys.argv[3] == "1"
+    plan = layer.layer_plan(
+        full=full, rows=16, chain=8, warm_next=False, own_qkvg=True,
+        next_qkvg=True, check_parity=True, poll_check=64, poll_timeout_shift=10,
+    ).only(("out",))
+    scratch = torch.load(sys.argv[2]).cuda()
+    words = scratch.view(torch.int32)
+    n = int(attn_tail.FFZ_ROW_WORDS)
+    ffz = 2 * plan.offset("ffz")
+    for row in range(16):
+        # alpha h' (1.0) of every column: zero-sentinel words, ~1.0f.
+        at = ffz + row * n + int(attn_tail.FFZ_AH_AT)
+        words[at : at + 8192] = ~torch.ones(8192, device="cuda").view(torch.int32)
+    buf = stuck.stuck_buffer(plan.grid, 8, sys.argv[1], scratch.data_ptr(), 0)
+    gains = torch.ones(8192, device="cuda")
+    a_out = torch.zeros(16, 8192, dtype=torch.bfloat16, device="cuda")
+    h_next = torch.zeros(16, 1024, device="cuda")
+    step = torch.full((1,), 7, dtype=torch.int32, device="cuda")
+    _out_kernel[(plan.grid,)](
+        scratch, step, buf.tensor, gains, a_out, h_next, plan.key, num_warps=8,
+        **extern_compile_options(),
+    )
+    torch.cuda.synchronize()
+    print("the out tasks returned")
+    """)
+
+
+@pytest.mark.parametrize(
+    "first_full", [False, True], ids=["sliding_first", "full_first"]
+)
+def test_launches_of_every_width_back_to_back_match_fresh_scratch(tmp_path, first_full):
+    """Launches of 16, 8, 16, 1 and 16 rows, the kinds of layer alternating,
+    run back to back on one scratch with nothing between them, give the
+    bits of each launch alone on a zeroed scratch (:func:`_widths_worker`).
+    Then the stale-sums fault (_STALE_SUMS): out tasks that find the last
+    launch's sums and this launch's alpha h' but no p word must wait for p
+    and trap, not complete with the old sums."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _widths_worker,
+            args=(init_method, first_full, str(tmp_path)),
+            nprocs=WORLD,
+            join=True,
+        )
+    script = tmp_path / "stale_sums.py"  # a JIT function needs a file
+    script.write_text(_STALE_SUMS)
+    record = tmp_path / "stale_sums.rec"
+    # The last launch of _WIDTHS (16 rows) has the first kind.
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            str(record),
+            str(tmp_path / "scratch0.pt"),
+            "1" if first_full else "0",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode != 0, result.stdout
+    assert "the out tasks returned" not in result.stdout
+    plan = layer.layer_plan(
+        full=first_full,
+        rows=16,
+        chain=8,
+        warm_next=False,
+        own_qkvg=True,
+        next_qkvg=True,
+        check_parity=True,
+        poll_check=64,
+        poll_timeout_shift=10,
+    ).only(("out",))
+    t = stuck.read_file(str(record))
+    recs = stuck.records(t)
+    assert recs, result.stderr
+    scratch_ptr = stuck.header(t)["scratch_ptr"]
+    n = int(attn_tail.FFZ_ROW_WORDS)
+    for rec in recs:
+        # Every wait is for a p word of ffz, none for alpha h' or the sums.
+        word, rem = divmod(rec["address"] - scratch_ptr - 8 * plan.offset("ffz"), 4)
+        assert rem == 0 and 0 <= word < layer.MAX_ROWS * n, rec
+        assert word % n < int(attn_tail.FFZ_AH_AT), (word // n, word % n)
+        assert rec["observed"] == 0 and rec["expected"] == launch_tag(7, 6), rec
+    lines = stuck.decode(t, lambda lay: [plan] if lay == 6 else [])
+    assert all("stage out waited for region ffz word" in line for line in lines)
+
+
 # (warm, own q | k | v, next layer's q | k | v) of the sliding and the full
 # plan: the warm stage or not (the last fused layer has none), and past one
 # row the launches of a run that hand the projection on (qnext).
@@ -1719,8 +2032,8 @@ _VARIANTS = [
     ((False, False, False), (False, True, True)),
 ]
 # Row counts by placement and region set: one row (BASES), up to 8 rows
-# (CHAINED_BASES), past 8 rows (WIDE, WIDE_SLIDING, and the ffn words and
-# flags), and the ends of each.
+# (CHAINED_BASES), past 8 rows (WIDE, WIDE_SLIDING, and the flag poll
+# loop), and the ends of each.
 _PLAN_ROWS = [1, 2, 8, 9, layer.MAX_ROWS]
 
 
@@ -1757,10 +2070,12 @@ def test_both_kinds_of_layer_lay_the_scratch_out_alike(
     assert sliding.regions == full.regions
     assert sliding.peers == full.peers
     assert sliding.row_pairs == full.row_pairs
-    for name, _ in sliding.regions:
+    assert sliding.fixed == full.fixed
+    for name, _ in sliding.regions + sliding.fixed:
         assert sliding.offset(name) == full.offset(name), name
     for name in sliding.peers:
-        assert sliding.peer_copy(name) == full.peer_copy(name), name
+        if not sliding.is_fixed(name):  # a fixed peer region has one copy
+            assert sliding.peer_copy(name) == full.peer_copy(name), name
 
 
 def _launch_shapes() -> list[tuple[int, int]]:
@@ -1785,7 +2100,10 @@ def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
     that grows moves FIXED_BASE, so no fixed region overlaps any plan's
     rows. The scratch holds them. On a sliding layer the attention hands
     off through zero-sentinel words from chains of 3 tokens up to 8 rows,
-    the rows part_zs holds; a full layer keeps the flag."""
+    the rows part_zs holds; a full layer keeps the flag. The MoE tail hands
+    p, alpha h' and the sums to the out tasks through ffz and ffzs, and from
+    2 to 8 rows ex2 hands its partials to comb1 through rz (rr otherwise):
+    fixed peer regions of MAX_ROWS rows."""
     largest = 0
     for rows, chain in _launch_shapes():
         for warm_next, own_qkvg, next_qkvg in itertools.product(
@@ -1804,6 +2122,7 @@ def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
             )
             assert plan.fixed == layer.FIXED
             assert plan.fixed_base == layer.FIXED_BASE
+            assert plan.peers[-3:] == moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS
             assert rows * plan.row_pairs <= layer.FIXED_BASE
             largest = max(largest, rows * plan.row_pairs)
             assert plan.offset("part_zs") == layer.FIXED_BASE
@@ -1814,11 +2133,22 @@ def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
             assert ("part_zs" in plan.stage("attn").writes) == zs
             assert ("part_zs" in plan.stage("merge").reads) == zs
             assert ("pflag" in plan.stage("attn").writes) != zs
+            partials = ("rz",) if 1 < rows <= 8 else ("rr",)
+            assert plan.stage("ex2").writes == partials
+            assert plan.stage("comb1").reads == partials + ("route",)
     # The serving layout (no parity pair) fits below the bench's.
     if check_parity:
         assert largest == layer.FIXED_BASE
     words = 2 * dict(layer.FIXED)["part_zs"]
     assert words == attention.ZS_ROWS * layer.FULL_SPLITS * 2 * 8 * 64
+    # A row of ffz: p's BF16 pairs, then alpha h' (FP32), a word a column;
+    # of ffzs: the 4 sums of every rank's 64 unpool tasks.
+    assert 2 * dict(layer.FIXED)["ffz"] == layer.MAX_ROWS * (HIDDEN // 2 + HIDDEN)
+    assert 2 * dict(layer.FIXED)["ffzs"] == layer.MAX_ROWS * WORLD * 64 * 4
+    # Of rz: every source rank's BF16 pairs of the rank's 512 pooled columns
+    # for each of the 8 routes; past ffzs, so no other fixed region moves.
+    assert 2 * dict(layer.FIXED)["rz"] == layer.MAX_ROWS * WORLD * 8 * 512 // 2
+    assert [name for name, _ in layer.FIXED][-3:] == ["ffz", "ffzs", "rz"]
 
 
 @pytest.mark.parametrize(
@@ -1879,7 +2209,9 @@ def test_peer_regions_split_into_rank_ordered_blocks_without_gaps(
     """A launch with absent ranks (the layer bench's --gpus 1, 2 or 4) fills
     their share of every peer region from :func:`moe_tail.rank_blocks`: the
     blocks must cover each region's row exactly once, in order, and split
-    evenly over the ranks, or the present ranks poll pairs nobody writes."""
+    evenly over the ranks, or the present ranks poll pairs nobody writes.
+    A fixed peer region's blocks count words (moe_tail.fixed_row_words a
+    row), and a rank's share is whole pairs (the bench writes pairs)."""
     plan = layer.layer_plan(
         full=full,
         rows=rows,
@@ -1891,12 +2223,81 @@ def test_peer_regions_split_into_rank_ordered_blocks_without_gaps(
     )
     sizes = dict(plan.regions)
     for name in plan.peers:
+        fixed = plan.is_fixed(name)
+        size = moe_tail.fixed_row_words(name) if fixed else sizes[name]
+        unit = 2 * WORLD if fixed else WORLD
         at = 0
-        for start, pairs in moe_tail.rank_blocks(name, sizes[name]):
+        for start, n in moe_tail.rank_blocks(name, size):
             assert start == at, (name, start, at)
-            assert pairs > 0 and pairs % WORLD == 0, (name, start, pairs)
-            at = start + pairs
-        assert at == sizes[name], (name, at, sizes[name])
+            assert n > 0 and n % unit == 0, (name, start, n)
+            at = start + n
+        assert at == size, (name, at, size)
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool):
+    """An out task reads its row's sums in ffzs after one spin on its ffz
+    words, and only a p word there shows that the sums are this launch's:
+    an unpool task puts p after its poll of cmb, which comes after the
+    row's comb1 tasks zeroed the sums (moe_tail). tail2 puts alpha h'
+    before comb1, so alpha h' proves nothing. So every lane of every out
+    task's spin must hold a p word of the row whose sums it reads, in every
+    layer plan: the test lists each out task with a lane that holds none
+    (moe_tail.out_pairs and out_spin_index: lane j holds pair
+    t out_pairs + j mod out_pairs). With stand-ins the host writes the
+    absent ranks' p words, so out also polls cmb: the plan reads it."""
+    n, ah = int(attn_tail.FFZ_ROW_WORDS), int(attn_tail.FFZ_AH_AT)
+    lanes = torch.arange(64 * layer.WAVES)
+    without = []
+    for rows, chain in _launch_shapes():
+        for warm_next, own_qkvg, next_qkvg in itertools.product(
+            (False, True), repeat=3
+        ):
+            if next_qkvg and (rows == 1 or warm_next):
+                continue
+            plan = layer.layer_plan(
+                full=full,
+                rows=rows,
+                chain=chain,
+                warm_next=warm_next,
+                own_qkvg=own_qkvg,
+                next_qkvg=next_qkvg,
+                check_parity=False,
+            )
+            names = [stage.name for stage in plan.stages]
+            order = [names.index(x) for x in ("tail2", "comb1", "comb2", "unpool")]
+            assert order == sorted(order) and order[-1] < names.index("out")
+            assert [x for x in names if plan.stage(x).rearms] == ["comb1"]
+            assert plan.stage("comb1").rearms == ("ffzs",)
+            assert plan.stage("comb2").writes == ("cmb",)
+            assert "cmb" in plan.stage("unpool").reads
+            writers = {
+                r: [x for x in names if r in plan.stage(x).writes]
+                for r in moe_tail.FIXED_PEERS
+            }
+            assert writers == {"ffz": ["tail2", "unpool"], "ffzs": ["unpool"]}
+            out = plan.stage("out")
+            assert out.reads == moe_tail.FIXED_PEERS
+            per_row = out.tasks // rows
+            pairs = moe_tail.out_pairs(per_row)
+            for task in range(out.tasks):
+                row, t = divmod(task, per_row)
+                i = t * pairs + lanes % pairs
+                p_at = row * n + i  # out_spin_index's p words
+                if not torch.all((p_at >= row * n) & (p_at < row * n + ah)):
+                    without.append((rows, chain, warm_next, own_qkvg, next_qkvg, task))
+    assert not without, without
+    absent = layer.layer_plan(
+        full=full,
+        rows=8,
+        chain=8,
+        warm_next=False,
+        own_qkvg=True,
+        next_qkvg=False,
+        check_parity=False,
+        standins=(2, 3, 4, 5, 6, 7),
+    )
+    assert absent.stage("out").reads == moe_tail.FIXED_PEERS + ("cmb",)
 
 
 @pytest.mark.parametrize("next_qkvg", [False, True])
@@ -2196,8 +2597,8 @@ def test_past_8_rows_a_handed_on_sliding_launch_runs_head_after_attn(
 
 
 # Every count of present GPUs with every launch width (one row, a request's
-# 8 rows, two requests' 16 rows, which add the ffn flags), the kinds of
-# layer alternating: both lay the scratch out alike (see
+# 8 rows, two requests' 16 rows), the kinds of layer alternating: both lay
+# the scratch out alike (see
 # test_both_kinds_of_layer_lay_the_scratch_out_alike).
 @pytest.mark.parametrize(
     "rows, requests, full, gpus",
@@ -2221,7 +2622,11 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
     of every peer region before a launch. A flag pair there must read
     exactly ``(tag << 32) | 1``, as ``raise_flag_peers`` writes it, from
     the first launch on: ``Mailbox.poll_flags`` waits for that value, so a
-    ghost flag of payload 0 stops the launch."""
+    ghost flag of payload 0 stops the launch. A word of a fixed peer region
+    that the launch reads (ffz, ffzs, and rz from 2 to 8 rows: zero-sentinel
+    words, one copy) must read all ones, a word of value 0, whatever the
+    payloads and the tag: a zero word there would read as not yet written,
+    and its readers would wait for it."""
     plan = layer.layer_plan(
         full=full,
         rows=rows,
@@ -2230,8 +2635,9 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
         own_qkvg=True,
         next_qkvg=False,
         check_parity=False,
+        standins=tuple(range(gpus, WORLD)),
     )
-    assert "xflag" in plan.flags and ("ffnf" in plan.flags) == (rows > 8)
+    assert plan.flags == ("xflag",)
     tag = 0x1234ABCD
     sizes = dict(plan.regions)
     for parity in (0, 1):
@@ -2257,9 +2663,77 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
                             assert torch.all(
                                 scratch[at : at + seg] == (tag << 32) | 1
                             ), (name, row, rank)
+            words = scratch.view(torch.int32)
+            read = {r for stage in plan.stages for r in stage.reads}
+            for name in moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS:
+                if name not in read:
+                    continue  # rz at one row and past 8 rows
+                n = moe_tail.fixed_row_words(name)
+                for row in range(rows):
+                    base = 2 * plan.offset(name) + row * n
+                    for start, count in moe_tail.rank_blocks(name, n):
+                        seg = count // WORLD
+                        for rank in range(WORLD):
+                            at = base + start + rank * seg
+                            got = words[at : at + seg]
+                            if rank < gpus:  # the present ranks' own puts
+                                assert not got.any(), (name, row, rank)
+                            else:
+                                assert torch.all(got == -1), (name, row, rank)
 
 
-def _absent_ranks_plan(full: bool, rows: int, requests: int):
+# Every width: one row and 16 rows (two requests of 8), which do not read rz,
+# and 2 to 8 rows, which do; both kinds of layer.
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8, 16])
+def test_the_standins_set_fixed_words_only_where_the_launch_reads_them(
+    rows: int, full: bool
+):
+    """The two-GPU tests' stand-ins for the absent ranks
+    (standins.standin_fill, before each launch) set a fixed peer region's
+    words only where a stage of the launch reads that region: there every
+    absent rank's words of every row of the launch are set, and no other
+    word. A reader zeroes the words it read, so a word that no stage of the
+    launch reads would stay set past the launch, and a later launch that
+    reads it would take it as written (rz at one row, which reads rr)."""
+    present = (0, 1)
+    chain = rows if rows <= 8 else 8
+    plan = layer.layer_plan(
+        full=full,
+        rows=rows,
+        chain=chain,
+        warm_next=False,
+        own_qkvg=True,
+        next_qkvg=False,
+        check_parity=False,
+        standins=standins.absent_ranks(present),
+    )
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64)
+    rows_of = [(t // chain, t % chain) for t in range(rows)]
+    standins.standin_fill(scratch, plan, present, rows_of, 5, 1, 1, False)
+    words = scratch.view(torch.int32)
+    read = {r for stage in plan.stages for r in stage.reads}
+    for name, pairs in plan.fixed:
+        if not plan.is_peer(name):
+            continue
+        n = moe_tail.fixed_row_words(name)
+        at = 2 * plan.offset(name)
+        held = words[at : at + 2 * pairs].view(-1, n)
+        if name not in read:
+            assert not held.any(), (name, "not read", int(held.count_nonzero()))
+            continue
+        assert not held[rows:].any(), (name, "rows past the launch's")
+        for start, count in moe_tail.rank_blocks(name, n):
+            seg = count // WORLD
+            for rank in range(WORLD):
+                got = held[:rows, start + rank * seg : start + (rank + 1) * seg]
+                if rank in present:
+                    assert not got.any(), (name, rank)
+                else:
+                    assert torch.all(got != 0), (name, rank)
+
+
+def _absent_ranks_plan(full: bool, rows: int, requests: int, gpus: int):
     """The plan of :func:`_absent_ranks_worker`'s launches."""
     return layer.layer_plan(
         full=full,
@@ -2269,6 +2743,7 @@ def _absent_ranks_plan(full: bool, rows: int, requests: int):
         own_qkvg=True,
         next_qkvg=False,
         check_parity=False,
+        standins=tuple(range(gpus, WORLD)),
     )
 
 
@@ -2300,7 +2775,7 @@ def _absent_ranks_worker(
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, dev)
         n = requests * rows
-        plan = _absent_ranks_plan(full, rows, requests)
+        plan = _absent_ranks_plan(full, rows, requests, gpus)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         ghost = torch.zeros_like(scratch)
         bases = torch.empty(WORLD, dtype=torch.int64, device=dev)
@@ -2367,6 +2842,7 @@ def _absent_ranks_worker(
                 stuck_rec=buf.tensor,
                 check_parity=False,
                 compile_only=False,
+                standins=plan.standins,
             )
             torch.cuda.synchronize()
         stuck.close(buf, remove=False)
@@ -2385,7 +2861,8 @@ def test_launches_with_absent_ranks_reach_every_peer_segment(
     ranks of the TP8 group, every launch must find every pair it polls:
     those the present ranks put to each other (across the GPU links when
     ``gpus`` is 2) and those the absent ranks would have written (each peer
-    region's rank-ordered blocks, the flags past 8 rows, every row).
+    region's rank-ordered blocks, the words of the fixed peer regions, every
+    row).
     Otherwise a poll gives up, records what it waited for and stops the
     kernel. This checks that the launches complete, not their values: the
     absent ranks' payloads are placeholders."""
@@ -2401,7 +2878,7 @@ def test_launches_with_absent_ranks_reach_every_peer_segment(
                 join=True,
             )
     finally:
-        plan = _absent_ranks_plan(full, rows, requests)
+        plan = _absent_ranks_plan(full, rows, requests, gpus)
         for rank in range(gpus):
             record = str(tmp_path / f"rank{rank}.rec")
             if os.path.exists(record):

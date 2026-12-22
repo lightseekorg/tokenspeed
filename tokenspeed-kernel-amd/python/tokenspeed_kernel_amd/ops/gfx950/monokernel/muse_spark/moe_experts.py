@@ -79,8 +79,10 @@ each row's 8 picks as for one row.
   those slots with each slot's weights 4 slots ahead and no poll between
   them. Past one row the gather also keeps each slot's row picks in LDS, so
   a slot reads them in one load rather than a reduction a row. The BF16
-  partials go to the rank that owns those columns (``rr``), which sums the
-  8 ranks' partials.
+  partials go to the rank that owns those columns, which sums the 8 ranks'
+  partials: from 2 to :data:`RZ_ROWS` rows as zero-sentinel words in ``rz``
+  (:data:`RZ_ROW_WORDS`), half the bytes, and otherwise as tagged pairs in
+  ``rr``.
 
 The slot table (:func:`slots`: each pick's slot, whether it owns its
 expert, every row's pick of it) is built once, by one task after the
@@ -132,6 +134,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     scaled_downcast_layout,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     POOLED,
     PRE_EPS,
@@ -229,6 +232,28 @@ OWNED_OUT = gl.constexpr(POOLED // WORLD)  # output columns a rank reduces
 
 
 PEERS = ("rr",)
+# From 2 to RZ_ROWS rows ex2 puts its partials into ``rz`` instead of
+# ``rr`` (:func:`zs_partials`): the same BF16 pair words, [row][source
+# rank][pick][owned column pair], as zero-sentinel words
+# (Mailbox.store_zs_peer), 4 bytes instead of an 8-byte tagged pair. ``rz``
+# is a fixed peer region (moe_tail.RZ_PEERS) of RZ_ROW_WORDS words a row; a
+# word's one reader, the comb task of its columns, zeroes it
+# (moe_tail.comb_stages). ``rr`` keeps its place in every row, so no region
+# moves with the row count. Past RZ_ROWS rows ex2 keeps ``rr``: at 16 rows
+# the zero-sentinel form left the unpool, qnext and out stages waiting for
+# every load in flight on entry.
+RZ_ROW_WORDS = gl.constexpr(int(WORLD) * int(TOP_K) * int(OWNED_OUT) // 2)
+RZ_ROWS = gl.constexpr(8)
+
+
+@gluon.constexpr_function
+def zs_partials(rows) -> bool:
+    """Whether ex2 of a launch of ``rows`` rows puts its partials into
+    ``rz`` (zero-sentinel words) rather than ``rr``: from 2 to
+    :data:`RZ_ROWS` rows."""
+    return 1 < int(rows) <= int(RZ_ROWS)
+
+
 # The slot table (:func:`slot_table_stage`), plain words in row 0 under one
 # flag (sltf): a word a pick (its id, slot, whether it owns its expert, the
 # slot count), then each pick's row picks ``[pick, row]``. Sized for 16
@@ -359,7 +384,11 @@ def stages(
         + exr
         + (
             Stage(
-                "ex2", int(EX2_TASKS), at["ex2"], reads=("route", "h1"), writes=("rr",)
+                "ex2",
+                int(EX2_TASKS),
+                at["ex2"],
+                reads=("route", "h1"),
+                writes=("rz",) if zs_partials(rows) else ("rr",),
             ),
         )
     )
@@ -461,7 +490,7 @@ def slot_table_stage(mb, STAGE: gl.constexpr):
     tp = gl.arange(0, NP, gl.SliceLayout(1, tl))[:, None]
     tr = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
     mb.store_words("slt", SLT_PICKS + tp * RP + tr, table)
-    mb.raise_flag("sltf", 0)
+    puts.raise_flag(mb, "sltf", 0)
     mb.stamp(STAGE, trace.END)
 
 
@@ -1122,7 +1151,7 @@ def xq_stage(mb, task, pre_gain, STAGE: gl.constexpr):
         scales,
         mask=(sr < R) & (sw >= 0),
     )
-    mb.raise_flag("xqf", ks * XQ_GROUPS + grp)
+    puts.raise_flag(mb, "xqf", ks * XQ_GROUPS + grp)
     mb.stamp(STAGE, trace.END)
 
 
@@ -1586,18 +1615,47 @@ def _put_p1(mb, acc, k, blk, ks):
     warp in 16 lanes: one store writes 128 contiguous bytes a row. Each
     warp keeps its own columns, but the conversion moves both of a lane's
     column bits from registers to lanes, which Triton lowers through LDS
-    with a workgroup barrier rather than lane shuffles."""
+    with a workgroup barrier rather than lane shuffles.
+
+    A lane holds rows ``i``, ``i + 4``, ``i + 8`` and ``i + 12`` in its 4
+    registers (``i`` its lane's row). Up to 8 rows the put has no branch
+    around its store (:mod:`puts`); it stores every register it gets, a dead
+    one at an out-of-range offset, so with at most 4 rows it gets the first
+    register alone (:func:`_p1_first_rows`)."""
     cl: gl.constexpr = _p1_layout(gl.num_warps())
     v = gl.convert_layout(acc, cl)
     m = gl.arange(0, M_DUP, gl.SliceLayout(1, cl))[:, None]
     n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, cl))[None, :]
     at = ((k[:, None] * NB1 + blk) * KSPLIT + ks) * BLOCK_N + n
-    mb.put(
-        "p1",
-        mb.row_offset(m) + at,
-        v.to(gl.int32, bitcast=True),
-        mask=(k[:, None] >= 0) & (n >= 0),
-    )
+    if schedule.rows(mb.plan) <= puts.BRANCH_FREE_ROWS:
+        index = mb.row_offset(m) + at
+        words = v.to(gl.int32, bitcast=True)
+        if schedule.rows(mb.plan) <= 4:
+            index = _p1_first_rows(index)
+            words = _p1_first_rows(words)
+            live = _p1_first_rows(k[:, None] + n * 0) >= 0
+        else:
+            live = (k[:, None] >= 0) & (n >= 0)
+        mailbox.put_branch_free(mb, "p1", index, words, mask=live)
+    else:
+        mb.put(
+            "p1",
+            mb.row_offset(m) + at,
+            v.to(gl.int32, bitcast=True),
+            mask=(k[:, None] >= 0) & (n >= 0),
+        )
+
+
+@gluon.jit
+def _p1_first_rows(x):
+    """Rows 0-3 of ``x [M_DUP, BLOCK_N]`` in :func:`_p1_layout`: a lane's
+    first register. This only renames registers (as attention's
+    ``_key_quarters``)."""
+    N: gl.constexpr = x.shape[1]
+    y = gl.reshape(gl.permute(gl.reshape(x, [4, 4, N]), [1, 2, 0]), [4, N, 2, 2])
+    y, _ = gl.split(y)  # register % 2 == 0
+    y, _ = gl.split(y)  # register // 2 == 0
+    return y
 
 
 @gluon.jit
@@ -1867,7 +1925,8 @@ def _ex1_epilogue(mb, total, rows_a, rows_b, table, c):
         _ex1_picks(rows_a, table, R, gl.SliceLayout(1, wl))[:, None],
         _ex1_picks(rows_b, table, R, gl.SliceLayout(1, wl))[:, None],
     )
-    mb.put(
+    puts.put(
+        mb,
         "h1",
         mb.row_offset(m) + pick * H1W + c * WI + w % WI,
         words,
@@ -1884,7 +1943,8 @@ def _ex1_epilogue(mb, total, rows_a, rows_b, table, c):
         _ex1_picks(rows_a, table, R, gl.SliceLayout(1, s2))[:, None],
         _ex1_picks(rows_b, table, R, gl.SliceLayout(1, s2))[:, None],
     )
-    mb.put(
+    puts.put(
+        mb,
         "h1",
         mb.row_offset(ms) + pick_s * H1W + INTER // 8 + c,
         sv,
@@ -2526,7 +2586,8 @@ def exr_stage(mb, task, union, STAGE: gl.constexpr):
         wl: gl.constexpr = words.type.layout
         row, pick, routed = _slot_rows(mb, picks, RP, gl.SliceLayout(1, wl))
         w = gl.arange(0, BLOCK_N // 16, gl.SliceLayout(0, wl))[None, :]
-        mb.put(
+        puts.put(
+            mb,
             "h1",
             mb.row_offset(row[:, None])
             + pick[:, None] * H1W
@@ -2540,7 +2601,8 @@ def exr_stage(mb, task, union, STAGE: gl.constexpr):
         lo, hi = gl.split(gl.convert_layout(scales.to(gl.int32), pl2))
         sl: gl.constexpr = lo.type.layout
         row, pick, routed = _slot_rows(mb, picks, RP, sl)
-        mb.put(
+        puts.put(
+            mb,
             "h1",
             mb.row_offset(row) + pick * H1W + INTER // 8 + blk,
             lo | (hi << 8),
@@ -2752,12 +2814,15 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr):
     rl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [gl.num_warps(), 1], [1, 0])
     col = (blk * BLOCK_N) % OWNED_OUT
     R: gl.constexpr = schedule.rows(mb.plan)
+    ZS: gl.constexpr = zs_partials(R)
     if R >= 8:
-        # In the accumulator's layout adjacent lanes hold pairs 16 bytes
-        # apart, so each 8-byte remote store fills half of every segment it
-        # touches. Here lane i holds pair i of a row: one store writes a
-        # row's 64 pairs as 512 contiguous bytes. The same values go to the
-        # same addresses. Below 8 rows the put keeps the accumulator's layout.
+        # In the accumulator's layout adjacent lanes hold values two apart
+        # (rz's 4-byte words 8 bytes apart, rr's 8-byte pairs 16 bytes
+        # apart), so each remote store fills half of every segment it
+        # touches. Here lane i holds value i of a row: one store writes a
+        # row's 64 values contiguously (256 bytes of rz, 512 bytes of rr).
+        # The same values go to the same addresses. Below 8 rows the put
+        # keeps the accumulator's layout.
         cl: gl.constexpr = gl.BlockedLayout(
             [1, 1], [1, 64], [gl.num_warps(), 1], [1, 0]
         )
@@ -2775,13 +2840,21 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr):
             gl.reshape(picks_smem.load(rl), [M_DUP]), gl.SliceLayout(1, wl)
         )[:, None]
     at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
-    mb.put_peer(
-        "rr",
-        owner,
-        mb.row_offset(mm) + at,
-        word,
-        mask=(pick_of >= 0) & (p >= 0),
-    )
+    if ZS:
+        # Zero-sentinel words in rz (zs_partials): the same words at the
+        # same places of row mm, no tag, no wait.
+        mb.store_zs_peer(
+            "rz", owner, mm * RZ_ROW_WORDS + at, word, mask=(pick_of >= 0) & (p >= 0)
+        )
+    else:
+        puts.put_peer(
+            mb,
+            "rr",
+            owner,
+            mb.row_offset(mm) + at,
+            word,
+            mask=(pick_of >= 0) & (p >= 0),
+        )
 
 
 @gluon.jit
@@ -2808,7 +2881,8 @@ def _ex2_compute(mb, task, loads, gathered, RANK: gl.constexpr):
         pick_of = gl.where(mine, picks[r], pick_of)
     col = (blk * BLOCK_N) % OWNED_OUT
     at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
-    mb.put_peer(
+    puts.put_peer(
+        mb,
         "rr",
         owner,
         mb.row_offset(row_of) + at,

@@ -360,29 +360,30 @@ def _regions(rows: int, check_parity: bool) -> tuple[tuple[str, int], ...]:
         + moe_route.regions()
         + moe_pool.regions()
         + moe_experts.regions()
-        + moe_tail.regions(rows)
+        + moe_tail.regions()
         + ((("parity", 1),) if check_parity else ())
     )
 
 
-def _peers(rows: int) -> tuple[str, ...]:
-    return (
-        attn_tail.PEERS
-        + moe_route.PEERS
-        + moe_pool.PEERS
-        + moe_experts.PEERS
-        + moe_tail.peers(rows)
-    )
-
-
-def _flags(rows: int) -> tuple[str, ...]:
-    return attn_tail.FLAGS + moe_tail.flags(rows)
+# The peer regions of a row (the fixed peer regions are moe_tail.FIXED_PEERS
+# and moe_tail.RZ_PEERS).
+PEERS = (
+    attn_tail.PEERS
+    + moe_route.PEERS
+    + moe_pool.PEERS
+    + moe_experts.PEERS
+    + moe_tail.PEERS
+)
+FLAGS = attn_tail.FLAGS
 
 
 # The fixed regions (Plan.fixed) of every layer plan, at the same pairs for
 # every row count: the attention's zero-sentinel words (attention.fixed), for
-# up to attention.ZS_ROWS rows.
-FIXED = attention.fixed(FULL_SPLITS)
+# up to attention.ZS_ROWS rows, and the MoE tail's handoffs to the out tasks
+# and, from 2 to 8 rows, from ex2 to comb1 (moe_tail.fixed, fixed peer
+# regions), for up to MAX_ROWS rows.
+assert int(attn_tail.FFZ_ROWS) == MAX_ROWS
+FIXED = attention.fixed(FULL_SPLITS) + moe_tail.fixed()
 # Their first pair: past the rows of every plan (of each row count, with the
 # parity pair), so that one scratch serves launches of every row count.
 FIXED_BASE = max(
@@ -394,8 +395,8 @@ FIXED_BASE = max(
         rows=rows,
         chain=1,
         world=int(WORLD),
-        peers=_peers(rows),
-        flags=_flags(rows),
+        peers=PEERS,
+        flags=FLAGS,
     ).row_pairs
     for rows in range(1, MAX_ROWS + 1)
 )
@@ -412,6 +413,7 @@ def layer_plan(
     check_parity: bool,
     poll_check: int = DEFAULT_POLL_CHECK,
     poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT,
+    standins: tuple[int, ...] = (),
 ) -> Plan:
     """The plan of a full-attention (``full``) or sliding-window layer for
     ``rows`` token rows: requests of ``chain`` tokens each, 1 for decode,
@@ -426,7 +428,9 @@ def layer_plan(
     launch's parity (``Mailbox.check_parity``); without it, serving's layout
     is the same as with no check at all.
     ``poll_check`` and ``poll_timeout_shift`` select the plan's poll bound;
-    omission uses the production bound."""
+    omission uses the production bound. ``standins``: the ranks that do not
+    run, in a test or bench on fewer GPUs (``Plan.standins``); omission is
+    serving's, every rank runs."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
@@ -501,6 +505,7 @@ def layer_plan(
             rows,
             8 if next_qkvg else 16,
             next_qkvg,
+            bool(standins),
         )
         + (
             qkvg.next_stages(_bases(rows, nq, "qnext", wide_only=wide_only))
@@ -515,12 +520,13 @@ def layer_plan(
         rows=rows,
         chain=chain,
         world=int(WORLD),
-        peers=_peers(rows),
-        flags=_flags(rows),
+        peers=PEERS + moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS,
+        flags=FLAGS,
         fixed=FIXED,
         fixed_base=FIXED_BASE,
         poll_check=poll_check,
         poll_timeout_shift=poll_timeout_shift,
+        standins=standins,
     )
 
 
@@ -769,7 +775,7 @@ def gluon_muse_spark_layer_gfx950(
         attn_tail.oproj_stage(mb, task, w_o, RANK, "oproj")
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
-        attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, RANK)
+        attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK)
     task, active = schedule.stage_task(PLAN, "router")
     if active:
         moe_route.router_stage(
@@ -1004,6 +1010,7 @@ def _launch_layer(
     whole_rows: bool,
     check_parity: bool,
     compile_only: bool,
+    standins: tuple[int, ...] = (),
 ):
     """Launch one layer step of ``rows`` token rows, requests of ``chain``
     tokens (``full``: a
@@ -1020,7 +1027,8 @@ def _launch_layer(
     ``proj_in`` (None: the launch projects its own q | k | v) is the
     projection that the previous launch's qnext tasks stored; with
     ``proj_out`` (and the next layer's fused weight ``next_qkvg``) this
-    launch's qnext tasks store the next layer's projection there."""
+    launch's qnext tasks store the next layer's projection there.
+    ``standins``: the ranks that do not run (``layer_plan``)."""
     plan = layer_plan(
         full=full,
         rows=rows,
@@ -1029,6 +1037,7 @@ def _launch_layer(
         own_qkvg=proj_in is None,
         next_qkvg=proj_out is not None,
         check_parity=check_parity,
+        standins=standins,
     )
     if tap is None:
         tap_args = (attn_ops[0], 0, 0)
@@ -1119,6 +1128,7 @@ def launch_gluon_muse_spark_layer_gfx950(
     stuck_rec,
     check_parity: bool,
     compile_only: bool,
+    standins: tuple[int, ...] = (),
 ):
     """One step of a packed layer (``weights.LayerWeights``) for the rows of
     one or more requests of ``chain`` tokens each: a decode row each, or a
@@ -1179,6 +1189,10 @@ def launch_gluon_muse_spark_layer_gfx950(
         compile_only: Only compile the launch for these operands. A rank's
             launch polls its peers' values for about a minute before it traps,
             so the ranks compile before any of them launches.
+        standins: The ranks that do not run, in a test or bench on fewer
+            GPUs, whose part of every peer region the host writes before
+            each launch (``Plan.standins``). Omission is serving's: every
+            rank runs.
     """
     rows = h.shape[0] if h.dim() == 2 else 0
     owned, hidden = int(OWNED), int(HIDDEN)
@@ -1296,6 +1310,7 @@ def launch_gluon_muse_spark_layer_gfx950(
         whole_rows,
         check_parity,
         compile_only,
+        standins,
     )
 
 

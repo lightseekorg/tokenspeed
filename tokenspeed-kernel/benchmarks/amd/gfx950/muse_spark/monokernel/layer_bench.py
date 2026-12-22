@@ -29,7 +29,10 @@ logical ranks ``--gpus`` to 7 are absent:
 * Before each launch, a fill kernel writes the segment of each absent rank in
   every peer region with the tag of this launch, as if that rank had already
   put. All peer regions are rank-major with equal segments. The payloads are
-  the segment of rank 0, so sums, norms and routing see realistic values.
+  the segment of rank 0, so sums, norms and routing see realistic values,
+  except in the MoE tail's fixed peer regions (ffz, ffzs): there the absent
+  ranks put zeros, so their share of the layer's residual update is zero.
+  The plan names the absent ranks (``Plan.standins``).
 * The present ranks still wait for the real puts of each other, over the
   links when ``--gpus`` is more than 1.
 
@@ -96,7 +99,7 @@ LAUNCHES = 40
 # The trace buffer: [CTA, 4 points per stage, wave] in 10 ns ticks.
 TRACE_SHAPE, TICK_US = (256, 128, 8), 0.01
 POINTS = ("start", "ready", "computed", "end")
-SAVED_REGIONS = ("lg", "lg2", "ss1", "ss2", "hp", "bq", "cmb", "ffn")
+SAVED_REGIONS = ("lg", "lg2", "ss1", "ss2", "hp", "bq", "cmb")
 
 
 def _distinct(plan, scratch, rows: int) -> int:
@@ -261,6 +264,8 @@ def worker(rank: int, port: int, args) -> None:
     # With --shift every launch reads the q | k | v projection that the one
     # before it stored, and ends with the next one's (qnext).
     R = args.requests * args.rows
+    # The ranks the host stands in for: none on 8 GPUs, as served.
+    absent = tuple(range(gpus, TP))
     plan = layer.layer_plan(
         full=args.full,
         rows=R,
@@ -271,6 +276,7 @@ def worker(rank: int, port: int, args) -> None:
         poll_check=args.poll_check,
         poll_timeout_shift=args.poll_timeout_shift,
         check_parity=True,  # as the launches
+        standins=absent,
     )
     proj = torch.zeros(2, R, int(PROJ_WORDS), dtype=torch.int32, device=dev)
     scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
@@ -369,6 +375,7 @@ def worker(rank: int, port: int, args) -> None:
             whole_rows=False,  # the owned residual columns
             check_parity=True,  # the bench's launches alternate
             compile_only=False,
+            standins=absent,
         )
 
     def run(cold: bool) -> None:

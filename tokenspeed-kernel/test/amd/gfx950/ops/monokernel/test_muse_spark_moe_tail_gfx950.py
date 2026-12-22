@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import math
-import socket
 from datetime import timedelta
 
 import muse_spark_reference as ref
@@ -31,13 +30,13 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import fill, payloads  # noqa: E402
+from monokernel_testing import fill, fill_zs, payloads, zs_words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -46,6 +45,8 @@ from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+    attn_tail,
+    moe_experts,
     moe_tail,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
@@ -58,6 +59,27 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
 
 WORLD, HIDDEN, POOLED, TOP_K, OWNED, OWNED_POOL = 8, 8192, 4096, 8, 1024, 512
 ALL = tuple(range(WORLD))
+# The regions of a row: the external inputs, then the MoE tail's own.
+_REGIONS = (
+    ("route", 2 * TOP_K),
+    ("hp", OWNED),
+    ("rr", WORLD * TOP_K * OWNED_POOL // 2),
+) + moe_tail.regions()
+# The fixed regions (ffz, ffzs, rz) sit past the rows of the widest launch. A
+# row holds two copies of each peer region, so the row's pairs come from a
+# plan with _plan's peers.
+_FIXED_BASE = (
+    int(moe_tail.FFZ_ROWS)
+    * Plan(
+        grid=256,
+        stages=(),
+        regions=_REGIONS,
+        rows=1,
+        chain=1,
+        world=WORLD,
+        peers=("rr",) + moe_tail.PEERS,
+    ).row_pairs
+)
 
 
 @gluon.jit
@@ -137,6 +159,67 @@ def _inputs(launch: int, rows: int, present):
     return parts, w, hp, pen, w_post, post, alpha, beta, ing
 
 
+# comb2's weighted route sum is the tree ((p0 + p1) + (p4 + p5)) + ((p2 + p3)
+# + (p6 + p7)) of products p_k = rnd(route_k * scale_k) that no add fuses.
+# The BF16 combined row hides most FP32 roundings of random routes; the routes
+# of these cases show the order and the rounding in the row itself.
+_CRAFTED = ("tree", (0, 1), (2, 3), (4, 5), (6, 7))
+
+
+def _crafted_inputs(launch: int, rows: int):
+    """As :func:`_inputs`, but row ``r``'s route partials (on rank 0; the other
+    ranks put zero) and weights are those of case ``_CRAFTED[(launch * rows +
+    r) % 5]``, also returned for each row:
+
+    * "tree": route 4 = -route 0 and w4 = w0, so p4 = -p0; route 2 so small
+      that |p2| is below half an ULP of p0; the other routes zero. The tree
+      adds p0 and p4 first and gives exactly p2; ``(p0 + p2) + p4`` would
+      give 0.
+    * a first-level pair ``(a, b)``: route b = -route a and wb = wa, the other
+      routes zero. The unfused products cancel exactly; a product fused into
+      the add would leave p_a's rounding error.
+
+    Equal routes up to the sign have equal sums of squares, so equal weights
+    give equal scales."""
+    parts, w, hp, pen, w_post, post, alpha, beta, ing = _inputs(launch, rows, ALL)
+    g = torch.Generator().manual_seed(400 + launch)
+    parts = torch.zeros_like(parts)
+    w = torch.full_like(w, 0.125)
+    cases = []
+    for r in range(rows):
+        case = _CRAFTED[(launch * rows + r) % len(_CRAFTED)]
+        cases.append(case)
+        a, b = (0, 4) if case == "tree" else case
+        # 1 <= |v| < 2: products with the scale are rarely exact.
+        sign = torch.randint(0, 2, (POOLED,), generator=g) * 2 - 1
+        v = (1 + torch.rand(POOLED, generator=g)) * sign
+        parts[r, 0, a] = v.to(torch.bfloat16)
+        parts[r, 0, b] = -parts[r, 0, a]
+        wa = 0.5 if case == "tree" else 0.1 + float(torch.rand(1, generator=g))
+        w[r, a] = w[r, b] = wa
+        if case == "tree":
+            # p2 = 2^-44 pen inv2 w2, about 1e-10 (inv2 = rsqrt(1e-8 + its
+            # tiny mean square)): under half an ULP of p0 (|p0| > 0.1).
+            parts[r, 0, 2] = 2**-44
+            w[r, 2] = 0.25
+    return parts, w, hp, pen, w_post, post, alpha, beta, ing, cases
+
+
+def _check_crafted(cmb, case, parts, w, pen):
+    """The combined row ``cmb`` of crafted ``case`` (:func:`_crafted_inputs`):
+    all zero for a pair; p2, none zero, for the tree (within the rsqrt's and
+    the BF16 rounding's error of its FP64 value)."""
+    got = cmb.double()
+    if case != "tree":
+        assert not got.any(), (case, int(got.count_nonzero()))
+        return
+    lo2 = parts[0, 2].double() * pen.double()  # the rank sum is rank 0's
+    p2 = lo2 * torch.rsqrt(lo2.pow(2).mean() + 1e-8) * float(w[2])
+    assert torch.all(got != 0), int((got == 0).sum())
+    err = (got - p2).abs() / p2.abs()
+    assert torch.all(err <= 2**-7), float(err.max())
+
+
 def _reference(parts, w, pen):
     """The combined row of one row's route partials in FP64, and a bound on
     the kernel's BF16 row's difference from it."""
@@ -202,17 +285,78 @@ def _downstream(cmb, hp, w_post, post, alpha, beta, ing):
     return h2, dh2, a, da + 2**-8 * (a.abs() + da)
 
 
-def _worker(me: int, port: int, rows: int, source_rows: int, out: str, present) -> None:
+def _plan(rows: int, present) -> Plan:
+    """comb1 .. out of ``rows`` rows on 256 CTAs, 16 out tasks a row and no
+    anx publish; ``present``: None, or the two ranks that run (the others
+    are the plan's stand-ins). The route partials are the host's: ``rz``
+    from 2 to 8 rows (moe_experts.zs_partials), ``rr`` otherwise."""
+    partials = "rz" if moe_experts.zs_partials(rows) else "rr"
+    return Plan(
+        grid=256,
+        stages=moe_tail.stages(
+            {"comb": 0, "unpool": 64, "out": 128}, rows, 16, False, present is not None
+        ),
+        regions=_REGIONS,
+        rows=rows,
+        chain=rows,
+        external=("route", "hp", partials),
+        world=WORLD,
+        peers=("rr",) + moe_tail.PEERS + moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS,
+        fixed=moe_tail.fixed(),
+        fixed_base=_FIXED_BASE,
+        standins=() if present is None else standins.absent_ranks(present),
+    )
+
+
+def _fill_alpha_h(scratch, plan, values, row: int) -> None:
+    """Store ``values`` (FP32, all 8192 columns) as the ``alpha h'`` words of
+    row ``row`` of ``ffz``, as every rank's tail2 puts them before the MoE
+    tail: zero-sentinel words."""
+    at = row * int(attn_tail.FFZ_ROW_WORDS) + int(moe_tail.AH_AT)
+    fill_zs(scratch, plan, "ffz", values.contiguous(), at)
+
+
+def _check_fixed_regions(scratch, plan) -> None:
+    """After a launch: its out tasks zeroed every ``ffz`` word of its rows (p
+    and ``alpha h'``, each word's one reader), and its comb tasks every
+    ``rz`` word (the host's route partials from 2 to 8 rows; at other widths
+    no one writes rz, the stand-ins included); its rows of ``ffzs`` hold
+    every rank's sums, which stay until the next launch's comb1; the rows
+    past the launch's are untouched (zero)."""
+    for region in moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS:
+        n = moe_tail.fixed_row_words(region)
+        got = zs_words(scratch, plan, region, int(moe_tail.FFZ_ROWS) * n, 0)
+        got = got.view(-1, n)
+        launch, past = got[: plan.rows], got[plan.rows :]
+        assert not past.any(), (region, "rows past the launch's")
+        if region == "ffzs":
+            assert torch.all(launch != 0), int((launch == 0).sum())
+        else:
+            assert not launch.any(), (region, int(launch.count_nonzero()))
+
+
+def _worker(
+    me: int,
+    init_method: str,
+    rows: int,
+    source_rows: int,
+    out: str,
+    present,
+    crafted: bool,
+) -> None:
     """Run two launches of ``rows`` rows, row ``r`` taking the inputs of row
     ``r % source_rows``, check them against the reference, and save each
     launch's ``a_out`` and ``h_next`` to ``out``. ``present``: None for the
     whole TP8 group; or the two rank programs that run (process ``me`` runs
     ``present[me]``) in the zero-shard model of :func:`_inputs`, whose other
-    ranks' puts (exactly zero) the host writes before each launch."""
+    ranks' puts (exactly zero) the host writes before each launch. With
+    ``crafted`` the rows take the crafted routes of :func:`_crafted_inputs`
+    instead, in as many launches as cover every case, and only their combined
+    rows are checked."""
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -221,24 +365,7 @@ def _worker(me: int, port: int, rows: int, source_rows: int, out: str, present) 
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        plan = Plan(
-            grid=256,
-            stages=moe_tail.stages(
-                {"comb": 0, "unpool": 64, "out": 128}, rows, 16, False
-            ),
-            regions=(
-                ("route", 2 * TOP_K),
-                ("hp", OWNED),
-                ("rr", WORLD * TOP_K * OWNED_POOL // 2),
-            )
-            + moe_tail.regions(rows),
-            rows=rows,
-            chain=rows,
-            external=("route", "hp", "rr"),
-            world=WORLD,
-            peers=("rr",) + moe_tail.peers(rows),
-            flags=moe_tail.flags(rows),
-        )
+        plan = _plan(rows, present)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         if present is None:
             rank, model, bases = me, ALL, group.bases
@@ -249,12 +376,15 @@ def _worker(me: int, port: int, rows: int, source_rows: int, out: str, present) 
         group.finish_prepare()
         own = slice(rank * OWNED, (rank + 1) * OWNED)
         own_pool = slice(rank * OWNED_POOL, (rank + 1) * OWNED_POOL)
-        for launch in range(2):
+        launches = -(-len(_CRAFTED) // rows) if crafted else 2
+        for launch in range(launches):
             step = 20 + launch
             tag = launch_tag(step, 0)
-            parts, w, hp, pen, w_post, post, alpha, beta, ing = _inputs(
-                launch, source_rows, model
-            )
+            if crafted:
+                *inputs, cases = _crafted_inputs(launch, source_rows)
+            else:
+                inputs = _inputs(launch, source_rows, model)
+            parts, w, hp, pen, w_post, post, alpha, beta, ing = inputs
             src = torch.arange(rows) % source_rows
             parts, w, hp = parts[src], w[src], hp[src]
             for row in range(rows):
@@ -264,16 +394,23 @@ def _worker(me: int, port: int, rows: int, source_rows: int, out: str, present) 
                 fill(scratch, plan, "route", route.to(device), tag, row=row)
                 hp_own = hp[row, own].contiguous().view(torch.int32)
                 fill(scratch, plan, "hp", hp_own.to(device), tag, row=row)
+                # Every rank's tail2 puts alpha h' (an absent rank's h' is zero).
+                _fill_alpha_h(scratch, plan, alpha * hp[row], row)
                 rr = parts[row, :, :, own_pool].contiguous().view(torch.int32)
-                fill(
-                    scratch,
-                    plan,
-                    "rr",
-                    rr.reshape(-1).to(device),
-                    tag,
-                    copy=step & 1,
-                    row=row,
-                )
+                if moe_experts.zs_partials(rows):
+                    # As every rank's ex2 stores them from 2 to 8 rows.
+                    n = int(moe_experts.RZ_ROW_WORDS)
+                    fill_zs(scratch, plan, "rz", rr.reshape(-1), row * n)
+                else:
+                    fill(
+                        scratch,
+                        plan,
+                        "rr",
+                        rr.reshape(-1).to(device),
+                        tag,
+                        copy=step & 1,
+                        row=row,
+                    )
             if present is not None:
                 standins.standin_fill(
                     scratch,
@@ -306,12 +443,19 @@ def _worker(me: int, port: int, rows: int, source_rows: int, out: str, present) 
             )
             torch.cuda.synchronize()
             dist.barrier()
+            _check_fixed_regions(scratch, plan)
             for row in range(rows):
-                cmb_exact, cmb_bound = _reference(parts[row], w[row], pen)
+                if not crafted:
+                    cmb_exact, cmb_bound = _reference(parts[row], w[row], pen)
                 cmb = payloads(
                     scratch, plan, "cmb", POOLED // 2, tag, row=row, copy=step & 1
                 )
                 cmb = cmb.view(torch.bfloat16).cpu()
+                if crafted:
+                    _check_crafted(
+                        cmb, cases[row % source_rows], parts[row], w[row], pen
+                    )
+                    continue
                 err = (cmb.double() - cmb_exact).abs()
                 assert torch.all(err <= cmb_bound), float((err / cmb_bound).max())
                 # h'' and a follow from the kernel's combined row, so that a
@@ -337,29 +481,37 @@ def _worker(me: int, port: int, rows: int, source_rows: int, out: str, present) 
         dist.destroy_process_group()
 
 
-def _spawn(rows: int, source_rows: int, out, present) -> None:
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _worker,
-        args=(port, rows, source_rows, str(out), present),
-        nprocs=WORLD if present is None else len(present),
-        join=True,
-    )
+def _spawn(rows: int, source_rows: int, out, present, crafted: bool) -> None:
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(init_method, rows, source_rows, str(out), present, crafted),
+            nprocs=WORLD if present is None else len(present),
+            join=True,
+        )
 
 
-# 8 rows: test_ffn_words_past_8_rows_match_the_tagged_pairs runs them (its
-# tagged-pairs launches, against the reference as here).
+@pytest.mark.parametrize("rows", [2, 8, 16])
+def test_comb_sums_the_routes_in_its_tree_of_unfused_products(rows: int, tmp_path):
+    """The combined rows of crafted routes (:func:`_crafted_inputs`): p0 and
+    p4 cancel before route 2's tiny product joins them, and the opposite
+    routes of each first-level pair cancel exactly."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    _spawn(rows, rows, tmp_path, None, True)
+
+
+# 8 rows: test_16_rows_give_each_row_the_8_row_launchs_bits runs them
+# (against the reference as here).
 @pytest.mark.parametrize("rows", [1, 16])
 def test_moe_tail_combines_projects_and_closes_the_layer(rows: int, tmp_path):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    _spawn(rows, rows, tmp_path, None)
+    _spawn(rows, rows, tmp_path, None, False)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
-# 8 rows: as above, test_ffn_words_past_8_rows_match_the_tagged_pairs_on_two_gpus.
+# 8 rows: as above, test_16_rows_give_each_row_the_8_row_launchs_bits_on_two_gpus.
 @pytest.mark.parametrize("rows", [1, 16])
 def test_moe_tail_combines_projects_and_closes_the_layer_on_two_gpus(
     rows: int, present, tmp_path
@@ -372,45 +524,45 @@ def test_moe_tail_combines_projects_and_closes_the_layer_on_two_gpus(
     the rank order of an eight-rank sum (see muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    _spawn(rows, rows, tmp_path, present)
+    _spawn(rows, rows, tmp_path, present, False)
 
 
-def test_ffn_words_past_8_rows_match_the_tagged_pairs(tmp_path):
-    """16 rows hand ffn to out as words and flags, 8 rows as tagged pairs:
-    two requests of the same 8 rows give each row the 8-row launch's bits.
-    Both launches are also checked against the reference (the 8-row case of
+def test_16_rows_give_each_row_the_8_row_launchs_bits(tmp_path):
+    """Two requests of the same 8 rows give each row the 8-row launch's
+    bits: the 16 rows' words sit in other rows of ffz and ffzs, and unpool
+    and out serve them in other groups. Both launches are also checked
+    against the reference (the 8-row case of
     :func:`test_moe_tail_combines_projects_and_closes_the_layer`)."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    assert moe_tail.ffn_words(16) and not moe_tail.ffn_words(8)
-    (tmp_path / "pairs").mkdir()
-    (tmp_path / "words").mkdir()
-    _spawn(8, 8, tmp_path / "pairs", None)
-    _spawn(16, 8, tmp_path / "words", None)
+    (tmp_path / "rows8").mkdir()
+    (tmp_path / "rows16").mkdir()
+    _spawn(8, 8, tmp_path / "rows8", None, False)
+    _spawn(16, 8, tmp_path / "rows16", None, False)
     for rank in range(WORLD):
         for launch in range(2):
             name = f"rank{rank}-launch{launch}.pt"
-            pairs = torch.load(tmp_path / "pairs" / name)
-            words = torch.load(tmp_path / "words" / name)
-            for got, want in zip(words, pairs):
+            eight = torch.load(tmp_path / "rows8" / name)
+            sixteen = torch.load(tmp_path / "rows16" / name)
+            for got, want in zip(sixteen, eight):
                 assert torch.equal(got, torch.cat([want, want])), (rank, launch)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
-def test_ffn_words_past_8_rows_match_the_tagged_pairs_on_two_gpus(present, tmp_path):
-    """As :func:`test_ffn_words_past_8_rows_match_the_tagged_pairs` with the
+def test_16_rows_give_each_row_the_8_row_launchs_bits_on_two_gpus(present, tmp_path):
+    """As :func:`test_16_rows_give_each_row_the_8_row_launchs_bits` with the
     production rank programs ``present`` on two GPUs (zero-shard model):
     two requests of the same 8 rows give each row the 8-row launch's bits."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    (tmp_path / "pairs").mkdir()
-    (tmp_path / "words").mkdir()
-    _spawn(8, 8, tmp_path / "pairs", present)
-    _spawn(16, 8, tmp_path / "words", present)
+    (tmp_path / "rows8").mkdir()
+    (tmp_path / "rows16").mkdir()
+    _spawn(8, 8, tmp_path / "rows8", present, False)
+    _spawn(16, 8, tmp_path / "rows16", present, False)
     for rank in present:
         for launch in range(2):
             name = f"rank{rank}-launch{launch}.pt"
-            pairs = torch.load(tmp_path / "pairs" / name)
-            words = torch.load(tmp_path / "words" / name)
-            for got, want in zip(words, pairs):
+            eight = torch.load(tmp_path / "rows8" / name)
+            sixteen = torch.load(tmp_path / "rows16" / name)
+            for got, want in zip(sixteen, eight):
                 assert torch.equal(got, torch.cat([want, want])), (rank, launch)

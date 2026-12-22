@@ -23,7 +23,6 @@ preprocessed expert weights."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import muse_spark_reference as ref
@@ -32,13 +31,13 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.benchmark import muse_spark_monokernel_gluon as gluon_inputs
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import fill, payloads  # noqa: E402
+from monokernel_testing import fill, payloads, zs_words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -48,9 +47,11 @@ from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     moe_experts,
+    moe_tail,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
+    Stage,
     launch_tag,
 )
 
@@ -215,12 +216,38 @@ def _picks(g: torch.Generator, rows: int, distinct: int | None) -> torch.Tensor:
     return chosen[deal.gather(1, order)].to(torch.int32)
 
 
-def _plan(rows: int, split_k: bool, exr: int | None, exr_parts: int | None) -> Plan:
+_REGIONS = (("route", 2 * TOP_K), ("cg", POOLED // 2)) + moe_experts.regions()
+_PEERS = ("cg",) + moe_experts.PEERS
+# From 2 to 8 rows (moe_experts.zs_partials) ex2 stores into moe_tail's rz,
+# a fixed peer region past the rows of the widest launch (16).
+_RZ = tuple(f for f in moe_tail.fixed() if f[0] == "rz")
+_FIXED_BASE = (
+    16
+    * Plan(
+        grid=256,
+        stages=(),
+        regions=_REGIONS,
+        rows=1,
+        chain=1,
+        world=WORLD,
+        peers=_PEERS,
+    ).row_pairs
+)
+
+
+def _plan(
+    rows: int, split_k: bool, exr: int | None, exr_parts: int | None, present=None
+) -> Plan:
     """The expert stages of ``rows`` rows on the layer's path ``split_k``,
     with exr (the K split only) placed from CTA ``exr`` in ``exr_parts``
     parts, as the layer places it (layer.BASES, CHAINED_BASES and
-    NEXT_BASES)."""
+    NEXT_BASES); ``present``: None, or the two ranks that run. From 2 to 8
+    rows ex2 stores into ``rz`` (moe_experts.zs_partials), whose reader, comb1,
+    does not run here: a stage of one task that the kernel does not run
+    names it, for the plan's check that a fixed region has a reader. The
+    host reads the words and zeroes them (:func:`_launches`)."""
     bases = {"slt": 255, "xq": 240, "ex1": 0, "exr": exr, "ex2": 0}
+    zs = moe_experts.zs_partials(rows)
     return Plan(
         grid=256,
         stages=moe_experts.stages(
@@ -228,14 +255,33 @@ def _plan(rows: int, split_k: bool, exr: int | None, exr_parts: int | None) -> P
             rows,
             split_k,
             exr_parts,
-        ),
-        regions=(("route", 2 * TOP_K), ("cg", POOLED // 2)) + moe_experts.regions(),
+        )
+        + ((Stage("comb1", 1, 0, reads=("rz",)),) if zs else ()),
+        regions=_REGIONS,
         rows=rows,
         chain=rows,
         external=("route", "cg"),
         world=WORLD,
-        peers=("cg",) + moe_experts.PEERS,
+        peers=_PEERS + (("rz",) if zs else ()),
+        fixed=_RZ if zs else (),
+        fixed_base=_FIXED_BASE if zs else 0,
+        standins=standins.absent_ranks(present) if zs and present is not None else (),
     )
+
+
+def _rz_rows(scratch, plan, rows: int) -> list:
+    """Each row's partials in ``rz`` as ex2 stored them, decoded (int32
+    ``[WORLD * TOP_K * OWNED // 2]`` a row, as ``rr`` holds them); every
+    word must be written. Then zero the words, as their reader would."""
+    n = int(moe_experts.RZ_ROW_WORDS)
+    got = []
+    for row in range(rows):
+        e = zs_words(scratch, plan, "rz", n, row * n).cpu()
+        assert torch.all(e != 0), ("rz words not stored", row, int((e == 0).sum()))
+        got.append(~e)  # mailbox.zs_dec
+    at = 2 * plan.offset("rz")
+    scratch.view(torch.int32)[at : at + rows * n] = 0
+    return got
 
 
 def _h1_items(words: torch.Tensor, split_k: bool) -> torch.Tensor:
@@ -256,8 +302,9 @@ def _launches(ctx, group, plan, me: int, rows: int, distinct, present):
     """Two launches of ``plan`` on this process's rank, each on its own
     inputs (:func:`_inputs`). Returns, a launch each, ``(pooled, gain, ids,
     model, got, h1)``: the inputs, the ranks whose shards are nonzero, each
-    row's ``rr`` payloads (int32 ``[WORLD * TOP_K * OWNED // 2]``, the BF16
-    partials every source rank put here) and each row's ``h1`` payloads
+    row's ``rr`` payloads, or from 2 to 8 rows its ``rz`` words decoded (int32
+    ``[WORLD * TOP_K * OWNED // 2]``, the BF16 partials every source rank
+    put here) and each row's ``h1`` payloads
     (this rank's MXFP4 intermediates, :func:`_h1_items`)."""
     device = torch.device(f"cuda:{me}")
     scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
@@ -323,18 +370,21 @@ def _launches(ctx, group, plan, me: int, rows: int, distinct, present):
         )
         torch.cuda.synchronize()
         dist.barrier()
-        got = [
-            payloads(
-                scratch,
-                plan,
-                "rr",
-                WORLD * TOP_K * OWNED // 2,
-                tag,
-                row=row,
-                copy=step & 1,
-            ).cpu()
-            for row in range(rows)
-        ]
+        if moe_experts.zs_partials(rows):
+            got = _rz_rows(scratch, plan, rows)
+        else:
+            got = [
+                payloads(
+                    scratch,
+                    plan,
+                    "rr",
+                    WORLD * TOP_K * OWNED // 2,
+                    tag,
+                    row=row,
+                    copy=step & 1,
+                ).cpu()
+                for row in range(rows)
+            ]
         split_k = plan.has_stage("exr")
         h1 = [
             _h1_items(
@@ -355,11 +405,11 @@ def _launches(ctx, group, plan, me: int, rows: int, distinct, present):
     return out
 
 
-def _init(me: int, port: int, world: int):
+def _init(me: int, init_method: str, world: int):
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=world,
         timeout=timedelta(seconds=600),
@@ -371,7 +421,7 @@ def _init(me: int, port: int, world: int):
 
 def _worker(
     me: int,
-    port: int,
+    init_method: str,
     rows: int,
     split_k: bool,
     exr: int | None,
@@ -383,10 +433,10 @@ def _worker(
     two rank programs that run (process ``me`` runs ``present[me]``) with
     the other ranks' expert shards zero, whose partials (exactly zero) the
     host writes before each launch."""
-    ctx, group = _init(me, port, WORLD if present is None else len(present))
+    ctx, group = _init(me, init_method, WORLD if present is None else len(present))
     try:
         device = torch.device(f"cuda:{me}")
-        plan = _plan(rows, split_k, exr, exr_parts)
+        plan = _plan(rows, split_k, exr, exr_parts, present)
         own_rank = me if present is None else present[me]
         own = slice(own_rank * OWNED, (own_rank + 1) * OWNED)
         for pooled, gain, ids, model, got, _ in _launches(
@@ -418,13 +468,13 @@ def _worker(
         dist.destroy_process_group()
 
 
-def _bitwise_worker(me: int, port: int, rows: int, distinct: int | None) -> None:
+def _bitwise_worker(me: int, init_method: str, rows: int, distinct: int | None) -> None:
     """The same launches through the K split (exr from CTA 0 in EXR_PARTS
     parts) and the whole-K ex1: every row's ``h1`` values and scale bytes
     (ex1's, and exr's with the split; the two paths lay the scales out
-    differently, :func:`_h1_items`) and ``rr`` payloads from every source
-    rank must be equal bit for bit."""
-    ctx, group = _init(me, port, WORLD)
+    differently, :func:`_h1_items`) and ``rr`` payloads (``rz`` words from 2
+    to 8 rows) from every source rank must be equal bit for bit."""
+    ctx, group = _init(me, init_method, WORLD)
     try:
         split = _launches(
             ctx,
@@ -447,10 +497,8 @@ def _bitwise_worker(me: int, port: int, rows: int, distinct: int | None) -> None
 
 
 def _spawn(worker, nprocs: int, *args) -> None:
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(worker, args=(port, *args), nprocs=nprocs, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(worker, args=(init_method, *args), nprocs=nprocs, join=True)
 
 
 @pytest.mark.parametrize(

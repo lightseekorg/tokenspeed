@@ -45,12 +45,23 @@ output projection (a reduce-scatter).
     then one flag per rank in ``xflag``: the pooler reads half the bytes of
     tagged pairs. The router does not wait for it: it sums ``b`` itself from
     ``red`` and takes the scales from ``ss1`` (see moe_route).
+  - tail2 then puts ``alpha2 h'`` (the FFN residual gate's term, ``alpha2``
+    of the owned columns) into every rank's ``ffz`` (moe_tail), which out
+    reads: here, in the middle of the layer, when the links are idle, and
+    not with unpool's ``p`` and sums at the end of the layer. Unpool forms
+    the same FP32 product for its sums. The values go as zero-sentinel
+    words, each its own ready flag: tail2 neither waits for them nor raises
+    a flag. ``ffz`` has one copy on each rank: a put into rank ``r``'s copy
+    comes after this task's poll of ``ss1``, which waited for rank ``r``'s
+    tail1 of this launch, so after rank ``r``'s last launch ended and its
+    out tasks zeroed their words.
 """
 
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     HIDDEN,
     OWNED,
@@ -70,6 +81,14 @@ SUMS = gl.constexpr(4)  # partial sums a tail task puts (see tail_stages)
 PEERS = ("red", "ss1", "xin", "xflag")
 # The peer regions that hold flags (Plan.flags).
 FLAGS = ("xflag",)
+# ffz (moe_tail), the zero-sentinel words that the out tasks read: a fixed
+# peer region of FFZ_ROWS rows (the most a launch serves, layer.MAX_ROWS) of
+# FFZ_ROW_WORDS words, at the same words for every row count. A row holds the
+# BF16 pairs of p (one word a pair of columns; unpool puts them), then from
+# FFZ_AH_AT alpha2 h' (one FP32 word a hidden column; tail2 puts them).
+FFZ_ROWS = gl.constexpr(16)
+FFZ_AH_AT = gl.constexpr(int(HIDDEN) // 2)
+FFZ_ROW_WORDS = gl.constexpr(int(HIDDEN) // 2 + int(HIDDEN))
 
 
 def regions() -> tuple[tuple[str, int], ...]:
@@ -92,7 +111,13 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
     return (
         Stage("oproj", int(OPROJ_TASKS), oproj, reads=("z",), writes=("red",)),
         Stage("tail1", tasks, tail, reads=("red",), writes=("ss1",)),
-        Stage("tail2", tasks, tail, reads=("ss1",), writes=("hp", "xin", "xflag")),
+        Stage(
+            "tail2",
+            tasks,
+            tail,
+            reads=("ss1",),
+            writes=("hp", "xin", "xflag", "ffz"),
+        ),
     )
 
 
@@ -136,7 +161,9 @@ def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
     at = RANK * (OWNED // 2) + (task % cols_per_rank) * (OPROJ_COLS // 2) + p
     # One put serves every row; the padding rows past R are masked ((p >= 0)
     # is always true: it broadcasts the row mask to the words' shape).
-    mb.put_peer("red", owner, mb.row_offset(r) + at, word, mask=(r < R) & (p >= 0))
+    puts.put_peer(
+        mb, "red", owner, mb.row_offset(r) + at, word, mask=(r < R) & (p >= 0)
+    )
     mb.stamp(STAGE, trace.END)
 
 
@@ -166,13 +193,14 @@ def norm_scales(got):
     ss_x = gl.sum(gl.where(q == 2, total, 0.0), axis=0)
     ss_ah = gl.sum(gl.where(q == 3, total, 0.0), axis=0)
     inv = gl.rsqrt(ss_b / HIDDEN + POST_EPS)
-    # The sum of h'^2 over all columns: inv^2 ss_bb + 2 inv ss_x + ss_ah.
-    ss_h = gl.maximum(inv * inv * ss_bb + 2.0 * inv * ss_x + ss_ah, 0.0)
+    # The sum of h'^2 over all columns: inv^2 ss_bb + 2 inv ss_x + ss_ah. An
+    # explicit fma, as for the lanes' sums in tail1.
+    ss_h = gl.maximum(gl.fma(inv * inv, ss_bb, 2.0 * inv * ss_x) + ss_ah, 0.0)
     return inv, gl.rsqrt(ss_h / HIDDEN + PRE_EPS)
 
 
 @gluon.jit
-def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
+def tail_stages(mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK: gl.constexpr):
     """Tail tasks ``task`` of tail1 and tail2: owned columns ``128 (task %
     8) ..`` (of the rank's 1024) of row ``task // 8``.
 
@@ -181,9 +209,12 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
             launch's).
         alpha, beta: FP32 residual-gate coefficients of the owned columns.
         pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, owned columns.
+        ffn_alpha: FP32 residual-gate coefficient of the FFN (``alpha2``),
+            owned columns.
     """
     mb.stamp("tail1", trace.START)
     row, task, _ = schedule.row_task(mb.plan, task, TAIL_TASKS)
+    launch_mb = mb
     mb = mb.row(row)
     h = h + row * OWNED
     nw: gl.constexpr = gl.num_warps()
@@ -199,6 +230,8 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
     ah_hi = gl.load(alpha + c + 1) * gl.load(h + c + 1)
     gain_lo = gl.load(pre_gain + c)
     gain_hi = gl.load(pre_gain + c + 1)
+    ffn_lo = gl.load(ffn_alpha + c)
+    ffn_hi = gl.load(ffn_alpha + c + 1)
     (got,) = mb.poll_many(
         ("red",), (src[:, None] * (OWNED // 2) + task * (TAIL_COLS // 2) + j[None, :],)
     )
@@ -217,22 +250,25 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
     bb_hi = beta_hi * hi
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     q = gl.arange(0, SUMS, lanes)
+    # Each lane's x y + z w is an explicit fma: it keeps x y exact and rounds
+    # z w. In a plain x * y + z * w the code generator selects the exact
+    # product, and other code in the block can change its selection.
     sums = gl.where(
         q == 0,
-        gl.sum(lo * lo + hi * hi, axis=0),
+        gl.sum(gl.fma(lo, lo, hi * hi), axis=0),
         gl.where(
             q == 1,
-            gl.sum(bb_lo * bb_lo + bb_hi * bb_hi, axis=0),
+            gl.sum(gl.fma(bb_lo, bb_lo, bb_hi * bb_hi), axis=0),
             gl.where(
                 q == 2,
-                gl.sum(ah_lo * bb_lo + ah_hi * bb_hi, axis=0),
-                gl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=0),
+                gl.sum(gl.fma(ah_hi, bb_hi, ah_lo * bb_lo), axis=0),
+                gl.sum(gl.fma(ah_lo, ah_lo, ah_hi * ah_hi), axis=0),
             ),
         ),
     )
     word = gl.convert_layout(sums, lanes).to(gl.int32, bitcast=True)
     for p in gl.static_range(WORLD):
-        mb.put_peer("ss1", p, (RANK * TAIL_TASKS + task) * SUMS + q, word)
+        puts.put_peer(mb, "ss1", p, (RANK * TAIL_TASKS + task) * SUMS + q, word)
     mb.stamp("tail1", trace.END)
 
     mb.stamp("tail2", trace.START)
@@ -242,8 +278,7 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
     hp_lo = gl.fma(beta_lo, lo * inv, ah_lo)
     hp_hi = gl.fma(beta_hi, hi * inv, ah_hi)
     # The MoE tail reads h' on other CTAs: through the mailbox, not memory.
-    mb.put("hp", c, hp_lo.to(gl.int32, bitcast=True))
-    mb.put("hp", c + 1, hp_hi.to(gl.int32, bitcast=True))
+    _put_hp(mb, c, hp_lo, hp_hi)
     u_lo = hp_lo * inv2 * gain_lo
     u_hi = hp_hi * inv2 * gain_hi
     word = (u_lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
@@ -252,4 +287,35 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
     for p in gl.static_range(WORLD):
         mb.store_words_peer("xin", p, RANK * (OWNED // 2) + c // 2, word)
     mb.raise_flag_peers("xflag", RANK * TAIL_TASKS + task)
+    # alpha2 h' of the task's columns to every rank's ffz, after xin and its
+    # flag. A lone product: the same FP32 value as unpool's.
+    _put_ffz_alpha_h(
+        launch_mb,
+        row * FFZ_ROW_WORDS + FFZ_AH_AT + RANK * OWNED + task * TAIL_COLS,
+        gl.join(ffn_lo * hp_lo, ffn_hi * hp_hi),
+    )
     mb.stamp("tail2", trace.END)
+
+
+@gluon.jit
+def _put_hp(mb, c, hp_lo, hp_hi):
+    """Put ``h'`` of pairs ``c`` into this rank's ``hp``."""
+    puts.put(mb, "hp", c, hp_lo.to(gl.int32, bitcast=True))
+    puts.put(mb, "hp", c + 1, hp_hi.to(gl.int32, bitcast=True))
+
+
+@gluon.jit
+def _put_ffz_alpha_h(launch_mb, at, ah):
+    """Put ``ah`` ``[64 pairs, (lo, hi)]`` (FP32) at words ``at ..`` of every
+    rank's ``ffz`` as zero-sentinel words (``launch_mb``: the launch's
+    mailbox, as for every fixed region; ``at`` includes the row). A lane
+    holds one column, so a wave's store covers 64 consecutive values, whole
+    lines (a pair of columns a lane would write every other one: a store to
+    a peer is 4 bytes a lane, as the peer's base has no known alignment)."""
+    nw: gl.constexpr = gl.num_warps()
+    CL: gl.constexpr = gl.BlockedLayout([1, 1], [32, 2], [nw, 1], [1, 0])
+    ah = gl.convert_layout(ah, CL)
+    j = gl.arange(0, TAIL_COLS // 2, gl.SliceLayout(1, CL))[:, None]
+    k = gl.arange(0, 2, gl.SliceLayout(0, CL))[None, :]
+    for p in gl.static_range(WORLD):
+        launch_mb.store_zs_peer("ffz", p, at + 2 * j + k, ah)

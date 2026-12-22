@@ -26,6 +26,9 @@ A masked put stores in a then-block. Up to 8 rows these functions put through
 addresses, with no branch around the store. Past 8 rows they call the
 :class:`Mailbox` methods: launches of 16 rows are slower with the branch-free
 puts, launches of 8 rows faster.
+
+:func:`put_ptrs` puts to a rank an element (:func:`peer_ptrs`) in one
+store, where :func:`put_peer` puts to one rank a store.
 """
 
 from __future__ import annotations
@@ -53,6 +56,30 @@ def put_peer(mb, region: gl.constexpr, peer, index, payload, mask=None):
         mailbox.put_peer_branch_free(mb, region, peer, index, payload, mask)
     else:
         mb.put_peer(region, peer, index, payload, mask)
+
+
+@gluon.jit
+def peer_ptrs(mb, region: gl.constexpr, peers, index):
+    """Pointers to ``index`` of rank ``peers``' copy of peer region
+    ``region``, a rank an element (``Peers.translate_lanes``), for
+    :func:`put_ptrs`. They need neither the payload nor the tag, so a stage
+    can compute them before it waits."""
+    gl.static_assert(schedule.is_peer(mb.plan, region), "peer_ptrs needs a peer region")
+    gl.static_assert(
+        not schedule.is_fixed(mb.plan, region),
+        "a fixed peer region has one copy: use store_zs_peer",
+    )
+    mb._check_world()
+    return mb.peers.translate_lanes(mb.scratch + mb._base(region) + index, peers)
+
+
+@gluon.jit
+def put_ptrs(mb, ptrs, payload):
+    """Put ``payload`` at ``ptrs`` (:func:`peer_ptrs`) at system scope: one
+    store with no mask, so no branch goes around it, and one store
+    instruction a wave with one element a thread. Elements at the same
+    address must hold the same payload."""
+    mailbox._put(ptrs, payload, mb.tag, None, "sys")
 
 
 @gluon.jit
