@@ -49,6 +49,11 @@ before committing.
 The NPU policy uses completed feedback, reserves eight positions for each
 unknown request and selects a common capacity with measured replay costs.
 Use `TOKENSPEED_VERIFY_PARTIAL_FEEDBACK=1` for that reservation on DP32/TP1.
+Under partial feedback, `TOKENSPEED_VERIFY_BULK_KNOWN_ENCODE=1` (default off)
+encodes known score rows with one bulk NumPy copy and reuses a boolean scratch
+buffer on decode, and `TOKENSPEED_VERIFY_CACHE_FORCE_MASK=1` (default off)
+caches the last uploaded `force_full_width` mask to skip redundant H2D copies
+when unchanged.
 Each replica's reward estimate reserves one anchor per live request
 (`reserve_padding_anchors=False`). Padding consumes no anchors, even when
 replicas use the same graph batch size.
@@ -56,6 +61,11 @@ A slot restore discards stale feedback on the restoring rank. All ranks retain
 the same policy timing history until a coordinated calibration reset. Replay
 publishes the live request mask even without request-token history, so padding
 neither reserves query rows nor contributes observations.
+For diagnostics, `TOKENSPEED_VERIFY_STATS=1` (default `0`) records per-tier
+selection counts and unknown-request totals on rank 0 and logs a JSON
+`verify_window_stats` summary at normal exit, and
+`TOKENSPEED_VERIFY_TRACE_EVERY=N` (default `0`, nonnegative integer) logs a
+JSON `verify_trace` record every `N` non-early-native selection steps.
 
 Startup replay updates registered ACLGraph KV lengths after staging each
 context, just as serving does. With memory saving enabled, feedback inputs
