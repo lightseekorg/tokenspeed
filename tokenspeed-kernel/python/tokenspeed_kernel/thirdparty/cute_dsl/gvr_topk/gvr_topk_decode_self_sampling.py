@@ -3585,7 +3585,7 @@ class GvrMainKernel:
         self,
         logits: cute.Tensor,
         pre_idx: cute.Tensor,
-        out: cute.Tensor,
+        out,
         ws: cute.Tensor,
         n: cutlass.Int32,
         npad: cutlass.Int32,
@@ -8918,31 +8918,36 @@ class GvrMainKernel:
 
         if cutlass.const_expr(self.staged_k > 0):
             cute.arch.barrier()
-            output_atom = C.smem_atom_i32_128()
-            output_fragment = cute.make_rmem_tensor((4,), cutlass.Int32)
-            output_i = tidx * cutlass.Int32(4)
-            while output_i + cutlass.Int32(3) < k:
-                C.lds128_i32(
-                    output_atom,
-                    out_row.iterator.toint(),
-                    output_i * cutlass.Int32(4),
-                    output_fragment,
-                )
-                output_span = cute.make_tensor(
-                    cute.make_ptr(
-                        cutlass.Int32,
-                        out[row, None].iterator.toint()
-                        + cutlass.Int64(output_i * cutlass.Int32(4)),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    ),
-                    cute.make_layout((4,)),
-                )
-                cute.copy(output_atom, output_fragment, output_span)
-                output_i = output_i + cutlass.Int32(4 * BLK)
-            output_tail = (k & cutlass.Int32(~3)) + tidx
-            if output_tail < k:
-                out[row, output_tail] = out_row[output_tail]
+            self._store_staged(logits, out, out_row, row, n_row, tidx, k)
+
+    @cute.jit
+    def _store_staged(self, logits, out, out_row, row, n_row, tidx, k):
+        """Write the completed row. Specializations can consume the offsets in place."""
+        output_atom = C.smem_atom_i32_128()
+        output_fragment = cute.make_rmem_tensor((4,), cutlass.Int32)
+        output_i = tidx * cutlass.Int32(4)
+        while output_i + cutlass.Int32(3) < k:
+            C.lds128_i32(
+                output_atom,
+                out_row.iterator.toint(),
+                output_i * cutlass.Int32(4),
+                output_fragment,
+            )
+            output_span = cute.make_tensor(
+                cute.make_ptr(
+                    cutlass.Int32,
+                    out[row, None].iterator.toint()
+                    + cutlass.Int64(output_i * cutlass.Int32(4)),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                cute.make_layout((4,)),
+            )
+            cute.copy(output_atom, output_fragment, output_span)
+            output_i = output_i + cutlass.Int32(4 * self.blk)
+        output_tail = (k & cutlass.Int32(~3)) + tidx
+        if output_tail < k:
+            out[row, output_tail] = out_row[output_tail]
 
     # ------------------------------------------------------------------
     # host launcher (grid dim3(R, b); MINB wall via min_blocks_per_mp)

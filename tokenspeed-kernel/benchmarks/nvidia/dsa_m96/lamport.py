@@ -1,0 +1,377 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""GVR multicast and fused receive/owned selection for the DCP4 benchmark."""
+
+import cutlass
+import cutlass.cute as cute
+import torch
+from cutlass import Int32, Int64, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
+from tokenspeed_kernel.ops.attention.dsa.cute_dsl import _gvr_host as host
+from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
+    _finish,
+    _globaltimer,
+    _load_count,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling import (
+    GvrMainKernel,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.indexer import (
+    SELECT_THREADS,
+    SELECT_WARPS,
+    block_exclusive,
+    order_key,
+    shared_add,
+    table_entry,
+    topdown,
+)
+
+RANKS, ROWS, PAGE = 4, 96, 64
+TOPK = 2 * SELECT_THREADS
+ROW_BYTES = TOPK * 2
+RANK_BYTES = ROWS * ROW_BYTES
+
+
+@dsl_user_op
+def _send_pair(dst, lo, hi, *, loc=None, ip=None):
+    # Both floats are exact BF16 expansions. Reserve the all-ones word for
+    # an empty slot by mapping it to a different pair of NaNs.
+    llvm.inline_asm(
+        None,
+        [v.ir_value(loc=loc, ip=ip) for v in (dst, lo, hi)],
+        """{ .reg .b32 word,a,b; .reg .pred p;
+        mov.b32 a,$1; mov.b32 b,$2;
+        prmt.b32 word,a,b,0x7632;
+        setp.eq.u32 p,word,0xffffffff; @p mov.b32 word,0x7fffffff;
+        st.relaxed.sys.global.b32 [$0],word; }""",
+        "l,f,f",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _receive_pair(addr, deadline, *, loc=None, ip=None):
+    # Each word is both payload and readiness signal. Only this thread
+    # consumes it; re-arm before publishing the completed call.
+    word = llvm.inline_asm(
+        T.i32(),
+        [v.ir_value(loc=loc, ip=ip) for v in (addr, deadline)],
+        """{ .reg .b32 x,empty; .reg .pred p; .reg .b64 now;
+        mov.b32 empty, 0xffffffff;
+        retry${:uid}:
+        ld.relaxed.sys.global.b32 x, [$1];
+        setp.ne.u32 p,x,empty; @p bra ready${:uid};
+        mov.u64 now,%globaltimer;
+        setp.lt.u64 p,now,$2; @p bra retry${:uid};
+        trap;
+        ready${:uid}:
+        st.global.b32 [$1],empty;
+        mov.b32 $0,x; }""",
+        "=r,l,l",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(word)
+
+
+@cute.jit
+def _row_address(base, call, row, tid):
+    parity = Int64(call & Uint64(1))
+    return (
+        base + parity * (RANKS * RANK_BYTES) + Int64(row) * ROW_BYTES + Int64(tid) * 4
+    )
+
+
+class MulticastGVR(GvrMainKernel):
+    def __init__(self, tpl, bounds, tail):
+        super().__init__(
+            *tpl[:6],
+            varlen=True,
+            hint_free=True,
+            prefill=True,
+            dtype=cutlass.BFloat16,
+            pdl=True,
+            staged_k=TOPK
+        )
+        self.bounds, self.tail = bounds, tail
+
+    @cute.jit
+    def __call__(
+        self,
+        logits,
+        lengths,
+        positions,
+        pages,
+        dst: Int64,
+        ctrl: Int64,
+        workspace,
+        starts,
+        stream,
+    ):
+        # The prefill ABI uses lengths as pre_idx and starts as kv_lens.
+        self.kern(
+            logits,
+            lengths,
+            (positions, pages, dst, ctrl),
+            workspace,
+            Int32(0),
+            Int32(logits.shape[1]),
+            Int32(TOPK),
+            Int32(self.bounds[0]),
+            Int32(self.bounds[1]),
+            Int32(1),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            starts,
+            Int32(self.tail[0]),
+            Int32(self.tail[1]),
+            Int32(self.tail[2]),
+            Int32(self.tail[3]),
+            Int32(self.tail[4]),
+        ).launch(
+            grid=(1, ROWS, 1),
+            block=(self.blk, 1, 1),
+            stream=stream,
+            min_blocks_per_mp=self.minb,
+            use_pdl=self.pdl,
+        )
+
+    @cute.jit
+    def _store_staged(self, logits, out, out_row, row, n_row, tidx, k):
+        positions, pages, dst, ctrl = out
+        call = _load_count(ctrl) + Uint64(1)
+        pair = []
+        for half in cutlass.range_constexpr(2):
+            col = 2 * tidx + half
+            offset = out_row[col]
+            position = Int32(-1)
+            score = cutlass.Float32(-float("inf"))
+            if offset >= 0 and offset < n_row:
+                value = cutlass.Float32(logits[row, offset])
+                if value > cutlass.Float32(-float("inf")):
+                    position = pages[row, offset // PAGE] * PAGE + offset % PAGE
+                    score = value
+            positions[row, col] = position
+            pair.append(score)
+        # Short rows must send padding too: peers wait for every word.
+        _send_pair(_row_address(dst, call, row, tidx), pair[0], pair[1])
+
+
+@cute.jit
+def _key(word, half):
+    bits = (word >> Uint32(half * 16)) << Uint32(16)
+    key = order_key(bits) >> Uint32(16)
+    if (bits & Uint32(0x7FFFFFFF)) > Uint32(0x7F800000) or bits == Uint32(0xFF800000):
+        key = Uint32(0)
+    return key
+
+
+class ReceiveOwned:
+    @cute.jit
+    def __call__(
+        self,
+        base: Int64,
+        ctrl: Int64,
+        timeout: Int64,
+        rank: Int32,
+        positions,
+        table,
+        requests,
+        out,
+        counts,
+        stream,
+    ):
+        self.kernel(
+            base, ctrl, timeout, rank, positions, table, requests, out, counts
+        ).launch(
+            grid=(ROWS, 1, 1), block=(SELECT_THREADS, 1, 1), stream=stream, use_pdl=True
+        )
+
+    @cute.kernel
+    def kernel(
+        self, base, ctrl, timeout, rank, positions, table, requests, out, counts
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+        warp, lane = cute.arch.make_warp_uniform(tid // 32), tid % 32
+        smem = cutlass.memory.SmemAllocator()
+        hist = smem.allocate_tensor(Uint32, cute.make_layout(512), 16)
+        scan = smem.allocate_tensor(Uint32, cute.make_layout(SELECT_WARPS), 16)
+        info = smem.allocate_tensor(Int32, cute.make_layout(4), 16)
+        if tid < 512:
+            hist[tid] = Uint32(0)
+        if tid == 0:
+            info[2], info[3] = Int32(0), Int32(0)
+        cute.arch.sync_threads()
+        # PDL orders local positions and control state, not remote payloads.
+        cute.arch.griddepcontrol_wait()
+        call = _load_count(ctrl) + Uint64(1)
+        addr = _row_address(base, call, row, tid)
+        deadline = _globaltimer() + timeout
+        keys = []
+        own_word = Uint32(0)
+        for sender in cutlass.range_constexpr(RANKS):
+            word = _receive_pair(addr + Int64(sender) * RANK_BYTES, deadline)
+            if rank == Int32(sender):
+                own_word = word
+            for half in cutlass.range_constexpr(2):
+                key = _key(word, half)
+                keys.append(key)
+                if key != Uint32(0):
+                    shared_add(hist.iterator + (key >> Uint32(7)), 1)
+        cute.arch.sync_threads()
+        # No valid BF16 key is below 128. If fewer than TOPK are live,
+        # neither digit reaches the quota and threshold zero keeps them all.
+        need = Uint32(TOPK)
+        topdown(hist, 512, need, info, scan, tid, warp, lane)
+        high = Uint32(info[2])
+        need -= Uint32(info[3])
+        cute.arch.sync_threads()
+        if tid < 128:
+            hist[tid] = Uint32(0)
+        if tid == 0:
+            info[2], info[3] = Int32(0), Int32(0)
+        cute.arch.sync_threads()
+        for i in cutlass.range_constexpr(2 * RANKS):
+            if keys[i] != Uint32(0) and keys[i] >> Uint32(7) == high:
+                shared_add(hist.iterator + (keys[i] & Uint32(127)), 1)
+        cute.arch.sync_threads()
+        topdown(hist, 128, need, info, scan, tid, warp, lane)
+        threshold = (high << Uint32(7)) | Uint32(info[2])
+        take = need - Uint32(info[3])
+
+        # High half counts ties on earlier ranks, low half local ties.
+        ties = Uint32(0)
+        for i in cutlass.range_constexpr(2 * RANKS):
+            if keys[i] == threshold and threshold != Uint32(0):
+                if Int32(i // 2) < rank:
+                    ties += Uint32(1 << 16)
+                if Int32(i // 2) == rank:
+                    ties += Uint32(1)
+        before, total = block_exclusive(ties, scan, warp, lane)
+        tie = (before & Uint32(0xFFFF)) + (total >> Uint32(16))
+        slots = []
+        kept = Uint32(0)
+        for half in cutlass.range_constexpr(2):
+            key = _key(own_word, half)
+            position = positions[row, 2 * tid + half]
+            slot = Int32(-1)
+            if position >= 0 and (
+                key > threshold
+                or (key == threshold and key != Uint32(0) and tie < take)
+            ):
+                page = table_entry(table, requests[row], position // PAGE)
+                if page >= 0:
+                    slot = page * PAGE + position % PAGE
+                    kept += Uint32(1)
+            if key == threshold and key != Uint32(0):
+                tie += Uint32(1)
+            slots.append(slot)
+        at, count = block_exclusive(kept, scan, warp, lane)
+        for half in cutlass.range_constexpr(2):
+            if slots[half] >= 0:
+                out[row, Int32(at)] = slots[half]
+                at += Uint32(1)
+            col = tid + half * SELECT_THREADS
+            if col >= Int32(count):
+                out[row, col] = Int32(-1)
+        cute.arch.sync_threads()
+        if tid == 0:
+            counts[row] = Int32(count)
+            _finish(ctrl, Uint32(ROWS), call)
+
+
+def compile_kernels(device):
+    """Compile the two benchmark launches before graph capture."""
+    sms, sm = host._unpack_device_profile(host._device_profile_key(device.index))
+    wave = host._prefill_wave_sms(sms, sm)
+    bucket = 32768
+    tier = host._prefill_tier(ROWS, bucket, TOPK, wave)
+    plan = host._route_streaming_16bit(
+        host._prefill_tier_rows(wave)[tier],
+        bucket,
+        bucket,
+        TOPK,
+        True,
+        torch.bfloat16,
+        sms,
+        sm,
+        wave_budget=wave,
+    )
+    if (
+        plan["kernel"] != "main"
+        or plan["rt"]["R"] != 1
+        or plan["tpl"][0] != SELECT_THREADS
+    ):
+        raise RuntimeError(
+            "Multicast requires one CTA per row and two scores per thread"
+        )
+    _, _, bounds, tail = host._prefill_launcher(
+        tier, TOPK, bucket, torch.bfloat16, False, False, sms, sm, pdl=True
+    )
+    producer = MulticastGVR(plan["tpl"], bounds, tail)
+
+    def tensor(dtype, *shape):
+        return cute.runtime.make_fake_compact_tensor(
+            dtype,
+            shape,
+            stride_order=tuple(reversed(range(len(shape)))),
+            assumed_align=16,
+        )
+
+    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    send = cute.compile(
+        producer,
+        tensor(cutlass.BFloat16, ROWS, cute.sym_int()),
+        tensor(Int32, ROWS),
+        tensor(Int32, ROWS, TOPK),
+        tensor(Int32, ROWS, cute.sym_int()),
+        Int64(0),
+        Int64(0),
+        tensor(Int32, cute.sym_int()),
+        tensor(Int32, ROWS),
+        stream,
+        options="--enable-tvm-ffi",
+    )
+    receive = cute.compile(
+        ReceiveOwned(),
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        Int32(0),
+        tensor(Int32, ROWS, TOPK),
+        tensor(Int32, cute.sym_int(), cute.sym_int()),
+        tensor(Int32, ROWS),
+        tensor(Int32, ROWS, TOPK),
+        tensor(Int32, ROWS),
+        stream,
+        options="--enable-tvm-ffi",
+    )
+    return send, receive
