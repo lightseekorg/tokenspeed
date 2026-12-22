@@ -952,7 +952,8 @@ if is_cdna4():
         assert "the repeated parity passed" not in result.stdout
         assert _trapped(result.stderr), result.stderr
 
-    # The branch-free puts (mailbox.put_branch_free, raise_flag_branch_free)
+    # The branch-free puts (mailbox.put_branch_free, raise_flag_branch_free,
+    # raise_flags_branch_free)
     # against the Mailbox methods they mirror.
     def _branch_free_plan():
         return Plan(
@@ -970,7 +971,7 @@ if is_cdna4():
         # a: a pair a lane, every third lane masked off. b: FP32 payloads that
         # every wave holds (one store a pair). c: a 2-D tensor whose lanes
         # repeat its columns, with a row mask broadcast over the columns.
-        # f: a flag.
+        # f: a flag, then two more, of which the mask takes one.
         mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None)
         nw: gl.constexpr = gl.num_warps()
         i = gl.arange(0, 256, mailbox.lane_layout(nw))
@@ -979,21 +980,24 @@ if is_cdna4():
         row = gl.arange(0, 8, gl.SliceLayout(1, cl))[:, None]
         col = gl.arange(0, 8, gl.SliceLayout(0, cl))[None, :]
         at = row * 8 + col
+        row0 = gl.program_id(0)
         if BRANCH_FREE:
             mailbox.put_branch_free(mb, "a", i, i * 3 + 7, (i % 3) != 1)
             mailbox.put_branch_free(mb, "b", j, j.to(gl.float32) * 0.5 - 3.0)
             mailbox.put_branch_free(mb, "c", at, at * 11 - 2, (row < 5) & (col >= 0))
             mailbox.raise_flag_branch_free(mb, "f", 1)
+            mailbox.raise_flags_branch_free(mb, "f", (2, 3), (row0 == 1, row0 == 0))
         else:
             mb.put("a", i, i * 3 + 7, (i % 3) != 1)
             mb.put("b", j, j.to(gl.float32) * 0.5 - 3.0)
             mb.put("c", at, at * 11 - 2, (row < 5) & (col >= 0))
             mb.raise_flag("f", 1)
+            mb.raise_flags("f", (2, 3), (row0 == 1, row0 == 0))
 
     def test_branch_free_puts_write_the_pairs_the_mailbox_puts_write():
-        """The branch-free puts write the pairs that Mailbox.put and
-        raise_flag write, and nothing else: masked-off lanes and lanes that
-        repeat another lane's pair store nothing."""
+        """The branch-free puts write the pairs that Mailbox.put, raise_flag
+        and raise_flags write, and nothing else: masked-off lanes and flags,
+        and lanes that repeat another lane's pair, store nothing."""
         plan = _branch_free_plan()
         step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
         sentinel = 0x5A5A5A5A5A5A5A5A
@@ -1002,7 +1006,7 @@ if is_cdna4():
             scratch = torch.full(
                 (plan.scratch_pairs,), sentinel, dtype=torch.int64, device="cuda"
             )
-            # raise_flag and raise_flag_branch_free call _extern.release_wait_vmem.
+            # The flags' helpers call _extern.release_wait_vmem.
             _branch_free_kernel[(1,)](
                 scratch,
                 step,
@@ -1028,7 +1032,8 @@ if is_cdna4():
         want[plan.offset("b") + j] = pairs(b)
         c = torch.arange(40)
         want[plan.offset("c") + c] = pairs(c * 11 - 2)
-        want[plan.offset("f") + 1] = pairs(torch.ones(1, dtype=torch.int32))
+        for flag in (1, 3):
+            want[plan.offset("f") + flag] = pairs(torch.ones(1, dtype=torch.int32))
         assert torch.equal(got[False], want)
         assert torch.equal(got[True], want)
 
