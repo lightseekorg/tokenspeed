@@ -129,7 +129,9 @@ A `Plan` lists the stages in execution order and the mailbox regions.
   writes and no later stage reads: its reader zeroes the words. A word that
   several tasks read is zeroed instead by an earlier stage of the next
   launch that names the region in `Stage.rearms`; `Plan` refuses a writer
-  that does not wait for that stage through the regions it reads.
+  that does not wait for that stage through the regions it reads. A read of
+  a re-armed region is no wait: until its re-arm, it holds the last
+  launch's words.
 - **Fixed peer regions.** A fixed region in `peers` has one copy too, which
   every rank's writers store into (`store_zs_peer`). `Plan` refuses one that
   holds flags, a writer that reads no peer region, and a writer that waits

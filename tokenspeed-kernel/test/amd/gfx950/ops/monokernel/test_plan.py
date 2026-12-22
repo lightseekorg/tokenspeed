@@ -32,6 +32,8 @@ import pytest
 pytest.importorskip("tokenspeed_kernel_amd")
 
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+    PUT_RECORD_BYTES,
+    REGION_ALIGN_PAIRS,
     Plan,
     Stage,
     placement,
@@ -389,6 +391,67 @@ def test_plan_takes_a_local_fixed_region_rearmed_before_its_writer():
         fixed_base=1024,
     )
     assert plan.stage("first").rearms == ("z",)
+
+
+def test_plan_rejects_a_writer_that_waits_only_through_a_rearmed_region():
+    """A re-armed region holds the last launch's words until its re-arm, so
+    "mid" can pass its poll of z at once and store y before "first" zeroes
+    y: reading z is no wait for "first"."""
+    with pytest.raises(
+        ValueError, match="'mid' writes 'y' but does not wait for stage 'first'"
+    ):
+        Plan(
+            grid=8,
+            stages=(
+                Stage("first", 1, 0, writes=("c",), rearms=("z", "y")),
+                Stage("store", 1, 1, reads=("c",), writes=("z",)),
+                Stage("mid", 1, 2, reads=("z",), writes=("y",)),
+                Stage("read", 2, 3, reads=("y",)),
+            ),
+            regions=(("c", 8),),
+            rows=1,
+            chain=1,
+            fixed=(("z", 100), ("y", 100)),
+            fixed_base=1024,
+        )
+
+
+def test_plan_rejects_a_peer_writer_that_waits_only_through_a_rearmed_region():
+    """The same for fixed peer regions: z's stale words give "mid" neither a
+    wait for "first" nor one through a peer region."""
+    with pytest.raises(ValueError, match="'mid' stores into fixed peer region 'y'"):
+        _peer_fixed_plan(
+            (
+                Stage("first", 1, 0, writes=("a",), rearms=("z", "y")),
+                Stage("store", 1, 2, reads=("a",), writes=("z",)),
+                Stage("mid", 1, 3, reads=("z",), writes=("y",)),
+                Stage("read", 2, 4, reads=("y",)),
+            ),
+            peers=("a", "b", "z", "y"),
+            fixed=(("z", 100), ("y", 100)),
+        )
+
+
+def test_plan_without_fixed_regions_rejects_rearms():
+    with pytest.raises(ValueError, match="re-arms 'a', which is not a fixed region"):
+        Plan(
+            grid=2,
+            stages=(Stage("w", 1, 0, writes=("a",), rearms=("a",)),),
+            regions=(("a", 8),),
+            rows=1,
+            chain=1,
+        )
+
+
+def test_plan_scratch_stays_within_a_branch_free_put():
+    """A branch-free put's buffer descriptor reaches PUT_RECORD_BYTES: a
+    plan whose last pair is past it would have that pair's stores
+    dropped."""
+    largest = PUT_RECORD_BYTES // 8 // REGION_ALIGN_PAIRS * REGION_ALIGN_PAIRS
+    plan = Plan(grid=1, stages=(), regions=(("x", largest),), rows=1, chain=1)
+    assert 8 * plan.scratch_pairs <= PUT_RECORD_BYTES
+    with pytest.raises(ValueError, match="branch-free put"):
+        Plan(grid=1, stages=(), regions=(("x", largest + 1),), rows=1, chain=1)
 
 
 @pytest.mark.parametrize(

@@ -177,3 +177,18 @@ def test_a_wait_on_a_zero_sentinel_word_names_the_word():
     )
     assert "saw 0 (not stored in this launch)" in lines[0]
     assert lines[1].startswith("  2 waves on 2 CTAs in all (2-3) on words 7, 10")
+
+
+def test_locate_in_a_plan_with_only_fixed_regions():
+    """With no row regions, a pair past a fixed region's words (its
+    alignment padding) is outside the layout."""
+    plan = Plan(
+        grid=GRID,
+        stages=(Stage("a", 1, 0, writes=("z",)), Stage("b", 1, 1, reads=("z",))),
+        regions=(),
+        rows=1,
+        chain=1,
+        fixed=(("z", 1),),
+    )
+    assert stuck.locate(plan, 0) == ("z", 0, 0, 0)
+    assert stuck.locate(plan, 1) is None

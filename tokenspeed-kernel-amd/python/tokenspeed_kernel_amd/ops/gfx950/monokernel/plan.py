@@ -62,6 +62,12 @@ POLL_TIMEOUT_MANTISSA = 11
 DEFAULT_POLL_CHECK = 4096
 DEFAULT_POLL_TIMEOUT_SHIFT = 29
 
+# Bytes that a branch-free put's buffer descriptor covers from a region's
+# base (``mailbox._put_branch_free``): the largest multiple of 8 below 2**31.
+# A buffer offset is 32 bits, and a store at or past this bound is dropped,
+# so every pair of a plan's scratch buffer must lie below it.
+PUT_RECORD_BYTES = 0x7FFFFFF8
+
 
 def _aligned(pairs: int) -> int:
     return -(-pairs // REGION_ALIGN_PAIRS) * REGION_ALIGN_PAIRS
@@ -124,29 +130,6 @@ class Plan:
             ``raise_flag_peers`` and ``Mailbox.poll_flags`` on a peer region
             require it, so a host that stands in for absent ranks (the layer
             bench) knows which pairs to write with that payload.
-        fixed: ``(name, pairs)`` of the regions that do not move with the
-            rows: one copy each, from ``fixed_base`` on, at the same address
-            for every row count. Zero-sentinel words (``Mailbox.store_zs``)
-            need one: a word that a launch of another row count left set
-            would read as ready. A stage that writes a fixed region must have
-            a later stage that reads it. A word with one reader is zeroed by
-            that reader after its last use, so the launch leaves it as it
-            found it. A word that several tasks read is zeroed by an earlier
-            stage of the next launch that names the region in
-            ``Stage.rearms``, before that launch's writers store it.
-            A fixed region in ``peers`` (a fixed peer region) also has one
-            copy, which every rank's writers store into
-            (``Mailbox.store_zs_peer``), so a writer must not store into a
-            rank's copy before that rank's last launch is done with it:
-            each of its writers waits, through a peer region, for every rank
-            it stores into in the same launch, which starts after that
-            rank's last launch ended. The plan checks that every writer
-            reads a peer region, directly or through the stages it waits
-            for, and that every writer waits for each stage that re-arms the
-            region through a peer region; that the wait covers every rank is
-            the writer's code.
-        fixed_base: Pair offset of the first fixed region: past
-            ``rows * row_pairs`` of every plan that shares the buffer.
         poll_check: Retries between realtime clock checks in tagged polls.
             Omission selects the production interval (4096 retries).
         poll_timeout_shift: Poll timeout in 100 MHz ticks is
@@ -168,6 +151,30 @@ class Plan:
         dims: The model's dimensions that the stages read at compile time
             (``schedule.dims``), a frozen dataclass that is part of the plan
             key; None for a model whose stages hold them as constants.
+        fixed: ``(name, pairs)`` of the regions that do not move with the
+            rows: one copy each, from ``fixed_base`` on, at the same address
+            for every row count. Zero-sentinel words (``Mailbox.store_zs``)
+            need one: a word that a launch of another row count left set
+            would read as ready. A stage that writes a fixed region must have
+            a later stage that reads it. A word with one reader is zeroed by
+            that reader after its last use, so the launch leaves it as it
+            found it. A word that several tasks read is zeroed by an earlier
+            stage of the next launch that names the region in
+            ``Stage.rearms``, before that launch's writers store it.
+            A fixed region in ``peers`` (a fixed peer region) also has one
+            copy, which every rank's writers store into
+            (``Mailbox.store_zs_peer``), so a writer must not store into a
+            rank's copy before that rank's last launch is done with it:
+            each of its writers waits, through a peer region, for every rank
+            it stores into in the same launch, which starts after that
+            rank's last launch ended. The plan checks that every writer
+            reads a peer region, directly or through the stages it waits
+            for, and that every writer waits for each stage that re-arms the
+            region through a peer region; that the wait covers every rank is
+            the writer's code. A read of a re-armed region counts as no wait
+            here: until its re-arm, it holds the last launch's words.
+        fixed_base: Pair offset of the first fixed region: past
+            ``rows * row_pairs`` of every plan that shares the buffer.
     """
 
     grid: int
@@ -179,14 +186,14 @@ class Plan:
     world: int = 1
     peers: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
-    fixed: tuple[tuple[str, int], ...] = ()
-    fixed_base: int = 0
     poll_check: int = DEFAULT_POLL_CHECK
     poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT
     dims: Any = None
     flag_poll_loop: bool = False
     standins: tuple[int, ...] = ()
     options: tuple[str, ...] = ()
+    fixed: tuple[tuple[str, int], ...] = ()
+    fixed_base: int = 0
     # __post_init__ derives these fields: the pairs of one row of every
     # region, and the pair offset of each region in row 0.
     row_pairs: int = field(init=False)
@@ -255,6 +262,11 @@ class Plan:
                 f"fixed regions at pair {self.fixed_base} overlap the rows' "
                 f"{self.rows * self.row_pairs} pairs"
             )
+        if 8 * self.scratch_pairs > PUT_RECORD_BYTES:
+            raise ValueError(
+                f"{self.scratch_pairs} scratch pairs pass the "
+                f"{PUT_RECORD_BYTES} bytes a branch-free put reaches"
+            )
         fixed_flags = [r for r in self.flags if r in fixed]
         if fixed_flags:
             raise ValueError(
@@ -273,6 +285,10 @@ class Plan:
         on_peers = {}
         # The stages that re-arm each fixed region, before its writers.
         rearmers = {}
+        # A re-armed region holds the last launch's words until the stage
+        # that re-arms it runs, so a poll of it can pass at once: reading it
+        # is no wait. Re-arms precede every writer, so every reader too.
+        rearmed = {r for stage in self.stages for r in stage.rearms}
         for stage in self.stages:
             if stage.name in names:
                 raise ValueError(f"duplicate stage {stage.name!r}")
@@ -292,20 +308,25 @@ class Plan:
                     f"stage {stage.name!r} reads {late} before any earlier stage "
                     "writes them"
                 )
-            mine, peer = {}, False
-            for region in stage.reads:
-                crossed = region in self.peers
-                peer = peer or crossed
-                for writer in writers.get(region, ()):
-                    peer = peer or on_peers[writer]
-                    mine[writer] = mine.get(writer, False) or crossed
-                    for name, through in waits[writer].items():
-                        mine[name] = mine.get(name, False) or through or crossed
-            waits[stage.name], on_peers[stage.name] = mine, peer
             self._check_rearms(stage, fixed, written)
-            for region in stage.writes:
-                if region in fixed:
-                    self._check_fixed_writer(stage, region, rearmers, mine, peer)
+            # Only a fixed region's writers need the waits, so a plan without
+            # fixed regions skips tracking them.
+            if fixed:
+                mine, peer = {}, False
+                for region in stage.reads:
+                    if region in rearmed:
+                        continue
+                    crossed = region in self.peers
+                    peer = peer or crossed
+                    for writer in writers.get(region, ()):
+                        peer = peer or on_peers[writer]
+                        mine[writer] = mine.get(writer, False) or crossed
+                        for name, through in waits[writer].items():
+                            mine[name] = mine.get(name, False) or through or crossed
+                waits[stage.name], on_peers[stage.name] = mine, peer
+                for region in stage.writes:
+                    if region in fixed:
+                        self._check_fixed_writer(stage, region, rearmers, mine, peer)
             for region in stage.rearms:
                 rearmers.setdefault(region, []).append(stage.name)
             for region in stage.reads:

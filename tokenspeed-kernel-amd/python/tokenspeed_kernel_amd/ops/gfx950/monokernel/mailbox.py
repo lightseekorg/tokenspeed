@@ -98,7 +98,10 @@ from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import LAYER_SLOTS as _SLOTS
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import POLL_TIMEOUT_MANTISSA
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
+    POLL_TIMEOUT_MANTISSA,
+    PUT_RECORD_BYTES,
+)
 
 LAYER_SLOTS = gl.constexpr(_SLOTS)  # the device copy of plan.LAYER_SLOTS
 # int64 words of a wave's stuck-poll record: expected tag, observed pair, stale
@@ -1781,8 +1784,8 @@ def raise_flags_branch_free(mb, region: gl.constexpr, indices, mask):
 
 
 # Bytes that a branch-free put's buffer descriptor covers from the region's
-# base: the largest multiple of 8 below 2**31, past any mailbox's pairs.
-_PUT_RECORDS = gl.constexpr(0x7FFFFFF8)
+# base; ``Plan`` keeps every scratch pair below it.
+_PUT_RECORDS = gl.constexpr(PUT_RECORD_BYTES)
 
 
 @gluon.jit

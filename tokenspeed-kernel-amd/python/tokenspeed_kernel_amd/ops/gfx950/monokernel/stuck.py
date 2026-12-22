@@ -177,9 +177,11 @@ def locate(plan: Plan, pair: int) -> tuple[str, int, int, int] | None:
         start = plan.offset(name)
         if start <= pair < start + pairs:
             return name, 0, pair - start, 0
-    row, at = divmod(pair, plan.row_pairs)
-    if row >= plan.rows:
+    # Past the rows' regions (and a plan with only fixed regions has no
+    # row pairs): padding or a gap before the fixed regions.
+    if pair >= plan.rows * plan.row_pairs:
         return None
+    row, at = divmod(pair, plan.row_pairs)
     for name, _ in plan.regions:
         start = plan.offset(name)
         size = plan.peer_copy(name) if plan.is_peer(name) else None
