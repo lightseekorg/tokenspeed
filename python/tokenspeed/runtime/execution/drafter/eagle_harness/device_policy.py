@@ -238,10 +238,9 @@ def _round_w_bucket_kernel(
 @triton.jit
 def _round_verify_cap_kernel(
     state_ptr,
-    cap_ptr,
     cap_batch_size_ptr,
     w_table_ptr,
-    w_table_buckets,
+    columns,
     bucket_ptr,
     join_bucket_ptr,
     BATCH_SIZE: tl.constexpr,
@@ -249,25 +248,19 @@ def _round_verify_cap_kernel(
 ):
     """Sets the round's verify cap (state ``VERIFY_CAP``), which
     ``select_verify`` bounds ``verify_num`` (and the width the batch's
-    history books, which sizes its next draft budgets) by: its cap batch
-    size's ``cap`` (``cap_batch_size``, 0: the round's own batch size) and,
-    with a verify width table that varies with context (``w_table_buckets``
-    > 0 columns per batch size), at most its (cap batch size, context
-    bucket) entry: the joined batch's ``join_bucket`` (-1: none, the
+    history books, which sizes its next draft budgets) by: the cap table's
+    (``w_table``, ``columns`` context buckets per batch size) entry for its
+    cap batch size (``cap_batch_size``, 0: the round's own batch size) and
+    context bucket: the joined batch's ``join_bucket`` (-1: none, the
     round's own ``bucket``). A round of no live request stores nothing."""
     bs = tl.load(state_ptr + BATCH_SIZE)
     if bs > 0:
         cap_bs = tl.load(cap_batch_size_ptr)
         cap_bs = tl.where(cap_bs > 0, cap_bs, bs)
-        cap = tl.load(cap_ptr + cap_bs)
-        if w_table_buckets > 0:
-            bucket = tl.load(join_bucket_ptr)
-            bucket = tl.where(bucket >= 0, bucket, tl.load(bucket_ptr))
-            column = tl.minimum(tl.maximum(bucket, 0), w_table_buckets - 1)
-            cap = tl.minimum(
-                cap,
-                tl.load(w_table_ptr + cap_bs.to(tl.int64) * w_table_buckets + column),
-            )
+        bucket = tl.load(join_bucket_ptr)
+        bucket = tl.where(bucket >= 0, bucket, tl.load(bucket_ptr))
+        column = tl.minimum(tl.maximum(bucket, 0), columns - 1)
+        cap = tl.load(w_table_ptr + cap_bs.to(tl.int64) * columns + column)
         tl.store(state_ptr + VERIFY_CAP, cap)
 
 
@@ -848,13 +841,14 @@ class DevicePolicy:
             recent = torch.arange(-_RECENT_VERIFY_ROUNDS, 0)
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
-        self._verify_cap = torch.tensor(verify_cap, dtype=torch.int32, device=device)
         # The batch size whose caps the round's verify takes (0: its own;
         # ``next_round``), and its value as last written (on the host).
         self._cap_batch_size = torch.zeros((1,), dtype=torch.int32, device=device)
         self._cap_batch_size_host = 0
+        # Each live batch size's verify width caps per context bucket (one
+        # column, its verify cap, when no batch size's vary with the context).
         self._w_table = torch.tensor(
-            w_caps or [[verify_num]], dtype=torch.int32, device=device
+            w_caps or [[cap] for cap in verify_cap], dtype=torch.int32, device=device
         )
         # The round's context bucket of the verify width table (begin_round),
         # and a prefill-only round's joined batch's (-1: none; next_round),
@@ -872,7 +866,8 @@ class DevicePolicy:
         # Drafting sizes its work to the history's widest verify: a capped
         # batch size starts with its cap's.
         if self._hist.numel():
-            torch.minimum(self._hist, self._verify_cap[1:, None], out=self._hist)
+            cap = self._w_table[1:].amax(dim=1, keepdim=True)
+            torch.minimum(self._hist, cap, out=self._hist)
         self._recent = recent.to(device=device, dtype=torch.int32)
         # The ranked scores the next round sizes its verify on (none before the first).
         self._ranked = torch.zeros(
@@ -1115,10 +1110,9 @@ class DevicePolicy:
         """Sets the round's verify cap from its cap batch size's caps."""
         _round_verify_cap_kernel[(1,)](
             state,
-            self._verify_cap,
             self._cap_batch_size,
             self._w_table,
-            self.w_table_buckets,
+            self._w_table.shape[1],
             self._w_bucket,
             self._join_bucket,
             BATCH_SIZE=_BATCH_SIZE,
