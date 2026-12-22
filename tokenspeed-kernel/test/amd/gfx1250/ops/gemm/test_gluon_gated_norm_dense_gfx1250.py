@@ -99,6 +99,27 @@ def test_qkvfab_gate_reuses_the_tile_across_decode_rows():
             assert torch.equal(sigmoids, gates[:m])
 
 
+def test_gated_output_reuses_warmed_tiles_across_decode_rows():
+    hidden, qkvfab, core, norm_weight, weight = _operands(8, 7168, 1729)
+    _, _, sigmoids = _project(hidden, qkvfab)
+    out = torch.empty((8, 7168), device="cuda", dtype=core.dtype)
+
+    def project(rows):
+        mv_rmsnorm_gated(
+            core[:rows], sigmoids[:rows], norm_weight, weight, 1e-5, out[:rows]
+        )
+
+    project(8)
+    expected = out.clone()
+    project(4)
+    with assert_no_triton_compile(mm_mod._wmma_tdm_gated_norm_dense_kernel):
+        for rows in (5, 6, 3, 7, 2, 4, 8):
+            out.fill_(float("nan"))
+            project(rows)
+            assert torch.equal(out[:rows], expected[:rows])
+            assert torch.isnan(out[rows:]).all()
+
+
 # The rows it serves at K3's TP8 width and a ragged column tile; 9-16 rows
 # run the kernel directly, as selection leaves them to the KDA verify's norm.
 @pytest.mark.parametrize(

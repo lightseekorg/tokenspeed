@@ -2450,6 +2450,42 @@ def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
     return out
 
 
+@gluon.jit
+def _gated_norm_load_rows(
+    x_ptr,
+    sigmoid_ptr,
+    norm_w_ptr,
+    stride_xm,
+    stride_sm,
+    rows,
+    cols,
+    mask,
+    K: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+):
+    x_heads = ()
+    sigmoid_heads = ()
+    for head in gl.static_range(K // HEAD_DIM):
+        x_heads += (
+            gl.amd.cdna5.buffer_load(
+                x_ptr,
+                (rows * stride_xm + head * HEAD_DIM + cols).to(gl.int32),
+                mask=mask,
+                other=0.0,
+            ),
+        )
+        sigmoid_heads += (
+            gl.amd.cdna5.buffer_load(
+                sigmoid_ptr,
+                (rows * stride_sm + head * HEAD_DIM + cols).to(gl.int32),
+                mask=mask,
+                other=0.0,
+            ),
+        )
+    norm_w = gl.amd.cdna5.buffer_load(norm_w_ptr, cols.to(gl.int32))
+    return x_heads, sigmoid_heads, norm_w
+
+
 @gluon.jit(do_not_specialize=["ACTUAL_M"])
 def _wmma_tdm_gated_norm_dense_kernel(
     x_ptr,
@@ -2474,13 +2510,13 @@ def _wmma_tdm_gated_norm_dense_kernel(
     WARP_BASES: gl.constexpr,
     EVEN_N: gl.constexpr,
     B_CACHE_MODIFIER: gl.constexpr,
+    PREFETCH_ALL: gl.constexpr,
 ):
     """``_wmma_tdm_dense_kernel``'s unsplit 16-row tile on the gated norm of x.
 
     The activations are ``rmsnorm_gated_sigmoid(x, gate, norm_w)`` over
     ``HEAD_DIM``-wide heads, with the gate given as its FP32 sigmoid. Every
-    column program loads the first ``NORM_M`` rows of x and the sigmoids
-    ahead of its first weight tiles, normalizes and gates them into LDS in
+    column program normalizes and gates the first ``NORM_M`` rows into LDS in
     that Triton kernel's tile (each head's sum of squares over eight values a
     lane, then sixteen lanes) and operation order, and runs the dense
     kernel's K loop on them, so the result is bit for bit the separate norm
@@ -2496,28 +2532,19 @@ def _wmma_tdm_gated_norm_dense_kernel(
     rows = gl.arange(0, NORM_M, gl.SliceLayout(1, norm_layout))[:, None]
     cols = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, norm_layout))[None, :]
     mask = (rows < ACTUAL_M) & (cols < HEAD_DIM)
-    # The rows load ahead of the weight tiles, which would otherwise queue in
-    # front of them.
-    x_heads = ()
-    sigmoid_heads = ()
-    for head in gl.static_range(K // HEAD_DIM):
-        x_heads += (
-            gl.amd.cdna5.buffer_load(
-                x_ptr,
-                (rows * stride_xm + head * HEAD_DIM + cols).to(gl.int32),
-                mask=mask,
-                other=0.0,
-            ),
+    if not PREFETCH_ALL:
+        x_heads, sigmoid_heads, norm_w = _gated_norm_load_rows(
+            x_ptr,
+            sigmoid_ptr,
+            norm_w_ptr,
+            stride_xm,
+            stride_sm,
+            rows,
+            cols,
+            mask,
+            K,
+            HEAD_DIM,
         )
-        sigmoid_heads += (
-            gl.amd.cdna5.buffer_load(
-                sigmoid_ptr,
-                (rows * stride_sm + head * HEAD_DIM + cols).to(gl.int32),
-                mask=mask,
-                other=0.0,
-            ),
-        )
-    norm_w = gl.amd.cdna5.buffer_load(norm_w_ptr, cols.to(gl.int32))
     wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
@@ -2555,13 +2582,30 @@ def _wmma_tdm_gated_norm_dense_kernel(
         block_shape=(BLOCK_N, BLOCK_K),
         layout=shared_layout_b,
     )
-    prefetched: gl.constexpr = min(NUM_BUFFERS - 1, num_k_tiles)
+    # With six to eight rows, a full ring hides more of the weight transfer
+    # behind normalization. Shorter batches benefit from loading inputs first.
+    prefetched: gl.constexpr = (
+        num_k_tiles if PREFETCH_ALL else min(NUM_BUFFERS - 1, num_k_tiles)
+    )
     for tile in gl.static_range(prefetched):
         gl.amd.cdna5.tdm.async_load(
             b_desc,
             [0, tile * BLOCK_K],
             b_smem.index(tile),
             cache_modifier=B_CACHE_MODIFIER,
+        )
+    if PREFETCH_ALL:
+        x_heads, sigmoid_heads, norm_w = _gated_norm_load_rows(
+            x_ptr,
+            sigmoid_ptr,
+            norm_w_ptr,
+            stride_xm,
+            stride_sm,
+            rows,
+            cols,
+            mask,
+            K,
+            HEAD_DIM,
         )
 
     weight = norm_w.to(gl.float32)
@@ -2593,7 +2637,7 @@ def _wmma_tdm_gated_norm_dense_kernel(
         .load(layout=dot_layout_b)
     )
     for tile in gl.static_range(num_k_tiles):
-        if tile + NUM_BUFFERS - 1 < num_k_tiles:
+        if not PREFETCH_ALL and tile + NUM_BUFFERS - 1 < num_k_tiles:
             # This buffer held tile - 1, which is already in registers.
             gl.amd.cdna5.tdm.async_load(
                 b_desc,
@@ -2714,6 +2758,8 @@ def gluon_wmma_tdm_gated_norm_dense_gfx1250(
             f"weight {tuple(weight.shape)}"
         )
     _, block_k, _, _, _ = _dense_m16_launch(k, n)
+    buffers = _rmsnorm_dense_buffers(n, k)
+    stream_weights = m <= 8 and (n, k) == (7168, 1536)
     _wmma_tdm_gated_norm_dense_kernel[(triton.cdiv(n, _RMSNORM_DENSE_BLOCK_N),)](
         x,
         gate_sigmoid,
@@ -2729,14 +2775,15 @@ def gluon_wmma_tdm_gated_norm_dense_gfx1250(
         N=n,
         BLOCK_N=_RMSNORM_DENSE_BLOCK_N,
         BLOCK_K=block_k,
-        NUM_BUFFERS=_rmsnorm_dense_buffers(n, k),
+        NUM_BUFFERS=buffers,
         K=k,
         BLOCK_X=triton.next_power_of_2(k),
         HEAD_DIM=_GATED_NORM_HEAD_DIM,
         NORM_M=8 if m <= 8 else 16,
         WARP_BASES=_RMSNORM_DENSE_WARP_BASES,
         EVEN_N=n % _RMSNORM_DENSE_BLOCK_N == 0,
-        B_CACHE_MODIFIER=".cs" if m <= 8 and (n, k) == (7168, 1536) else "",
+        B_CACHE_MODIFIER=".cs" if stream_weights else "",
+        PREFETCH_ALL=stream_weights and m >= 6 and buffers == k // block_k,
         num_warps=_RMSNORM_WARPS,
         num_stages=1,
         waves_per_eu=1,

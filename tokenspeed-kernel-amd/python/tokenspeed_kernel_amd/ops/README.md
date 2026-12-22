@@ -1188,6 +1188,13 @@ with a 512-column KV latent. When the query projection also packs the
 index queries, it uses this hint only for eight rows. Both kernels read
 each weight tile once. Other shapes keep the default cache policy.
 
+For the gated output projection above, six to eight rows benefit from
+starting all six weight transfers before loading the activations and
+gate values. Each tile has its own buffer. With two to five rows, the
+kernel loads the activations first and starts the last transfer during
+the matrix multiply. Workloads that use both ranges can warm them
+with one representative batch from each range.
+
 ### gfx1250 BF16 GEMM
 
 `gluon_mm_a16w16_gfx1250` is a general BF16 GEMM with FP32 or BF16 output. It
