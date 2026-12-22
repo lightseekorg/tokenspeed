@@ -861,7 +861,9 @@ TEST_P(PeerSchedulerTest, AHolderPinsLoadedDevicePagesOnlyAfterTheirLoadAcknowle
         const bool ready = lookup.tokens.front() == ready_tokens.front();
         EXPECT_EQ(holder_.PinPeerOffer(offer.checkpoint, offer.answer, 1), ready)
             << "the Device index alone does not establish that H2D has completed";
-        if (ready) EXPECT_TRUE(holder_.ClosePeerOffer(offer.answer.lease, 1));
+        if (ready) {
+            EXPECT_TRUE(holder_.ClosePeerOffer(offer.answer.lease, 1));
+        }
     }
     for (const std::uint32_t id : loads) {
         Send(holder_, cache::LoadBackDone{.op_id = id});
