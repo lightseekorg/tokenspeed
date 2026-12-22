@@ -30,7 +30,7 @@ TokenSpeed zero-pads BF16 SiLU/SwiGLU expert shards the same way to a multiple
 of 64 (128 when it cannot adapt the installed FlashInfer launcher, or when
 FlashInfer's JIT cannot build the adapted one). For the zero-fill behavior and
 padding examples, see [MoE backend padding
-details](runtime-notes.md#moe-backend-padding-details).
+details](../../design/parallelism-runtime-notes.md#moe-backend-padding-details).
 
 On Hopper, MXFP4 routed experts with a SiLU/SwiGLU activation and dense EP
 (`--all2all-backend none`) default to the FlashInfer CUTLASS mixed-input
@@ -65,7 +65,7 @@ Static expert placement requires attention TP 1.
 On this path (any transport but `deepep`, or MegaMoE), an EP size that does
 not divide the 896 routed experts takes redundant slots
 ([static expert placement](expert-placement.md#static-expert-placement-with-redundant-experts)),
-for example `--ep-num-redundant-experts 4 --ep-dispatch-algorithm static` at EP20.
+for example `--ep-num-redundant-experts 4` at EP20.
 
 Select the transport with `--all2all-backend`:
 
@@ -81,13 +81,14 @@ Select the transport with `--all2all-backend`:
   group.
   The construction-selected `KimiLinearMoEDeepEP` keeps this token ownership
   and its projection/shared-expert weight placement in one module.
-  See [Kimi-K3 Hopper PD](../../guides/kimi-k3-hopper-pd.md) for deployment layouts.
+  See [Kimi K3 on Hopper](../../recipes/kimi-k3.md#deploy-on-hopper-with-pd-deepep-and-dspark)
+  for deployment layouts.
 
 For NVIDIA NVFP4 and MXFP4 checkpoints, you can select
 `--moe-backend mega_moe`. It requires `--all2all-backend none` and returns BF16
 outputs. For
 MegaMoE dispatch, AG/RS activation quantization, and combine details, see [MoE
-transport and quantization internals](runtime-notes.md#moe-transport-and-quantization-internals).
+transport and quantization internals](../../design/parallelism-runtime-notes.md#moe-transport-and-quantization-internals).
 
 ### Tensor-parallel subgroups within DP
 
@@ -126,7 +127,7 @@ configured decode batch bound including speculative tokens; larger batches
 retain NCCL. Place each subgroup on a CUDA-IPC-accessible node to use the
 optimized paths. For collective data flow, buffer reuse, and routed/shared
 ordering, see [Kimi-K3 subgroup communication and fusion
-layouts](runtime-notes.md#kimi-k3-subgroup-communication-and-fusion-layouts).
+layouts](../../design/parallelism-runtime-notes.md#kimi-k3-subgroup-communication-and-fusion-layouts).
 
 Automatic projection fusion uses TP2 or TP4. Column fusion requires input
 widths and output shard widths aligned to 128 channels. Row fusion requires
@@ -139,7 +140,7 @@ subgroup maximum must be at least 32 physical rows for BF16 column fusion and
 64 for BF16 row or block-FP8 fusion. Unsupported configurations use the
 ordinary projection collectives. For stored-channel layouts, tile selection,
 and rounding, see [Kimi-K3 subgroup communication and fusion
-layouts](runtime-notes.md#kimi-k3-subgroup-communication-and-fusion-layouts).
+layouts](../../design/parallelism-runtime-notes.md#kimi-k3-subgroup-communication-and-fusion-layouts).
 
 These projection settings apply to DEP; DWDP still requires them to be `1`.
 Shared-expert TP requires BF16 weights.
@@ -204,13 +205,13 @@ dispatch/combine. It requires a MoE backend whose kernels own those legs:
 with BF16 activations, normal and low-latency legs). K3 on Hopper uses the
 Marlin bridge with disjoint TP token slices. Its shared experts and restored
 output stay within each attention-TP group. See the
-[K3 Hopper PD guide](../../guides/kimi-k3-hopper-pd.md) for PP4/TP8/EP8 prefill
-and DP4/TP8/EP32 decode.
+[K3 Hopper PD deployment](../../recipes/kimi-k3.md#deploy-on-hopper-with-pd-deepep-and-dspark)
+for PP4/TP8/EP8 prefill and DP4/TP8/EP32 decode.
 
 The DeepEP capacity remains the explicit server setting (256 by default), with
 no model-name-based sizing in `ModelRunner`. For buffer reservation, geometry,
 and reuse checks, see [DeepEP communication buffer
-lifecycle](runtime-notes.md#deepep-communication-buffer-lifecycle).
+lifecycle](../../design/parallelism-runtime-notes.md#deepep-communication-buffer-lifecycle).
 
 The following table lists the `--deepep-mode` values and the DeepEP legs that
 each value uses:
@@ -247,4 +248,4 @@ altogether.
 
 For low-latency routing metadata, quantization, scale layouts, and MN-major
 fallback behavior, see [DeepEP kernel and scale
-layouts](runtime-notes.md#deepep-kernel-and-scale-layouts).
+layouts](../../design/parallelism-runtime-notes.md#deepep-kernel-and-scale-layouts).

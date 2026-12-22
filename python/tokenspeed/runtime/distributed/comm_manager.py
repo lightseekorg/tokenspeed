@@ -556,8 +556,7 @@ class CommManager:
             # For first layer, the input residual has attn_tp_num_tokens.
             # Otherwise, if this layer experiences a RSAG -> AR switch, residual needs allgather.
             if self.layer_id > 0 and not self.use_all_reduce(self.prev_is_moe):
-                # Keep this residual-producing collective free of early PDL
-                # triggers: the next gated combine-norm may preload its result.
+                # The gather must finish before combine-norm preloads the residual.
                 residual = token_all_gather(
                     residual,
                     group=self.mapping.attn.tp_group,
@@ -741,6 +740,12 @@ class CommManager:
             and self.mapping.has_attn_tp
             and not self.use_all_reduce(self.is_moe)
         )
+
+    def gather_final_residual(self, residual: torch.Tensor, ctx: ForwardContext):
+        """All-gather the final norm's scattered residual for aux hidden capture."""
+        if not self.needs_final_all_gather():
+            return residual
+        return self.gather_scattered_rows(residual, ctx)
 
     def post_final_norm_comm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext

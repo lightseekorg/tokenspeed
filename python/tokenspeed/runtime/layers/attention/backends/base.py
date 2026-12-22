@@ -42,9 +42,9 @@ from __future__ import annotations
 
 from abc import ABC
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import torch
 
@@ -187,6 +187,26 @@ class SparseTopKShare:
 class CachePoolBinding:
     """A node's bound cache pool."""
 
+    def warmup_prefill_kernels(self) -> None:
+        """Compile prefill kernels the startup's dummy extends never reach.
+
+        Runs inside ``kernel_warmup`` after those extends, so it must leave
+        the cache and every request's state unchanged. Default: warm the
+        composed nodes; a leaf has none."""
+        for child in self.child_backends():
+            child.warmup_prefill_kernels()
+
+    def warmup_decode_kernels(self) -> None:
+        """Compile decode kernels only a round with live requests runs.
+
+        Capture and the dummy decodes run padding rows alone, so a node's
+        per-round work on live rows (paging, commits) first runs on a served
+        batch. Runs inside ``kernel_warmup``; it must leave the cache and
+        every request's state unchanged. Default: warm the composed nodes;
+        a leaf has none."""
+        for child in self.child_backends():
+            child.warmup_decode_kernels()
+
     def preallocate_prefill_workspace(self, pool_options: object | None = None) -> int:
         """Allocate recipe-budgeted Prefill storage; options belong to its owner."""
         return sum(
@@ -212,6 +232,17 @@ class CachePoolBinding:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
 
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        """Route unavailable MTP history rows to the padding slot in every cache group."""
+        for backend in self.child_backends():
+            backend.mask_draft_write_locations(missing)
+
+    def replay_retirement_enabled(self) -> bool:
+        """Whether the host must order request-exit replay before cache reuse."""
+        return any(
+            backend.replay_retirement_enabled() for backend in self.child_backends()
+        )
+
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool
     ) -> None:
@@ -234,11 +265,6 @@ class CachePoolBinding:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():
             backend.materialize_recurrent_state(slots)
-
-    def discard_recurrent_state(self, slots: torch.Tensor) -> None:
-        """Retire pending replay for unique device slots without writing state."""
-        for backend in self.child_backends():
-            backend.discard_recurrent_state(slots)
 
     def fixed_workspace_bytes(self) -> int:
         """Return recipe-reserved workspace bytes, excluding the shared arena.
@@ -482,6 +508,17 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.invalidate_cache_residency(request_slots, stream=stream)
 
+    def prepare_kv_release(self) -> None:
+        """Drop transient per-step KV offload references before sleep."""
+        for child in self.child_backends():
+            child.prepare_kv_release()
+
+    def release_forward_caches(self) -> None:
+        """Drop host-side caches of ordinary device allocations built for past
+        forwards, before any memory release (weights-only included)."""
+        for child in self.child_backends():
+            child.release_forward_caches()
+
     def prefetch_sparse_kv(
         self,
         layer: PagedAttention,
@@ -496,6 +533,22 @@ class CachePoolBinding:
         Each consumer must still call prepare_sparse_kv_access to join its
         ready event and publish compute slots before projection/attention.
         """
+
+
+class GraphStateCommit(Protocol):
+    """A target state commit owned by one captured decode graph."""
+
+    def during_draft(
+        self, accepted_lengths: torch.Tensor
+    ) -> AbstractContextManager[None]:
+        """Record publication from final, unclamped counts. Join before exit.
+
+        The graph covers the whole bucket. Zero counts and padding must not
+        publish state. Nothing may read or reuse the records before the join.
+        """
+
+    def prepare_replay(self) -> None:
+        """Take ownership of refreshed metadata and reject stale graph bindings."""
 
 
 class AttentionBackend(CachePoolBinding, ABC):
@@ -517,6 +570,8 @@ class AttentionBackend(CachePoolBinding, ABC):
     # cannot attend a shard refuses one (``reject_query_shard``). A subclass that
     # skips ``__init__`` sets it from its config or the child it wraps.
     query_sharded: bool = False
+
+    supports_packed_verify = False
 
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:
@@ -548,10 +603,7 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
-    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
-    # a draft's rows independently of the batch. Left False, the flag is
-    # never read: the launch would look right while the draft's decode
-    # attention stays batch-dependent, so a drafter refuses the pairing.
+    # Bitwise DFLASH requires batch-invariant decode on every attention path.
     supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
@@ -573,6 +625,12 @@ class AttentionBackend(CachePoolBinding, ABC):
         super()._init_pool_binding()
         self._sparse_topk = SparseTopKShare()
         self._prefill_request_layout: PrefillRequestLayout | None = None
+
+    def release_forward_caches(self) -> None:
+        # KVP-local write slots resolved by past rounds (and their ownership
+        # masks) would pin an ordinary allocator segment through the sleep.
+        self._sparse_topk.clear()
+        super().release_forward_caches()
 
     def prefill_request_layout(self) -> PrefillRequestLayout | None:
         """Return this forward's extend request layout, or None outside an extend.
@@ -613,12 +671,6 @@ class AttentionBackend(CachePoolBinding, ABC):
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
         """Allocate static buffers the breakable prefill graphs bake.
         Default: no-op — attention stays eager at the break points."""
-
-    def warmup_prefill_kernels(self) -> None:
-        """Compile prefill kernels the startup's dummy extends never reach.
-
-        Runs inside ``kernel_warmup`` after those extends, so it must leave
-        the cache and every request's state unchanged. Default: no-op."""
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         """Allocate graph-stable target verify buffers and return their bytes.
@@ -696,6 +748,18 @@ class AttentionBackend(CachePoolBinding, ABC):
     # ------------------------------------------------------------------
     # Metadata (docs/design/unified_path.md)
     # ------------------------------------------------------------------
+
+    def decode_graph_capture_variants(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> tuple[str, ...]:
+        """Declare graph names, excluding query packing."""
+        return (variant,)
+
+    def decode_graph_replay_variant(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> str:
+        """Select a captured graph after refreshing this step's host metadata."""
+        return variant
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         """Allocate the persistent decode buffers, sized by ``max_bs`` (the
@@ -1031,6 +1095,18 @@ class AttentionBackend(CachePoolBinding, ABC):
 
     def register_step_counter(self, step_counter: StepCounter) -> None:
         self.step_counter = step_counter
+
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Optionally take over the entire post-acceptance step for this graph.
+
+        Called for fixed-width chain verification with an independent drafter.
+        This runs after the warmup forwards and before capture. Finish any
+        lazy setup here so the first ``during_draft`` is safe to record.
+        A binding replaces both ``prepare_recurrent_state_acceptance`` and
+        ``commit_state_after_acceptance`` for the whole target. Return ``None``
+        if any child still needs either call, including for deferred state.
+        """
+        return None
 
     def commit_state_after_acceptance(
         self,

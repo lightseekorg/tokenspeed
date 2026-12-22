@@ -49,6 +49,12 @@ def _logits(rows: int, seed: int) -> torch.Tensor:
     return torch.randn(rows, VOCAB, generator=gen) * 4
 
 
+def _bits(values: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    # A NaN's payload depends on the CPU kernels (aarch64 gives a half-precision
+    # row's NaN as 0x7fffffff), so every NaN compares as the default NaN.
+    return torch.where(values.isnan(), float("nan"), values).view(dtype)
+
+
 def test_leaf_is_registered_as_the_batch_invariant_torch_solution():
     spec = KernelRegistry.get().get_by_name("torch_block_sumexp")
     assert spec is not None
@@ -173,7 +179,7 @@ def test_logprobs_match_explicit_fp32_promotion(device, dtype, form):
     actual = blockwise_logprobs(
         logits, targets, vocab_block=BLOCK, form=form, override="torch"
     )
-    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(_bits(actual, torch.uint8), _bits(expected, torch.uint8))
     assert torch.equal(logits.contiguous().view(torch.uint8), before.view(torch.uint8))
 
 
@@ -303,7 +309,7 @@ def test_raw_logit_capability_uses_selected_leaf(
             actual = blockwise_logprobs(
                 logits, ids, vocab_block=128, form=form, **selection
             )
-            assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+            assert torch.equal(_bits(actual, torch.int32), _bits(expected, torch.int32))
     finally:
         registry.restore(snapshot)
 

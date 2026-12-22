@@ -37,7 +37,7 @@ namespace {
 
 std::int64_t ceilDiv(std::int64_t value, std::int64_t divisor) {
     _assert(value >= 0 && divisor > 0, "ceilDiv requires non-negative value and positive divisor");
-    return (value + divisor - 1) / divisor;
+    return CeilDiv(value, divisor);
 }
 
 // A State group's steady-state working set: one live block per request.
@@ -57,11 +57,11 @@ CapacityModel::CapacityModel(const SchedulerConfig& config) : config_{config} {
         // The most blocks a sliding window [T - W + 1, T) can intersect: one
         // more than behind a page-aligned T when its first row falls inside a
         // block.
-        const std::int64_t window_blocks =
-            specs[i].attn_kind == AttnKind::kSlidingWindow && specs[i].sliding_window > 1
-                ? (static_cast<std::int64_t>(specs[i].sliding_window) - 1 + 2 * (specs[i].block_granularity - 1)) /
-                      specs[i].block_granularity
-                : 0;
+        const std::int64_t window_blocks = specs[i].attn_kind == AttnKind::kSlidingWindow && specs[i].sliding_window > 1
+                                               ? (static_cast<std::int64_t>(specs[i].sliding_window) - 1 +
+                                                  std::int64_t{2} * (specs[i].block_granularity - 1)) /
+                                                     specs[i].block_granularity
+                                               : 0;
         groups_.push_back(Group{
             .block_granularity = specs[i].block_granularity,
             .cache_blocks_per_lcm_block = specs[i].cache_blocks_per_lcm_block,
@@ -124,9 +124,15 @@ std::int64_t CapacityModel::copyInReserveBlocks(std::size_t group_index) const {
 }
 
 std::vector<std::int64_t> CapacityModel::SingleRequestGroupPages(std::int32_t token_limit) const {
+    return singleRequestGroupPages(token_limit, DraftWindowTokens(config_));
+}
+
+std::vector<std::int64_t> CapacityModel::singleRequestGroupPages(std::int32_t token_limit,
+                                                                 std::int64_t draft_window_tokens) const {
     _assert(token_limit >= 0, "single-request token limit must be non-negative");
     const std::int64_t decode_width = decodeWidth();
-    const std::int64_t protected_tokens = protectedTokens();
+    // Include the full final draft block, as in the concurrent bound.
+    const std::int64_t protected_tokens = protectedTokens() + (token_limit > 0 ? draft_window_tokens : 0);
     // The largest accepted prompt must still leave the first decode/MTP
     // reservation inside token_limit.
     const std::int64_t max_prompt_tokens =
@@ -244,7 +250,9 @@ std::int64_t CapacityModel::LcmBlocksNeededFor(std::span<const std::int64_t> gro
     std::int64_t lcm_blocks = 0;
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         _assert(group_pages[i] >= 0, "group page demand must be non-negative");
-        lcm_blocks += ceilDiv(group_pages[i], groups_[i].cache_blocks_per_lcm_block);
+        if (!config_.cache_groups[i].l1_mapped_host_pool) {
+            lcm_blocks += ceilDiv(group_pages[i], groups_[i].cache_blocks_per_lcm_block);
+        }
     }
     return lcm_blocks;
 }
@@ -270,11 +278,32 @@ std::int32_t CapacityModel::MaxRequestTokenLimit(const SchedulerConfig& config) 
 }
 
 std::int32_t CapacityModel::MaxSingleRequestTokens(std::int64_t usable_lcm_blocks) const {
+    return maxSingleRequestTokens(usable_lcm_blocks, DraftWindowTokens(config_));
+}
+
+std::int32_t CapacityModel::MaxUnbudgetedRequestTokens(std::int64_t usable_lcm_blocks) const {
+    return maxSingleRequestTokens(usable_lcm_blocks, 0);
+}
+
+std::int32_t CapacityModel::maxSingleRequestTokens(std::int64_t usable_lcm_blocks,
+                                                   std::int64_t draft_window_tokens) const {
     std::int64_t low = 0;
     std::int64_t high = MaxRequestTokenLimit(config_);
     while (low < high) {
         const std::int64_t candidate = low + (high - low + 1) / 2;
-        if (LcmBlocksNeededFor(SingleRequestGroupPages(static_cast<std::int32_t>(candidate))) <= usable_lcm_blocks) {
+        const auto pages = singleRequestGroupPages(static_cast<std::int32_t>(candidate), draft_window_tokens);
+        bool l1_mapped_host_fits = true;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            const auto& group = config_.cache_groups[i];
+            if (group.l1_mapped_host_pool && group.total_pages > 0) {
+                const std::int64_t usable = group.total_pages - 1;
+                if (pages[i] > usable) {
+                    l1_mapped_host_fits = false;
+                    break;
+                }
+            }
+        }
+        if (l1_mapped_host_fits && LcmBlocksNeededFor(pages) <= usable_lcm_blocks) {
             low = candidate;
         } else {
             high = candidate - 1;

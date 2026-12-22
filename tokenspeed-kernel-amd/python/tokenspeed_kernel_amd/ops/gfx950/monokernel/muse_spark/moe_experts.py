@@ -94,7 +94,7 @@ from tokenspeed_kernel_amd._extern import (
     wave_mbcnt,
     wave_popcount_i64,
 )
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
     _cdna4_swizzled_mxfp4_scale_offset,
     _direct_mxfp4_mfma,
@@ -340,7 +340,7 @@ def slot_table_stage(mb, STAGE: gl.constexpr):
 
 
 @gluon.constexpr_function
-def _table_layout(NP, RP, num_warps):
+def _table_layout(RP, num_warps):
     """``[pick, row]`` of the polled table: a pick's row a thread."""
     return gl.BlockedLayout([1, RP], [64, 1], [num_warps, 1], [1, 0])
 
@@ -802,7 +802,7 @@ def ex1_poll_routes(mb, task, task2, active, STAGE: gl.constexpr):
     NP: gl.constexpr = RP * TOP_K
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     pk = gl.arange(0, NP, lanes)
-    tl: gl.constexpr = _table_layout(NP, RP, nw)
+    tl: gl.constexpr = _table_layout(RP, nw)
     tp = gl.arange(0, NP, gl.SliceLayout(1, tl))[:, None]
     tr = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
     i = gl.arange(0, 2, lanes)
@@ -928,7 +928,7 @@ def ex1_prefetch(PLAN: gl.constexpr, task, active, table, union, w13, stride_we)
             offs = gl.max_contiguous(
                 gl.multiple_of((base + chunk).to(gl.int32), 16), 16
             )
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem,
                 w13,
                 offs,
@@ -936,7 +936,7 @@ def ex1_prefetch(PLAN: gl.constexpr, task, active, table, union, w13, stride_we)
                 cache_modifier=".cg",
             )
             out += (smem,)
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
     else:
         out = 0
     return out
@@ -1232,7 +1232,7 @@ def ex1_finish(
         # second slot's B tiles too: they landed during the A poll (vmcnt
         # counts in order), so the wait is free and covers no later load.
         experts_smem, picks_smem = table
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         gl.barrier()
         blk = (task // KSPLIT) % NB1
         ks = task % KSPLIT
@@ -1284,7 +1284,7 @@ def ex1_finish(
         # the wait is free; its scales load here, and slot 2's tiles go out
         # into registers before slot 0's product. Every CTA's waves see the
         # copies after the barrier.
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         gl.barrier()
         blk = (task // KSPLIT) % NB1
         ks = task % KSPLIT
@@ -1818,7 +1818,6 @@ def ex2_finish(
     mb,
     task,
     loads,
-    expert,
     union,
     table,
     w2,

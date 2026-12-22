@@ -36,6 +36,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.numerics.torch.attention.dsa import (
     torch_dsa_paged_index_topk,
     torch_dsa_workspace_index_topk,
@@ -183,21 +184,28 @@ def _decode(
     plane: torch.Tensor,
     q_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        plane,
+        page_size=_PAGE_SIZE,
+        topk=_TOPK,
+        batch_invariant=False,
+        q_len_per_req=q_len,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+        override=_FP8_ROWS_DECODE,
+    )
     return dsa_ops.dsa_decode_topk(
         q,
         weights,
         seq_lens,
         block_table,
-        page_size=_PAGE_SIZE,
-        topk=_TOPK,
-        softmax_scale=_SOFTMAX_SCALE,
-        batch_invariant=False,
-        q_len_per_req=q_len,
+        plan=plan,
         index_k_cache=plane,
+        softmax_scale=_SOFTMAX_SCALE,
         q_scales=q_scales,
-        slot_order="selection",
-        logits_dtype=torch.float32,
-        override=_FP8_ROWS_DECODE,
     )
 
 
@@ -566,24 +574,32 @@ def test_fp8_pages_decode_cuda_graph_replays_changed_inputs() -> None:
     out = torch.empty((2 * q_len, _TOPK), device=_DEVICE, dtype=torch.int32)
     lens_out = torch.empty((2 * q_len,), device=_DEVICE, dtype=torch.int32)
 
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        plane,
+        page_size=_PAGE_SIZE,
+        topk=_TOPK,
+        batch_invariant=False,
+        q_len_per_req=q_len,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+        override=_FP8_ROWS_DECODE,
+    )
+
     def invoke() -> None:
         dsa_ops.dsa_decode_topk(
             q,
             weights,
             seq_lens,
             block_table,
-            page_size=_PAGE_SIZE,
-            topk=_TOPK,
-            softmax_scale=_SOFTMAX_SCALE,
-            batch_invariant=False,
-            q_len_per_req=q_len,
+            plan=plan,
             index_k_cache=plane,
+            softmax_scale=_SOFTMAX_SCALE,
             q_scales=q_scales,
             out=out,
             lens_out=lens_out,
-            slot_order="selection",
-            logits_dtype=torch.float32,
-            override=_FP8_ROWS_DECODE,
         )
 
     invoke()
@@ -682,20 +698,27 @@ def test_fp8_queries_select_the_standard_decode_and_fp8_rows_prefill_scorers() -
             wraps=gluon_dsa_prefill_topk_fp8_rows_gfx950.run,
         ) as rows_prefill,
     ):
+        plan = make_dsa_decode_plan(
+            q,
+            weights,
+            seq_lens,
+            plane,
+            page_size=_PAGE_SIZE,
+            topk=_TOPK,
+            batch_invariant=False,
+            q_len_per_req=q_len,
+            slot_order="selection",
+            logits_dtype=torch.float32,
+        )
         decoded = dsa_ops.dsa_decode_topk(
             q,
             weights,
             seq_lens,
             block_table,
-            page_size=_PAGE_SIZE,
-            topk=_TOPK,
-            softmax_scale=_SOFTMAX_SCALE,
-            batch_invariant=False,
-            q_len_per_req=q_len,
+            plan=plan,
             index_k_cache=plane,
+            softmax_scale=_SOFTMAX_SCALE,
             q_scales=q_scales,
-            slot_order="selection",
-            logits_dtype=torch.float32,
         )
         prefilled = _prefill(q, q_scales, weights, workspace, plane)
     assert standard_decode.call_count == 1
@@ -707,8 +730,7 @@ def test_fp8_queries_select_the_standard_decode_and_fp8_rows_prefill_scorers() -
 
 
 def test_fp8_pages_prefill_sorted_slot_order_reorders_the_same_selection() -> None:
-    """``slot_order="sorted"`` returns each row's workspace ids of the
-    ``"selection"`` set in ascending order, empty rows included."""
+    """Sorted prefill emits request-relative positions, including on short rows."""
     heads = 32
     generator = _generator(909)
     plane, _ = _fp8_pages(256, generator)
@@ -745,6 +767,9 @@ def test_fp8_pages_prefill_sorted_slot_order_reorders_the_same_selection() -> No
         assert torch.equal(
             ordered[row, :count], torch.sort(selection[row, :count]).values
         )
+        if count < _TOPK:
+            positions = torch.arange(count, device=_DEVICE, dtype=torch.int32)
+            assert torch.equal(ordered[row, :count], positions)
         assert (ordered[row, count:] == -1).all()
 
 

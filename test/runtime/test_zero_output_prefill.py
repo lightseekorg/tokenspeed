@@ -29,13 +29,20 @@ from __future__ import annotations
 import ast
 import dataclasses
 from pathlib import Path
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tokenspeed.runtime.execution.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardMode,
+)
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.types import DpForwardMetadata
+from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.logits_processor_output import (
     LogitsProcessorOutput as Output,
 )
@@ -44,6 +51,8 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     request_vocab_mask,
 )
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = "python/tokenspeed/runtime/"
@@ -310,23 +319,19 @@ def test_cache_progress_is_independent_of_generated_tokens(width):
 
 
 def test_zero_rows_return_before_lm_head_and_retain_empty_taps():
-    forward = load_symbol(
-        RUNTIME + "layers/logits_processor.py",
-        "forward",
-        owner="LogitsProcessor",
-        LogitsProcessorOutput=Output,
-    )
-    metadata = SimpleNamespace(
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.EXTEND,
+        query_shard=None,
         logits_rows_selected=True,
-        input_logprob_rows=None,
-        capture_hidden_mode=SimpleNamespace(need_capture=lambda: True),
+        capture_hidden_mode=CaptureHiddenMode.FULL,
     )
     # No LM-head method exists on this object; reaching it fails the test.
     # (A replicated head: LM-head TP peers under attention DP would still
     # join the row exchange with no rows.)
-    output = forward(
+    output = LogitsProcessor.forward(
         SimpleNamespace(
             config=SimpleNamespace(vocab_size=32),
+            _head_spans_dp=False,
             attn_tp_size=1,
             dp_lm_head_tp=False,
             _query_shard=lambda metadata: None,
@@ -342,27 +347,24 @@ def test_zero_rows_return_before_lm_head_and_retain_empty_taps():
 
 
 def test_selected_logits_do_not_gather_original_input_indices():
-    forward = load_symbol(
-        RUNTIME + "layers/logits_processor.py",
-        "forward",
-        owner="LogitsProcessor",
-        LogitsProcessorOutput=Output,
-    )
-    metadata = SimpleNamespace(
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.EXTEND,
+        query_shard=None,
         logits_rows_selected=True,
-        input_logprob_rows=None,
         gather_ids=torch.tensor([127, 255, 256]),
-        capture_hidden_mode=SimpleNamespace(need_capture=lambda: False),
     )
     hidden = torch.arange(16).view(2, 8).float()
     processor = SimpleNamespace(
+        _head_spans_dp=False,
         _sampled_shard_start=None,
         _query_shard=lambda metadata: None,
         _resolve_logits_layout_plan=lambda *args: None,
         _get_logits=lambda h, *args, **kwargs: h,
         do_argmax=False,
     )
-    output = forward(processor, torch.arange(257), hidden, None, metadata)
+    output = LogitsProcessor.forward(
+        processor, torch.arange(257), hidden, None, metadata
+    )
     assert output.next_token_logits is hidden
 
 
@@ -546,11 +548,12 @@ def test_idle_graph_grammar_adds_an_identity_batch():
     )
     idle(
         executor,
-        SimpleNamespace(
+        DpForwardMetadata.from_ranks(
             global_num_tokens=[0, 1],
             global_batch_size=[0, 1],
-            global_num_decodes=[0, 1],
-            all_decode_or_idle=True,
+            global_num_extends=[0, 0],
+            need_idle_forward=True,
+            prompt_logprob_ranks=frozenset(),
         ),
     )
     assert step.called
@@ -565,10 +568,11 @@ def test_idle_graph_grammar_adds_an_identity_batch():
     ]
 
 
-def test_drafter_future_inputs_keep_original_request_rows():
-    from contextlib import nullcontext
+@pytest.mark.parametrize("proposes_on_prefill", [False, True])
+def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
+    import contextlib
 
-    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.execution.types import ForwardLogprobs
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
@@ -576,18 +580,19 @@ def test_drafter_future_inputs_keep_original_request_rows():
         RUNTIME + "execution/model_executor.py",
         "_forward_step",
         owner="ModelExecutor",
+        contextlib=contextlib,
         ForwardLogprobs=ForwardLogprobs,
         drafter_accept_lengths=load_symbol(
             RUNTIME + "execution/model_executor.py", "drafter_accept_lengths"
         ),
     )
-    future_inputs = torch.full((6, 3), 77, dtype=torch.int32)
+    states = RuntimeStates(5, 64, 64, 3, "cpu")
+    states.future_input_map.fill_(77)
     draft_tokens = torch.tensor(
         [[11, 12, 13], [-99, -99, -99], [21, 22, 23], [31, 32, 33]]
     )
     tokens = torch.tensor([11, 21, 22, 23, 31, 32, 33])
     lengths = torch.tensor([1, 0, 2, 1])
-    drafted: list[int] = []
     executor = SimpleNamespace(
         tree_spec=None,
         capturable_grammar=None,
@@ -596,20 +601,16 @@ def test_drafter_future_inputs_keep_original_request_rows():
         attn_backend=CachePoolBinding(),
         device_module=SimpleNamespace(current_stream=lambda: None),
         drafter=SimpleNamespace(
+            proposes_on_prefill=proposes_on_prefill,
             prepare_target_forward=lambda ctx: None,
-            target_forward_context=lambda ctx: nullcontext(),
+            target_forward_context=lambda ctx: contextlib.nullcontext(),
+            target_forward_outputs=lambda ctx, logits_output: logits_output,
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
         ),
         config=SimpleNamespace(pp_size=1),
         nan_guard=NanGuard(4, "cpu"),
-        runtime_states=SimpleNamespace(
-            future_input_map=future_inputs,
-            valid_cache_lengths=torch.zeros(6, dtype=torch.int32),
-            mark_spec_candidates_drafted=lambda rows: drafted.extend(rows.tolist()),
-            input_vocab_size=64,
-            vocab_size=64,
-        ),
+        runtime_states=states,
         input_buffers=SimpleNamespace(
             state_write_req_pool_indices_buf=torch.tensor([4, 2, 5, 1]),
             req_pool_indices_buf=torch.tensor([4, 2, 5, 1]),
@@ -625,10 +626,12 @@ def test_drafter_future_inputs_keep_original_request_rows():
         bs=4,
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
+        adaptive_verify_layout=None,
         decode_query_indptr=None,
+        graph_state_commit=None,
     )
     forward(executor, 4, ctx, None)
-    assert future_inputs.tolist() == [
+    assert states.future_input_map.tolist() == [
         [77, 77, 77],
         [31, 32, 33],
         [77, 77, 77],
@@ -636,9 +639,10 @@ def test_drafter_future_inputs_keep_original_request_rows():
         [11, 12, 13],
         [21, 22, 23],
     ]
-    # The rows the drafter wrote now hold real candidates; the skipped row
-    # (its request produced no output) is not marked.
-    assert sorted(drafted) == [1, 4, 5]
+    # Only a proposing prefill publishes candidates alongside its anchor.
+    # The unfinished chunk in slot 2 never publishes a window.
+    drafted = states.spec_candidates_ready.nonzero().flatten().tolist()
+    assert drafted == ([1, 4, 5] if proposes_on_prefill else [1, 5])
 
 
 @pytest.mark.parametrize(
@@ -684,12 +688,14 @@ def test_layout_and_decoder_metadata_agree_on_current_prefill_target(
         spec_num_tokens=2,
         spec=SimpleNamespace(sliding_window_tokens=2, max_query_tokens=32),
         _swa_plans={},
+        _sharded_swa_plans={},
         _prefill_layouts={},
         _prefill_kv_batch=None,
         _prepared_selections={},
         _prepared_swa_writes={},
         _decode_schedules={},
         _index_geometry={},
+        _index_history={},
         _prefill_indices={},
         sparse_topk={},
         _check_tables=lambda *args: None,
@@ -858,6 +864,9 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
 def test_graph_padding_restores_live_output_layout(live_bs):
     from contextlib import nullcontext
 
+    captured_graph = load_symbol(
+        RUNTIME + "execution/forward_step.py", "CapturedDecodeGraph"
+    )
     run = load_symbol(
         RUNTIME + "execution/forward_step.py",
         "__call__",
@@ -867,6 +876,11 @@ def test_graph_padding_restores_live_output_layout(live_bs):
             RUNTIME + "execution/forward_step.py", "live_graph_outputs"
         ),
         nvtx_range=lambda *args, **kwargs: nullcontext(),
+    )
+    pad_graph_inputs = load_symbol(
+        RUNTIME + "execution/forward_step.py",
+        "_pad_graph_inputs",
+        owner="ForwardStepRunner",
     )
     width, padded_bs = 3, 4
     live_layout = ForwardOutputLayout(0, 0, live_bs, width)
@@ -878,24 +892,33 @@ def test_graph_padding_restores_live_output_layout(live_bs):
     )
     observed = []
     accepted_lengths = []
+    metadata_inputs = []
+    req_pool_indices = torch.arange(7, 7 + padded_bs)
+    seq_lens = torch.tensor([13, 29, 41, 54], dtype=torch.int32)
+
+    def prepare_metadata(padded_bs, actual_bs, indices, lengths, **kwargs):
+        metadata_inputs.append((indices, lengths))
+
     # MegaMoE's (live, padded) request counts, (1, 1) outside a padded replay.
     live_requests = torch.ones(2, dtype=torch.int32)
     runner = SimpleNamespace(
         _can_use_graph=lambda *args: True,
         _padded_bs=lambda *args: padded_bs,
-        _pad_graph_req_pool_indices=lambda indices, bs: torch.nn.functional.pad(
-            indices, (0, bs - len(indices)), value=0
-        ),
         _prepare_request_token_history_graph_inputs=lambda **kwargs: None,
-        _prepare_decode_metadata=lambda *args, **kwargs: None,
-        _cuda_graph_key=lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs),
+        _prepare_decode_metadata=prepare_metadata,
+        _cuda_graph_key=lambda bs, *, verify_layout=None: (
+            CUDA_GRAPH_VARIANT_DEFAULT,
+            bs,
+        ),
         _graph_debug=False,
         _expert_load_rows=None,
         moe_source_rows=(),
-        runtime_states=None,
         _mega_moe_live_requests=live_requests,
         device="cuda",
-        config=SimpleNamespace(spec_draft_tree=False),
+        config=SimpleNamespace(
+            spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
+        ),
+        runtime_states=None,
         attn_backend=SimpleNamespace(
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()
@@ -906,26 +929,28 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         deepep_adapter=SimpleNamespace(replay=lambda: None),
         token_to_kv_pool=SimpleNamespace(arena=SimpleNamespace(cache_group_specs=[])),
         input_buffers=SimpleNamespace(
-            req_pool_indices_buf=torch.arange(padded_bs),
-            seq_lens_buf=torch.ones(padded_bs),
+            req_pool_indices_buf=req_pool_indices,
+            seq_lens_buf=seq_lens,
         ),
         graphs={
-            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): SimpleNamespace(
-                replay=lambda: observed.append(
-                    (ctx.bs, ctx.output_layout, live_requests.tolist())
-                )
-            )
-        },
-        output_buffers={
-            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): (
-                torch.arange(padded_bs * width),
-                torch.ones(padded_bs),
-                None,
-                None,
-                None,
+            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): captured_graph(
+                graph=SimpleNamespace(
+                    replay=lambda: observed.append(
+                        (ctx.bs, ctx.output_layout, live_requests.tolist())
+                    )
+                ),
+                outputs=(
+                    torch.arange(padded_bs * width),
+                    torch.ones(padded_bs),
+                    None,
+                    None,
+                    None,
+                ),
+                state_commit=None,
             )
         },
     )
+    runner._pad_graph_inputs = pad_graph_inputs.__get__(runner)
     empty = torch.empty(0, dtype=torch.int32)
     tokens, lengths, _, _, _ = run(
         runner,
@@ -951,6 +976,15 @@ def test_graph_padding_restores_live_output_layout(live_bs):
     assert live_requests.tolist() == [1, 1]
     assert ctx.bs == live_bs
     assert ctx.output_layout is live_layout
+    ((prepared_indices, prepared_lengths),) = metadata_inputs
+    assert prepared_indices.data_ptr() == req_pool_indices.data_ptr()
+    assert prepared_lengths.data_ptr() == seq_lens.data_ptr()
+    assert prepared_indices.tolist() == list(range(7, 7 + live_bs)) + [21] * (
+        padded_bs - live_bs
+    )
+    assert prepared_lengths.tolist() == [13, 29, 41, 54][:live_bs] + [1] * (
+        padded_bs - live_bs
+    )
     assert tokens.tolist() == list(range(live_bs * width))
     assert len(lengths) == live_bs
     assert len(accepted_lengths) == 1

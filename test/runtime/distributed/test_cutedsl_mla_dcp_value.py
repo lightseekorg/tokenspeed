@@ -125,7 +125,13 @@ def _prepare_value_tail(group: tuple[int, ...], rows: int) -> "DcpValueTail":
         "gloo", group, dist.new_group(backend="gloo")
     )
     comm.prepare_decode_exchange(
-        group, _GROUP_TIMEOUT_S, value_heads=_HEADS, decode_rows=rows, float_words=False
+        group,
+        _GROUP_TIMEOUT_S,
+        value_heads=_HEADS,
+        decode_rows=rows,
+        float_words=False,
+        pull_bytes=0,
+        score_pull_bytes=0,
     )
     return comm._VALUE_TAILS[group]
 

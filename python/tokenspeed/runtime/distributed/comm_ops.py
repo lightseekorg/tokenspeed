@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed
 from tokenspeed_kernel.ops.communication import (
+    DeferredExpertRows,
     allgather_dual_rmsnorm,
     allreduce_residual_rmsnorm,
 )
@@ -42,6 +43,7 @@ from tokenspeed_kernel.ops.communication import (
     quantized_allreduce_residual_rmsnorm_heap_bytes,
     reducescatter_residual_rmsnorm,
 )
+from tokenspeed_kernel.ops.quantization import MXFP8Rows
 
 from tokenspeed.runtime.distributed.comm_backend import (
     CommBackend,
@@ -49,6 +51,7 @@ from tokenspeed.runtime.distributed.comm_backend import (
     Group,
     get_global_backend,
 )
+from tokenspeed.runtime.distributed.comm_backend.base import PeerScores, ScoreGather
 from tokenspeed.runtime.distributed.comm_backend.projection import (
     ProjectionSpec,
     ProjectionWorkspace,
@@ -438,7 +441,11 @@ def all_reduce_sconv(
 
 
 def supports_all_reduce_mhc_norm(
-    x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    group: Group,
+    *,
+    routed_top_k: int | None = None,
 ) -> bool:
     """Select fusion before scheduling the producer's ordinary all-reduce.
 
@@ -449,25 +456,59 @@ def supports_all_reduce_mhc_norm(
     between this query and execution. Only the shape, dtype, device and
     contiguity of norm_weight are inspected. It may be a producer norm with
     equivalent storage; execution uses the consumer's own weight and epsilon.
+    With routed_top_k, require the reduction to finalize the routed experts.
     This query does not read tensor values, retain tensors or launch GPU work.
     """
-    return get_global_backend().supports_all_reduce_mhc_norm(x, norm_weight, group)
+    return get_global_backend().supports_all_reduce_mhc_norm(
+        x, norm_weight, group, routed_top_k=routed_top_k
+    )
 
 
 def all_reduce_mhc_norm(
-    x, residual, post, comb, pre, weight, eps, group: Group
+    x: torch.Tensor | DeferredExpertRows,
+    residual,
+    post,
+    comb,
+    pre,
+    weight,
+    eps,
+    group: Group,
+    *,
+    fp8_out: MXFP8Rows | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Execute fusion selected by supports_all_reduce_mhc_norm.
 
-    x is BF16 [T,H], residual BF16 [T,4,H], post/pre FP32 [T,4], comb
+    x is a BF16 [T,H] contribution or admitted deferred expert rows.
+    The latter can additionally write the normalized rows to fp8_out.
+    residual is BF16 [T,4,H], post/pre FP32 [T,4], comb
     FP32 [T,4,4], and weight BF16 [H]. All tensors are contiguous and on the
     same CUDA device; eps is positive and group is the admitted prepared group.
     Returns updated residual and normalized input. Contract violations and
     execution errors propagate; this operation never requests a fallback.
     """
     return get_global_backend().all_reduce_mhc_norm(
-        x, residual, post, comb, pre, weight, eps, group
+        x, residual, post, comb, pre, weight, eps, group, fp8_out=fp8_out
     )
+
+
+def defers_all_reduce_to_mhc_post() -> bool:
+    """Whether a deferred producer all-reduce completes in all_reduce_mhc_post.
+
+    See ``CommBackend.defers_all_reduce_to_mhc_post``.
+    """
+    return get_global_backend().defers_all_reduce_to_mhc_post()
+
+
+def supports_all_reduce_mhc_post(x: torch.Tensor, group: Group) -> bool:
+    """Select all_reduce_mhc_post before scheduling the producer's all-reduce.
+
+    ``x`` describes the producer's anticipated [T, H] output. When this
+    returns True, the producer leaves the reduction to its consumer's
+    ``all_reduce_mhc_post``. Its output may be in ``acquire_all_reduce_outputs``
+    memory (the prepared reduction) or in ordinary memory, optionally with an
+    ``addend`` (a reduction that reads the partial locally).
+    """
+    return get_global_backend().supports_all_reduce_mhc_post(x, group)
 
 
 def all_reduce_mhc_post(
@@ -477,15 +518,18 @@ def all_reduce_mhc_post(
     comb: torch.Tensor,
     group: Group,
     backend: CommBackend | None = None,
+    addend: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Fused all-reduce + hc=4 mHC post, or None if the backend has none.
 
     See ``CommBackend.all_reduce_mhc_post``. On None nothing has run, and the
-    caller reduces ``tensor`` and applies the post itself.
+    caller reduces ``tensor`` (plus ``addend``) and applies the post itself.
     """
     if backend is None:
         backend = get_global_backend()
-    return backend.all_reduce_mhc_post(tensor, residual, post, comb, group)
+    if addend is None:
+        return backend.all_reduce_mhc_post(tensor, residual, post, comb, group)
+    return backend.all_reduce_mhc_post(tensor, residual, post, comb, group, addend)
 
 
 def prepare_all_reduce_lane(
@@ -537,6 +581,7 @@ def prepare_small_exchange(
     group: Group,
     cap_bytes: int,
     float_cap_bytes: int,
+    score_cap_bytes: int,
     timeout_ns: int,
     backend: CommBackend | None = None,
 ) -> bool:
@@ -554,6 +599,8 @@ def prepare_small_exchange(
         cap_bytes: Largest per-rank payload the exchange serves, a multiple of 16.
         float_cap_bytes: Largest per-rank float-word gather it serves, a
             multiple of 16, or 0 for none.
+        score_cap_bytes: Largest :func:`owned_scores` region it lends, a
+            multiple of 16, or 0 for none.
         timeout_ns: Bound of every in-kernel wait for a peer.
         backend: Backend to prepare, or ``None`` for the global backend.
 
@@ -562,7 +609,61 @@ def prepare_small_exchange(
     """
     if backend is None:
         backend = get_global_backend()
-    return backend.prepare_small_exchange(group, cap_bytes, float_cap_bytes, timeout_ns)
+    return backend.prepare_small_exchange(
+        group, cap_bytes, float_cap_bytes, score_cap_bytes, timeout_ns
+    )
+
+
+def owned_scores(
+    nbytes: int, group: Group, backend: CommBackend | None = None
+) -> PeerScores | None:
+    """A region of ``nbytes`` per rank that every rank of ``group`` reads in
+    place, as this rank's bytes and every rank's region address, or None
+    where the backend lends none (see ``CommBackend.owned_scores``)."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.owned_scores(nbytes, group)
+
+
+def reserve_pull_exchange(
+    group: Group, max_bytes: int, backend: CommBackend | None = None
+) -> None:
+    """Reserve what :func:`prepare_pull_exchange` takes for ``group``; call
+    before the backend's shared buffers exist (the communication
+    preparation's first collective creates them)."""
+    if backend is None:
+        backend = get_global_backend()
+    backend.reserve_pull_exchange(group, max_bytes)
+
+
+def prepare_pull_exchange(
+    group: Group, max_bytes: int, backend: CommBackend | None = None
+) -> bool:
+    """Prepare ``group``'s exchange of lent inputs before graph capture.
+
+    Inputs of up to ``max_bytes`` per rank that :func:`acquire_exchange_input`
+    lends are then pulled in place, in one hop, by :func:`all_gather_single`
+    and even :func:`all_to_all_single` (see :func:`lends_exchange_input`).
+    Collective: every rank of ``group`` calls in the same order with the same
+    arguments, after :func:`reserve_pull_exchange`.
+
+    Returns:
+        Whether the group lends inputs of ``max_bytes``.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_pull_exchange(group, max_bytes)
+
+
+def lends_exchange_input(
+    nbytes: int, group: Group, backend: CommBackend | None = None
+) -> bool:
+    """Whether :func:`acquire_exchange_input` of ``nbytes`` lends storage the
+    group's exchanges pull in place: a producer that writes elsewhere copies
+    into it only then. Host values only, alike on every rank of ``group``."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.lends_exchange_input(nbytes, group)
 
 
 def prepare_broadcast(
@@ -923,6 +1024,17 @@ def all_gather_float_words_single(
     backend.all_gather_float_words_single(output, input, group)
 
 
+def prepare_score_gather(
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+    like: torch.Tensor,
+    group: Group,
+    query: torch.Tensor | None,
+) -> tuple[torch.Tensor, ScoreGather]:
+    """Reserve score rows and defer the joint gather until both producers finish."""
+    return get_global_backend().prepare_score_gather(shape, dtype, like, group, query)
+
+
 def all_gather_single_async(
     output: torch.Tensor,
     input: torch.Tensor,
@@ -994,6 +1106,8 @@ def all_to_all_transpose(
     group: Group,
     input_split_sizes: list[int],
     backend: CommBackend | None = None,
+    *,
+    return_untransposed: bool = False,
 ) -> torch.Tensor:
     """Exchange token shards for feature shards across ``group``.
 
@@ -1004,9 +1118,13 @@ def all_to_all_transpose(
     in rank order. Pure data movement, so the bytes do not depend on the row
     counts. A rank may own zero rows.
 
-    This is the tail of a column-parallel GEMM on hidden (TP batch
-    invariance), the logits transpose of a vocab-sharded LM head under
-    attention DP, and the heads-to-tokens leg of head-sharded attention.
+    When ``return_untransposed=True`` and ``world_size > 1`` with non-empty
+    input on the ``all_to_all_single`` path, returns the zero-copy transposed
+    view ``[T_own, W, F_local]`` directly over the all-to-all receive buffer,
+    skipping the layout-copy transpose kernel for consumers that read
+    rank-sharded tiles natively. When the backend serves the exchange via
+    ``try_shard_exchange`` (decided solely from group-wide facts so all ranks
+    enter the same collective path), a 2-D tensor is returned.
     """
     if x.dim() != 2:
         raise ValueError(f"all_to_all_transpose takes a 2-D tensor, got {x.dim()}-D")
@@ -1036,11 +1154,10 @@ def all_to_all_transpose(
         input_split_sizes=input_split_sizes,
     )
     # Received chunk i is rank i's feature shard of my rows.
-    return (
-        received.view(world_size, rows, width)
-        .transpose(0, 1)
-        .reshape(rows, world_size * width)
-    )
+    view_3d = received.view(world_size, rows, width).transpose(0, 1)
+    if return_untransposed:
+        return view_3d
+    return view_3d.reshape(rows, world_size * width)
 
 
 def all_to_all_head_scatter(
@@ -1235,20 +1352,29 @@ def token_all_gather(
     scattered_num_tokens: list[int],
     backend=None,
     *,
-    safe: bool = True,
+    addends: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """All-gather with token-aware distribution (TritonRSAG).
+    """Gather token rows into an output the caller owns.
 
     Args:
+        tensor: This rank's local token rows.
+        group: Ranks participating in the gather.
         scattered_num_tokens: Number of tokens on each rank in the group,
             e.g. [50, 50, 51, 49] for 4 ranks with 200 total tokens.
-        safe: When False, backends backed by a reusable symmetric buffer may
-            return a view of that buffer without cloning; callers must finish
-            consuming the result before the next collective reuses the buffer.
+        backend: Communication backend, or None for the global backend.
+        addends: Two optional local contributions to add before gathering.
+            Supply them on every rank, including ranks with zero rows.
+
+    Returns:
+        Rows in rank order, valid across subsequent collectives.
     """
     if backend is None:
         backend = get_global_backend()
-    return backend.token_all_gather(tensor, group, scattered_num_tokens, safe=safe)
+    if addends is not None:
+        return backend.token_add3_all_gather(
+            tensor, group, scattered_num_tokens, addends
+        )
+    return backend.token_all_gather(tensor, group, scattered_num_tokens)
 
 
 def token_all_gather_rows(
@@ -1296,6 +1422,25 @@ def token_all_gather_rows(
     if pad_bytes:
         gathered = gathered[:, : row_bytes // 2].contiguous()
     return gathered.view(torch.uint8).view(rows.dtype)
+
+
+def acquire_token_reduce_scatter_input(
+    like: torch.Tensor, group: Group, backend: CommBackend | None = None
+) -> torch.Tensor | None:
+    """Borrow the input buffer for the next token reduce-scatter.
+
+    Args:
+        like: Full projection output shape, dtype and device.
+        group: Ranks participating in the reduction.
+        backend: Communication backend, or None for the global backend.
+
+    Returns:
+        A writable tensor matching ``like``, or None for an ordinary projection.
+        Consume it before another collective reuses the same group and width.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.acquire_token_reduce_scatter_input(like, group)
 
 
 def token_reduce_scatter(

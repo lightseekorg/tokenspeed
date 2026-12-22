@@ -25,15 +25,16 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING
 
+import torch
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
 from tokenspeed.runtime.configs.model_config import (
     AttentionArch,
     is_qwen4_exp,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.configs.qwen3_5_config import QWEN3_5_ARCHITECTURES
 from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
@@ -42,9 +43,6 @@ from tokenspeed.runtime.layers.attention.configs.base import (
 from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import (
     DeepseekV41Config,
     is_deepseek_v41_config,
-)
-from tokenspeed.runtime.layers.attention.configs.dots3_note import (
-    Dots3NoteAttentionConfig,
 )
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
@@ -101,14 +99,13 @@ from tokenspeed.runtime.layers.attention.utils import (
     profile_available_cache_memory_bytes,
     reserve_cache_budget,
 )
+from tokenspeed.runtime.pd.host_peer import cache_arena_pool
 
 logger = logging.getLogger(__name__)
 
 _ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
 
 if TYPE_CHECKING:
-    import torch
-
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -298,22 +295,11 @@ def _resolve_backend(name: str):
     return entry
 
 
-_HYBRID_GDN_ARCHITECTURES = {
-    "Qwen3_5MoeForConditionalGeneration",
-    "Qwen3_5MoeForConditionalGenerationNextN",
-    "Qwen3_5ForConditionalGeneration",
-    "Qwen3_5ForConditionalGenerationNextN",
-    "Qwen3_5MoeForCausalLM",
-    "Qwen3_5MoeForCausalLMNextN",
-    *QWEN4_ARCHITECTURES,
-}
+_HYBRID_GDN_ARCHITECTURES = QWEN3_5_ARCHITECTURES | QWEN4_ARCHITECTURES
 # Hybrid models whose linear layers are Mamba2 (SSD) and full-attention layers MHA.
 _HYBRID_MAMBA2_ARCHITECTURES = {
     "NemotronHForCausalLM",
     "NemotronHForCausalLMNextN",
-    "NemotronH_Nano_Omni_Reasoning_V3",
-    "NemotronH_Omni_Reasoning_V3",
-    "NemotronH_Omni_Reasoning_V3NextN",
 }
 # Hybrid linear-attention models whose full-attention layers are MLA (not MHA)
 # and whose linear layers are KDA (per-channel gated delta rule), not GDN.
@@ -544,8 +530,9 @@ def _cache_backend_name(
 ) -> str:
     """Identify the cache producer, including MSA's dense sub-backend.
 
-    This is startup compatibility metadata only. MSA still constructs its
-    dense/sparse routers from the original config, on the common path.
+    This is startup compatibility metadata only. MSA builds its dense router
+    from an MHA compute view of the config (see ``MSAHybridAttnBackend``) and
+    its sparse router from the original config. Both share the same cache pool.
     """
     name = full_attn_backend_name or _get_default_backend_name(arch)
     if isinstance(softmax_attn, MSAConfig):
@@ -571,8 +558,6 @@ def _resolve_cache_family(
     """The one dispatch from family facts (plus built config) to the recipe."""
     if profile.model_profile is not None and profile.model_profile.cache_family:
         return profile.model_profile.cache_family
-    if config.component(Dots3NoteAttentionConfig) is not None:
-        return "dots3_note"
     if config.component(DeepseekV41Config) is not None:
         return "deepseek_v41"
     # PLE and QSA are cache consumers even in a view without GDN layers.
@@ -657,14 +642,6 @@ def create_paged_router(
     )
 
     spec = config.component(SoftmaxAttnConfig)
-    if isinstance(spec, Dots3NoteAttentionConfig):
-        from tokenspeed.runtime.layers.attention.backends.dots3_note import (
-            create_dots3_note_router,
-        )
-
-        if backend_name not in (None, "dsa"):
-            raise ValueError("dots3-note requires the DSA/SWA paged router")
-        return create_dots3_note_router(config)
     name = backend_name if backend_name is not None else spec.backend_name
     if name == "hybrid_linear_attn":
         # The composite sentinel _apply_backend_overrides writes into
@@ -799,9 +776,7 @@ def _create_attn_config(
                 "composition to the runtime"
             )
     else:
-        if isinstance(model_config.hf_config, Dots3NoteConfig):
-            config_cls = Dots3NoteAttentionConfig
-        elif is_deepseek_v41_config(model_config.hf_config):
+        if is_deepseek_v41_config(model_config.hf_config):
             config_cls = DeepseekV41Config
         else:
             config_cls = _CONFIG_CLS[arch]
@@ -818,13 +793,28 @@ def _create_attn_config(
         )
         if history_capacity is not None:
             assert linear_attn is not None
+            if (
+                server_args.gdn_verify_backend == "flashinfer"
+                and config.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    "--gdn-verify-backend flashinfer requires BF16 activations "
+                    f"(got {config.dtype}). Set --dtype bfloat16."
+                )
             linear_attn = dataclasses.replace(
-                linear_attn, history_capacity=history_capacity
+                linear_attn,
+                history_capacity=history_capacity,
+                gdn_verify_backend=server_args.gdn_verify_backend,
             )
     if linear_attn is not None:
         config = dataclasses.replace(
             config, components=config.components + (linear_attn,)
         )
+    if _resolve_attn_side(model_config, requested_backend=None).is_qsa:
+        from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
+
+        qsa = QSAConfig.generate(server_args, model_config, is_draft)
+        config = dataclasses.replace(config, components=config.components + (qsa,))
     return config
 
 
@@ -1201,7 +1191,7 @@ def _create_draft_components(
 
 def _prepare_fixed_workspaces(
     *,
-    server_args,
+    verify_width: int,
     config,
     backend,
     draft_backend,
@@ -1213,7 +1203,8 @@ def _prepare_fixed_workspaces(
     draft_pool_options: object | None = None,
 ) -> None:
     """Allocate the fixed workspaces the recipe reserved from the cache budget
-    (``CacheRecipe.workspace_bytes``) and check the bytes agree.
+    (``CacheRecipe.workspace_bytes``) and check the bytes agree. The verify
+    width is the target backend's resolved width, including one for ordinary decode.
 
     The verify workspaces of the paged-state families, Qwen4-Exp's QSA BF16
     prefill scratch (``qsa_bf16_scratch``, the target's) and the history
@@ -1232,7 +1223,6 @@ def _prepare_fixed_workspaces(
         qwen4_exp_backend,
     )
 
-    width = int(server_args.speculative_num_draft_tokens or 1)
     prefill_bytes = backend.preallocate_prefill_workspace(pool_options)
     if draft_backend is not None:
         prefill_bytes += draft_backend.preallocate_prefill_workspace(draft_pool_options)
@@ -1244,7 +1234,9 @@ def _prepare_fixed_workspaces(
     if isinstance(backend, Qwen4ExpBackend) or (
         uses_paged_state_verify and expected_bytes > actual_bytes
     ):
-        actual_bytes += backend.preallocate_verify_workspace(config.max_bs, width)
+        actual_bytes += backend.preallocate_verify_workspace(
+            config.max_bs, verify_width
+        )
         allocated = True
     elif is_inkling:
         actual_bytes += backend.fixed_workspace_bytes()
@@ -1390,7 +1382,7 @@ def create_attn_components(
     model_config: ModelConfig,
     gpu_id: int,
     rank: int,
-    gpu_memory: int,
+    gpu_memory: float,
     enable_memory_saver: bool = False,
     draft_model_config: ModelConfig | None = None,
     decode_input_tokens: int = 1,
@@ -1504,8 +1496,10 @@ def create_attn_components(
         profiled_cache_bytes = profile_available_cache_memory_bytes(
             attn_config=config,
             gpu_id=gpu_id,
+            rank=rank,
             tp_size=server_args.mapping.world_size,
             gpu_memory_utilization=server_args.gpu_memory_utilization,
+            gpu_memory_reserve_gib=server_args.gpu_memory_reserve_gib,
             total_gpu_memory=gpu_memory,
             post_profile_bytes=post_profile_bytes,
             world_group=server_args.mapping.world_group,
@@ -1638,7 +1632,7 @@ def create_attn_components(
         logging.DEBUG if probe_batch_rows is not None else logging.INFO,
         f"Cache resident: pp_rank={server_args.mapping.pp_rank}, "
         f"window={layer_ownership.resident_cache_window}, "
-        f"parent_bytes={spec.memory_plan.arena_bytes // (spec.memory_plan.num_lcm_blocks + 1)}, "
+        f"parent_bytes={sum(plane.bytes_per_lcm_block for plane in spec.memory_plan.planes)}, "
         f"parents={spec.memory_plan.num_lcm_blocks}, "
         f"local_limit={cache_setup.local_parent_limit}, "
         f"agreed_limit={cache_setup.agreed_parent_limit}, "
@@ -1660,6 +1654,12 @@ def create_attn_components(
         device=config.device,
         enable_memory_saver=enable_memory_saver,
         backup_device_kv=server_args.backup_device_kv,
+        device_pool=cache_arena_pool(
+            disaggregation_mode=server_args.disaggregation_mode,
+            ib_device=server_args.disaggregation_ib_device,
+            enable_memory_saver=enable_memory_saver,
+            device=config.device,
+        ),
     )
     backend, pool = _create_target_components(
         backend=reuse_target_backend,
@@ -1705,7 +1705,7 @@ def create_attn_components(
             side_backend.set_cache_pool(side_pool)
 
         _prepare_fixed_workspaces(
-            server_args=server_args,
+            verify_width=int(config.speculative_num_draft_tokens or 1),
             config=config,
             backend=backend,
             draft_backend=draft_attn_backend,

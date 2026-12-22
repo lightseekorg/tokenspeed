@@ -127,10 +127,54 @@ def test_greedy_rows_are_one_hot_at_the_lowest_index_argmax(route):
     assert torch.equal(got, expected)
 
 
+def test_chunked_row_sort_is_the_whole_sort(monkeypatch):
+    # Rows sort independently: the chunked ranking is the one sort's, ties included.
+    monkeypatch.setattr(tb, "_SORT_ROWS_PER_CALL", 3)
+    gen = torch.Generator().manual_seed(1)
+    probs = torch.randint(0, 4, (8, VOCAB), generator=gen).float()
+    ranked, ids = tb._sort_rows_descending(probs)
+    want_ranked, want_ids = torch.sort(probs, dim=-1, descending=True, stable=True)
+    assert torch.equal(ranked, want_ranked)
+    assert torch.equal(ids, want_ids)
+
+
+@requires_gpu
+def test_whole_row_routes_capture_past_the_segmented_sort_threshold():
+    # rocPRIM's segmented sort synchronizes with the host from 3000 segments on;
+    # 3072 rows is 192 requests at verify window 16. The vocabulary must exceed
+    # 4096, or torch sorts the rows in place and never reaches that sort.
+    rows, vocab = 3072, 8192
+    logits = torch.randn(rows, vocab, device="cuda")
+    temperature = torch.ones(rows, device="cuda")
+    top_k = torch.full((rows,), TOP_K_DISABLED, dtype=torch.int32, device="cuda")
+    top_p = torch.full((rows,), 0.9, device="cuda")
+
+    def law():
+        return tb.block_target_probs(
+            logits,
+            temperature,
+            top_k,
+            top_p,
+            sample_route=ROUTES["generic"],
+            top_k_pad=32,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        want = law()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = law()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(got, want)
+
+
 def _config(device: str) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -138,7 +182,6 @@ def _config(device: str) -> SamplingBackendConfig:
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device=device,
-        spec_reject_draft_prob_threshold=THRESHOLD,
         enable_packed_verify=False,
     )
 
@@ -252,6 +295,7 @@ def _expected(backend, logits, draft_probs, candidates, coins, final_coins):
         uniform_samples_for_final_sampling=final_coins.cpu(),
         target_probs=target.cpu().view(bs, N, VOCAB).contiguous(),
         draft_probs=draft_probs.cpu()[SLOTS].contiguous(),
+        draft_pool_indices=torch.arange(bs, dtype=torch.int32),
         reject_draft_prob_threshold=THRESHOLD,
     )
     return predicts, accept_index, accept_length + 1
@@ -272,8 +316,6 @@ def test_verify_runs_the_block_verifier_over_the_recorded_q(monkeypatch):
     )
 
     bs = len(SLOTS)
-    # The gather lands in the persistent buffer the captured graph records.
-    assert torch.equal(backend._draft_probs_gather_buf[:bs], draft_probs[SLOTS])
     # Coins keyed by each request's seed and first verify position.
     offsets = torch.zeros(POOL + 1, dtype=torch.int64)
     offsets[SLOTS] = valid_cache_lengths[SLOTS].long() + 1
@@ -297,10 +339,6 @@ def test_verify_runs_the_block_verifier_over_the_recorded_q(monkeypatch):
     assert int(accept_length[1]) == matched + 1
 
 
-class _TargetOnly(Exception):
-    pass
-
-
 def test_without_recorded_q_verify_refuses_block_verification(monkeypatch):
     backend = _backend(monkeypatch)
     req_pool_indices = _prepare(backend, "cpu")
@@ -315,29 +353,44 @@ def test_without_recorded_q_verify_refuses_block_verification(monkeypatch):
         )
 
 
-def test_the_shard_warmup_runs_the_target_only_rule(monkeypatch):
-    backend = _backend(monkeypatch)
-    req_pool_indices = _prepare(backend, "cpu")
-    logits, _, candidates, valid_cache_lengths = _inputs("cpu")
+@requires_gpu
+@pytest.mark.parametrize("method", ["block", "standard"])
+def test_shard_warmup_reads_the_recorded_distribution(monkeypatch, method):
+    from test.runtime.sampling.test_vocab_shard_sampling import POOL as pool
+    from test.runtime.sampling.test_vocab_shard_sampling import VOCAB as vocab
+    from test.runtime.sampling.test_vocab_shard_sampling import N as width
+    from test.runtime.sampling.test_vocab_shard_sampling import _config as shard_config
+    from test.runtime.sampling.test_vocab_shard_sampling import (
+        _Group,
+        shard_module,
+    )
 
-    def target_only(*args, **kwargs):
-        raise _TargetOnly
-
-    monkeypatch.setattr(backend, "_sample_verify_targets", target_only)
-    monkeypatch.setattr(backend, "_vocab_shard_warmup", True)
-    with pytest.raises(_TargetOnly):
-        backend.verify(
-            LogitsProcessorOutput(next_token_logits=logits),
-            _info(req_pool_indices, valid_cache_lengths, None),
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", method
+    )
+    group = _Group(width, 17, False)
+    monkeypatch.setattr(shard_module, "all_gather_single", group.all_gather_single)
+    backend = tb.TritonSamplingBackend(shard_config())
+    candidates = torch.zeros(1, width, dtype=torch.int32, device="cuda")
+    candidates[0, 1:] = group.whole[:-1].argmax(-1)
+    q = torch.zeros(pool + 1, width, vocab, device="cuda")
+    q[0, :-1].scatter_(1, candidates[0, 1:, None].long(), 1.0)
+    for expected in (width, 1):
+        backend.warmup_vocab_shard_sampling(
+            group.shard(1),
             candidates,
-            tree=None,
+            draft_q=None,
+            with_vocab_mask=True,
+            draft_probs=q,
         )
+        assert backend._accept_length_buf[0].item() == expected
+        q[0, :-1].fill_(3.0)
 
 
 def test_standard_rejection_allocates_no_block_buffers(monkeypatch):
     backend = _backend(monkeypatch, method="standard")
     assert not backend._block_verify
-    assert backend._draft_probs_gather_buf is None and backend._block_coins is None
+    assert backend._block_coins is None and backend._block_final_coins is None
     # Standard rejection reads the chain's p' from its own buffer instead.
     assert backend._target_probs is not None
 

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -1040,6 +1060,34 @@ def test_kimi3_latent_projection_hands_wide_batches_back_to_the_replicated_route
     assert calls == []
     assert replicated == [9]
     torch.testing.assert_close(output, hidden @ weight.T)
+
+
+def test_kimi3_latent_projection_gathers_columns_only_past_the_mailbox() -> None:
+    """Only the narrowed column route gathers, and only at widths the mailbox declines."""
+    column = latent_module.Kimi3LatentProjection(
+        64,
+        16,
+        params_dtype=torch.float32,
+        column_group=(0, 1),
+        shard_rank=0,
+        shard_size=2,
+        multicast_down=_FakeMulticastDown(0, 8, 16, [], max_m=8),
+    )
+    assert [column.gathers_columns(m) for m in (1, 8, 9, 8192)] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    replicated_columns = latent_module.Kimi3LatentProjection(
+        64, 16, params_dtype=torch.float32, column_group=(0, 1), shard_size=2
+    )
+    shards = latent_module.Kimi3LatentProjection(
+        64, 16, params_dtype=torch.float32, shard_group=(0, 1), shard_size=2
+    )
+    replicated = latent_module.Kimi3LatentProjection(64, 16, params_dtype=torch.float32)
+    for proj in (replicated_columns, shards, replicated):
+        assert not proj.gathers_columns(9)
 
 
 def test_kimi3_latent_projection_rejects_a_multicast_op_that_disagrees() -> None:

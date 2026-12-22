@@ -34,17 +34,17 @@ class CacheStore;
 
 struct RecoveryResidencyEvent {
     CacheKey key;
-    CacheTier tier;
-    bool present;
+    CacheTier tier{CacheTier::kDevice};
+    bool present{false};
 };
 struct RecoveryPromiseEvent {
     CacheKey key;
-    bool reserved;
+    bool reserved{false};
 };
 struct CheckpointUseEvent {
     enum class Cause { kAcquire, kPeerUse, kLastRelease };
     ContentHash hash;
-    Cause cause;
+    Cause cause{Cause::kAcquire};
 };
 
 // Persistent, non-owning recovery dependencies. Shared aligned ranges retain
@@ -89,8 +89,8 @@ public:
     public:
         struct Change {
             CacheKey key;
-            CacheTier tier;
-            bool present;
+            CacheTier tier{CacheTier::kDevice};
+            bool present{false};
         };
         explicit View(const RecoveryIndex& index);
         ~View();

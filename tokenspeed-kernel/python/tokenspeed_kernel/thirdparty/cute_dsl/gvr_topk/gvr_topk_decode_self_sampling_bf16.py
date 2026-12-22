@@ -37,9 +37,12 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T as dsl_types
 from cutlass.cutlass_dsl import T as mlir_types
 from cutlass.cutlass_dsl import dsl_user_op
-
-from . import gvr_topk_decode_self_sampling as gvr
-from .gvr_topk_decode_self_sampling_host import PCW_VECTOR_ELEMENTS
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling as gvr,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+    PCW_VECTOR_ELEMENTS,
+)
 
 # ---- small key-span refine ----
 

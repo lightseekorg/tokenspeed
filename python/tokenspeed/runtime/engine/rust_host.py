@@ -62,6 +62,8 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
+from multiprocessing.reduction import ForkingPickler
+from typing import Any
 
 import msgspec
 import torch
@@ -101,6 +103,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
 from tokenspeed.runtime.engine import memory_protocol, zmq_wire
+from tokenspeed.runtime.engine.bootstrap_pipe import send_bootstrap
 from tokenspeed.runtime.engine.gc_hooks import (
     FULL_COLLECTION_INTERVAL,
     GcHooks,
@@ -118,7 +121,10 @@ from tokenspeed.runtime.engine.rank_setup import (
     resolve_chunked_prefill_size,
     scheduler_config_from_args,
 )
-from tokenspeed.runtime.engine.result_buffers import completed_result
+from tokenspeed.runtime.engine.result_buffers import (
+    completed_result,
+    unpack_draft_probs,
+)
 from tokenspeed.runtime.engine.scheduler_utils import (
     cache_event_to_payload,
     cache_ops_from_plan,
@@ -132,6 +138,7 @@ from tokenspeed.runtime.epd.prefill_receive import (
     assert_embeddings_received,
     build_epd_receive,
 )
+from tokenspeed.runtime.epd.recv_pool import use_http_rvq
 from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
@@ -187,10 +194,12 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
+from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
     install_jit_compile_check,
     mark_jit_compile_serving,
 )
+from tokenspeed.runtime.utils.launcher import THP_SYSFS_ROOT, pmd_thp_policy
 from tokenspeed.runtime.utils.network import (
     get_ip,
     get_local_ip_by_remote,
@@ -392,6 +401,19 @@ class HostProcess:
             self._popen.kill()
 
 
+_THP_ROOT = THP_SYSFS_ROOT
+
+
+def _large_thp_enabled() -> bool:
+    """Whether Linux allows anonymous PMD-sized THP of at least 512 MiB."""
+    try:
+        pmd_bytes, policy = pmd_thp_policy(_THP_ROOT)
+    except (OSError, ValueError):
+        # Leave the allocator alone when sysfs is unavailable or unrecognized.
+        return False
+    return pmd_bytes >= (512 << 20) and policy in ("always", "madvise")
+
+
 def start_rust_host(
     binary: str,
     server_args: ServerArgs,
@@ -399,6 +421,8 @@ def start_rust_host(
     start_context: AbstractContextManager,
     metrics_relay_endpoint: str | None,
     parent_death_signal: bool,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[HostProcess, Connection]:
     """Start ``binary`` for the rank ``server_args.mapping.rank`` names; the
     caller has checked ``rust_host_refusals``.
@@ -423,9 +447,17 @@ def start_rust_host(
             ``utils.process.set_parent_death_signal``). For a node that is
             the only owner of its ranks.
 
+        stop_requested: Optional launcher shutdown latch, checked while the
+            child reads bootstrap arguments. A cancellation kills the partial rank.
+
     Returns:
         The process and the launcher's end of the pipe.
     """
+    timeout_s = server_args.bootstrap_send_timeout_seconds
+    if not 0 < timeout_s < float("inf"):
+        raise ValueError("--bootstrap-send-timeout-seconds must be finite and positive")
+    # Serialization failures must not leave a child waiting for arguments.
+    payload = ForkingPickler.dumps((server_args, port_args, metrics_relay_endpoint))
     parent, child = Pipe(duplex=True)
     try:
         sentinel, held_until_exit = os.pipe()
@@ -443,6 +475,12 @@ def start_rust_host(
             # Set each native writer's fallback before the host initializes logging.
             level = server_args.log_level.lower()
             host_env = os.environ.copy()
+            # Set the default before PyTorch and the Rust host load mimalloc.
+            if (
+                not any(k.upper() == "MIMALLOC_ALLOW_THP" for k in host_env)
+                and _large_thp_enabled()
+            ):
+                host_env["MIMALLOC_ALLOW_THP"] = "0"
             if host_env.get("LD_PRELOAD"):
                 # Nested allocator contexts can repeat an inherited hook. Preserve
                 # library order without changing the parent's environment.
@@ -490,7 +528,9 @@ def start_rust_host(
         # Only the host may hold the receiving end while bootstrap is sent.
         # Otherwise its early exit cannot break a send larger than the buffer.
         child.close()
-        parent.send((server_args, port_args, metrics_relay_endpoint))
+        send_bootstrap(
+            parent, payload, timeout_s=timeout_s, stop_requested=stop_requested
+        )
         return (
             HostProcess(
                 popen,
@@ -502,7 +542,12 @@ def start_rust_host(
     except BaseException:
         if popen is not None:
             popen.kill()
-            popen.wait()
+            try:
+                popen.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.error(
+                    f"Bootstrap process {popen.pid} did not exit after SIGKILL"
+                )
             # This spawn failed before a HostProcess could own its cleanup.
             try:
                 if directory := host_env.get("PROMETHEUS_MULTIPROC_DIR"):
@@ -629,11 +674,11 @@ class HostConfig:
         max_req_input_len: The longest prompt.
         logprob_servability: Which logprobs the engine returns; its
             ingress refuses the others.
-        lm_head_tp_under_dp: LM-head TP under attention DP, which cannot
-            compute prompt logprobs.
         stream_interval: The server's streaming interval.
         spec_num_tokens: The verify width with speculative decoding, else
             None.
+        require_remote_draft_probs: Whether this PD rank transfers dense
+            proposal probabilities for first verify.
         ngram_context_len: Predecessors Engram reads per token, 0 for a
             model without Engram.
         request_token_history: The model reads each request's committed
@@ -667,6 +712,8 @@ class HostConfig:
         memory_saver: ``--enable-memory-saver``: memory can be released.
         memory_regions: The regions this engine can release.
         backup_device_kv: The device preserves prefix pages across KV sleep.
+        release_host_cache_on_sleep: Clear local L2 before weight sleep.
+        release_snapshot_on_sleep: Check for live snapshots before weight sleep.
         allow_reload_forward: ``--allow-reload-forward``: the reload_forward control call is served.
         metrics_prometheus_dir: ``PROMETHEUS_MULTIPROC_DIR``, where the host
             writes its Prometheus series, when the Prometheus reporter is
@@ -687,10 +734,8 @@ class HostConfig:
         spec_num_steps: Draft steps per verify, 0 without speculation.
         cache_state_group_ids: The state-family cache groups.
         log_spec_accept_lengths: ``TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS``.
-        finish_log: This rank logs each request's finish line: the
-            attention-TP group's first rank.
-        log_request_stats: ``--enable-log-request-stats``: the finish line is
-            the request's timing summary.
+        log_request_stats: Include detailed request statistics in the finish
+            event when ``--enable-log-request-stats`` is set.
         kv_events: This rank's scheduler records and drains KV cache events:
             the attention-TP group's first rank on the first pipeline stage
             when ``--kv-events-config`` enables a publishing backend (``None``
@@ -711,7 +756,8 @@ class HostConfig:
             from; else None.
         disk_metrics: This rank reports the Disk tier's metrics: with the
             tier and ``--enable-metrics``.
-        attn_tp_rank: This rank's attention-TP rank, an L3 metrics label.
+        attn_tp_rank: This rank's attention-TP rank. Rank zero emits request
+            lifecycle logs and sampled request traces for the group.
         engine_role: ``--disaggregation-mode``, an L3 metrics label.
         eplb: With ``--enable-eplb``, the rebalance's settings; else None.
         epd_receive_enabled: An EPD prefill node: requests whose images an encode
@@ -740,9 +786,9 @@ class HostConfig:
     max_model_len: int
     max_req_input_len: int
     logprob_servability: LogprobServability
-    lm_head_tp_under_dp: bool
     stream_interval: int
     spec_num_tokens: int | None
+    require_remote_draft_probs: bool
     ngram_context_len: int
     request_token_history: bool
     request_token_history_lookback: int | None
@@ -758,10 +804,13 @@ class HostConfig:
     pp_ranks: tuple[int, ...] | None
     dp_ranks: tuple[int, ...] | None
     collective_bind_host: str
+    cpu_collective_timeout_seconds: float | None
     multimodal: bool
     memory_saver: bool
     memory_regions: tuple[str, ...]
     backup_device_kv: bool
+    release_host_cache_on_sleep: bool
+    release_snapshot_on_sleep: bool
     allow_reload_forward: bool
     metrics_prometheus_dir: str | None
     metrics_relay_endpoint: str | None
@@ -775,7 +824,6 @@ class HostConfig:
     spec_num_steps: int
     cache_state_group_ids: tuple[str, ...]
     log_spec_accept_lengths: bool
-    finish_log: bool
     log_request_stats: bool
     kv_events: bool
     kv_events_publisher: KVEventsConfig | None
@@ -854,6 +902,8 @@ class HostDataPlane:
     and touch no stream.
     """
 
+    _signal_emitter: Any = None
+
     def __init__(
         self,
         handle,
@@ -899,19 +949,48 @@ class HostDataPlane:
         # on.
         self._grammar_entries: HostGrammarEntries | None = None
         self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._signal_emitter = None
+
+    def supports_cache_signals(self) -> bool:
+        """Keep cache polling in Python when a write has a completion callback."""
+        return self._device.supports_cache_signals()
+
+    def set_signal_poller(self, handle: Any) -> None:
+        """Bind Rust's zero-GIL pinned host signal poller."""
+        emitter = self._device.attach_signal_poller(handle)
+        self._signal_emitter = emitter
+        if emitter is not None and self._epd is not None:
+            self._epd.set_signal_emitter(emitter)
+
+    def check_device_health(self) -> None:
+        """Non-blocking device error check invoked on stalled signal polls."""
+        if self._signal_emitter is not None:
+            self._signal_emitter.check_device_health()
 
     @staticmethod
     def control_thread_guard() -> AbstractContextManager:
-        """What the host's control thread runs under while it serves: it runs
-        the completion queries only, and device work crosses only through the
-        forward thread (``maybe_control_plane_guard``)."""
+        """What the host's control thread runs under while it serves: device
+        work crosses only through the forward thread, and completion sync runs
+        on the completion thread under ``enter_completion_thread``
+        (``maybe_control_plane_guard``)."""
         return maybe_control_plane_guard()
 
     def enter_forward_thread(self) -> None:
         """Called once by the host's forward thread, before its first
         operation."""
         threading.current_thread().name = "tokenspeed::forward"
-        self._device.bind_forward_thread()
+        self._device.bind_device_thread()
+
+    def enter_completion_thread(self) -> AbstractContextManager:
+        """Called once by the host's completion thread, before waiting on any
+        forward's copy event. Binds this rank's device first so event syncs
+        never allocate a spurious context on device 0, then enters the
+        control-plane dispatch guard."""
+        threading.current_thread().name = "tokenspeed::complete"
+        self._device.bind_device_thread()
+        guard = maybe_control_plane_guard()
+        guard.__enter__()
+        return guard
 
     def finish_startup(self) -> None:
         """End the startup requests: the forwards from here on serve."""
@@ -994,7 +1073,7 @@ class HostDataPlane:
     def execute(
         self,
         plan,
-        dp: tuple[list[int], list[int], list[int], bool] | None,
+        dp: tuple[list[int], list[int], list[int], list[int], bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
@@ -1006,8 +1085,8 @@ class HostDataPlane:
         Args:
             plan: The round's plan.
             dp: With attention DP, every rank's batch: tokens, requests and
-                prefill rows each, and whether this rank runs an idle forward
-                in place of its batch. None without attention DP.
+                prefill rows each, ranks scoring prompts, and whether this rank
+                runs an idle forward in place of its batch. None without attention DP.
             ngram: Engram's input windows and positions for the batch, None
                 for a model without Engram.
             grammar_advance: With a grammar row in the batch, whether each
@@ -1025,11 +1104,12 @@ class HostDataPlane:
         dp_metadata = None
         idle_forward = False
         if dp is not None:
-            num_tokens, batch_sizes, num_extends, idle_forward = dp
+            num_tokens, batch_sizes, num_extends, prompt_ranks, idle_forward = dp
             dp_metadata = DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
+                prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=idle_forward,
             )
         forward_ops = plan.forward
@@ -1138,6 +1218,8 @@ class HostDataPlane:
         self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
         if results is None:
             return None
+        if self._signal_emitter is not None:
+            self._signal_emitter.emit_forward_done(results.copy_event)
         return _Dispatched(
             results,
             ForwardMode.from_num_extends(
@@ -1146,18 +1228,18 @@ class HostDataPlane:
         )
 
     def complete(self, dispatched: _Dispatched) -> tuple:
-        """Wait for a forward's host copies to land (the control thread: the
-        event wait releases the interpreter lock), and return its sampled
-        tokens, kept lengths, logprobs, NaN flags and, on the P role, each
-        row's bootstrap payload (``next_input_ids``), as the commit reads
-        them; then, when the host exports metrics, the serving-time kernel
-        compilations and their seconds so far; where this side advanced the
-        grammar matchers, each row's index of the token that ended its
-        grammar; and, when the forward computed any, its planned prompt
-        rows' logprobs, their top-k alternatives and the prefill rows'
-        sampled-token alternatives (values and ids each), None for those it
-        did not. Numeric logprob buffers retain CPU storage while Rust copies
-        them into owned vectors; no per-element Python list is built."""
+        """Wait for a forward's host copies to land (the completion thread
+        ``tokenspeed::complete``: the event wait releases the interpreter lock),
+        and return its sampled tokens, kept lengths, logprobs, NaN flags and, on
+        the P role, each row's bootstrap payload (``next_input_ids``), as the
+        commit reads them; then, when the host exports metrics, the serving-time
+        kernel compilations and their seconds so far; where this side advanced
+        the grammar matchers, each row's index of the token that ended its
+        grammar; and, when the forward computed any, its planned prompt rows'
+        logprobs, their top-k alternatives and the prefill rows' sampled-token
+        alternatives (values and ids each), None for those it did not. Numeric
+        logprob buffers retain CPU storage while Rust copies them into owned
+        vectors; no per-element Python list is built."""
         results = dispatched.results
         results.sync()
         compiles = compile_stats() if self._report_compiles else None
@@ -1250,23 +1332,27 @@ class HostDataPlane:
 
     def land(
         self,
-        spec_candidates: tuple[int, list[int]] | None,
+        spec_candidates: tuple[int, list[int], bytes | None] | None,
         cache_slot: int | None,
     ) -> None:
-        """D role: a remote prefill landed; write its drafter candidates
-        ``(slot, ids)`` and make ``cache_slot`` ready for the first decode
-        (``run_remote_prefill_landing``)."""
+        """Land the candidates and optional FP32 proposal rows before first decode."""
+        if spec_candidates is not None:
+            slot, ids, payload = spec_candidates
+            spec_candidates = slot, ids, unpack_draft_probs(payload)
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
-    def idle_forward(self, dp: tuple[list[int], list[int], list[int]]) -> None:
+    def idle_forward(
+        self, dp: tuple[list[int], list[int], list[int], list[int]]
+    ) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
-        prefill rows."""
-        num_tokens, batch_sizes, num_extends = dp
+        prefill rows, plus the ranks scoring prompts."""
+        num_tokens, batch_sizes, num_extends, prompt_ranks = dp
         self._device.run_idle_forward(
             DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
+                prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=True,
             )
         )
@@ -1326,7 +1412,12 @@ class HostDataPlane:
             if self._replica_memory_transitions
             else nullcontext()
         )
-        with completion:
+        with (
+            allow_host_sync(
+                "memory transitions drain device work while scheduling is paused"
+            ),
+            completion,
+        ):
             for tag in tags:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()
@@ -1376,6 +1467,7 @@ class HostDataPlane:
     def epd_publish(
         self,
         landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
+        rvq_bytes: list[list[bytes | None]] | None = None,
     ) -> None:
         """EPD: copy the rows the host's receiver landed since its previous
         report out of their slots onto their requests' items ``(rid, landed
@@ -1385,17 +1477,21 @@ class HostDataPlane:
         round first, and that settlement must stay at the same point on every
         receiving rank of the attention-TP group."""
         self._device.settle()
-        self._epd.publish(
-            [(self._epd_items(rid, "publish"), items) for rid, items in landed],
-            admissions=[self._admission_id(rid) for rid, _ in landed],
-        )
+        groups = [(self._epd_items(rid, "publish"), items) for rid, items in landed]
+        admissions = [self._admission_id(rid) for rid, _ in landed]
+        if rvq_bytes is not None and any(
+            payload is not None for row in rvq_bytes for payload in row
+        ):
+            self._epd.publish(groups, admissions=admissions, rvq_bytes=rvq_bytes)
+        else:
+            self._epd.publish(groups, admissions=admissions)
 
     def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
         """EPD: rebuild each admitted request's received items ``(rid, item
         indices)`` with the other ranks' row shards, the requests in
         admission order and their items in index order, before any forward of
         theirs."""
-        self._device.settle()
+        self._device.settle_for_epd_rebuild()
         self._epd.rebuild(
             [(self._epd_items(rid, "rebuild"), indices) for rid, indices in requests]
         )
@@ -1855,8 +1951,17 @@ class HostBootstrap:
                 ),
             )
 
+            # Only CPU geometry and the native tail pool cross the startup
+            # boundary. Bind before Rust takes ownership of the scheduler.
+            host_tails = (
+                device.host_cache.host_tails if device.host_cache is not None else None
+            )
+            if host_tails is not None:
+                host_tails.configure_scheduler(scheduler_config)
             #: Driven by the control thread only, once the host takes it.
             self.scheduler = Scheduler(scheduler_config)
+            if host_tails is not None:
+                host_tails.bind(self.scheduler.host_tails)
             self._max_single_request_tokens = self.scheduler.max_single_request_tokens()
             max_model_len, max_req_input_len = request_length_limits(
                 context_len=model_config.context_len,
@@ -1944,11 +2049,11 @@ class HostBootstrap:
                     supports_prompt_logprobs=specs.supports_prompt_logprobs,
                     vocab_size=model_config.vocab_size,
                 ),
-                lm_head_tp_under_dp=mapping.attn.has_dp and mapping.lm_head.has_tp,
                 stream_interval=server_args.stream_interval,
                 spec_num_tokens=(
                     decode_input_tokens if spec_algorithm is not None else None
                 ),
+                require_remote_draft_probs=specs.require_remote_draft_probs,
                 ngram_context_len=ngram_context_len,
                 request_token_history=model_config.requires_request_token_history,
                 request_token_history_lookback=(
@@ -1996,10 +2101,13 @@ class HostBootstrap:
                 collective_bind_host=(
                     "127.0.0.1" if mapping.nnodes == 1 else wildcard_host_for(get_ip())
                 ),
+                cpu_collective_timeout_seconds=server_args.cpu_collective_timeout_seconds,
                 multimodal=model_config.is_multimodal_active,
                 memory_saver=server_args.enable_memory_saver,
                 memory_regions=tuple(regions),
                 backup_device_kv=server_args.backup_device_kv,
+                release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+                release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
                 allow_reload_forward=server_args.allow_reload_forward,
                 metrics_prometheus_dir=(
                     os.environ["PROMETHEUS_MULTIPROC_DIR"]
@@ -2021,7 +2129,6 @@ class HostBootstrap:
                 spec_num_steps=specs.spec_num_steps,
                 cache_state_group_ids=tuple(specs.cache_state_group_ids),
                 log_spec_accept_lengths=envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get(),
-                finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
                 kv_events=kv_events,
                 kv_events_publisher=kv_events_publisher,
@@ -2137,7 +2244,7 @@ class HostBootstrap:
                 replica_memory_transitions=replica_memory_transitions,
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
-                defer_recurrent_state=server_args.enable_deferred_gdn_state,
+                defer_recurrent_state=device.specs.replay_retirement_enabled,
                 draft_layer_offset=(
                     specs.expert_rebalance.num_layers
                     if specs.draft_expert_rebalance is not None
@@ -2146,6 +2253,13 @@ class HostBootstrap:
             )
             self._device = device.handle
             on_startup_failure.pop_all()
+
+    def wait_for_prefill_transfer_peers(self) -> None:
+        """Let the KV peers finish binding before any HTTP EPD sockets open."""
+        if use_http_rvq():
+            # The transfer library checks an available port before binding it.
+            # Other ranks' EPD listeners must wait until that bind has finished.
+            dist.barrier(group=self._world_cpu_group)
 
     def collective_addresses(self, port: int) -> list[str]:
         """Every rank's collective address, in rank order, given this rank's
@@ -2260,6 +2374,12 @@ def prepare_bootstrap(
         if requires_v3
         else memory_protocol.WEIGHT_UPDATE_PROTOCOL
     )
+    if server_args.release_snapshot_on_sleep:
+        # Protocol 4 does not guard a snapshot-only release.
+        minimum_protocol = memory_protocol.SNAPSHOT_SLEEP_PROTOCOL
+    elif server_args.release_host_cache_on_sleep:
+        # Older hosts drain L1 only and cannot authorize dropping Host pages.
+        minimum_protocol = memory_protocol.HOST_CACHE_SLEEP_PROTOCOL
     return requires_v3, functools.partial(
         _build_rank, connection, launch_args, minimum_protocol, requires_v3
     )

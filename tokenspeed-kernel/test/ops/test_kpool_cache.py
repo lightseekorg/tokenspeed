@@ -36,10 +36,14 @@ from tokenspeed_kernel.ops.attention.kpool import (
     kpool_prefill_tail_write,
     kpool_prefill_write,
 )
+from tokenspeed_kernel.ops.attention.kpool._triton.cache import (
+    _kpool_decode_append_kernel,
+)
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     encode_index_k_scale,
     index_k_scale_dtype,
 )
+from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -615,3 +619,61 @@ def test_decode_append_skips_graph_padding_slot() -> None:
         state.index_scales[0],
     )
     assert all(torch.equal(a, b) for a, b in zip(actual, sentinel, strict=True))
+
+
+def test_decode_append_reuses_one_kernel_across_windows_and_row_offsets() -> None:
+    """The target's verify appends K + 1 keys a request and the draft's steps
+    one, and a mixed batch's decode rows start past its prefill rows, so the
+    per-request metadata are slices at any row. After one append none of
+    these may compile another kernel, and each must append what the
+    reference does."""
+    state = _state(8, seed=29)
+    seq_lens = torch.tensor(
+        [63 + 3 * row for row in range(8)], dtype=torch.int32, device="cuda"
+    )
+
+    def append(steps: int, first: int, requests: int) -> None:
+        rows = slice(first, first + requests)
+        keys = _random((requests, steps, _DIM), state.generator, 0.3)
+        gates = _random((requests, steps, _DIM), state.generator, 1.5)
+        expected = (
+            state.tail_k.clone(),
+            state.tail_gate.clone(),
+            state.index_values.clone(),
+            state.index_scales.clone(),
+        )
+        torch_kpool_decode_append(
+            k=keys,
+            gate=gates,
+            tail_k=expected[0],
+            tail_gate=expected[1],
+            seq_lens=seq_lens[rows],
+            request_slots=state.request_slots[rows],
+            index_block_table=state.block_table[rows],
+            index_values=expected[2],
+            index_scales=expected[3],
+            ape=state.ape,
+        )
+        kpool_decode_append(
+            keys,
+            gates,
+            state.tail_k,
+            state.tail_gate,
+            seq_lens[rows],
+            state.request_slots[rows],
+            state.block_table[rows],
+            state.index_values,
+            state.index_scales,
+            state.ape,
+        )
+        assert torch.equal(state.tail_k, expected[0])
+        assert torch.equal(state.tail_gate, expected[1])
+        _assert_encoded(
+            state.index_values, state.index_scales, expected[2], expected[3]
+        )
+        seq_lens[rows] += steps
+
+    append(4, 0, 4)
+    with assert_no_triton_compile(_kpool_decode_append_kernel):
+        for steps, first, requests in ((1, 0, 4), (2, 1, 3), (4, 3, 5), (1, 5, 2)):
+            append(steps, first, requests)

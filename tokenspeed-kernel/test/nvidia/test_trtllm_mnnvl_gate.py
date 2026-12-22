@@ -155,7 +155,7 @@ class _RejectTensorOperations(TorchDispatchMode):
 @pytest.mark.parametrize(
     "world,tokens,condition",
     [(world, 17, "exact_capacity") for world in (1, 2, 3, 4, 8, 16, 32)]
-    + [(4, tokens, "exact_capacity") for tokens in (0, 1, 16, 2048, 2049)]
+    + [(4, tokens, "exact_capacity") for tokens in (0, 1, 16, 128, 129, 2048, 2049)]
     + [
         (4, 17, condition)
         for condition in (
@@ -208,11 +208,54 @@ def test_mhc_admission_uses_collective_size(
         weight = weight.new_empty(10240)[::2]
     with _RejectTensorOperations():
         supported = comm.supports_allreduce_mhc_post_norm(x, weight, None)
+        routed = comm.supports_allreduce_mhc_post_norm(x, weight, None, routed_top_k=6)
     assert supported == (
         condition == "exact_capacity"
         and world in (2, 4, 8, 16)
         and 0 < tokens <= native.MNNVL_TWOSHOT_MAX_TOKEN
     )
+    assert routed == (
+        supported
+        and tokens <= 128
+        and (use_oneshot or world in (2, 4))
+        and lane_tokens >= tokens * world
+    )
+
+
+@pytest.mark.parametrize(
+    "world,limit",
+    [(2, 128), (4, 128), (8, 12), (16, 6)],
+)
+def test_routed_mhc_oneshot_limits(world, limit):
+    from tokenspeed_kernel.thirdparty.cuda import trtllm as native
+
+    row_bytes = world * 5120 * 2
+    dense_limit = (1 << 20) // row_bytes
+
+    def workspace(capacity, max_rows):
+        return native.MnnvlAllReduceFusionWorkspace(
+            tp_rank=0,
+            tp_size=world,
+            max_token_num=max_rows,
+            hidden_dim=5120,
+            buffer_size_bytes=capacity,
+            multicast_ptr=0,
+            peer_ptrs=None,
+            local_ptr=0,
+            buffer_flags=None,
+            oneshot_token_cap=dense_limit,
+            refs=(),
+        )
+
+    ws = workspace(row_bytes * 256, 256)
+    assert ws.supports_routed_mhc(limit, world)
+    assert not ws.supports_routed_mhc(limit + 1, world)
+    assert ws.resolve_use_oneshot(dense_limit, None, 5120)
+    assert not ws.resolve_use_oneshot(dense_limit + 1, None, 5120)
+    assert not workspace(row_bytes * limit, limit - 1).supports_routed_mhc(limit, world)
+    short = workspace(row_bytes * limit - 1, 256)
+    assert not short.supports_routed_mhc(limit, world)
+    assert short.supports_routed_mhc(limit - 1, world)
 
 
 @pytest.fixture(params=[(8, True), (24, True), (25, False)])

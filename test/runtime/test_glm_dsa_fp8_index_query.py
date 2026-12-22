@@ -22,7 +22,7 @@
 
 With ``index_query_fp8`` a decode round (``forward_dsa_core`` with no prefill
 rows and no KV placement) writes its index keys and quantizes its rotated
-index query in one launch, handing the decode top-k ``scaled_query``: the
+index query in one launch. The decode top-k receives the
 E4M3 query and per-head scales the pool's
 ``set_index_k_buffer_rotate_and_quantize_query`` returns, over the same plane
 bytes the rotating write leaves. Without it, and under the bitwise envelope,
@@ -90,6 +90,8 @@ def _decode_round(
     loc = torch.randperm(4 * PAGE, device="cuda", generator=generator)[:ROWS]
 
     class Indexer:
+        weights_softmax_scale = 0.125
+
         def forward_unrotated(self, hidden_states, q_norm, positions, q_lora_fp8=None):
             return GlmDsaIndexerOutput(
                 query=query.bfloat16(),
@@ -206,11 +208,13 @@ def test_decode_round_quantizes_the_index_query_in_the_write() -> None:
     output, (codes, scales) = _decode_round(index_query_fp8=True)
 
     assert output.key_norm is None and output.key_rope is None
-    assert output.quantized_query is None
-    q, q_scales = output.scaled_query
-    assert q.dtype == torch.float8_e4m3fn and q_scales.dtype == torch.float32
-    assert torch.equal(q.view(torch.uint8), codes.view(torch.uint8))
-    assert torch.equal(q_scales, scales)
+    inputs = output.decode_topk_inputs
+    assert inputs.weights is output.weights
+    assert inputs.softmax_scale == 0.125
+    assert inputs.q.dtype == torch.float8_e4m3fn
+    assert inputs.q_scales.dtype == torch.float32
+    assert torch.equal(inputs.q.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(inputs.q_scales, scales)
 
 
 @pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
@@ -220,7 +224,7 @@ def test_decode_round_hands_the_rotated_bf16_query_otherwise(
     monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
     output, rotated = _decode_round(index_query_fp8=numerics == "rl-bitwise")
 
-    assert output.scaled_query is None and output.quantized_query is None
+    assert output.decode_topk_inputs is None
     assert output.query.dtype == torch.bfloat16
     assert torch.equal(output.query, rotated)
 
@@ -228,5 +232,5 @@ def test_decode_round_hands_the_rotated_bf16_query_otherwise(
 def test_bf16_plane_keeps_the_indexers_own_layernorm_and_rope() -> None:
     output, query = _decode_round(index_query_fp8=False, index_k_format="bf16")
 
-    assert output.scaled_query is None and output.quantized_query is None
+    assert output.decode_topk_inputs is None
     assert torch.equal(output.query, query)

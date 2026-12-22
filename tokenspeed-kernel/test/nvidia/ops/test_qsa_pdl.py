@@ -518,10 +518,16 @@ def test_qsa_compression_orders_ring_reuse(enabled, write_rows, restore_pdl):
 @pytest.mark.parametrize("solution", ["cute_dsl", "flashinfer"])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qsa_attention_waits_for_slots_and_kv(
-    enabled, solution, cache_dtype, restore_pdl
+    enabled, solution, cache_dtype, restore_pdl, monkeypatch
 ):
     if solution == "cute_dsl" and not current_platform().is_blackwell:
         pytest.skip("CuTe QSA requires Blackwell")
+    if solution == "flashinfer":
+        import tokenspeed_kernel.ops.attention.qsa._flashinfer.runner as runner_module
+
+        # Direct graph capture pins the runner's metadata capacity to four rows.
+        monkeypatch.setattr(runner_module, "_runners", {})
+
     torch.manual_seed(317)
     rows, heads, dim = 4, 6, 256
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -534,7 +540,6 @@ def test_qsa_attention_waits_for_slots_and_kv(
     sources = (query, keys, values, slots)
     targets = tuple(torch.empty_like(t) for t in sources)
 
-    # FA2 plans are stream-private; initialize once on the capture stream via forward.
     def forward(enable_pdl):
         pdl_enabled(enable_pdl)
         _publish(sources, targets)
@@ -798,12 +803,13 @@ def test_dsa_persistent_decode_preserves_global_pdl(
 ):
     for package in ("deep_gemm", "deep_ep"):
         pytest.importorskip(package)
-    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa
+    from dsa_helpers import make_dsa_decode_plan
+    from tokenspeed_kernel.ops.attention.dsa import dsa_decode_topk, paged_topk
 
     if not has_ragged_decode_topk():
         pytest.skip("CUDA persistent top-k is unavailable")
     # Exercise the persistent top-k, which the decode leaf takes where GVR does not run.
-    monkeypatch.setattr(dsa, "has_gvr_topk", lambda: False)
+    monkeypatch.setattr(paged_topk, "has_gvr_topk", lambda: False)
     torch.manual_seed(397)
     page, heads, dim, topk = 64, 32, 128, 512
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -815,29 +821,33 @@ def test_dsa_persistent_decode_preserves_global_pdl(
     # belong to the request and be distinct, under either PDL setting.
     cache = torch.zeros(rows * columns, dim + 4, device="cuda", dtype=torch.uint8)
     lengths_2d = lengths[:, None].contiguous()
-    plan = dsa.deep_gemm_dsa_plan(page_size=page, seq_lens_2d=lengths_2d)
+    plan = make_dsa_decode_plan(
+        query,
+        weights,
+        lengths,
+        cache,
+        page_size=page,
+        topk=topk,
+        batch_invariant=False,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+        solution="deep_gemm",
+    )
     output = torch.empty(rows, topk, device="cuda", dtype=torch.int32)
     counts = torch.empty(rows, device="cuda", dtype=torch.int32)
 
     def forward():
-        return dsa.deep_gemm_dsa_decode_topk(
+        return dsa_decode_topk(
             query,
             weights,
             lengths,
             table,
-            page_size=page,
-            topk=topk,
             softmax_scale=1.0,
-            q_len_per_req=1,
             index_k_cache=cache,
             seq_lens_2d=lengths_2d,
             plan=plan,
             out=output,
             lens_out=counts,
-            initial_tokens=0,
-            local_tokens=0,
-            batch_invariant=False,
-            logits_dtype=torch.float32,
         )
 
     pdl_enabled(enabled)
@@ -875,10 +885,10 @@ def test_dsa_persistent_decode_preserves_global_pdl(
 def test_gvr_topk_waits_for_scores_and_lengths(
     enabled, prefill, dtype, columns, restore_pdl
 ):
-    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import gvr_topk
     from utils import assert_no_cute_compile
 
-    if not cute_dsl.has_gvr_topk():
+    if not gvr_topk.has_gvr_topk():
         pytest.skip("requires GVR top-k")
     rows, k = 4, 512
     starts = (
@@ -897,10 +907,17 @@ def test_gvr_topk_waits_for_scores_and_lengths(
     def select():
         _publish(inputs, targets)
         if prefill:
-            cute_dsl.gvr_prefill_topk(logits, lo, hi, max_row_keys=columns, out=out)
+            gvr_topk.gvr_prefill_topk(
+                logits, lo, hi, max_row_keys=columns, out=out, deterministic=False
+            )
         else:
-            cute_dsl.gvr_decode_topk(
-                logits, hi, q_len_per_req=1, max_seq_len=columns, out=out
+            gvr_topk.gvr_decode_topk(
+                logits,
+                hi,
+                q_len_per_req=1,
+                max_seq_len=columns,
+                out=out,
+                deterministic=False,
             )
 
     pdl_enabled(enabled)

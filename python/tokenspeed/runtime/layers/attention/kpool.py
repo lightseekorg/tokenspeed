@@ -38,8 +38,10 @@ from tokenspeed_kernel.ops.attention.kpool import (
     kpool_prefill_tail_write,
     kpool_prefill_write,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather_single
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
@@ -98,6 +100,29 @@ _PREFILL_SPLIT_MIN_ROW_POOLS = 1 << 24
 # kernels; re-measure when they change (docs/design/cache-concepts.md,
 # "Splitting a KPool selection").
 _DECODE_SPLIT_MIN_ROWS = 96
+
+
+@dataclass(frozen=True)
+class KPoolDecodeAppendOperands:
+    """A decode step's KPool append operands for one layer.
+
+    Attributes:
+        tail_k, tail_gate: The layer's request-local key and gate rings.
+        seq_lens: The decode requests' lengths after the step (the backend's
+            ``seq_lens_k`` rows).
+        request_slots: The requests' pool rows (int64, as the runtime holds
+            them).
+        index_table: The requests' index page table rows.
+        index_values, index_scales: The layer's index plane views.
+    """
+
+    tail_k: torch.Tensor
+    tail_gate: torch.Tensor
+    seq_lens: torch.Tensor
+    request_slots: torch.Tensor
+    index_table: torch.Tensor
+    index_values: torch.Tensor
+    index_scales: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -301,19 +326,6 @@ def select_kpool_prefill_pools(
         gathered.transpose(0, 1)
     )
     return pool_ids[:capacity]
-
-
-@dataclass(frozen=True)
-class KPoolPrefillTopK:
-    """KPool selection output consumed by the generic DSA prefill path."""
-
-    workspace_indices: torch.Tensor
-    topk_lens: torch.Tensor
-    page_table: torch.Tensor
-    seq_lens: torch.Tensor
-    kv_seq_lens: torch.Tensor
-    max_seq_len: int
-    kv_workspace_slots: torch.Tensor
 
 
 def dsa_prefill_host_lengths(metadata: Any, num_extends: int) -> tuple[int, int]:
@@ -587,6 +599,31 @@ def build_kpool_prefill_plan(
     )
 
 
+def _warm_prefill_tail_write(
+    key: torch.Tensor,
+    gate: torch.Tensor,
+    tail_k: torch.Tensor,
+    tail_gate: torch.Tensor,
+    pool_size: int,
+) -> None:
+    """Compile the prefill tail write over one inactive row, which writes
+    nothing: no live count and a negative destination slot. Its metadata
+    take the dtypes of a ``KPoolWritePlan``'s tail arrays."""
+    device = key.device
+    zeros = torch.zeros(1, dtype=torch.int64, device=device)
+    kpool_prefill_tail_write(
+        key,
+        gate,
+        tail_k,
+        tail_gate,
+        zeros,
+        torch.full((1,), -1, dtype=torch.int64, device=device),
+        zeros,
+        torch.zeros(1, dtype=torch.int32, device=device),
+        pool_size=pool_size,
+    )
+
+
 class KPoolRuntime:
     """Own KPool-derived state and operations for a DSA backend.
 
@@ -735,6 +772,39 @@ class KPoolRuntime:
                 plan.tail_write_counts,
                 pool_size=self.pool_size,
             )
+        elif is_warming_up():
+            # The startup's extends fill whole pools and leave no tail.
+            _warm_prefill_tail_write(key, gate, tail_k, tail_gate, self.pool_size)
+
+    def decode_append_operands(
+        self,
+        *,
+        ctx: ForwardContext,
+        backend: Any,
+        layer_id: int,
+        num_reqs: int,
+    ) -> KPoolDecodeAppendOperands:
+        """The caches and metadata a decode step's KPool append of layer
+        ``layer_id`` writes and reads for its ``num_reqs`` decode requests:
+        the regular append's (:meth:`write_decode`), or the operands a
+        decode monokernel appends with."""
+        metadata = backend.forward_decode_metadata
+        row_start = int(metadata.num_extends or 0)
+        request_slots = self.req_pool_indices
+        if request_slots is None:
+            raise RuntimeError("DSA KPool decode requires request-pool indices")
+        pool = ctx.token_to_kv_pool
+        index_cache, tail_k, tail_gate = pool.get_kpool_buffers(layer_id)
+        index_values, index_scales = pool.index_k_block_views(index_cache)
+        return KPoolDecodeAppendOperands(
+            tail_k=tail_k,
+            tail_gate=tail_gate,
+            seq_lens=metadata.seq_lens_k[row_start : row_start + num_reqs],
+            request_slots=request_slots[row_start : row_start + num_reqs],
+            index_table=backend.kpool_decode_page_table(row_start, num_reqs),
+            index_values=index_values,
+            index_scales=index_scales,
+        )
 
     def write_decode(
         self,
@@ -749,31 +819,22 @@ class KPoolRuntime:
         q_len_per_req: int,
     ) -> None:
         """Append decode tokens to request tails and flush completed pools."""
-        metadata = backend.forward_decode_metadata
-        row_start = int(metadata.num_extends or 0)
-        seq_lens = metadata.seq_lens_k[row_start : row_start + num_reqs].to(torch.int32)
-        index_table = backend.kpool_decode_page_table(row_start, num_reqs)
-        request_slots = self.req_pool_indices
-        if request_slots is None:
-            raise RuntimeError("DSA KPool decode requires request-pool indices")
-        request_slots = request_slots[row_start : row_start + num_reqs].to(torch.int32)
-
-        pool = ctx.token_to_kv_pool
-        index_cache, tail_k, tail_gate = pool.get_kpool_buffers(layer_id)
-        index_values, index_scales = pool.index_k_block_views(index_cache)
+        operands = self.decode_append_operands(
+            ctx=ctx, backend=backend, layer_id=layer_id, num_reqs=num_reqs
+        )
         keys = key.view(num_reqs, q_len_per_req, -1)
         gates = gate.view(num_reqs, q_len_per_req, -1)
 
         kpool_decode_append(
             keys,
             gates,
-            tail_k,
-            tail_gate,
-            seq_lens,
-            request_slots,
-            index_table,
-            index_values,
-            index_scales,
+            operands.tail_k,
+            operands.tail_gate,
+            operands.seq_lens.to(torch.int32),
+            operands.request_slots.to(torch.int32),
+            operands.index_table,
+            operands.index_values,
+            operands.index_scales,
             compress_ape,
         )
 
@@ -857,16 +918,12 @@ class KPoolRuntime:
         backend: Any,
         layer_id: int,
         num_prefill_tokens: int,
-    ) -> KPoolPrefillTopK | None:
+    ) -> DsaPrefillTopK | None:
         """Select causal prefill history and return the generic DSA inputs."""
-        metadata = backend.chunked_prefill_metadata
-        prefix_lens = metadata.extend_prefix_lens[: ctx.num_extends].to(torch.int32)
-        extend_lens = metadata.extend_seq_lens[: ctx.num_extends].to(torch.int32)
-        seq_lens = prefix_lens + extend_lens
-        if seq_lens.numel() == 0:
+        if ctx.num_extends == 0:
             return None
         host_token_count, max_seq_len = dsa_prefill_host_lengths(
-            metadata, ctx.num_extends
+            backend.chunked_prefill_metadata, ctx.num_extends
         )
         if host_token_count != num_prefill_tokens:
             raise RuntimeError(
@@ -910,7 +967,7 @@ class KPoolRuntime:
             * 1024
             * 1024,
         )
-        selected_indices, selected_lens = kpool_expand_pools(
+        topk_slots, topk_lens = kpool_expand_pools(
             pool_ids,
             shared_plan.causal_lens,
             shared_plan.req_ids,
@@ -921,19 +978,9 @@ class KPoolRuntime:
             out=None,
             lens_out=None,
         )
-        workspace_indices = torch.arange(
-            selected_indices.numel(),
-            dtype=torch.int32,
-            device=selected_indices.device,
-        ).view_as(selected_indices)
-        workspace_indices.masked_fill_(selected_indices < 0, -1)
-
-        return KPoolPrefillTopK(
-            workspace_indices=workspace_indices,
-            topk_lens=selected_lens,
-            page_table=history_table,
-            seq_lens=seq_lens,
+        return DsaPrefillTopK(
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
             kv_seq_lens=shared_plan.causal_lens,
             max_seq_len=max_seq_len,
-            kv_workspace_slots=selected_indices.reshape(-1).contiguous(),
         )

@@ -33,9 +33,6 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/eviction_candidates.h"
-#include "cache/coordinator/eviction_plan.h"
-#include "cache/coordinator/flat_hash_map.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_placement_demand.h"
 #include "utils.h"
@@ -50,14 +47,14 @@ std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t 
     std::vector<StoreCandidate> pending(std::make_move_iterator(pending_stores_.begin()),
                                         std::make_move_iterator(past_end));
     pending_stores_.erase(pending_stores_.begin(), past_end);
-    std::erase_if(pending, [this](const StoreCandidate& candidate) {
-        const auto& index = store_.Groups()[candidate.key.group_id].Index();
-        auto location = store_.LocationOf(store_.DevicePool(), candidate.key.group_id, candidate.key);
-        if (!location) return false;
-        auto metadata = index.MetadataFor(store_.DevicePool(), *location);
-        return metadata && metadata->session && metadata->session->ended;
-    });
+    std::erase_if(pending, [this](const StoreCandidate& candidate) { return belongsToEndedSession(candidate); });
     return pending;
+}
+
+bool HostCache::belongsToEndedSession(const StoreCandidate& candidate) const {
+    const auto& index = store_.Groups()[candidate.key.group_id].Index();
+    const auto entry = index.Inspect(store_.DevicePool(), candidate.key);
+    return entry && entry->metadata.session && entry->metadata.session->ended;
 }
 
 void HostCache::QueueCachedBlocksForStore(std::span<const std::string> content_hashes) {
@@ -409,6 +406,7 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     // store's whose Device entry left before the ACK, one it starts without a
     // parent, until a publication through its hash gives it its boundary (and,
     // past page 0, links it).
+    const std::uint64_t prev_membership = index.Membership(*store_.HostPool());
     index.Register(*store_.HostPool(), block_ref, key, metadata.eviction.last_access_epoch,
                    metadata.eviction.logical_block_index, metadata.eviction.boundary_kind, /*newly_cached=*/nullptr,
                    metadata.session);
@@ -417,11 +415,49 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     if (metadata.demoted) {
         index.MarkDemoted(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch);
     }
+    BoundaryTree::Node* node = nullptr;
     if (store_.GroupIsState(key.group_id)) {
-        BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
+        node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
         node->latest_state_access_epoch =
             std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
+    }
+    if (store_.DiskPool() != nullptr && !metadata.demoted && index.Membership(*store_.HostPool()) != prev_membership) {
+        if (node == nullptr) {
+            node = store_.Boundaries().Find(key.content_hash);
+        }
+        const bool on_disk = (node == nullptr || node->OnDisk()) && index.Contains(*store_.DiskPool(), key);
+        if (!on_disk) {
+            const bool is_primary_group =
+                store_.UsesGds() || store_.NumStateGroups() == 0 || store_.GroupIsState(key.group_id);
+            if (is_primary_group &&
+                store_.CouldAdmitForDiskCleaning(node, metadata.eviction.logical_block_index, key.group_id)) {
+                store_.NoteQualifyingHostInsert();
+            }
+            bool has_disk_descendant =
+                node != nullptr && node->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0;
+            if (!has_disk_descendant && store_.NumStateGroups() == 0 && node != nullptr &&
+                node->first_child != nullptr) {
+                // In KV-only mode there are no State checkpoints, so check
+                // boundedly whether any descendant already lives on Disk.
+                constexpr std::size_t kMaxDescendantChecks = 64;
+                std::size_t checked = 0;
+                std::vector<const BoundaryTree::Node*> stack{node->first_child};
+                while (!stack.empty()) {
+                    const BoundaryTree::Node* cur = stack.back();
+                    stack.pop_back();
+                    if (cur->OnDisk() || ++checked >= kMaxDescendantChecks) {
+                        has_disk_descendant = true;
+                        break;
+                    }
+                    if (cur->next_sibling != nullptr) stack.push_back(cur->next_sibling);
+                    if (cur->first_child != nullptr) stack.push_back(cur->first_child);
+                }
+            }
+            if (has_disk_descendant) {
+                store_.NoteRepairHostInsert();
+            }
+        }
     }
 }
 
@@ -465,7 +501,7 @@ void HostCache::CacheHostTail(const ContentHash& prior, const TailPublication& t
     }
 }
 
-std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::EvictedSegment&& segment,
+std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::EvictedSegment segment,
                                                              bool placed_on_host) {
     std::vector<HostPublication> published;
     // In eviction order, each hold dropped as soon as its member is decided: a
@@ -488,7 +524,7 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             _assert(static_cast<bool>(member.host_block), "a placed segment carries a Host block for every member");
             CacheHostBlock(member.host_block, member.key, member.metadata);
             node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
-            published.push_back(HostPublication{.key = member.key, .block = member.host_block});
+            published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});
         } else if (placed_on_host && member.host_block &&
                    store_.Groups()[member.key.group_id].Index().Contains(*store_.HostPool(),
                                                                          member.host_block->Location())) {
@@ -497,7 +533,10 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             const CacheBlockLocation location = member.host_block->Location();
             member.host_block.reset();
             evictor_.EvictHostCachedBlock(member.key.group_id, location, &CacheEvictor::HostEvictionStats::dead_entry);
+        } else {
+            member.host_block.reset();
         }
+        member.preservation_holds.reset();
         // The node may leave here; it is not read below.
         member.pending.reset();
         // What was not published is judged again by the next collection.
@@ -505,6 +544,10 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             store_.Boundaries().QueueDeadCandidate(hash);
         }
     }
+    // Parameter destruction timing is ABI-defined (under the Itanium ABI, the
+    // caller destroys by-value parameters at the end of the full-expression),
+    // so clear members explicitly to guarantee all holds drop before returning.
+    segment.members.clear();
     return published;
 }
 

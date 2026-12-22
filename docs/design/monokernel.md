@@ -60,8 +60,25 @@ pending state crosses a part. The model's kernel README names the parts.
 A model may launch one part of every layer, when the other part's regular
 code computes the launched part's input and the launch returns the regular
 layer's boundary: DeepSeek V4.1 launches each layer's FFN half from its
-attention sublayer's unreduced output, and its attention sublayer keeps the
-regular code. Every layer follows the same all-or-none rule for its part.
+attention sublayer's unreduced output. A DeepSeek V4.1 layer with a BF16
+`wo_a` and no KV parallelism runs as two launches instead: the attention
+front (the projections, norms, and RoPE, and the step's SWA rows into
+the shared SWA cache), then the FFN launch from the rotated query, which runs
+the attention core and the output projections first. Its compressor and
+indexer, when it has them, run between the launches with the regular code,
+and the attention backend hands the core the regular path's window slots
+and top-k selection. Every layer follows the same
+all-or-none rule for its parts. GLM-5.3-Flash launches the FFN half of each
+MoE layer (3-44) the same way, and a launch before another MoE layer also
+computes that layer's attention mixes and input; before a DSA layer it also
+runs that layer's attention front (the projections, norms and indexer
+projections, the absorbed query, and the layer's MLA cache and KPool
+writes), and the DSA layer runs its top-k selection, sparse core and
+`o_proj` with the regular code between the launches, as DeepSeek V4.1's
+indexer runs between its. Its three dense layers keep the regular code, so
+the first launch starts from layer 2's output and the regular attention
+pre-mapping. Its launches serve steps of up to 12 rows: past them the
+regular kernels' expert scheduling streams the weights faster.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a
@@ -119,7 +136,11 @@ an earlier stage writes, and the plan checks this when it is constructed.
 Every CTA runs its tasks in plan order, and all CTAs are resident (at most one
 per compute unit). So a poll waits only on work that some CTA reaches without
 waiting on the poller. A task may issue loads for its own weights before it
-polls, but it never blocks on a later stage.
+polls, but it never blocks on a later stage. Consecutive stages may instead
+hand out their tasks as tickets in plan order from a counter (a CTA draws the
+next ticket when it finishes a task): a task then waits only on tickets drawn
+before it, which CTAs run without waiting on it. The counter is 0 between
+launches; the CTA that draws the last ticket resets it.
 
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as

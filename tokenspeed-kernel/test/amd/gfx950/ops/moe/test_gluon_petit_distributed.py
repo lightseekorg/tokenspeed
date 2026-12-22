@@ -399,6 +399,41 @@ def _reference(x, ids, weights, profile):
 _WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
 
 
+def _check_eager_and_refreshed_graph(
+    refresh, run, x, ids, weights, profile, name, rank
+):
+    """Check an eager call, then a captured graph replayed after refresh steps 0-2.
+
+    Every replay must match the reference, and the eager call (step 0) or a new
+    eager call (later steps) bit for bit. With PETIT_OUTPUT_DIR set, each replay's
+    output is saved as ``<name>-<step>-rank<rank>.pt``.
+    """
+    output_dir = os.environ.get("PETIT_OUTPUT_DIR")
+    eager = run().clone()
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for step in (0, 1, 2):
+        refresh(step)
+        graph.replay()
+        actual = captured.clone()
+        expected = _reference(x, ids, weights, profile)
+        # Sparse inputs keep the quantization-aware reference tight; BF16
+        # route rounding permits one final BF16 rounding difference.
+        torch.testing.assert_close(actual, expected, atol=2e-6, rtol=8e-3)
+        torch.testing.assert_close(
+            actual, eager if step == 0 else run(), atol=0, rtol=0
+        )
+        assert torch.isfinite(actual).all()
+        if output_dir:
+            directory = Path(output_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+            torch.save(actual.cpu(), directory / f"{name}-{step}-rank{rank}.pt")
+        dist.barrier()
+
+
 @pytest.mark.skipif(
     _WORLD_SIZE not in (4, 8) or not is_cdna4(),
     reason="requires torchrun with four or eight gfx950 GPUs",
@@ -428,7 +463,6 @@ def test_distributed_petit_reference(profile_name):
     _weights(layer, profile, rank, ws)
     plan = _make_plan(profile, ws)
     kernel_moe_process_weights(plan, layer)
-    output_dir = os.environ.get("PETIT_OUTPUT_DIR")
     # Exercise empty source ranks, padding/tile boundaries and capacity, then
     # refresh both hidden states and destinations within the same captured graph.
     # Petit picks its producer geometry per rank from the token count; for the
@@ -492,32 +526,93 @@ def test_distributed_petit_reference(profile_name):
             )
 
         refresh(0)
-        eager = run().clone()
-        torch.cuda.synchronize()
-        dist.barrier()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured = run()
-        for step in (0, 1, 2):
-            refresh(step)
-            graph.replay()
-            actual = captured.clone()
-            expected = _reference(x, ids, weights, profile)
-            # Sparse inputs keep the quantization-aware reference tight; BF16
-            # route rounding permits one final BF16 rounding difference.
-            torch.testing.assert_close(actual, expected, atol=2e-6, rtol=8e-3)
-            torch.testing.assert_close(
-                actual, eager if step == 0 else run(), atol=0, rtol=0
-            )
-            assert torch.isfinite(actual).all()
-            if output_dir:
-                directory = Path(output_dir)
-                directory.mkdir(parents=True, exist_ok=True)
-                torch.save(
-                    actual.cpu(),
-                    directory / f"{profile_name}-{case}-{step}-rank{rank}.pt",
-                )
-            dist.barrier()
+        _check_eager_and_refreshed_graph(
+            refresh, run, x, ids, weights, profile, f"{profile_name}-{case}", rank
+        )
+
+
+# A prefill step of 32,768 tokens per GPU: past the old 4 GiB heap's capacity
+# at EP4 and EP8 for every profile.
+_PREFILL_STEP_TOKENS = 32768
+
+
+def _one_expert_routing(
+    tokens: int, destination: int, profile: _BenchmarkProfile, world_size: int, device
+) -> torch.Tensor:
+    """Top-k ids sending every token's first route to ``destination``'s first
+    local expert, and its other routes to distinct other experts there."""
+    local_experts = profile.experts // world_size
+    token = torch.arange(tokens, dtype=torch.int64, device=device)[:, None]
+    route = torch.arange(1, profile.top_k, dtype=torch.int64, device=device)[None, :]
+    others = 1 + (token * (profile.top_k - 1) + route - 1) % (local_experts - 1)
+    local = torch.cat((torch.zeros_like(token), others), dim=1)
+    return (destination * local_experts + local).to(torch.int32).contiguous()
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+def test_distributed_petit_takes_a_32k_token_prefill_step(profile_name):
+    """Every rank sends a 32,768-token step; refreshed steps send each token's
+    first route to one expert, so it receives every rank's tokens: 131,072 rows
+    at EP4 and 262,144 at EP8, past the 17-bit receive count Petit once packed.
+    The heap then spans more than 2^32 bytes: the higher ranks' receive slots
+    start more than 4 GiB past its base.
+    """
+    profile = _PROFILES[profile_name]
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    ws = _WORLD_SIZE
+    assert (
+        _capacity(profile, ws) >= _PREFILL_STEP_TOKENS
+    ), f"{profile_name} at EP{ws} holds {_capacity(profile, ws)} tokens per rank"
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    plan = _make_plan(profile, ws)
+    kernel_moe_process_weights(plan, layer)
+    counts = [_PREFILL_STEP_TOKENS] * ws
+    count = counts[rank]
+    x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
+    ids, weights = _routing(count, rank, profile, ws, device)
+
+    def refresh(step):
+        values = torch.arange(x.numel(), device=device).reshape(x.shape)
+        x.copy_((((values * 13 + rank * 7 + step * 17) % 127) - 63).float() * 4.0)
+        new_ids, new_weights = _routing(count, rank + step, profile, ws, device)
+        if step:
+            new_ids = _one_expert_routing(count, step % ws, profile, ws, device)
+        ids.copy_(new_ids)
+        weights.copy_(new_weights)
+
+    def run():
+        return kernel_moe_apply(
+            plan,
+            x,
+            layer,
+            x.new_empty((count, 0)),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=sum(counts),
+            max_num_tokens_per_gpu=max(counts),
+            do_finalize=True,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+            routing_staged=False,
+        )
+
+    refresh(0)
+    _check_eager_and_refreshed_graph(
+        refresh, run, x, ids, weights, profile, f"{profile_name}-prefill_step", rank
+    )
 
 
 _PETIT_KERNELS = frozenset({"MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"})
@@ -584,7 +679,8 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
     with kernel_warmup(enabled=True):
         run([16] * ws, do_finalize=True)
     assert workspace.variants_compiled
-    counts = workspace.config.variant_token_counts()
+    counts = workspace.config.variant_token_counts(reduce_routes=True)
+    route_counts = workspace.config.variant_token_counts(reduce_routes=False)
     expected = {
         "dsv41_flash": (0, 1, 2, 480, 481, 512, 513, 1008, 1009),
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
@@ -603,7 +699,9 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
 
     triton.knobs.runtime.jit_cache_hook = cache_hook
     try:
-        for count in sorted({*counts, 848, 849, 1023, 1024, capacity - 1, capacity}):
+        for count in sorted(
+            {*counts, *route_counts, 848, 849, 1023, 1024, capacity - 1, capacity}
+        ):
             for do_finalize in (True, False):
                 run([count] * ws, do_finalize=do_finalize)
         # Uneven ranks, as data-parallel attention produces them.

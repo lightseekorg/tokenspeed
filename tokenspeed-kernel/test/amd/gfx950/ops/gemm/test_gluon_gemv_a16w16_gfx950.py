@@ -35,7 +35,9 @@ from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
     rmsnorm_gated_sigmoid,
 )
 from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+    _mv_row_strided,
     _select_mv,
+    _use_mv,
     mm,
     mv_rmsnorm,
     mv_rmsnorm_gated_sigmoid,
@@ -286,6 +288,28 @@ def test_gemv_compiles_once_per_row_bucket():
             run(m)
 
 
+# GLM-5.3-Flash TP4's indexer key and head-weight projection (measured
+# 2-4 rows only) and a shape measured at every bucket.
+@pytest.mark.parametrize("n,k", [(160, 4096), (1280, 2560)])
+def test_warmup_on_a_chunk_prepares_every_gemv_row_count(n, k):
+    """Under warmup a chunk-sized ``mm``, which the GEMV never takes, compiles
+    the GEMV of every row count selection sends it."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from utils import assert_warmup_covers
+
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    x = torch.randn(1024, k, device="cuda", dtype=torch.bfloat16)
+
+    def run(m):
+        mm(x[:m], w)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(1024)
+
+    assert_warmup_covers((gluon_gemv_a16w16_gfx950,), warm, run, tuple(range(1, 17)))
+
+
 @pytest.mark.parametrize("m", [1, 4, 16])
 def test_mm_takes_the_gemv_only_at_its_measured_buckets(m):
     for n, k in ((2560, 3072), (6144, 2560), (12288, 2560)):
@@ -388,6 +412,79 @@ def test_mm_routes_a_measured_shape_through_the_gemv(m):
     expected = x.new_empty(m, n)
     launch_gluon_gemv_a16w16_gfx950(x, w, expected)
     assert torch.equal(mm(x, w), expected)
+
+
+# GLM-5.3-Flash's TP4 KDA output gate: its input g_a is the last 128 columns
+# of the fused projection's [M, 6416] rows.
+_GATE_N, _GATE_K, _PROJ = 2048, 128, 6416
+
+
+def _row_strided(m, width, k, offset):
+    """``[m, k]`` columns ``offset ..`` of ``[m, width]`` rows."""
+    wide = torch.randn(m, width, device="cuda", dtype=torch.bfloat16)
+    return wide[:, offset : offset + k]
+
+
+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 12, 16])
+def test_mm_takes_the_gemv_for_row_strided_rows(m):
+    """A column slice of wider rows takes the GEMV that the same rows,
+    contiguous, take, and gives the same bits."""
+    x = _row_strided(m, _PROJ, _GATE_K, _PROJ - _GATE_K)
+    w = torch.randn(_GATE_N, _GATE_K, device="cuda", dtype=torch.bfloat16) / 11
+    assert m == 1 or not x.is_contiguous()
+    expected = x.new_empty(m, _GATE_N)
+    launch_gluon_gemv_a16w16_gfx950(x.contiguous(), w, expected)
+    torch.testing.assert_close(
+        expected.float(), _reference(x, w).float(), rtol=_RTOL[x.dtype], atol=_ATOL
+    )
+    assert _use_mv(x, w, None)
+    assert torch.equal(mm(x, w), expected)
+
+
+def test_row_strided_rows_compile_nothing_new():
+    """Row strides are a runtime argument: rows of other widths (multiples of
+    16 elements) reuse the contiguous rows' binary."""
+    m = 6
+    w = torch.randn(_GATE_N, _GATE_K, device="cuda", dtype=torch.bfloat16) / 11
+    mm(torch.randn(m, _GATE_K, device="cuda", dtype=torch.bfloat16), w)
+    torch.cuda.synchronize()
+    with assert_no_triton_compile(gluon_gemv_a16w16_gfx950):
+        for width, offset in ((_PROJ, _PROJ - _GATE_K), (4096, 256), (8192, 0)):
+            x = _row_strided(m, width, _GATE_K, offset)
+            expected = x.new_empty(m, _GATE_N)
+            launch_gluon_gemv_a16w16_gfx950(x.contiguous(), w, expected)
+            assert torch.equal(mm(x, w), expected), width
+        torch.cuda.synchronize()
+
+
+def test_row_strided_rows_take_the_gemv_only_where_it_serves():
+    """Strided rows take the GEMV only on its measured shapes and row
+    buckets, with rows a multiple of 16 elements apart; elsewhere mm keeps
+    its own path, as for any non-contiguous input before."""
+    w = torch.randn(_GATE_N, _GATE_K, device="cuda", dtype=torch.bfloat16)
+    # Rows 6 elements past a multiple of 16 apart.
+    assert not _use_mv(_row_strided(6, _PROJ + 6, _GATE_K, 0), w, None)
+    # A shape the GEMV has no measured bucket for keeps mm's path, strided or
+    # not.
+    other = torch.randn(1000, _GATE_K, device="cuda", dtype=torch.bfloat16)
+    x = _row_strided(6, _PROJ, _GATE_K, 0)
+    assert not prefers_gluon_gemv_a16w16_gfx950(6, 1000, _GATE_K)
+    assert _use_mv(x, other, None) == _use_mv(x.contiguous(), other, None) is False
+    # A strided column view (inner stride 2) keeps it too.
+    assert not _use_mv(
+        torch.randn(6, 2 * _GATE_K, device="cuda", dtype=torch.bfloat16)[:, ::2],
+        w,
+        None,
+    )
+
+
+def test_rows_past_32_bit_offsets_take_no_mv_kernel():
+    """The GEMV's activation offsets are 32-bit: rows that far apart keep mm's
+    own path (no storage is needed to ask)."""
+    near = torch.empty_strided((2, 128), (1 << 29, 1), device="meta")
+    far = torch.empty_strided((2, 128), (1 << 30, 1), device="meta")
+    assert _mv_row_strided(near)
+    assert not _mv_row_strided(far)
 
 
 # The 2..4 and 5..8 row buckets.

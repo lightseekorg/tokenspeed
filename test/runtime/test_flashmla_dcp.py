@@ -881,6 +881,7 @@ def test_dsa_decode_partitions_candidates_and_merges_gathered_heads(
     backend.spec_num_tokens = query_width
     # configure_runtime's probe verdicts: both need an FP8 cache.
     backend._dcp_decode_records_core = False
+    backend._dcp_padded_decode_query = False
     backend._dense_backend = SimpleNamespace(
         forward_decode_metadata=SimpleNamespace(
             num_extends=0,
@@ -1221,12 +1222,12 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         causal,
         *,
         page_size,
+        query_group_size,
         columns,
         index_k_format,
         logits_dtype,
     ):
-        # Decode's metadata plans the table's width.
-        assert columns is None
+        assert columns == local_table.shape[1]
         plans.append(local_table)
         n = q.shape[0]
         return DSAIndexCandidatePages(
@@ -1234,6 +1235,7 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
             torch.zeros(n, local_table.shape[1], dtype=torch.int32),
             torch.zeros(n, local_table.shape[1], dtype=torch.int32),
             torch.arange(n, dtype=torch.int32).unsqueeze(1),
+            query_group_size=1,
         )
 
     def candidates(q, weights, index_k_cache, local_table, requests, causal, **kw):
@@ -1265,17 +1267,28 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
     monkeypatch.setattr(indexer, "plan_dsa_index_candidates", plan)
     monkeypatch.setattr(indexer, "dsa_index_candidates", candidates)
     monkeypatch.setattr(indexer, "all_gather", gather)
-    metadata = indexer.build_dcp_index_metadata(
-        q,
-        weights,
-        cache,
-        page_table,
-        requests,
-        causal_lens,
-        placement=placement,
-        page_size=page_size,
-        logits_dtype=torch.float32,
+    monkeypatch.setattr(
+        indexer, "dsa_index_candidates_accepts_pages", lambda *a, **kw: True
     )
+
+    def prepare(owned_columns):
+        return indexer.build_dcp_index_metadata(
+            q,
+            weights,
+            cache,
+            page_table,
+            requests,
+            causal_lens,
+            placement=placement,
+            page_size=page_size,
+            logits_dtype=torch.float32,
+            columns=owned_columns,
+            query_group_size=None,
+        )
+
+    per_tile = prepare(None)
+    assert per_tile.pages is None and not plans
+    metadata = prepare(columns)
     assert len(plans) == 1 and metadata.pages.kernel == "fake"
     assert metadata.local_page_table.dtype == torch.int32
     # The local table keeps the global columns; foreign pages are -1.
@@ -1306,7 +1319,6 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         )
     expected = tuple(torch.cat(part) for part in zip(*expected))
     kwargs = dict(
-        placement=placement,
         page_size=page_size,
         topk=topk,
         softmax_scale=0.1,
@@ -1323,10 +1335,10 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         (0, metadata, [list(range(rows))], [rows]),
         # One row per tile; the budget bounds an exchange at eight rows.
         (one_row, metadata, [[row] for row in range(rows)], [8, 2]),
-        # Without metadata every tile compacts its own rows.
-        (None, None, [None], [rows]),
-        (3 * one_row, None, [None] * 4, [rows]),
-        (one_row, None, [None] * rows, [8, 2]),
+        # Without an owned-width bound each tile compacts its own rows.
+        (None, per_tile, [None], [rows]),
+        (3 * one_row, per_tile, [None] * 4, [rows]),
+        (one_row, per_tile, [None] * rows, [8, 2]),
     ]
     for budget, tile_metadata, tile_rows, exchanges in cases:
         calls.clear()
@@ -1335,31 +1347,25 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
             q,
             weights,
             cache,
-            page_table,
-            requests,
-            causal_lens,
+            tile_metadata,
+            row_owner=False,
             max_logits_bytes=budget,
-            metadata=tile_metadata,
             **kwargs,
-            logits_dtype=torch.float32,
         )
         assert calls == tile_rows
         assert gathers == exchanges
         for actual, reference in zip(result, expected, strict=True):
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     assert len(plans) == 1
-    with pytest.raises(ValueError, match="another placement"):
+    with pytest.raises(ValueError, match="other rows"):
         indexer.select_dsa_topk(
-            q,
-            weights,
+            q[:-1],
+            weights[:-1],
             cache,
-            page_table,
-            requests,
-            causal_lens,
+            metadata,
+            row_owner=False,
             max_logits_bytes=None,
-            metadata=metadata,
-            **{**kwargs, "placement": CachePlacement(64, 64, (0, 1), 1)},
-            logits_dtype=torch.float32,
+            **kwargs,
         )
 
 
@@ -1510,6 +1516,7 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
             torch.zeros(n, width, dtype=torch.int32),
             torch.zeros(n, width, dtype=torch.int32),
             torch.zeros(n, 1, dtype=torch.int32),
+            1,
             None if kw["columns"] is None else torch.zeros(n, dtype=torch.int32),
         )
 
@@ -1543,7 +1550,6 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
     monkeypatch.setattr(indexer, "dsa_index_candidates", candidates)
     monkeypatch.setattr(indexer, "all_gather", gather)
     kwargs = dict(
-        placement=placement,
         page_size=page_size,
         topk=topk,
         softmax_scale=0.1,
@@ -1554,60 +1560,62 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
     budget = 3 * 2 * page_size * 4
     assert budget // (degree * topk * 12) == 8
 
-    def select(**call):
-        for record in (plans, calls, gathers):
-            record.clear()
-        return indexer.select_dsa_topk(
+    def prepare(owned_columns):
+        return indexer.build_dcp_index_metadata(
             q,
             weights,
             cache,
             page_table,
             requests,
             causal_lens,
-            max_logits_bytes=budget,
-            **kwargs,
-            **call,
+            placement=placement,
+            page_size=page_size,
+            columns=owned_columns,
             logits_dtype=torch.float32,
+            query_group_size=None,
         )
 
-    expected = select()
-    assert calls == [None] * rows and gathers == [8, 2]
+    def select(metadata):
+        calls.clear()
+        gathers.clear()
+        return indexer.select_dsa_topk(
+            q,
+            weights,
+            cache,
+            metadata,
+            row_owner=False,
+            max_logits_bytes=budget,
+            **kwargs,
+        )
 
-    # Without metadata, each owned-width tile plans its own pages.
-    for actual, want in zip(select(columns=2), expected, strict=True):
+    expected = select(prepare(None))
+    assert not plans and calls == [None] * rows and gathers == [8, 2]
+
+    # Metadata planned at the owned width once serves every tile.
+    metadata = prepare(2)
+    assert metadata.columns == 2 and plans == [(rows, 2)]
+    plans.clear()
+    for actual, want in zip(select(metadata), expected, strict=True):
+        torch.testing.assert_close(actual, want, rtol=0, atol=0)
+    assert not plans and calls == [(3, 2), (3, 2), (3, 2), (1, 2)]
+
+    # Above the shared page budget each owned-width tile plans its own pages.
+    monkeypatch.setattr(indexer, "_MAX_FORWARD_PAGES_BYTES", 0)
+    for actual, want in zip(select(prepare(2)), expected, strict=True):
         torch.testing.assert_close(actual, want, rtol=0, atol=0)
     assert plans == [(3, 2), (3, 2), (3, 2), (1, 2)]
     assert calls == [(3, 2), (3, 2), (3, 2), (1, 2)]
     assert gathers == [6, 4]
 
-    # Metadata planned at the owned width once serves every tile.
-    plans.clear()
-    metadata = indexer.build_dcp_index_metadata(
-        q,
-        weights,
-        cache,
-        page_table,
-        requests,
-        causal_lens,
-        placement=placement,
-        page_size=page_size,
-        columns=2,
-        logits_dtype=torch.float32,
-    )
-    assert metadata.columns == 2 and plans == [(rows, 2)]
-    for actual, want in zip(select(metadata=metadata), expected, strict=True):
-        torch.testing.assert_close(actual, want, rtol=0, atol=0)
-    assert not plans and calls == [(3, 2), (3, 2), (3, 2), (1, 2)]
-    with pytest.raises(ValueError, match="carries its own columns"):
-        select(metadata=metadata, columns=2)
-
     # A bound wider than the table tiles by the table.
-    select(columns=9)
+    plans.clear()
+    select(prepare(9))
     assert plans == [(1, 6)] * rows and gathers == [8, 2]
 
-    # A leaf that compacts per call sizes its logits by the table: no plan.
+    # A leaf that compacts per call sizes its logits by the table.
+    plans.clear()
     accepts[0] = False
-    select(columns=2)
+    select(prepare(2))
     assert not plans and calls == [None] * rows and gathers == [8, 2]
 
 
@@ -1615,7 +1623,10 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
 def test_dsa_indexer_16_heads_with_padded_quantization_scales():
     from tokenspeed_kernel.ops.kvcache.triton import index_k_block_split_scatter
 
-    from tokenspeed.runtime.layers.attention.dcp.indexer import select_dsa_topk
+    from tokenspeed.runtime.layers.attention.dcp.indexer import (
+        build_dcp_index_metadata,
+        select_dsa_topk,
+    )
     from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
     torch.manual_seed(317)
@@ -1634,21 +1645,30 @@ def test_dsa_indexer_16_heads_with_padded_quantization_scales():
         group_size=128,
         write_mask=None,
     )
-    indices, counts = select_dsa_topk(
+    metadata = build_dcp_index_metadata(
         q,
         weights,
         cache,
         torch.tensor([[2, 1]], device="cuda", dtype=torch.int32),
         torch.zeros(3, device="cuda", dtype=torch.int32),
         torch.tensor([0, 17, 127], device="cuda", dtype=torch.int32),
+        query_group_size=None,
         placement=CachePlacement(64, 3, (0,), 0),
+        page_size=64,
+        logits_dtype=torch.float32,
+    )
+    indices, counts = select_dsa_topk(
+        q,
+        weights,
+        cache,
+        metadata,
+        row_owner=False,
         page_size=64,
         topk=512,
         softmax_scale=0.1,
         initial_tokens=4,
         local_tokens=8,
         max_logits_bytes=4096,
-        logits_dtype=torch.float32,
     )
     assert counts.tolist() == [0, 17, 127]
     assert (indices[0] == -1).all()

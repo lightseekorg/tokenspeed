@@ -18,13 +18,12 @@ inputs:
 outputs:
   availability:
     description: "executed, or unavailable when the cluster had no capacity"
-    value: ${{ steps.submit.outputs.availability }}
+    value: ${{ steps.capacity.outputs.availability }}
 
 runs:
   using: composite
   steps:
     - name: Submit and wait for packed unit tests
-      id: submit
       shell: bash
       env:
         TASKS: ${{ inputs.tasks }}
@@ -48,7 +47,14 @@ runs:
           *) echo "Unknown pack mode: $MODE" >&2; exit 2 ;;
         esac
         [ -z "$PR_NUMBER" ] || args+=(--source-pr "$PR_NUMBER")
-        test/ci/run_slurm.sh "${args[@]}"
+        # Keep the waiter's PID identical to the step PID for cancellation signals.
+        exec test/ci/run_slurm.sh "${args[@]}"
+
+    - name: Report pack availability
+      id: capacity
+      shell: bash
+      run: |
+        set -euo pipefail
         availability=executed
         if [ -f "$RUNNER_TEMP/slurm-report/availability.json" ]; then
           availability=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["availability"])' "$RUNNER_TEMP/slurm-report/availability.json")
@@ -58,7 +64,7 @@ runs:
     - name: Upload packed unit test results
       id: results
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ${{ inputs.mode }}-${{ inputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/slurm-report

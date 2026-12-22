@@ -38,9 +38,6 @@ from tokenspeed.runtime.models.minimax_m3 import (
     MiniMaxM3SparseForConditionalGeneration,
 )
 from tokenspeed.runtime.models.moonvit import MoonViTVisionPath, Rope2DPosEmbRepeated
-from tokenspeed.runtime.models.qwen3_asr import Qwen3ASRForConditionalGeneration
-from tokenspeed.runtime.models.qwen3_audio import Qwen3AudioEncoder
-from tokenspeed.runtime.models.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 from tokenspeed.runtime.models.qwen3_vision import Qwen3VLMoeVisionModel
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
@@ -328,19 +325,6 @@ def test_qwen_warmup_rejects_non_square_native_position_grid():
         Qwen3VLMoeVisionModel.make_image_warmup_items(model)
 
 
-def test_qwen_audio_warmup_uses_configured_inference_window():
-    tower = SimpleNamespace(
-        n_window=4,
-        n_window_infer=16,
-        num_mel_bins=8,
-        dtype=torch.bfloat16,
-    )
-
-    item = Qwen3AudioEncoder.make_warmup_items(tower)[0]
-
-    _assert_warmup_item(item, Modality.AUDIO, (8, 16), torch.bfloat16)
-
-
 class _InklingPatchEncoder(nn.Module):
     def __init__(self):
         super().__init__()
@@ -364,36 +348,7 @@ def test_audio_and_mixed_models_register_family_warmup_factories():
     audio_factory = Mock()
     audio_encoder = Mock()
     image_factory = Mock()
-    video_factory = Mock()
     image_encoder = Mock()
-    video_encoder = Mock()
-
-    audio_tower = SimpleNamespace(make_warmup_items=audio_factory)
-    asr = SimpleNamespace(audio_tower=audio_tower, audio_encoder=audio_encoder)
-    asr_specs = Qwen3ASRForConditionalGeneration.get_multimodal_encoder_specs(asr)
-    assert asr_specs[Modality.AUDIO].fn is audio_encoder
-    assert asr_specs[Modality.AUDIO].make_warmup_items is audio_factory
-
-    visual = SimpleNamespace(
-        make_image_warmup_items=image_factory,
-        make_video_warmup_items=video_factory,
-    )
-    omni = SimpleNamespace(
-        visual=visual,
-        audio_tower=audio_tower,
-        image_encoder=image_encoder,
-        video_encoder=video_encoder,
-        audio_encoder=audio_encoder,
-    )
-    omni_specs = Qwen3OmniMoeForConditionalGeneration.get_multimodal_encoder_specs(omni)
-    assert set(omni_specs) == {Modality.IMAGE, Modality.VIDEO, Modality.AUDIO}
-    assert omni_specs[Modality.IMAGE].deepstack
-    assert omni_specs[Modality.VIDEO].deepstack
-    assert omni_specs[Modality.AUDIO].make_warmup_items is audio_factory
-    omni.audio_tower = None
-    assert set(
-        Qwen3OmniMoeForConditionalGeneration.get_multimodal_encoder_specs(omni)
-    ) == {Modality.IMAGE, Modality.VIDEO}
 
     inkling = SimpleNamespace(
         visual=SimpleNamespace(make_warmup_items=image_factory),

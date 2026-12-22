@@ -122,6 +122,29 @@ def device_loading_context(
         # New parameters or parameters already on target device are untouched
 
 
+def run_post_load_hooks(model: nn.Module, target_device: torch.device) -> None:
+    """Run each module's post-load hooks once: its quant method's
+    ``process_weights_after_loading``, then its own.
+
+    Hooks repack, quantize or shuffle the loaded weights for the selected
+    kernels; ``post_load_transformed_modules`` must recognise every hook run
+    here. Modules are visited in ``named_modules`` order, and a module's
+    children are read only after its hooks return, so a hook that takes over
+    a submodule's weights detaches the submodule and its hooks never run
+    (``MoEBlock`` fusing its shared expert into the routed launch). Parameters
+    are moved to ``target_device`` for the hooks (``device_loading_context``).
+    """
+    for _, module in model.named_modules():
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None:
+            with device_loading_context(module, target_device):
+                quant_method.process_weights_after_loading(module)
+        process_method = getattr(module, "process_weights_after_loading", None)
+        if process_method is not None:
+            with device_loading_context(module, target_device):
+                module.process_weights_after_loading(module)
+
+
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = get_colorful_logger(__name__)
@@ -171,6 +194,15 @@ def _initialize_model(
         if not issubclass(model_class, PeerWeightOwner):
             raise ValueError(
                 "This model does not implement peer expert-weight ownership"
+            )
+        # PeerWeightOwner is a method-only protocol used with issubclass.
+        # Its optional class flag must be a literal opt-in, not a descriptor.
+        if mapping.uses_shared_expert_decode_ep and (
+            getattr(model_class, "supports_owner_aligned_ep_decode", False) is not True
+        ):
+            raise ValueError(
+                "DWDP prefill with EP decode requires a model that reads resident "
+                "expert shards during decode"
             )
     if (
         mapping.dense_weight_sharing_size is not None
@@ -354,6 +386,9 @@ class DefaultModelLoader(BaseModelLoader):
             return model_path
         return None
 
+    # Inside weights.read_copy: separates locating or downloading the
+    # checkpoint from reading it.
+    @startup_phase("weights.prepare")
     def _prepare_weights(
         self,
         model_name_or_path: str,
@@ -483,6 +518,8 @@ class DefaultModelLoader(BaseModelLoader):
         weight_name_filter: Callable[[str], bool] | None,
         checkpoint_load_group: tuple[int, ...] | None,
         mapping: Mapping,
+        *,
+        prefetch_run_dir: str | None = None,
     ) -> _PreparedWeights:
         """Prepare the weight stream and its selected metadata files based on the load format.
 
@@ -541,6 +578,7 @@ class DefaultModelLoader(BaseModelLoader):
                 lambda name: weight_name_filter(source.prefix + name),
                 prefetch=self.load_config.weight_loader_prefetch_checkpoints,
                 prefetch_num_threads=self.load_config.weight_loader_prefetch_num_threads,
+                prefetch_run_dir=prefetch_run_dir,
                 local_rank=local_rank,
                 local_world_size=local_world_size,
             )
@@ -549,6 +587,7 @@ class DefaultModelLoader(BaseModelLoader):
                 hf_weights_files,
                 prefetch=self.load_config.weight_loader_prefetch_checkpoints,
                 prefetch_num_threads=self.load_config.weight_loader_prefetch_num_threads,
+                prefetch_run_dir=prefetch_run_dir,
                 local_rank=local_rank,
                 local_world_size=local_world_size,
             )
@@ -574,7 +613,8 @@ class DefaultModelLoader(BaseModelLoader):
 
         The in-place reload (``ModelRunner.update_weights_from_disk``) reads
         through here too, so a reloaded model binds the new checkpoint
-        directory and picks its load group exactly as at startup.
+        directory and picks its load group exactly as at startup. Reloads
+        always prefetch without consulting the startup claim directory.
         """
         for prepared in self._get_checkpoint_sources(
             model_path, revision, model, mapping
@@ -587,6 +627,8 @@ class DefaultModelLoader(BaseModelLoader):
         revision: str | None,
         model: nn.Module,
         mapping: Mapping,
+        *,
+        prefetch_run_dir: str | None = None,
     ) -> Generator[_PreparedWeights, None, None]:
         self.checkpoint_sources.clear()
         # Draft (NextN/MTP) models embedded in the target checkpoint expose
@@ -631,6 +673,7 @@ class DefaultModelLoader(BaseModelLoader):
             weight_name_filter,
             checkpoint_load_group,
             mapping,
+            prefetch_run_dir=prefetch_run_dir,
         )
 
         secondary_weights = cast(
@@ -638,7 +681,11 @@ class DefaultModelLoader(BaseModelLoader):
         )
         for source in secondary_weights:
             yield self._get_weights_iterator(
-                source, weight_name_filter, checkpoint_load_group, mapping
+                source,
+                weight_name_filter,
+                checkpoint_load_group,
+                mapping,
+                prefetch_run_dir=prefetch_run_dir,
             )
 
     def download_model(self, model_config: ModelConfig) -> None:
@@ -675,6 +722,7 @@ class DefaultModelLoader(BaseModelLoader):
                         model_config.revision,
                         model,
                         model_config.mapping,
+                        prefetch_run_dir=self.load_config.weight_loader_prefetch_run_dir,
                     ):
                         checkpoint_shapes.update(prepared.read_shapes())
                         yield from prepared.weights
@@ -687,24 +735,7 @@ class DefaultModelLoader(BaseModelLoader):
                     _load_kv_cache_scales(model, kv_cache_scales)
 
             with startup_phase("weights.postprocess"):
-                # post_load_transformed_modules must recognise every hook run here.
-                for _, module in model.named_modules():
-                    quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        # When quant methods need to process weights after loading
-                        # (for repacking, quantizing, etc), they expect parameters
-                        # to be on the global target device. This scope is for the
-                        # case where cpu offloading is used, where we will move the
-                        # parameters onto device for processing and back off after.
-                        with device_loading_context(module, target_device):
-                            quant_method.process_weights_after_loading(module)
-
-                    process_method = getattr(
-                        module, "process_weights_after_loading", None
-                    )
-                    if process_method is not None:
-                        with device_loading_context(module, target_device):
-                            module.process_weights_after_loading(module)
+                run_post_load_hooks(model, target_device)
 
             with startup_phase("weights.post_quant_warmup"):
                 post_quant_warmup = getattr(model, "post_quant_warmup", None)
@@ -739,9 +770,10 @@ def post_load_transformed_modules(model: nn.Module) -> list[str]:
 
     After ``load_weights``, ``DefaultModelLoader.load_model`` runs each module's
     quant-method hook and the module's own ``process_weights_after_loading``
-    once. Those hooks repack, quantize, shuffle or derive copies of what was
-    loaded and cannot run a second time, so checkpoint tensors streamed into
-    such a module later land in the processed layout. A hook counts as a
+    once (``run_post_load_hooks``). Those hooks repack, quantize, shuffle or
+    derive copies of what was loaded and cannot run a second time, so
+    checkpoint tensors streamed into such a module later land in the
+    processed layout. A hook counts as a
     transform unless it is in ``no_op_post_load_hooks``; an MoE layer's hook
     transforms exactly when its planned kernel has a weight preprocessor, and a
     DeepSeek V4 MoE block's or an ``MoEBlock``'s exactly when it fused its
@@ -863,13 +895,7 @@ class DummyModelLoader(BaseModelLoader):
             if getattr(model, "post_load_weights", None):
                 model.post_load_weights()
 
-            for _, module in model.named_modules():
-                quant_method = getattr(module, "quant_method", None)
-                if quant_method is not None:
-                    quant_method.process_weights_after_loading(module)
-                process_method = getattr(module, "process_weights_after_loading", None)
-                if process_method is not None:
-                    module.process_weights_after_loading(module)
+            run_post_load_hooks(model, torch.device(device_config.device))
 
             post_quant_warmup = getattr(model, "post_quant_warmup", None)
             if callable(post_quant_warmup):
@@ -996,15 +1022,7 @@ class ShardedStateLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config)
-                for _, module in model.named_modules():
-                    quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        quant_method.process_weights_after_loading(module)
-                    process_method = getattr(
-                        module, "process_weights_after_loading", None
-                    )
-                    if process_method is not None:
-                        module.process_weights_after_loading(module)
+                run_post_load_hooks(model, torch.device(device_config.device))
             rank = model_config.mapping.rank
             pattern = os.path.join(
                 local_model_path,
@@ -1174,8 +1192,10 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
         weight_name_filter: Callable[[str], bool] | None,
         checkpoint_load_group: tuple[int, ...] | None,
         mapping: Mapping,
+        *,
+        prefetch_run_dir: str | None = None,
     ) -> _PreparedWeights:
-        del mapping
+        del mapping, prefetch_run_dir
         hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
             source.model_or_path,
             source.revision,

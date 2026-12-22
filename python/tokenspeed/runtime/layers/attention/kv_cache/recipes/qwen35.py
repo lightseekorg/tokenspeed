@@ -1,9 +1,31 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Qwen3.5 GDN cache recipe: attention KV and recurrent state."""
 
 from __future__ import annotations
 
+import logging
 import math
-from functools import cached_property
+from functools import cache, cached_property
+from typing import ClassVar
 
 import torch
 from typing_extensions import override
@@ -31,37 +53,45 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     LINEAR_ATTENTION,
     STATE_LAYER_TYPES,
 )
+from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.server_args import (
+    DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY,
+    validate_linear_attn_history_capacity,
+)
 
 _QWEN_GDN_PREFIX_GRANULARITY = 128
+
+logger = logging.getLogger(__name__)
+
+
+@cache
+def _log_width1_history_skip_once() -> None:
+    logger.info(
+        "GDN retained history is not auto-enabled for a verify width of 1; "
+        "set --linear-attn-history-capacity to opt in"
+    )
 
 
 class QwenGDNRecipe(CacheRecipe):
     """Qwen3.5 full attention interleaved with GDN state, sharing one cache arena.
 
-    Every group's page spans the whole parent block, so a parent is only fully
-    used when all groups fill the same segments. Segment ``unit.i`` holds one
-    SSM state or one K or V field of an attention layer. The attention layers
-    form one KV group, the full-history group drafters write through; its
-    ``n`` layers span ``2 * n`` segments, K and V of one layer adjacent. The
-    state layers are dealt round-robin into as few groups as hold them at that
-    many SSM states each, so a state block carries no attention planes. Their
-    conv windows pack into the segments the states leave free, so a KV page
-    carries no state planes either; only when the states fill every segment
-    does each conv window take a plane of its own, which the KV group skips.
-
-    Draft layers are attention layers of the one big model. One whose fields
-    are a target attention layer's K and V byte for byte takes segments the
-    state layers fill too; any other (wider, another dtype, MXFP8 scales)
-    pads the state groups by its own planes.
+    The full-history group includes the independent MTP layers. State layers
+    are distributed round-robin across the existing checkpoint groups.
+    Their fields and the K/V fields share a FlatKV plane in each stage by default.
     """
 
     family = "qwen_gdn"
     uses_paged_state_verify = True
+    supports_retained_history = True
+    flat_kv_capable: ClassVar[bool] = True
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
+        self._uses_flat_kv: bool = (
+            self.flat_kv_capable and envs.TOKENSPEED_QWEN_FLAT_KV.get()
+        )
         self._retained_replay_bytes: int | None = None
-        if self.attn_config.kv_cache_mxfp8:
+        if self.attn_config.kv_cache_mxfp8 and not self.uses_flat_kv:
             raise RuntimeError(
                 "Qwen cache buffer does not yet support the MXFP8 interleaved "
                 "scale layout"
@@ -71,16 +101,122 @@ class QwenGDNRecipe(CacheRecipe):
             if any(label in STATE_LAYER_TYPES for label in self.target_layer_types):
                 raise ValueError("Qwen GDN cache requires a linear-attention component")
             return
-        # The GDN backend reads the same decision, so publish it once here
-        # rather than as a side effect of sizing the workspace.
+        # Sizing and backend construction consume the same effective capacity.
+        # An explicit single-round flag keeps selecting that mode on its own.
+        linear_attn.history_capacity = self._resolve_history_capacity(
+            linear_attn.history_capacity
+        )
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
         if linear_attn.history_capacity is not None:
-            if not self.replay_ssm:
+            self._retained_replay_bytes = self._retained_workspace_bytes(
+                linear_attn.history_capacity
+            )
+
+    def _resolve_history_capacity(self, configured: int | None) -> int | None:
+        """Resolve and validate the effective GDN retained-history capacity.
+
+        When ``configured`` is ``None``, automatically selects
+        ``DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY`` (16) on supported CUDA
+        ReplaySSM chain-verify configurations whose verify width is above 1
+        and fits in the default capacity; returns ``None`` for adaptive
+        verification, unsupported recipes, non-CUDA devices, disabled
+        ReplaySSM, single-round deferred mode
+        (``--enable-deferred-gdn-state``), prefill-only disaggregation,
+        verify width 1 (ordinary decode or MTP with
+        ``--speculative-num-steps 0``, where no candidates are replayed),
+        verify widths wider than the default, or unsupported kernel/runtime
+        modes (draft tree, decode monokernel, pipeline parallelism > 1, or
+        unsupported dtypes).
+
+        When ``configured`` is an explicit integer, returns ``None`` for
+        prefill-only workers (which skip decode workspace allocation),
+        validates the value against the verify width on supported
+        configurations, and raises ``ValueError`` if the recipe or runtime
+        configuration does not support retained GDN history or if the
+        capacity is invalid.
+
+        Args:
+            configured: Explicit ``--linear-attn-history-capacity`` value, or
+                ``None`` to use automatic selection.
+
+        Returns:
+            Validated retained-history capacity per execution slot and layer,
+            or ``None`` when retained history is disabled.
+
+        Raises:
+            ValueError: If ``configured`` is provided on an unsupported recipe
+                or configuration, or fails capacity validation.
+        """
+        if not self.supports_retained_history or not self._num_state_layers:
+            if configured is not None:
                 raise ValueError(
-                    "retained GDN history requires supported ReplaySSM verification"
+                    f"{self.family} does not support retained GDN verification"
                 )
-            self._retained_replay_bytes = self._replay_payload_bytes()
+            return None
+        args = self.server_args
+        device = torch.device(self.attn_config.device).type
+        width = self._verify_width
+        if configured is None and (
+            device != "cuda"
+            or not args.enable_replay_ssm
+            or args.enable_adaptive_verify
+            or args.enable_deferred_gdn_state
+            or width > DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
+        ):
+            return None
+        if args.disaggregation_mode == "prefill":
+            return None
+        if (
+            args.enable_replay_ssm
+            and not self.draft_tree
+            and not args.decode_monokernel
+            and args.pipeline_parallel_size == 1
+            and device == "cuda"
+        ):
+            from tokenspeed_kernel.ops.attention.gdn import (
+                gdn_retained_replay_supported,
+            )
+
+            linear_attn = self.attn_config.component(LinearAttnConfig)
+            state_dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[
+                self._state_shapes[3]
+            ]
+            if gdn_retained_replay_supported(
+                self.attn_config.dtype,
+                state_dtype=state_dtype,
+                verify_width=width,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
+            ):
+                if configured is None and width == 1:
+                    # A verify width of 1 (ordinary decode, or MTP with
+                    # --speculative-num-steps 0) never replays rejected
+                    # candidates, so the per-step ring upkeep is pure overhead.
+                    _log_width1_history_skip_once()
+                    return None
+                capacity = (
+                    DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
+                    if configured is None
+                    else configured
+                )
+                return validate_linear_attn_history_capacity(
+                    capacity, verify_width=width
+                )
+        if configured is not None:
+            raise ValueError(
+                "this configuration does not support retained GDN verification"
+            )
+        return None
+
+    @property
+    def _verify_width(self) -> int:
+        return int(self.attn_config.speculative_num_draft_tokens or 1)
+
+    @property
+    @override
+    def uses_flat_kv(self) -> bool:
+        return self._uses_flat_kv
 
     # ---- layer vocabulary ----
 
@@ -110,11 +246,13 @@ class QwenGDNRecipe(CacheRecipe):
 
     @cached_property
     def _num_segments(self) -> int:
-        """K/V segments of the KV group, a draft layer's included when it shares them."""
+        """Count the K/V segments available for GDN checkpoints."""
         num_kv = len(self.target_layer_types) - self._num_state_layers
         if num_kv == 0:
             raise ValueError("Qwen3.5 cache requires at least one full-attention layer")
-        if self.num_draft_layers and self._draft_shares_segments:
+        # FlatKV packs every draft in the shared plane. Count its layers at
+        # every attention TP size so P/D peers agree on the checkpoint groups.
+        if self.num_draft_layers and (self.uses_flat_kv or self._draft_shares_segments):
             num_kv += self.num_draft_layers
         return 2 * num_kv
 
@@ -187,6 +325,13 @@ class QwenGDNRecipe(CacheRecipe):
 
     # ---- decoder-layer fields ----
 
+    def _ssm_dtype(self) -> torch.dtype:
+        """The SSM state dtype ``--mamba-ssm-dtype`` selects."""
+        return {
+            "float32": torch.float32,
+            "bfloat16": torch.bfloat16,
+        }[self.server_args.mamba_ssm_dtype]
+
     @cached_property
     def _state_shapes(self):
         """Per-rank GDN state shapes from the linear component.
@@ -194,10 +339,7 @@ class QwenGDNRecipe(CacheRecipe):
         Dtypes are the recipe's contract: conv bf16, SSM per ``--mamba-ssm-dtype``.
         """
         linear_attn = self.attn_config.component(LinearAttnConfig)
-        ssm_dtype = {
-            "float32": torch.float32,
-            "bfloat16": torch.bfloat16,
-        }[self.server_args.mamba_ssm_dtype]
+        ssm_dtype = self._ssm_dtype()
         return (
             linear_attn.conv_state_shape,
             cache_dtype_name(torch.bfloat16),
@@ -340,10 +482,12 @@ class QwenGDNRecipe(CacheRecipe):
     @cached_property
     def replay_ssm(self) -> bool:
         """Whether the GDN backend replays the SSM state instead of staging it."""
-        if (
-            self.attn_config.component(LinearAttnConfig) is None
-            or not self.num_draft_layers
-        ):
+        linear = self.attn_config.component(LinearAttnConfig)
+        if linear is None:
+            return False
+        if linear.history_capacity is not None:
+            return True
+        if not self.num_draft_layers:
             return False
         if not (
             self.server_args.enable_replay_ssm
@@ -351,17 +495,30 @@ class QwenGDNRecipe(CacheRecipe):
             and torch.device(self.attn_config.device).type == "cuda"
         ):
             return False
+        if self.draft_tree and linear.num_householder > 1:
+            # Only GDN captures tree replay payloads (the chunked tree scan and
+            # the n == 1 split kernel), so a GDP tree stages its states.
+            return False
         return self._replay_commit_supported(self.attn_config.dtype)
 
     def _replay_commit_supported(self, dtype: torch.dtype) -> bool:
         """Whether this family's replay kernel runs here for ``dtype`` payloads."""
         from tokenspeed_kernel.ops.attention.gdn import gdn_replay_commit_supported
 
-        return bool(gdn_replay_commit_supported(dtype))
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        return bool(
+            gdn_replay_commit_supported(
+                dtype,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
+            )
+        )
 
     @override
     def workspace_bytes(self) -> int:
         """Return bytes needed to stage the GDN verify window."""
+        if self._retained_replay_bytes is not None:
+            return self._retained_replay_bytes
         if not self.num_draft_layers:
             return 0
         verify_rows = self.attn_config.max_bs * (
@@ -376,10 +533,7 @@ class QwenGDNRecipe(CacheRecipe):
             if field.field_id.endswith(self._verify_workspace_field_suffixes())
         )
         if self.replay_ssm:
-            replay_bytes = self._retained_replay_bytes
-            if replay_bytes is None:
-                replay_bytes = self._replay_payload_bytes()
-            return staged + replay_bytes + self._tree_state_bytes()
+            return staged + self._replay_payload_bytes() + self._tree_state_bytes()
         return staged
 
     def _verify_workspace_field_suffixes(self) -> tuple[str, ...]:
@@ -398,84 +552,110 @@ class QwenGDNRecipe(CacheRecipe):
         if (
             not self.draft_tree
             or not linear_attn.tree_node_state_workspace
-            or not gdn_tree_verify_needs_node_states(nodes)
+            or not gdn_tree_verify_needs_node_states(
+                nodes, state_dtype=self._ssm_dtype(), q_dtype=self.attn_config.dtype
+            )
         ):
             return 0
         _, _, ssm_shape, ssm_dtype = self._state_shapes
         rows = self.attn_config.max_bs * nodes
         return rows * math.prod(ssm_shape) * cache_dtype_bytes(ssm_dtype)
 
+    def _retained_workspace_bytes(self, capacity: int) -> int:
+        from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+        from tokenspeed.runtime.layers.attention.backends.state.gdn_retained import (
+            gdn_retained_workspace_bytes,
+        )
+
+        conv_shape, conv_dtype, (value_heads, value_dim, key_dim), _ = (
+            self._state_shapes
+        )
+        heads = (conv_shape[0] - value_heads * value_dim) // (2 * key_dim)
+        size = gdn_retained_workspace_bytes(
+            layers=self._num_state_layers,
+            batch_capacity=self.attn_config.max_bs,
+            execution_slot_count=RequestSlotLayout(self.attn_config.max_bs).capacity,
+            history_capacity=capacity,
+            geometry=(heads, value_heads, key_dim, value_dim),
+            conv_shape=conv_shape,
+            conv_dtype_bytes=cache_dtype_bytes(conv_dtype),
+            verify_width=self._verify_width,
+        )
+
+        if (
+            self.attn_config.component(LinearAttnConfig).gdn_verify_backend
+            == "flashinfer"
+        ):
+            from tokenspeed.runtime.layers.attention.backends.state.gdn_fi_history import (
+                fi_history_extra_bytes,
+            )
+
+            size += fi_history_extra_bytes(
+                self._num_state_layers,
+                self.attn_config.max_bs,
+                RequestSlotLayout(self.attn_config.max_bs).capacity,
+                capacity,
+                heads,
+                value_heads,
+                key_dim,
+                value_dim,
+                self._verify_width,
+            )
+        return size
+
     def _replay_payload_bytes(self) -> int:
         """Captured verify projections, stacked per GDN layer.
 
         Mirrors ``_GDNReplayWorkspace``: one key/value/a/b payload row per
         draft position in the model dtype, plus the per-layer fp32
-        ``A_log``/``dt_bias`` pair.
+        ``A_log``/``dt_bias`` pair. GDP rows hold ``n`` keys, values and betas
+        per token.
         """
         conv_shape, _, ssm_shape, state_dtype = self._state_shapes
         num_v_heads, head_v_dim, head_k_dim = ssm_shape
-        key_width = (conv_shape[0] - num_v_heads * head_v_dim) // 2
-        row_width = key_width + num_v_heads * head_v_dim + 2 * num_v_heads
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        n = linear_attn.num_householder
+        q_width = (conv_shape[0] - n * num_v_heads * head_v_dim) // (1 + n)
+        row_width = n * q_width + n * num_v_heads * head_v_dim + (1 + n) * num_v_heads
         num_layers = sum(
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
         verify_width = int(self.server_args.speculative_num_draft_tokens)
-        linear_attn = self.attn_config.component(LinearAttnConfig)
-        history_capacity = linear_attn.history_capacity
         rows = self.attn_config.max_bs * verify_width
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
         if (
             self.server_args.enable_deferred_gdn_state
+            and verify_width == 4
             and not self.server_args.decode_monokernel
             and self.server_args.pipeline_parallel_size == 1
             and not self.draft_tree
         ):
             from tokenspeed_kernel.ops.attention.gdn import (
                 gdn_pending_replay_supported,
-                gdn_retained_replay_supported,
             )
 
             from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
             from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
                 deferred_gdn_metadata_bytes,
-                gdn_retained_record_bytes,
             )
 
-            geometry = (key_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim)
+            geometry = (q_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim)
             dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[state_dtype]
-            slot_count = RequestSlotLayout(
+            request_slot_count = RequestSlotLayout(
                 self.attn_config.max_resident_requests
             ).capacity
             metadata = deferred_gdn_metadata_bytes(
                 layers=num_layers,
                 capacity=self.attn_config.max_bs,
-                slot_count=slot_count,
+                request_slot_count=request_slot_count,
             )
-            if history_capacity is not None:
-                if not gdn_retained_replay_supported(
-                    self.attn_config.dtype, state_dtype=dtype, verify_width=verify_width
-                ):
-                    raise ValueError(
-                        "this platform does not support the configured GDN retained verify"
-                    )
-                retained = gdn_retained_record_bytes(
-                    layers=num_layers,
-                    slot_count=slot_count,
-                    history_capacity=history_capacity,
-                    geometry=geometry,
-                )
-                return payload + parameters + metadata + retained
-            if verify_width == 4 and gdn_pending_replay_supported(
-                self.attn_config.dtype, geometry=geometry, state_dtype=dtype
+            if gdn_pending_replay_supported(
+                self.attn_config.dtype,
+                geometry=geometry,
+                state_dtype=dtype,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
             ):
                 return 2 * payload + parameters + metadata
-        if history_capacity is not None:
-            if not self.server_args.enable_deferred_gdn_state:
-                raise ValueError(
-                    "GDN retained history requires --enable-deferred-gdn-state"
-                )
-            raise ValueError(
-                "GDN history requires a supported deferred replay configuration"
-            )
         return payload + parameters

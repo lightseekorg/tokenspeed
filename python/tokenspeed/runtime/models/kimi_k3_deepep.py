@@ -130,6 +130,7 @@ class KimiLinearMoEDeepEP(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             output_format=TopKOutputFormat.STANDARD,
             topk_weights_dtype=torch.float32,
+            router_bias_space="score",
         )
         self.routed_expert_down_proj = Kimi3LatentProjection(
             config.hidden_size,
@@ -251,9 +252,8 @@ class KimiLinearMoEDeepEP(nn.Module):
         if num_tokens == 0:
             return prefix_sum
         if tp.tp_size > 1:
-            # Consumed immediately by routed_expert_norm and routed_expert_up_proj.
             routed = token_all_gather(
-                routed, group=tp.tp_group, scattered_num_tokens=counts, safe=False
+                routed, group=tp.tp_group, scattered_num_tokens=counts
             )
         if self.routed_expert_norm is not None:
             routed = self.routed_expert_norm(routed)

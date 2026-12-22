@@ -1427,6 +1427,7 @@ def test_route_sort_contract_gfx950(
         use_minimum_route_chunks=use_minimum_route_chunks,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
     valid_extent, reported_tokens = num_valid.cpu().tolist()
     assert reported_tokens == num_tokens
@@ -1500,6 +1501,7 @@ def test_package_prefill_sort_localizes_ep_routes_gfx950() -> None:
             out=output,
             runtime_rows=False,
             deterministic_order=False,
+            single_chunk=False,
         )
     )
 
@@ -1543,6 +1545,7 @@ def test_package_prefill_low_density_route_capacity_gfx950() -> None:
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
 
     expected_capacity = _max_padded_route_capacity(
@@ -1588,7 +1591,6 @@ def test_stage1_quantized_output_scale_panels_gfx950(
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             hidden_states,
             w1,
-            None,
             sorted_ids,
             sorted_experts,
             num_valid,
@@ -1682,7 +1684,7 @@ def test_package_prefill_intermediate_padding_gfx950(
     stage2 = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2
     stage2_widths = []
 
-    def check_stage2_view(inter_states, w1, w2, *args, **kwargs):
+    def check_stage2_view(inter_states, w2, *args, **kwargs):
         physical_k = (intermediate_size + 255) // 256 * 256
         logical_k = max(256, (intermediate_size + 127) // 128 * 128)
         stage2_widths.append(inter_states.shape[1] * 2)
@@ -1690,7 +1692,7 @@ def test_package_prefill_intermediate_padding_gfx950(
         assert inter_states.stride() == (physical_k // 2, 1)
         assert w2.shape[2] * 2 == physical_k
         assert kwargs["a2_scale"].shape[1] == physical_k // 32
-        return stage2(inter_states, w1, w2, *args, **kwargs)
+        return stage2(inter_states, w2, *args, **kwargs)
 
     monkeypatch.setattr(
         prefill_stage2, "invoke_gluon_mxfp4_moe_stage2_1x2", check_stage2_view
@@ -1802,6 +1804,7 @@ def test_stage2_logical_k_ignores_padding_gfx950(
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
     output_storage = torch.full(
         (tokens, n + 16), 42, dtype=torch.bfloat16, device="cuda"
@@ -1892,7 +1895,6 @@ def test_stage2_logical_k_ignores_padding_gfx950(
     def run():
         return invoke_gluon_mxfp4_moe_stage2_1x2(
             a_view,
-            None,
             w,
             sorted_ids,
             sorted_experts,
@@ -1912,6 +1914,7 @@ def test_stage2_logical_k_ignores_padding_gfx950(
             input_sorted=input_sorted,
             a_format=a_format,
             wide_tile=False,
+            out_initialized=False,
         )
 
     result = run()
@@ -1989,6 +1992,7 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                 use_minimum_route_chunks=False,
                 runtime_rows=False,
                 deterministic_order=False,
+                single_chunk=False,
             )
             a_scale = _make_gdot128_scale_alias(
                 swizzle_cdna4_mxfp4_scale(
@@ -2006,7 +2010,6 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                 outputs.append(
                     invoke_gluon_mxfp4_moe_stage2_1x2(
                         x,
-                        None,
                         w,
                         sorted_ids,
                         sorted_experts,
@@ -2026,6 +2029,7 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                         input_sorted=False,
                         a_format="e2m1",
                         wide_tile=False,
+                        out_initialized=False,
                     )
                 )
             initialized, uninitialized = outputs
@@ -3081,6 +3085,7 @@ def test_route_sort_reuses_compilation_gfx950(use_minimum_route_chunks: bool) ->
             use_minimum_route_chunks=use_minimum_route_chunks,
             runtime_rows=False,
             deterministic_order=False,
+            single_chunk=False,
         )
         assert valid[1].item() == tokens
         counts = torch.bincount(ids.flatten().to(torch.int64), minlength=16)

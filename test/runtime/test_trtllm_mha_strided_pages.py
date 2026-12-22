@@ -115,7 +115,7 @@ def test_general_mha_page_defaults(tmp_path, algorithm, is_draft, backend, expec
         assert config.kernel_page_size is None
 
 
-def _pool_and_backend(*, heads, dim, device, kernel_page_size, block_draft):
+def _pool_and_backend(*, heads, dim, device, kernel_page_size, draft_causal):
     specs = (
         CacheGroupSpec("target", "full_history", 128, 1, replayable=False),
         CacheGroupSpec("draft", "full_history", 128, 1, replayable=False),
@@ -171,9 +171,10 @@ def _pool_and_backend(*, heads, dim, device, kernel_page_size, block_draft):
         max_bs=1,
         max_resident_requests=1,
         components=(component,),
-        is_draft=block_draft,
-        draft_block_decode=block_draft,
-        speculative_num_draft_tokens=8 if block_draft else 1,
+        is_draft=draft_causal is not None,
+        draft_block_decode=draft_causal is not None,
+        draft_block_causal=draft_causal is True,
+        speculative_num_draft_tokens=8 if draft_causal is not None else 1,
     )
     backend = TRTLLMMHAAttnBackend(config, component, kernel_page_size=kernel_page_size)
     layer = PagedAttention(
@@ -192,7 +193,7 @@ def _pool_and_backend(*, heads, dim, device, kernel_page_size, block_draft):
 @pytest.mark.parametrize("heads", [1, 2])
 def test_paged_views_preserve_field_offsets_and_page_gaps(heads):
     pool, backend, layer = _pool_and_backend(
-        heads=heads, dim=16, device="cpu", kernel_page_size=128, block_draft=False
+        heads=heads, dim=16, device="cpu", kernel_page_size=128, draft_causal=None
     )
     key, value = pool.get_kv_buffer(0)
     assert key.ndim == value.ndim == 4
@@ -211,7 +212,7 @@ def test_paged_views_preserve_field_offsets_and_page_gaps(heads):
 
 def test_mismatched_padded_pages_raise_a_clear_error():
     pool, backend, layer = _pool_and_backend(
-        heads=2, dim=16, device="cpu", kernel_page_size=64, block_draft=False
+        heads=2, dim=16, device="cpu", kernel_page_size=64, draft_causal=None
     )
     with pytest.raises(ValueError, match="page size.*128.*64"):
         backend._get_kv_cache_permuted(layer, pool)
@@ -238,7 +239,7 @@ def test_single_page_single_head_stride_normalization():
 @pytest.mark.parametrize("rank", [3, 4])
 def test_contiguous_cache_can_be_viewed_at_a_smaller_page_size(rank):
     pool, backend, layer = _pool_and_backend(
-        heads=2, dim=16, device="cpu", kernel_page_size=64, block_draft=False
+        heads=2, dim=16, device="cpu", kernel_page_size=64, draft_causal=None
     )
     # Exercise both supported accessor shapes through the real pool.
     key, value = (cache.contiguous() for cache in pool.get_kv_buffer(0))
@@ -256,17 +257,17 @@ def test_contiguous_cache_can_be_viewed_at_a_smaller_page_size(rank):
     reason="requires supported Blackwell SM10x",
 )
 @pytest.mark.parametrize("heads", [1, 8])
-@pytest.mark.parametrize("mode", ["decode", "prefill", "block_draft"])
+@pytest.mark.parametrize("mode", ["decode", "prefill", "block_draft", "causal_draft"])
 @pytest.mark.parametrize("graph", [False, True])
 def test_trtllm_padded_pages_match_attention_reference(heads, mode, graph):
     prefill = mode == "prefill"
-    block_draft = mode == "block_draft"
+    block_draft = mode in ("block_draft", "causal_draft")
     pool, backend, layer = _pool_and_backend(
         heads=heads,
         dim=128,
         device="cuda",
         kernel_page_size=128,
-        block_draft=block_draft,
+        draft_causal=(mode == "causal_draft") if block_draft else None,
     )
     key, value = pool.get_kv_buffer(0)
     generator = torch.Generator(device="cuda").manual_seed(193)
@@ -336,7 +337,7 @@ def test_trtllm_padded_pages_match_attention_reference(heads, mode, graph):
     )
     scores = torch.einsum("qhd,khd->hqk", query.float(), k) * layer.scaling
     positions = torch.arange(length - rows, length, device="cuda")
-    if not block_draft:
+    if mode != "block_draft":
         scores.masked_fill_(
             torch.arange(length, device="cuda")[None, None, :]
             > positions[None, :, None],
