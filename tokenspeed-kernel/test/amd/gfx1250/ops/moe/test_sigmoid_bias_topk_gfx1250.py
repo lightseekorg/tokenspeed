@@ -357,7 +357,7 @@ def _shared_down_case(rows: int, seed: int):
     return logits, bias, hidden, weight
 
 
-@pytest.mark.parametrize("rows", [2, 17, 96, 288])
+@pytest.mark.parametrize("rows", [2, 8, 17, 96, 288])
 @pytest.mark.parametrize("normalize,scale", [(True, 2.5), (False, 1.0)])
 def test_kimi3_route_carrying_the_shared_down_keeps_both_kernels_bits(
     rows: int, normalize: bool, scale: float

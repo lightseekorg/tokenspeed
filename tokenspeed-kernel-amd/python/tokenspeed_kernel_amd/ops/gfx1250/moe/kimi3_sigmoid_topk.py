@@ -580,7 +580,11 @@ def kimi3_sigmoid_bias_topk_shared_down_gfx1250(
         WARP_BASES=tile["WARP_BASES"],
         NUM_XCDS=tile["NUM_XCDS"],
         PARTITIONED=tile["PARTITIONED"],
-        B_CACHE_MODIFIER=tile["B_CACHE_MODIFIER"],
+        # The eight-row shared projection uses one row tile. Stream its
+        # weights since no other row tile will read them again.
+        B_CACHE_MODIFIER=(
+            ".cs" if (tokens, n, k) == (8, 7168, 768) else tile["B_CACHE_MODIFIER"]
+        ),
         ROLLED_K=tile["ROLLED_K"],
         COLUMN_PROGRAMS=column_programs,
         ROW_TILES=row_tiles,

@@ -4614,6 +4614,11 @@ slots; more keys fall back to 16 block-wide maximum extractions. The weights
 then follow the packed kernel's epilogue in its layout of one weight a lane:
 the selected sigmoids, gathered from LDS, normalized by their sum and scaled.
 
+The fused router can also run the shared expert's down projection in the
+same grid. For eight rows and a BF16 weight matrix of shape `[7168, 768]`,
+the projection uses a single row tile and streams the weights with the
+`.cs` cache hint. Other shapes retain the dense kernel's cache policy.
+
 ### gfx1250 general biased-sigmoid top-k
 
 `gluon_sigmoid_bias_topk_route_gfx1250` selects experts for shapes outside
