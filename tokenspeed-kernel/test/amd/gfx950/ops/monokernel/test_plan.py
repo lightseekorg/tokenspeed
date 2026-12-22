@@ -442,6 +442,34 @@ def test_plan_without_fixed_regions_rejects_rearms():
         )
 
 
+def test_plan_put_reach_fits_up_to_the_descriptor_bound():
+    """A one-row region of 2**28 - 1 pairs ends at PUT_RECORD_BYTES and fits
+    a branch-free put; one more pair does not."""
+    for pairs, fits in ((2**28 - 1, True), (2**28, False)):
+        plan = Plan(grid=1, stages=(), regions=(("x", pairs),), rows=1, chain=1)
+        assert plan.put_reach_fits("x") is fits
+
+
+def test_plan_keeps_fixed_region_words_within_an_int32_offset():
+    """poll_mixed reaches a fixed region's words by int32 word offsets from
+    the buffer start: the fixed regions must end by word 2**31."""
+
+    def plan(pairs):
+        return Plan(
+            grid=2,
+            stages=(Stage("w", 1, 0, writes=("z",)), Stage("r", 1, 1, reads=("z",))),
+            regions=(("x", 8),),
+            rows=1,
+            chain=1,
+            fixed=(("z", pairs),),
+            fixed_base=2**30 - 64,
+        )
+
+    assert 2 * plan(64).scratch_pairs == 2**31
+    with pytest.raises(ValueError, match="pass an int32 offset"):
+        plan(65)
+
+
 def test_plan_put_reach_counts_from_the_region_base():
     """A branch-free put's descriptor starts at the region's base, so its
     reach is that region's rows (and an 8-byte store), not the whole
