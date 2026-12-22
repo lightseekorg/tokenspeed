@@ -1851,7 +1851,6 @@ def test_a_prefill_joining_a_long_batch_takes_its_context_cap(tmp_path) -> None:
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
-    # The round's cached lengths (below 2048) read bucket 0 on the device.
     with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
         '{"step": 2048, "caps": {"2": [8, 4]}}'
     ):
@@ -1868,7 +1867,7 @@ def test_a_prefill_joining_a_long_batch_takes_its_context_cap(tmp_path) -> None:
         buffers.mean_context_len = 100
         _prefill_round(rounds, rng, [2])
         assert drafter._decode_ctx == 2700
-        assert drafter.policy._join_bucket_host == 1
+        assert drafter.policy._w_bucket_host == 1
         state = drafter.policy._state
         assert int(state[device_policy_module._VERIFY_CAP].item()) == 4
         assert int(drafter.policy.verify_num.item()) <= 4

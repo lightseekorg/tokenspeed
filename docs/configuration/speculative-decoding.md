@@ -192,10 +192,10 @@ request; on a one-row graph, or eagerly for a batch past
 `--max-cudagraph-capture-size`), and the draft step of that forward writes
 only the draft's K/V (`[0]`: W=0 at every context). For example,
 `{"24": [8], "96": [0, 0, 0, 8]}` is width 8 from 24 requests, and W=0 from
-96 below 3072 tokens of context. The host decides W=0 per round from the
-batch size and the batch's mean context length, which it estimates before
-the round from the KV-cache pages its requests hold (whole pages, with the
-slot reserved for the next decode). Large batches of short contexts gain from it when the target's
+96 below 3072 tokens of context. The host reads each round's entry, its cap
+or W=0, from the batch size and the batch's mean context length, which it
+estimates before the round from the KV-cache pages its requests hold (whole
+pages, with the slot reserved for the next decode). Large batches of short contexts gain from it when the target's
 verify, not acceptance, bounds the throughput; the root verify's attention
 grows with the context, so at long contexts drafting wins again.
 

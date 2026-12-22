@@ -400,6 +400,8 @@ class _DeviceDrafter:
         self.policy = policy
         k, verify_num = policy.node_top_k, policy.verify_num_limit
         self.bs = 0
+        # The round's mean cached length (the drafter's host estimate).
+        self.context_len = 0
         self.live_rows = torch.zeros((1,), dtype=torch.int32, device=_DEVICE)
         # Column 0 of a [rows, 2] buffer: a strided frontier, padded as the drafter's.
         rows = torch.zeros((_FRONTIER_ROWS, 2), dtype=torch.int64, device=_DEVICE)
@@ -419,6 +421,7 @@ class _DeviceDrafter:
 
     def load(self, r: _Round) -> None:
         self.bs = r.bs
+        self.context_len = r.frontier_sum // max(r.bs, 1)
         self.live_rows.fill_(r.bs)
         cuts = sorted(self._split.randint(0, r.frontier_sum) for _ in range(r.bs - 1))
         lengths = [b - a for a, b in zip([0] + cuts, cuts + [r.frontier_sum])]
@@ -448,7 +451,7 @@ class _DeviceDrafter:
 
     def step(self) -> None:
         """A whole round."""
-        self.policy.next_round(self.bs)
+        self.policy.next_round(self.bs, context_len=self.context_len)
         if self.graph is None:
             self._launch()
         else:
@@ -670,16 +673,18 @@ def test_only_host_launched_tree_rounds_publish_verify_num(
 
 
 def _round_cap(
-    policy: DevicePolicy, state: torch.Tensor, bs: int, lengths: list[int]
+    policy: DevicePolicy,
+    state: torch.Tensor,
+    bs: int,
+    context_len: int,
+    cap_batch_size: int | None = None,
 ) -> int:
-    """The verify cap a round of ``bs`` requests at cached ``lengths`` sets:
-    its context bucket (begin_round's), then its cap (select_verify's)."""
+    """The verify cap a round of ``bs`` requests at mean cached length
+    ``context_len`` sets (taking the caps of ``cap_batch_size`` requests):
+    its cap batch size and context bucket (next_round's), then its cap
+    (select_verify's)."""
     dp = device_policy
-    live_rows = torch.tensor([bs], dtype=torch.int32, device=_DEVICE)
-    # A strided frontier, stale past the live rows.
-    rows = torch.full((len(lengths) + 3, 2), 1 << 40, dtype=torch.int64)
-    rows[: len(lengths), 0] = torch.tensor(lengths)
-    policy._set_round_w_bucket(live_rows, rows.to(_DEVICE)[:, 0])
+    policy.next_round(bs, cap_batch_size, context_len)
     state[dp._BATCH_SIZE] = bs
     state[dp._VERIFY_CAP] = 0
     policy._set_round_verify_cap(state)
@@ -716,17 +721,17 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
 
     state = torch.zeros_like(policy._state)
 
-    def capped(bs: int, *lengths: int) -> int:
-        return _round_cap(policy, state, bs, list(lengths))
+    def capped(bs: int, context_len: int, cap_batch_size: int | None = None) -> int:
+        return _round_cap(policy, state, bs, context_len, cap_batch_size)
 
-    assert capped(2, 512, 512) == 4
-    assert capped(2, 0, 2046) == 4  # mean 1023
-    assert capped(2, 0, 2048) == 8  # mean 1024
-    assert capped(2, 9000, 9000) == 8  # past the table: its last bucket
-    assert capped(4, 0, 0, 0, 0) == 8
+    assert capped(2, 512) == 4
+    assert capped(2, 1023) == 4
+    assert capped(2, 1024) == 8
+    assert capped(2, 9000) == 8  # past the table: its last bucket
+    assert capped(4, 0) == 8
     assert capped(1, 0) == s.verify  # an uncapped batch size
     for bs, length in ((2, 100), (2, 1500), (3, 700), (4, 3000)):
-        assert capped(bs, *[length] * bs) == table.cap(bs, length, s.verify)
+        assert capped(bs, length) == table.cap(bs, length, s.verify)
     state[device_policy._BATCH_SIZE] = 0
     state[device_policy._VERIFY_CAP] = 5
     policy._set_round_verify_cap(state)
@@ -750,24 +755,16 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
         assert step(2, 1536).verify_num <= 8  # bucket 1
     assert int(policy._w_bucket.item()) == 1
     # A prefill-only round (on the host alone, after the device rounds) of
-    # one request joining a batch: the joined batch's entry.
-    policy.next_round(1, 2)
-    assert capped(1, 0) == 4
-    # At the joined batch's mean context: its bucket, not the round's own.
-    policy.next_round(1, 2, 1536)
-    assert capped(1, 0) == 8
-    policy.next_round(1, 2, 512)
-    assert capped(1, 1536) == 4
-    policy.next_round(1, 2, 9000)  # past the table: its last bucket
-    assert capped(1, 0) == 8
+    # one request joining a batch: the joined batch's entry at the context
+    # given (the joined batch's).
+    assert capped(1, 0, 2) == 4
+    assert capped(1, 1536, 2) == 8
+    assert capped(1, 9000, 2) == 8  # past the table: its last bucket
     policy.next_round(1, 1000)  # past the policy's batches: its largest
     assert int(policy._cap_batch_size.item()) == policy.max_bs
-    policy.next_round(1)
+    # No context given: the first bucket.
+    assert int(policy._w_bucket.item()) == 0
     assert capped(1, 0) == s.verify
-    # A round of its own batch keeps its own bucket.
-    policy.next_round(2, 2, 1536)
-    assert int(policy._join_bucket.item()) == -1
-    assert capped(2, 0, 0) == 4
 
 
 @pytest.mark.skipif(
@@ -791,10 +788,10 @@ def test_w_table_buckets_need_not_match_the_cost_intervals(tmp_path) -> None:
         w_table=table,
     )
     state = torch.zeros_like(policy._state)
-    assert _round_cap(policy, state, 2, [128, 128]) == 4
-    assert _round_cap(policy, state, 2, [255, 256]) == 4
-    assert _round_cap(policy, state, 2, [256, 256]) == 8
-    assert _round_cap(policy, state, 2, [900, 900]) == 8
+    assert _round_cap(policy, state, 2, 128) == 4
+    assert _round_cap(policy, state, 2, 255) == 4
+    assert _round_cap(policy, state, 2, 256) == 8
+    assert _round_cap(policy, state, 2, 900) == 8
 
 
 @pytest.mark.skipif(
@@ -821,8 +818,8 @@ def test_w_table_caps_a_context_of_an_otherwise_uncapped_batch_size(tmp_path) ->
     # select_verify's rounds set their cap first.
     assert policy._caps_vary
     state = torch.zeros_like(policy._state)
-    assert _round_cap(policy, state, 2, [0, 0]) == 4
-    assert _round_cap(policy, state, 2, [1024, 1024]) == s.verify
+    assert _round_cap(policy, state, 2, 0) == 4
+    assert _round_cap(policy, state, 2, 1024) == s.verify
 
 
 @pytest.mark.parametrize("sampled", [False, True])
