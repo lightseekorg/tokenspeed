@@ -471,14 +471,21 @@ def _kvp_layer(layer_id: int) -> Mistral5SparseMQAAttention:
     return layer
 
 
-def _kvp_ctx(device: str, *, decode_metadata=None, chunk_meta=None):
+def _kvp_ctx(
+    share: SparseTopKShare,
+    *,
+    num_extends: int,
+    decode_metadata=None,
+    chunk_meta=None,
+):
     """The routed backend surface sparse MQA reads, for one forward under a
-    two-rank placement; its sparse attention returns the queries."""
+    two-rank placement, over the backend's ``share``; its sparse attention
+    returns the queries."""
     backend = SimpleNamespace(
         forward_decode_metadata=decode_metadata,
         chunked_prefill_metadata=chunk_meta,
         cache_placement=lambda layer: _KVP_PLACEMENT,
-        sparse_topk=SparseTopKShare(),
+        sparse_topk=share,
         is_draft=False,
         history_prefill_plan=lambda: None,
         forward_sparse_decode=lambda **kw: kw["q"].flatten(1),
@@ -489,7 +496,9 @@ def _kvp_ctx(device: str, *, decode_metadata=None, chunk_meta=None):
         index_k_page_size=64,
         index_k_format="fp8_scaled",
     )
-    return SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool, num_extends=0)
+    return SimpleNamespace(
+        attn_backend=backend, token_to_kv_pool=pool, num_extends=num_extends
+    )
 
 
 def _kvp_inputs(rows: int, device: str):
@@ -501,16 +510,18 @@ def _kvp_inputs(rows: int, device: str):
 
 def test_sparse_mqa_kvp_decode_builds_its_index_once_per_forward(kvp_recorded):
     """Two sparse MQA layers of one KVP decode share the first one's index
-    metadata; the next forward's metadata builds its own."""
+    metadata; the next forward's metadata, on the same backend share and page
+    table, builds its own."""
     builds, selects = kvp_recorded
     seq_lens = torch.tensor([9, 300], dtype=torch.int32)
     page_table = torch.arange(2, 12, dtype=torch.int32).view(2, 5)
+    share = SparseTopKShare()
 
     def forward():
         metadata = SimpleNamespace(
             page_table=page_table, seq_lens_k=seq_lens, num_extends=0
         )
-        ctx = _kvp_ctx("cpu", decode_metadata=metadata)
+        ctx = _kvp_ctx(share, num_extends=0, decode_metadata=metadata)
         ctx.bs = 2
         for layer_id in (1, 3):
             _kvp_layer(layer_id)._forward_decode(ctx=ctx, **_kvp_inputs(4, "cpu"))
@@ -518,6 +529,7 @@ def test_sparse_mqa_kvp_decode_builds_its_index_once_per_forward(kvp_recorded):
     forward()
     assert len(builds) == 1
     assert selects == [builds[0], builds[0]]
+    assert share.decode.dcp_index is builds[0]
     forward()
     assert len(builds) == 2
     assert selects[2:] == [builds[1], builds[1]]
@@ -536,7 +548,7 @@ def test_sparse_mqa_kvp_prefill_builds_its_index_once_per_forward(kvp_recorded):
         extend_prefix_lens=None,
         extend_seq_lens_cpu=[3, 5],
     )
-    ctx = _kvp_ctx("cuda", chunk_meta=chunk_meta)
+    ctx = _kvp_ctx(SparseTopKShare(), num_extends=2, chunk_meta=chunk_meta)
     for layer_id in (1, 3):
         _kvp_layer(layer_id)._forward_prefill(ctx=ctx, **_kvp_inputs(8, "cuda"))
     geometry = ctx.attn_backend.sparse_topk.prefill
