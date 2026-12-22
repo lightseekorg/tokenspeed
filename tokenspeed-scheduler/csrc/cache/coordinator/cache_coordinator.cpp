@@ -380,12 +380,6 @@ std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabl
     return refreshBoundaryRoutesImpl<false>(disk_enabled, nullptr);
 }
 
-std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesForTest(bool disk_enabled,
-                                                                        BoundaryRouteRefreshStats& stats) {
-    stats = {};
-    return refreshBoundaryRoutesImpl<true>(disk_enabled, &stats);
-}
-
 template <bool TrackStats>
 std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_enabled,
                                                                      BoundaryRouteRefreshStats* stats) {
@@ -683,6 +677,10 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
     }
     return changed;
 }
+
+#ifdef TOKENSPEED_SCHEDULER_TESTING
+template std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl<true>(bool, BoundaryRouteRefreshStats*);
+#endif
 
 bool CacheCoordinator::HoldsStateCheckpoint(const ContentHash& content_hash) const {
     // A probe takes each State group's checkpoint from whichever tier holds

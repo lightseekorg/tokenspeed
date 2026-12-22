@@ -310,6 +310,7 @@ class DeepseekV41DSpark(BaseDrafter):
                     min_batch_size=self.adaptive_min_batch_size,
                     verify_width=self.spec_num_tokens,
                     min_gain=0.02,
+                    reserve_padding_anchors=True,
                 )
             )
             self.verify_graph_token_step = 16

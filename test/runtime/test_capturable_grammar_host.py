@@ -408,3 +408,74 @@ def test_batches_are_checked_against_their_layout(compile_grammar):
         grammars=[None, None], bs=2, output_layout=ForwardOutputLayout(0, 0, 1, 1)
     )
     assert idle.wait(0) and idle.terminated_at() == [-1, -1]
+
+
+def test_adaptive_startup_replays_each_have_dummy_grammar_and_completed_nan_flags():
+    from tokenspeed.runtime.execution.drafter.dflash_verify import (
+        measure_dflash_profile,
+    )
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+
+    bs, width = 2, 4
+    executor = _executor(max_bs=bs, tokens_per_req=width)
+
+    class DelayedFlags(NanGuard):
+        def __init__(self):
+            super().__init__(max_bs=bs, device="cuda")
+            self.host_flags = torch.zeros(bs, dtype=torch.int32, pin_memory=True)
+
+        @property
+        def flags_cpu(self):
+            # Make the D2H race deterministic with a real pending CUDA copy.
+            torch.cuda._sleep(20_000_000)
+            self.host_flags.copy_(self.flags, non_blocking=True)
+            return self.host_flags
+
+    guard = DelayedFlags()
+    layout = ForwardOutputLayout(0, 0, bs, width)
+    sampled = torch.zeros(bs * width, dtype=torch.int32, device="cuda")
+    accept = torch.ones(bs, dtype=torch.int32, device="cuda")
+    seen = torch.zeros(bs * width, 3, dtype=torch.int32, device="cuda")
+
+    def step():
+        executor.schedule_fill(None, candidate_start=0)
+        executor.wait_bitmask()
+        seen.copy_(executor.bitmask[: bs * width])
+        executor.schedule_post_sampler(sampled, accept)
+        executor.join_post_sampler()
+        guard.flags.fill_(1)
+
+    executor.add_batch(
+        grammars=[None] * bs, bs=bs, has_candidates=False, output_layout=layout
+    )
+    step()
+    torch.cuda.synchronize()
+    executor.add_batch(
+        grammars=[None] * bs, bs=bs, has_candidates=False, output_layout=layout
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    torch.cuda.synchronize()
+    executor.reset_state()
+
+    def replay():
+        # A batch must already be queued outside the measured replay.
+        assert len(executor.host) == 1
+        graph.replay()
+
+    timings, valid = measure_dflash_profile(
+        replay,
+        lambda: None,
+        grammar=executor,
+        nan_guard=guard,
+        batch_size=bs,
+        width=width,
+        device=torch.device("cuda"),
+        host_group=None,
+        warmup=1,
+        samples=2,
+    )
+    assert len(timings) == 2 and not valid
+    assert len(executor.host) == 0
+    assert (seen == -1).all()

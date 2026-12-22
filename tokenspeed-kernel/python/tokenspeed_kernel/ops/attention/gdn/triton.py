@@ -61,6 +61,7 @@ from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
 from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
     gdn_chain_verify_warm_batch_sizes,
     launch_gdn_chain_verify,
+    supports_fp32_retained_chain,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chunk import (
     chunk_gated_delta_rule,
@@ -1420,7 +1421,12 @@ def triton_gdn_decode_mtp_retained(
     if (
         platform.is_nvidia
         and platform.arch_version >= ArchVersion(10, 0)
-        and gdn_chain_verify_supported(q.shape[-1], v.shape[-1], initial_state.dtype)
+        and (
+            gdn_chain_verify_supported(q.shape[-1], v.shape[-1], initial_state.dtype)
+            or supports_fp32_retained_chain(
+                q.shape[-1], v.shape[-1], q.shape[1], initial_state.dtype
+            )
+        )
         and _chain_rows_dense(q, k, v, a, b)
     ):
         return launch_gdn_chain_verify(
