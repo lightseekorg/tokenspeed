@@ -266,17 +266,21 @@ def worker(rank: int, port: int, args) -> None:
     R = args.requests * args.rows
     # The ranks the host stands in for: none on 8 GPUs, as served.
     absent = tuple(range(gpus, TP))
+    # The bench's plan flags, which serving's rule would not give its launches.
+    flags = {
+        "warm_next": False,
+        "own_qkvg": not args.shift,
+        "next_qkvg": args.shift,
+        "standins": absent,
+    }
     plan = layer.layer_plan(
         full=args.full,
         rows=R,
         chain=args.rows,
-        warm_next=False,
-        own_qkvg=not args.shift,
-        next_qkvg=args.shift,
         poll_check=args.poll_check,
         poll_timeout_shift=args.poll_timeout_shift,
         check_parity=True,  # as the launches
-        standins=absent,
+        **flags,
     )
     proj = torch.zeros(2, R, int(PROJ_WORDS), dtype=torch.int32, device=dev)
     scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
@@ -335,13 +339,7 @@ def worker(rank: int, port: int, args) -> None:
                     "launches": [[R, args.rows]],
                     # The bench's launches alternate the copies and check it.
                     "check_parity": True,
-                    # The bench's plan flags, which serving's rule would not
-                    # give its launches.
-                    "flags": {
-                        "warm_next": False,
-                        "own_qkvg": not args.shift,
-                        "next_qkvg": args.shift,
-                    },
+                    "flags": flags,
                 },
                 f,
             )
