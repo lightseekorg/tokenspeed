@@ -633,10 +633,10 @@ def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
     assert step(1).past_verify_num == s.verify
 
 
-def test_device_chained_rounds_ignore_the_w_table(tmp_path, caplog) -> None:
+def test_device_chained_rounds_refuse_a_w_table(tmp_path) -> None:
     """Device-chained tree rounds (CUDA) never publish their verify_num, so
-    they verify the full window: a verify width table leaves their caps,
-    batch table and verify history alone and warns."""
+    they verify the full window: the drafter passes them no verify width
+    table, and the policy refuses one."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
@@ -647,17 +647,9 @@ def test_device_chained_rounds_ignore_the_w_table(tmp_path, caplog) -> None:
         patch.object(
             device_policy, "eagle_harness_device_chain_available", lambda: True
         ),
-        caplog.at_level("WARNING"),
+        pytest.raises(ValueError, match="no verify width table"),
     ):
-        policy = _policy(
-            cost_data, topk=s.topk, depth=s.depth, verify=s.verify, w_table=table
-        )
-    assert not policy.publishes_verify_num
-    assert policy.verify_cap == [s.verify] * (policy.max_bs + 1)
-    assert (policy._hist == s.verify).all()
-    assert (policy._tables.batch_table[:, device_policy._TABLE_WIDTH_COL] == 0).all()
-    assert policy.w_table_buckets == 0
-    assert "the verify width table is ignored" in caplog.text
+        _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify, w_table=table)
 
 
 @pytest.mark.parametrize(

@@ -73,7 +73,6 @@ MeasurePolicy (exec mode 2) decides on the host.
 
 from __future__ import annotations
 
-import logging
 import math
 import os
 from collections.abc import Callable
@@ -106,8 +105,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     w_table_caps,
 )
 from tokenspeed.runtime.utils.triton import tl, triton
-
-logger = logging.getLogger(__name__)
 
 __all__ = ["DevicePolicy", "publishes_verify_num", "write_round_slots"]
 
@@ -751,7 +748,8 @@ class DevicePolicy:
     Raises:
         ValueError: No cost data, or cost data the tables cannot hold or that
             EAGLE-4's decisions reject in some round, or a width
-            table a round cannot run (``_build_tables``).
+            table a round cannot run (``_build_tables``), or a verify width
+            table for rounds that publish no ``verify_num``.
 
     Per-round outputs (device int32, valid once the step writing them ran):
     ``past_verify_num``; per depth ``widths``, ``cumu_starts``,
@@ -811,11 +809,10 @@ class DevicePolicy:
         # bound the history (and the verify floor) of full-window verifies.
         if w_table is not None and not self.publishes_verify_num:
             rounds = "chains" if self.chain else "device-chained tree rounds"
-            logger.warning(
-                f"EAGLE-Harness: the verify width table is ignored: {rounds} "
-                f"verify the full window"
+            raise ValueError(
+                f"EAGLE-Harness: {rounds} verify the full window: no verify "
+                "width table caps them"
             )
-            w_table = None
         verify_cap = [verify_num] * (max_bs + 1)
         w_caps = None
         if w_table is not None:
