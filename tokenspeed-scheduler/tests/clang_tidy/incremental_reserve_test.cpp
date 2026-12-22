@@ -169,6 +169,19 @@ void positives(std::vector<int>& v, std::pmr::vector<int>& pmr_v, IntVec& alias_
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-incremental-reserve]
     v.reserve(base + n);
 
+    const Size brace_needed{v.size() + n};
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-incremental-reserve]
+    v.reserve(brace_needed);
+
+    const Size brace_base{v.size()};
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-incremental-reserve]
+    v.reserve(brace_base + n);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-incremental-reserve]
+    v.reserve(v.size() - (1 - 2));
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-incremental-reserve]
+    v.reserve(static_cast<Size>(std::ssize(v) - (1 - 2)));
+
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-incremental-reserve]
     pmr_v.reserve(pmr_v.size() + n);
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-incremental-reserve]
@@ -218,6 +231,13 @@ void negatives(std::vector<int>& v, const std::vector<int>& other, std::string& 
     v.reserve(v.size() + 0);
     v.reserve(v.size() - n);
     v.reserve(n - v.size());
+    constexpr Size zero_padding = alignof(char) - 1;
+    v.reserve(v.size() + zero_padding);
+    const Size brace_zero{alignof(char) - 1};
+    v.reserve(v.size() + brace_zero);
+    v.reserve(v.size() + (alignof(char) - 1));
+    v.reserve(v.size() + 1 - 1);
+    v.reserve(v.size() + 1 - 2);
 
     // Geometric growth patterns.
     v.reserve(v.size() * 2);
@@ -236,6 +256,14 @@ void negatives(std::vector<int>& v, const std::vector<int>& other, std::string& 
 
     const Size half = v.size() / 2;
     v.reserve(v.size() + half);
+
+    // Non-const local holding a geometric growth amount is not flagged.
+    Size growth = v.size() / 2;
+    v.reserve(v.size() + growth);
+    Size max_growth = std::max(n, v.size());
+    v.reserve(v.size() + max_growth);
+    Size brace_growth{v.size() / 2};
+    v.reserve(v.size() + brace_growth);
 
     const Size needed = v.size() + n;
     if (needed > v.capacity()) {

@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "checks.h"
@@ -239,9 +241,20 @@ bool isSelfSizeOrCapacityCall(const Expr* expr, NormalizedObject target, Contain
     return false;
 }
 
-const Expr* unwrapIntegerExpr(const Expr* expr, llvm::SmallVectorImpl<const VarDecl*>& visited) {
+// Unwraps casts, single-element brace initializers, and local integer aliases.
+// Local tracing is intentionally flow-insensitive: `const` locals are unwrapped
+// both when decomposing additive terms and when checking for self-scaling,
+// while non-const locals are unwrapped only when checking for self-scaling to
+// avoid false positives on valid geometric growth stored in a local variable.
+const Expr* unwrapIntegerExpr(const Expr* expr, bool allow_non_const_locals,
+                              llvm::SmallVectorImpl<const VarDecl*>& visited) {
     while (expr != nullptr) {
         expr = expr->IgnoreParenImpCasts();
+        if (const auto* init = dyn_cast<InitListExpr>(expr)) {
+            if (init->getNumInits() != 1) break;
+            expr = init->getInit(0);
+            continue;
+        }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
             const Expr* inner = cast->getSubExpr()->IgnoreParenImpCasts();
             if (const auto* init = dyn_cast<InitListExpr>(inner)) {
@@ -256,8 +269,9 @@ const Expr* unwrapIntegerExpr(const Expr* expr, llvm::SmallVectorImpl<const VarD
             const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
             if (var != nullptr && var->isLocalVarDecl() && !isa<ParmVarDecl>(var) &&
                 !var->getType()->isReferenceType() && var->getType()->isIntegerType() &&
-                var->getType().isConstQualified() && !var->getType().isVolatileQualified() && var->hasInit() &&
-                visited.size() < 8 && std::find(visited.begin(), visited.end(), var) == visited.end()) {
+                (allow_non_const_locals || var->getType().isConstQualified()) &&
+                !var->getType().isVolatileQualified() && var->hasInit() && visited.size() < 8 &&
+                std::find(visited.begin(), visited.end(), var) == visited.end()) {
                 visited.push_back(var);
                 expr = var->getInit();
                 continue;
@@ -268,17 +282,11 @@ const Expr* unwrapIntegerExpr(const Expr* expr, llvm::SmallVectorImpl<const VarD
     return expr;
 }
 
-bool isConstantNonPositive(const Expr* expr, const ASTContext& context) {
-    if (expr == nullptr || expr->isTypeDependent() || expr->isValueDependent()) return false;
-    const std::optional<llvm::APSInt> value = expr->getIntegerConstantExpr(context);
-    return value.has_value() && (value->isZero() || value->isNegative());
-}
-
 bool containsSelfSizeOrCapacity(const Expr* expr, NormalizedObject target, ContainerKind kind,
                                 const ASTContext& context, llvm::SmallVectorImpl<const VarDecl*>& visited) {
     if (expr == nullptr) return false;
     const std::size_t saved = visited.size();
-    expr = unwrapIntegerExpr(expr, visited);
+    expr = unwrapIntegerExpr(expr, /*allow_non_const_locals=*/true, visited);
     bool found = false;
     if (isSelfSizeOrCapacityCall(expr, target, kind, context)) {
         found = true;
@@ -298,17 +306,58 @@ bool containsSelfSizeOrCapacity(const Expr* expr, NormalizedObject target, Conta
 
 struct AdditiveSummary {
     unsigned positive_self_terms{0};
-    bool has_positive_delta{false};
+    bool has_non_const_positive_delta{false};
     bool has_other_self_scaling{false};
+    std::int64_t const_delta_sum{0};
 };
+
+bool tryRecordConstantDelta(const Expr* expr, int sign, const ASTContext& context, AdditiveSummary& summary) {
+    if (expr == nullptr) return false;
+    expr = expr->IgnoreParenImpCasts();
+    if (expr->isTypeDependent() || expr->isValueDependent()) return false;
+    const std::optional<llvm::APSInt> value = expr->getIntegerConstantExpr(context);
+    if (!value.has_value()) return false;
+    if (value->isZero()) return true;
+
+    std::optional<std::int64_t> delta;
+    if (value->isSigned() && value->isSignedIntN(62)) {
+        const std::int64_t raw = value->getSExtValue();
+        delta = sign > 0 ? raw : -raw;
+    } else if (!value->isSigned() && value->isIntN(62)) {
+        const auto mag = static_cast<std::int64_t>(value->getZExtValue());
+        delta = sign > 0 ? mag : -mag;
+    }
+
+    if (delta.has_value()) {
+        const std::int64_t d = *delta;
+        const bool overflows_pos = d > 0 && summary.const_delta_sum > std::numeric_limits<std::int64_t>::max() - d;
+        const bool overflows_neg = d < 0 && summary.const_delta_sum < std::numeric_limits<std::int64_t>::min() - d;
+        if (!overflows_pos && !overflows_neg) {
+            summary.const_delta_sum += d;
+            return true;
+        }
+        if (overflows_pos) summary.has_non_const_positive_delta = true;
+        return true;
+    }
+
+    if ((sign > 0 && !value->isNegative()) || (sign < 0 && value->isNegative())) {
+        summary.has_non_const_positive_delta = true;
+    }
+    return true;
+}
 
 void collectAdditiveTerms(const Expr* expr, int sign, NormalizedObject target, ContainerKind kind,
                           const ASTContext& context, llvm::SmallVectorImpl<const VarDecl*>& visited,
                           AdditiveSummary& summary) {
     if (expr == nullptr) return;
+    if (tryRecordConstantDelta(expr, sign, context, summary)) return;
     const std::size_t saved = visited.size();
-    expr = unwrapIntegerExpr(expr, visited);
+    expr = unwrapIntegerExpr(expr, /*allow_non_const_locals=*/false, visited);
     if (expr == nullptr) {
+        visited.truncate(saved);
+        return;
+    }
+    if (tryRecordConstantDelta(expr, sign, context, summary)) {
         visited.truncate(saved);
         return;
     }
@@ -352,8 +401,8 @@ void collectAdditiveTerms(const Expr* expr, int sign, NormalizedObject target, C
         visited.truncate(saved);
         return;
     }
-    if (sign > 0 && !isConstantNonPositive(expr, context)) {
-        summary.has_positive_delta = true;
+    if (sign > 0) {
+        summary.has_non_const_positive_delta = true;
     }
     visited.truncate(saved);
 }
@@ -393,7 +442,8 @@ public:
         llvm::SmallVector<const VarDecl*, 8> visited;
         AdditiveSummary summary;
         collectAdditiveTerms(arg, /*sign=*/1, target, kind, context, visited, summary);
-        if (summary.positive_self_terms == 1 && !summary.has_other_self_scaling && summary.has_positive_delta) {
+        const bool has_positive_delta = summary.has_non_const_positive_delta || summary.const_delta_sum > 0;
+        if (summary.positive_self_terms == 1 && !summary.has_other_self_scaling && has_positive_delta) {
             diag(call->getExprLoc(),
                  "incremental reserve(size() + n) defeats geometric growth and causes O(n^2) reallocations; "
                  "omit reserve for incremental appends or grow capacity geometrically");

@@ -569,7 +569,10 @@ into the existing `clang-tidy` pass:
   reallocations. Omit `reserve` for incremental appends, or reserve
   geometrically (`std::max(needed, 2 * v.capacity())`) when preallocating a
   batch. Hash tables and custom containers with their own growth policy are not
-  flagged.
+  flagged. `const` local alias tracing is flow-insensitive, so one-shot rebuild
+  patterns such as saving `v.size() + incoming`, clearing `v`, and then calling
+  `v.reserve(total)` should suppress with
+  `NOLINTNEXTLINE(tokenspeed-incremental-reserve)`.
 
 ### Build and run the plugin
 
