@@ -32,9 +32,9 @@ from lib.tal.tensor_ops import (
     atomic_add,
     atomic_or,
     is_first_thread,
+    low_bits,
     prevent_loop_unroll,
     store_words,
-    wave_id,
 )
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
@@ -145,13 +145,16 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                 self.kSortedTokenBlock,
                 work.work_m - subblock * self.kSortedTokenBlock,
             )
-            ready_mask = l.where(rows == 32, 0xFFFFFFFF, (1 << rows) - 1).to(l.uint32)
+            ready_mask = low_bits(rows)
+            # Compute the address once before polling. The wait itself must
+            # not contain debug barriers as peers can publish between reads.
+            offset = (work.pool_block + subblock) * 4
             observed = l.full((), 0, l.uint32)
             pending = l.full((), True, l.int1)
             while pending:
                 observed = BufferResource.LoadU32(
                     arrival_masks,
-                    (work.pool_block + subblock) * 4,
+                    offset,
                     0,
                     BufferResource.kSC0Bit | BufferResource.kSC1Bit,
                 )
@@ -530,33 +533,29 @@ class MegaMoECombineKernel(DeviceTemplate):
             False,
             True,
         )
-        if wave_id() == 0:
-            if sm_id == 0:
-                system_fence_acquire()
-                system_fence_release()
-                store_words(
-                    workspace.control_,
-                    self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
-                    0,
-                    dispatch_epoch,
-                    1,
-                    BufferResource.kSC0Bit | BufferResource.kSC1Bit,
-                    tid < self.Config.kNumRanks,
-                )
-            wave_barrier()
-            if sm_id == 0:
-                amdgcn_s_waitcnt(0, -1, 0)
-            peer = l.arange(
-                0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
-            ).to(l.uint32)
-            wait_tensor_signal(
+        if sm_id == 0:
+            system_fence_acquire()
+            system_fence_release()
+            store_words(
                 workspace.control_,
-                self.Workspace.XGpuEpochSignalOffset(workspace.rank_id_, peer),
+                self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
+                0,
                 dispatch_epoch,
-                peer < self.Config.kNumRanks,
-                True,
+                1,
+                BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+                tid < self.Config.kNumRanks,
             )
-            wave_barrier()
+        wave_barrier()
+        if sm_id == 0:
+            amdgcn_s_waitcnt(0, -1, 0)
+        wait_tensor_signal(
+            workspace.control_,
+            self.Workspace.XGpuEpochSignalOffset(workspace.rank_id_, tid),
+            dispatch_epoch,
+            tid < self.Config.kNumRanks,
+            True,
+        )
+        wave_barrier()
         l.barrier()
         self.Reducer.Run(
             workspace, out, num_tokens, output_row_stride, sm_id, wid, wtid

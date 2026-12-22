@@ -160,6 +160,9 @@ def test_tensor_groups_preserve_wave_boundaries(count, num_warps, width):
         count,
         width,
         num_warps=num_warps,
+        # This standalone scan intentionally wraps int32 and checks for
+        # barrier-free ISA. Automatic overflow checks add CTA barriers.
+        sanitize_overflow=False,
     )
     groups = source.reshape(-1, width)
     expected_gather = groups.gather(1, (groups % width).long()).flatten()
@@ -263,9 +266,10 @@ def _dispatch_only(
     storage._keep_alive()
 
 
-def _dispatch_case(profile, rows):
+def _dispatch_case(profile, rows, debug):
     """Build a rank-zero workspace and route every input to local experts."""
-    config = _megamoe_config(profile, world_size=8, max_tokens_per_rank=64)
+    capacity = max(64, (rows + 31) // 32 * 32)
+    config = _megamoe_config(profile, world_size=8, max_tokens_per_rank=capacity)
     mega = importlib.import_module("lib.moe.rocm.mega_moe")
     adapter = mega._MegaMoESolution(config._solution_id_for_tokens(rows))
     stage, _, _ = adapter.Kernels(True, *adapter.Stage1Tile(rows), True)
@@ -295,6 +299,7 @@ def _dispatch_case(profile, rows):
             first_block,
             dispatch,
             num_warps=stage.kNumWarps,
+            debug=debug,
             llvm_fn_attrs=mega.raw_lds_attrs(dispatch),
         )
         return signal
@@ -304,12 +309,25 @@ def _dispatch_case(profile, rows):
 
 @pytest.mark.parametrize(
     "profile,rows",
-    [(_DSV4_PROFILE, 8), (_GPT_OSS_120B_PROFILE, 64)],
-    ids=["dsv4", "gpt-oss-120b"],
+    [
+        (_DSV4_PROFILE, 8),
+        (_GPT_OSS_120B_PROFILE, 64),
+        (_GPT_OSS_120B_PROFILE, 33),
+        (_GPT_OSS_120B_PROFILE, 63),
+        (_GPT_OSS_120B_PROFILE, 255),
+    ],
+    ids=[
+        "dsv4",
+        "gpt-oss-120b",
+        "gpt-oss-one-row-tail",
+        "gpt-oss-partial-tile",
+        "gpt-oss-multi-tile",
+    ],
 )
-def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows):
+@pytest.mark.parametrize("debug", [False, True])
+def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows, debug):
     """Two CTAs must be able to deliver all routes without the rest of the grid."""
-    config, dispatch, base, _, launch = _dispatch_case(profile, rows)
+    config, dispatch, base, tokens, launch = _dispatch_case(profile, rows, debug)
     ws = dispatch.Workspace
     start = ws.kRankSymBufferBase + ws.kL1PayloadArrivalMaskSlotOffset
     expected = torch.full(
@@ -318,11 +336,36 @@ def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows):
     if rows % 32:
         expected[:, -1] = (1 << (rows % 32)) - 1
     masks = base[start:].view(torch.int32)[: expected.numel()].view_as(expected)
+    stride = expected.shape[1] * 32
+    width = dispatch.kInputTokenBytes
+
+    def slot(offset, item_bytes):
+        start = ws.kRankSymBufferBase + offset
+        return base[start : start + config.topk * stride * item_bytes]
+
+    payload = slot(ws.kL1TokenBufferSlotOffset, width).view(config.topk, stride, width)
+    metadata = (
+        slot(ws.kTokenMetadataSlotOffset, 8)
+        .view(torch.int32)
+        .view(config.topk, stride, 2)
+    )
     # Exercise both buffers and reuse the first with a new generation.
     for epoch in (1, 2, 3):
         masks.zero_()
+        payload.zero_()
+        metadata.fill_(-1)
         launch(epoch=epoch, blocks=2, first_block=0)
         torch.testing.assert_close(masks, expected)
+        # All active rows came from rank zero, in arbitrary producer order.
+        assert (metadata[:, :rows, 1] == 0).all()
+        for expert in range(config.topk):
+            routes, order = metadata[expert, :rows, 0].sort()
+            assert torch.equal(
+                routes, torch.arange(rows, device="cuda") * config.topk + expert
+            )
+            assert torch.equal(payload[expert, order], tokens)
+        assert (metadata[:, rows:] == -1).all()
+        assert (payload[:, rows:] == 0).all()
 
 
 @pytest.mark.parametrize(
@@ -330,11 +373,17 @@ def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows):
     [(_DSV4_PROFILE, 8), (_GPT_OSS_120B_PROFILE, 64)],
     ids=["dsv4", "gpt-oss-120b"],
 )
-def test_dispatch_planner_without_block_zero(profile, rows):
+@pytest.mark.parametrize("debug", [False, True])
+def test_dispatch_planner_without_block_zero(profile, rows, debug):
     """A nonzero CTA must be able to publish the plan for its rank."""
-    _, dispatch, base, _, launch = _dispatch_case(profile, rows)
+    config, dispatch, base, _, launch = _dispatch_case(profile, rows, debug)
     ws = dispatch.Workspace
     control = base.view(torch.uint32)
+    # Unequal counts for expert 1 distinguish the source offsets.
+    recv = ws.kRankSymBufferBase + ws.kRecvCounterSlotOffset
+    for peer in range(1, config.world_size):
+        index = (recv + ws.RecvCounterOffset(peer, 1)) // 4
+        control[index : index + 2] = peer
     gate = ws.DirectPushEpochGateOffset(0) // 4
     count = (ws.kLocalOffsetBase + ws.RecvSumCounterOffset(0)) // 4
     ready = [ws.DirectPushPlanReadyOffset(0, p, 0) // 4 for p in range(2)]
@@ -357,6 +406,15 @@ def test_dispatch_planner_without_block_zero(profile, rows):
             assert control[ready[epoch & 1]].item() == signal
             assert control[count].item() == rows, (previous, step, epoch, blocks)
             assert control[ticket : ticket + 2].tolist() == [0, epoch]
+            # Expert 1 follows the padded rows of expert 0. Its source
+            # offsets advance by the unpadded count of each preceding rank.
+            offset = (rows + 31) // 32 * 32
+            for source in range(config.world_size):
+                index = ws.DirectPushPlanBaseOffset(source, 0, 1, epoch & 1) // 4
+                assert control[index].item() == offset
+                offset += rows if source == 0 else source
+            index = ws.DirectPushPlanBaseOffset(0, 0, 2, epoch & 1) // 4
+            assert control[index].item() == (offset + 31) // 32 * 32
 
 
 def _gpt_oss_capacity() -> int:
