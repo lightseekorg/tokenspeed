@@ -27,6 +27,7 @@ point (``execute``) rather than a hand-built dispatcher.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
 import pytest
@@ -43,6 +44,8 @@ from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
 from tokenspeed.runtime.execution.device import DeviceHandle, DeviceRole
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.types import PlannedForward
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 def _execute(handle, plan, planned):

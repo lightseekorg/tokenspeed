@@ -29,7 +29,6 @@ import torch
 from tokenspeed.runtime.execution.adaptive_verify_layout import (
     AdaptiveVerifyLayout,
     accepted_verify_rows,
-    verify_layout_indices,
 )
 from tokenspeed.runtime.execution.drafter.adaptive_verify import (
     AdaptiveVerifyController,
@@ -124,23 +123,23 @@ def test_dispatch_rejects_missing_q_or_unsupported_combinations(
 
 
 @dataclass
-class SparseQ:
+class _SparseProposal:
     q: torch.Tensor
-    q_ids: torch.Tensor
     slot: torch.Tensor
+    pos: torch.Tensor
 
 
 @dataclass
 class Info:
     req_pool_indices: torch.Tensor
     draft_probs: torch.Tensor | None = None
-    draft_q: SparseQ | None = None
+    draft_q: _SparseProposal | None = None
 
 
 @dataclass
 class States:
     draft_probs: torch.Tensor | None = None
-    future_draft_q: SparseQ | None = None
+    future_draft_q: _SparseProposal | None = None
 
 
 def test_dflash_and_dspark_choose_different_capacities_on_uneven_dp():
@@ -189,15 +188,21 @@ def test_default_state_uses_completed_feedback_and_measured_buckets(width, spars
     q[:, -1] = 0
     if sparse:
         states = States(
-            future_draft_q=SparseQ(
-                q[:, :-1],
-                torch.zeros(3, width - 1, 2, dtype=torch.int32),
-                torch.arange(width).repeat(3, 1) - 1,
+            future_draft_q=_SparseProposal(
+                q=q[:, :-1],
+                slot=torch.arange(width).repeat(3, 1) - 1,
+                pos=torch.zeros(3, width, dtype=torch.int32),
             )
         )
     else:
         states = States(draft_probs=q)
-    scores = torch.zeros(2, width - 1)
+    buffers = _StepBuffers(
+        slots, torch.zeros(2 * width, dtype=torch.long), torch.full((2,), 64)
+    )
+    pools = _StepPools(torch.full((3,), 2), torch.ones(3))
+    state.prepare_step(states, buffers, pools, bs=2, layout=None)
+    scores = state.online.feedback_logits(2)
+    assert (scores[0] > scores[1]).all()
     capacities = state.query_capacities(2)
     assert capacities == ((8, 12, 16) if width == 8 else (8, 16, 24, 32))
     cap0, cap1, full = capacities[-3:]
@@ -532,13 +537,6 @@ class _StepBuffers:
 class _StepPools:
     top_k: torch.Tensor
     temperature: torch.Tensor
-
-
-@dataclass
-class _SparseProposal:
-    q: torch.Tensor
-    slot: torch.Tensor
-    pos: torch.Tensor
 
 
 def _attach_cpu_feedback_ring(state):

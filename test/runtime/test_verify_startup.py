@@ -23,6 +23,7 @@
 import json
 import os
 from contextlib import nullcontext
+from test.ci_system.ci_register import register_cuda_ci
 from time import sleep
 
 import pytest
@@ -41,6 +42,8 @@ from tokenspeed.runtime.execution.drafter.verify_startup import (
     profile_decode_context,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 def groups():
