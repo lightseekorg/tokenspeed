@@ -795,7 +795,7 @@ def _flash_mla(op: OpRecord, *, hbm_policy: str) -> OpCost:
     lengths = op.tensor_values.get("cache_seqlens")
     if lengths is None:
         raise ValueError(
-            "cache_seqlens snapshot unavailable; CUDA lengths require NvtxTimeline and a small contiguous integer vector"
+            "cache_seqlens snapshot unavailable; CUDA lengths require an active utilization observer and a small contiguous integer vector"
         )
     causal, vdim = op.scalar_args.get("causal"), op.scalar_args.get("head_dim_v")
     if type(causal) is not bool or type(vdim) is not int or vdim < 1:
@@ -918,7 +918,7 @@ def _varlen_attention(op: OpRecord, *, hbm_policy: str) -> OpCost:
         vals = op.tensor_values.get(cname)
         if vals is None:
             raise ValueError(
-                f"{cname} snapshot unavailable; CUDA lengths require NvtxTimeline"
+                f"{cname} snapshot unavailable; CUDA lengths require an active utilization observer"
             )
         desc = op.inputs.get(cname)
         if (
@@ -929,13 +929,13 @@ def _varlen_attention(op: OpRecord, *, hbm_policy: str) -> OpCost:
             or any(type(x) is not int for x in vals)
             or vals[0] != 0
             or vals[-1] != total
-            or any(l > r for l, r in zip(vals, vals[1:], strict=False))
+            or any(left > right for left, right in zip(vals, vals[1:], strict=False))
         ):
             raise ValueError(
                 "Cumulative attention lengths do not partition the packed tensors"
             )
         meta_bytes += desc.logical_bytes
-        caps = tuple(r - l for l, r in zip(vals, vals[1:], strict=False))
+        caps = tuple(right - left for left, right in zip(vals, vals[1:], strict=False))
         uname = f"seqused_{axis}"
         used = op.inputs.get(uname)
         if used is not None:

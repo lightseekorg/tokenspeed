@@ -53,6 +53,9 @@ from tokenspeed_kernel.profile_utilization import (
     ScopeTiming,
     _torch_trace_args,
     analyze_utilization,
+    compute_concurrent_overlap_ns,
+    compute_pdl_event_attribution,
+    subtract_observer_overhead_ns,
 )
 
 _CPP_SOURCE = r"""
@@ -948,6 +951,9 @@ class _CuptiEagerObserver:
     def record_func(self, label: str, *, display_name: str):
         return self._cupti.eager_record_func(label, display_name=display_name)
 
+    def observer_scope(self):
+        return self._cupti.observer_scope()
+
     def snapshot_integer_values(
         self, source: torch.Tensor, target: dict[str, Any], name: str
     ) -> None:
@@ -1049,7 +1055,14 @@ class CuptiTimelineSession:
 
     @contextmanager
     def observer_scope(self) -> Iterator[None]:
-        """Tag profiler-owned metadata work with an excluded correlation ID."""
+        """Tag profiler-owned metadata work with an excluded correlation ID or graph nodes."""
+        from tokenspeed_kernel.profile_graph import GraphCapture
+
+        capture = GraphCapture.current()
+        if capture is not None:
+            with capture.observer_scope():
+                yield
+            return
         if not self._active:
             yield
             return
@@ -1313,6 +1326,10 @@ class CuptiTimelineSession:
         all_rows: list[dict[str, Any]] = []
         tokenspeed_events: list[dict[str, Any]] = []
         replay_cpu_events: list[dict[str, Any]] = []
+        covered_event_ids: set[int] = set()
+        observer_event_ids: set[int] = {
+            id(ev) for ev in all_gpu_events if ev["ext_id"] in self._observer_ext_ids
+        }
 
         # Base timestamp (in ns) for clean readable Perfetto timelines starting near 0.
         all_ts = [e["start_ns"] for e in all_gpu_events] + [
@@ -1451,13 +1468,20 @@ class CuptiTimelineSession:
                             "padded or query-sharded graph replay cannot separate live rows from bucket capacity"
                         )
 
-            # Map original capture graph_node_id -> GPU activity intervals for this replay.
-            node_intervals: dict[int, list[tuple[int, int]]] = defaultdict(list)
+            # Map original capture graph_node_id -> GPU activity events for this replay.
+            node_events: dict[int, list[dict[str, Any]]] = defaultdict(list)
             observer_nodes = set(cap.get("observer_graph_node_ids", ()))
+            replay_non_obs_evs: list[dict[str, Any]] = []
+            replay_obs_ivs: list[tuple[int, int]] = []
             for ev in replay_evs:
                 orig_id = ev["orig_graph_node_id"]
-                if orig_id and orig_id not in observer_nodes:
-                    node_intervals[orig_id].append((ev["start_ns"], ev["end_ns"]))
+                if orig_id in observer_nodes or id(ev) in observer_event_ids:
+                    observer_event_ids.add(id(ev))
+                    replay_obs_ivs.append((ev["start_ns"], ev["end_ns"]))
+                elif orig_id:
+                    node_events[orig_id].append(ev)
+                    replay_non_obs_evs.append(ev)
+            pdl_by_event = compute_pdl_event_attribution(replay_non_obs_evs)
 
             # Identify dependency-only nodes (EMPTY=5, WAIT_EVENT=6, EVENT_RECORD=7).
             dependency_nodes = {
@@ -1501,19 +1525,49 @@ class CuptiTimelineSession:
                 lbl = rec["trace_label"]
                 owned = scope_nodes.get(lbl, set())
                 required = owned - dependency_nodes
-                ivs: list[tuple[int, int]] = []
+                evs_for_scope: list[dict[str, Any]] = []
                 matched_ids: set[int] = set()
                 for nid in owned:
-                    n_ivs = node_intervals.get(nid, ())
-                    if n_ivs:
+                    n_evs = node_events.get(nid, ())
+                    if n_evs:
                         matched_ids.add(nid)
-                        ivs.extend(n_ivs)
+                        evs_for_scope.extend(n_evs)
+                if lbl in op_labels:
+                    covered_event_ids.update(id(e) for e in evs_for_scope)
                 missing = required - matched_ids
+                ivs = [(e["start_ns"], e["end_ns"]) for e in evs_for_scope]
                 merged = _merged_span(ivs)
                 if merged is not None and not missing:
                     s_ns, e_ns, active_ns = merged
                     scope_spans[lbl] = (s_ns, e_ns, active_ns)
-                    timings.append(ScopeTiming(lbl, s_ns, e_ns, e_ns - s_ns))
+                    obs_overhead = subtract_observer_overhead_ns(
+                        ivs, replay_obs_ivs, s_ns, e_ns
+                    )
+                    dur_ns = (
+                        max(1.0, (e_ns - s_ns) - obs_overhead)
+                        if (e_ns - s_ns) > 0
+                        else 0.0
+                    )
+                    pdl_wait = sum(pdl_by_event[id(e)][0] for e in evs_for_scope)
+                    excl_ns = (
+                        sum(pdl_by_event[id(e)][1] for e in evs_for_scope)
+                        if pdl_wait > 0
+                        else None
+                    )
+                    concurrent_ns = compute_concurrent_overlap_ns(evs_for_scope)
+                    timings.append(
+                        ScopeTiming(
+                            lbl,
+                            s_ns,
+                            e_ns,
+                            dur_ns,
+                            pdl_wait_ns=pdl_wait,
+                            exclusive_gpu_duration_ns=excl_ns,
+                            concurrent_overlap_ns=concurrent_ns,
+                            observer_overhead_ns=obs_overhead,
+                            gpu_events=tuple(evs_for_scope),
+                        )
+                    )
                 elif missing:
                     timings.append(
                         ScopeTiming(
@@ -1555,15 +1609,26 @@ class CuptiTimelineSession:
                 if sc["parent_ext_id"] is not None:
                     children_map[sc["parent_ext_id"]].append(sc["ext_id"])
 
-            def _subtree_intervals(root_ext: int) -> list[tuple[int, int]]:
+            eager_non_obs_evs = [
+                ev
+                for eid, evs in by_ext.items()
+                if eid not in self._observer_ext_ids and eid in ext_to_label
+                for ev in evs
+            ]
+            eager_pdl = compute_pdl_event_attribution(eager_non_obs_evs)
+            eager_obs_ivs = [
+                (ev["start_ns"], ev["end_ns"])
+                for eid in self._observer_ext_ids
+                for ev in by_ext.get(eid, ())
+            ]
+
+            def _subtree_events(root_ext: int) -> list[dict[str, Any]]:
                 if root_ext in self._observer_ext_ids:
                     return []
-                out_ivs = [
-                    (e["start_ns"], e["end_ns"]) for e in by_ext.get(root_ext, ())
-                ]
+                out_evs = list(by_ext.get(root_ext, ()))
                 for ch in children_map.get(root_ext, ()):
-                    out_ivs.extend(_subtree_intervals(ch))
-                return out_ivs
+                    out_evs.extend(_subtree_events(ch))
+                return out_evs
 
             for erep in self._eager_sessions:
                 e_op_labels = {op["trace_label"] for op in erep["ops"]}
@@ -1587,11 +1652,47 @@ class CuptiTimelineSession:
                 for rec in erep["ops"] + erep["layers"]:
                     lbl = rec["trace_label"]
                     eid = label_to_ext.get(lbl)
-                    merged = _merged_span(_subtree_intervals(eid)) if eid is not None else None
+                    evs_for_scope = _subtree_events(eid) if eid is not None else []
+                    if lbl in e_op_labels:
+                        covered_event_ids.update(id(e) for e in evs_for_scope)
+                    ivs = [(e["start_ns"], e["end_ns"]) for e in evs_for_scope]
+                    merged = _merged_span(ivs)
                     if merged is not None:
                         s_ns, e_ns, active_ns = merged
                         scope_spans[lbl] = (s_ns, e_ns, active_ns)
-                        timings.append(ScopeTiming(lbl, s_ns, e_ns, e_ns - s_ns))
+                        obs_overhead = subtract_observer_overhead_ns(
+                            ivs, eager_obs_ivs, s_ns, e_ns
+                        )
+                        dur_ns = (
+                            max(1.0, (e_ns - s_ns) - obs_overhead)
+                            if (e_ns - s_ns) > 0
+                            else 0.0
+                        )
+                        pdl_wait = sum(
+                            eager_pdl.get(id(e), (0.0, 0.0))[0] for e in evs_for_scope
+                        )
+                        excl_ns = (
+                            sum(
+                                eager_pdl.get(id(e), (0.0, float(e["end_ns"] - e["start_ns"])))[1]
+                                for e in evs_for_scope
+                            )
+                            if pdl_wait > 0
+                            else None
+                        )
+                        concurrent_ns = compute_concurrent_overlap_ns(evs_for_scope)
+                        timings.append(
+                            ScopeTiming(
+                                lbl,
+                                s_ns,
+                                e_ns,
+                                dur_ns,
+                                pdl_wait_ns=pdl_wait,
+                                exclusive_gpu_duration_ns=excl_ns,
+                                concurrent_overlap_ns=concurrent_ns,
+                                observer_overhead_ns=obs_overhead,
+                                gpu_events=tuple(evs_for_scope),
+                            )
+                        )
                     else:
                         timings.append(
                             ScopeTiming(lbl, 0, 0, 0, unavailable_reason="no GPU activity matched eager scope")
@@ -1601,19 +1702,42 @@ class CuptiTimelineSession:
                 )
                 _emit_scope_rows(rows, scope_spans, mode="eager")
 
-        # 3. Build Perfetto Chrome trace JSON.
+        # 3. Build Perfetto Chrome trace JSON and coverage/observer accounting.
         trace_events: list[dict[str, Any]] = []
+        observer_overhead_count = 0
+        observer_overhead_ns_total = 0
+        uncovered_kernels: list[dict[str, Any]] = []
         for ev in all_gpu_events:
+            is_obs = id(ev) in observer_event_ids
+            ev_args = dict(ev["args"])
+            ev_cat = ev["cat"]
+            if is_obs:
+                observer_overhead_count += 1
+                observer_overhead_ns_total += max(0, ev["end_ns"] - ev["start_ns"])
+                ev_args["original_cat"] = ev_cat
+                ev_args["classification"] = "observer_overhead"
+                ev_args["observer_overhead"] = True
+                ev_cat = "observer_overhead"
+            elif id(ev) not in covered_event_ids and ev["cat"] == "kernel":
+                uncovered_kernels.append(
+                    {
+                        "name": ev["name"],
+                        "device": ev["device"],
+                        "stream": ev["stream"],
+                        "gpu_duration_ns": max(0, ev["end_ns"] - ev["start_ns"]),
+                        "graph_node_id": ev["orig_graph_node_id"],
+                    }
+                )
             trace_events.append(
                 {
                     "ph": "X",
-                    "cat": ev["cat"],
+                    "cat": ev_cat,
                     "name": ev["name"],
                     "pid": f"Rank {self.rank} GPU {ev['device']}",
                     "tid": f"stream {ev['stream']}",
                     "ts": (ev["start_ns"] - t0_ns) / 1000.0,
                     "dur": max(0.001, (ev["end_ns"] - ev["start_ns"]) / 1000.0),
-                    "args": ev["args"],
+                    "args": ev_args,
                 }
             )
         trace_events.extend(tokenspeed_events)
@@ -1636,6 +1760,13 @@ class CuptiTimelineSession:
             "replays": len(self._replays),
             "gpu_events": len(all_gpu_events),
             "clone_map_size": len(clone_map),
+            "observer_overhead_count": observer_overhead_count,
+            "observer_overhead_ns": observer_overhead_ns_total,
+            "uncovered_kernel_count": len(uncovered_kernels),
+            "uncovered_gpu_duration_ns": sum(
+                k["gpu_duration_ns"] for k in uncovered_kernels
+            ),
+            "uncovered_kernels": uncovered_kernels,
             "scopes": all_rows,
         }
         created: list[Path] = []

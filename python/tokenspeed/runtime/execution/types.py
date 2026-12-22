@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
-    from tokenspeed_kernel.profile_nvtx import ProfileStep
+    from tokenspeed_kernel.profile_graph import ProfileStep
 
     from tokenspeed.runtime.execution._draft_overlap import RoundFence
     from tokenspeed.runtime.grammar.capturable_grammar import (
@@ -404,8 +404,7 @@ class ModelExecutionResult:
     output_top_logprobs_idx: torch.Tensor | None = None
     full_vocab_topk: torch.Tensor | None = None
     full_vocab_logprobs: torch.Tensor | None = None
-    # Exact optional profiling identity shared with the data plane's ForwardId.
-    # Device readiness is distinct from the Rust post-commit event.
+    # Optional per-step profiling identity bound to this forward's copy_event.
     profile_identity: ProfileStep | None = None
     _synced: bool = field(default=False, init=False, repr=False, compare=False)
 

@@ -109,15 +109,17 @@ def _describe(
 def _snapshot_selection(
     observer: ProfileObserver | ProfileSession, producer, target, inputs, name
 ):
-    source = producer()
-    if (
-        source.dtype not in (torch.int32, torch.int64)
-        or not source.is_contiguous()
-        or not 0 < source.numel() <= 4096
-    ):
-        raise ValueError("Integer selection must be bounded and contiguous")
-    _describe(source, name, inputs)
-    observer.snapshot_integer_values(source.view(-1), target, name)
+    scope_fn = getattr(observer, "observer_scope", None)
+    with scope_fn() if scope_fn is not None else nullcontext():
+        source = producer()
+        if (
+            source.dtype not in (torch.int32, torch.int64)
+            or not source.is_contiguous()
+            or not 0 < source.numel() <= 4096
+        ):
+            raise ValueError("Integer selection must be bounded and contiguous")
+        _describe(source, name, inputs)
+        observer.snapshot_integer_values(source.view(-1), target, name)
 
 
 def _record_torch_execution_context(arguments: dict[str, Any], metadata: dict) -> None:
@@ -198,6 +200,7 @@ class LayerRecord:
     cpu_duration_ns: int
     error: str | None
     trace_label: str
+    model_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -207,6 +210,7 @@ class _Context:
     layer_id: int | None
     occurrence: int | None
     metadata: dict[str, Any] | None = None
+    model_name: str | None = None
 
 
 _current: ContextVar[_Context | None] = ContextVar("op_profile_context", default=None)
@@ -223,6 +227,17 @@ def current_op_metadata() -> dict[str, Any] | None:
 
 def profile_session_active() -> bool:
     return _current.get() is not None
+
+
+@contextmanager
+def observer_scope() -> Iterator[None]:
+    """Tag profiler-owned helper GPU work so it is excluded from model timing."""
+    ctx = _current.get()
+    if ctx is None:
+        yield
+        return
+    with ctx.session.observer_scope():
+        yield
 
 
 @lru_cache(maxsize=128)
@@ -336,7 +351,7 @@ class ProfileSession:
         backend: str,
         max_metadata_bytes: int | None = None,
     ) -> None:
-        if backend not in {"none", "nvtx", "torch"}:
+        if backend not in {"none", "torch"}:
             raise ValueError(f"Unsupported recording backend: {backend}")
         if max_metadata_bytes is not None and (
             type(max_metadata_bytes) is not int or max_metadata_bytes < 1
@@ -351,7 +366,7 @@ class ProfileSession:
         self.max_metadata_bytes = max_metadata_bytes
         self.ops: list[OpRecord] = []
         self.layers: list[LayerRecord] = []
-        self._identities: dict[int, tuple[object, int | None]] = {}
+        self._identities: dict[int, tuple[object, int | None, str | None]] = {}
         self._iterations: set[int] = set()
         self._active = False
         self._counts: dict[tuple[int, int | None], int] = {}
@@ -372,11 +387,21 @@ class ProfileSession:
             return self._timeline.record_func(
                 label, display_name=label if display_name is None else display_name
             )
-        if self.backend == "nvtx":
-            return torch.cuda.nvtx.range(label)
         if self.backend == "torch":
             return torch.profiler.record_function(label)
         return nullcontext()
+
+    @contextmanager
+    def observer_scope(self) -> Iterator[None]:
+        if self._timeline is not None and hasattr(self._timeline, "observer_scope"):
+            with self._timeline.observer_scope():
+                yield
+            return
+        if self.backend == "torch":
+            with torch.profiler.record_function(PROFILE_METADATA_COPY_LABEL):
+                yield
+            return
+        yield
 
     def trace_label(
         self,
@@ -406,12 +431,14 @@ class ProfileSession:
         call = inner_id if level == "op" else occurrence
         return f"{scope} | rank={self.rank} iter={iter_id} call={call} | {identity}"
 
-    def bind_layer(self, instance: object, *, layer_id: int | None) -> None:
+    def bind_layer(
+        self, instance: object, *, layer_id: int | None, model_name: str | None = None
+    ) -> None:
         if self._active:
             raise RuntimeError("Bind layer identities before recording")
         if layer_id is not None and layer_id < 0:
             raise ValueError("layer_id must be nonnegative")
-        self._identities[id(instance)] = (instance, layer_id)
+        self._identities[id(instance)] = (instance, layer_id, model_name)
 
     def is_bound(self, instance: object) -> bool:
         return id(instance) in self._identities
@@ -473,7 +500,12 @@ class ProfileSession:
 
     @contextmanager
     def layer(
-        self, instance: object, *, name: str, display_name: str
+        self,
+        instance: object,
+        *,
+        name: str,
+        display_name: str,
+        model_name: str | None = None,
     ) -> Iterator[None]:
         ctx = _current.get()
         if ctx is None or ctx.session is not self:
@@ -483,10 +515,28 @@ class ProfileSession:
         if identity is None:
             raise ValueError("Bind the layer instance before recording")
         layer_id = identity[1]
+        bound_model_name = identity[2]
+        resolved_model_name = (
+            model_name
+            if model_name is not None
+            else (
+                bound_model_name
+                if bound_model_name is not None
+                else (
+                    ctx.model_name
+                    if ctx.model_name is not None
+                    else (type(instance).__name__ if layer_id is None else None)
+                )
+            )
+        )
         key = (ctx.iter_id, layer_id)
         occ = self._occurrences.get(key, 0)
         self._occurrences[key] = occ + 1
-        token = _current.set(_Context(self, ctx.iter_id, layer_id, occ, ctx.metadata))
+        token = _current.set(
+            _Context(
+                self, ctx.iter_id, layer_id, occ, ctx.metadata, resolved_model_name
+            )
+        )
         label = self.trace_label(
             level="layer",
             name=name,
@@ -513,14 +563,20 @@ class ProfileSession:
                     time.perf_counter_ns() - start,
                     error,
                     label,
+                    resolved_model_name,
                 )
             )
 
     @contextmanager
     def watch_module(
-        self, module: torch.nn.Module, *, layer_id: int | None, name: str
+        self,
+        module: torch.nn.Module,
+        *,
+        layer_id: int | None,
+        name: str,
+        model_name: str | None = None,
     ) -> Iterator[None]:
-        self.bind_layer(module, layer_id=layer_id)
+        self.bind_layer(module, layer_id=layer_id, model_name=model_name)
         if getattr(module.forward, "_tokenspeed_profiled_layer", False):
             yield
             return
@@ -529,7 +585,9 @@ class ProfileSession:
         def before(instance, args):
             ctx = _current.get()
             if ctx is not None and ctx.session is self:
-                scope = self.layer(instance, name=name, display_name=name)
+                scope = self.layer(
+                    instance, name=name, display_name=name, model_name=model_name
+                )
                 scope.__enter__()
                 stack.append(scope)
 
@@ -623,7 +681,7 @@ def profiled(*, level: str) -> Callable:
             with session.layer(
                 instance,
                 name=f"{type(instance).__name__}.{fn.__name__}",
-                display_name=f"L{session._identities.get(id(instance), (None, None))[1]}",
+                display_name=f"L{session._identities.get(id(instance), (None, None, None))[1]}",
             ):
                 return fn(*args, **kwargs)
 
@@ -988,20 +1046,39 @@ def _prepare_dsa_prefill_metadata(arguments: dict[str, Any]) -> None:
         num_kv_rows = 0
 
     def _summarize_dsa_kv() -> torch.Tensor:
-        if isinstance(topk_lens, torch.Tensor) and topk_lens.is_cuda:
-            valid_kv = topk_lens.clamp(min=0).sum(dtype=torch.int64)
-        else:
-            valid_kv = (topk_slots >= 0).sum(dtype=torch.int64)
-        if 0 < num_kv_rows <= 1_048_576:
-            slots = topk_slots.to(torch.int64).view(-1)
-            valid = (slots >= 0) & (slots < num_kv_rows)
-            safe = torch.where(valid, slots, num_kv_rows)
-            seen = torch.zeros(num_kv_rows + 1, dtype=torch.uint8, device=slots.device)
-            seen.scatter_(0, safe, 1)
-            unique_rows = seen[:num_kv_rows].sum(dtype=torch.int64)
-        else:
-            unique_rows = valid_kv.new_full((), -1)
-        return torch.stack((valid_kv, unique_rows))
+        with observer_scope():
+            if isinstance(topk_lens, torch.Tensor) and topk_lens.is_cuda:
+                valid_kv = topk_lens.clamp(min=0).sum(dtype=torch.int64)
+            else:
+                valid_kv = (topk_slots >= 0).sum(dtype=torch.int64)
+            slots = topk_slots.view(-1)
+            if slots.numel() == 0:
+                unique_rows = valid_kv.new_zeros(())
+            else:
+                if num_kv_rows > 0:
+                    valid = (slots >= 0) & (slots < num_kv_rows)
+                else:
+                    valid = slots >= 0
+                if (
+                    isinstance(topk_lens, torch.Tensor)
+                    and topk_lens.is_cuda
+                    and topk_slots.ndim == 2
+                    and topk_lens.ndim == 1
+                    and topk_lens.shape[0] == topk_slots.shape[0]
+                ):
+                    cols = torch.arange(
+                        topk_slots.shape[1], device=slots.device, dtype=topk_lens.dtype
+                    )
+                    valid = valid & (cols.unsqueeze(0) < topk_lens.unsqueeze(1)).view(-1)
+                sentinel = slots.new_full((), -1)
+                norm = torch.where(valid, slots, sentinel)
+                sorted_slots = torch.sort(norm).values
+                first_valid = (sorted_slots[0] >= 0).to(torch.int64)
+                transitions = (
+                    (sorted_slots[1:] != sorted_slots[:-1]) & (sorted_slots[1:] >= 0)
+                ).sum(dtype=torch.int64)
+                unique_rows = first_valid + transitions
+            return torch.stack((valid_kv, unique_rows))
 
     record_integer_selection("dsa_kv_summary", _summarize_dsa_kv)
 

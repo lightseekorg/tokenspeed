@@ -265,7 +265,6 @@ class Profiler:
         self.profiler_decode_ct: int | None = None
         self.profile_by_stage: bool = False
         self.profile_in_progress: bool = False
-        self._cuda_collection_active: bool = False
         self.viztracer = None
 
     def _configured_utilization_backend(self) -> str | None:
@@ -282,7 +281,7 @@ class Profiler:
             return None
         if isinstance(data, dict):
             backend = data.get("backend")
-            if backend in {"torch", "nvtx", "cupti"}:
+            if backend in {"torch", "cupti"}:
                 return backend
         return None
 
@@ -503,7 +502,6 @@ class Profiler:
                 self._host_spans.start()
                 host_spans_started = True
 
-        early_collection = False
         if os.environ.get("TOKENSPEED_TIMELINE_CONFIG"):
             # Start the window after torch.profiler is armed (so every torch
             # scope falls inside the trace) and before cudaProfilerStart().
@@ -511,7 +509,7 @@ class Profiler:
             local_util_error: Exception | None = None
             if self._device is not None:
                 try:
-                    early_collection = self._device.start_utilization_window()
+                    self._device.start_utilization_window()
                 except Exception as exc:
                     logger.exception("Failed to start utilization window")
                     local_util_error = exc
@@ -551,9 +549,8 @@ class Profiler:
         if "MEM" in activities:
             torch.cuda.memory._record_memory_history(max_entries=100000)
 
-        if "CUDA_PROFILER" in activities and not early_collection:
+        if "CUDA_PROFILER" in activities:
             torch.cuda.cudart().cudaProfilerStart()
-        self._cuda_collection_active = early_collection or "CUDA_PROFILER" in activities
 
         if "EXPERT_LOAD" in activities:
             # Routing counts every route; the window starts from zero.
@@ -706,9 +703,8 @@ class Profiler:
         ):
             self._device.stop_utilization_window()
 
-        if self._cuda_collection_active:
+        if "CUDA_PROFILER" in self.profiler_activities:
             torch.cuda.cudart().cudaProfilerStop()
-            self._cuda_collection_active = False
 
         if "EXPERT_LOAD" in self.profiler_activities:
             # Per-rank, unreduced (a collective here would wait on DP peers);

@@ -1402,18 +1402,17 @@ class DeviceHandle:
             executor.mark_remote_cache_ready(remote_cache_slot)
 
     def utilization_backend(self) -> str | None:
-        """Return the configured utilization profiling backend ('torch', 'nvtx', or 'cupti'), if any."""
+        """Return the configured utilization profiling backend ('torch' or 'cupti'), if any."""
         profile = getattr(self._executor, "utilization_profile", None)
         if profile is not None:
             return profile.config.backend
         return None
 
-    def start_utilization_window(self) -> bool:
-        """Start the profiling window and report whether CUDA collection is running."""
+    def start_utilization_window(self) -> None:
+        """Start the configured utilization profiling window."""
         profile = getattr(self._executor, "utilization_profile", None)
         if profile is not None:
-            return profile.start_window()
-        return False
+            profile.start_window()
 
     def stop_utilization_window(self) -> None:
         """Flush CPU-ready profile records only, without querying GPU events."""

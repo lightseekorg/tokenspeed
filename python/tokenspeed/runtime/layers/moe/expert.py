@@ -29,6 +29,7 @@ import torch
 from tokenspeed_kernel.op_profile import (
     OpProfile,
     current_op_metadata,
+    observer_scope,
     profile_function,
     record_integer_selection,
 )
@@ -118,6 +119,85 @@ def moe_expert_weight_dtype(quant_config, prefix: str) -> str:
     return moe_quant_config.moe_weight_dtype(prefix)
 
 
+_TRITON_ROUTE_SUMMARY_KERNEL: Any = None
+
+
+def _get_triton_route_summary_kernel():
+    global _TRITON_ROUTE_SUMMARY_KERNEL
+    if _TRITON_ROUTE_SUMMARY_KERNEL is not None:
+        return _TRITON_ROUTE_SUMMARY_KERNEL
+    import tokenspeed_triton as triton
+    import tokenspeed_triton.language as tl
+
+    @triton.jit
+    def _summarize_local_routes_kernel(
+        topk_ptr,
+        out_ptr,
+        n_elements,
+        first_local,
+        num_local,
+        NUM_BINS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        local_count = tl.zeros((), dtype=tl.int64)
+        seen = tl.zeros((NUM_BINS,), dtype=tl.int32)
+        for start in range(0, n_elements, BLOCK_N):
+            offs = start + tl.arange(0, BLOCK_N)
+            mask = offs < n_elements
+            ids = tl.load(topk_ptr + offs, mask=mask, other=-1).to(tl.int64)
+            local_idx = ids - first_local
+            in_range = mask & (local_idx >= 0) & (local_idx < num_local)
+            local_count += tl.sum(in_range.to(tl.int64), axis=0)
+            safe_idx = tl.where(in_range, local_idx, num_local).to(tl.int32)
+            seen += tl.histogram(safe_idx, NUM_BINS)
+        bins = tl.arange(0, NUM_BINS)
+        unique_local = tl.sum(((seen > 0) & (bins < num_local)).to(tl.int64), axis=0)
+        tl.store(out_ptr + 0, local_count)
+        tl.store(out_ptr + 1, unique_local)
+
+    _TRITON_ROUTE_SUMMARY_KERNEL = _summarize_local_routes_kernel
+    return _TRITON_ROUTE_SUMMARY_KERNEL
+
+
+def _summarize_local_routes_tensor(
+    topk_ids: torch.Tensor, first_local: int, num_local: int
+) -> torch.Tensor:
+    """Compute [local_count, unique_local] in 1 CUDA-Graph-safe Triton kernel when profiling."""
+    with observer_scope():
+        if topk_ids.is_cuda and 0 < num_local < 4096:
+            try:
+                import tokenspeed_triton as triton
+
+                kernel = _get_triton_route_summary_kernel()
+                num_bins = max(2, triton.next_power_of_2(num_local + 1))
+                out = torch.empty(2, dtype=torch.int64, device=topk_ids.device)
+                kernel[(1,)](
+                    topk_ids.view(-1),
+                    out,
+                    topk_ids.numel(),
+                    first_local,
+                    num_local,
+                    NUM_BINS=num_bins,
+                    BLOCK_N=1024,
+                )
+                return out
+            except Exception:
+                logger.debug(
+                    "Falling back to PyTorch route summary after Triton failure",
+                    exc_info=True,
+                )
+        local_idx = topk_ids - first_local
+        local_mask = (local_idx >= 0) & (local_idx < num_local)
+        local_count = local_mask.sum(dtype=torch.int64)
+        seen = torch.zeros(num_local + 1, dtype=torch.uint8, device=topk_ids.device)
+        safe_idx = (
+            torch.where(local_mask, local_idx, num_local).to(torch.int64).view(-1)
+        )
+        seen.scatter_(0, safe_idx, 1)
+        unique_local = seen[:num_local].sum(dtype=torch.int64)
+        return torch.stack((local_count, unique_local))
+
+
 def _prepare_moe_profile_metadata(arguments: dict[str, Any]) -> None:
     """Record actual MoE routing and placement fields for grouped_experts.v2."""
     metadata = current_op_metadata()
@@ -141,16 +221,7 @@ def _prepare_moe_profile_metadata(arguments: dict[str, Any]) -> None:
         num_local = layer.num_local_experts
 
         def _summarize_local_routes() -> torch.Tensor:
-            local_idx = topk_ids - first_local
-            local_mask = (local_idx >= 0) & (local_idx < num_local)
-            local_count = local_mask.sum(dtype=torch.int64)
-            seen = torch.zeros(num_local + 1, dtype=torch.uint8, device=topk_ids.device)
-            safe_idx = (
-                torch.where(local_mask, local_idx, num_local).to(torch.int64).view(-1)
-            )
-            seen.scatter_(0, safe_idx, 1)
-            unique_local = seen[:num_local].sum(dtype=torch.int64)
-            return torch.stack((local_count, unique_local))
+            return _summarize_local_routes_tensor(topk_ids, first_local, num_local)
 
         record_integer_selection("local_route_summary", _summarize_local_routes)
     if "moe_expert_placement" not in metadata:

@@ -36,12 +36,9 @@ from typing import Any, Protocol, runtime_checkable
 import torch
 from tokenspeed_kernel.op_profile import CostRegistry, ProfileSession
 from tokenspeed_kernel.profile_costs import default_cost_registry
-from tokenspeed_kernel.profile_nvtx import (
+from tokenspeed_kernel.profile_graph import (
     GraphCapture,
-    GraphNodes,
     GraphReplayCollector,
-    NvtxTimeline,
-    NvtxUnavailableError,
     ProfileStep,
     ProfileWindow,
 )
@@ -68,8 +65,6 @@ class UtilizationProfileConfig:
     max_scopes: int
     hbm_policy: str
     backend: str
-    cuda_runtime_library: str | None = None
-    cupti_library: str | None = None
     max_metadata_bytes: int = 1 << 20
     metadata_slots: int = 8
     ranks: list[int] | None = None
@@ -91,8 +86,8 @@ class UtilizationProfileConfig:
             or self.hbm_policy not in {"logical_io_once", "unavailable"}
         ):
             raise ValueError("Explicit run/output/HBM policy required")
-        if self.backend not in {"torch", "nvtx", "cupti"}:
-            raise ValueError("backend must be 'torch', 'nvtx', or 'cupti'")
+        if self.backend not in {"torch", "cupti"}:
+            raise ValueError("backend must be 'torch' or 'cupti'")
         if self.ranks is not None and (
             not self.ranks
             or any(type(r) is not int or r < 0 for r in self.ranks)
@@ -102,7 +97,7 @@ class UtilizationProfileConfig:
 
 
 class RuntimeUtilizationProfile:
-    """One configured rank; preserves computation and exposes exact result IDs."""
+    """One configured rank; preserves computation and exports Op/Layer/Model utilization."""
 
     def __init__(
         self,
@@ -127,14 +122,18 @@ class RuntimeUtilizationProfile:
         layers = model.get_submodule(config.layers)
         if not isinstance(layers, torch.nn.ModuleList) or not len(layers):
             raise ValueError("layers must name a nonempty ModuleList of decoder layers")
+        target_name = type(model).__name__
         self.modules = [
-            (model, None, type(model).__name__),
+            (model, None, target_name),
             *(
                 (layer, idx, f"{config.layers}.{idx}")
                 for idx, layer in enumerate(layers)
             ),
         ]
-        self._next_layer_id = len(layers)
+        self._module_model_names: dict[int, str] = {
+            id(model): target_name,
+            **{id(layer): target_name for layer in layers},
+        }
         self._attached_draft_ids: set[int] = set()
         self._validated_hardware: dict[int, HardwareProfile] = {}
         payload = asdict(config)
@@ -157,7 +156,7 @@ class RuntimeUtilizationProfile:
             )
         self._captures: dict[tuple, GraphCapture] = {}
         self._capture_sequence = 0
-        self._nodes: GraphNodes | Any | None = None
+        self._nodes: Any | None = None
         self._cupti: Any | None = None
         self._cupti_summary: dict | None = None
         self._cupti_trace_path: Path | None = None
@@ -180,11 +179,9 @@ class RuntimeUtilizationProfile:
         )
         self.session = self._session("eager")
         self._eager_stack: ExitStack | None = None
-        self._eager_stream: torch.cuda.Stream | None = None
         self._torch_report: dict | None = None
         self._deferred_finish_error: BaseException | None = None
-        self._eager_unavailable: str | None = None
-        self._finished = self._capture_collection_started = False
+        self._finished = False
         directory = Path(config.output_dir)
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / f"rank-{rank}.config.json").open("x") as stream:
@@ -256,21 +253,30 @@ class RuntimeUtilizationProfile:
                     self.costs, hbm_policy=self.config.hbm_policy
                 )
             )
-        self.modules.append((draft_model, None, type(draft_model).__name__))
+        draft_name = type(draft_model).__name__
+        self.modules.append((draft_model, None, draft_name))
+        self._module_model_names[id(draft_model)] = draft_name
         try:
             draft_layers = draft_model.get_submodule(layers_attr)
         except AttributeError:
             draft_layers = None
         if isinstance(draft_layers, torch.nn.ModuleList) and len(draft_layers):
-            base = self._next_layer_id
             for idx, layer in enumerate(draft_layers):
-                self.modules.append((layer, base + idx, f"draft.layers.{idx}"))
-            self._next_layer_id = base + len(draft_layers)
+                self.modules.append((layer, idx, f"draft.layers.{idx}"))
+                self._module_model_names[id(layer)] = draft_name
+
+    def _modules_with_model_names(self) -> list[tuple[Any, int | None, str, str | None]]:
+        return [
+            (mod, lid, name, self._module_model_names.get(id(mod)))
+            for mod, lid, name in self.modules
+        ]
 
     def _watch_modules(self, stack: ExitStack, session: ProfileSession) -> None:
-        for module, layer_id, name in self.modules:
+        for module, layer_id, name, model_name in self._modules_with_model_names():
             stack.enter_context(
-                session.watch_module(module, layer_id=layer_id, name=name)
+                session.watch_module(
+                    module, layer_id=layer_id, name=name, model_name=model_name
+                )
             )
 
     @staticmethod
@@ -293,14 +299,13 @@ class RuntimeUtilizationProfile:
         speculative,
         mapping=None,
     ):
+        del disable_prefill_graph, speculative
         path = os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
         if not path:
             return None
         if torch.device(device).type != "cuda" or torch.version.hip is not None:
-            raise ValueError("Native utilization timelines require NVIDIA CUDA")
+            raise ValueError("Utilization timelines require NVIDIA CUDA")
         data = json.loads(Path(path).read_text())
-        if isinstance(data, dict) and {"library", "nvtx_library"} & data.keys():
-            raise ValueError("Remove the legacy library or nvtx_library field")
         try:
             config = UtilizationProfileConfig(**data)
         except TypeError as exc:
@@ -333,14 +338,6 @@ class RuntimeUtilizationProfile:
                 "Torch utilization timelines require --enforce-eager "
                 "(Kineto does not expose per-node CUDA graph attribution)"
             )
-        if (
-            config.backend == "nvtx"
-            and not enforce_eager
-            and (not config.cuda_runtime_library or not config.cupti_library)
-        ):
-            raise ValueError(
-                "Graph profiles require explicit CUDA runtime and loaded profiler CUPTI libraries"
-            )
         return cls(
             config,
             model=model,
@@ -350,18 +347,7 @@ class RuntimeUtilizationProfile:
             mapping=mapping,
         )
 
-    def start_capture_collection(self, *, batch_size):
-        if (
-            not self.graph_enabled
-            or self.config.backend == "cupti"
-            or batch_size != 1
-            or self._capture_collection_started
-        ):
-            return
-        torch.cuda.profiler.start()
-        self._capture_collection_started = True
-
-    def start_window(self) -> bool:
+    def start_window(self) -> None:
         if (
             self.hardware.schema_version == 2
             and torch.cuda.is_available()
@@ -369,7 +355,6 @@ class RuntimeUtilizationProfile:
         ):
             self._validated_hardware_for(torch.cuda.current_device())
         self._deferred_finish_error = None
-        self._eager_unavailable = None
         if self._window.selected >= self.config.num_steps:
             self._window = ProfileWindow(
                 start_step=self.config.start_step, num_steps=self.config.num_steps
@@ -394,7 +379,6 @@ class RuntimeUtilizationProfile:
             if self._cupti is not None:
                 self._cupti.abort()
             raise
-        return self._capture_collection_started
 
     def abort_window(self) -> None:
         """Idempotently unwind a started profiling window without exporting reports."""
@@ -458,16 +442,9 @@ class RuntimeUtilizationProfile:
 
     @contextmanager
     def capture(self, *, graph_key, batch_size, query_width, storage_region=None):
-        if not self.graph_enabled or (
-            self.config.backend != "cupti" and batch_size != 1
-        ):
+        if not self.graph_enabled or self._nodes is None:
             yield
             return
-        if self._nodes is None:
-            self._nodes = GraphNodes(
-                cuda_runtime_library=self.config.cuda_runtime_library,
-                cupti_library=self.config.cupti_library,
-            )
         self._collector()
         hardware = self._validated_hardware_for(torch.cuda.current_device())
         self._capture_sequence += 1
@@ -490,7 +467,7 @@ class RuntimeUtilizationProfile:
                 },
                 output=Path(self.config.output_dir)
                 / f"rank-{self.rank}.capture-{self._capture_sequence}.json",
-                modules=self.modules,
+                modules=self._modules_with_model_names(),
             )
         with capture:
             yield
@@ -499,7 +476,7 @@ class RuntimeUtilizationProfile:
     def replay(
         self, *, graph_key, batch_size, padded_batch_size, query_width, query_shard
     ):
-        if self.current_step is None:
+        if self.current_step is None or self._cupti is None:
             return nullcontext()
         geometry = {
             "batch_size": batch_size,
@@ -507,22 +484,16 @@ class RuntimeUtilizationProfile:
             "query_width": query_width,
             "query_shard": query_shard is not None,
         }
-        if self._cupti is not None:
-            capture = self._captures.get(graph_key)
-            self.current_step.capture = capture
-            self.current_step.geometry = geometry
-            if capture is None:
-                self.current_step.unavailable("no_graph_metadata_for_step")
-                return nullcontext()
-            return self._cupti.replay_scope(
-                step_id=self.current_step.step_id,
-                iter_id=self.current_step.serving_step,
-                capture=capture,
-                geometry=geometry,
-            )
-        return self._collector().replay(
-            self.current_step,
-            self._captures.get(graph_key),
+        capture = self._captures.get(graph_key)
+        self.current_step.capture = capture
+        self.current_step.geometry = geometry
+        if capture is None:
+            self.current_step.unavailable("no_graph_metadata_for_step")
+            return nullcontext()
+        return self._cupti.replay_scope(
+            step_id=self.current_step.step_id,
+            iter_id=self.current_step.serving_step,
+            capture=capture,
             geometry=geometry,
         )
 
@@ -595,101 +566,30 @@ class RuntimeUtilizationProfile:
             with self.session.batch_metadata(metadata):
                 yield
             return
-        session = self._session(f"eager:{step.serving_step}")
-        session.backend = "nvtx"
-        with step.owner.reserve_eager_metadata(step) as reserved:
-            if not reserved:
-                yield
-                return
-            with ExitStack() as stack:
-                stream = torch.cuda.current_stream()
-                hardware = (
-                    self._validated_hardware_for(stream.device)
-                    if self.hardware.schema_version == 2
-                    else self.hardware
-                )
-                timeline = NvtxTimeline(
-                    session,
-                    costs=self.costs,
-                    hardware=hardware,
-                    stream=stream,
-                    max_scopes=self.config.max_scopes,
-                    output=Path(self.config.output_dir)
-                    / f"rank-{self.rank}.step-{step.serving_step}.eager.json",
-                    max_metadata_bytes=self.config.max_metadata_bytes,
-                    eager_step={
-                        **step.identity(),
-                        "profile_config_sha256": self.profile_config_sha256,
-                    },
-                    serving=True,
-                )
-                try:
-                    stack.enter_context(timeline)
-                except NvtxUnavailableError as error:
-                    step.unavailable(f"eager_native_nvtx_unavailable: {error}")
-                    yield
-                    return
-                self._watch_modules(stack, session)
-                with session.iteration(iter_id=step.serving_step, metadata=metadata):
-                    yield
-            if step.unavailable_reason is None:
-                step.bind_eager_timeline(timeline)
+        yield
 
     def _start_eager(self):
-        is_torch = self.config.backend == "torch"
-        if is_torch and torch.cuda.is_available() and torch.cuda.is_initialized():
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
             self._validated_hardware_for(torch.cuda.current_device())
-        stream = None if is_torch else torch.cuda.current_stream()
-        hardware = (
-            self._validated_hardware_for(stream.device)
-            if not is_torch and self.hardware.schema_version == 2
-            else self.hardware
-        )
         with ExitStack() as stack:
             self._watch_modules(stack, self.session)
-            if not is_torch:
-                try:
-                    stack.enter_context(
-                        NvtxTimeline(
-                            self.session,
-                            costs=self.costs,
-                            hardware=hardware,
-                            stream=stream,
-                            max_scopes=self.config.max_scopes,
-                            output=self.output,
-                            max_metadata_bytes=self.config.max_metadata_bytes,
-                            serving=True,
-                        )
-                    )
-                except NvtxUnavailableError as error:
-                    self._eager_unavailable = f"eager_native_nvtx_unavailable: {error}"
-                    return
-            self._eager_stream = stream
             self._eager_stack = stack.pop_all()
 
     def _finish_eager(self, error: BaseException | None):
         stack, self._eager_stack = self._eager_stack, None
-        stream, self._eager_stream = self._eager_stream, None
         if stack is None:
             return
         self._finished = True
-        if self.config.backend == "torch":
-            try:
-                self._close_stack(stack, error)
-            finally:
-                if error is None and (self.session.ops or self.session.layers):
-                    with allow_host_sync(
-                        "resolve deferred torch utilization metadata after profiling"
-                    ):
-                        self._torch_report = self.session.report(costs=self.costs)
-                    with self.output.open("x") as stream_out:
-                        json.dump(self._torch_report, stream_out, allow_nan=False)
-            return
-        with (
-            torch.cuda.stream(stream) if stream is not None else nullcontext(),
-            allow_host_sync("finalize eager utilization metadata after its last batch"),
-        ):
+        try:
             self._close_stack(stack, error)
+        finally:
+            if error is None and (self.session.ops or self.session.layers):
+                with allow_host_sync(
+                    "resolve deferred torch utilization metadata after profiling"
+                ):
+                    self._torch_report = self.session.report(costs=self.costs)
+                with self.output.open("x") as stream_out:
+                    json.dump(self._torch_report, stream_out, allow_nan=False)
 
     def annotate_torch_trace_file(self, trace_path: str | Path) -> Path | None:
         """Overlay Op/Layer/Model MFU & MBU tracks onto an exported torch Chrome trace."""
@@ -749,15 +649,16 @@ class RuntimeUtilizationProfile:
     def iteration(self, *, step: int, identity: ProfileStep | None = None):
         previous, self.current_step = self.current_step, identity
         try:
-            if identity is None or self.graph_enabled or self._cupti is not None or self._finished:
+            if (
+                identity is None
+                or self.graph_enabled
+                or self._cupti is not None
+                or self._finished
+            ):
                 yield
                 return
-            if self._eager_stack is None and self._eager_unavailable is None:
+            if self._eager_stack is None:
                 self._start_eager()
-            if self._eager_unavailable is not None:
-                identity.unavailable(self._eager_unavailable)
-                yield
-                return
             with self.session.iteration(iter_id=step, metadata=self.static_metadata):
                 yield
             if identity.unavailable_reason is None:

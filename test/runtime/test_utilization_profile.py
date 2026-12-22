@@ -18,19 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Native timeline integration with the real Qwen shared-expert implementation."""
+"""Runtime utilization profiling integration tests for Torch and CUPTI backends."""
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
-import os
-import sqlite3
 import subprocess
 import sys
-import threading
-from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -40,9 +35,7 @@ from tokenspeed.runtime.execution.utilization_profile import (
     RuntimeUtilizationProfile,
     UtilizationProfileConfig,
 )
-from tokenspeed_kernel.op_profile import profiled
-from tokenspeed_kernel.profile_nsys import finalize_graph_nsight, finalize_nsight
-from tokenspeed_kernel.profile_nvtx import GraphReplayCollector, ProfileStep
+from tokenspeed_kernel.profile_graph import GraphReplayCollector, ProfileStep
 
 
 def _from_env(model, model_id, device, *, eager):
@@ -69,7 +62,7 @@ def _hardware(root, *, compute, hbm):
     return path
 
 
-def _profile_config(output, hardware, *, run_id, window, policy, backend="nvtx"):
+def _profile_config(output, hardware, *, run_id, window, policy, backend="torch"):
     start, steps, scopes = window
     return dict(
         run_id=run_id,
@@ -84,20 +77,25 @@ def _profile_config(output, hardware, *, run_id, window, policy, backend="nvtx")
     )
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA native timeline")
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA timeline")
 def test_reject_non_cuda_execution(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", "unused.json")
     with pytest.raises(ValueError, match="NVIDIA CUDA"):
         _from_env(torch.nn.Module(), "qwen", "cpu", eager=True)
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA native timeline")
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA timeline")
 def test_standalone_from_env_without_process_group(tmp_path, monkeypatch):
     if torch.distributed.is_initialized():
         pytest.skip("Requires a standalone process without an initialized group")
     hardware = _hardware(tmp_path, compute={}, hbm=None)
     config = _profile_config(
-        tmp_path, hardware, run_id="standalone", window=(1, 1, 16), policy="unavailable"
+        tmp_path,
+        hardware,
+        run_id="standalone",
+        window=(1, 1, 16),
+        policy="unavailable",
+        backend="torch",
     )
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
@@ -120,374 +118,9 @@ def test_standalone_from_env_without_process_group(tmp_path, monkeypatch):
     assert torch.cuda.is_initialized() == initialized
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA native timeline")
-@pytest.mark.parametrize("key", ["library", "nvtx_library"])
-def test_eager_config_rejects_legacy_library(tmp_path, monkeypatch, key):
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps({key: "obsolete.so"}))
-    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(path))
-    with pytest.raises(ValueError, match="Remove the legacy library or nvtx_library"):
-        _from_env(torch.nn.Module(), "fixture", "cuda", eager=True)
-
-
-def _outputs(root, mode):
-    if mode == "eager":
-        return [root / "rank-0.metrics.json"]
-    steps = (2,) if mode == "mixed" else (2, 3)
-    return [root / f"rank-0.step-{step}.eager.json" for step in steps]
-
-
-def _workload(root: Path, mode: str) -> None:
-    # Keep GPU/model dependencies local to the native workload so the observer
-    # construction regression above remains a CPU-only test.
-    from tokenspeed.runtime.distributed.mapping import Mapping
-    from tokenspeed.runtime.models.qwen3_5_moe import Qwen3_5MoeMLP
-
-    class ProfiledSharedExpert(Qwen3_5MoeMLP):
-        @profiled(level="layer")
-        def forward(self, x):
-            return super().forward(x)
-
-    class SharedExpertStack(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            # Qwen3.5-397B-A17B's actual shared-expert dimensions. Random weights
-            # test the runtime/kernel path; this is not a checkpoint-quality test.
-            self.layers = torch.nn.ModuleList(
-                [
-                    ProfiledSharedExpert(
-                        hidden_size=4096,
-                        intermediate_size=1024,
-                        hidden_act="silu",
-                        mapping=Mapping(rank=0, world_size=1),
-                        quant_config=None,
-                        reduce_results=False,
-                        parallelism="moe_shared",
-                    )
-                    for _ in range(2)
-                ]
-            )
-
-        def forward(self, x):
-            for layer in self.layers:
-                x = layer(x)
-            return x
-
-    torch.manual_seed(7)
-    torch.set_default_dtype(torch.bfloat16)
-    with torch.device("cuda"):
-        model = SharedExpertStack()
-        for weight in model.parameters():
-            torch.nn.init.normal_(weight, std=0.01)
-        prefill = torch.randn(32, 4096)
-        decode = prefill[:1].clone()
-    stream = torch.cuda.Stream()
-    torch.cuda.synchronize()
-    profiler = _from_env(
-        model,
-        "Qwen3.5-397B-A17B/shared-expert/random-weights",
-        "cuda",
-        eager=mode == "eager",
-    )
-    assert profiler is not None
-    fallback = mode != "eager"
-    mixed = mode == "mixed"
-    assert profiler.graph_enabled == fallback
-    graph = None
-    graph_output = None
-    graph_key = ("proof", 1)
-    assert profiler.output == root.resolve() / "rank-0.metrics.json"
-
-    def forward(step, x):
-        identity = profiler.begin_step(
-            step=step, request_ids=("shared-expert-test",), pool_indices=(0,)
-        )
-        with torch.inference_mode(), torch.cuda.stream(stream), profiler.iteration(
-            step=step, identity=identity
-        ):
-            if graph is not None and step == 3:
-                with profiler.replay(
-                    graph_key=graph_key,
-                    batch_size=1,
-                    padded_batch_size=1,
-                    query_width=1,
-                    query_shard=None,
-                ):
-                    graph.replay()
-                result = graph_output
-            else:
-                with profiler.eager(
-                    batch_size=1,
-                    input_tokens=len(x),
-                    decode_query_width=None,
-                    query_sharded=False,
-                ):
-                    result = model(x)
-            if identity is not None:
-                event = torch.cuda.Event()
-                event.record()
-                identity.bind_result_event(event)
-                if fallback:
-                    assert identity.unavailable_reason is None
-                    identity.bind_forward_id(step * 10)
-        if identity is not None:
-            event.synchronize()
-            identity.device_results_ready(event)
-        return result
-
-    def reference(x):
-        with torch.inference_mode():
-            for layer in model.layers:
-                gate, up = torch.nn.functional.linear(
-                    x, layer.gate_up_proj.weight
-                ).chunk(2, -1)
-                activated = (torch.nn.functional.silu(gate.float()) * up.float()).to(
-                    x.dtype
-                )
-                x = torch.nn.functional.linear(activated, layer.down_proj.weight)
-        return x
-
-    # Warm both input shapes before the bounded serving window.
-    for _ in range(3):
-        forward(0, prefill)
-        forward(0, decode)
-    if mixed:
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.stream(stream), profiler.capture(
-            graph_key=graph_key, batch_size=1, query_width=1
-        ), torch.cuda.graph(graph, stream=stream):
-            graph_output = model(decode)
-    profiler.start_window()
-    forward(1, decode)
-    assert not profiler.output.exists()
-    prefill_output = forward(2, prefill)
-    assert not profiler.output.exists()
-    decode_output = forward(3, decode)
-    # Output is ready immediately after the final batch, before shutdown.
-    expected_steps = (2,) if mixed else (2, 3)
-    outputs = _outputs(root, mode)
-    if fallback:
-        forward(4, decode)
-        window = profiler.stop_window()
-        assert window["persisted_eager"] == (1 if mixed else 2)
-        assert window["persisted_payloads"] == int(mixed)
-        assert window["dropped_metadata"] == 0
-        saved = [path.read_bytes() for path in outputs]
-        from tokenspeed_kernel.profile_nsys import (
-            merge_forward_binding,
-            read_eager_sidecar,
-        )
-
-        rows = [
-            json.loads(line)
-            for line in (root / "rank-0.replays.jsonl").read_text().splitlines()
-        ]
-        ready = {
-            row["step_id"]: row
-            for row in rows
-            if row["event"] == "device_results_ready"
-        }
-        for row in rows:
-            if row["event"] == "forward_identity_bound":
-                merge_forward_binding(ready[row["step_id"]], row)
-        assert sorted(row["forward_id"] for row in ready.values()) == [20, 30]
-        for row in ready.values():
-            if row.get("eager_sidecar") is not None:
-                report = read_eager_sidecar(
-                    row, config_sha256=window["profile_config_sha256"]
-                )
-                assert report["eager_step"]["serving_step"] == row["serving_step"]
-    else:
-        saved = [path.read_bytes() for path in outputs]
-        forward(4, decode)
-        assert [path.read_bytes() for path in outputs] == saved
-        profiler.stop_window()
-    assert not (root / "rank-0.step-4.eager.json").exists()
-    stream.synchronize()
-    torch.testing.assert_close(prefill_output, reference(prefill), rtol=0.01, atol=2e-5)
-    torch.testing.assert_close(decode_output, reference(decode), rtol=0.01, atol=2e-5)
-    reports = [json.loads(content) for content in saved]
-    for report in reports:
-        assert report["device_analysis"]["thread_id"] == threading.get_native_id()
-        assert report["device_analysis"]["nvtx_payload_type"] == "int64"
-        assert {layer["layer_id"] for layer in report["layers"]} >= {0, 1}
-    ops = [op for report in reports for op in report["ops"]]
-    assert {op["iter_id"] for op in ops} == set(expected_steps)
-    for step in expected_steps:
-        step_ops = [op for op in ops if op["iter_id"] == step]
-        for op in step_ops:
-            args = op["scalar_args"]
-            assert args["logical_batch"] == 1
-            assert (
-                args["query_width"]
-                == args["logical_tokens"]
-                == (32 if step == 2 else 1)
-            )
-        assert Counter(op["implementation"] for op in step_ops) == {
-            "torch_mm": 4,
-            "silu_and_mul": 2,
-        }
-
-
-@pytest.mark.parametrize("mode", ["eager", "graph-fallback", "mixed"])
-def test_qwen_shared_expert_native_timeline(tmp_path, mode):
-    nsys = os.environ.get("TOKENSPEED_TEST_NSYS")
-    if not nsys or not torch.cuda.is_available() or torch.version.hip is not None:
-        pytest.skip("Requires NVIDIA CUDA and TOKENSPEED_TEST_NSYS (2026.5+)")
-    root = tmp_path
-    hardware = _hardware(root, compute={"bf16_tensor": 1e12}, hbm=1e12)
-    config = _profile_config(
-        root,
-        hardware,
-        run_id="qwen-shared-expert",
-        window=(2, 2, 256),
-        policy="logical_io_once",
-    )
-    if mode == "mixed":
-        cuda_runtime = os.environ.get("TOKENSPEED_TEST_CUDA_RUNTIME")
-        cupti = os.environ.get("TOKENSPEED_TEST_CUPTI")
-        if not cuda_runtime or not cupti:
-            pytest.skip(
-                "Mixed native proof needs exact CUDA runtime and profiler CUPTI paths"
-            )
-        config.update(cuda_runtime_library=cuda_runtime, cupti_library=cupti)
-    elif mode == "graph-fallback":
-        config.update(cuda_runtime_library="libcudart.so", cupti_library="libcupti.so")
-    (root / "capture.json").write_text(json.dumps(config))
-    repo = Path(__file__).resolve().parents[2]
-    env = dict(
-        os.environ,
-        PYTHONPATH=os.pathsep.join(
-            [str(repo / "python"), str(repo / "tokenspeed-kernel/python")]
-        ),
-        TOKENSPEED_TIMELINE_CONFIG=str(root / "capture.json"),
-    )
-    command = [
-        nsys,
-        "profile",
-        "--trace=cuda,nvtx",
-        *(["--cuda-graph-trace=node"] if mode == "mixed" else []),
-        "--sample=none",
-        "--cpuctxsw=none",
-        f"--output={root / 'timeline'}",
-        sys.executable,
-        str(Path(__file__).resolve()),
-        str(root),
-        mode,
-    ]
-    try:
-        subprocess.run(
-            command, env=env, check=True, capture_output=True, text=True, timeout=240
-        )
-    except subprocess.CalledProcessError as error:
-        pytest.fail(
-            f"Nsight workload exited {error.returncode}\n"
-            f"stdout:\n{error.stdout}\nstderr:\n{error.stderr}"
-        )
-    if mode == "mixed":
-        report = finalize_graph_nsight(
-            nsys=nsys,
-            trace=root / "timeline.nsys-rep",
-            replays=root / "rank-0.replays.jsonl",
-            window=root / "rank-0.window.json",
-            output=root / "mixed.metrics.json",
-            hbm_policy="logical_io_once",
-            hardware=None,
-            registry=None,
-        )
-        assert report["collector_window"]["dropped_steps"] == []
-        # The asynchronous writer can persist Graph metadata before an earlier eager step.
-        eager, graph = sorted(report["steps"], key=lambda step: step["serving_step"])
-        assert (eager["serving_step"], graph["serving_step"]) == (2, 3)
-        assert eager["attribution_mode"] == "eager_nvtx_gpu_projection"
-        assert graph["attribution_mode"] == "cuda_graph_node_ids"
-        assert eager["forward_id"] == 20 and graph["forward_id"] == 30
-        for step in (eager, graph):
-            assert step["scope_kinds"] == ["layer", "model", "op"]
-            assert step["attributed_layer_ids"] == [0, 1]
-        return
-    metadata_files = _outputs(root, mode)
-    reports = [
-        finalize_nsight(
-            nsys=nsys,
-            trace=root / "timeline.nsys-rep",
-            metadata=metadata,
-            output=metadata.with_suffix(".nsight.json"),
-        )
-        for metadata in metadata_files
-    ]
-    subprocess.run(
-        [
-            nsys,
-            "stats",
-            "--report=nvtx_gpu_proj_trace",
-            "--format=csv",
-            f"--output={root / 'projection'}",
-            str(root / "timeline.nsys-rep"),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    with (root / "projection_nvtx_gpu_proj_trace.csv").open() as source:
-        projected = {int(row["RangeId"]): row for row in csv.DictReader(source)}
-    with sqlite3.connect(f"file:{root / 'timeline.sqlite'}?mode=ro", uri=True) as db:
-        events = {event[0]: event[1:] for event in db.execute("""
-                SELECT n.rowid, n.eventType, n.globalTid, COALESCE(s.value, n.text),
-                       n.int64Value
-                FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId = s.id
-                WHERE n.int64Value IS NOT NULL
-                """)}
-    for report, metadata in zip(reports, metadata_files, strict=True):
-        rows = report["device_analysis"]["scopes"]
-        assert len(rows) == len(report["ops"]) + len(report["layers"])
-        assert {op["implementation"] for op in report["ops"]} == {
-            "torch_mm",
-            "silu_and_mul",
-        }
-        # CUDA dense torch_mm records its BLAS compute_type contract for BF16/FP16/FP32.
-        mm_scopes = {
-            op["trace_label"]
-            for op in report["ops"]
-            if op["implementation"] == "torch_mm"
-        }
-        mm_rows = [row for row in rows if row["trace_label"] in mm_scopes]
-        assert len(mm_rows) == len(mm_scopes)
-        assert all(row["mfu"] is not None and row["mfu"] > 0 for row in mm_rows)
-        assert any(
-            row["estimated_mbu"] is not None and row["estimated_mbu"] > 0
-            for row in rows
-        )
-        sidecar = json.loads(metadata.read_text())["device_analysis"]
-        scopes = {item["trace_label"]: item for item in sidecar["scopes"]}
-        for row in rows:
-            range_id = row["nsight_range_id"]
-            event_type, global_tid, label, payload = events[range_id]
-            assert event_type == 59
-            assert global_tid % (1 << 24) == sidecar["thread_id"]
-            assert label == row["native_nvtx_label"]
-            assert payload == scopes[row["trace_label"]]["nvtx_id"]
-            native = projected[range_id]
-            assert native["Name"] == f"TokenSpeed:{label}"
-            assert row["gpu_duration_ns"] == int(native["Projected Duration (ns)"])
-            assert int(native["TID"]) == sidecar["thread_id"]
-            assert int(native["NumGPUOps"]) >= 1
-            text = row["nvtx_label"]
-            if row["kind"] != "op":
-                prefix = "Model" if row["layer_id"] is None else f"L{row['layer_id']}"
-                assert text.startswith(f"{prefix} | ")
-            for metric in ("MFU=", "Est.MBU(HBM)=", "AI=", "roofline="):
-                assert metric in text
-
-
-if __name__ == "__main__":
-    _workload(Path(sys.argv[1]), sys.argv[2])
-
-
 @pytest.fixture
 def cpu_gpu_allocations(monkeypatch):
-    # Only GPU/pinned allocation unavailable on this CPU host is replaced.
+    # Only GPU/pinned allocation unavailable on CPU hosts is replaced.
     def on_cpu(factory):
         def allocate(*args, **kwargs):
             kwargs.pop("device", None)
@@ -501,9 +134,7 @@ def cpu_gpu_allocations(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
 
-def test_result_exact_sync_gate_and_late_identity_drop_reconciliation(
-    tmp_path, cpu_gpu_allocations
-):
+def test_result_exact_sync_gate(tmp_path, cpu_gpu_allocations):
     class ResultEvent:
         def __init__(self):
             self.waits = 0
@@ -532,7 +163,6 @@ def test_result_exact_sync_gate_and_late_identity_drop_reconciliation(
         torch.tensor([1]), copy_event=event, profile_identity=step
     )
     result.sync()
-    step.bind_forward_id(200)
     with pytest.raises(RuntimeError, match="exactly once"):
         result.sync()
     rows = [
@@ -544,12 +174,8 @@ def test_result_exact_sync_gate_and_late_identity_drop_reconciliation(
         and state["dropped_metadata"] == 1
         and state["unresolved_result_metadata"] == 0
     )
-    assert rows[0]["forward_id"] is None and rows[1]["forward_id"] == 200
-    assert (
-        rows[0]["request_ids"] == ["rid"]
-        and rows[1]["event"] == "forward_identity_bound"
-    )
-    assert state["writer_error"] is None and state["persisted_payloads"] == 0
+    assert rows[0]["request_ids"] == ["rid"]
+    assert state["writer_error"] is None
     collector.close()
 
 
@@ -566,6 +192,7 @@ def test_runtime_window_stop_manifest_and_config_snapshot(
             run_id="window",
             window=(1, 1, 16),
             policy="unavailable",
+            backend="torch",
         )
     )
     profile = RuntimeUtilizationProfile(
@@ -578,7 +205,6 @@ def test_runtime_window_stop_manifest_and_config_snapshot(
     step = profile.begin_step(step=20, request_ids=("measured",), pool_indices=(2,))
     event = object()
     step.unavailable("prefill_graph_capture_not_observed")
-    step.bind_forward_id(200)
     step.bind_result_event(event)
     step.device_results_ready(event)
     state = profile.stop_window()
@@ -595,103 +221,7 @@ def test_runtime_window_stop_manifest_and_config_snapshot(
     assert (
         profile.begin_step(step=21, request_ids=("after",), pool_indices=(2,)) is None
     )
-    profile._replays.close()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-def test_eager_early_stop_window_restores_declared_stream(tmp_path, monkeypatch):
-    from tokenspeed_kernel import profile_nvtx
-
-    class FakeDomain:
-        def push_range(self, *_args, **_kwargs):
-            pass
-
-        def pop_range(self):
-            pass
-
-    monkeypatch.setattr(profile_nvtx, "_nvtx_domain", lambda: FakeDomain())
-    model = torch.nn.Module()
-    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
-    hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
-    config = UtilizationProfileConfig(
-        **_profile_config(
-            tmp_path / "eager-early-stop",
-            hardware,
-            run_id="eager-early-stop",
-            window=(1, 3, 16),
-            policy="unavailable",
-        )
-    )
-    profile = RuntimeUtilizationProfile(
-        config, model=model, model_id="fixture", rank=0, graph_enabled=False
-    )
-    profile.start_window()
-    step = profile.begin_step(step=1, request_ids=("req-1",), pool_indices=(0,))
-    exec_stream = torch.cuda.Stream()
-    with torch.cuda.stream(exec_stream):
-        with profile.iteration(step=1, identity=step):
-            model.layers[0](torch.ones(1, device="cuda"))
-    # Calling stop_window() from the default stream must switch back to exec_stream.
-    assert torch.cuda.current_stream() != exec_stream
-    state = profile.stop_window()
-    assert (tmp_path / "eager-early-stop/rank-0.metrics.json").is_file()
-    assert (tmp_path / "eager-early-stop/rank-0.window.json").is_file()
-    assert state["observed_serving_steps"] == 1
-    profile._replays.close()
-
-
-def test_graph_mode_prefill_unavailable_step_skips_eager_sidecar(
-    tmp_path, monkeypatch, cpu_gpu_allocations
-):
-    from contextlib import nullcontext
-
-    from tokenspeed.runtime.execution import utilization_profile as up_mod
-
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
-    monkeypatch.setattr(up_mod, "NvtxTimeline", lambda *a, **kw: nullcontext())
-    model = torch.nn.Module()
-    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
-    hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
-    config = UtilizationProfileConfig(
-        **_profile_config(
-            tmp_path / "prefill-unavail",
-            hardware,
-            run_id="prefill-unavail",
-            window=(1, 1, 16),
-            policy="unavailable",
-        )
-    )
-    profile = RuntimeUtilizationProfile(
-        config, model=model, model_id="fixture", rank=0, graph_enabled=True
-    )
-    profile.start_window()
-    step = profile.begin_step(step=5, request_ids=("req-5",), pool_indices=(0,))
-    with profile.iteration(step=5, identity=step):
-        with profile.eager(
-            batch_size=1,
-            input_tokens=4,
-            decode_query_width=None,
-            query_sharded=False,
-        ):
-            step.unavailable("prefill_graph_capture_not_observed")
-    assert step.eager_timeline is None
-    event = object()
-    step.bind_forward_id(55)
-    step.bind_result_event(event)
-    step.device_results_ready(event)
-    state = profile.stop_window()
-    assert state["persisted_eager"] == 0
-    rows = [
-        json.loads(line)
-        for line in (tmp_path / "prefill-unavail/rank-0.replays.jsonl")
-        .read_text()
-        .splitlines()
-    ]
-    ready_rows = [row for row in rows if row.get("event") == "device_results_ready"]
-    assert len(ready_rows) == 1
-    assert ready_rows[0]["unavailable_reason"] == "prefill_graph_capture_not_observed"
-    assert "eager_sidecar" not in ready_rows[0]
-    profile._replays.close()
+    profile.close()
 
 
 def test_capture_allocates_storage_inside_supplied_region_before_body(
@@ -709,6 +239,7 @@ def test_capture_allocates_storage_inside_supplied_region_before_body(
             run_id="capture-region",
             window=(1, 1, 16),
             policy="unavailable",
+            backend="torch",
         )
     )
     profile = RuntimeUtilizationProfile(
@@ -748,24 +279,25 @@ def test_capture_allocates_storage_inside_supplied_region_before_body(
     assert ("default", 1) in profile._captures
     profile.release_graphs()
     assert not profile._captures
-    profile._replays.close()
+    profile.close()
 
 
 def test_torch_backend_validation_rejects_graph_mode_and_unknown_backend(
     tmp_path, monkeypatch
 ):
     hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
-    with pytest.raises(ValueError, match="backend must be 'torch', 'nvtx', or 'cupti'"):
-        UtilizationProfileConfig(
-            **_profile_config(
-                tmp_path / "bad-backend",
-                hardware,
-                run_id="bad",
-                window=(1, 1, 16),
-                policy="logical_io_once",
-                backend="invalid",
+    for bad in ("invalid", "nvtx"):
+        with pytest.raises(ValueError, match="backend must be 'torch' or 'cupti'"):
+            UtilizationProfileConfig(
+                **_profile_config(
+                    tmp_path / f"bad-{bad}",
+                    hardware,
+                    run_id=f"bad-{bad}",
+                    window=(1, 1, 16),
+                    policy="logical_io_once",
+                    backend=bad,
+                )
             )
-        )
     cfg_path = tmp_path / "torch-config.json"
     cfg_path.write_text(
         json.dumps(
@@ -875,11 +407,13 @@ def test_torch_backend_annotates_profiler_trace_with_op_and_layer_mfu_mbu(
         assert event["args"]["estimated_hbm_bytes"] > 0
         assert event["args"]["arithmetic_intensity_flops_per_byte"] > 0
         assert event["args"]["roofline"]
+        if event["args"]["kind"] == "layer":
+            assert event["args"]["model_name"] == "ToyModel"
 
     summary = json.loads(summary_path.read_text())
     assert summary["schema"] == "tokenspeed.torch_utilization/v1"
     assert len(summary["scopes"]) == len(annotated["tokenspeed"]["scopes"])
-    profile._replays.close()
+    profile.close()
 
 
 def test_profiler_rejects_torch_utilization_without_cpu_and_gpu_activities(
@@ -988,7 +522,6 @@ def test_torch_session_enforces_max_metadata_bytes_budget():
         target = {}
         session.snapshot_integer_values(torch.arange(8, dtype=torch.int32), target, "a")
         assert target["a"] == tuple(range(8))
-        # Simulate a CUDA snapshot exceeding budget without requiring a GPU transfer.
         big = torch.arange(8, dtype=torch.int32)
         if torch.cuda.is_available():
             target2 = {}
@@ -997,17 +530,19 @@ def test_torch_session_enforces_max_metadata_bytes_budget():
             assert session._unavailable_snapshots
 
 
-def test_non_layer_submodules_are_not_labeled_as_model(tmp_path):
+def test_non_layer_submodules_and_draft_model_name_disambiguation(tmp_path):
     class ToyBackbone(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.layers = torch.nn.ModuleList([torch.nn.Identity()])
+            self.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
             self.norm = torch.nn.Identity()
 
         def forward(self, x):
-            return self.norm(self.layers[0](x))
+            for layer in self.layers:
+                x = layer(x)
+            return self.norm(x)
 
-    class ToyRoot(torch.nn.Module):
+    class TargetRoot(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.model = ToyBackbone()
@@ -1015,7 +550,18 @@ def test_non_layer_submodules_are_not_labeled_as_model(tmp_path):
         def forward(self, x):
             return self.model(x)
 
-    root = ToyRoot()
+    class DraftRoot(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    root = TargetRoot()
+    draft = DraftRoot()
     hardware = _hardware(tmp_path, compute={"bf16_tensor": 1e12}, hbm=1e12)
     config = UtilizationProfileConfig(
         **{
@@ -1034,11 +580,76 @@ def test_non_layer_submodules_are_not_labeled_as_model(tmp_path):
         config, model=root, model_id="toy", rank=0, graph_enabled=False
     )
     root_modules = [(m, lid, name) for m, lid, name in profile.modules if lid is None]
-    assert root_modules == [(root, None, "ToyRoot")]
+    assert root_modules == [(root, None, "TargetRoot")]
     assert [name for _, lid, name in profile.modules if lid is not None] == [
-        "model.layers.0"
+        "model.layers.0",
+        "model.layers.1",
     ]
+
+    profile.attach_draft_model(draft)
+    with_names = profile._modules_with_model_names()
+    target_layers = [(lid, mname) for _, lid, name, mname in with_names if name.startswith("model.layers.")]
+    draft_layers = [(lid, mname) for _, lid, name, mname in with_names if name.startswith("draft.layers.")]
+    assert target_layers == [(0, "TargetRoot"), (1, "TargetRoot")]
+    assert draft_layers == [(0, "DraftRoot"), (1, "DraftRoot")]
+    # Target layer 0..1 and Draft layer 0..1 share layer_id but never collide on (model_name, layer_id).
+    assert set(target_layers).isdisjoint(draft_layers)
     profile.close()
+
+
+def test_non_profiler_mode_fast_path_skips_preparers():
+    from tokenspeed_kernel.op_profile import (
+        OpProfile,
+        observer_scope,
+        profile_function,
+        profile_session_active,
+    )
+
+    called = 0
+
+    def preparer(_args):
+        nonlocal called
+        called += 1
+
+    @profile_function("gemm", "noop", profile=OpProfile("none", metadata_preparer=preparer))
+    def fast_op(x):
+        return x + 1
+
+    assert not profile_session_active()
+    with observer_scope():
+        out = fast_op(41)
+    assert out == 42
+    assert called == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Requires NVIDIA CUDA",
+)
+def test_moe_summarize_local_routes_triton_single_kernel_and_graph_safe():
+    from tokenspeed.runtime.layers.moe.expert import _summarize_local_routes_tensor
+
+    torch.manual_seed(0)
+    topk_ids = torch.randint(0, 128, (2048, 8), dtype=torch.int32, device="cuda")
+    first_local, num_local = 32, 32
+
+    # Reference count on CPU.
+    flat = topk_ids.cpu().view(-1)
+    local = flat[(flat >= first_local) & (flat < first_local + num_local)]
+    expected = [int(local.numel()), int(local.unique().numel())]
+
+    # Warmup compile, then verify exact output + CUDA Graph capture safety.
+    out = _summarize_local_routes_tensor(topk_ids, first_local, num_local)
+    assert out.tolist() == expected
+
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            g_out = _summarize_local_routes_tensor(topk_ids, first_local, num_local)
+        g.replay()
+    torch.cuda.synchronize()
+    assert g_out.tolist() == expected
 
 
 @pytest.mark.skipif(
@@ -1065,11 +676,34 @@ def test_cupti_backend_profiles_multibatch_cuda_graph_and_eager_perfetto(tmp_pat
     script = f"""
 import gzip, json, torch
 from pathlib import Path
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    observer_scope,
+    prepare_torch_dense_gemm_metadata,
+    profile_function,
+    record_integer_selection,
+)
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed.runtime.execution.utilization_profile import (
     RuntimeUtilizationProfile,
     UtilizationProfileConfig,
 )
+
+def _prep_sel(args):
+    prepare_torch_dense_gemm_metadata(args)
+    x = args["x"]
+    def _prod():
+        with observer_scope():
+            return (x.sum(dim=-1) > 0).sum(dtype=torch.int64).view(1)
+    record_integer_selection("toy_sel", _prod)
+
+@profile_function(
+    "gemm",
+    "mm_with_sel",
+    profile=OpProfile("torch_mm.v1", metadata_preparer=_prep_sel),
+)
+def mm_with_sel(A, B, *, x):
+    return mm(A, B, out_dtype=torch.bfloat16)
 
 class ToyLayer(torch.nn.Module):
     def __init__(self, width=512):
@@ -1078,7 +712,7 @@ class ToyLayer(torch.nn.Module):
             torch.randn(width, width, device="cuda", dtype=torch.bfloat16) * 0.02
         )
     def forward(self, x):
-        return mm(x, self.weight, out_dtype=torch.bfloat16)
+        return mm_with_sel(x, self.weight, x=x)
 
 class ToyModel(torch.nn.Module):
     def __init__(self, n_layers=2, width=512):
@@ -1111,6 +745,8 @@ try:
         with torch.cuda.graph(graph):
             _ = model(x_decode)
     assert ("default", 16) in profile._captures
+    cap_report = json.loads(profile._captures[("default", 16)].output.read_text())
+    assert len(cap_report["observer_graph_node_ids"]) > 0
     graph.replay()
     torch.cuda.synchronize()
 
@@ -1144,16 +780,24 @@ try:
     summary = json.loads((Path({str(out_dir)!r}) / "rank-0.cupti-utilization.json").read_text())
     assert summary["replays"] == 2
     assert summary["gpu_events"] >= 6
+    # Observer kernels/copies must be classified as observer_overhead and excluded from uncovered kernels.
+    assert summary["observer_overhead_count"] > 0
+    assert summary["uncovered_kernel_count"] == 0
     modes = {{r["execution_mode"] for r in summary["scopes"]}}
     assert modes == {{"eager", "cuda_graph_replay"}}
     for row in summary["scopes"]:
         assert row["gpu_duration_ns"] > 0
+        if row["kind"] == "layer":
+            assert row["model_name"] == "ToyModel"
         assert row["mfu_total"] is not None and row["mfu_total"] > 0
         assert row["estimated_mbu"] is not None and row["estimated_mbu"] > 0
     with gzip.open(trace_path, "rt") as f:
         trace = json.load(f)
     ts_evs = [e for e in trace["traceEvents"] if e.get("cat") == "tokenspeed"]
+    obs_evs = [e for e in trace["traceEvents"] if e.get("cat") == "observer_overhead"]
     assert len(ts_evs) == len(summary["scopes"])
+    assert len(obs_evs) == summary["observer_overhead_count"]
+    assert all(e["args"].get("observer_overhead") is True for e in obs_evs)
 finally:
     profile.close()
 """

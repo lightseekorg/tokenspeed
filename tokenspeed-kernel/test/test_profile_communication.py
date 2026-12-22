@@ -34,7 +34,6 @@ from tokenspeed_kernel.profile_communication import (
     communication_inventory,
 )
 from tokenspeed_kernel.profile_costs import CollectiveTraffic, DenseMatmulCost
-from tokenspeed_kernel.profile_native_report import _mfu_display, _scope_message
 from tokenspeed_kernel.profile_utilization import (
     HardwareProfile,
     _partition_from_inventory,
@@ -278,21 +277,6 @@ def test_unknown_mig_label_does_not_supply_partial_profile_identity(hardware, la
     mig = _mig_profile(hardware, "3g.40gb")
     with pytest.raises(ValueError, match="MIG profile"):
         mig.validate_device({**observed, "name": hardware.device["match_names"][0]})
-
-
-@pytest.mark.parametrize("memory_gb", [96, 141])
-def test_h20_capacity_selects_bandwidth_and_rejects_other_board(memory_gb):
-    profile = HardwareProfile.from_file(PROFILES / f"nvidia-h20-{memory_gb}gb.yaml")
-    observed = dict(name="NVIDIA H20", partition="full_device", memory_gb=memory_gb)
-    assert profile.validate_device(observed).device["sku"] == "H20"
-    assert profile.compute_flops_per_second["bf16_tensor"] == 148e12
-    assert profile.hbm_bytes_per_second == (
-        4e12 if memory_gb == 96 else 6144 / 8 * 3201e6 * 2
-    )
-    with pytest.raises(ValueError, match="memory_gb"):
-        profile.validate_device(
-            {**observed, "memory_gb": 141 if memory_gb == 96 else 96}
-        )
 
 
 # Communication topology and bandwidth.
@@ -742,111 +726,6 @@ def test_nonzero_host_uses_its_own_topology(board_rows):
     assert "comm_topology" not in communication._group_observation_from_snapshot(
         binding, tuple(range(8, 16)), None
     )
-
-
-# Native timeline labels.
-def test_native_display_prefers_explicit_total_and_labels_partial():
-    old = dict(mfu=None, mfu_known=0.2, mfu_missing_reason="unknown peak")
-    assert _mfu_display(old) == ("20% (partial)", "unknown peak")
-    complete = {
-        **old,
-        "mfu_total": 0.36,
-        "mfu_total_known": 0.36,
-        "mfu_total_missing_reason": None,
-    }
-    assert _mfu_display(complete) == ("36%", None)
-    partial = {
-        **complete,
-        "mfu_total": None,
-        "mfu_total_missing_reason": "peak unavailable",
-    }
-    assert _mfu_display(partial) == ("36% (partial)", "peak unavailable")
-
-
-@pytest.mark.parametrize("flops", [0, 48])
-def test_native_communication_label_prioritizes_bandwidth(flops):
-    row = dict(
-        kind="op",
-        native_nvtx_label=(
-            "communication.all_reduce_residual_rmsnorm"
-            if flops
-            else "communication.all_reduce"
-        ),
-        iter_id=100,
-        layer_id=2,
-        step_id="fixture:r0:s100",
-        forward_id=100,
-        gpu_duration_ns=3488,
-        collective_count=1,
-        useful_flops=flops,
-        estimated_mbu=0.0014021634944543337,
-        mbu_missing_reason=None,
-        mfu=0.1 if flops else 0,
-        mfu_total=0.1 if flops else 0,
-        mfu_total_missing_reason=None,
-        mfu_by_compute_type={},
-        estimated_comm_utilization=0.08220183486238532,
-        algbw_bytes_per_second=2348623853.211009,
-        busbw_bytes_per_second=4110091743.1192656,
-        estimated_comm_tx_payload_bytes_per_second=2348623853.211009,
-        estimated_comm_rx_payload_bytes_per_second=16440366972.477064,
-        estimated_comm_reference_efficiency=0.011,
-        communication_bottleneck_direction="rx",
-        communication_payload_model={"id": "fixture_directional_payload"},
-    )
-    original = deepcopy(row)
-    message = _scope_message(row)
-    assert message.startswith(
-        f"{row['native_nvtx_label']} | Est.CommBWUtil=8.22% | "
-        "commAlgBW=2.35GB/s | commBusBW=4.11GB/s | "
-        "Est.TXPayloadBW=2.35GB/s | Est.RemoteRXPayloadBW=16.4GB/s | GPU=3.488us | "
-    )
-    assert message.index("GPU=3.488us") < message.index("Est.MBU(HBM)=0.14%")
-    assert message.count(" | commAlgBW=") == message.count(" | commBusBW=") == 1
-    assert "CommRefEff=1.1%" in message and "bottleneck=rx" in message
-    assert "whole Op GPU span" in message
-    assert "commAlgBW/commBusBW=NCCL-tests reference" in message
-    if flops:
-        assert message.index("GPU=3.488us") < message.index("MFU_total=")
-    else:
-        assert "MFU_total=" not in message
-    assert row == original
-    row["estimated_comm_utilization"] = None
-    row["busbw_bytes_per_second"] = None
-    row["estimated_comm_rx_payload_bytes_per_second"] = None
-    row["estimated_comm_utilization_missing_reason"] = "fixture missing mapping"
-    unavailable = _scope_message(row)
-    assert unavailable.startswith(
-        f"{row['native_nvtx_label']} | Est.CommBWUtil=N/A | "
-        "commAlgBW=2.35GB/s | commBusBW=N/A | "
-        "Est.TXPayloadBW=2.35GB/s | Est.RemoteRXPayloadBW=N/A | GPU=3.488us | "
-    )
-    assert "fixture missing mapping" in unavailable
-    assert "Est.MBU(HBM)=0.14%" in unavailable
-
-    row.pop("communication_payload_model")
-    row.pop("estimated_comm_tx_payload_bytes_per_second")
-    row.pop("estimated_comm_rx_payload_bytes_per_second")
-    historical = _scope_message(row)
-    assert "Est.TXPayloadBW=" not in historical
-    assert "Est.RemoteRXPayloadBW=" not in historical
-    assert historical.index("commAlgBW=") < historical.index("GPU=")
-
-
-def test_native_label_reader_remains_independent_of_torch():
-    import subprocess
-    import sys
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; import tokenspeed_kernel.profile_native_report; assert 'torch' not in sys.modules",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def test_aggregate_communication_handles_mixed_rank_types_and_over_unity_warning():

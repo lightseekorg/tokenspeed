@@ -187,7 +187,7 @@ class CpuDevice:
     def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def admit(self, rows): pass
-    def execute(self, plan, dp, ngram, grammar, logprobs, history, retirement_id, forward_id):
+    def execute(self, plan, dp, ngram, grammar, logprobs, history):
         rows = sum(len(batch.request_ids) for batch in plan.forward)
         if not self.stopped:
             self.stopped = True

@@ -244,8 +244,8 @@ def _probe(device) -> dict:
             }
         rates = (
             {
-                int(l): float(r) * 1e9
-                for l, r in re.findall(
+                int(link_idx): float(rate) * 1e9
+                for link_idx, rate in re.findall(
                     r"Link\s+(\d+):\s+([0-9.]+)\s+GB/s", result["link_status"]["stdout"]
                 )
             }
@@ -441,14 +441,14 @@ def _nvlink_group(
             or own is None
             or type(sw_type) is not int
             or any(
-                l.get("remote_device_type") != sw_type
-                or not isinstance(l.get("remote_pci"), str)
-                or not l["remote_pci"]
-                for l in active
+                link.get("remote_device_type") != sw_type
+                or not isinstance(link.get("remote_pci"), str)
+                or not link["remote_pci"]
+                for link in active
             )
         ):
             return None
-        switches.append({l["remote_pci"] for l in active})
+        switches.append({link["remote_pci"] for link in active})
         for idx in indices:
             if idx == row["physical_index"]:
                 continue
@@ -502,7 +502,7 @@ def _group_observation_from_snapshot(
             comm_placement="single_node" if len(set(hosts)) == 1 else "multi_node",
         )
     active = [_active_links(r) for r in rows]
-    rates = [[l.get("raw_status_bytes_per_second") for l in ls] for ls in active]
+    rates = [[link.get("raw_status_bytes_per_second") for link in ls] for ls in active]
     if all(rates) and all(type(v) in (int, float) for row in rates for v in row):
         result.update(
             comm_rank_active_link_counts=tuple(len(ls) for ls in active),
@@ -510,8 +510,8 @@ def _group_observation_from_snapshot(
             comm_link_source=f"{src}#rank_evidence.links+link_status",
         )
         if all(
-            all(type(l.get("version")) is int for l in ls)
-            and len({l["version"] for l in ls}) == 1
+            all(type(link.get("version")) is int for link in ls)
+            and len({link["version"] for link in ls}) == 1
             for ls in active
         ):
             result["comm_rank_link_versions"] = tuple(ls[0]["version"] for ls in active)
@@ -534,8 +534,8 @@ def _group_observation_from_snapshot(
             and type(r.get("full_device")) is bool
             and isinstance(r.get("nvml_uuid"), str)
             and r["nvml_uuid"].lower() == r.get("uuid", "").lower()
-            and all(type(l.get("link")) is int and l["link"] >= 0 for l in ls)
-            and len({l["link"] for l in ls}) == len(ls)
+            and all(type(link.get("link")) is int and link["link"] >= 0 for link in ls)
+            and len({link["link"] for link in ls}) == len(ls)
             for r, ls in zip(rows, active, strict=True)
         ):
             result.update(

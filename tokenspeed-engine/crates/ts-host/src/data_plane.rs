@@ -1195,8 +1195,8 @@ fn run(
                 )
             });
             let history = history.map(|seeds| (seeds.slots, seeds.prefix_lengths, seeds.tokens));
-            let launched = plane
-                .call_method1(
+            let launched = if let Some(retirement_id) = retirement_id {
+                plane.call_method1(
                     "execute",
                     (
                         plan,
@@ -1206,10 +1206,15 @@ fn run(
                         logprobs,
                         history,
                         retirement_id,
-                        forward,
                     ),
                 )
-                .map_err(python)?;
+            } else {
+                plane.call_method1(
+                    "execute",
+                    (plan, dp, ngram, grammar_advance, logprobs, history),
+                )
+            }
+            .map_err(python)?;
             if let Some(streams) = streams {
                 py.detach(|| streams.after_execute())?;
             }

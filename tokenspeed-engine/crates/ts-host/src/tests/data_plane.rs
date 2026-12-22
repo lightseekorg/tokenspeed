@@ -568,7 +568,6 @@ class Plane:
     def __init__(self):
         self.calls = []
         self.admissions = []
-        self.dispatch_ids = []
         self.next_token = 100
         self.held = None
         self.unblock = threading.Event()
@@ -611,9 +610,8 @@ class Plane:
     def admit(self, rows):
         self.admissions.extend(rows)
 
-    def execute(self, plan, dp, ngram, grammar_advance, logprobs, history, retirement_id, forward_id):
+    def execute(self, plan, dp, ngram, grammar_advance, logprobs, history):
         self.note("execute")
-        self.dispatch_ids.append((retirement_id, forward_id))
         token = self.next_token
         self.next_token += 1
         if token == self.held and not self.unblock.wait(timeout=10):
@@ -883,7 +881,6 @@ fn the_forward_thread_runs_the_queue_and_the_control_thread_its_queries() {
     let batch = batch();
     let dispatch = Dispatch {
         forward: Some(&batch),
-        retirement_id: Some(42),
         ..Dispatch::default()
     };
     let mut data_plane = start(&plane);
@@ -892,15 +889,6 @@ fn the_forward_thread_runs_the_queue_and_the_control_thread_its_queries() {
         .unwrap()
         .unwrap();
     assert_eq!(data_plane.complete(forward).unwrap().output_tokens, [100]);
-    let dispatch_ids: Vec<(Option<u64>, Option<ForwardId>)> = Python::attach(|py| {
-        plane
-            .bind(py)
-            .getattr("dispatch_ids")
-            .unwrap()
-            .extract()
-            .unwrap()
-    });
-    assert_eq!(dispatch_ids, [(Some(42), Some(forward))]);
     let polled = data_plane.poll_cache_events().unwrap();
     assert_eq!(polled.len(), 1);
     data_plane.release(&["r".to_owned()], None).unwrap();

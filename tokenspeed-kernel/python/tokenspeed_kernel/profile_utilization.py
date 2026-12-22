@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Cost and timing aggregation shared by metadata export and NVTX labels."""
+"""Cost and timing aggregation shared by Torch and CUPTI utilization timelines."""
 
 from __future__ import annotations
 
@@ -36,12 +36,66 @@ from pathlib import Path
 from typing import Any
 
 from tokenspeed_kernel.profile_costs import CollectiveTraffic
-from tokenspeed_kernel.profile_native_report import (
-    communication_diagnostics,
-    communication_rates,
-    communication_utilization_label,
-    roofline_label,
-)
+
+
+def roofline_label(metrics: dict) -> str:
+    """Compare ideal compute, IO and communication times over a common GPU span."""
+    flops, size = metrics.get("useful_flops"), metrics.get("estimated_hbm_bytes")
+    intensity = (
+        f"{flops / size:.4g}"
+        if size is not None and size > 0 and flops is not None
+        else "N/A"
+    )
+    fractions = {
+        "compute": metrics.get("mfu_total"),
+        "HBM": metrics.get("estimated_mbu"),
+    }
+    if metrics.get("collective_count") or metrics.get("comm_unavailable_reason"):
+        fractions["communication"] = metrics.get("estimated_comm_utilization")
+    limit = "N/A"
+    if None not in fractions.values() and max(fractions.values()) > 0:
+        peak = max(fractions.values())
+        limit = "+".join(k for k, v in fractions.items() if v == peak)
+    return f"AI={intensity} FLOP/B | roofline={limit}"
+
+
+def communication_utilization_label(metrics: dict) -> str:
+    value = metrics.get("estimated_comm_utilization")
+    return "Est.CommBWUtil=" + ("N/A" if value is None else f"{value * 100:.3g}%")
+
+
+def communication_rates(row: dict, *, directional: bool):
+    """Format the collective rates shared by timeline exporters."""
+    rates = (
+        ("algbw_bytes_per_second", "commAlgBW"),
+        ("busbw_bytes_per_second", "commBusBW"),
+    )
+    directional_rates = (
+        ("estimated_comm_tx_payload_bytes_per_second", "Est.TXPayloadBW"),
+        ("estimated_comm_rx_payload_bytes_per_second", "Est.RemoteRXPayloadBW"),
+    )
+    if directional and (
+        row.get("communication_payload_model")
+        or any(row.get(key) is not None for key, _ in directional_rates)
+    ):
+        rates += directional_rates
+    for key, title in rates:
+        value = row.get(key)
+        yield f"{title}={'N/A' if value is None else f'{value / 1e9:.3g}GB/s'}"
+
+
+def communication_diagnostics(row, *, native):
+    if row.get("busbw_missing_reason"):
+        yield f"comm N/A: {row['busbw_missing_reason']}"
+    reason = row.get("estimated_comm_utilization_missing_reason")
+    if reason or (native and row.get("estimated_comm_utilization") is None):
+        yield "comm util N/A: " + (
+            reason or "communication normalization metadata unavailable"
+        )
+    if row.get("estimated_comm_utilization_warning"):
+        yield row["estimated_comm_utilization_warning"]
+    if native and row.get("estimated_comm_reference_efficiency_warning"):
+        yield row["estimated_comm_reference_efficiency_warning"]
 
 _ROUTE = ("transport", "topology", "backend", "algorithm", "protocol")
 _ROUTE_SOURCES = (
@@ -124,7 +178,10 @@ def _read_hardware(content: str, suffix: str) -> dict[str, Any]:
 
 def _partition_from_inventory(cuda_uuid: str, inventory: str) -> dict[str, Any]:
     """Match CUDA's UUID to a full GPU or MIG UUID; absence is not proof."""
-    norm = lambda v: v.removeprefix("GPU-").removeprefix("MIG-").lower()
+
+    def norm(v: str) -> str:
+        return v.removeprefix("GPU-").removeprefix("MIG-").lower()
+
     target = norm(cuda_uuid)
     matches = []
     for line in inventory.splitlines():
@@ -647,10 +704,348 @@ class ScopeTiming:
     end_timestamp: int
     gpu_duration_ns: float
     unavailable_reason: str | None = None
+    pdl_wait_ns: float = 0.0
+    exclusive_gpu_duration_ns: float | None = None
+    concurrent_overlap_ns: float = 0.0
+    observer_overhead_ns: float = 0.0
+    gpu_events: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if self.start_timestamp < 0 or self.end_timestamp < self.start_timestamp:
             raise ValueError("Invalid native scope timestamps")
+
+
+def _merge_intervals(
+    intervals: list[tuple[int | float, int | float]],
+) -> list[tuple[int | float, int | float]]:
+    valid = [(s, e) for s, e in intervals if e > s]
+    if not valid:
+        return []
+    ordered = sorted(valid)
+    merged: list[tuple[int | float, int | float]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        lo, hi = merged[-1]
+        if s <= hi:
+            if e > hi:
+                merged[-1] = (lo, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def subtract_observer_overhead_ns(
+    model_intervals: list[tuple[float, float]],
+    observer_intervals: list[tuple[float, float]],
+    span_start: float,
+    span_end: float,
+) -> float:
+    """Return observer GPU time inside [span_start, span_end] not overlapped by model work."""
+    if not observer_intervals or span_end <= span_start:
+        return 0.0
+    clipped_obs = [
+        (max(s, span_start), min(e, span_end))
+        for s, e in observer_intervals
+        if e > span_start and s < span_end
+    ]
+    obs_merged = _merge_intervals(clipped_obs)
+    if not obs_merged:
+        return 0.0
+    mod_merged = _merge_intervals(model_intervals)
+    if not mod_merged:
+        return float(sum(e - s for s, e in obs_merged))
+    obs_only = 0.0
+    j = 0
+    for os_, oe in obs_merged:
+        cur = os_
+        while j < len(mod_merged) and mod_merged[j][1] <= cur:
+            j += 1
+        k = j
+        while k < len(mod_merged) and mod_merged[k][0] < oe:
+            ms, me = mod_merged[k]
+            if ms > cur:
+                obs_only += ms - cur
+            cur = max(cur, me)
+            if cur >= oe:
+                break
+            k += 1
+        if cur < oe:
+            obs_only += oe - cur
+    return obs_only
+
+
+def compute_pdl_event_attribution(
+    gpu_events: list[dict[str, Any]],
+) -> dict[int, tuple[float, float]]:
+    """Detect Hopper PDL same-stream overlap and compute (pdl_wait_ns, exclusive_ns) per event."""
+    by_stream: dict[tuple[Any, Any], list[dict[str, Any]]] = defaultdict(list)
+    for ev in gpu_events:
+        by_stream[(ev["device"], ev["stream"])].append(ev)
+    out: dict[int, tuple[float, float]] = {}
+    for evs in by_stream.values():
+        evs.sort(key=lambda e: (e["start_ns"], e["end_ns"]))
+        prev_end: int | float | None = None
+        for ev in evs:
+            s, e = ev["start_ns"], ev["end_ns"]
+            if prev_end is not None and s < prev_end:
+                pdl_wait = float(max(0, min(e, prev_end) - s))
+                exclusive = float(max(0, e - max(s, prev_end)))
+            else:
+                pdl_wait = 0.0
+                exclusive = float(max(0, e - s))
+            out[id(ev)] = (pdl_wait, exclusive)
+            prev_end = e if prev_end is None else max(prev_end, e)
+    return out
+
+
+def compute_concurrent_overlap_ns(gpu_events: list[dict[str, Any]]) -> float:
+    """Compute multi-stream concurrent overlap = sum(per-stream busy) - union(all busy)."""
+    if len(gpu_events) < 2:
+        return 0.0
+    by_stream: dict[tuple[Any, Any], list[tuple[int | float, int | float]]] = defaultdict(
+        list
+    )
+    all_ivs: list[tuple[int | float, int | float]] = []
+    for ev in gpu_events:
+        iv = (ev["start_ns"], ev["end_ns"])
+        if iv[1] > iv[0]:
+            by_stream[(ev["device"], ev["stream"])].append(iv)
+            all_ivs.append(iv)
+    if len(by_stream) <= 1:
+        return 0.0
+    per_stream_sum = sum(
+        sum(e - s for s, e in _merge_intervals(ivs)) for ivs in by_stream.values()
+    )
+    union_active = sum(e - s for s, e in _merge_intervals(all_ivs))
+    return float(max(0, per_stream_sum - union_active))
+
+
+MOE_SUBSTAGE_NAMES = (
+    "gemm",
+    "quant",
+    "prefix_sum",
+    "activation",
+    "expand",
+    "finalize",
+    "other",
+)
+
+_MOE_STAGE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "activation",
+        (
+            "swiglu",
+            "silu_and_mul",
+            "geglu",
+            "act_and_mul",
+            "doactivationkernel",
+            "activation_kernel",
+            "gated_act",
+            "moe_act",
+        ),
+    ),
+    (
+        "finalize",
+        (
+            "finalize",
+            "unpermute",
+            "moe_sum",
+            "moe_reduce",
+            "combine_tokens",
+            "weighted_sum",
+        ),
+    ),
+    (
+        "expand",
+        (
+            "expand",
+            "permute",
+            "scatter_tokens",
+            "gather_tokens",
+            "moe_gather",
+            "moe_scatter",
+        ),
+    ),
+    (
+        "prefix_sum",
+        (
+            "prefix_sum",
+            "cumsum",
+            "devicescan",
+            "deviceradixsort",
+            "radix_sort",
+            "compute_strides",
+            "computestrides",
+            "expert_offset",
+            "expertoffset",
+            "moe_align",
+            "sort_indices",
+            "count_and_sort",
+            "histogram",
+            "compute_total_rows",
+            "build_expert_maps",
+            "init_expert_offsets",
+        ),
+    ),
+)
+
+_MOE_QUANT_PATTERNS = (
+    "scale_1x128",
+    "1x128",
+    "quantize",
+    "per_token_group_quant",
+    "group_quant",
+    "act_quant",
+    "fp8_quant",
+    "block_quant",
+    "cvt_fp8",
+    "cast_fp8",
+    "dequant",
+    "mxfp8_quant",
+)
+
+_MOE_GEMM_PATTERNS = (
+    "gemm",
+    "wgmma",
+    "nvjet",
+    "cublas",
+    "cutlass::device_kernel",
+    "cutlass_80_",
+    "cutlass_90_",
+    "grouped_mm",
+    "bmm",
+)
+
+
+def classify_moe_kernel_substage(name: str) -> str:
+    """Classify a CUDA kernel name launched inside moe.experts into a sub-stage."""
+    lower = name.lower()
+    for stage, tokens in _MOE_STAGE_PATTERNS:
+        if any(tok in lower for tok in tokens):
+            return stage
+    is_gemm = any(tok in lower for tok in _MOE_GEMM_PATTERNS)
+    if not is_gemm and any(tok in lower for tok in _MOE_QUANT_PATTERNS):
+        return "quant"
+    if is_gemm:
+        return "gemm"
+    return "other"
+
+
+def _dtype_elem_bytes(dtype: str | None) -> int | None:
+    return {
+        "torch.float32": 4,
+        "torch.bfloat16": 2,
+        "torch.float16": 2,
+        "torch.float8_e4m3fn": 1,
+        "torch.float8_e4m3fnuz": 1,
+        "torch.uint8": 1,
+    }.get(dtype)
+
+
+def analyze_moe_substages(
+    op_record: dict[str, Any],
+    row: dict[str, Any],
+    gpu_events: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+    hardware: HardwareProfile,
+) -> dict[str, Any]:
+    """Offline sub-stage classification and intermediate HBM diagnostics for moe.experts."""
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ev in gpu_events:
+        grouped[classify_moe_kernel_substage(ev["name"])].append(ev)
+
+    op_dur_ns = row.get("gpu_duration_ns")
+    substages: dict[str, Any] = {}
+    stage_durs: dict[str, float] = {}
+    for stage in MOE_SUBSTAGE_NAMES:
+        evs = grouped.get(stage)
+        if not evs:
+            continue
+        merged = _merge_intervals([(ev["start_ns"], ev["end_ns"]) for ev in evs])
+        dur_ns = float(sum(e - s for s, e in merged))
+        stage_durs[stage] = dur_ns
+        substages[stage] = {
+            "gpu_duration_ns": dur_ns,
+            "kernel_count": len(evs),
+            "fraction_of_op_gpu_duration": (
+                dur_ns / op_dur_ns if _positive(op_dur_ns) else None
+            ),
+        }
+
+    gemm_dur_ns = stage_durs.get("gemm", 0.0)
+    mfu_total = row.get("mfu_total")
+    if gemm_dur_ns > 0 and mfu_total is not None and _positive(op_dur_ns):
+        gemm_only_mfu: float | None = mfu_total * (op_dur_ns / gemm_dur_ns)
+    else:
+        gemm_only_mfu = None
+    substages["gemm_only_mfu"] = gemm_only_mfu
+
+    # Estimate intermediate HBM round-trips for multi-stage grouped MoE pipelines
+    # (e.g., FlashInfer CUTLASS FP8 where expand/quant/swiglu/finalize materialize
+    # intermediate buffers in HBM).
+    sa = op_record.get("scalar_args") or {}
+    inputs = op_record.get("inputs") or {}
+    hidden = sa.get("self.hidden_size", sa.get("hidden_dim"))
+    useful_inter = sa.get(
+        "self.profile_useful_intermediate_size", sa.get("useful_intermediate")
+    )
+    weight_format = sa.get("self._quant_kind", sa.get("weight_format"))
+    x_desc = inputs.get("hidden_states") or {}
+    act_elem_bytes = _dtype_elem_bytes(
+        x_desc.get("dtype") if isinstance(x_desc, dict) else getattr(x_desc, "dtype", None)
+    )
+    useful_flops = row.get("useful_flops")
+    intermediate_hbm_bytes: int | None = None
+    if (
+        _positive_int(hidden)
+        and _positive_int(useful_inter)
+        and _positive_int(act_elem_bytes)
+        and integer(useful_flops, minimum=0)
+    ):
+        denom = 6 * hidden * useful_inter
+        if denom > 0 and useful_flops % denom == 0:
+            a_local = useful_flops // denom
+            inter_bytes = 0
+            is_fp8 = weight_format == "fp8"
+            if "expand" in grouped:
+                # Expanded/permuted input rows [A_local, hidden] written and read.
+                inter_bytes += 2 * a_local * hidden * act_elem_bytes
+            if "quant" in grouped and is_fp8:
+                # Quantized FP8 input [A_local, hidden] + 1x128 FP32 scales written and read.
+                inter_bytes += 2 * a_local * (hidden + ((hidden + 127) // 128) * 4)
+            if "activation" in grouped or len(grouped.get("gemm", ())) >= 2:
+                # GEMM1 (gate+up) output [A_local, 2 * intermediate] written and read.
+                inter_bytes += 2 * a_local * (2 * useful_inter) * act_elem_bytes
+            if "activation" in grouped:
+                if is_fp8 and "quant" in grouped:
+                    if len(grouped["quant"]) >= 2:
+                        # Separate SwiGLU BF16 output + second FP8 quant round-trip.
+                        inter_bytes += 2 * a_local * useful_inter * act_elem_bytes
+                    inter_bytes += (
+                        2
+                        * a_local
+                        * (useful_inter + ((useful_inter + 127) // 128) * 4)
+                    )
+                else:
+                    inter_bytes += 2 * a_local * useful_inter * act_elem_bytes
+            if "finalize" in grouped:
+                # GEMM2 (down) output [A_local, hidden] written and read by finalize.
+                inter_bytes += 2 * a_local * hidden * act_elem_bytes
+            intermediate_hbm_bytes = inter_bytes
+
+    substages["intermediate_hbm_bytes"] = intermediate_hbm_bytes
+    base_hbm = row.get("estimated_hbm_bytes")
+    if (
+        base_hbm is not None
+        and intermediate_hbm_bytes is not None
+        and hardware.hbm_bytes_per_second is not None
+        and _positive(op_dur_ns)
+    ):
+        total_bytes = base_hbm + intermediate_hbm_bytes
+        substages["total_estimated_mbu"] = (
+            total_bytes / (op_dur_ns * 1e-9)
+        ) / hardware.hbm_bytes_per_second
+    else:
+        substages["total_estimated_mbu"] = None
+    return substages
 
 
 def _bus_metrics(
@@ -818,6 +1213,36 @@ def scope_metrics(
             result["mbu_missing_reason"] = "HBM bandwidth peak unavailable"
         else:
             result["estimated_mbu"] = rate / hardware.hbm_bytes_per_second
+
+    if any(
+        c.get("compute_components") is not None and len(c["compute_components"]) > 1
+        for c in costs
+    ):
+        ideal_by_res: dict[str, float] = {}
+        for ct, amount in flops.items():
+            peak = hardware.compute_flops_per_second.get(ct)
+            if amount > 0 and peak is not None:
+                ideal_by_res[ct] = (amount / peak) * 1e9
+        if (
+            result["estimated_hbm_bytes"] is not None
+            and hardware.hbm_bytes_per_second is not None
+        ):
+            ideal_by_res["hbm"] = (
+                result["estimated_hbm_bytes"] / hardware.hbm_bytes_per_second
+            ) * 1e9
+        bottleneck: str | None = None
+        roofline_eff: float | None = None
+        if not unresolved and ideal_by_res and max(ideal_by_res.values()) > 0:
+            max_ideal = max(ideal_by_res.values())
+            bottleneck = "+".join(
+                k
+                for k, v in ideal_by_res.items()
+                if math.isclose(v, max_ideal, rel_tol=1e-12)
+            )
+            roofline_eff = max_ideal / duration_ns
+        result["ideal_time_ns_by_resource"] = ideal_by_res
+        result["bottleneck_resource"] = bottleneck
+        result["roofline_efficiency"] = roofline_eff
     return result
 
 
@@ -1263,6 +1688,14 @@ def invalidate_metrics(metrics: dict, reason: str, *, partial: bool) -> None:
         )
     metrics["estimated_comm_utilization_warning"] = None
     metrics["estimated_comm_reference_efficiency_warning"] = None
+    for opt_key in (
+        "exclusive_mfu",
+        "exclusive_mbu",
+        "bottleneck_resource",
+        "roofline_efficiency",
+    ):
+        if opt_key in metrics:
+            metrics[opt_key] = None
 
 
 def costs_by_label(report: dict) -> dict:
@@ -1319,6 +1752,20 @@ def format_scope_nvtx_label(
     return label
 
 
+def _resolve_layer_model_name(record: dict[str, Any], report: dict[str, Any]) -> str:
+    explicit = record.get("model_name")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    parts = record["trace_label"].split(" | ")
+    mod_name = parts[1] if len(parts) > 1 else ""
+    if mod_name.startswith("draft."):
+        return "draft"
+    if record.get("layer_id") is None and mod_name:
+        return mod_name.split(".", 1)[0]
+    model_id = report.get("model_id")
+    return str(model_id) if model_id else "model"
+
+
 def analyze_utilization(
     report: dict[str, Any],
     timings: list[ScopeTiming],
@@ -1357,6 +1804,32 @@ def analyze_utilization(
                 ]
             entries = [op_costs[lbl] for lbl in children]
         metrics = scope_row(kind, record, entries, timing.gpu_duration_ns, hardware)
+        if kind == "layer":
+            metrics["model_name"] = _resolve_layer_model_name(record, report)
+            metrics["concurrent_overlap_ns"] = timing.concurrent_overlap_ns
+        if timing.observer_overhead_ns > 0:
+            metrics["observer_overhead_ns"] = timing.observer_overhead_ns
+        if kind == "op" and timing.pdl_wait_ns > 0:
+            excl_dur = (
+                timing.exclusive_gpu_duration_ns
+                if timing.exclusive_gpu_duration_ns is not None
+                else max(0.0, timing.gpu_duration_ns - timing.pdl_wait_ns)
+            )
+            metrics["pdl_wait_ns"] = timing.pdl_wait_ns
+            metrics["exclusive_gpu_duration_ns"] = excl_dur
+            if excl_dur > 0 and _positive(timing.gpu_duration_ns):
+                scale = timing.gpu_duration_ns / excl_dur
+                metrics["exclusive_mfu"] = (
+                    metrics["mfu"] * scale if metrics["mfu"] is not None else None
+                )
+                metrics["exclusive_mbu"] = (
+                    metrics["estimated_mbu"] * scale
+                    if metrics["estimated_mbu"] is not None
+                    else None
+                )
+            else:
+                metrics["exclusive_mfu"] = None
+                metrics["exclusive_mbu"] = None
         if kind == "op":
             op_metrics[record["trace_label"]] = metrics
         elif metrics["collective_count"]:
@@ -1370,6 +1843,18 @@ def analyze_utilization(
         )
         if invalid_reason is not None:
             invalidate_metrics(metrics, invalid_reason, partial=False)
+        if (
+            kind == "op"
+            and invalid_reason is None
+            and (
+                record.get("op_name") == "moe.experts"
+                or record.get("cost_rule") == "grouped_experts.v2"
+            )
+            and timing.gpu_events
+        ):
+            metrics["substages"] = analyze_moe_substages(
+                record, metrics, timing.gpu_events, hardware
+            )
 
         if kind == "op":
             prefix = record["op_name"]
@@ -1404,7 +1889,7 @@ def analyze_utilization(
 
 def _torch_trace_args(row: dict[str, Any]) -> dict[str, Any]:
     flops, hbm = row.get("useful_flops"), row.get("estimated_hbm_bytes")
-    return {
+    args: dict[str, Any] = {
         "scope": row["trace_label"],
         "iteration": row["iter_id"],
         **{
@@ -1433,6 +1918,23 @@ def _torch_trace_args(row: dict[str, Any]) -> dict[str, Any]:
         ),
         "roofline": roofline_label(row),
     }
+    for key in (
+        "model_name",
+        "pdl_wait_ns",
+        "exclusive_gpu_duration_ns",
+        "exclusive_mfu",
+        "exclusive_mbu",
+        "substages",
+        "ideal_time_ns_by_resource",
+        "bottleneck_resource",
+        "roofline_efficiency",
+    ):
+        if key in row:
+            args[key] = row[key]
+    for key in ("concurrent_overlap_ns", "observer_overhead_ns"):
+        if row.get(key):
+            args[key] = row[key]
+    return args
 
 
 def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -> dict:
@@ -1477,6 +1979,29 @@ def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -
             )
         ]
     }
+    norm_by_corr: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    all_non_observer_evs: list[dict[str, Any]] = []
+    observer_ivs_ns: list[tuple[float, float]] = []
+    for _, key in launches:
+        for e in activity[key]:
+            if e["dur"] <= 0:
+                continue
+            s_ns = e["ts"] * 1000.0
+            e_ns = (e["ts"] + e["dur"]) * 1000.0
+            if key in excluded:
+                observer_ivs_ns.append((s_ns, e_ns))
+            else:
+                rec = {
+                    "name": e["name"],
+                    "device": e["pid"],
+                    "stream": e["tid"],
+                    "start_ns": s_ns,
+                    "end_ns": e_ns,
+                }
+                norm_by_corr[key].append(rec)
+                all_non_observer_evs.append(rec)
+    pdl_by_event = compute_pdl_event_attribution(all_non_observer_evs)
+
     timings, spans, devices = [], {}, set()
     for label, event in scopes.items():
         start, end = event["ts"], event["ts"] + event["dur"]
@@ -1487,19 +2012,46 @@ def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -
             for e in activity[key]
             if e["dur"] > 0
         ]
-        duration = 0
+        norm_gpu = [
+            rec
+            for _, key in launches[bisect_left(times, start) : bisect_left(times, end)]
+            if key not in excluded
+            for rec in norm_by_corr[key]
+        ]
+        duration_ns = 0.0
+        pdl_wait_ns = 0.0
+        excl_ns: float | None = None
+        concurrent_ns = 0.0
+        obs_overhead_ns = 0.0
         if gpu:
             devices.update(e["pid"] for e in gpu)
             first = min(e["ts"] for e in gpu)
-            duration = max(e["ts"] + e["dur"] for e in gpu) - first
-            spans[label] = (first, duration)
+            raw_dur = max(e["ts"] + e["dur"] for e in gpu) - first
+            spans[label] = (first, raw_dur)
+            raw_dur_ns = raw_dur * 1000.0
+            obs_overhead_ns = subtract_observer_overhead_ns(
+                [(rec["start_ns"], rec["end_ns"]) for rec in norm_gpu],
+                observer_ivs_ns,
+                first * 1000.0,
+                (first + raw_dur) * 1000.0,
+            )
+            duration_ns = max(1.0, raw_dur_ns - obs_overhead_ns) if raw_dur_ns > 0 else 0.0
+            pdl_wait_ns = sum(pdl_by_event[id(rec)][0] for rec in norm_gpu)
+            if pdl_wait_ns > 0:
+                excl_ns = sum(pdl_by_event[id(rec)][1] for rec in norm_gpu)
+            concurrent_ns = compute_concurrent_overlap_ns(norm_gpu)
         timings.append(
             ScopeTiming(
                 label,
                 round(start * 1000),
                 round(end * 1000),
-                duration * 1000,
+                duration_ns,
                 None if gpu else "no correlated CUDA activity",
+                pdl_wait_ns=pdl_wait_ns,
+                exclusive_gpu_duration_ns=excl_ns,
+                concurrent_overlap_ns=concurrent_ns,
+                observer_overhead_ns=obs_overhead_ns,
+                gpu_events=tuple(norm_gpu),
             )
         )
     if len(devices) > 1:

@@ -1094,11 +1094,6 @@ class ForwardStepRunner:
         if self.sampling_backend is not None:
             self.sampling_backend.reset_capture_state()
 
-        if self.utilization_profile is not None:
-            # Start before the existing rendezvous, so every peer's actual
-            # capture follows collection startup on the selected ranks.
-            self.utilization_profile.start_capture_collection(batch_size=bs)
-
         self.device_module.synchronize()
         self._capture_barrier()
 

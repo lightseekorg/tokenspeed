@@ -1189,353 +1189,6 @@ def test_attention_cost_uses_query_heads_and_causal_pairs():
         assert cost.executed_flops is None and cost.estimated_hbm_bytes is None
 
 
-@pytest.mark.parametrize(
-    "missing_gpu,wrong_capture,python_payload,signed_failure",
-    [
-        (False, False, False, None),
-        (False, False, True, None),
-        (True, False, True, None),
-        (False, True, True, None),
-        (False, False, True, "foreign_only"),
-        (False, False, True, "wrong_event"),
-        (False, False, True, "wrong_prefix"),
-        (False, False, True, "cross_thread"),
-        (False, False, True, "open_range"),
-        (False, False, True, "no_domain_schema"),
-    ],
-)
-def test_nsight_timestamps_are_the_only_gpu_denominator(
-    analysis_inputs,
-    tmp_path,
-    missing_gpu,
-    wrong_capture,
-    python_payload,
-    signed_failure,
-):
-    import csv
-    import sqlite3
-
-    from tokenspeed_kernel.profile_nsys import analyze_nsight
-
-    report, timings, hardware = analysis_inputs
-    report["hardware"] = asdict(hardware)
-    report["device_analysis"] = {"process_id": 17, "thread_id": 23, "scopes": []}
-    payload_column = "int64Value" if python_payload else "uint64Value"
-    id_base = 1 << (53 if python_payload else 63)
-    if python_payload:
-        report["device_analysis"]["nvtx_payload_type"] = "int64"
-    database, projection = tmp_path / "trace.sqlite", tmp_path / "projection.csv"
-    rows = []
-    with sqlite3.connect(database) as db:
-        db.execute("CREATE TABLE StringIds(id INTEGER,value TEXT)")
-        db.execute(
-            "CREATE TABLE NVTX_EVENTS(start INTEGER,end INTEGER,globalTid INTEGER,"
-            f"endGlobalTid INTEGER,text TEXT,textId INTEGER,{payload_column} INTEGER)"
-        )
-        for index, timing in enumerate(timings, 1):
-            label = "gemm.mm" if index <= 2 else "L7"
-            identity = id_base + index
-            stored = identity if python_payload else identity - (1 << 64)
-            if python_payload:
-                db.execute("INSERT INTO StringIds VALUES(?,?)", (index, label))
-            report["device_analysis"]["scopes"].append(
-                {
-                    "trace_label": timing.trace_label,
-                    "nvtx_label": label,
-                    "nvtx_id": identity,
-                    "gpu_duration_ns": 1,
-                }
-            )
-            db.execute(
-                "INSERT INTO NVTX_EVENTS VALUES(?,?,?,NULL,?,?,?)",
-                (
-                    timing.start_timestamp,
-                    timing.end_timestamp,
-                    (17 << 24) | 23,
-                    None if python_payload else label,
-                    index if python_payload else None,
-                    stored,
-                ),
-            )
-            if index != 1 or not missing_gpu:
-                rows.append(
-                    {
-                        "RangeId": index,
-                        "Name": f"TokenSpeed:{label}",
-                        "Orig Start (ns)": timing.start_timestamp + int(wrong_capture),
-                        "Orig Duration (ns)": timing.end_timestamp
-                        - timing.start_timestamp,
-                        "PID": 17,
-                        "TID": 23,
-                        "Projected Start (ns)": index * 300_000_000,
-                        "Projected Duration (ns)": int(timing.gpu_duration_ns / 2),
-                        "NumGPUOps": 2,
-                    }
-                )
-        stored_first = id_base + 1 if python_payload else id_base + 1 - (1 << 64)
-        # Same TID, payload and label in a different process must not match.
-        db.execute(
-            "INSERT INTO NVTX_EVENTS VALUES(1,2,?,NULL,'gemm.mm',NULL,?)",
-            ((18 << 24) | 23, stored_first),
-        )
-        # Other annotations may reuse the numeric payload on our own thread.
-        db.execute(
-            "INSERT INTO NVTX_EVENTS VALUES(1,2,?,NULL,'unrelated',NULL,?)",
-            ((17 << 24) | 23, stored_first),
-        )
-        if python_payload and signed_failure != "no_domain_schema":
-            db.executescript("""
-                ALTER TABLE NVTX_EVENTS ADD COLUMN domainId INTEGER;
-                ALTER TABLE NVTX_EVENTS ADD COLUMN eventType INTEGER;
-                UPDATE NVTX_EVENTS SET domainId=7, eventType=59;
-            """)
-            db.execute("INSERT INTO StringIds VALUES(99,'TokenSpeed')")
-            db.executemany(
-                "INSERT INTO NVTX_EVENTS(start,globalTid,text,textId,domainId,eventType) VALUES(0,?,?,?,?,75)",
-                [((17 << 24) | 9, None, 99, 7), ((17 << 24) | 9, "Foreign", None, 8)],
-            )
-            # Deliberately reuse the exact signed ID, registered label, and
-            # thread. Only the owning TokenSpeed range may take GPU timing.
-            foreign = db.execute("""
-                INSERT INTO NVTX_EVENTS(start,end,globalTid,endGlobalTid,text,textId,int64Value,domainId,eventType)
-                SELECT start,end,globalTid,endGlobalTid,text,textId,int64Value,8,59
-                FROM NVTX_EVENTS WHERE rowid=1
-                """).lastrowid
-            if not missing_gpu:
-                rows.append(
-                    {
-                        **rows[0],
-                        "RangeId": foreign,
-                        "Name": "Foreign:gemm.mm",
-                        "Projected Duration (ns)": 17,
-                    }
-                )
-            if signed_failure == "foreign_only":
-                db.execute("UPDATE NVTX_EVENTS SET domainId=8 WHERE rowid=1")
-            elif signed_failure == "wrong_event":
-                db.execute("UPDATE NVTX_EVENTS SET eventType=60 WHERE rowid=1")
-            elif signed_failure == "cross_thread":
-                db.execute(
-                    "UPDATE NVTX_EVENTS SET endGlobalTid=? WHERE rowid=1",
-                    ((17 << 24) | 31,),
-                )
-            elif signed_failure == "open_range":
-                db.execute("UPDATE NVTX_EVENTS SET end=NULL WHERE rowid=1")
-            elif signed_failure == "wrong_prefix":
-                rows[0]["Name"] = "Foreign:gemm.mm"
-    with projection.open("w", newline="") as target:
-        writer = csv.DictWriter(target, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    if signed_failure or wrong_capture:
-        reason = {
-            "no_domain_schema": "lacks TokenSpeed domain or push/pop evidence",
-            "wrong_prefix": "projection and NVTX capture do not match",
-            None: "do not match",
-        }.get(signed_failure, "closed same-thread TokenSpeed push/pop range")
-        with pytest.raises(ValueError, match=reason):
-            analyze_nsight(report, database=database, projection=projection)
-        return
-    result = analyze_nsight(report, database=database, projection=projection)
-    assert result["device_analysis"]["timing_kind"] == "nsight_gpu_projection"
-    analyzed = result["device_analysis"]["scopes"]
-    for index, row in enumerate(analyzed):
-        assert row["nsight_range_id"] == index + 1
-        if missing_gpu and index in (0, 2):
-            assert row["mfu"] is None and row["estimated_mbu"] is None
-            assert "no GPU activity" in row["mfu_missing_reason"]
-        else:
-            assert row["gpu_duration_ns"] == timings[index].gpu_duration_ns / 2
-            assert row["mfu"] == pytest.approx(0.96 if index < 2 else 0.48)
-            assert row["op_count"] == 1
-    assert report["device_analysis"]["scopes"][0]["gpu_duration_ns"] == 1
-    if python_payload and not missing_gpu:
-        report["device_analysis"]["scopes"][0]["nvtx_id"] = float(id_base + 1)
-        with pytest.raises(ValueError, match="exact int64 NVTX scope IDs"):
-            analyze_nsight(report, database=database, projection=projection)
-
-
-def test_nsight_legacy_label_projection_without_payload_or_domain_columns(tmp_path):
-    import sqlite3
-
-    from tokenspeed_kernel.profile_nsys import _join_nsight_projection
-
-    database = tmp_path / "old.sqlite"
-    projection = tmp_path / "old.csv"
-    with sqlite3.connect(database) as db:
-        db.executescript("""
-            CREATE TABLE StringIds(id INTEGER,value TEXT);
-            CREATE TABLE NVTX_EVENTS(start INTEGER,end INTEGER,globalTid INTEGER,
-                                     endGlobalTid INTEGER,text TEXT,textId INTEGER);
-        """)
-        db.execute(
-            "INSERT INTO NVTX_EVENTS VALUES(10,20,?,NULL,'legacy scope',NULL)",
-            ((17 << 24) | 23,),
-        )
-    projection.write_text(
-        "RangeId,Name,Orig Start (ns),Orig Duration (ns),PID,TID,"
-        "Projected Start (ns),Projected Duration (ns),NumGPUOps\n"
-        "1,Legacy:legacy scope,10,10,17,23,100,20,1\n"
-    )
-    report = {
-        "ops": [],
-        "device_analysis": {
-            "thread_id": 23,
-            "scopes": [{"trace_label": "original", "nvtx_label": "legacy scope"}],
-        },
-    }
-    timings, evidence = _join_nsight_projection(
-        report, database=database, projection=projection
-    )
-    assert timings[0].gpu_duration_ns == 20
-    assert evidence["original"]["nsight_range_id"] == 1
-
-
-@pytest.mark.parametrize("serving", [False, True])
-def test_native_collection_records_identity_without_events_or_timing_sync(
-    fixture, monkeypatch, tmp_path, serving
-):
-    from itertools import count
-
-    import tokenspeed_kernel.profile_nvtx as native
-    from tokenspeed_kernel.profile_nsys import (
-        merge_forward_binding,
-        read_eager_sidecar,
-    )
-    from tokenspeed_kernel.profile_nvtx import GraphReplayCollector, ProfileStep
-
-    _, costs, _, hardware, layer = fixture
-    emitted = []
-
-    class Stream:
-        device = torch.device("cuda:0")
-        cuda_stream = 7
-
-        def synchronize(self):
-            pytest.fail("Collection without metadata snapshots must not synchronize")
-
-    class Domain:
-        def __init__(self):
-            self.stack = []
-
-        def push_range(self, *, message, payload):
-            self.stack.append(payload)
-            emitted.append((message, payload))
-
-        def pop_range(self):
-            self.stack.pop()
-
-    stream = Stream()
-    domain = Domain()
-    empty = torch.empty
-    monkeypatch.setattr(native, "_nvtx_domain", lambda: domain)
-    monkeypatch.setattr(native, "_scope_ids", count((1 << 63) - 4))
-    monkeypatch.setattr(
-        torch,
-        "empty",
-        lambda *args, **kwargs: empty(
-            *args, **{k: v for k, v in kwargs.items() if k != "pin_memory"}
-        ),
-    )
-    monkeypatch.setattr(
-        torch.cuda,
-        "Event",
-        lambda *args, **kwargs: pytest.fail("CUDA Event timing is forbidden"),
-    )
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "CPU fixture")
-    session = ProfileSession(
-        run_id="native:eager:0" if serving else "native",
-        model_id="test",
-        rank=0,
-        backend="nvtx",
-    )
-    collector = step = eager_step = None
-    index = tmp_path / "replays.jsonl"
-    if serving:
-        collector = GraphReplayCollector(
-            output=index,
-            metadata_slots=1,
-            max_metadata_bytes=64,
-            max_steps=1,
-            profile_config_sha256="a" * 64,
-        )
-        step = ProfileStep(
-            owner=collector,
-            run_id="native",
-            rank=0,
-            serving_step=0,
-            request_ids=("test",),
-            pool_indices=(0,),
-        )
-        eager_step = {**step.identity(), "profile_config_sha256": "a" * 64}
-    session.bind_layer(layer, layer_id=7)
-    output = tmp_path / "metadata.json"
-    reservation = (
-        collector.reserve_eager_metadata(step) if serving else nullcontext(True)
-    )
-    with reservation as reserved:
-        assert reserved
-        with native.NvtxTimeline(
-            session,
-            costs=costs,
-            hardware=hardware,
-            stream=stream,
-            max_scopes=5,
-            output=output,
-            eager_step=eager_step,
-        ) as timeline:
-            with session.iteration(iter_id=0):
-                layer.forward()
-                layer.forward()
-                with pytest.raises(OverflowError, match="scope_id"):
-                    with timeline.record_func("overflow", display_name="overflow"):
-                        pytest.fail("Overflowing scope was entered")
-            if not serving:
-                timeline.finish()
-                before = output.read_bytes()
-                timeline.finish()
-                assert output.read_bytes() == before
-        if serving:
-            step.bind_eager_timeline(timeline)
-    if serving:
-        assert not output.exists()
-        event = object()  # Already synchronized by the existing serving result owner.
-        step.bind_result_event(event)
-        assert not output.exists()
-        step.device_results_ready(event)
-        step.bind_forward_id(9)
-        assert not output.exists()
-        assert [
-            json.loads(line)["event"] for line in index.read_text().splitlines()
-        ] == ["forward_identity_bound"]
-        window = collector.flush_ready()
-        collector.close()
-        assert window["persisted_eager"] == 1 and window["dropped_metadata"] == 0
-        rows = [json.loads(line) for line in index.read_text().splitlines()]
-        ready = next(row for row in rows if row["event"] == "device_results_ready")
-        binding = next(row for row in rows if row["event"] == "forward_identity_bound")
-        assert ready["device_ready_sequence"] == 1 and ready["forward_id"] is None
-        merge_forward_binding(ready, binding)
-        assert ready["forward_id"] == 9
-        report = read_eager_sidecar(
-            ready, config_sha256=window["profile_config_sha256"]
-        )
-    else:
-        report = json.loads(output.read_text())
-    assert report["device_analysis"]["timing_kind"] == "pending_nsight"
-    assert [label for label, _ in emitted] == ["L7", "gemm.mm", "L7", "gemm.mm"]
-    assert not domain.stack
-    assert report["device_analysis"]["nvtx_payload_type"] == "int64"
-    assert [scope["nvtx_id"] for scope in report["device_analysis"]["scopes"]] == [
-        (1 << 63) - offset for offset in (4, 3, 2, 1)
-    ]
-    assert all(
-        "gpu_duration_ns" not in row for row in report["device_analysis"]["scopes"]
-    )
-
-
 # --- Cost contracts ---
 
 
@@ -2751,3 +2404,388 @@ def test_pr2588_review_regressions():
     assert reg._deferred_profiles["plugin_ref"] is p2
     reg.restore(snap)
     assert reg._deferred_profiles["plugin_ref"] is p1
+
+
+def test_pdl_overlap_and_multistream_concurrent_overlap_and_model_name(analysis_inputs):
+    from tokenspeed_kernel.profile_utilization import (
+        ScopeTiming,
+        _torch_trace_args,
+        analyze_utilization,
+        compute_concurrent_overlap_ns,
+        compute_pdl_event_attribution,
+        subtract_observer_overhead_ns,
+    )
+
+    report, timings, hardware = analysis_inputs
+    # 1. Hopper PDL same-stream overlap: ev2 starts at 160 while ev1 ends at 200 -> 40ns PDL wait, 60ns exclusive.
+    ev1 = {"name": "k1", "device": 0, "stream": 7, "start_ns": 100, "end_ns": 200}
+    ev2 = {"name": "k2", "device": 0, "stream": 7, "start_ns": 160, "end_ns": 260}
+    ev3 = {"name": "k3", "device": 0, "stream": 8, "start_ns": 180, "end_ns": 280}
+    pdl = compute_pdl_event_attribution([ev1, ev2, ev3])
+    assert pdl[id(ev1)] == (0.0, 100.0)
+    assert pdl[id(ev2)] == (40.0, 60.0)
+    assert pdl[id(ev3)] == (0.0, 100.0)
+
+    # 2. Multi-stream overlap: stream 7 busy [100, 260]=160, stream 8 busy [180, 280]=100, union [100, 280]=180 -> 80ns overlap.
+    assert compute_concurrent_overlap_ns([ev1, ev2, ev3]) == 80.0
+    assert compute_concurrent_overlap_ns([ev1, ev2]) == 0.0
+
+    # 3. Observer overhead subtraction: sequential mid-layer observer [200, 250] excluded, overlapped [120, 140] ignored.
+    obs_ns = subtract_observer_overhead_ns(
+        [(100, 200), (250, 350)],
+        [(120, 140), (200, 250), (400, 450)],
+        100,
+        350,
+    )
+    assert obs_ns == 50.0
+
+    # 4. Op-level PDL fields + Layer-level concurrent_overlap_ns & model_name.
+    report["layers"][0]["model_name"] = "TargetModel"
+    report["layers"][1]["model_name"] = "DraftModel"
+    pdl_timings = [
+        timings[0],
+        ScopeTiming(
+            timings[1].trace_label,
+            timings[1].start_timestamp,
+            timings[1].end_timestamp,
+            100_000_000,
+            pdl_wait_ns=40_000_000,
+            exclusive_gpu_duration_ns=60_000_000,
+        ),
+        ScopeTiming(
+            timings[2].trace_label,
+            timings[2].start_timestamp,
+            timings[2].end_timestamp,
+            200_000_000,
+            concurrent_overlap_ns=50_000_000,
+            observer_overhead_ns=10_000_000,
+        ),
+        timings[3],
+    ]
+    rows = analyze_utilization(report, pdl_timings, hardware)
+    op0, op1, ly0, ly1 = rows
+    assert "pdl_wait_ns" not in op0
+    assert op1["pdl_wait_ns"] == 40_000_000
+    assert op1["exclusive_gpu_duration_ns"] == 60_000_000
+    assert op1["exclusive_mfu"] == pytest.approx(op1["mfu"] * (100 / 60))
+    assert op1["exclusive_mbu"] == pytest.approx(op1["estimated_mbu"] * (100 / 60))
+    op1_args = _torch_trace_args(op1)
+    assert op1_args["pdl_wait_ns"] == 40_000_000
+    assert op1_args["exclusive_mfu"] == pytest.approx(op1["exclusive_mfu"])
+
+    assert ly0["model_name"] == "TargetModel"
+    assert ly1["model_name"] == "DraftModel"
+    assert ly0["concurrent_overlap_ns"] == 50_000_000
+    assert ly0["observer_overhead_ns"] == 10_000_000
+    ly0_args = _torch_trace_args(ly0)
+    assert ly0_args["model_name"] == "TargetModel"
+    assert ly0_args["concurrent_overlap_ns"] == 50_000_000
+    assert ly0_args["observer_overhead_ns"] == 10_000_000
+
+
+def test_moe_experts_offline_substage_classification_and_intermediate_hbm():
+    from tokenspeed_kernel.profile_utilization import (
+        ScopeTiming,
+        _torch_trace_args,
+        analyze_utilization,
+        classify_moe_kernel_substage,
+    )
+
+    assert classify_moe_kernel_substage("void cutlass::device_kernel<cutlass::gemm::GemmUniversal<fp8>>()") == "gemm"
+    assert classify_moe_kernel_substage("flashinfer::fp8_blockscale_scale_1x128_kernel") == "quant"
+    assert classify_moe_kernel_substage("void cub::DeviceScanKernel<int>()") == "prefix_sum"
+    assert classify_moe_kernel_substage("void doActivationKernel<__nv_bfloat16>()") == "activation"
+    assert classify_moe_kernel_substage("void expandInputRowsKernel<__nv_bfloat16>()") == "expand"
+    assert classify_moe_kernel_substage("void finalizeMoeRoutingKernel<__nv_bfloat16>()") == "finalize"
+    assert classify_moe_kernel_substage("Memcpy DtoD") == "other"
+
+    hidden, inter, a_local = 256, 128, 16
+    useful_flops = 6 * a_local * hidden * inter
+    base_hbm = 100_000
+    op_rec = {
+        "iter_id": 0,
+        "layer_id": 0,
+        "occurrence": 0,
+        "inner_id": 0,
+        "op_name": "moe.experts",
+        "implementation": "moe_experts_api",
+        "cost_rule": "grouped_experts.v2",
+        "inputs": {
+            "hidden_states": {
+                "shape": [8, hidden],
+                "dtype": "torch.bfloat16",
+                "stride": [hidden, 1],
+                "device": "cuda:0",
+                "logical_bytes": 8 * hidden * 2,
+            }
+        },
+        "outputs": {},
+        "cpu_start_ns": 0,
+        "cpu_duration_ns": 1000,
+        "error": None,
+        "trace_label": "moe_op",
+        "autocast_enabled": False,
+        "scalar_args": {
+            "self.hidden_size": hidden,
+            "self.profile_useful_intermediate_size": inter,
+            "self._quant_kind": "fp8",
+        },
+        "tensor_values": {},
+        "static_traits": {},
+    }
+    report = {
+        "ops": [op_rec],
+        "layers": [],
+        "analysis": {
+            "ops": [
+                {
+                    "iter_id": 0,
+                    "layer_id": 0,
+                    "inner_id": 0,
+                    "cost": {
+                        "useful_flops": useful_flops,
+                        "executed_flops": None,
+                        "logical_read_bytes": base_hbm,
+                        "logical_write_bytes": 0,
+                        "estimated_hbm_bytes": base_hbm,
+                        "rule": "grouped_experts.v2",
+                        "assumptions": (),
+                        "compute_type": "fp8_e4m3_tensor",
+                        "communication": None,
+                        "compute_components": None,
+                        "host_mapped_read_bytes": None,
+                    },
+                    "missing_reason": None,
+                }
+            ],
+            "layers": [],
+        },
+    }
+    gpu_evs = (
+        {"name": "cub::DeviceScanKernel", "device": 0, "stream": 1, "start_ns": 0, "end_ns": 5_000},
+        {"name": "expandInputRowsKernel", "device": 0, "stream": 1, "start_ns": 5_000, "end_ns": 15_000},
+        {"name": "fp8_blockscale_scale_1x128_kernel", "device": 0, "stream": 1, "start_ns": 15_000, "end_ns": 25_000},
+        {"name": "cutlass::device_kernel<GemmUniversal_fp8>", "device": 0, "stream": 1, "start_ns": 25_000, "end_ns": 55_000},
+        {"name": "swiglu_kernel", "device": 0, "stream": 1, "start_ns": 55_000, "end_ns": 65_000},
+        {"name": "fp8_blockscale_scale_1x128_kernel", "device": 0, "stream": 1, "start_ns": 65_000, "end_ns": 70_000},
+        {"name": "cutlass::device_kernel<GemmUniversal_fp8>", "device": 0, "stream": 1, "start_ns": 70_000, "end_ns": 90_000},
+        {"name": "finalizeMoeRoutingKernel", "device": 0, "stream": 1, "start_ns": 90_000, "end_ns": 100_000},
+    )
+    hw = HardwareProfile("h200", {"fp8_e4m3_tensor": 1e15}, 4e12, "synthetic")
+    timing = ScopeTiming("moe_op", 0, 100_000, 100_000, gpu_events=gpu_evs)
+    row = analyze_utilization(report, [timing], hw)[0]
+    sub = row["substages"]
+    assert sub["gemm"]["gpu_duration_ns"] == 50_000.0 and sub["gemm"]["kernel_count"] == 2
+    assert sub["quant"]["gpu_duration_ns"] == 15_000.0 and sub["quant"]["kernel_count"] == 2
+    assert sub["prefix_sum"]["gpu_duration_ns"] == 5_000.0
+    assert sub["expand"]["gpu_duration_ns"] == 10_000.0
+    assert sub["activation"]["gpu_duration_ns"] == 10_000.0
+    assert sub["finalize"]["gpu_duration_ns"] == 10_000.0
+    assert sub["gemm_only_mfu"] == pytest.approx(row["mfu"] * 2.0)
+    assert sub["intermediate_hbm_bytes"] > 0
+    assert sub["total_estimated_mbu"] > row["estimated_mbu"]
+    assert _torch_trace_args(row)["substages"] == sub
+
+
+def test_multi_engine_roofline_diagnostics():
+    from tokenspeed_kernel.profile_utilization import (
+        HardwareProfile,
+        _torch_trace_args,
+        scope_metrics,
+    )
+
+    hw = HardwareProfile(
+        "h200",
+        {"bf16_tensor": 1e15, "fp32_simt": 5e13},
+        4e12,
+        "synthetic",
+    )
+    entry = {
+        "cost": {
+            "useful_flops": 12_000_000,
+            "estimated_hbm_bytes": 60_000,
+            "compute_type": None,
+            "compute_components": [
+                {"useful_flops": 10_000_000, "compute_type": "bf16_tensor"},
+                {"useful_flops": 2_000_000, "compute_type": "fp32_simt"},
+            ],
+            "communication": None,
+        },
+        "missing_reason": None,
+    }
+    # Ideal times: bf16_tensor = 10ns, fp32_simt = 40ns, hbm = 15ns; actual = 50ns.
+    m = scope_metrics([entry], 50.0, hw, scope_kind="op")
+    assert m["ideal_time_ns_by_resource"]["bf16_tensor"] == pytest.approx(10.0)
+    assert m["ideal_time_ns_by_resource"]["fp32_simt"] == pytest.approx(40.0)
+    assert m["ideal_time_ns_by_resource"]["hbm"] == pytest.approx(15.0)
+    assert m["bottleneck_resource"] == "fp32_simt"
+    assert m["roofline_efficiency"] == pytest.approx(40.0 / 50.0)
+    assert m["mfu"] == pytest.approx(10.0 / 50.0 + 40.0 / 50.0)
+    args = _torch_trace_args({**m, "trace_label": "fused", "iter_id": 0, "kind": "op", "layer_id": 0, "gpu_duration_ns": 50.0})
+    assert args["bottleneck_resource"] == "fp32_simt"
+    assert args["roofline_efficiency"] == pytest.approx(0.8)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_dsa_kv_summary_handles_pool_over_1m_and_cuda_graph_capture():
+    from tokenspeed_kernel.op_profile import (
+        ProfileSession,
+        _prepare_dsa_prefill_metadata,
+        _recording_inputs,
+        _recording_op,
+        _recording_values,
+    )
+
+    class _DummyObserver:
+        def __init__(self):
+            self.observer_entries = 0
+            self.captured = {}
+
+        def record_func(self, label, *, display_name):
+            return nullcontext()
+
+        @contextmanager
+        def observer_scope(self):
+            self.observer_entries += 1
+            yield
+
+        def snapshot_integer_values(self, source, target, name):
+            self.captured[name] = source.clone()
+            target[name] = None
+
+        def snapshot_integer_selection(self, producer, target, inputs, name):
+            from tokenspeed_kernel.op_profile import _snapshot_selection
+
+            _snapshot_selection(self, producer, target, inputs, name)
+
+    # Pool capacity = 2_097_152 (> 1_048_576 cliff), referenced slots include duplicates,
+    # invalid -1 sentinels, and values above 1_048_576!
+    pool_rows = 2_097_152
+    fake_cache = torch.empty((pool_rows, 1), dtype=torch.int8, device="meta")
+    topk_slots = torch.tensor(
+        [
+            [1_500_000, 1_500_000, 2_000_000, -1],
+            [2_000_000, 42, 999_999, 1_999_999],
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    topk_lens = torch.tensor([3, 3], dtype=torch.int32, device="cuda")
+
+    obs = _DummyObserver()
+    session = ProfileSession(run_id="dsa", model_id="m", rank=0, backend="none")
+    with session.observe(obs), session.iteration(iter_id=0):
+        meta, inputs, values = {}, {}, {}
+        t1, t2, t3 = (
+            _recording_op.set(meta),
+            _recording_inputs.set(inputs),
+            _recording_values.set(values),
+        )
+        try:
+            # Verify CUDA Graph capture safety as well as eager execution.
+            s = torch.cuda.Stream()
+            with torch.cuda.stream(s):
+                _prepare_dsa_prefill_metadata(
+                    {"topk_slots": topk_slots, "topk_lens": topk_lens, "kv_cache": fake_cache}
+                )
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=s):
+                    _prepare_dsa_prefill_metadata(
+                        {"topk_slots": topk_slots, "topk_lens": topk_lens, "kv_cache": fake_cache}
+                    )
+                g.replay()
+            torch.cuda.synchronize()
+        finally:
+            _recording_op.reset(t1)
+            _recording_inputs.reset(t2)
+            _recording_values.reset(t3)
+
+    # Row 0 valid (len=3): {1_500_000, 2_000_000}; Row 1 valid (len=3, ignores 4th col 1_999_999): {2_000_000, 42, 999_999}
+    # Total valid_kv = 6, unique_rows = 4 ({42, 999_999, 1_500_000, 2_000_000}).
+    assert obs.captured["dsa_kv_summary"].tolist() == [6, 4]
+    assert obs.observer_entries >= 2
+
+
+def test_graph_capture_observer_scope_excludes_selection_nodes(tmp_path, monkeypatch):
+    from tokenspeed_kernel.op_profile import (
+        CostRegistry,
+        OpProfile,
+        ProfileSession,
+        profile_function,
+        record_integer_selection,
+    )
+    from tokenspeed_kernel.profile_graph import GraphCapture
+    from tokenspeed_kernel.profile_utilization import HardwareProfile
+
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: torch.empty(a[0], dtype=kw.get("dtype", torch.uint8)))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class FakeNodes:
+        def __init__(self):
+            self.ids: set[int] = set()
+            self.node_types: dict[int, dict] = {}
+            self._next = 100
+
+        def add_node(self, node_type: int = 0) -> int:
+            nid = self._next
+            self._next += 1
+            self.ids.add(nid)
+            self.node_types[nid] = {
+                "graph_node_id": nid,
+                "graph_id": 1,
+                "cuda_graph_node_type": node_type,
+                "unavailable_reason": None,
+            }
+            return nid
+
+        def snapshot(self):
+            return 1, set(self.ids)
+
+    nodes = FakeNodes()
+    obs_node_id = None
+    model_node_id = None
+
+    def preparer(_args):
+        def producer():
+            nonlocal obs_node_id
+            obs_node_id = nodes.add_node(0)
+            return torch.tensor([1, 2], dtype=torch.int64)
+
+        record_integer_selection("sel", producer)
+
+    @profile_function("gemm", "mm", profile=OpProfile("none", metadata_preparer=preparer))
+    def fake_op(x):
+        nonlocal model_node_id
+        model_node_id = nodes.add_node(0)
+        return x
+
+    class FakeLayer(torch.nn.Module):
+        def forward(self, x):
+            return fake_op(x)
+
+    layer = FakeLayer()
+    hw = HardwareProfile("test", {"bf16_tensor": 1e12}, 1e12, "synthetic")
+    out = tmp_path / "cap.json"
+    cap = GraphCapture(
+        session=ProfileSession(run_id="r", model_id="m", rank=0, backend="none"),
+        costs=CostRegistry(),
+        hardware=hw,
+        capture_id="c1",
+        graph_key=("default", 1),
+        nodes=nodes,
+        max_metadata_bytes=64,
+        max_scopes=16,
+        metadata={"run_id": "r"},
+        output=out,
+        modules=[(layer, 0, "layers.0", "TargetModel")],
+    )
+    with cap:
+        layer(torch.ones(2, 2))
+
+    saved = json.loads(out.read_text())
+    assert obs_node_id in saved["observer_graph_node_ids"]
+    assert model_node_id not in saved["observer_graph_node_ids"]
+    for sc in saved["graph_scopes"]:
+        assert obs_node_id not in sc["graph_node_ids"]
+        assert model_node_id in sc["graph_node_ids"]
+    assert saved["layers"][0]["model_name"] == "TargetModel"
