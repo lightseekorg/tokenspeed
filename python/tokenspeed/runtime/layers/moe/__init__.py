@@ -26,6 +26,7 @@ from tokenspeed.runtime.layers.moe.loader import (
     build_moe_checkpoint_loader,
 )
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
+from tokenspeed.runtime.layers.moe.shortcut_latent import ShortcutLatentMoE
 
 __all__ = [
     "ExpertCheckpointSchema",
@@ -34,5 +35,6 @@ __all__ = [
     "MoECheckpointLoadError",
     "MoECheckpointLoader",
     "MoELayer",
+    "ShortcutLatentMoE",
     "build_moe_checkpoint_loader",
 ]

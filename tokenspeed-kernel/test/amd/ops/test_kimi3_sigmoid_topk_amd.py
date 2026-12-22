@@ -51,6 +51,7 @@ def _sigmoid_topk(
         correction_bias=correction_bias,
         logical_to_physical_map=logical_to_physical_map,
         solution=solution,
+        bias_space="score",
     )
 
 
@@ -316,6 +317,7 @@ def test_kimi_topk_prefill_matches_reference(tokens: int) -> None:
         logits,
         bias,
         16,
+        bias_space="score",
         routed_scaling_factor=1.0,
         normalize_topk_weights=True,
     )
@@ -340,6 +342,7 @@ def test_kimi_topk_prefill_scales_beyond_8k(dtype: torch.dtype) -> None:
         logits,
         bias,
         16,
+        bias_space="score",
         routed_scaling_factor=1.0,
         normalize_topk_weights=True,
     )
@@ -371,6 +374,7 @@ def test_kimi_topk_prefill_selects_evenly_strided_winners(stride: int) -> None:
         logits,
         bias,
         16,
+        bias_space="score",
         routed_scaling_factor=1.0,
         normalize_topk_weights=True,
     )
@@ -412,6 +416,7 @@ def test_sigmoid_topk_prefill_exhausts_a_lane_of_few_experts(
         logits,
         bias,
         8,
+        bias_space="score",
         routed_scaling_factor=1.0,
         normalize_topk_weights=True,
     )
@@ -428,7 +433,7 @@ def test_sigmoid_topk_prefill_exhausts_a_lane_of_few_experts(
 def test_kimi_topk_prefill_ties_choose_smaller_expert_id() -> None:
     logits = torch.zeros(3, 896, device="cuda")
     bias = torch.zeros(896, device="cuda")
-    weights, ids = moe_sigmoid_bias_topk(logits, bias, 16)
+    weights, ids = moe_sigmoid_bias_topk(logits, bias, 16, bias_space="score")
     expected_ids = torch.arange(16, device="cuda", dtype=torch.int32).expand(3, -1)
     assert torch.equal(ids, expected_ids)
     torch.testing.assert_close(weights, torch.full_like(weights, 1 / 16))

@@ -90,7 +90,10 @@ def _block(fusions, alt_stream) -> MoEBlock:
             prefix="model.layers.0.mlp.shared_experts",
         )
     topk = TopK(
-        top_k=_TOP_K, renormalize=True, output_format=experts.topk_output_format
+        top_k=_TOP_K,
+        renormalize=True,
+        output_format=experts.topk_output_format,
+        router_bias_space="score",
     )
     gate.weight.data.copy_(randn(_EXPERTS, _HIDDEN))
     for e in range(_EXPERTS):
@@ -135,6 +138,7 @@ def _sigmoid_routed_block(fusions) -> MoEBlock:
         correction_bias=bias,
         routed_scaling_factor=2.5,
         output_format=experts.topk_output_format,
+        router_bias_space="score",
     )
     experts.process_weights_after_loading(experts)
     return MoEBlock(gate, topk, experts, None, None, fusions)
