@@ -60,13 +60,14 @@ order, retry, or second dense read is needed. The final CTA selects the
 exact requested rank using only this contiguous list. The apply stage sorts
 its winners before the original FP32 Top-P prefix scan.
 
-Out-of-place Top-K clearing shares the tile traversal. The main stream owns
-Top-K rows through scatter, and the side stream owns Top-P-only rows through
-writeback. Both wait for initialization and join before the next consumer.
-In-place writes follow the last reduction or selection reading that row;
-greedy and uncut rows remain untouched in this mode. Out-of-place output
-must not overlap the input. Empty batches are a no-op; the vocabulary must
-be nonempty.
+Each Top-K CTA clears its output tile as it collects candidates. In place,
+a thread can clear the two aligned vectors it just consumed. For a tail or
+an unaligned tile, all threads finish reading before any thread clears it.
+The main stream owns Top-K rows through scatter, and the side stream owns
+Top-P-only rows through writeback. Both wait for initialization and join
+before the next consumer. Greedy and uncut rows remain untouched in place.
+Out-of-place output must not overlap the input. Empty batches are a no-op.
+The vocabulary must be nonempty.
 
 The eager and captured paths use the same kernel boundaries. With PDL,
 each consumer waits via `cudaGridDependencySynchronize()` before reading its
