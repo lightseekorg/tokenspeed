@@ -51,6 +51,8 @@ KV cache storage (through ``PagedAttention.store_latent`` -> attention prologue)
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_topk,
@@ -108,6 +110,146 @@ def _int32_to_device(
     return tuple(
         on_device[start : start + tensor.numel()]
         for tensor, start in zip(tensors, starts)
+    )
+
+
+@dataclass(frozen=True)
+class SparseMQAPrefillGeometry:
+    """One forward's prefill rows as every sparse MQA layer sees them.
+
+    Built by the forward's first sparse MQA layer from the backend's
+    chunked-prefill metadata and published on the backend's sparse top-k share
+    (cleared with each forward's metadata), so later layers skip the CPU
+    bookkeeping and the upload. Device tensors are int32; ``*_cpu`` stay on the
+    host.
+
+    Attributes:
+        source: The chunked-prefill metadata it was built from; a share whose
+            source differs (another forward, a draft backend) is rebuilt.
+        index_topk: The top-k width ``kv_workspace_slots`` was decided for.
+        placed: Built for a cache placement, which scores no workspace.
+        num_tokens: Extend tokens (query rows).
+        seq_lens: Per-request visible length, prefix plus extend.
+        max_seq_len: Longest ``seq_lens``.
+        row_starts: Per-row start of its request in the flattened history.
+        row_ends: Per-row end (exclusive) of its visible candidates.
+        kv_seq_lens: Per-row visible candidates (causal).
+        row_requests: Per-row request index.
+        candidate_lens_cpu: ``kv_seq_lens`` on the host.
+        page_table: Index-K page table cut to ``max_seq_len``.
+        every_candidate: Every row has at most ``index_topk`` candidates.
+        kv_workspace_slots: Per-history-token slots for scoring, or ``None``
+            under a placement or when every row keeps all candidates and the
+            paged path maps them.
+    """
+
+    source: object
+    index_topk: int
+    placed: bool
+    num_tokens: int
+    seq_lens: torch.Tensor
+    max_seq_len: int
+    row_starts: torch.Tensor
+    row_ends: torch.Tensor
+    kv_seq_lens: torch.Tensor
+    row_requests: torch.Tensor
+    candidate_lens_cpu: torch.Tensor
+    page_table: torch.Tensor
+    every_candidate: bool
+    kv_workspace_slots: torch.Tensor | None
+
+
+def _build_prefill_geometry(
+    chunk_meta,
+    *,
+    num_extends: int,
+    num_tokens: int,
+    page_size: int,
+    index_topk: int,
+    placed: bool,
+    device: torch.device,
+) -> SparseMQAPrefillGeometry:
+    prefix_lens = chunk_meta.extend_prefix_lens_cpu
+    if prefix_lens is None:
+        prefix_lens = chunk_meta.extend_prefix_lens
+    prefix_lens_cpu = torch.as_tensor(
+        prefix_lens[:num_extends], dtype=torch.int64, device="cpu"
+    )
+    extend_lens_cpu = torch.as_tensor(
+        chunk_meta.extend_seq_lens_cpu[:num_extends],
+        dtype=torch.int64,
+        device="cpu",
+    )
+    metadata_tokens = int(extend_lens_cpu.sum().item())
+    if metadata_tokens != num_tokens:
+        raise RuntimeError(
+            "Mistral5SparseMQAAttention prefill token count mismatch: "
+            f"metadata={metadata_tokens}, tokens={num_tokens}"
+        )
+
+    seq_lens_cpu = prefix_lens_cpu + extend_lens_cpu
+    max_seq_len = int(seq_lens_cpu.max().item())
+    req_ids_cpu = torch.arange(seq_lens_cpu.numel(), dtype=torch.int64)
+    token_req_cpu = torch.repeat_interleave(
+        req_ids_cpu, extend_lens_cpu, output_size=num_tokens
+    )
+    extend_cu_cpu = torch.zeros(extend_lens_cpu.numel() + 1, dtype=torch.int64)
+    torch.cumsum(extend_lens_cpu, dim=0, out=extend_cu_cpu[1:])
+    token_offsets_cpu = torch.arange(num_tokens, dtype=torch.int64)
+    token_offsets_cpu -= extend_cu_cpu.index_select(0, token_req_cpu)
+    candidate_lens_cpu = (
+        prefix_lens_cpu.index_select(0, token_req_cpu) + token_offsets_cpu + 1
+    )
+    seq_cu_cpu = torch.zeros(seq_lens_cpu.numel() + 1, dtype=torch.int64)
+    torch.cumsum(seq_lens_cpu, dim=0, out=seq_cu_cpu[1:])
+    row_starts_cpu = seq_cu_cpu.index_select(0, token_req_cpu)
+    row_ends_cpu = row_starts_cpu + candidate_lens_cpu
+
+    seq_lens, row_starts, row_ends, kv_seq_lens, row_requests = _int32_to_device(
+        (
+            seq_lens_cpu,
+            row_starts_cpu,
+            row_ends_cpu,
+            candidate_lens_cpu,
+            token_req_cpu,
+        ),
+        device,
+    )
+    max_pages = (max_seq_len + page_size - 1) // page_size
+    page_table = chunk_meta.page_table[:, :max_pages].to(
+        device=device, dtype=torch.int32
+    )
+    every_candidate = int(candidate_lens_cpu.max().item()) <= index_topk
+    # A placement maps its positions through the page table. Unscored rows do
+    # too when the top-k width admits prefill_topk_to_global_slots's paged path
+    # (a multiple of 64); scoring reads the history's slots.
+    kv_workspace_slots = (
+        None
+        if placed or (every_candidate and index_topk % 64 == 0)
+        else build_prefill_kv_workspace_slots(
+            page_table=page_table,
+            seq_lens=seq_lens,
+            max_seq_len=max_seq_len,
+            page_size=page_size,
+            device=device,
+            num_tokens=int(seq_lens_cpu.sum().item()),
+        )
+    )
+    return SparseMQAPrefillGeometry(
+        source=chunk_meta,
+        index_topk=index_topk,
+        placed=placed,
+        num_tokens=num_tokens,
+        seq_lens=seq_lens,
+        max_seq_len=max_seq_len,
+        row_starts=row_starts,
+        row_ends=row_ends,
+        kv_seq_lens=kv_seq_lens,
+        row_requests=row_requests,
+        candidate_lens_cpu=candidate_lens_cpu,
+        page_table=page_table,
+        every_candidate=every_candidate,
+        kv_workspace_slots=kv_workspace_slots,
     )
 
 
@@ -613,58 +755,37 @@ class Mistral5SparseMQAAttention(nn.Module):
             raise RuntimeError(
                 "Mistral5SparseMQAAttention prefill requires chunked_prefill_metadata"
             )
-        prefix_lens = chunk_meta.extend_prefix_lens_cpu
-        if prefix_lens is None:
-            prefix_lens = chunk_meta.extend_prefix_lens
-        prefix_lens_cpu = torch.as_tensor(
-            prefix_lens[: ctx.num_extends], dtype=torch.int64, device="cpu"
-        )
-        extend_lens_cpu = torch.as_tensor(
-            chunk_meta.extend_seq_lens_cpu[: ctx.num_extends],
-            dtype=torch.int64,
-            device="cpu",
-        )
-        metadata_tokens = int(extend_lens_cpu.sum().item())
-        if metadata_tokens != num_tokens:
+        page_size = ctx.token_to_kv_pool.index_k_page_size
+        placement = ctx.attn_backend.cache_placement(self.attn)
+        # Every layer of the forward reads the same rows: the first builds them.
+        share = ctx.attn_backend.sparse_topk
+        geometry = share.prefill
+        if not (
+            isinstance(geometry, SparseMQAPrefillGeometry)
+            and geometry.source is chunk_meta
+            and geometry.index_topk == self.index_topk
+            and geometry.placed == (placement is not None)
+        ):
+            geometry = _build_prefill_geometry(
+                chunk_meta,
+                num_extends=ctx.num_extends,
+                num_tokens=num_tokens,
+                page_size=page_size,
+                index_topk=self.index_topk,
+                placed=placement is not None,
+                device=q.device,
+            )
+            share.prefill = geometry
+        elif geometry.num_tokens != num_tokens:
             raise RuntimeError(
                 "Mistral5SparseMQAAttention prefill token count mismatch: "
-                f"metadata={metadata_tokens}, tokens={num_tokens}"
+                f"metadata={geometry.num_tokens}, tokens={num_tokens}"
             )
-
-        device = q.device
-        seq_lens_cpu = prefix_lens_cpu + extend_lens_cpu
-        max_seq_len = int(seq_lens_cpu.max().item())
-        req_ids_cpu = torch.arange(seq_lens_cpu.numel(), dtype=torch.int64)
-        token_req_cpu = torch.repeat_interleave(
-            req_ids_cpu, extend_lens_cpu, output_size=num_tokens
-        )
-        extend_cu_cpu = torch.zeros(extend_lens_cpu.numel() + 1, dtype=torch.int64)
-        torch.cumsum(extend_lens_cpu, dim=0, out=extend_cu_cpu[1:])
-        token_offsets_cpu = torch.arange(num_tokens, dtype=torch.int64)
-        token_offsets_cpu -= extend_cu_cpu.index_select(0, token_req_cpu)
-        candidate_lens_cpu = (
-            prefix_lens_cpu.index_select(0, token_req_cpu) + token_offsets_cpu + 1
-        )
-        seq_cu_cpu = torch.zeros(seq_lens_cpu.numel() + 1, dtype=torch.int64)
-        torch.cumsum(seq_lens_cpu, dim=0, out=seq_cu_cpu[1:])
-        row_starts_cpu = seq_cu_cpu.index_select(0, token_req_cpu)
-        row_ends_cpu = row_starts_cpu + candidate_lens_cpu
-
-        seq_lens, row_starts, row_ends, kv_seq_lens, row_requests = _int32_to_device(
-            (
-                seq_lens_cpu,
-                row_starts_cpu,
-                row_ends_cpu,
-                candidate_lens_cpu,
-                token_req_cpu,
-            ),
-            device,
-        )
-        page_size = ctx.token_to_kv_pool.index_k_page_size
-        max_pages = (max_seq_len + page_size - 1) // page_size
-        page_table = chunk_meta.page_table[:, :max_pages].to(
-            device=device, dtype=torch.int32
-        )
+        page_table = geometry.page_table
+        row_requests = geometry.row_requests
+        kv_seq_lens = geometry.kv_seq_lens
+        row_starts = geometry.row_starts
+        row_ends = geometry.row_ends
         # The indexer tiles its query rows so their FP32 logits fit this budget.
         max_logits_bytes = (
             max(
@@ -678,7 +799,6 @@ class Mistral5SparseMQAAttention(nn.Module):
         )
 
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn.layer_id)
-        placement = ctx.attn_backend.cache_placement(self.attn)
         if placement is not None:
             dcp_index = build_dcp_index_metadata(
                 q_idx,
@@ -717,23 +837,8 @@ class Mistral5SparseMQAAttention(nn.Module):
                 row_requests=row_requests,
             )
         else:
-            every_candidate = int(candidate_lens_cpu.max().item()) <= self.index_topk
-            # Unscored rows map their positions through the page table alone
-            # when the top-k width admits prefill_topk_to_global_slots's paged
-            # path (a multiple of 64); scoring reads the history's slots.
-            kv_workspace_slots = (
-                None
-                if every_candidate and self.index_topk % 64 == 0
-                else build_prefill_kv_workspace_slots(
-                    page_table=page_table,
-                    seq_lens=seq_lens,
-                    max_seq_len=max_seq_len,
-                    page_size=page_size,
-                    device=device,
-                    num_tokens=int(seq_lens_cpu.sum().item()),
-                )
-            )
-            if every_candidate:
+            kv_workspace_slots = geometry.kv_workspace_slots
+            if geometry.every_candidate:
                 positions, topk_lens = _select_every_candidate(
                     row_starts, row_ends, self.index_topk
                 )
@@ -750,7 +855,7 @@ class Mistral5SparseMQAAttention(nn.Module):
                     batch_invariant=dsa_backend.batch_invariant,
                     index_k_cache=index_k_cache,
                     page_size=page_size,
-                    candidate_lens_cpu=candidate_lens_cpu,
+                    candidate_lens_cpu=geometry.candidate_lens_cpu,
                     max_logits_bytes=max_logits_bytes,
                     slot_order=dsa_backend.slot_order,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
@@ -771,5 +876,5 @@ class Mistral5SparseMQAAttention(nn.Module):
             kv_seq_lens=kv_seq_lens,
             topk_slots=topk_slots,
             topk_lens=topk_lens,
-            max_seq_len=max_seq_len,
+            max_seq_len=geometry.max_seq_len,
         )
