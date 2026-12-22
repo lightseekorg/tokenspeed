@@ -1867,7 +1867,6 @@ def test_a_prefill_joining_a_long_batch_takes_its_context_cap(tmp_path) -> None:
         buffers.mean_context_len = 100
         _prefill_round(rounds, rng, [2])
         assert drafter._decode_ctx == 2700
-        assert drafter.policy._w_bucket_host == 1
         state = drafter.policy._state
         assert int(state[device_policy_module._VERIFY_CAP].item()) == 4
         assert int(drafter.policy.verify_num.item()) <= 4
@@ -1894,10 +1893,12 @@ def test_consecutive_prefills_take_the_cap_of_the_batch_they_all_join(
         rounds.draft(2, rng, slots=[0, 1])
         rounds.finish_round(2)
         drafter.complete_round()
+        cap = drafter.policy._state[device_policy_module._VERIFY_CAP]
+        # Three requests read no row: uncapped (0).
         _prefill_round(rounds, rng, [2])
-        assert drafter.policy._cap_batch_size_host == 3
+        assert int(cap.item()) == 0
         _prefill_round(rounds, rng, [3])
-        assert drafter.policy._cap_batch_size_host == 4
+        assert int(cap.item()) == 4
         assert int(drafter.policy.verify_num.item()) <= 4
         parents = rounds.verify_tree([3])[0, NODES:]
         assert (parents[4:] == -1).all()

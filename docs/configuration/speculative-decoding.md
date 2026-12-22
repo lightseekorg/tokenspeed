@@ -183,8 +183,9 @@ EAGLE-Harness caps each round's verify width with a verify width table (the
 Verify CAP matrix): caps per (live batch size, mean cached length bucket),
 `{"step": 1024, "caps": {"BS": [W_0, W_1, ...]}}`. A batch reads the row of
 the largest `BS` not above it (no cap below the first row) and the entry of
-its mean cached length `// step` (the last one for longer contexts). The
-table is built offline; there is no online tuning.
+its mean cached length `// step` (the last one for longer contexts); the
+round's verify floor is no wider than that entry either. The table is
+built offline; there is no online tuning.
 
 An entry of 0 is W=0: rounds of that batch size and context draft nothing
 and each request verifies its root alone (plain decode, one token per

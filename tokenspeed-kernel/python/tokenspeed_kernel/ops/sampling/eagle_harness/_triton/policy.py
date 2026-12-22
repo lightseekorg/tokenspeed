@@ -56,8 +56,7 @@ from tokenspeed_kernel._triton import tl, triton
 NUM_STATE = 22
 # tier_table: the verify floor per cost variant, then the width per tier.
 TIER_TABLE_SIZE = 9
-# Columns of batch_table (the last: a chain's width table width, a tree's
-# verify cap).
+# Columns of batch_table.
 BATCH_COLS = 5
 # fp64 entries of a chain cost row per depth.
 CHAIN_F64 = 5
@@ -127,8 +126,8 @@ def _batch_cut(bench_batch_size, exec_mode, bs):
 @triton.jit
 def _verify_floor(tier_table_ptr, tiny, tier, verify_cap):
     """A tree round's verify floor: its cost variant's, bounded by the
-    batch size's verify cap (0: none), so a capped round drafts for the
-    width it verifies."""
+    round's verify cap (state ``_VERIFY_CAP``, which the host writes; 0:
+    none), so a capped round drafts for the width it verifies."""
     # The cost variant (and verify floor) of a tiny round.
     _TINY_VARIANT: tl.constexpr = 4
 
@@ -271,7 +270,9 @@ def _policy_begin_round_kernel(
     decision and writes depths 0 and 1's slots and ``go_host[1]``. It copies
     the round's cost row of ``cost_f64`` (a tree: thresholds then the
     variant's ``TREE_DEPTH`` stop thresholds; a chain: ``CHAIN_F64``
-    entries per depth) into ``round_f64`` for the decisions.
+    entries per depth) into ``round_f64`` for the decisions. A tree round's
+    verify floor is bounded by state ``_VERIFY_CAP`` (the host writes it; 0:
+    none).
 
     A chain round whose table width ``W`` is positive instead writes every
     depth's slots (depths 1..W-2 draft) and go flags up to
@@ -358,8 +359,8 @@ def _policy_begin_round_kernel(
         state_hist_max = zero
         verify_cap = zero
     else:
-        # A tree's row holds its verify cap where a chain's holds its table width.
-        verify_cap = tl.where(live, table_width, 0)
+        # The round's verify cap, which the host writes (0: none).
+        verify_cap = tl.load(state_ptr + _VERIFY_CAP)
         floor = _verify_floor(tier_table_ptr, tiny, tier, verify_cap)
         past_verify_num = tl.where(live, tl.maximum(hist_max, floor), 0)
         state_hist_max = tl.where(live, hist_max, 0)
@@ -478,7 +479,6 @@ def _policy_begin_round_kernel(
     tl.store(state_ptr + _FLAT, flat.to(tl.int32))
     tl.store(state_ptr + _VERIFY_NUM, verify_num_state.to(tl.int32))
     tl.store(state_ptr + _TABLE_WIDTH, table_width.to(tl.int32))
-    tl.store(state_ptr + _VERIFY_CAP, verify_cap.to(tl.int32))
 
     # Depths 0 and 1 from the round, the others cleared; a table round's every depth
     # (depth 1 always runs, so a stop at depth 0 keeps an unranked depth 1).
@@ -872,9 +872,10 @@ def _policy_select_verify_kernel(
     receives this round's. Widths are sized from the measured widths and
     cost deltas of the round's interval (``interval_i32`` / ``interval_f64``
     from column ``cost_delta_col``) and the stability thresholds of
-    ``verify_f64``; the width, bounded by a tree's verify cap (state
-    ``_VERIFY_CAP``, 0: none), is written to the state and shifted into the
-    batch size's ``hist`` row (``recent`` takes the uncapped width), and
+    ``verify_f64``; the width, bounded by the round's verify cap (state
+    ``_VERIFY_CAP``, which the host writes; 0: none), is written to the
+    state and shifted into the batch size's ``hist`` row (``recent`` takes
+    the uncapped width), and
     ``verify_i32`` gives the next tier. With ``PUBLISH``, the width is also stored to
     ``verify_host`` tagged with ``seq`` (int64 ``[1]``, not read otherwise).
     All parameters but ``PUBLISH`` are runtime values.

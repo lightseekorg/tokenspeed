@@ -596,10 +596,11 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
     reason="the verify cap bounds the verify floor in the Triton policy build (AMD)",
 )
 def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
-    """A batch size's verify cap (its width table row's widest entry) bounds
-    its rounds' verify floor, so a capped round sizes its work deltas for the width it
-    verifies; an uncapped batch size keeps its floor. Device-chained rounds
-    (CUDA) ignore the table (test_device_chained_rounds_ignore_the_w_table)."""
+    """A round's verify cap (its width table entry at its cap batch size and
+    context bucket) bounds its verify floor, so a capped round sizes its work
+    deltas for the width it verifies; an uncapped batch size keeps its floor.
+    Device-chained rounds (CUDA) refuse a table
+    (test_device_chained_rounds_refuse_a_w_table)."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
@@ -674,21 +675,16 @@ def test_only_host_launched_tree_rounds_publish_verify_num(
 
 def _round_cap(
     policy: DevicePolicy,
-    state: torch.Tensor,
     bs: int,
-    context_len: int,
+    context_len: int | None,
     cap_batch_size: int | None = None,
 ) -> int:
-    """The verify cap a round of ``bs`` requests at mean cached length
-    ``context_len`` sets (taking the caps of ``cap_batch_size`` requests):
-    its cap batch size and context bucket (next_round's), then its cap
-    (select_verify's)."""
-    dp = device_policy
+    """The verify cap (the full window: none) next_round writes for a round
+    of ``bs`` requests at mean cached length ``context_len`` taking the caps
+    of ``cap_batch_size`` requests."""
     policy.next_round(bs, cap_batch_size, context_len)
-    state[dp._BATCH_SIZE] = bs
-    state[dp._VERIFY_CAP] = 0
-    policy._set_round_verify_cap(state)
-    return int(state[dp._VERIFY_CAP].item())
+    cap = int(policy._state[device_policy._VERIFY_CAP].item())
+    return cap or policy.verify_num_limit
 
 
 @pytest.mark.skipif(
@@ -696,10 +692,11 @@ def _round_cap(
     reason="only a published verify_num (the Triton policy build, AMD) is capped",
 )
 def test_w_table_caps_per_context_bucket(tmp_path) -> None:
-    """A table that varies with context keeps each batch size's widest entry
-    as its cap (its verify floor) and the per-bucket entries: a round's
-    verify cap is its (cap batch size, mean cached length // step) entry,
-    which bounds its verify_num and the width its batch's history books."""
+    """A table that varies with context keeps the per-bucket entries (each
+    batch size's widest bounds its starting history): a round's verify cap
+    is its (cap batch size, mean cached length // step) entry, which bounds
+    its verify floor, its verify_num and the width its batch's history
+    books."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
@@ -714,30 +711,15 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
     )
     assert policy.verify_cap[:5] == [s.verify, s.verify, 8, 8, 8]
     assert policy.w_table_buckets == 2
-    entries = policy._w_table.tolist()
+    entries = policy._w_caps
     assert entries[1] == [s.verify] * 2
     assert entries[2] == entries[3] == [4, 8]
     assert entries[4] == [8] * 2
+    assert policy._hist[:4, 0].tolist() == [s.verify, 8, 8, 8]
 
-    state = torch.zeros_like(policy._state)
-
-    def capped(bs: int, context_len: int, cap_batch_size: int | None = None) -> int:
-        return _round_cap(policy, state, bs, context_len, cap_batch_size)
-
-    assert capped(2, 512) == 4
-    assert capped(2, 1023) == 4
-    assert capped(2, 1024) == 8
-    assert capped(2, 9000) == 8  # past the table: its last bucket
-    assert capped(4, 0) == 8
-    assert capped(1, 0) == s.verify  # an uncapped batch size
-    for bs, length in ((2, 100), (2, 1500), (3, 700), (4, 3000)):
-        assert capped(bs, length) == table.cap(bs, length, s.verify)
-    state[device_policy._BATCH_SIZE] = 0
-    state[device_policy._VERIFY_CAP] = 5
-    policy._set_round_verify_cap(state)
-    assert int(state[device_policy._VERIFY_CAP].item()) == 5  # no live request
     device = _DeviceDrafter(policy, 8)
-    rounds = iter(_rounds(8, 8, s.topk, s.depth, s.verify, s.max_count))
+    num_rounds = 6 + device_policy._PAST_VERIFY_ROUNDS + 1
+    rounds = iter(_rounds(8, num_rounds, s.topk, s.depth, s.verify, s.max_count))
 
     def step(bs: int, cache_len: int) -> _Outcome:
         _, deltas, _, scores = next(rounds)
@@ -753,17 +735,34 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
     for _ in range(3):
         assert step(2, 256).verify_num <= 4  # bucket 0
         assert step(2, 1536).verify_num <= 8  # bucket 1
-    assert int(policy._w_bucket.item()) == 1
-    # A prefill-only round (on the host alone, after the device rounds) of
-    # one request joining a batch: the joined batch's entry at the context
-    # given (the joined batch's).
+    # Once the batch's history holds bucket 0's widths alone, its floor
+    # (tier small's 16) is bucket 0's cap too.
+    for _ in range(device_policy._PAST_VERIFY_ROUNDS + 1):
+        outcome = step(2, 256)
+    assert outcome.past_verify_num == 4 and max(outcome.work_sizes) <= 4
+
+    # Rounds on the host alone (after the device rounds, which they would
+    # put out of step with the go mirror).
+    def capped(
+        bs: int, context_len: int | None, cap_batch_size: int | None = None
+    ) -> int:
+        return _round_cap(policy, bs, context_len, cap_batch_size)
+
+    assert capped(2, 512) == 4
+    assert capped(2, 1023) == 4
+    assert capped(2, 1024) == 8
+    assert capped(2, 9000) == 8  # past the table: its last bucket
+    assert capped(4, 0) == 8
+    assert capped(1, 0) == s.verify  # an uncapped batch size
+    for bs, length in ((2, 100), (2, 1500), (3, 700), (4, 3000)):
+        assert capped(bs, length) == table.cap(bs, length, s.verify)
+    # A prefill-only round of one request joining a batch: the joined
+    # batch's entry at the context given (the joined batch's).
     assert capped(1, 0, 2) == 4
     assert capped(1, 1536, 2) == 8
     assert capped(1, 9000, 2) == 8  # past the table: its last bucket
-    policy.next_round(1, 1000)  # past the policy's batches: its largest
-    assert int(policy._cap_batch_size.item()) == policy.max_bs
-    # No context given: the first bucket.
-    assert int(policy._w_bucket.item()) == 0
+    assert capped(1, 0, 1000) == 8  # past the policy's batches: its largest
+    assert capped(2, None) == 4  # no context given: the first bucket
     assert capped(1, 0) == s.verify
 
 
@@ -787,11 +786,10 @@ def test_w_table_buckets_need_not_match_the_cost_intervals(tmp_path) -> None:
         verify=s.verify,
         w_table=table,
     )
-    state = torch.zeros_like(policy._state)
-    assert _round_cap(policy, state, 2, 128) == 4
-    assert _round_cap(policy, state, 2, 255) == 4
-    assert _round_cap(policy, state, 2, 256) == 8
-    assert _round_cap(policy, state, 2, 900) == 8
+    assert _round_cap(policy, 2, 128) == 4
+    assert _round_cap(policy, 2, 255) == 4
+    assert _round_cap(policy, 2, 256) == 8
+    assert _round_cap(policy, 2, 900) == 8
 
 
 @pytest.mark.skipif(
@@ -815,11 +813,8 @@ def test_w_table_caps_a_context_of_an_otherwise_uncapped_batch_size(tmp_path) ->
     )
     assert policy.verify_cap[:5] == [s.verify] * 5
     assert policy.w_table_buckets == 2
-    # select_verify's rounds set their cap first.
-    assert policy._caps_vary
-    state = torch.zeros_like(policy._state)
-    assert _round_cap(policy, state, 2, 0) == 4
-    assert _round_cap(policy, state, 2, 1024) == s.verify
+    assert _round_cap(policy, 2, 0) == 4
+    assert _round_cap(policy, 2, 1024) == s.verify
 
 
 @pytest.mark.parametrize("sampled", [False, True])
