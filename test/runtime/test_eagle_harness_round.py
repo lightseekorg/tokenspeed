@@ -524,7 +524,6 @@ def _rounds(
             max_requests=MAX_BS,
             decode_graph_floors=shape.graph_floors,
             target=(),
-            eager_decode=False,
         )
     drafter = EagleHarness(
         spec_num_tokens=nodes,
@@ -2193,13 +2192,11 @@ def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
 
 @needs_host_chain
 @torch.inference_mode()
-def test_only_servers_without_decode_graphs_take_no_verify_width_cap(
-    tmp_path, monkeypatch
-) -> None:
-    """Batch sizes no decode graph serves verify packed eagerly
+def test_eager_batches_take_the_verify_width_cap(tmp_path, monkeypatch) -> None:
+    """Batch sizes no decode graph serves (past the capture size, or every
+    batch under ``--enforce-eager``) verify packed eagerly
     (``eager_decode_layout``), so the table caps them as it caps graphed
-    ones; under ``eager_decode`` (a server without decode graphs) every round
-    verifies the full window, whatever the table's source."""
+    ones."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
@@ -2213,18 +2210,6 @@ def test_only_servers_without_decode_graphs_take_no_verify_width_cap(
     policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
     assert policy.verify_cap[1] == NODES
     assert set(policy.verify_cap[2:]) == {4}
-    # Without decode graphs every verify is eager: no table applies.
-    drafter.harness = replace(drafter.harness, eager_decode=True)
-    assert drafter._verify_full_only()
-    assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
-    policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
-    assert drafter._verify_caps == VerifyCaps(None, "run_dir")
-    assert policy.verify_cap == [NODES] * (policy.max_bs + 1)
-    # Not even an explicit table.
-    caps = VerifyCaps(table, "env")
-    policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
-    assert drafter._verify_caps == VerifyCaps(None, "env")
-    assert policy.verify_cap == [NODES] * (policy.max_bs + 1)
 
 
 @torch.inference_mode()
@@ -2586,23 +2571,19 @@ def test_a_padded_batchs_narrow_decode_graph_forwards_each_requests_leading_rows
 
 @needs_host_chain
 @torch.inference_mode()
-@pytest.mark.parametrize("eager_decode", [False, True])
 @pytest.mark.parametrize("bs", [1, 4])
-def test_an_eager_decode_verifies_at_the_width_a_graph_would(
-    tmp_path, eager_decode, bs
-) -> None:
-    """A decode no decode graph serves (past the capture size) forwards
-    eagerly at the width a graph of its batch would replay: the narrowest
-    holding the settled round's ``verify_num``, each request's leading rows
-    (request-major for a batch), its rows up to that width the full window's
-    on the same inputs, bit for bit, and its rows past it zero. A server
-    without decode graphs (``eager_decode``) forwards the full window."""
+def test_an_eager_decode_verifies_at_the_width_a_graph_would(tmp_path, bs) -> None:
+    """A decode no decode graph serves (past the capture size, or any under
+    ``--enforce-eager``) forwards eagerly at the width a graph of its batch
+    would replay: the narrowest holding the settled round's ``verify_num``,
+    each request's leading rows (request-major for a batch), its rows up to
+    that width the full window's on the same inputs, bit for bit, and its
+    rows past it zero."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
     rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
-    drafter.harness = replace(drafter.harness, eager_decode=eager_decode)
     # Bound as the executor binds them: a batch's narrower verify packs them.
     tree = drafter.tree_spec
     tree.verify_inputs = TreeVerifyInputs(tree.mask_buf, NODES, tree.parent_buf)
@@ -2626,15 +2607,13 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(
         target.forwarded.clear()
         tokens = _decode(runner, rounds, bs)
         verify_num = int(drafter.policy.verify_num.item())
-        width = (
-            NODES if eager_decode else next(w for w in graph_widths if w >= verify_num)
-        )
+        width = next(w for w in graph_widths if w >= verify_num)
         assert target.forwarded == {bs * width: bs * width}
         assert drafter._graph_query_tokens is None
         widths.add(width)
         _assert_leading_rows(target, tokens, forward_full, bs, width)
         assert target.forwarded[None] == bs * NODES
-    assert widths == ({NODES} if eager_decode else {8, 16})
+    assert widths == {8, 16}
 
 
 @needs_host_chain

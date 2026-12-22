@@ -418,8 +418,8 @@ def test_a_full_window_batch_measures_full_window_verifies() -> None:
     graphed = {4: [1, 4], 8: [8], 16: [16], 32: [32]}
     rows = measure_run.measured_verify_rows(16, widths, 32, full_window=False)
     assert rows == graphed
-    # The engine verified the batch at the full window (e.g. under
-    # --enforce-eager): so does every width's timing.
+    # The engine verified the batch at the full window (_verify_full_only):
+    # so does every width's timing.
     rows = measure_run.measured_verify_rows(16, widths, 32, full_window=True)
     assert rows == {32: widths}
 

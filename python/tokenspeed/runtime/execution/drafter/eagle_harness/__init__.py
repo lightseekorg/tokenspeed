@@ -52,9 +52,8 @@ waits on the finalize's event, which the depths' launches already waited
 behind, and reads it. ``pad_verify_rows`` pads the target's outputs back to
 ``N`` rows per request. A batch holding a request whose tree no tracked round
 drafted (another request's round ran since, or its slot was reset:
-``on_slots_reset``), servers without decode graphs (``--enforce-eager``),
-chains, attention DP, vocabulary-sharded logits and DP sampling verify the
-full window.
+``on_slots_reset``), chains, attention DP, vocabulary-sharded logits and
+DP sampling verify the full window.
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 

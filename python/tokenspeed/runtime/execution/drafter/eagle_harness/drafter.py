@@ -555,14 +555,14 @@ class EagleHarness(Eagle4):
         caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
         # Full-window verifies gain nothing from a table: its caps would only
         # shrink each round's tree. Only an explicit table still applies.
-        # (Chains, device-chained rounds and servers without decode graphs
-        # never verify narrower: there even an explicit table caps nothing.)
+        # (Chains and device-chained rounds never verify narrower: there even
+        # an explicit table caps nothing.)
         full_only = self._verify_full_only()
         if full_only and caps.w_table is not None:
             publishes = publishes_verify_num(
                 harness.compute_intensity, self._device_chain_available
             )
-            if caps.source == "env" and publishes and not self.harness.eager_decode:
+            if caps.source == "env" and publishes:
                 logger.warning(
                     "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_W_TABLE caps the "
                     "trees, but these rounds verify the full window "
@@ -642,8 +642,8 @@ class EagleHarness(Eagle4):
             logger.warning(
                 "EAGLE-Harness W=0 rounds need host-launched device-policy rounds "
                 "that verify at the table's widths (not chains, device-chained "
-                "rounds, exec mode 2, --enforce-eager, attention DP or sharded "
-                "decode logits); running without them"
+                "rounds, exec mode 2, attention DP or sharded decode logits); "
+                "running without them"
             )
             return 0
         if not self.tree_spec.root_verify_supported:
@@ -1154,18 +1154,14 @@ class EagleHarness(Eagle4):
     def _verify_full_only(self) -> bool:
         """Whether every verify forwards the full window: chains, and
         rounds chained on the device (the host never waits for their
-        ``verify_num``), and servers without decode graphs (``eager_decode``:
-        ``--enforce-eager``, which reserves no packed verify workspace
-        (``packed_tree_verify``), or a backend without them). So do attention
-        DP ranks, whose decode graphs are padded globally (the harness has no
-        DP-local graphs): every rank must replay the same width, but each
-        reads its own round's ``verify_num``.
+        ``verify_num``). So do attention DP ranks, whose decode graphs are
+        padded globally (the harness has no DP-local graphs): every rank must
+        replay the same width, but each reads its own round's ``verify_num``.
         And so does a target whose decode logits come as a vocabulary shard
         or a DP sampling layout plan, which ``pad_verify_rows`` cannot pad."""
         processor = self._target_logits_processor
         return (
             self.harness.compute_intensity == "chain_intensity"
-            or self.harness.eager_decode
             or self._device_chain_available
             or self.draft_model_runner.mapping.attn.dp_size > 1
             or (

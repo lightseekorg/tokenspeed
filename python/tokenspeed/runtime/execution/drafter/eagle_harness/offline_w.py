@@ -74,8 +74,9 @@ Calibrate, then build::
         build --run-dir RUN --accept-log acc_*.log --capture-size C
 
 Batch sizes whose measured verifies forwarded the full window at every
-width (the cost data's full-window record, e.g. a measure_run engine under
-``--enforce-eager``) have no narrower costs: the build costs them so. Cost
+width (the cost data's full-window record: the measuring engine's
+``EagleHarness._verify_full_only``) have no narrower costs: the build costs
+them so. Cost
 data without the record was measured when eager batches, past speculative
 serving's default capture size of 80, verified the full window: the build
 takes those so.

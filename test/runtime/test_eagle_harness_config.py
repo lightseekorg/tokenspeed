@@ -21,10 +21,12 @@
 """EAGLE-Harness server arguments: the trees and chains it serves and the
 settings it refuses."""
 
+import dataclasses
 import os
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -41,6 +43,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import eagle_harness_sampled_m
 
 import tokenspeed.runtime.execution.drafter.eagle_harness.config as harness_config
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    EagleHarnessConfig,
     _routes_experts,
     chain_table_width,
     chain_width_table,
@@ -291,6 +294,35 @@ class TestEagleHarnessConfig:
         # A ladder above --max-num-seqs ends at it.
         ladder = floors(cudagraph_capture_sizes=[1, 32, 128])
         assert ladder == {1: 0, 32: 1, 63: 32, 64: 63}
+
+    def test_enforce_eager_serves_trees_as_decode_graphs_do(self):
+        """The harness config carries no graph mode: under --enforce-eager it
+        is the graphed server's, so its rounds read the same verify width
+        table and its eager decodes verify at the widths a graph would
+        replay (``EagleHarness.eager_decode_layout``)."""
+        model_config = SimpleNamespace(
+            hf_eos_token_id=None,
+            hf_text_config=PretrainedConfig(
+                model_type="qwen3_5", hidden_size=8, num_hidden_layers=2
+            ),
+        )
+        harness = {
+            "speculative_exec_mode": 0,
+            "speculative_data_path": "/cost/data",
+            "max_num_seqs": 4,
+            "seed": 0,
+        }
+        graphed, eager = (
+            EagleHarnessConfig.from_server_args(
+                self._resolve_tree("EAGLE4", 4, 12, 16, **harness, enforce_eager=e),
+                model_config,
+            )
+            for e in (False, True)
+        )
+        assert eager == graphed
+        assert "eager_decode" not in {
+            field.name for field in dataclasses.fields(EagleHarnessConfig)
+        }
 
     def test_moe_targets(self):
         # Dense variants of some configs set the expert counts to None.

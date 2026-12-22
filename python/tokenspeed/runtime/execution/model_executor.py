@@ -858,12 +858,6 @@ class ModelExecutor:
             draft_token_to_kv_pool=draft_token_to_kv_pool,
             draft_attn_backend=draft_attn_backend,
         )
-        # Backend-declared CUDA-graph support, AND-composed over the target
-        # and draft trees (the decode graph records the whole step, drafter
-        # loop included). Startup-time and class-attribute-driven, so every
-        # DP rank resolves the same answer.
-        graph_support = resolve_cuda_graph_support(attn_backend, draft_attn_backend)
-
         if self.config.spec_algo is not None and self._pp_is_last_stage:
             # Model-to-model wiring (shared embed/head, eagle3 capture ids)
             # already happened in create_model_runner, right after both
@@ -885,12 +879,7 @@ class ModelExecutor:
                     EagleHarness,
                 )
 
-                # Without decode graphs every decode runs eagerly, verifying
-                # the full window.
-                harness = config.eagle_harness
-                if not graph_support.decode_graph:
-                    harness = replace(harness, eager_decode=True)
-                DrafterImpl = partial(EagleHarness, harness=harness)
+                DrafterImpl = partial(EagleHarness, harness=config.eagle_harness)
             with self.memory_saver_adapter.named_region("runtime_states"):
                 self.drafter = DrafterImpl(
                     spec_num_tokens=config.spec_num_tokens,
@@ -1004,6 +993,12 @@ class ModelExecutor:
         # Each forward row's execution slot; padding rows hold max_bs + 1.
         self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
         self._configure_for_pools()
+
+        # Backend-declared CUDA-graph support, AND-composed over the target
+        # and draft trees (the decode graph records the whole step, drafter
+        # loop included). Startup-time and class-attribute-driven, so every
+        # DP rank resolves the same answer.
+        graph_support = resolve_cuda_graph_support(attn_backend, draft_attn_backend)
 
         self._active_multimodal_context = None
         self._active_positions_override = None

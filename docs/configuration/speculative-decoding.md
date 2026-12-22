@@ -326,9 +326,11 @@ window 32 runs out of memory capturing its decode graphs at capture size 256
 (default `--gpu-memory-utilization`).
 
 The server logs the table it runs (`EAGLE-Harness verify width table`).
-Chains, platforms whose rounds chain on the device (CUDA) and servers
-without decode graphs (`--enforce-eager`) always verify the full window, and
-no table caps their trees. Attention DP and vocabulary-sharded or DP-sampled logits
+Chains and platforms whose rounds chain on the device (CUDA) always verify
+the full window, and no table caps their trees. `--enforce-eager` (or a
+backend without decode graphs) runs the table as a graphed server does, W=0
+included; its W=0 rounds verify eagerly, which costs more than the one-row
+decode graphs the table priced them on. Attention DP and vocabulary-sharded or DP-sampled logits
 verify the full window too, but an explicit
 `TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees. W=0 rounds also
 need a target attention backend that decodes a root over the committed

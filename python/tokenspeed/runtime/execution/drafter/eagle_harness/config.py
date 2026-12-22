@@ -190,9 +190,6 @@ class EagleHarnessConfig:
     decode_graph_floors: tuple[tuple[int, int], ...]
     # The target's (model_type, hidden size, layers), keying its default verify caps.
     target: tuple
-    # No decode graph (--enforce-eager, or a backend without decode graphs):
-    # every verify forwards the full window.
-    eager_decode: bool
 
     @classmethod
     def from_server_args(
@@ -213,7 +210,6 @@ class EagleHarnessConfig:
             max_requests=server_args.max_num_seqs,
             decode_graph_floors=decode_graph_floors(server_args),
             target=target_key(model_config.hf_text_config),
-            eager_decode=server_args.enforce_eager,
         )
 
 

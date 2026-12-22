@@ -375,7 +375,7 @@ def test_build_leaves_full_window_rows_out_of_w0() -> None:
     }
     # bs64 and bs128 win W=0 everywhere (8.5, 8 ms); bs256 logged no W=0
     # round, so as a narrow-verify row it loses W=0 and no row is W=0.
-    # Measured at the full window (full_window: say under --enforce-eager),
+    # Measured at the full window (full_window: _verify_full_only),
     # its cost data times no root verify: the row keeps the full window and
     # leaves the rows below it their W=0 entries.
     for bs, ms in ((64, 8.5), (128, 8.0)):
@@ -510,8 +510,8 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
         )
         return json.loads((run / run_dir_w_table(16)).read_text())
 
-    # measure_run's engine verified bs16 at the full window (say under
-    # --enforce-eager): it has no narrower costs, so it caps nothing.
+    # measure_run's engine verified bs16 at the full window
+    # (_verify_full_only): it has no narrower costs, so it caps nothing.
     write_full_window(str(run / "cost" / "bs_16"), True)
     written = build()
     assert written["caps"] == {"1": [16]}

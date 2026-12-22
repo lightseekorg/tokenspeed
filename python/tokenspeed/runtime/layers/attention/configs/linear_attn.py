@@ -48,19 +48,17 @@ from tokenspeed.runtime.utils.server_args import (
 def packed_tree_verify(server_args: ServerArgs) -> bool:
     """Whether a batch's draft-tree verify may run packed at narrower widths:
     EAGLE-Harness trees other than ``chain_intensity``, without attention DP
-    (see ``EagleHarness.decode_graph_query_capacities``) or ``--enforce-eager``
-    (``EagleHarness._verify_full_only``). A decode graph's replay and a batch
-    no decode graph serves narrow alike (``prepare_decode_graph_token_layout``,
-    ``eager_decode_layout``). Other draft trees (EAGLE3/MTP with ``topk > 1``)
-    always verify the full window. The model executor resolves the other
-    full-window cases after the cache is sized (vocabulary-sharded or
-    DP-sampled decode logits, a backend without decode graphs): those servers
-    still reserve the packed widths' node states, which no verify reads."""
+    (see ``EagleHarness.decode_graph_query_capacities``). A decode graph's
+    replay and an eager decode narrow alike, ``--enforce-eager`` included
+    (``prepare_decode_graph_token_layout``). Other draft trees (EAGLE3/MTP
+    with ``topk > 1``) always verify the full window. The model executor
+    resolves the other full-window cases after the cache is sized
+    (vocabulary-sharded or DP-sampled decode logits): those servers still
+    reserve the packed widths' node states, which no verify reads."""
     return (
         server_args.eagle_harness
         and server_args.speculative_compute_intensity != "chain_intensity"
         and not server_args.mapping.has_attn_dp
-        and not server_args.enforce_eager
     )
 
 

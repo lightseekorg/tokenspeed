@@ -634,8 +634,8 @@ _HARNESS_TREE = dict(
     ("overrides", "packed"),
     [
         ({}, True),
-        ({"enforce_eager": True}, False),
-        # Batches past the capture size verify packed eagerly.
+        # Eager decodes verify packed as graphs do.
+        ({"enforce_eager": True}, True),
         ({"cudagraph_capture_sizes": [1]}, True),
         ({"max_cudagraph_capture_size": 1}, True),
         (
@@ -657,11 +657,11 @@ _HARNESS_TREE = dict(
         ),
     ],
 )
-def test_a_tree_verifies_packed_only_with_decode_graphs(overrides, packed):
-    """A decode graph's replay and an eager decode past the capture size both
-    narrow a batch's verify, so only a server without decode graphs
-    (``--enforce-eager``) never packs and keeps no width-4 node states;
-    neither do chains or other trees."""
+def test_an_eagle_harness_tree_verifies_packed(overrides, packed):
+    """A decode graph's replay and an eager decode (past the capture size, or
+    any under ``--enforce-eager``) both narrow a batch's verify, so an
+    EAGLE-Harness tree keeps width-4 node states; chains and other trees
+    do not."""
     server_args = ServerArgs(**{**_HARNESS_TREE, **overrides})
     assert packed_tree_verify(server_args) is packed
 
