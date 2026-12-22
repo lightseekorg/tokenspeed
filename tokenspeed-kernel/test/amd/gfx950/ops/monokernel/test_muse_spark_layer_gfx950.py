@@ -24,8 +24,8 @@ for one decode row or a speculative verify's chained rows."""
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import os
-import socket
 from datetime import timedelta
 
 import muse_spark_reference as ref
@@ -37,7 +37,7 @@ from tokenspeed_kernel.benchmark import muse_spark_monokernel as inputs
 from tokenspeed_kernel.benchmark import muse_spark_monokernel_gluon as gluon_inputs
 from tokenspeed_kernel.numerics.torch.moe import torch_grouped_sigmoid_topk
 from tokenspeed_kernel.numerics.torch.residual import torch_post_norm_residual_pre_norm
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -50,6 +50,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+    attention,
     draft_context,
     layer,
     moe_experts,
@@ -132,9 +133,10 @@ class _Shards:
 FULL_MODEL = _Shards(tuple(range(WORLD)))
 
 
-def _reference(sh, length, full, kernel_pooled, kernel_hp, dev, shards):
+def _reference(sh, length, full, kernel_pooled, kernel_hp, dev, shards, cache_end):
     """Each row's pooled row, FP32 residual ``h''`` and next BF16 attention
-    input (``[rows, ...]``).
+    input (``[rows, ...]``) of one request. ``cache_end``: the length the
+    KV cache was made for (:func:`inputs.layer_rank_weights`).
 
     MXFP4 quantization is discontinuous: a pooled value one BF16 step from
     the reference's can quantize one E2M1 step away and move every expert
@@ -149,7 +151,7 @@ def _reference(sh, length, full, kernel_pooled, kernel_hp, dev, shards):
     cs = ref.rope_table(end + 1)
     b = torch.zeros(rows, HIDDEN)
     for r in range(WORLD):
-        w = shards.rank_weights(r, end)
+        w = shards.rank_weights(r, cache_end)
         qkvg = (sh["a_in"].float() @ w["w_qkvg"].float().T).to(torch.bfloat16)
         z, _, _, _, _, _ = ref.attention_z(
             qkvg,
@@ -166,9 +168,13 @@ def _reference(sh, length, full, kernel_pooled, kernel_hp, dev, shards):
     hp, u, _ = _boundary(sh, "1", sh["h"], b.to(torch.bfloat16), None, sh["pre_gain"])
     gated1 = (hp - sh["alpha1"].double() * sh["h"].double()).abs().float()
     hp, u = hp.float(), u.float()
-    w_pool = torch.cat([shards.rank_weights(r, end)["w_pool"] for r in range(WORLD)])
+    w_pool = torch.cat(
+        [shards.rank_weights(r, cache_end)["w_pool"] for r in range(WORLD)]
+    )
     pooled = (u.to(torch.bfloat16).float() @ w_pool.float().T).to(torch.bfloat16)
-    w_post = torch.cat([shards.rank_weights(r, end)["w_post"] for r in range(WORLD)])
+    w_post = torch.cat(
+        [shards.rank_weights(r, cache_end)["w_post"] for r in range(WORLD)]
+    )
     h2 = torch.empty(rows, HIDDEN)
     a = torch.empty(rows, HIDDEN, dtype=torch.bfloat16)
     gated = torch.empty(rows, HIDDEN)
@@ -285,11 +291,17 @@ def _layer_tensors(
     )
 
 
-def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
+def _worker(
+    rank: int, init_method: str, length: int, full: bool, rows: int, requests: int
+) -> None:
+    """``requests`` requests (1 or 2) of ``rows`` rows each in one launch.
+    Request ``b`` is at length ``length + 100 b``: request 0 is
+    layer_shared's, request 1 has inputs and pages of its own (as in
+    _two_requests_worker)."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=900),
@@ -298,9 +310,10 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
         dev = torch.device(f"cuda:{rank}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, dev)
+        n = requests * rows
         plan = layer.layer_plan(
             full=full,
-            rows=rows,
+            rows=n,
             chain=rows,
             warm_next=True,
             own_qkvg=True,
@@ -310,24 +323,54 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         # A draft's taps: each rank's launch stores the whole residual rows
         # into slot 3 of its own copy.
-        tap = ctx.zeros((rows, 5, HIDDEN), dtype=torch.bfloat16)
-        end = length + rows - 1
+        tap = ctx.zeros((n, 5, HIDDEN), dtype=torch.bfloat16)
+        lengths = [length + 100 * b for b in range(requests)]
+        ends = [m + rows - 1 for m in lengths]
         sh = inputs.layer_shared(42, length, rows)
-        w = inputs.layer_rank_weights(rank, end)
-        weights = _pack(rank, dev, sh, end, full, FULL_MODEL)
+        shs = [sh]
+        g = torch.Generator().manual_seed(7)
+        for b in range(1, requests):
+            shs.append(
+                dict(
+                    sh,
+                    a_in=torch.randn(rows, HIDDEN, generator=g).to(torch.bfloat16),
+                    h=torch.randn(rows, HIDDEN, generator=g) * 2,
+                    table=(
+                        int(sh["table"].max())
+                        + 1
+                        + torch.randperm((ends[b] + 63) // 64, generator=g)
+                    ).to(torch.int32),
+                )
+            )
+        # The cache holds every request's pages.
+        cache_end = ends[0] if requests == 1 else 3 * max(ends)
+        w = inputs.layer_rank_weights(rank, cache_end)
+        weights = _pack(rank, dev, sh, ends[0], full, FULL_MODEL)
         own = slice(rank * OWNED, (rank + 1) * OWNED)
         k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
-        h_in = sh["h"][:, own].contiguous().to(dev)
-        a_in = sh["a_in"].to(dev)
-        h_next = torch.empty(rows, OWNED, device=dev)
-        h_whole = torch.empty(rows, HIDDEN, device=dev)
-        a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
+        h_in = torch.cat([s["h"][:, own] for s in shs]).contiguous().to(dev)
+        a_in = torch.cat([s["a_in"] for s in shs]).to(dev)
+        width = max(len(s["table"]) for s in shs)
+        table = torch.zeros(requests, width, dtype=torch.int32)
+        for b, s in enumerate(shs):
+            table[b, : len(s["table"])] = s["table"]
+        h_next = torch.empty(n, OWNED, device=dev)
+        h_whole = torch.empty(n, HIDDEN, device=dev)
+        a_out = torch.empty(n, HIDDEN, dtype=torch.bfloat16, device=dev)
 
         def launch(
-            index: int, step: int, seq_len: int, compile_only: bool, whole_rows=False
+            index: int, step: int, shift: int, compile_only: bool, whole_rows=False
         ) -> None:
-            pos = torch.arange(seq_len - 1, seq_len - 1 + rows)
-            slots = sh["table"][pos // 64].long() * 64 + pos % 64
+            # Each request's rows at its length moved by ``shift``.
+            pos = torch.cat(
+                [torch.arange(m - 1 + shift, m - 1 + shift + rows) for m in lengths]
+            )
+            slots = torch.cat(
+                [
+                    s["table"][p // 64].long() * 64 + p % 64
+                    for s, p in zip(shs, pos.view(requests, rows))
+                ]
+            )
             layer.launch_gluon_muse_spark_layer_gfx950(
                 weights,
                 h=h_in,
@@ -336,10 +379,10 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
                 a_out=a_out,
                 seq_len=(pos + 1).to(torch.int32).to(dev),
                 slot=slots.to(dev),
-                page_table=sh["table"].to(dev),
+                page_table=table.to(dev),
                 k_cache=k_cache,
                 v_cache=v_cache,
-                cos_sin=ref.rope_table(end + 1).to(dev),
+                cos_sin=ref.rope_table(max(ends) + 1).to(dev),
                 scratch=scratch,
                 step=torch.full((1,), step, dtype=torch.int32, device=dev),
                 peer_bases=group.bases,
@@ -368,13 +411,13 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
         # their fill (until every rank has checked: a peer's launch puts
         # into this scratch). The launch then runs the binary it compiled.
         h_next.fill_(float("nan"))
-        launch(lay, 3, length, compile_only=True)
+        launch(lay, 3, 0, compile_only=True)
         torch.cuda.synchronize()
         assert torch.isnan(h_next).all()
         assert not scratch.any()
         dist.barrier()
         with assert_no_triton_compile(layer.gluon_muse_spark_layer_gfx950):
-            launch(lay, 3, length, compile_only=False)
+            launch(lay, 3, 0, compile_only=False)
             torch.cuda.synchronize()
         dist.barrier()
         tag = launch_tag(3, lay)
@@ -383,7 +426,7 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
                 payloads(scratch, plan, "cg", POOLED // 2, tag, row=t, copy=lay & 1)
                 .view(torch.bfloat16)
                 .cpu()
-                for t in range(rows)
+                for t in range(n)
             ]
         )
         hp_own = torch.stack(
@@ -391,15 +434,27 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
                 payloads(scratch, plan, "hp", OWNED, tag, row=t)
                 .view(torch.float32)
                 .cpu()
-                for t in range(rows)
+                for t in range(n)
             ]
         )
         slices = [torch.empty_like(hp_own) for _ in range(WORLD)]
         dist.all_gather(slices, hp_own)
         kernel_hp = torch.cat(slices, dim=1)
-        pooled, hp, gated1, h2, a, gated = _reference(
-            sh, length, full, kernel_pooled, kernel_hp, dev, FULL_MODEL
-        )
+        # Each request's rows against the regular path's math of that request.
+        refs = [
+            _reference(
+                s,
+                m,
+                full,
+                kernel_pooled[b * rows : (b + 1) * rows],
+                kernel_hp[b * rows : (b + 1) * rows],
+                dev,
+                FULL_MODEL,
+                cache_end,
+            )
+            for b, (s, m) in enumerate(zip(shs, lengths))
+        ]
+        pooled, hp, gated1, h2, a, gated = (torch.cat(t) for t in zip(*refs))
         # h' sums 8 ranks' BF16 partials: where they cancel, a step of one
         # partial is an absolute error at the row's scale, which the norm
         # carries into beta b.
@@ -409,7 +464,7 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
         # The pooled row is the BF16 projection of bf16(u), which carries the
         # attention tail's BF16 steps: up to two steps, and near zero an
         # absolute error of the row's scale (the sum cancels).
-        for t in range(rows):
+        for t in range(n):
             atol = 2**-9 * float(pooled[t].float().abs().max())
             torch.testing.assert_close(
                 kernel_pooled[t].float(), pooled[t].float(), rtol=2**-6, atol=atol
@@ -429,7 +484,7 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
         bound = 2**-7 * h2[:, own].abs() + 2**-6 * gated.amax(-1, keepdim=True)
         assert torch.all(err <= bound), float(err.max())
         # The next input is BF16 of h'' after a norm: the same row-scale error.
-        for t in range(rows):
+        for t in range(n):
             atol = 2**-8 * float(a[t].float().abs().max())
             torch.testing.assert_close(
                 a_out[t].float().cpu(), a[t].float(), rtol=2**-6, atol=atol
@@ -437,10 +492,10 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
         # Before a regular layer, every rank stores whole residual rows: the
         # gather of the owned columns, bit for bit, and the same next input.
         owned_a_out = a_out.cpu()
-        launch(lay, 4, length, compile_only=True, whole_rows=True)
+        launch(lay, 4, 0, compile_only=True, whole_rows=True)
         torch.cuda.synchronize()
         dist.barrier()
-        launch(lay, 4, length, compile_only=False, whole_rows=True)
+        launch(lay, 4, 0, compile_only=False, whole_rows=True)
         torch.cuda.synchronize()
         dist.barrier()
         assert torch.equal(h_whole.cpu(), torch.cat(parts, dim=1))
@@ -450,11 +505,10 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
         # launch; they are runtime arguments: one binary serves them all.
         # Each step flips the peer copy (layer & 1), as serving does.
         with assert_no_triton_compile(layer.gluon_muse_spark_layer_gfx950):
-            for step, (index, seq_len) in enumerate(
-                ((lay + 1, length), (lay + 18, length - 1), (lay + 35, length - 70)),
-                start=4,
+            for step, (index, shift) in enumerate(
+                ((lay + 1, 0), (lay + 18, -1), (lay + 35, -70)), start=4
             ):
-                launch(index, step, seq_len, compile_only=False)
+                launch(index, step, shift, compile_only=False)
             torch.cuda.synchronize()
         dist.barrier()
     finally:
@@ -601,13 +655,51 @@ def test_one_binary_serves_every_layer_step_and_length():
 def test_layer_matches_the_regular_path_math(full, rows):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, 3000, full, rows), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker, args=(init_method, 3000, full, rows, 1), nprocs=WORLD, join=True
+        )
 
 
-def _tap_context_worker(rank: int, port: int) -> None:
+# 3000 keys give an attn task of a full launch of two requests of 8 rows
+# one chunk of keys; 8191 give two (and request 1, at 8291, three).
+@pytest.mark.parametrize("length", [3000, 8191])
+def test_two_requests_of_8_rows_in_a_full_launch_match_the_regular_path_math(
+    length,
+):
+    """Such a launch splits each request's keys in layer.PAIRED_SPLITS, not in
+    the FULL_SPLITS of the request's own launch, so its rows are not those
+    of the own launches bit for bit. Each request's rows are checked against
+    the regular path's math, as one request's are."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker, args=(init_method, length, True, 8, 2), nprocs=WORLD, join=True
+        )
+
+
+# 8191 keys give an attn task of a full launch of one request of 8 rows one
+# chunk of keys (64 a key group), 9000 two. At 3000
+# (test_layer_matches_the_regular_path_math) a task's keys fit in key group
+# 0, and group 1 holds only the last task's launch tokens.
+@pytest.mark.parametrize("length", [8191, 9000])
+def test_a_request_of_8_rows_in_a_full_launch_matches_the_regular_path_math(
+    length,
+):
+    """Such a launch keeps FULL_SPLITS splits, two an attn task (one a key
+    group, each over its half of every chunk), so its sums run in another
+    order than those of a launch of fewer rows. Its rows are checked against
+    the regular path's math, as those of every other launch are."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker, args=(init_method, length, True, 8, 1), nprocs=WORLD, join=True
+        )
+
+
+def _tap_context_worker(rank: int, init_method: str) -> None:
     """Five launches store a draft's five taps, then the draft's context write
     reads them; the same write on the taps the regular capture would hand it
     (each launch's whole h'' rows, rounded once to BF16) gives the same draft
@@ -615,7 +707,7 @@ def _tap_context_worker(rank: int, port: int) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=900),
@@ -763,7 +855,7 @@ def _tap_context_worker(rank: int, port: int) -> None:
 
 
 def _zero_shard_worker(
-    me: int, port: int, length: int, full: bool, rows: int, present
+    me: int, init_method: str, length: int, full: bool, rows: int, present
 ) -> None:
     """Process ``me`` runs rank program ``present[me]`` of the zero-shard
     model (:class:`_Shards`) with the other process; the host writes the
@@ -773,7 +865,7 @@ def _zero_shard_worker(
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=len(present),
         timeout=timedelta(seconds=900),
@@ -871,7 +963,7 @@ def _zero_shard_worker(
         for r, part in zip(present, slices):
             kernel_hp[:, r * OWNED : (r + 1) * OWNED] = part
         pooled, hp, gated1, h2, a, gated = _reference(
-            sh, length, full, kernel_pooled, kernel_hp, dev, shards
+            sh, length, full, kernel_pooled, kernel_hp, dev, shards, end
         )
         # The model is what the stand-ins claim: the absent ranks' columns of
         # the reference's results are zero, and so are the kernel's.
@@ -938,10 +1030,8 @@ def test_the_launches_taps_feed_the_draft_context_as_the_capture_would():
     write must see exactly the bytes the regular capture would give it."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_tap_context_worker, args=(port,), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_tap_context_worker, args=(init_method,), nprocs=WORLD, join=True)
 
 
 def _two_gpu_cases(first: tuple, second: tuple) -> list:
@@ -980,18 +1070,18 @@ def test_zero_shard_layer_matches_the_regular_path_math_on_two_gpus(
     :mod:`muse_spark_standins`)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _zero_shard_worker,
-        args=(port, 3000, full, rows, present),
-        nprocs=2,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _zero_shard_worker,
+            args=(init_method, 3000, full, rows, present),
+            nprocs=2,
+            join=True,
+        )
 
 
-def _two_requests_worker(rank: int, port: int, full: bool, rows: int, present) -> None:
+def _two_requests_worker(
+    rank: int, init_method: str, full: bool, rows: int, present
+) -> None:
     """``rows``: each request's rows (1: a decode token, 8: a verify of 7
     draft tokens). ``present``: None for the whole TP8 group, one process a
     rank; or the two rank programs that run (process ``i`` runs
@@ -1000,7 +1090,7 @@ def _two_requests_worker(rank: int, port: int, full: bool, rows: int, present) -
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=900),
@@ -1117,20 +1207,34 @@ def _two_requests_worker(rank: int, port: int, full: bool, rows: int, present) -
         one = [launch([(b, r)], 3 + b, *apart) for b, r in enumerate(reqs)]
         together = [c.clone() for c in caches]
         h2, a2 = launch(list(enumerate(reqs)), 5, *together)
+        # The caches are the same bits: the cache writes do not read the
+        # attention.
+        assert torch.equal(together[0], apart[0])
+        assert torch.equal(together[1], apart[1])
+        if layer.attn_splits(full, 2 * rows, rows) != layer.attn_splits(
+            full, rows, rows
+        ):
+            # A full launch of two requests of 8 rows splits each request's
+            # keys in PAIRED_SPLITS, its own launch in FULL_SPLITS: the
+            # attention sums, and so h and a, differ in their last bits.
+            # test_two_requests_of_8_rows_in_a_full_launch_match_the_regular_
+            # path_math checks such a launch's rows (these two requests, on
+            # 8 GPUs) against the regular path's math, and
+            # test_two_splits_an_attn_task_give_each_request_the_z_of_its_own_
+            # launch each request's z against its own launch at PAIRED_SPLITS,
+            # bit for bit.
+            return
         # Every row's arithmetic is its own: the same values as each
         # request in a launch of its own. A row's FP32 sums reduce across
         # lanes in a tree that the launch's row count shapes, so the FP32
         # residual may differ by a rounding step of a row factor (an
         # absolute error at the row's scale), and the next input, its BF16
-        # norm, may then round a value the other way; the caches are the
-        # same bits.
+        # norm, may then round a value the other way.
         want = torch.cat([o[0] for o in one])
         scale = want.abs().amax(dim=1, keepdim=True)
         want_a = torch.cat([o[1] for o in one]).float()
         assert torch.all((h2 - want).abs() <= 2**-21 * scale)
         assert torch.all((a2.float() - want_a).abs() <= 2**-7 * want_a.abs())
-        assert torch.equal(together[0], apart[0])
-        assert torch.equal(together[1], apart[1])
     finally:
         dist.destroy_process_group()
 
@@ -1141,15 +1245,18 @@ def _two_requests_worker(rank: int, port: int, full: bool, rows: int, present) -
 @pytest.mark.parametrize("full", [False, True])
 def test_two_requests_in_one_launch_match_their_own_launches(full, rows):
     """The verify rows of two requests (their own lengths and page tables)
-    in one launch give what each request's own launch gives."""
+    in one launch give what each request's own launch gives: the same
+    caches, and the same h and a except in a full launch of two requests of
+    8 rows (layer.PAIRED_SPLITS)."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _two_requests_worker, args=(port, full, rows, None), nprocs=WORLD, join=True
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _two_requests_worker,
+            args=(init_method, full, rows, None),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1168,19 +1275,22 @@ def test_two_requests_in_one_launch_match_their_own_launches_on_two_gpus(
     :mod:`muse_spark_standins` for what two GPUs cannot check)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _two_requests_worker, args=(port, full, rows, present), nprocs=2, join=True
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _two_requests_worker,
+            args=(init_method, full, rows, present),
+            nprocs=2,
+            join=True,
+        )
 
 
-def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
+def _shift_worker(
+    rank: int, init_method: str, kinds: tuple[bool, ...], requests: int, chain: int
+) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=900),
@@ -1189,21 +1299,40 @@ def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
         dev = torch.device(f"cuda:{rank}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, dev)
-        rows, length = 8, 3000
-        end = length + rows - 1
+        # Requests of ``chain`` rows (verifies of chain - 1 draft tokens), each
+        # its own length and pages; two of 8 rows make a launch of 16.
+        rows = chain * requests
+        lengths = (3000, 3100)[:requests]
+        ends = [n + chain - 1 for n in lengths]
         plan = layer.layer_plan(
             full=False,
             rows=rows,
-            chain=rows,
+            chain=chain,
             warm_next=False,
             own_qkvg=True,
             next_qkvg=False,
             check_parity=True,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
-        sh = inputs.layer_shared(42, length, rows)
-        w = inputs.layer_rank_weights(rank, end)
-        packed = _pack(rank, dev, sh, end, kinds[0], FULL_MODEL)
+        # Request 0 is layer_shared's; request 1 has inputs and pages of its
+        # own (as in _two_requests_worker).
+        sh = inputs.layer_shared(42, lengths[0], chain)
+        g = torch.Generator().manual_seed(7)
+        reqs = [dict(a=sh["a_in"], h=sh["h"], table=sh["table"])]
+        for b in range(1, requests):
+            reqs.append(
+                dict(
+                    a=torch.randn(chain, HIDDEN, generator=g).to(torch.bfloat16),
+                    h=torch.randn(chain, HIDDEN, generator=g) * 2,
+                    table=(
+                        int(sh["table"].max())
+                        + 1
+                        + torch.randperm((ends[b] + 63) // 64, generator=g)
+                    ).to(torch.int32),
+                )
+            )
+        w = inputs.layer_rank_weights(rank, 3 * max(ends))
+        packed = _pack(rank, dev, sh, max(ends), kinds[0], FULL_MODEL)
         # Each layer its own kind and q | k | v | gate weights: a launch
         # must project with the next layer's weights, not its own.
         layers = []
@@ -1216,9 +1345,19 @@ def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
                 dataclasses.replace(packed, full=full, qkvg=bf16_tiles(qkvg.to(dev)))
             )
         own = slice(rank * OWNED, (rank + 1) * OWNED)
-        pos = torch.arange(length - 1, length - 1 + rows)
-        slots = sh["table"][pos // 64].long() * 64 + pos % 64
-        cos_sin = ref.rope_table(end + 1).to(dev)
+        seq_len, slots = [], []
+        for b, r in enumerate(reqs):
+            pos = torch.arange(lengths[b] - 1, lengths[b] - 1 + chain)
+            seq_len.append((pos + 1).to(torch.int32))
+            slots.append(r["table"][pos // 64].long() * 64 + pos % 64)
+        seq_len, slots = torch.cat(seq_len).to(dev), torch.cat(slots).to(dev)
+        table = torch.zeros(
+            requests, max(len(r["table"]) for r in reqs), dtype=torch.int32
+        )
+        for b, r in enumerate(reqs):
+            table[b, : len(r["table"])] = r["table"]
+        table = table.to(dev)
+        cos_sin = ref.rope_table(max(ends) + 1).to(dev)
         proj = torch.zeros(2, rows, int(PROJ_WORDS), dtype=torch.int32, device=dev)
 
         # Layer index ``index`` (the tag and the peer copy) moves on every
@@ -1232,9 +1371,9 @@ def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
                 a=a,
                 h_out=h_out,
                 a_out=a_out,
-                seq_len=(pos + 1).to(torch.int32).to(dev),
-                slot=slots.to(dev),
-                page_table=sh["table"].to(dev),
+                seq_len=seq_len,
+                slot=slots,
+                page_table=table,
                 k_cache=caches[0],
                 v_cache=caches[1],
                 cos_sin=cos_sin,
@@ -1242,7 +1381,7 @@ def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
                 step=torch.full((1,), step, dtype=torch.int32, device=dev),
                 peer_bases=group.bases,
                 layer=index,
-                chain=rows,
+                chain=chain,
                 whole_rows=False,
                 tap=None,
                 tap_slot=None,
@@ -1263,7 +1402,9 @@ def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
         caches = [[w["k_cache"].to(dev), w["v_cache"].to(dev)] for _ in range(n)]
         regular = [[c.clone() for c in cs] for cs in caches]
         shifted = [[c.clone() for c in cs] for cs in caches]
-        h, a = sh["h"][:, own].contiguous().to(dev), sh["a_in"].to(dev)
+        h0 = torch.cat([r["h"][:, own] for r in reqs]).contiguous().to(dev)
+        a0 = torch.cat([r["a"] for r in reqs]).to(dev)
+        h, a = h0, a0
         want = []
         for i in range(n):
             h, a = launch(i, i + 1, h, a, 3, regular[i], None, None)
@@ -1271,7 +1412,7 @@ def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
         # The first launch projects its own q | k | v and the next layer's;
         # the others read theirs from the previous launch; the last projects
         # no next one.
-        h, a = sh["h"][:, own].contiguous().to(dev), sh["a_in"].to(dev)
+        h, a = h0, a0
         for i in range(n):
             h, a = launch(
                 i,
@@ -1291,25 +1432,36 @@ def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("kinds", [(True, False, False), (False, False, True)])
-def test_launches_that_project_the_next_layer_match_the_regular_order(kinds):
+@pytest.mark.parametrize("requests, chain", [(1, 8), (2, 8), (1, 2)])
+@pytest.mark.parametrize(
+    "kinds", [(True, False, False), (False, False, True), (False, True, False)]
+)
+def test_launches_that_project_the_next_layer_match_the_regular_order(
+    kinds, requests, chain
+):
     """A launch that ends with the next layer's q | k | v projection (qnext),
     and a launch that reads it instead of projecting its own, give the same
     bits as launches that each project their own: a full layer before two
-    sliding ones, and a sliding one between a sliding and a full one."""
+    sliding ones, a sliding one between a sliding and a full one, and a
+    full one between two sliding ones (a full launch that reads its
+    projection and projects the next layer's); one request's 8 rows, two
+    requests' 16, and one request's 2."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_shift_worker, args=(port, kinds), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _shift_worker,
+            args=(init_method, kinds, requests, chain),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
-def _serving_order_worker(rank: int, port: int) -> None:
+def _serving_order_worker(rank: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=900),
@@ -1436,17 +1588,15 @@ def test_launches_across_a_step_boundary_run_unbarriered():
     barrier after each (the parity check traps on a repeated parity)."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_serving_order_worker, args=(port,), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_serving_order_worker, args=(init_method,), nprocs=WORLD, join=True)
 
 
-def _graph_worker(rank: int, port: int, length: int) -> None:
+def _graph_worker(rank: int, init_method: str, length: int) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=900),
@@ -1553,10 +1703,8 @@ def test_graph_replays_match_eager_launches():
     refreshed values equals an eager launch of the same step."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_graph_worker, args=(port, 3000), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_graph_worker, args=(init_method, 3000), nprocs=WORLD, join=True)
 
 
 # (warm, own q | k | v, next layer's q | k | v) of the sliding and the full
@@ -1571,8 +1719,8 @@ _VARIANTS = [
     ((False, False, False), (False, True, True)),
 ]
 # Row counts by placement and region set: one row (BASES), up to 8 rows
-# (CHAINED_BASES), past 8 rows (WIDE, and the ffn words and flags), and the
-# ends of each.
+# (CHAINED_BASES), past 8 rows (WIDE, WIDE_SLIDING, and the ffn words and
+# flags), and the ends of each.
 _PLAN_ROWS = [1, 2, 8, 9, layer.MAX_ROWS]
 
 
@@ -1613,6 +1761,114 @@ def test_both_kinds_of_layer_lay_the_scratch_out_alike(
         assert sliding.offset(name) == full.offset(name), name
     for name in sliding.peers:
         assert sliding.peer_copy(name) == full.peer_copy(name), name
+
+
+def _launch_shapes() -> list[tuple[int, int]]:
+    """(rows, chain) of the launches serving runs: one request of 1 to
+    MAX_ROWS tokens, or two of half as many."""
+    shapes = []
+    for rows in range(1, layer.MAX_ROWS + 1):
+        shapes.append((rows, rows))
+        if rows % 2 == 0:
+            shapes.append((rows, rows // 2))
+    return shapes
+
+
+@pytest.mark.parametrize("check_parity", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
+    full: bool, check_parity: bool
+):
+    """One scratch serves launches of every row count. Every plan, whatever
+    its stages, places the fixed regions (layer.FIXED) at the same pairs,
+    from layer.FIXED_BASE on, past the rows of the largest plan: a region
+    that grows moves FIXED_BASE, so no fixed region overlaps any plan's
+    rows. The scratch holds them. On a sliding layer the attention hands
+    off through zero-sentinel words from chains of 3 tokens up to 8 rows,
+    the rows part_zs holds; a full layer keeps the flag."""
+    largest = 0
+    for rows, chain in _launch_shapes():
+        for warm_next, own_qkvg, next_qkvg in itertools.product(
+            (False, True), repeat=3
+        ):
+            if next_qkvg and (rows == 1 or warm_next):
+                continue
+            plan = layer.layer_plan(
+                full=full,
+                rows=rows,
+                chain=chain,
+                warm_next=warm_next,
+                own_qkvg=own_qkvg,
+                next_qkvg=next_qkvg,
+                check_parity=check_parity,
+            )
+            assert plan.fixed == layer.FIXED
+            assert plan.fixed_base == layer.FIXED_BASE
+            assert rows * plan.row_pairs <= layer.FIXED_BASE
+            largest = max(largest, rows * plan.row_pairs)
+            assert plan.offset("part_zs") == layer.FIXED_BASE
+            for name, pairs in plan.fixed:
+                assert plan.offset(name) >= rows * plan.row_pairs
+                assert plan.offset(name) + pairs <= plan.scratch_pairs
+            zs = not full and chain >= 3 and rows <= 8
+            assert ("part_zs" in plan.stage("attn").writes) == zs
+            assert ("part_zs" in plan.stage("merge").reads) == zs
+            assert ("pflag" in plan.stage("attn").writes) != zs
+    # The serving layout (no parity pair) fits below the bench's.
+    if check_parity:
+        assert largest == layer.FIXED_BASE
+    words = 2 * dict(layer.FIXED)["part_zs"]
+    assert words == attention.ZS_ROWS * layer.FULL_SPLITS * 2 * 8 * 64
+
+
+@pytest.mark.parametrize(
+    "rows,chain,merge_heads",
+    [(16, 8, 2), (16, 16, 1), (9, 9, 1), (2, 2, 1), (8, 2, 1), (8, 8, 2)],
+)
+def test_the_zero_sentinel_hand_off_refuses_launches_part_zs_does_not_hold(
+    rows: int, chain: int, merge_heads: int
+):
+    """part_zs holds the words of 8 rows, each word in one lane of its attn
+    task, for merge tasks of one q head: the attention's stages refuse the
+    handoff past 8 rows (a 16-row launch would index past part_zs), for
+    chains of 1 or 2 tokens and for merge tasks of 2 q heads."""
+    bases = {"head": 0, "attn": 32, "merge": 128}
+    with pytest.raises(ValueError, match="zero-sentinel"):
+        attention.stages(
+            bases,
+            layer.FULL_SPLITS,
+            rows,
+            chain,
+            True,
+            merge_heads,
+            zs=True,
+            paired=False,
+        )
+
+
+@pytest.mark.parametrize("rows", [8, 16])
+def test_two_splits_an_attn_task_halve_the_attn_tasks(rows: int):
+    """With paired an attn task takes two splits of its request's KV head, one
+    a key group: half the attn tasks, which write the same words and flags;
+    head and merge do not change."""
+    bases = {"head": 0, "attn": 128, "merge": 128}
+    args = (bases, 64, rows, 8, False, layer._merge_heads(rows))
+    one = attention.stages(*args, zs=False, paired=False)
+    two = attention.stages(*args, zs=False, paired=True)
+    assert 2 * two[1].tasks == one[1].tasks == rows // 8 * 2 * 64
+    assert two[1].writes == one[1].writes == ("part", "lse", "pflag")
+    assert (two[0], two[2]) == (one[0], one[2])
+
+
+@pytest.mark.parametrize("splits,zs", [(63, False), (64, True)])
+def test_two_splits_an_attn_task_refuses_odd_splits_and_zero_sentinel_words(
+    splits: int, zs: bool
+):
+    """Two splits a task need an even split count, and they hand their
+    outputs on as plain words and flags."""
+    bases = {"head": 0, "attn": 32, "merge": 128}
+    with pytest.raises(ValueError, match="two splits an attn task"):
+        attention.stages(bases, splits, 8, 8, True, 1, zs=zs, paired=True)
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -1685,6 +1941,258 @@ def test_the_expert_stages_take_exr_parts_only_with_the_k_split():
     bases = dict.fromkeys(moe_experts.stage_names(True, 2), 0)
     with pytest.raises(ValueError):
         moe_experts.stages(bases, 2, True, None)
+
+
+def _placement_plan(rows: int, full: bool, next_qkvg: bool, own_qkvg: bool = True):
+    """The plan of a launch of ``rows`` rows whose placement tests check
+    (``own_qkvg`` False: a launch that reads the previous one's projection)."""
+    return layer.layer_plan(
+        full=full,
+        rows=rows,
+        # The widest launch: two requests' verifies of 8 rows.
+        chain=8 if rows == layer.MAX_ROWS else rows,
+        warm_next=False,
+        own_qkvg=own_qkvg,
+        next_qkvg=next_qkvg,
+        check_parity=False,
+    )
+
+
+def _ctas(plan, stage) -> set[int]:
+    """The CTAs that run ``stage``'s tasks."""
+    return {(stage.base + t) % plan.grid for t in range(stage.tasks)}
+
+
+@pytest.mark.parametrize("next_qkvg", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rows", _PLAN_ROWS)
+def test_the_merge_stays_off_the_output_projections_ctas(
+    rows: int, full: bool, next_qkvg: bool
+):
+    """oproj issues its weight stream at its start: a merge task ahead of it
+    on the same CTA would hold that stream back to the merge's end. At every
+    width the merge's tasks take CTAs oproj does not, and between them they
+    merge every row's 16 q heads, a task's heads of one KV head."""
+    if rows == 1 and next_qkvg:
+        pytest.skip("qnext runs past one row")
+    plan = _placement_plan(rows, full, next_qkvg)
+    merge, oproj = plan.stage("merge"), plan.stage("oproj")
+
+    assert merge.tasks <= plan.grid
+    assert not _ctas(plan, merge) & _ctas(plan, oproj)
+    heads = 16 * rows // merge.tasks
+    assert heads * merge.tasks == 16 * rows
+    assert heads in (1, 2)
+
+
+@pytest.mark.parametrize("next_qkvg", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rows", [1, 5, 6, 8, 9, layer.MAX_ROWS])
+def test_xq_stays_off_the_pool_and_output_projections_ctas(
+    rows: int, full: bool, next_qkvg: bool
+):
+    """Behind a pool task an xq poll also waits for that task's cg puts to
+    land (vmcnt counts stores in order), and on oproj's CTAs 0 .. 15 xq runs
+    ahead of ex1's lone items, ex2's lane 0 and comb. At every width but 2
+    to 4 rows (16 tasks, no wrap) xq's tasks take CTAs that run no pool and
+    no oproj task: from 5 to 8 rows its 32 tasks from CTA 240 would run
+    behind pool tasks and wrap onto CTAs 0 .. 15."""
+    if rows == 1 and next_qkvg:
+        pytest.skip("qnext runs past one row")
+    plan = _placement_plan(rows, full, next_qkvg)
+    xq = _ctas(plan, plan.stage("xq"))
+
+    assert not xq & _ctas(plan, plan.stage("pool"))
+    assert not xq & _ctas(plan, plan.stage("oproj"))
+
+
+@pytest.mark.parametrize("own_qkvg", [False, True])
+@pytest.mark.parametrize("next_qkvg", [False, True])
+@pytest.mark.parametrize("rows, chain", [s for s in _launch_shapes() if s[0] > 8])
+def test_past_8_rows_a_sliding_launchs_route_stays_off_oproj_and_tail_ctas(
+    rows: int, chain: int, next_qkvg: bool, own_qkvg: bool
+):
+    """Past 8 rows a sliding launch's attention tail runs behind oproj and the
+    router, topk, pool, slt and xq tasks on the other CTAs: no router task
+    wraps behind oproj, no pool task follows a wrapped router task. So does a
+    full launch of two requests of 8 rows (PAIRED_SPLITS: its attn tasks run in
+    one round). Other full launches keep WIDE."""
+
+    def plan(full: bool):
+        return layer.layer_plan(
+            full=full,
+            rows=rows,
+            chain=chain,
+            warm_next=False,
+            own_qkvg=own_qkvg,
+            next_qkvg=next_qkvg,
+            check_parity=False,
+        )
+
+    def check_route(p):
+        ctas = {
+            n: _ctas(p, p.stage(n))
+            for n in ("oproj", "tail1", "tail2", "router", "topk", "pool", "slt", "xq")
+        }
+        front = ctas["oproj"] | ctas["tail1"] | ctas["tail2"]
+        for n in ("router", "topk", "pool", "slt", "xq"):
+            assert not ctas[n] & front, n
+        assert ctas["tail1"] <= ctas["oproj"] and ctas["tail2"] <= ctas["oproj"]
+        assert ctas["topk"] <= ctas["router"] and ctas["slt"] <= ctas["router"]
+        assert not ctas["pool"] & (ctas["topk"] | ctas["xq"])
+
+    check_route(plan(False))
+    f = plan(True)
+    if layer.attn_splits(True, rows, chain) == layer.PAIRED_SPLITS:
+        check_route(f)
+        return
+    wide = {**layer.CHAINED_BASES, **layer.WIDE}
+    for n, key in (
+        ("tail1", "tail"),
+        ("router", "router"),
+        ("topk", "topk"),
+        ("pool", "pool"),
+    ):
+        assert f.stage(n).base == wide[key], n
+
+
+@pytest.mark.parametrize("own_qkvg", [False, True])
+@pytest.mark.parametrize("next_qkvg", [False, True])
+@pytest.mark.parametrize("rows", [1, 2, 3, 5, 8])
+def test_a_sliding_requests_head_stays_off_its_attention_ctas(
+    rows: int, next_qkvg: bool, own_qkvg: bool
+):
+    """An attention task behind a head task on its CTA starts at the head
+    task's end. A sliding launch of one request (up to 8 rows) runs its
+    head tasks on CTAs its attention tasks do not take, and from 3 rows on
+    the CTAs right past them."""
+    if rows == 1 and next_qkvg:
+        pytest.skip("qnext runs past one row")
+    plan = _placement_plan(rows, False, next_qkvg, own_qkvg)
+    head, attn = plan.stage("head"), plan.stage("attn")
+
+    assert not _ctas(plan, head) & _ctas(plan, attn)
+    if rows > 2:
+        assert head.base == (attn.base + attn.tasks) % plan.grid
+
+
+@pytest.mark.parametrize("next_qkvg", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rows", [2, 8, 9, layer.MAX_ROWS])
+def test_past_8_rows_a_handed_on_full_launch_reads_its_code_off_the_gate_ctas(
+    rows: int, full: bool, next_qkvg: bool
+):
+    """The code tasks run first. Past 8 rows a full launch that reads a
+    handed-on projection runs them on CTAs that run no gate task (unless gate
+    splits over every CTA: one request on a full layer) and no head task;
+    every XCD still reads the whole code (tasks a multiple of 8). Other
+    launches, and a full launch of requests of 8 rows (its attn tasks take
+    the CTAs past gate's), keep CODE_TASKS tasks from CTA 0."""
+    for own_qkvg in (True, False):
+        plan = _placement_plan(rows, full, next_qkvg, own_qkvg=own_qkvg)
+        code = plan.stage("code")
+        assert plan.stages[0].name == "code"
+        assert code.tasks % 8 == 0
+        paired = layer._paired_splits(full, rows, plan.chain)
+        if own_qkvg or rows <= 8 or not full or paired:
+            assert (code.tasks, code.base) == (layer.CODE_TASKS, 0)
+            continue
+        ctas = _ctas(plan, code)
+        gate = _ctas(plan, plan.stage("gate"))
+        assert len(gate) == plan.grid or not ctas & gate
+        assert not ctas & _ctas(plan, plan.stage("head"))
+
+
+@pytest.mark.parametrize("own_qkvg", [False, True])
+@pytest.mark.parametrize("next_qkvg", [False, True])
+@pytest.mark.parametrize("requests", [1, 2])
+def test_a_full_launch_of_requests_of_8_rows_runs_its_attn_in_one_round(
+    requests: int, next_qkvg: bool, own_qkvg: bool
+):
+    """A full layer's launch of requests of 8 rows runs two splits an attn
+    task (FULL_SPLITS at one request, PAIRED_SPLITS each at two): its 128 attn
+    tasks take one round on CTAs 128 .. 255, which run no gate task. Gate
+    keeps a task a block. Its code tasks (CTAs 0 .. 63) and head tasks (16
+    a request from CTA 64, after gate) stay off them, and the merge keeps
+    them, past oproj's CTAs."""
+    rows = 8 * requests
+    plan = _placement_plan(rows, True, next_qkvg, own_qkvg)
+    attn = plan.stage("attn")
+    splits = layer.attn_splits(True, rows, 8)
+
+    assert splits == (layer.FULL_SPLITS if requests == 1 else layer.PAIRED_SPLITS)
+    # 1 request x 2 KV heads x 128 splits, or 2 x 2 x 64, two a task.
+    assert attn.tasks == requests * int(attention.KV_HEADS) * splits // 2 == 128
+    assert attn.writes == ("part", "lse", "pflag")
+    assert _ctas(plan, attn) == set(range(128, 256))
+    assert not _ctas(plan, attn) & _ctas(plan, plan.stage("gate"))
+    assert layer._gate_halves(True, rows, 8) == 1
+    assert _ctas(plan, plan.stage("code")) == set(range(64))
+    assert _ctas(plan, plan.stage("head")) == set(range(64, 64 + 16 * requests))
+    assert _ctas(plan, plan.stage("merge")) == set(range(128, 256))
+    assert _front(plan) == ["head", "attn", "merge"]
+
+
+@pytest.mark.parametrize(
+    "full,rows,chain",
+    [
+        (True, 7, 7),
+        (True, 8, 4),
+        (True, 14, 7),
+        (True, 16, 16),
+        (False, 16, 8),
+        (True, 1, 1),
+    ],
+)
+def test_other_launches_keep_one_attn_task_a_split(full: bool, rows: int, chain: int):
+    """Every other launch keeps one split an attn task, at FULL_SPLITS or
+    SLIDING_SPLITS: a request's tasks in rounds past 256. A full launch of
+    one request has an attn task on every CTA, so gate runs two tasks a
+    block there."""
+    plan = layer.layer_plan(
+        full=full,
+        rows=rows,
+        chain=chain,
+        warm_next=False,
+        own_qkvg=True,
+        next_qkvg=False,
+        check_parity=False,
+    )
+    splits = layer.attn_splits(full, rows, chain)
+    assert splits == (layer.FULL_SPLITS if full else layer.SLIDING_SPLITS)
+    assert plan.stage("attn").tasks == rows // chain * int(attention.KV_HEADS) * splits
+    assert layer._gate_halves(full, rows, chain) == (2 if full and rows == chain else 1)
+
+
+def _front(plan) -> list[str]:
+    """The order of the attention stages in ``plan``."""
+    return [s.name for s in plan.stages if s.name in ("head", "attn", "merge")]
+
+
+@pytest.mark.parametrize("next_qkvg", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rows", [2, 8, 9, layer.MAX_ROWS])
+def test_past_8_rows_a_handed_on_sliding_launch_runs_head_after_attn(
+    rows: int, full: bool, next_qkvg: bool
+):
+    """Nothing in a launch reads its head tasks' KV writes when the launch
+    reads a handed-on projection: past 8 rows on a sliding layer the head
+    runs after attn, from CTA HANDED_ON_HEAD_BASE, on CTAs that run no attn
+    and no gate task. Up to 8 rows, on a full layer, and in a launch that
+    projects its own q | k | v (head and attn poll that projection) the head
+    keeps its place before attn."""
+    own = _placement_plan(rows, full, next_qkvg, own_qkvg=True)
+    assert _front(own) == ["head", "attn", "merge"]
+    plan = _placement_plan(rows, full, next_qkvg, own_qkvg=False)
+    if full or rows <= 8:
+        assert _front(plan) == ["head", "attn", "merge"]
+        assert plan.stage("head").base == own.stage("head").base
+        return
+    assert _front(plan) == ["attn", "head", "merge"]
+    assert plan.stage("head").base == layer.HANDED_ON_HEAD_BASE
+    head = _ctas(plan, plan.stage("head"))
+    gate = _ctas(plan, plan.stage("gate"))
+    assert not head & (_ctas(plan, plan.stage("attn")) | gate)
 
 
 # Every count of present GPUs with every launch width (one row, a request's
@@ -1766,7 +2274,7 @@ def _absent_ranks_plan(full: bool, rows: int, requests: int):
 
 def _absent_ranks_worker(
     rank: int,
-    port: int,
+    init_method: str,
     gpus: int,
     full: bool,
     rows: int,
@@ -1782,7 +2290,7 @@ def _absent_ranks_worker(
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=gpus,
         timeout=timedelta(seconds=900),
@@ -1883,17 +2391,15 @@ def test_launches_with_absent_ranks_reach_every_peer_segment(
     absent ranks' payloads are placeholders."""
     if torch.cuda.device_count() < gpus:
         pytest.skip(f"requires {gpus} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
     # A poll that gives up stops its worker; its record outlives it.
     try:
-        mp.spawn(
-            _absent_ranks_worker,
-            args=(port, gpus, full, rows, requests, str(tmp_path)),
-            nprocs=gpus,
-            join=True,
-        )
+        with file_rendezvous() as init_method:
+            mp.spawn(
+                _absent_ranks_worker,
+                args=(init_method, gpus, full, rows, requests, str(tmp_path)),
+                nprocs=gpus,
+                join=True,
+            )
     finally:
         plan = _absent_ranks_plan(full, rows, requests)
         for rank in range(gpus):

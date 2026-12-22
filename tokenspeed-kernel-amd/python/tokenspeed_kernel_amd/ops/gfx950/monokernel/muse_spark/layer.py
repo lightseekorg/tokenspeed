@@ -76,11 +76,37 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
 SLIDING_SPLITS = 16
 # A full layer's attention splits: one request's tasks (2 KV heads x splits)
 # fill the grid, so at long context each walks half the keys that 64 splits
-# leave it. Several requests' tasks
-# run in rounds: the splits, and so each request's sums, do not depend on how
-# many requests share the launch.
+# leave it. Several requests' tasks run in rounds: the splits, and so each
+# request's sums, do not depend on how many requests share the launch, except
+# in a launch of requests of 8 rows (_paired_splits).
 FULL_SPLITS = 128
+# A full layer's launch of requests of 8 rows (_paired_splits) takes two
+# splits an attn task, one a key group (attention.stages' paired): 128 attn
+# tasks in one round on CTAs that run no gate task (PAIRED_HEAD_BASE). One
+# request keeps its FULL_SPLITS splits (64 tasks a KV head); two take
+# PAIRED_SPLITS each. Over every CTA (one task a CTA at one request, two
+# rounds at two) the gate's CTAs would start their attention tasks only after
+# their gate task, and at two requests each request's merge would wait for its
+# round. A request's sums there are not those of a launch without key groups:
+# their order differs, and at two requests so do the splits.
+PAIRED_SPLITS = 64
 WINDOW = attention.WINDOW
+
+
+def _paired_splits(full: bool, rows: int, chain: int) -> bool:
+    """Whether the attn tasks of a launch take two splits each, one a key
+    group: on a full layer, one or two requests of 8 rows."""
+    return full and chain == 8 and rows in (8, 16)
+
+
+def attn_splits(full: bool, rows: int, chain: int) -> int:
+    """The attention splits of a full (``full``) or sliding layer's launch of
+    ``rows`` token rows (requests of ``chain`` tokens): the plan's and the
+    kernel's ``SPLITS``."""
+    if _paired_splits(full, rows, chain) and rows > chain:
+        return PAIRED_SPLITS
+    return FULL_SPLITS if full else SLIDING_SPLITS
+
 
 # One row: the weight-heavy stages sit on the CTAs that finish their earlier
 # tasks first.
@@ -99,7 +125,8 @@ BASES = {
     # moe_experts.slot_table), once, on a topk CTA (after its topk task).
     "slt": 152,
     # The expert input, once (up to 16 tasks): on ex1's last lane, which runs
-    # the fewest slots, past pool's CTAs (past one row, pool's own).
+    # the fewest slots, past pool's CTAs (past one row, pool's own). Its 32
+    # tasks from 5 rows on move (ROWS5_8, WIDE).
     "xq": 240,
     "ex1": 0,
     # The K sums (up to moe_experts.KSPLIT_ROWS rows; past them ex1 sums the
@@ -120,10 +147,11 @@ BASES = {
 # weight stream, alpha-h logits and their puts finish before the tail's b
 # lands; after oproj they would delay the router's ready past b. The pool
 # moves past the router's CTAs: its input lands late.
-# The merge (16 tasks per row) leaves oproj's CTAs 0 .. 127: oproj streams
-# its 128 KiB of weights before it polls z, and behind a merge task that
-# stream would start only at the merge's end. Past one row exr spreads over
-# every CTA (moe_experts.EXR_PARTS).
+# The merge leaves oproj's CTAs 0 .. 127: oproj streams its 128 KiB of
+# weights before it polls z, and behind a merge task that stream would start
+# only at the merge's end. Its 16 tasks a row fill CTAs 128 .. 255 at 8 rows;
+# past 8 rows a task takes 2 q heads (_merge_heads) to stay there. Past one
+# row exr spreads over every CTA (moe_experts.EXR_PARTS).
 CHAINED_BASES = {
     **BASES,
     "tail": 64,
@@ -142,9 +170,10 @@ CHAINED_BASES = {
 
 # A launch that ends with the next layer's qkvg tasks (qnext, 160 tasks of
 # 128 KiB of weights): they take CTAs 192 .. 255 and 0 .. 95, which end their
-# expert tasks first (ex2's last lanes) or run only comb before (CTAs 0 .. 63
-# at 8 rows); the out tasks (8 a row) move to 96 .. 159, after comb or unpool,
-# so no qnext weight stream waits behind an out task.
+# expert tasks first (ex2's last lanes; from 5 to 8 rows lane 6 also runs the
+# xq tasks, see ROWS5_8) or run only comb before (CTAs 0 .. 63 at 8 rows);
+# the out tasks (8 a row) move to 96 .. 159, after comb or unpool, so no
+# qnext weight stream waits behind an out task.
 # Past one row exr runs in 2 parts on CTAs 128 .. 255, not spread over every
 # CTA: spread, its tasks on qnext's CTAs hold their qnext weight streams
 # back. In one part on 64 CTAs, the ex2 tasks behind it end after the
@@ -152,24 +181,77 @@ CHAINED_BASES = {
 # it. (Past moe_experts.KSPLIT_ROWS rows there is no exr.)
 NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
 
-# Past 8 rows (two requests) the attention tail takes CTAs 64 .. 191 (8 tasks
-# a row), and the router's 128 tasks from CTA 160 would wait behind tail
-# tasks there or wrap to CTAs behind oproj. The router and topk
-# take CTAs 192 .. 255 and 0 .. 63, whose last earlier task is oproj or an
-# attention task. The pool's two row groups (64 tasks) take CTAs 208 .. 255
+# Past 8 rows (two requests) a full launch's attention tail takes CTAs
+# 64 .. 191 (8 tasks a row), and the router's 128 tasks from CTA 160 would
+# wait behind tail tasks there or wrap to CTAs behind oproj. The router and
+# topk take CTAs 192 .. 255 and 0 .. 63, whose last earlier task is oproj or
+# an attention task. The pool's two row groups (64 tasks) take CTAs 208 .. 255
 # and 0 .. 15, after their router task and past topk's CTAs 192 .. 207. xq's
 # 32 tasks take CTAs 160 .. 191, idle from the attention tail's end: behind a
 # pool task, an xq poll would also wait for that task's cg puts to land.
 # The comb tasks (128) take CTAs 192 .. 255 and 0 .. 63, so that unpool's
-# CTAs 64 .. 191 follow ex2 tasks only (see CHAINED_BASES).
+# CTAs 64 .. 191 follow ex2 tasks only (see CHAINED_BASES). A sliding launch,
+# and a full one of two requests of 8 rows (_paired_splits), take
+# WIDE_SLIDING on top.
 WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "comb": 192}
 
+# Past 8 rows a sliding launch's attention tail takes oproj's CTAs 0 .. 127:
+# tail1 polls the 8 ranks' o_proj partials (red) there as on the merge's
+# CTAs. The router's 128 tasks then take CTAs 128 .. 255, which end their
+# merge first: from 192 its rows 8 .. 15 would wrap onto CTAs 0 .. 63 behind
+# oproj, and the pool's row group 1 onto CTAs 0 .. 15 behind them. topk
+# follows router tasks on CTAs 128 .. 143 and the pool on 192 .. 255; xq
+# keeps 160 .. 191 and slt CTA 152. Each base moves by a multiple of 8.
+# So does a full launch of two requests of 8 rows (_paired_splits): its
+# attention runs in one round on CTAs 128 .. 255, and both requests' merges
+# end together.
+# Other full launches past 8 rows keep WIDE: their attention runs in rounds
+# over every CTA, request 0's merges on CTAs 128 .. 191 end earlier, and a
+# router task there would poll b (64 KiB a retry) through the last merges.
+WIDE_SLIDING = {"tail": 0, "router": 128, "topk": 128, "pool": 192}
 
-def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
+# From 5 to 8 rows xq has 32 tasks. From CTA 240, 16 of them would run
+# behind pool tasks (CTAs 224 .. 255), where an xq poll also waits for that
+# pool task's cg puts to land (vmcnt counts stores in order), and 16 would
+# wrap onto CTAs 0 .. 15, which also run ex1's lone items (from 33 distinct
+# experts), ex2's lane 0 and comb. They take CTAs 192 .. 223 (ex1's lane
+# 6: no lone item up to 44 distinct experts), after a router task that ends
+# before the pool, which xq waits on. In a launch that ends with qnext,
+# qnext's tasks there run after ex2 and wait for out's flags anyway.
+ROWS5_8 = {"xq": 192}
+
+# Past 8 rows a sliding launch that reads a handed-on projection (no qkvg
+# stage) runs its head tasks after its attention tasks, on CTAs 128 .. 159:
+# those CTAs run no attention and no gate task, and on gate's CTAs a head
+# task would hold back oproj's weight stream. Up to 8 rows and on full
+# layers the head keeps its place before attention: the move makes those
+# launches slower.
+HANDED_ON_HEAD_BASE = 128
+
+# A full launch of requests of 8 rows (_paired_splits) runs its 128 attn
+# tasks in one round on CTAs 128 .. 255 (the grid's last), which run no gate
+# task. Its head tasks (16 a request) run after their gate task from CTA 64: off the
+# attn tasks' CTAs and off the code tasks' CTAs 0 .. 63. The code tasks keep
+# CTAs 0 .. 63 also when the launch reads a handed-on projection: there
+# HANDED_ON_FULL_CODE's CTAs run attn tasks.
+PAIRED_HEAD_BASE = 64
+
+
+def _bases(rows: int, next_qkvg: bool, *names: str, wide_only: bool) -> dict[str, int]:
     table = NEXT_BASES if next_qkvg else BASES if rows == 1 else CHAINED_BASES
+    if 4 < rows <= 8:
+        table = {**table, **ROWS5_8}
     if rows > 8:
-        table = {**table, **WIDE}
+        table = {**table, **WIDE, **({} if wide_only else WIDE_SLIDING)}
     return {name: table[name] for name in names}
+
+
+@gluon.constexpr_function
+def _head_after_attn(plan):
+    """Whether ``plan`` runs its head tasks after its attention tasks
+    (:func:`layer_plan`)."""
+    names = [stage.name for stage in plan.plan.stages]
+    return names.index("head") > names.index("attn")
 
 
 @gluon.jit
@@ -186,24 +268,36 @@ def _head(
     OWN: gl.constexpr,
 ):
     """The head task ``task`` (:func:`attention.head_stage`). The kernel
-    calls it before or after gate (HEAD_FIRST): one call written once."""
+    calls it before gate (HEAD_FIRST), after gate, or after attn
+    (:func:`_head_after_attn`): one call written once."""
     attention.head_stage(
         mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN, "head"
     )
 
 
 def _gate_halves(full: bool, rows: int, chain: int) -> int:
-    """Gate tasks a 16-row block (qkvg.stages). With one request a full
-    layer's attention has one task on every CTA (2 KV heads x FULL_SPLITS),
-    so gate's CTAs run their attention task only after their gate task:
-    two 8-row tasks a block on every CTA halve that wait. Otherwise gate
-    keeps a task a block: a sliding layer's attention (at most 64 tasks)
-    stays off gate's CTAs, and a full layer of two requests runs its
-    attention in rounds over every CTA, gate's included."""
+    """Gate tasks a 16-row block (qkvg.stages). With one request of up to 7
+    rows a full layer's attention has one task on every CTA (2 KV heads x
+    FULL_SPLITS), so gate's CTAs run their attention task only after their
+    gate task: two 8-row tasks a block on every CTA halve that wait.
+    Otherwise gate keeps a task a block: a sliding layer's attention (at
+    most 64 tasks) stays off gate's CTAs, a full layer of two requests of
+    up to 7 rows runs its attention in rounds over every CTA, gate's
+    included, and requests of 8 rows run it in one round off gate's CTAs
+    (_paired_splits)."""
     one_task_a_cta = (
-        full and rows // chain * int(attention.KV_HEADS) * FULL_SPLITS == GRID
+        full
+        and not _paired_splits(full, rows, chain)
+        and rows // chain * int(attention.KV_HEADS) * FULL_SPLITS == GRID
     )
     return 2 if one_task_a_cta else 1
+
+
+def _merge_heads(rows: int) -> int:
+    """Q heads a merge task: the fewest that keep the merge's tasks within
+    the CTAs past oproj's (1 up to 8 rows, 2 past)."""
+    past_oproj = GRID - int(attn_tail.OPROJ_TASKS)
+    return -(-int(attention.MERGE_TASKS) * rows // past_oproj)
 
 
 def _exr_parts(rows: int, next_qkvg: bool) -> int:
@@ -232,6 +326,14 @@ WARM_TASKS = 64
 # CTAs 0 .. CODE_TASKS - 1 first read the launch's own code into the L2s
 # (code_warm.py): 8 tasks on each XCD.
 CODE_TASKS = 64
+# Past 8 rows a full launch that reads a handed-on projection reads its code
+# on CTAs 192 .. 255, which run no gate and no head task at two requests, so
+# the gate tasks on CTAs 0 .. 63 start their weight stream at once; 64 tasks
+# keep each task's share of the code, and the tasks stay a multiple of 8
+# (code_warm.code_warm_stage). A sliding launch keeps CODE_TASKS tasks from
+# CTA 0: the move makes it slower. So does a full launch of
+# requests of 8 rows: its attn tasks take CTAs 128 .. 255 (PAIRED_HEAD_BASE).
+HANDED_ON_FULL_CODE = (64, 192)
 
 
 # The launch's grid (CTAs) and waves a CTA (num_warps).
@@ -240,6 +342,63 @@ WAVES = 8
 # Rows of a launch's stuck-poll record buffer: a record per wave of the
 # layer's CTAs, then the header.
 STUCK_ROWS = stuck.buffer_rows(GRID, WAVES)
+
+
+def _regions(rows: int, check_parity: bool) -> tuple[tuple[str, int], ...]:
+    """The per-row regions of a launch of ``rows`` rows (:func:`layer_plan`).
+
+    Both kinds of layer lay their regions out alike: the attention regions
+    are sized for the full layer's splits. Consecutive launches alternate
+    the peer regions' two copies, which keeps a rank's puts for the next
+    launch off the copy a slower rank still reads; with two layouts in one
+    scratch, a sliding and a full launch overlapped and the group
+    deadlocked."""
+    return (
+        qkvg.REGIONS
+        + attention.regions(FULL_SPLITS)
+        + attn_tail.regions()
+        + moe_route.regions()
+        + moe_pool.regions()
+        + moe_experts.regions()
+        + moe_tail.regions(rows)
+        + ((("parity", 1),) if check_parity else ())
+    )
+
+
+def _peers(rows: int) -> tuple[str, ...]:
+    return (
+        attn_tail.PEERS
+        + moe_route.PEERS
+        + moe_pool.PEERS
+        + moe_experts.PEERS
+        + moe_tail.peers(rows)
+    )
+
+
+def _flags(rows: int) -> tuple[str, ...]:
+    return attn_tail.FLAGS + moe_tail.flags(rows)
+
+
+# The fixed regions (Plan.fixed) of every layer plan, at the same pairs for
+# every row count: the attention's zero-sentinel words (attention.fixed), for
+# up to attention.ZS_ROWS rows.
+FIXED = attention.fixed(FULL_SPLITS)
+# Their first pair: past the rows of every plan (of each row count, with the
+# parity pair), so that one scratch serves launches of every row count.
+FIXED_BASE = max(
+    rows
+    * Plan(
+        grid=GRID,
+        stages=(),
+        regions=_regions(rows, True),
+        rows=rows,
+        chain=1,
+        world=int(WORLD),
+        peers=_peers(rows),
+        flags=_flags(rows),
+    ).row_pairs
+    for rows in range(1, MAX_ROWS + 1)
+)
 
 
 def layer_plan(
@@ -274,69 +433,92 @@ def layer_plan(
         )
     if next_qkvg and (rows == 1 or warm_next):
         raise ValueError("qnext: past one row, and in place of the warm stage")
-    splits = FULL_SPLITS if full else SLIDING_SPLITS
-    # Both kinds of layer lay their regions out alike: the attention
-    # regions are sized for the full layer's splits. Consecutive launches
-    # alternate the peer regions' two copies, which keeps a rank's puts for
-    # the next launch off the copy a slower rank still reads; with two
-    # layouts in one scratch, a sliding and a full launch overlapped and the
-    # group deadlocked.
-    regions = (
-        qkvg.REGIONS
-        + attention.regions(FULL_SPLITS)
-        + attn_tail.regions()
-        + moe_route.regions()
-        + moe_pool.regions()
-        + moe_experts.regions()
-        + moe_tail.regions(rows)
-        + ((("parity", 1),) if check_parity else ())
-    )
+    splits = attn_splits(full, rows, chain)
+    paired = _paired_splits(full, rows, chain)
+    # Past 8 rows only a full launch whose attention runs in rounds keeps WIDE
+    # without WIDE_SLIDING.
+    wide_only = full and not paired
     nq = next_qkvg
     # Up to KSPLIT_ROWS rows ex1 splits K and exr sums the quarters; past
     # them ex1 sums the whole K (moe_experts).
     split_k = rows <= moe_experts.KSPLIT_ROWS
+    code = Stage("code", CODE_TASKS, 0)
+    if full and not own_qkvg and rows > 8 and not paired:
+        code = Stage("code", *HANDED_ON_FULL_CODE)
+    gate_halves = _gate_halves(full, rows, chain)
+    # The kernel's order: past 8 rows a sliding launch that reads a handed-on
+    # projection runs its head tasks after its attention tasks.
+    head_last = not own_qkvg and not full and rows > 8 and gate_halves == 1
+    front = _bases(rows, nq, "head", "attn", "merge", wide_only=wide_only)
+    if head_last:
+        front = {**front, "head": HANDED_ON_HEAD_BASE}
+    elif paired:
+        # One round of attn tasks (two splits a task) on the grid's last
+        # CTAs; the head tasks after gate from PAIRED_HEAD_BASE.
+        tasks = rows // chain * int(attention.KV_HEADS) * splits // 2
+        front = {**front, "head": PAIRED_HEAD_BASE, "attn": GRID - tasks}
+    elif not full and rows == chain and 2 < rows <= 8:
+        # A sliding launch of one request from 3 rows: its head tasks (2 a
+        # row) take the CTAs past its attention tasks. From the base they
+        # would reach past attention's first CTAs, where an attention task
+        # would start only at a head task's end. Up to 2 rows they stay
+        # before.
+        front = {**front, "head": front["attn"] + int(attention.KV_HEADS) * splits}
+    head, attn, merge = attention.stages(
+        front,
+        splits,
+        rows,
+        chain,
+        own_qkvg,
+        _merge_heads(rows),
+        # A full layer keeps the plain words and the flag: with the
+        # zero-sentinel handoff its launches are slower.
+        zs=not full and attention.zs_handoff(rows, chain),
+        paired=paired,
+    )
     stages = (
-        (Stage("code", CODE_TASKS, 0),)
+        (code,)
         + qkvg.stages(
-            _bases(rows, nq, "qkvg", "gate"), own_qkvg, _gate_halves(full, rows, chain)
+            _bases(rows, nq, "qkvg", "gate", wide_only=wide_only), own_qkvg, gate_halves
         )
-        + attention.stages(
-            _bases(rows, nq, "head", "attn", "merge"), splits, rows, chain, own_qkvg
+        + ((attn, head, merge) if head_last else (head, attn, merge))
+        + attn_tail.stages(_bases(rows, nq, "oproj", "tail", wide_only=wide_only), rows)
+        + moe_route.stages(
+            _bases(rows, nq, "router", "topk", wide_only=wide_only), rows
         )
-        + attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows)
-        + moe_route.stages(_bases(rows, nq, "router", "topk"), rows)
-        + moe_pool.stages(_bases(rows, nq, "pool"), rows)
+        + moe_pool.stages(_bases(rows, nq, "pool", wide_only=wide_only), rows)
         + moe_experts.stages(
-            _bases(rows, nq, *moe_experts.stage_names(split_k, rows)),
+            _bases(
+                rows, nq, *moe_experts.stage_names(split_k, rows), wide_only=wide_only
+            ),
             rows,
             split_k,
             _exr_parts(rows, next_qkvg) if split_k else None,
         )
         + ((Stage("warm", WARM_TASKS, 0),) if warm_next else ())
         + moe_tail.stages(
-            _bases(rows, nq, "comb", "unpool", "out"),
+            _bases(rows, nq, "comb", "unpool", "out", wide_only=wide_only),
             rows,
             8 if next_qkvg else 16,
             next_qkvg,
         )
-        + (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ())
-    )
-    peers = (
-        attn_tail.PEERS
-        + moe_route.PEERS
-        + moe_pool.PEERS
-        + moe_experts.PEERS
-        + moe_tail.peers(rows)
+        + (
+            qkvg.next_stages(_bases(rows, nq, "qnext", wide_only=wide_only))
+            if next_qkvg
+            else ()
+        )
     )
     return Plan(
         grid=GRID,
         stages=stages,
-        regions=regions,
+        regions=_regions(rows, check_parity),
         rows=rows,
         chain=chain,
         world=int(WORLD),
-        peers=peers,
-        flags=attn_tail.FLAGS + moe_tail.flags(rows),
+        peers=_peers(rows),
+        flags=_flags(rows),
+        fixed=FIXED,
+        fixed_base=FIXED_BASE,
         poll_check=poll_check,
         poll_timeout_shift=poll_timeout_shift,
     )
@@ -511,8 +693,12 @@ def gluon_muse_spark_layer_gfx950(
     # CTAs. Without its own qkvg the head is ready at once and every
     # attention task waits on it: it runs before gate. Otherwise (its own
     # qkvg: the head waits on the projection, gate runs meanwhile; or gate
-    # off the head's CTAs) the head runs after gate.
+    # off the head's CTAs) the head runs after gate, or, past 8 rows in a
+    # sliding launch without its own qkvg, after the attention tasks, off
+    # their critical path: nothing in the launch reads the head's KV writes
+    # (HANDED_ON_HEAD_BASE).
     HEAD_FIRST: gl.constexpr = (not OWN) and qkvg.gate_halves(PLAN) == 2
+    HEAD_LAST: gl.constexpr = _head_after_attn(PLAN)
     if HEAD_FIRST:
         task, active = schedule.stage_task(PLAN, "head")
         if active:
@@ -522,32 +708,59 @@ def gluon_muse_spark_layer_gfx950(
     task, active = schedule.stage_task(PLAN, "gate")
     if active:
         qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN, "gate")
-    if not HEAD_FIRST:
+    if not (HEAD_FIRST or HEAD_LAST):
         task, active = schedule.stage_task(PLAN, "head")
         if active:
             _head(
                 mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN
             )
-    # Several requests' attention tasks may outnumber the CTAs: rounds.
-    G: gl.constexpr = schedule.grid(PLAN)
-    attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
-    for i in range(attn_rounds):
-        attention.attn_stage(
-            mb,
-            attn_task + i * G,
-            seq_len,
-            page_table,
-            table_stride,
-            k_cache,
-            v_cache,
-            cos_sin,
-            proj_in,
-            ROPE,
-            OWN,
-            SPLITS,
-            WIN,
-            "attn",
-        )
+    if attention.has_paired_splits(PLAN, SPLITS):
+        # Two splits an attn task (_paired_splits): one task a CTA, in one round.
+        task, active = schedule.stage_task(PLAN, "attn")
+        if active:
+            attention.attn_stage(
+                mb,
+                task,
+                seq_len,
+                page_table,
+                table_stride,
+                k_cache,
+                v_cache,
+                cos_sin,
+                proj_in,
+                ROPE,
+                OWN,
+                SPLITS,
+                WIN,
+                "attn",
+            )
+    else:
+        # Several requests' attention tasks may outnumber the CTAs: rounds.
+        G: gl.constexpr = schedule.grid(PLAN)
+        attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
+        for i in range(attn_rounds):
+            attention.attn_stage(
+                mb,
+                attn_task + i * G,
+                seq_len,
+                page_table,
+                table_stride,
+                k_cache,
+                v_cache,
+                cos_sin,
+                proj_in,
+                ROPE,
+                OWN,
+                SPLITS,
+                WIN,
+                "attn",
+            )
+    if HEAD_LAST:
+        task, active = schedule.stage_task(PLAN, "head")
+        if active:
+            _head(
+                mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN
+            )
     task, active = schedule.stage_task(PLAN, "merge")
     if active:
         attention.merge_stage(mb, task, SPLITS, "merge")
@@ -853,7 +1066,7 @@ def _launch_layer(
             stuck_rec,
             plan.key,
             rank,
-            FULL_SPLITS if full else SLIDING_SPLITS,
+            attn_splits(full, rows, chain),
             0 if full else WINDOW,
             not full,
             tap is not None,
@@ -1093,6 +1306,7 @@ __all__ = [
     "FULL_SPLITS",
     "KV_DTYPES",
     "SLIDING_SPLITS",
+    "attn_splits",
     "gluon_muse_spark_layer_gfx950",
     "layer_plan",
 ]

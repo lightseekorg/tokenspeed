@@ -96,7 +96,7 @@ LAUNCHES = 40
 # The trace buffer: [CTA, 4 points per stage, wave] in 10 ns ticks.
 TRACE_SHAPE, TICK_US = (256, 128, 8), 0.01
 POINTS = ("start", "ready", "computed", "end")
-SAVED_REGIONS = ("lg", "lg2", "ss1", "ss2", "hp", "bq")
+SAVED_REGIONS = ("lg", "lg2", "ss1", "ss2", "hp", "bq", "cmb", "ffn")
 
 
 def _distinct(plan, scratch, rows: int) -> int:

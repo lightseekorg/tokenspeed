@@ -23,6 +23,8 @@ decode row or the chained rows of a speculative verify."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import muse_spark_reference as ref
 import pytest
 import torch
@@ -80,41 +82,108 @@ def attention_kernel(
         attention.head_stage(
             mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE, True, "head"
         )
-    G: gl.constexpr = schedule.grid(PLAN)
-    attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
-    for i in range(attn_rounds):
-        attention.attn_stage(
-            mb,
-            attn_task + i * G,
-            seq_len,
-            table,
-            table_stride,
-            k_cache,
-            v_cache,
-            cos_sin,
-            proj,
-            ROPE,
-            True,
-            SPLITS,
-            WINDOW,
-            "attn",
-        )
+    if attention.has_paired_splits(PLAN, SPLITS):
+        # Two splits an attn task: one task a CTA, in one round.
+        task, active = schedule.stage_task(PLAN, "attn")
+        if active:
+            attention.attn_stage(
+                mb,
+                task,
+                seq_len,
+                table,
+                table_stride,
+                k_cache,
+                v_cache,
+                cos_sin,
+                proj,
+                ROPE,
+                True,
+                SPLITS,
+                WINDOW,
+                "attn",
+            )
+    else:
+        G: gl.constexpr = schedule.grid(PLAN)
+        attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
+        for i in range(attn_rounds):
+            attention.attn_stage(
+                mb,
+                attn_task + i * G,
+                seq_len,
+                table,
+                table_stride,
+                k_cache,
+                v_cache,
+                cos_sin,
+                proj,
+                ROPE,
+                True,
+                SPLITS,
+                WINDOW,
+                "attn",
+            )
     task, active = schedule.stage_task(PLAN, "merge")
     if active:
         attention.merge_stage(mb, task, SPLITS, "merge")
 
 
-def _plan(splits: int, rows: int, chain: int) -> Plan:
+def _row_pairs(regions) -> int:
+    return Plan(grid=256, stages=(), regions=regions, rows=1, chain=1).row_pairs
+
+
+def _plan(
+    splits: int,
+    rows: int,
+    chain: int,
+    merge_heads: int,
+    *,
+    paired: bool,
+    layout: int | None = None,
+    fixed_base: int | None = None,
+) -> Plan:
+    """The stages of ``rows`` rows (requests of ``chain`` tokens), with two
+    splits an attn task where ``paired`` (``attention.stages``). Otherwise
+    merge tasks of one q head take the zero-sentinel handoff where the
+    layer's launches do (``attention.zs_handoff``); merge tasks of two do
+    not. The regions and the fixed regions are sized for ``layout`` splits
+    (``splits`` by default), the fixed regions from ``fixed_base`` (past the
+    rows by default)."""
+    layout = splits if layout is None else layout
+    regions = qkvg_stage.REGIONS + attention.regions(layout)
     return Plan(
         grid=256,
         stages=attention.stages(
-            {"head": 0, "attn": 32, "merge": 18}, splits, rows, chain, True
+            {"head": 0, "attn": 32, "merge": 18},
+            splits,
+            rows,
+            chain,
+            True,
+            merge_heads,
+            zs=not paired and merge_heads == 1 and attention.zs_handoff(rows, chain),
+            paired=paired,
         ),
-        regions=qkvg_stage.REGIONS + attention.regions(splits),
+        regions=regions,
         rows=rows,
         chain=chain,
         external=("qkvg", "gate"),
+        fixed=attention.fixed(layout),
+        fixed_base=rows * _row_pairs(regions) if fixed_base is None else fixed_base,
     )
+
+
+def _check_scratch_after(plan: Plan, scratch: torch.Tensor, fresh: bool) -> None:
+    """A launch leaves ``part_zs`` zero (its merge tasks zero the words they
+    read). On a ``fresh`` scratch a launch with zero-sentinel words also
+    leaves the plain words' and the flags' regions zero: it stores no plain
+    word and raises no flag."""
+    at = plan.offset("part_zs")
+    assert not scratch[at : at + dict(plan.fixed)["part_zs"]].any()
+    if fresh and "part_zs" in plan.stage("attn").writes:
+        for region in ("part", "pflag"):
+            n = dict(plan.regions)[region]
+            for row in range(plan.rows):
+                start = plan.offset(region) + row * plan.row_pairs
+                assert not scratch[start : start + n].any(), (region, row)
 
 
 _LENGTHS = [
@@ -166,7 +235,15 @@ def test_attention_matches_the_regular_path_math(
     tokens' keys from the projection. An FP8 cache holds the regular path's
     unit-scale e4m3 bytes: the rows' K and V round once to it."""
     _check_attention(
-        length, window, splits, rows, requests, kv_dtype, page_base=0, position_base=0
+        length,
+        window,
+        splits,
+        rows,
+        requests,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        paired=False,
     )
 
 
@@ -190,8 +267,94 @@ def test_long_context_attention_matches_the_regular_path_math(
     length, rows, requests, kv_dtype
 ):
     _check_attention(
-        length, 0, FULL_SPLITS, rows, requests, kv_dtype, page_base=0, position_base=0
+        length,
+        0,
+        FULL_SPLITS,
+        rows,
+        requests,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        paired=False,
     )
+
+
+# Two splits an attn task (attention.stages' paired) on a full layer: two
+# requests of 8 chained tokens at 64 splits, so 32 tasks a request and KV
+# head, a split a key group. Below LONG_KEYS the key groups take BF16 q and
+# per-key copies; from it the long path's products and copies (an FP8
+# cache's FP8 scores, a BF16 cache's whole-page splits). The second request
+# is 37 keys longer (_case). At 6 keys most tasks have none, at 8191 a task
+# walks 2 chunks, at 9000 3.
+PAIRED_SPLITS = 64
+_PAIRED_CASES = [
+    (length, kv_dtype)
+    for length in (6, 3000, 8191, 9000)
+    for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+] + [
+    (33000, torch.bfloat16),
+    (50000, torch.bfloat16),
+    (230000, torch.float8_e4m3fn),
+]
+
+
+@pytest.mark.parametrize("length,kv_dtype", _PAIRED_CASES)
+def test_two_splits_an_attn_task_match_the_regular_path_math(length, kv_dtype):
+    _check_attention(
+        length,
+        0,
+        PAIRED_SPLITS,
+        8,
+        2,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        paired=True,
+    )
+
+
+# One request of 8 chained tokens keeps FULL_SPLITS splits, two a task: 64
+# tasks a KV head. At 3000 keys a task's keys fit in key group 0 (group 1
+# holds only the last task's launch tokens), at 8191 a task walks 1 chunk,
+# at 9000 2.
+@pytest.mark.parametrize("length,kv_dtype", _PAIRED_CASES)
+def test_two_splits_an_attn_task_of_one_request_match_the_regular_path_math(
+    length, kv_dtype
+):
+    _check_attention(
+        length,
+        0,
+        FULL_SPLITS,
+        8,
+        1,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        paired=True,
+    )
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("length", [9000, 33000])
+def test_two_splits_an_attn_task_give_each_request_the_z_of_its_own_launch(
+    length, kv_dtype
+):
+    """Two requests of 8 chained tokens in one launch with two splits an
+    attn task publish, bit for bit, the z of each request's launch of its
+    own (64 splits, two a task): a request's tasks, keys and sums do not
+    depend on the other request."""
+    case = _case(length, 0, 8, 2, kv_dtype, 0, 0)
+    cs_dev = _placed_at(case.cs, 0)
+    plan = _plan(PAIRED_SPLITS, 16, 8, 2, paired=True)
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    both, _, _ = _launch(case, plan, scratch, cs_dev, PAIRED_SPLITS, 5)
+    plan = _plan(PAIRED_SPLITS, 8, 8, 1, paired=True)
+    for b in range(2):
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        one = _one_request(case, b)
+        alone, _, _ = _launch(one, plan, scratch, cs_dev, PAIRED_SPLITS, 5)
+        for t in range(8):
+            assert torch.equal(both[8 * b + t], alone[t]), (b, t)
 
 
 # The first page whose first element lies past 2^31 elements of a cache.
@@ -218,7 +381,15 @@ def test_attention_reaches_pages_past_2_31_cache_elements(
     int32 reads and writes the wrong place. Only the far end is filled.
     Each launch is two requests of 8 chained tokens."""
     _check_attention(
-        length, window, splits, 8, 2, kv_dtype, page_base=FAR_PAGE, position_base=0
+        length,
+        window,
+        splits,
+        8,
+        2,
+        kv_dtype,
+        page_base=FAR_PAGE,
+        position_base=0,
+        paired=False,
     )
 
 
@@ -241,21 +412,15 @@ def test_sliding_attention_reaches_rope_rows_past_2_31_elements(kv_dtype):
         kv_dtype,
         page_base=0,
         position_base=FAR_POSITION,
+        paired=False,
     )
 
 
-def _check_attention(
-    length, window, splits, rows, requests, kv_dtype, page_base, position_base
-):
-    """One launch of ``requests`` requests of ``rows`` tokens against the
-    regular path's math; the cache's pages are numbered from ``page_base``
-    (the pages below it are allocated and never touched). The requests'
-    positions start at ``position_base`` (a multiple of ``PAGE``): the
-    positions below it have no pages and no RoPE rows, so a layer that
-    attends them is not checked."""
+def _case(length, window, rows, requests, kv_dtype, page_base, position_base):
+    """The inputs of a launch of ``requests`` requests of ``rows`` tokens (see
+    :func:`_check_attention`)."""
     assert position_base % PAGE == 0
     assert position_base == 0 or (window and length >= window)
-    rope = window != 0
     g = torch.Generator().manual_seed(length + window)
     # The second request is longer and has pages of its own.
     lengths = [position_base + length + 37 * b for b in range(requests)]
@@ -286,40 +451,125 @@ def _check_attention(
             for b in range(requests)
         ]
     )
+    return SimpleNamespace(
+        window=window,
+        rows=rows,
+        requests=requests,
+        page_base=page_base,
+        lengths=lengths,
+        tables=tables,
+        table=table,
+        width=width,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        qkvg=qkvg,
+        cs=cs,
+        positions=positions,
+        slots=slots,
+    )
 
-    plan = _plan(splits, R, rows)
-    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
-    step = 5
+
+def _one_request(case, b):
+    """Request ``b`` of ``case`` (:func:`_case`) as a launch of its own: its
+    rows, its page table row and its slots, on the same cache and RoPE
+    rows."""
+    at = slice(b * case.rows, (b + 1) * case.rows)
+    return SimpleNamespace(
+        **{
+            **vars(case),
+            "requests": 1,
+            "lengths": case.lengths[b : b + 1],
+            "tables": case.tables[b : b + 1],
+            "table": case.table[b : b + 1],
+            "qkvg": case.qkvg[at],
+            "positions": case.positions[at],
+            "slots": case.slots[at],
+        }
+    )
+
+
+def _launch(case, plan, scratch, cs_dev, splits, step):
+    """One launch of ``case`` under ``plan`` on ``scratch`` at ``step``, on a
+    copy of the cache with stale values in the cache slots of the launch's
+    tokens. Returns z of every row and the cache copy."""
     tag = launch_tag(step, 0)
+    kc, vc = (_placed_at(c, case.page_base) for c in (case.k_cache, case.v_cache))
     # The projection's two K halves: each half of the value (exact), so
     # their FP32 sum is the BF16 value.
-    for row in range(R):
+    for row in range(plan.rows):
         for region, part in (
-            ("qkvg", qkvg[row, :GATE_ROW]),
-            ("gate", qkvg[row, GATE_ROW:]),
+            ("qkvg", case.qkvg[row, :GATE_ROW]),
+            ("gate", case.qkvg[row, GATE_ROW:]),
         ):
             half = (part.float() / 2).view(torch.int32)
             fill(scratch, plan, region, torch.cat([half, half]).cuda(), tag, row=row)
-    kc, vc = (_placed_at(c, page_base) for c in (k_cache, v_cache))
+    page_base = case.page_base
     attention_kernel[(plan.grid,)](
         scratch,
         torch.full((1,), step, dtype=torch.int32, device="cuda"),
-        (positions + 1).to(torch.int32).cuda(),
-        (slots + page_base * PAGE).to(torch.int32).cuda(),
-        (table + page_base * (table != 0)).to(torch.int32).cuda(),
-        width,
+        (case.positions + 1).to(torch.int32).cuda(),
+        (case.slots + page_base * PAGE).to(torch.int32).cuda(),
+        (case.table + page_base * (case.table != 0)).to(torch.int32).cuda(),
+        case.width,
         kc,
         vc,
-        _placed_at(cs, position_base),
+        cs_dev,
         scratch.view(torch.int32),
         plan.key,
         splits,
-        window,
-        rope,
+        case.window,
+        case.window != 0,
         num_warps=8,
         **extern_compile_options(),
     )
     torch.cuda.synchronize()
+    z = [
+        payloads(scratch, plan, "z", HEADS * HEAD // 2, tag, row=row).cpu()
+        for row in range(plan.rows)
+    ]
+    return z, kc, vc
+
+
+def _check_attention(
+    length,
+    window,
+    splits,
+    rows,
+    requests,
+    kv_dtype,
+    page_base,
+    position_base,
+    *,
+    paired,
+):
+    """One launch of ``requests`` requests of ``rows`` tokens against the
+    regular path's math; the cache's pages are numbered from ``page_base``
+    (the pages below it are allocated and never touched). The requests'
+    positions start at ``position_base`` (a multiple of ``PAGE``): the
+    positions below it have no pages and no RoPE rows, so a layer that
+    attends them is not checked. With ``paired`` an attn task takes two splits
+    (:func:`_plan`). The launch runs twice, with merge tasks of one q head
+    and of two (the layer's merge past 8 rows): both publish the same z, bit
+    for bit. Without ``paired``, from chains of 3 tokens up to 8 rows the first
+    hands off through zero-sentinel words and the second through plain
+    words and flags."""
+    case = _case(length, window, rows, requests, kv_dtype, page_base, position_base)
+    lengths, tables, slots = case.lengths, case.tables, case.slots
+    k_cache, v_cache, qkvg, cs = case.k_cache, case.v_cache, case.qkvg, case.cs
+    R = requests * rows
+    cs_dev = _placed_at(cs, position_base)
+    # z of every row, of the launch whose merge tasks take 1 and 2 q heads.
+    # Each launch gets its own copy of the cache, so both see the same
+    # inputs. The cache checks below read the second launch's copy.
+    z = {}
+    for merge_heads in (1, 2):
+        plan = _plan(splits, R, rows, merge_heads, paired=paired)
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        z[merge_heads], kc, vc = _launch(case, plan, scratch, cs_dev, splits, 5)
+        _check_scratch_after(plan, scratch, fresh=True)
+        del scratch
+    for row in range(R):
+        assert torch.equal(z[1][row], z[2][row]), row
 
     for b in range(requests):
         # Reference: the regular path's math with its BF16 rounding points.
@@ -336,10 +586,9 @@ def _check_attention(
         )
         for t in range(rows):
             row = b * rows + t
-            got = payloads(scratch, plan, "z", HEADS * HEAD // 2, tag, row=row)
             # z_error: the kernel's BF16 softmax weights, FP32 sums and two
             # BF16 roundings (the attention output and z).
-            err = (got.view(torch.bfloat16).cpu().float() - z_exact[t]).abs()
+            err = (z[1][row].view(torch.bfloat16).float() - z_exact[t]).abs()
             assert torch.all(err <= z_error[t]), float((err / z_error[t]).max())
             # The cache gets the rotated k and the raw v of each row's token.
             slot = slots[row] + page_base * PAGE
@@ -352,6 +601,59 @@ def _check_attention(
                 got_k.float(), k[t].float(), rtol=step_k, atol=1e-2
             )
             assert torch.equal(got_v.view(torch.uint8), v[t].view(torch.uint8))
+
+
+# Launches that share one scratch, in this order: (splits, window, rows,
+# requests). 8 rows of a sliding and a full layer hand off through
+# zero-sentinel words (a sliding layer's merge on CTAs with and without an
+# attn task, a full layer's on CTAs that all ran one); 16 rows and one row
+# do not, and must leave part_zs alone.
+_SHARED = (
+    (SLIDING_SPLITS, 2048, 8, 1),
+    (FULL_SPLITS, 0, 8, 1),
+    (SLIDING_SPLITS, 2048, 8, 2),
+    (FULL_SPLITS, 0, 1, 1),
+    (FULL_SPLITS, 0, 8, 1),
+    (SLIDING_SPLITS, 2048, 8, 1),
+)
+
+
+def test_launches_of_every_kind_in_a_row_share_one_scratch():
+    """Launches of both kinds of layer and of 8, 16 and 1 rows, one after
+    another on one scratch laid out alike for all (the regions sized for the
+    full layer's splits, the fixed regions past the rows of every launch),
+    publish the z of the same launch on a fresh scratch, and each leaves
+    part_zs zero: a word that one launch left set would read as stored in
+    the next. The stale pairs of the launches before carry other tags."""
+    length, kv_dtype = 3000, torch.bfloat16
+    regions = qkvg_stage.REGIONS + attention.regions(FULL_SPLITS)
+    fixed_base = max(r * q for _, _, r, q in _SHARED) * _row_pairs(regions)
+    runs = []
+    for splits, window, rows, requests in _SHARED:
+        R = rows * requests
+        plan = _plan(
+            splits,
+            R,
+            rows,
+            2 if R > 8 else 1,
+            paired=False,
+            layout=FULL_SPLITS,
+            fixed_base=fixed_base,
+        )
+        case = _case(length, window, rows, requests, kv_dtype, 0, 0)
+        runs.append((plan, case, _placed_at(case.cs, 0), splits))
+    shared = torch.zeros(
+        max(plan.scratch_pairs for plan, *_ in runs), dtype=torch.int64, device="cuda"
+    )
+    for step, (plan, case, cs_dev, splits) in enumerate(runs, 10):
+        fresh = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        want, _, _ = _launch(case, plan, fresh, cs_dev, splits, step)
+        _check_scratch_after(plan, fresh, fresh=True)
+        del fresh
+        got, _, _ = _launch(case, plan, shared, cs_dev, splits, step)
+        _check_scratch_after(plan, shared, fresh=False)
+        for row in range(plan.rows):
+            assert torch.equal(got[row], want[row]), (step, row)
 
 
 def _placed_at(t: torch.Tensor, first: int) -> torch.Tensor:
