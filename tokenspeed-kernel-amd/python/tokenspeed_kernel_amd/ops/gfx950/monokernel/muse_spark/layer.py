@@ -518,6 +518,9 @@ def layer_plan(
             else ()
         )
     )
+    # With stand-ins comb2 keeps cmb at 8 rows too (moe_tail.zs_cmb): such a
+    # plan holds no cmbz.
+    cmbz = rows != 8 or not standins
     return Plan(
         grid=GRID,
         stages=stages,
@@ -525,9 +528,12 @@ def layer_plan(
         rows=rows,
         chain=chain,
         world=int(WORLD),
-        peers=PEERS + moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS,
+        peers=PEERS
+        + moe_tail.FIXED_PEERS
+        + moe_tail.RZ_PEERS
+        + (moe_tail.CMBZ_PEERS if cmbz else ()),
         flags=FLAGS,
-        fixed=FIXED,
+        fixed=FIXED if cmbz else tuple(x for x in FIXED if x[0] != "cmbz"),
         fixed_base=FIXED_BASE,
         poll_check=poll_check,
         poll_timeout_shift=poll_timeout_shift,

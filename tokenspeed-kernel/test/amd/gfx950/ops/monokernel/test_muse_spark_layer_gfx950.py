@@ -1887,12 +1887,13 @@ def _widths_worker(
             assert torch.equal(got[i][1], want[i][1]), f"{name}: next input"
             for c in range(2):
                 assert torch.equal(chained_caches[i][c], alone_caches[i][c]), name
-        # The out tasks zeroed every ffz word they read, and the comb tasks of
-        # the launches of 2 to 8 rows every rz word (no launch leaves a word
-        # of either set, not even for the MFMA rows that pad its rows to a
-        # power of two); the last launch's 16 rows of ffzs hold the sums.
+        # The out tasks zeroed every ffz word they read (and, at 8 rows, every
+        # cmbz word), and the comb tasks of the launches of 2 to 8 rows every
+        # rz word (no launch leaves a word of these sets, not even for the MFMA
+        # rows that pad its rows to a power of two); the last launch's 16 rows
+        # of ffzs hold the sums.
         words = scratch.view(torch.int32)
-        for region in moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS:
+        for region in moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS + moe_tail.CMBZ_PEERS:
             n = moe_tail.fixed_row_words(region)
             at = 2 * plan.offset(region)
             held = words[at : at + layer.MAX_ROWS * n].view(-1, n)
@@ -2172,7 +2173,9 @@ def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
             )
             assert plan.fixed == layer.FIXED
             assert plan.fixed_base == layer.FIXED_BASE
-            assert plan.peers[-3:] == moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS
+            assert plan.peers[-4:] == (
+                moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS + moe_tail.CMBZ_PEERS
+            )
             assert rows * plan.row_pairs <= layer.FIXED_BASE
             largest = max(largest, rows * plan.row_pairs)
             assert plan.offset("part_zs") == layer.FIXED_BASE
@@ -2198,7 +2201,8 @@ def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
     # Of rz: every source rank's BF16 pairs of the rank's 512 pooled columns
     # for each of the 8 routes; past ffzs, so no other fixed region moves.
     assert 2 * dict(layer.FIXED)["rz"] == layer.MAX_ROWS * WORLD * 8 * 512 // 2
-    assert [name for name, _ in layer.FIXED][-3:] == ["ffz", "ffzs", "rz"]
+    # cmbz (8 rows' zero-sentinel cmb) comes past rz.
+    assert [name for name, _ in layer.FIXED][-4:] == ["ffz", "ffzs", "rz", "cmbz"]
 
 
 @pytest.mark.parametrize(
@@ -2288,14 +2292,15 @@ def test_peer_regions_split_into_rank_ordered_blocks_without_gaps(
 def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool):
     """An out task reads its row's sums in ffzs after one spin on its ffz
     words, and only a p word there shows that the sums are this launch's:
-    an unpool task puts p after its poll of cmb, which comes after the
-    row's comb1 tasks zeroed the sums (moe_tail). tail2 puts alpha h'
-    before comb1, so alpha h' proves nothing. So every lane of every out
-    task's spin must hold a p word of the row whose sums it reads, in every
-    layer plan: the test lists each out task with a lane that holds none
-    (moe_tail.out_pairs and out_spin_index: lane j holds pair
+    an unpool task puts p after its poll of cmb (cmbz at 8 rows), which
+    comes after the row's comb1 tasks zeroed the sums (moe_tail). tail2 puts
+    alpha h' before comb1, so alpha h' proves nothing. So every lane of every
+    out task's spin must hold a p word of the row whose sums it reads, in
+    every layer plan: the test lists each out task with a lane that holds
+    none (moe_tail.out_pairs and out_spin_index: lane j holds pair
     t out_pairs + j mod out_pairs). With stand-ins the host writes the
-    absent ranks' p words, so out also polls cmb: the plan reads it."""
+    absent ranks' p words, so out also polls cmb, which stand-ins keep at 8
+    rows too (moe_tail.zs_cmb): the plan reads it."""
     n, ah = int(attn_tail.FFZ_ROW_WORDS), int(attn_tail.FFZ_AH_AT)
     lanes = torch.arange(64 * layer.WAVES)
     without = []
@@ -2319,8 +2324,11 @@ def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool)
             assert order == sorted(order) and order[-1] < names.index("out")
             assert [x for x in names if plan.stage(x).rearms] == ["comb1"]
             assert plan.stage("comb1").rearms == ("ffzs",)
-            assert plan.stage("comb2").writes == ("cmb",)
-            assert "cmb" in plan.stage("unpool").reads
+            # At 8 rows comb2 hands the sums to unpool in zero-sentinel words
+            # of the fixed peer region cmbz (moe_tail.zs_cmb).
+            cmb = "cmbz" if rows == 8 else "cmb"
+            assert plan.stage("comb2").writes == (cmb,)
+            assert cmb in plan.stage("unpool").reads
             writers = {
                 r: [x for x in names if r in plan.stage(x).writes]
                 for r in moe_tail.FIXED_PEERS

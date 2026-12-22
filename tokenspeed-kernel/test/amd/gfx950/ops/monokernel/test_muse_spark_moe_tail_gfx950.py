@@ -46,6 +46,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     attn_tail,
+    layer,
     moe_experts,
     moe_tail,
 )
@@ -65,7 +66,7 @@ _REGIONS = (
     ("hp", OWNED),
     ("rr", WORLD * TOP_K * OWNED_POOL // 2),
 ) + moe_tail.regions()
-# The fixed regions (ffz, ffzs, rz) sit past the rows of the widest launch. A
+# The fixed regions (moe_tail.fixed) sit past the rows of the widest launch. A
 # row holds two copies of each peer region, so the row's pairs come from a
 # plan with _plan's peers.
 _FIXED_BASE = (
@@ -97,7 +98,9 @@ def moe_tail_kernel(
     a_out,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
+    OUT: gl.constexpr,
 ):
+    # Without OUT the out tasks do not run: comb2's words stay (_worker).
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 8)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "comb1")
@@ -107,7 +110,7 @@ def moe_tail_kernel(
     if active:
         moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha, beta, RANK)
     task, active = schedule.stage_task(PLAN, "out")
-    if active:
+    if OUT and active:
         # No draft tap (TAP false): the tap arguments are unused. The owned
         # residual columns (WHOLE_ROWS false); the layer test covers whole rows.
         # 16 out tasks a row and no anx publish: a launch without qnext (the
@@ -289,7 +292,21 @@ def _plan(rows: int, present) -> Plan:
     """comb1 .. out of ``rows`` rows on 256 CTAs, 16 out tasks a row and no
     anx publish; ``present``: None, or the two ranks that run (the others
     are the plan's stand-ins). The route partials are the host's: ``rz``
-    from 2 to 8 rows (moe_experts.zs_partials), ``rr`` otherwise."""
+    from 2 to 8 rows (moe_experts.zs_partials), ``rr`` otherwise. The peer
+    and the fixed regions are those of the MoE tail that the layer's plan of
+    the same launch declares."""
+    absent = () if present is None else standins.absent_ranks(present)
+    served = layer.layer_plan(
+        full=False,
+        rows=rows,
+        chain=rows,
+        warm_next=False,
+        own_qkvg=True,
+        next_qkvg=False,
+        check_parity=False,
+        standins=absent,
+    )
+    tail = {name for name, _ in _REGIONS + moe_tail.fixed()}
     partials = "rz" if moe_experts.zs_partials(rows) else "rr"
     return Plan(
         grid=256,
@@ -301,10 +318,10 @@ def _plan(rows: int, present) -> Plan:
         chain=rows,
         external=("route", "hp", partials),
         world=WORLD,
-        peers=("rr",) + moe_tail.PEERS + moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS,
-        fixed=moe_tail.fixed(),
+        peers=tuple(name for name in served.peers if name in tail),
+        fixed=tuple(region for region in served.fixed if region[0] in tail),
         fixed_base=_FIXED_BASE,
-        standins=() if present is None else standins.absent_ranks(present),
+        standins=absent,
     )
 
 
@@ -318,12 +335,13 @@ def _fill_alpha_h(scratch, plan, values, row: int) -> None:
 
 def _check_fixed_regions(scratch, plan) -> None:
     """After a launch: its out tasks zeroed every ``ffz`` word of its rows (p
-    and ``alpha h'``, each word's one reader), and its comb tasks every
-    ``rz`` word (the host's route partials from 2 to 8 rows; at other widths
-    no one writes rz, the stand-ins included); its rows of ``ffzs`` hold
-    every rank's sums, which stay until the next launch's comb1; the rows
-    past the launch's are untouched (zero)."""
-    for region in moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS:
+    and ``alpha h'``, each word's one reader) and every ``cmbz`` word (comb2's
+    at 8 rows), and its comb tasks every ``rz`` word (the host's route
+    partials from 2 to 8 rows); at other widths no one writes cmbz or rz, the
+    stand-ins included. Its rows of ``ffzs`` hold every rank's sums, which
+    stay until the next launch's comb1; the rows past the launch's are
+    untouched (zero)."""
+    for region, _ in plan.fixed:
         n = moe_tail.fixed_row_words(region)
         got = zs_words(scratch, plan, region, int(moe_tail.FFZ_ROWS) * n, 0)
         got = got.view(-1, n)
@@ -352,7 +370,8 @@ def _worker(
     ranks' puts (exactly zero) the host writes before each launch. With
     ``crafted`` the rows take the crafted routes of :func:`_crafted_inputs`
     instead, in as many launches as cover every case, and only their combined
-    rows are checked."""
+    rows are checked. At 8 rows with every rank the combined rows come from
+    a launch of their own (``cmbz``)."""
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -387,69 +406,94 @@ def _worker(
             parts, w, hp, pen, w_post, post, alpha, beta, ing = inputs
             src = torch.arange(rows) % source_rows
             parts, w, hp = parts[src], w[src], hp[src]
-            for row in range(rows):
-                route = torch.cat(
-                    [torch.zeros(TOP_K, dtype=torch.int32), w[row].view(torch.int32)]
-                )
-                fill(scratch, plan, "route", route.to(device), tag, row=row)
-                hp_own = hp[row, own].contiguous().view(torch.int32)
-                fill(scratch, plan, "hp", hp_own.to(device), tag, row=row)
-                # Every rank's tail2 puts alpha h' (an absent rank's h' is zero).
-                _fill_alpha_h(scratch, plan, alpha * hp[row], row)
-                rr = parts[row, :, :, own_pool].contiguous().view(torch.int32)
-                if moe_experts.zs_partials(rows):
-                    # As every rank's ex2 stores them from 2 to 8 rows.
-                    n = int(moe_experts.RZ_ROW_WORDS)
-                    fill_zs(scratch, plan, "rz", rr.reshape(-1), row * n)
-                else:
-                    fill(
+
+            def run(out_runs: bool):
+                """Fill the rows' inputs and launch (``out_runs``: with the out
+                tasks); returns when every rank's launch has ended."""
+                for row in range(rows):
+                    route = torch.cat(
+                        [
+                            torch.zeros(TOP_K, dtype=torch.int32),
+                            w[row].view(torch.int32),
+                        ]
+                    )
+                    fill(scratch, plan, "route", route.to(device), tag, row=row)
+                    hp_own = hp[row, own].contiguous().view(torch.int32)
+                    fill(scratch, plan, "hp", hp_own.to(device), tag, row=row)
+                    # Every rank's tail2 puts alpha h' (an absent rank's h' is zero).
+                    _fill_alpha_h(scratch, plan, alpha * hp[row], row)
+                    rr = parts[row, :, :, own_pool].contiguous().view(torch.int32)
+                    if moe_experts.zs_partials(rows):
+                        # As every rank's ex2 stores them from 2 to 8 rows.
+                        n = int(moe_experts.RZ_ROW_WORDS)
+                        fill_zs(scratch, plan, "rz", rr.reshape(-1), row * n)
+                    else:
+                        fill(
+                            scratch,
+                            plan,
+                            "rr",
+                            rr.reshape(-1).to(device),
+                            tag,
+                            copy=step & 1,
+                            row=row,
+                        )
+                if present is not None:
+                    standins.standin_fill(
                         scratch,
                         plan,
-                        "rr",
-                        rr.reshape(-1).to(device),
-                        tag,
-                        copy=step & 1,
-                        row=row,
+                        present,
+                        [(0, t % source_rows) for t in range(rows)],
+                        step,
+                        0,
+                        step & 1,
+                        True,
                     )
-            if present is not None:
-                standins.standin_fill(
+                h_next = torch.empty(rows, OWNED, device=device)
+                a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
+                moe_tail_kernel[(plan.grid,)](
                     scratch,
-                    plan,
-                    present,
-                    [(0, t % source_rows) for t in range(rows)],
-                    step,
-                    0,
-                    step & 1,
-                    True,
+                    torch.full((1,), step, dtype=torch.int32, device=device),
+                    bases,
+                    pen[own_pool].to(device),
+                    bf16_tiles(w_post[own].contiguous()).to(device),
+                    post.to(device),
+                    alpha[own].to(device),
+                    beta.to(device),
+                    ing.to(device),
+                    h_next,
+                    a_out,
+                    plan.key,
+                    rank,
+                    out_runs,
+                    num_warps=8,
+                    **extern_compile_options(),
                 )
-            h_next = torch.empty(rows, OWNED, device=device)
-            a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
-            moe_tail_kernel[(plan.grid,)](
-                scratch,
-                torch.full((1,), step, dtype=torch.int32, device=device),
-                bases,
-                pen[own_pool].to(device),
-                bf16_tiles(w_post[own].contiguous()).to(device),
-                post.to(device),
-                alpha[own].to(device),
-                beta.to(device),
-                ing.to(device),
-                h_next,
-                a_out,
-                plan.key,
-                rank,
-                num_warps=8,
-                **extern_compile_options(),
-            )
-            torch.cuda.synchronize()
-            dist.barrier()
+                torch.cuda.synchronize()
+                dist.barrier()
+                return h_next, a_out
+
+            zs = "cmbz" in plan.stage("comb2").writes
+            if zs:
+                # Out zeroes comb2's words, so they come from a launch without
+                # it; the launch proper then starts on a zero scratch.
+                run(False)
+                n = int(moe_tail.CMBZ_ROW_WORDS)
+                stored = zs_words(scratch, plan, "cmbz", rows * n, 0).view(rows, n)
+                assert torch.all(stored != 0), int((stored == 0).sum())
+                scratch.zero_()
+                torch.cuda.synchronize()
+                dist.barrier()
+            h_next, a_out = run(True)
             _check_fixed_regions(scratch, plan)
             for row in range(rows):
                 if not crafted:
                     cmb_exact, cmb_bound = _reference(parts[row], w[row], pen)
-                cmb = payloads(
-                    scratch, plan, "cmb", POOLED // 2, tag, row=row, copy=step & 1
-                )
+                if zs:
+                    cmb = ~stored[row]  # mailbox.zs_dec
+                else:
+                    cmb = payloads(
+                        scratch, plan, "cmb", POOLED // 2, tag, row=row, copy=step & 1
+                    )
                 cmb = cmb.view(torch.bfloat16).cpu()
                 if crafted:
                     _check_crafted(

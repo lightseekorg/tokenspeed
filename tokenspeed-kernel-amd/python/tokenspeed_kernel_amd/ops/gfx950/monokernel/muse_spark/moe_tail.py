@@ -114,6 +114,18 @@ routes, whose topk waited for every rank's router logits (``lg``,
 ``lg2``) of the same launch, which rank ``R`` puts after its last launch,
 and so its comb tasks, ended. The host writes the absent ranks' words
 before each launch that reads ``rz``, as for ``ffz``.
+
+``cmbz`` (comb2's words for unpool at 8 rows, zs_cmb) is a fixed peer
+region of the same kind, ``FFZ_ROWS`` rows of ``CMBZ_ROW_WORDS`` words,
+read by the row's unpool tasks of the rank: each puts its sums of the row
+into ``ffzs`` only after its loads of the row's words, and an out task
+zeroes its share of the words only after its poll of all the row's sums
+(_ffn_norms) and a barrier of its CTA. A writer, a comb2 task of the next
+launch, stores into rank ``R``'s copy only after its poll of every rank's
+comb1 ``ss3`` of that launch, which rank ``R`` puts only after its
+previous launch, and so its zeroing, ended. Out zeroes ``cmbz`` only when
+every rank runs (TP8), where this chain of sums proves that every reader
+has loaded the words: a plan with ``Plan.standins`` keeps ``cmb``.
 """
 
 from __future__ import annotations
@@ -170,22 +182,35 @@ FIXED_PEERS = ("ffz", "ffzs")
 # moe_experts.RZ_ROWS rows (see the module docstring): rz,
 # moe_experts.RZ_ROW_WORDS words a row.
 RZ_PEERS = ("rz",)
+# And the fixed peer region that comb2 hands to unpool at 8 rows (zs_cmb):
+# cmbz, a word a BF16 pair of the combined row.
+CMBZ_ROW_WORDS = gl.constexpr(int(POOLED) // 2)
+CMBZ_PEERS = ("cmbz",)
+
+
+@gluon.constexpr_function
+def zs_cmb(rows, standins) -> bool:
+    """Whether comb2 -> unpool uses zero-sentinel words in fixed peer region
+    ``cmbz`` instead of tagged pairs in ``cmb``: at 8 rows only. With ``standins`` (``Plan.standins`` set) every
+    row count keeps ``cmb`` (see the module docstring)."""
+    return int(rows) == 8 and not standins
 
 
 def fixed() -> tuple[tuple[str, int], ...]:
     """The fixed regions (``Plan.fixed``) of the MoE tail, in pairs."""
     return tuple(
         (name, int(FFZ_ROWS) * fixed_row_words(name) // 2)
-        for name in FIXED_PEERS + RZ_PEERS
+        for name in FIXED_PEERS + RZ_PEERS + CMBZ_PEERS
     )
 
 
 def fixed_row_words(region: str) -> int:
-    """Words of a row of fixed peer region ``region`` (ffz, ffzs or rz)."""
+    """Words of a row of fixed peer region ``region`` (ffz, ffzs, rz or cmbz)."""
     return {
         "ffz": int(FFZ_ROW_WORDS),
         "ffzs": int(SUMS_WORDS),
         "rz": int(RZ_ROW_WORDS),
+        "cmbz": int(CMBZ_ROW_WORDS),
     }[region]
 
 
@@ -232,6 +257,7 @@ def stages(
         raise ValueError(f"out tasks a row: 8 or 16, got {out_per_row}")
     comb, unpool, out = placement(bases, ("comb", "unpool", "out"))
     c, u = int(COMB_TASKS) * rows, int(UNPOOL_TASKS) * unpool_halves(rows)
+    cmb = "cmbz" if zs_cmb(rows, standins) else "cmb"
     return (
         Stage(
             "comb1",
@@ -241,13 +267,13 @@ def stages(
             writes=("ss3",),
             rearms=("ffzs",),
         ),
-        Stage("comb2", c, comb, reads=("ss3",), writes=("cmb",)),
-        Stage("unpool", u, unpool, reads=("cmb", "hp"), writes=FIXED_PEERS),
+        Stage("comb2", c, comb, reads=("ss3",), writes=(cmb,)),
+        Stage("unpool", u, unpool, reads=(cmb, "hp"), writes=FIXED_PEERS),
         Stage(
             "out",
             out_per_row * rows,
             out,
-            reads=FIXED_PEERS + (("cmb",) if standins else ()),
+            reads=FIXED_PEERS + ((cmb,) if standins else ()),
             writes=("anx", "anxf") if publish else (),
         ),
     )
@@ -437,10 +463,16 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
         out_lo = gl.sum(lo * scale[:, None], axis=0)
         out_hi = gl.sum(hi * scale[:, None], axis=0)
         word = _bf16_word(out_lo, out_hi)
-    for p in gl.static_range(WORLD):
-        puts.put_peer(
-            mb, "cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word
-        )
+    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan), schedule.standins(mb.plan))
+    if CMB_ZS:
+        at_cmbz = row * CMBZ_ROW_WORDS + (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj
+        for p in gl.static_range(WORLD):
+            launch_mb.store_zs_peer("cmbz", p, at_cmbz, word)
+    else:
+        for p in gl.static_range(WORLD):
+            puts.put_peer(
+                mb, "cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word
+            )
     if ZS:
         _rearm_partials(launch_mb, row, task)
     mb.stamp("comb2", trace.END)
@@ -561,7 +593,8 @@ def unpool_stages(
     b_hi = gl.load(beta + RANK * OWNED + c + 1)
     a_lo = gl.load(alpha + c)
     a_hi = gl.load(alpha + c + 1)
-    if R > 1:
+    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan), schedule.standins(mb.plan))
+    if not CMB_ZS and R > 1:
         # Past one row every wave of many CTAs polls several whole rows:
         # one wave spins on hints first (unthrottled, the flood of polls
         # starves the producers' stores across ranks and the grid livelocks).
@@ -573,10 +606,18 @@ def unpool_stages(
     )
     hr = gl.arange(0, RPP, gl.SliceLayout(1, hl))[:, None]
     hc = task * UNPOOL_COLS + 2 * gl.arange(0, UNPOOL_COLS // 2, gl.SliceLayout(0, hl))
-    hat = mb.row_offset(hr) + hc[None, :]
-    # hp is polled with cmb's first row group, so on the launch's critical
-    # path it costs no round trip of its own.
-    x_smem, hp = bf16.load_rows(mb, "cmb", 0, POOLED, R, ("hp", "hp"), (hat, hat + 1))
+    if CMB_ZS:
+        hat_l = launch_mb.row_offset(first + hr) + hc[None, :]
+        x_smem, hp = bf16.load_zs_rows(
+            launch_mb, "cmbz", first, 0, POOLED, R, ("hp", "hp"), (hat_l, hat_l + 1)
+        )
+    else:
+        hat = mb.row_offset(hr) + hc[None, :]
+        # hp is polled with cmb's first row group, so on the launch's critical
+        # path it costs no round trip of its own.
+        x_smem, hp = bf16.load_rows(
+            mb, "cmb", 0, POOLED, R, ("hp", "hp"), (hat, hat + 1)
+        )
     mb.stamp("unpool", trace.READY)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # [RP, 16]
     mb.stamp("unpool", trace.COMPUTED)
@@ -706,10 +747,16 @@ def out_stage(
     pw, ah_lo, ah_hi = launch_mb.poll_mixed(
         ("ffz", "ffz", "ffz"), (p_at, ah_at, ah_at + 1)
     )
+    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan), schedule.standins(mb.plan))
     if schedule.standins(mb.plan):
         # The host wrote the absent ranks' p words before the launch: this
         # rank's own cmb pair of the row (comb2 task 0's) carries the order.
-        mb.poll_many(("cmb",), (RANK * (OWNED_OUT // 2) + i * 0,))
+        if CMB_ZS:
+            launch_mb.poll_mixed(
+                ("cmbz",), (row * CMBZ_ROW_WORDS + RANK * (OWNED_OUT // 2) + i * 0,)
+            )
+        else:
+            mb.poll_many(("cmb",), (RANK * (OWNED_OUT // 2) + i * 0,))
     inv, inv2 = _ffn_norms(launch_mb, row)
     mb.stamp(STAGE, trace.READY)
     # y as unpool computed it: the BF16 projection times the gain.
@@ -750,6 +797,16 @@ def out_stage(
     launch_mb.rearm_zs("ffz", p_at)
     launch_mb.rearm_zs("ffz", ah_at)
     launch_mb.rearm_zs("ffz", ah_at + 1)
+    if CMB_ZS:
+        CMBZ_PER_OUT: gl.constexpr = int(CMBZ_ROW_WORDS) // int(PER_ROW)
+        wl = gl.arange(0, 64 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
+        col_w = task * CMBZ_PER_OUT + (wl % CMBZ_PER_OUT)
+        live_c = wl < CMBZ_PER_OUT
+        ABSENT: gl.constexpr = schedule.standins(launch_mb.plan)
+        if ABSENT:
+            col_rank = col_w // (int(OWNED_OUT) // 2)
+            live_c = live_c & ((((wl * 0 + ABSENT) >> col_rank) & 1) == 0)
+        launch_mb.rearm_zs("cmbz", row * CMBZ_ROW_WORDS + col_w, mask=live_c)
     mb.stamp(STAGE, trace.END)
 
 
