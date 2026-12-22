@@ -1021,9 +1021,15 @@ def triton_dspark_probs_scatter_and_sample(
         raise ValueError("workspace embedding shape/dtype mismatch")
 
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
-    if workspace.vocab_size != vocab_size or workspace.probs.shape[0] < rows:
-        raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
     direct = workspace.draw_stats is not None
+    # Standalone scatter uses only the partials and embedding storage.
+    # Direct recording also consumes the preceding softmax's row statistics.
+    if (
+        workspace.probs.shape[0] < rows
+        or not 0 < num_blocks <= workspace.block_p
+        or (direct and workspace.vocab_size != vocab_size)
+    ):
+        raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
     mass_max, mass_sum, mass_idx = workspace.draw_stats or (
         workspace.partial_max,
         workspace.partial_sum,

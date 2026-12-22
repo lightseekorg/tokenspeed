@@ -869,8 +869,8 @@ def dspark_probs_scatter_and_sample(
         rng_tag: Philox counter namespace tag.
         embedding: ``[embed_vocab, rank]`` bigram embedding weights.
         next_tokens_out: ``[rows, > step]`` int32 destination token table.
-        workspace: Static batch-sized workspace holding partial buffers and
-            ``markov_embed``.
+        workspace: Standalone scatter requires enough rows and vocabulary
+            tiles. Direct recording also requires the exact softmax width.
         vocab_size: Normalized distribution width.
         gather_next_embed: Whether to prefetch sampled tokens' embeddings into
             ``workspace.markov_embed`` for ``step + 1``.

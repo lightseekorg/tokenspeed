@@ -80,6 +80,8 @@ def dspark_markov_sample_workspace(
     rank: int,
     embed_dtype: torch.dtype,
     device: torch.device | str,
+    # Keep ordinary scatter for callers of the original public allocator.
+    # Direct recording requires a filter that skips the same rows as softmax.
     record_uncut_rows: bool = False,
 ) -> DsparkMarkovSampleWorkspace:
     """Allocate persistent CUDA-graph-safe workspace for sampled DSpark.
