@@ -7,6 +7,14 @@ on:
         description: "tokenspeed-smg version pin, for example 1.4.1.post20260519."
         required: true
         type: string
+      smg_grpc_proto_version:
+        description: "tokenspeed-smg-grpc-proto version pin."
+        required: true
+        type: string
+      smg_grpc_servicer_version:
+        description: "tokenspeed-smg-grpc-servicer version pin."
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -39,18 +47,22 @@ jobs:
       - name: Install pre-commit
         run: python -m pip install pre-commit
 
-      - name: Update the tokenspeed-smg dependency pin
+      - name: Update the tokenspeed-smg dependency pins
         id: update
         env:
           SMG_VERSION: ${{ inputs.smg_version }}
+          SMG_GRPC_PROTO_VERSION: ${{ inputs.smg_grpc_proto_version }}
+          SMG_GRPC_SERVICER_VERSION: ${{ inputs.smg_grpc_servicer_version }}
         run: |
           set -euo pipefail
 
           pep440='^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?(\+[A-Za-z0-9.]+)?$'
-          if ! [[ "$SMG_VERSION" =~ $pep440 ]]; then
-            echo "Invalid dependency version: $SMG_VERSION" >&2
-            exit 1
-          fi
+          for version in "$SMG_VERSION" "$SMG_GRPC_PROTO_VERSION" "$SMG_GRPC_SERVICER_VERSION"; do
+            if ! [[ "$version" =~ $pep440 ]]; then
+              echo "Invalid dependency version: $version" >&2
+              exit 1
+            fi
+          done
 
           python - <<'PY'
           import os
@@ -59,6 +71,8 @@ jobs:
 
           versions = {
               "tokenspeed-smg": os.environ["SMG_VERSION"],
+              "tokenspeed-smg-grpc-proto": os.environ["SMG_GRPC_PROTO_VERSION"],
+              "tokenspeed-smg-grpc-servicer": os.environ["SMG_GRPC_SERVICER_VERSION"],
           }
           path = Path("python/pyproject.toml")
           text = path.read_text()
@@ -84,7 +98,7 @@ jobs:
           fi
 
           if git diff --quiet; then
-            echo "The tokenspeed-smg dependency pin already matches the requested version."
+            echo "The tokenspeed-smg dependency pins already match the requested versions."
             exit 0
           fi
 
@@ -101,7 +115,7 @@ jobs:
           git checkout -B "$branch"
           SKIP=clang-format pre-commit run --all-files
           git add python/pyproject.toml
-          git commit -s -m "Update tokenspeed-smg dependency pin"
+          git commit -s -m "Update tokenspeed-smg and gRPC dependency pins"
           previous_head=$(git rev-parse HEAD)
           git fetch origin main
           git rebase origin/main
@@ -111,12 +125,12 @@ jobs:
           git push --force-with-lease="refs/heads/$branch:$expected_head" origin "HEAD:refs/heads/$branch"
 
           cat > pr-body.md <<EOF
-          Move the gateway to the requested published release.
+          Keep the gateway and its gRPC packages on the same published release so their interfaces stay aligned.
 
           Validation: \`pre-commit run --all-files\` (C++ formatting skipped; no C++ changes).
           EOF
 
-          title="Update tokenspeed-smg dependency pin"
+          title="Update tokenspeed-smg and gRPC dependency pins"
           if gh pr view "$branch" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh pr edit "$branch" \
               --repo "$GITHUB_REPOSITORY" \
