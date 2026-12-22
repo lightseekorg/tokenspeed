@@ -100,15 +100,20 @@ class WTable:
     (no cap below the first).
 
     ``window`` is the verify window it was built for (None: any).
+    ``capture_size`` is the ``--max-cudagraph-capture-size`` its W=0 rounds
+    were timed at (None: unknown): batches within it on one-row decode
+    graphs, batches past it eagerly (:meth:`w0_priced_past`).
 
     Its JSON (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``, ``w_table_h<W>.json``):
     ``{"step": 1024, "caps": {"BS": [W_0, W_1, ...], ...}}``, optionally
-    with ``"window": W`` and a ``"meta"`` object (provenance, ignored).
+    with ``"window": W``, ``"capture_size": C`` and a ``"meta"`` object
+    (provenance, ignored).
     """
 
     step: int
     rows: tuple[tuple[int, tuple[int, ...]], ...]
     window: int | None = None
+    capture_size: int | None = None
 
     def __post_init__(self) -> None:
         if self.step < 1:
@@ -126,6 +131,10 @@ class WTable:
                 )
         if self.window is not None and self.window < 1:
             raise ValueError(f"verify width table: window {self.window} is not >= 1")
+        if self.capture_size is not None and self.capture_size < 1:
+            raise ValueError(
+                f"verify width table: capture size {self.capture_size} is not >= 1"
+            )
 
     @classmethod
     def from_json(cls, data: dict) -> WTable:
@@ -133,19 +142,24 @@ class WTable:
 
         Raises:
             ValueError: ``data`` is not ``{"step": S, "caps": {"BS": [W,
-                ...]}}`` (plus ``"window"`` and ``"meta"``) with integers
-                ``S, BS >= 1`` (and window) and ``W >= 0``.
+                ...]}}`` (plus ``"window"``, ``"capture_size"`` and
+                ``"meta"``) with integers ``S, BS >= 1`` (and window and
+                capture size) and ``W >= 0``.
         """
-        if not isinstance(data, dict) or set(data) - {"step", "caps", "window", "meta"}:
+        keys = {"step", "caps", "window", "capture_size", "meta"}
+        if not isinstance(data, dict) or set(data) - keys:
             raise ValueError(
-                "verify width table: a JSON object of step, caps (window and meta)"
+                "verify width table: a JSON object of step, caps (window, "
+                "capture_size and meta)"
             )
         step, caps = data.get("step"), data.get("caps")
         if not _is_int(step) or not isinstance(caps, dict):
             raise ValueError("verify width table: needs an integer step and caps")
-        window = data.get("window")
+        window, capture_size = data.get("window"), data.get("capture_size")
         if window is not None and not _is_int(window):
             raise ValueError("verify width table: an integer window")
+        if capture_size is not None and not _is_int(capture_size):
+            raise ValueError("verify width table: an integer capture_size")
         rows = []
         for bs, widths in caps.items():
             if not str(bs).isdigit() or not isinstance(widths, list):
@@ -153,13 +167,20 @@ class WTable:
             if not all(_is_int(w) for w in widths):
                 raise ValueError(f"verify width table: batch {bs}: integer caps")
             rows.append((int(bs), tuple(widths)))
-        return cls(step=step, rows=tuple(sorted(rows)), window=window)
+        return cls(
+            step=step,
+            rows=tuple(sorted(rows)),
+            window=window,
+            capture_size=capture_size,
+        )
 
     def to_json(self) -> dict:
         """The table's JSON object (no meta)."""
         data = {"step": self.step, "caps": {str(bs): list(w) for bs, w in self.rows}}
         if self.window is not None:
             data["window"] = self.window
+        if self.capture_size is not None:
+            data["capture_size"] = self.capture_size
         return data
 
     @property
@@ -178,6 +199,16 @@ class WTable:
             min(widths) == 0 and bs <= high and end >= low
             for (bs, widths), end in zip(self.rows, ends)
         )
+
+    def w0_priced_past(self, graphed: int, max_bs: int) -> bool:
+        """Whether a batch of ``graphed`` + 1 to ``max_bs`` requests (past
+        the largest decode graph a server captures, up to its largest batch)
+        may read a W=0 entry timed on a one-row decode graph (within
+        ``capture_size``; False when unknown): it would run eagerly."""
+        if self.capture_size is None:
+            return False
+        high = min(self.capture_size, max_bs)
+        return high > graphed and self.w0_between(graphed + 1, high)
 
     def widths(self, bs: int) -> tuple[int, ...] | None:
         """The row ``bs`` requests read, per context bucket (None: no cap)."""
@@ -289,6 +320,7 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
                 "192": [0, 0, 0, 0, 0, 0, 8],
             },
             "window": 16,
+            "capture_size": 256,
         }
     ),
     # The same with H32 at capture size 80 (window 32 runs out of memory
@@ -313,6 +345,7 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
                 "192": [0, 0, 0, 0, 0, 0, 0, 8],
             },
             "window": 32,
+            "capture_size": 80,
         }
     ),
 }
@@ -365,7 +398,7 @@ def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
         f"{table.window}, the server verifies {window} "
         f"(--speculative-num-draft-tokens): rounds verify at most {limit}"
     )
-    return WTable(step=table.step, rows=tuple(rows), window=window)
+    return dataclasses.replace(table, rows=tuple(rows), window=window)
 
 
 def _other_window_tables(run_dir: str, window: int) -> list[tuple[int, str]]:

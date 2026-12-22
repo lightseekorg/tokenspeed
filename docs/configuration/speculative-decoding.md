@@ -267,9 +267,12 @@ run directory that serving reads (`--speculative-data-path RUN`):
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
-       build --run-dir RUN --accept-log acc_*.log
+       build --run-dir RUN --accept-log acc_*.log --capture-size 80
    ```
 
+   `--capture-size` records the `--max-cudagraph-capture-size` the logs were
+   served at (`"capture_size"`): a server that captures fewer batches warns
+   at startup when larger ones read its W=0 entries, which it runs eagerly.
    `--max-context` limits the table's contexts to those up to it (default:
    as far as the cost data measured). The shipped Qwen3.8-27B tables are
    such builds from chat (c1-c256) and 8k-prefix (c32, c64) curves (192 and
@@ -296,11 +299,12 @@ Serving then reads, the first that applies:
 
   ```json
   {"step": 1024, "caps": {"24": [16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
-   "128": [8, 8, 8, 8, 8, 8, 16], "192": [0, 0, 0, 0, 0, 0, 8]}, "window": 16}
+   "128": [8, 8, 8, 8, 8, 8, 16], "192": [0, 0, 0, 0, 0, 0, 8]}, "window": 16,
+   "capture_size": 256}
   {"step": 1024, "caps": {"3": [32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 8],
    "4": [16], "5": [32], "6": [16], "12": [16, 8], "16": [16],
    "24": [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
-   "192": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 32}
+   "192": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 32, "capture_size": 80}
   ```
 
 - `RUN/w_table_h<W'>.json` of another window `W'` (the nearest wider one,

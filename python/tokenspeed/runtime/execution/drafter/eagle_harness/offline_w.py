@@ -68,9 +68,10 @@ Calibrate, then build::
         TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 tokenspeed serve ... \\
         --speculative-data-path RUN > acc_w0_c64.log
     # 3. the table, into RUN/w_table_h<W>.json for verify window W (serving
-    #    on RUN at that window then runs it):
+    #    on RUN at that window then runs it), with the capture size C the
+    #    logs were served at:
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
-        build --run-dir RUN --accept-log acc_*.log
+        build --run-dir RUN --accept-log acc_*.log --capture-size C
 
 Batch sizes whose measured verifies forwarded the full window at every
 width (the cost data's full-window record, e.g. a measure_run engine under
@@ -426,7 +427,17 @@ def main(argv: list[str] | None = None) -> None:
         "interval start)",
     )
     b.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
+    b.add_argument(
+        "--capture-size",
+        type=int,
+        default=None,
+        help="the --max-cudagraph-capture-size the logs were served at, recorded "
+        "in the table: a server capturing fewer batches warns when larger ones "
+        "read its W=0 entries (default: none recorded)",
+    )
     a = ap.parse_args(argv)
+    if a.capture_size is not None and a.capture_size < 1:
+        b.error(f"--capture-size {a.capture_size} is not >= 1")
     cost_dir = os.path.join(a.run_dir, "cost")
     cost_data = load_cost_data(cost_dir)
     verify_num = a.verify_num or max(max(_verify_ms(c, 0)) for c in cost_data.values())
@@ -456,6 +467,8 @@ def main(argv: list[str] | None = None) -> None:
     data = compact_w_table(table, verify_num).to_json()
     # Served only at this verify window.
     data["window"] = verify_num
+    if a.capture_size is not None:
+        data["capture_size"] = a.capture_size
     data["meta"] = {
         "run_dir": os.path.abspath(a.run_dir),
         "accept_logs": [os.path.basename(p) for p in a.accept_log],

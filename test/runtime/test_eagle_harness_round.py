@@ -1058,7 +1058,7 @@ def test_one_row_verifies_only_where_a_served_batch_reads_a_w0_row(
 @needs_host_chain
 @torch.inference_mode()
 def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
-    tmp_path,
+    tmp_path, caplog
 ) -> None:
     """A prefill-only round whose requests join the decode batch at the
     table's W=0 row is W=0 (it publishes no ``verify_num``), while the decode
@@ -1107,6 +1107,23 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
     # One row per request from the W=0 row alone.
     assert 3 not in ungraphed.drafter.decode_graph_query_capacities(3)
     assert 4 in ungraphed.drafter.decode_graph_query_capacities(4)
+    # A table timing that W=0 row on a decode graph warns that this server
+    # runs it eagerly; one timing it eagerly does not.
+    for capture_size, warns in ((4, True), (2, False)):
+        caplog.clear()
+        table = (
+            f'{{"step": 1024, "caps": {{"4": [0]}}, "capture_size": {capture_size}}}'
+        )
+        with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(table), caplog.at_level(
+            logging.WARNING
+        ):
+            _rounds(
+                str(tmp_path),
+                late=True,
+                forward_cycles=0,
+                shape=replace(_TREE, graph_floors=((2, 0),)),
+            )
+        assert ("timed on one-row decode graphs" in caplog.text) == warns
     rng = random.Random(11)
     for graphs in (True, False):
         if graphs:

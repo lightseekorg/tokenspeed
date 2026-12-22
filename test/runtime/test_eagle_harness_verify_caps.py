@@ -87,6 +87,8 @@ def test_w_table_parses_inline_and_file(tmp_path) -> None:
         '{"step": 64, "caps": {"1": [true]}}',
         '{"step": 64, "caps": {"1": 8}}',
         '{"step": 64, "caps": {"1": [8]}, "stpe": 1}',  # an unknown key
+        '{"step": 64, "caps": {"1": [8]}, "capture_size": 0}',
+        '{"step": 64, "caps": {"1": [8]}, "capture_size": "80"}',
     ],
 )
 def test_w_table_rejects_malformed(bad) -> None:
@@ -155,6 +157,27 @@ def test_w_table_w0_rows_a_batch_range_reads() -> None:
     assert not table.w0_between(4, 15)
     assert table.w0_between(15, 16) and table.w0_between(500, 1000)
     assert not parse_w_table(_TABLE).w0_between(1, 1000)
+
+
+def test_w_table_w0_priced_on_graphs_a_server_lacks() -> None:
+    """A table records the capture size its W=0 rounds were timed at: a
+    batch past the server's largest decode graph that reads a W=0 entry
+    timed on a graph runs it eagerly."""
+    data = {"step": 1024, "caps": {"24": [8], "128": [0, 8], "192": [0]}}
+    assert not WTable.from_json(data).w0_priced_past(80, 256)
+    table = WTable.from_json({**data, "capture_size": 256})
+    assert table.capture_size == 256
+    assert WTable.from_json(table.to_json()) == table
+    # Graphed to 80: 128 and 192 run eagerly; to 128, 192 alone.
+    assert table.w0_priced_past(80, 256) and table.w0_priced_past(128, 256)
+    assert not table.w0_priced_past(256, 256)
+    # Up to the server's largest batch: 100 requests read no W=0 row.
+    assert not table.w0_priced_past(80, 100) and table.w0_priced_past(80, 128)
+    # Timed eagerly past 100: 128 and 192 ran eagerly, as they serve.
+    built_at_100 = WTable.from_json({**data, "capture_size": 100})
+    assert not built_at_100.w0_priced_past(80, 256)
+    assert MEASURED_W_TABLES[(*QWEN, 16, "gfx950")].capture_size == 256
+    assert MEASURED_W_TABLES[(*QWEN, 32, "gfx950")].capture_size == 80
 
 
 def test_measured_target_runs_its_table() -> None:
@@ -237,6 +260,12 @@ def test_wider_window_table_clamps_to_the_server_window(tmp_path) -> None:
     assert caps.w_table == WTable(
         1024, ((1, (16, 16)), (5, (16,)), (16, (8,))), window=16
     )
+    # The fitted table keeps its capture size.
+    h32_at_80 = h32[:-1] + ', "capture_size": 80}'
+    (tmp_path / run_dir_w_table(32)).write_text(h32_at_80)
+    caps = resolve_verify_caps(("llama", 1, 1), 16, "gfx950", run)
+    assert caps.w_table.capture_size == 80 and caps.w_table.window == 16
+    (tmp_path / run_dir_w_table(32)).write_text(h32)
     assert [caps.w_table.cap(bs, 0, 16) for bs in (1, 4, 5, 16)] == [16, 16, 16, 8]
     # The nearest wider window first; then the widest narrower one.
     (tmp_path / run_dir_w_table(64)).write_text('{"step": 1, "caps": {"1": [64]}}')

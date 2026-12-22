@@ -656,6 +656,17 @@ class EagleHarness(Eagle4):
                 "without them"
             )
             return 0, None
+        graphed = max(self._graph_floors, default=0)
+        if table.w0_priced_past(graphed, self.input_buffers.max_bs):
+            logger.warning(
+                f"EAGLE-Harness verify width table ({caps.source}): its W=0 "
+                "entries were timed on one-row decode graphs up to "
+                f"{table.capture_size} requests; this server captures up to "
+                f"{graphed}, so larger W=0 rounds run eagerly, where W=0 may "
+                "lose. Serve with --max-cudagraph-capture-size "
+                f"{table.capture_size}, or build the table at {graphed} "
+                "(offline_w build --capture-size)."
+            )
         logger.info(f"EAGLE-Harness W=0 rounds from {w0_from} requests")
         return w0_from, table
 

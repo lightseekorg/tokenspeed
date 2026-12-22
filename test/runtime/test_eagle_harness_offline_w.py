@@ -450,7 +450,7 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     assert loaded == [os.path.join(str(run), "cost")]
     written = json.loads((run / run_dir_w_table(16)).read_text())
     assert written["step"] == 1024 and written["caps"] == {"16": [8]}
-    assert written["window"] == 16
+    assert written["window"] == 16 and "capture_size" not in written
     assert written["meta"]["accept_logs"] == ["acc_c16.log"]
     assert written["meta"]["verify_num"] == 16
     assert written["meta"]["full_window_batch_sizes"] == []
@@ -465,6 +465,20 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
         monkeypatch.delenv(f"TOKENSPEED_EAGLE_HARNESS_{name}", raising=False)
     assert resolve_verify_caps((), 16, "", str(run)) == VerifyCaps(table, "run_dir")
     assert "bs16" in printed
+    # The capture size the logs were served at, recorded.
+    offline_w.main(
+        ["build", "--run-dir", str(run), "--accept-log", str(log)]
+        + ["--capture-size", "256"]
+    )
+    table = parse_w_table(str(run / run_dir_w_table(16)))
+    assert table == WTable(step=1024, rows=((16, (8,)),), window=16, capture_size=256)
+    # A table a server would refuse is not written.
+    with pytest.raises(SystemExit):
+        offline_w.main(
+            ["build", "--run-dir", str(run), "--accept-log", str(log)]
+            + ["--capture-size", "0"]
+        )
+    assert parse_w_table(str(run / run_dir_w_table(16))) == table
     # -: stdout only.
     (run / run_dir_w_table(16)).unlink()
     offline_w.main(
