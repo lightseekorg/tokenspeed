@@ -52,9 +52,6 @@ from tokenspeed.runtime.configs.numerics import (
 )
 from tokenspeed.runtime.distributed.mapping import Mapping, _resolve_parallelism_sizes
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
-    default_tree_verify_window,
-)
-from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
@@ -1766,16 +1763,6 @@ class ServerArgs:
                 raise ValueError(
                     f"--speculative-eagle-topk {self.speculative_eagle_topk} needs "
                     "--speculative-algorithm"
-                )
-            if self.speculative_num_draft_tokens is None and self.eagle_harness:
-                # An EAGLE-Harness tree verifies up to the default window (an
-                # explicit --speculative-num-draft-tokens always wins).
-                window, limit = default_tree_verify_window(self)
-                self.speculative_num_draft_tokens = window
-                limited = f", limited: {limit}" if limit else ""
-                logger.info(
-                    f"EAGLE-Harness tree: verify window {window} "
-                    f"(--speculative-num-draft-tokens default{limited})"
                 )
             if self.speculative_num_draft_tokens is None:
                 raise ValueError(
@@ -6278,10 +6265,7 @@ class ServerArgs:
         parser.add_argument(
             "--speculative-num-draft-tokens",
             type=int,
-            help="The number of tokens sampled from the draft model in Speculative "
-            "Decoding (a tree's verify window). Defaults to --speculative-num-steps + 1; "
-            "required for draft trees, except EAGLE-Harness trees (16, limited by the "
-            "tree and its cost data).",
+            help="The number of tokens sampled from the draft model in Speculative Decoding.",
             default=ServerArgs.speculative_num_draft_tokens,
         )
         parser.add_argument(

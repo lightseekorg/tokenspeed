@@ -47,11 +47,8 @@ __all__ = [
     "EagleHarnessConfig",
     "chain_table_width",
     "chain_width_table",
-    "DEFAULT_TREE_VERIFY_WINDOW",
     "check_chain_cost_domain",
-    "cost_data_verify_width",
     "decode_graph_floors",
-    "default_tree_verify_window",
     "first_rank_value",
     "load_run_config",
     "samples_trees",
@@ -332,53 +329,6 @@ def check_chain_measure_shape(num_steps: int, num_draft_tokens: int) -> None:
             "(a chain of any budget up to 16 serves from it): measure chains with "
             f"15 steps and 16 draft tokens, got {num_steps=}, {num_draft_tokens=}"
         )
-
-
-# The verify window (--speculative-num-draft-tokens) of an EAGLE-Harness tree
-# that does not set one; the verify width table caps it per batch.
-DEFAULT_TREE_VERIFY_WINDOW = 16
-
-
-def cost_data_verify_width(data_path: str) -> int | None:
-    """The widest verify width the cost data under ``data_path`` measured
-    (over its readable batch sizes' first target intervals, as ``offline_w``
-    infers the window: a small batch measures fewer widths; None: no
-    readable cost data)."""
-    cost_dir = os.path.join(data_path, "cost")
-    try:
-        sizes = measured_batch_sizes(cost_dir)
-    except OSError:
-        return None
-    widest = None
-    for bs in sizes:
-        path = os.path.join(cost_dir, f"bs_{bs}", "model_llm", "model_interval_0.json")
-        try:
-            with open(path, encoding="utf-8") as f:
-                width = int(max(json.load(f)["index"])) + 1
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        widest = width if widest is None else max(widest, width)
-    return widest
-
-
-def default_tree_verify_window(server_args: ServerArgs) -> tuple[int, str]:
-    """The verify window of an EAGLE-Harness tree without
-    ``--speculative-num-draft-tokens``: :data:`DEFAULT_TREE_VERIFY_WINDOW`,
-    limited by what the serving arguments can run (the tree's node count,
-    and outside exec mode 2 the widest width its cost data measured), and
-    what limited it (empty: nothing)."""
-    topk, steps = server_args.speculative_eagle_topk, server_args.speculative_num_steps
-    window, limit = DEFAULT_TREE_VERIFY_WINDOW, ""
-    nodes = min(64, 1 + topk + max(steps - 1, 0) * topk * topk)
-    if nodes < window:
-        window, limit = nodes, f"{topk=} over {steps} steps drafts {nodes - 1} nodes"
-    if server_args.speculative_exec_mode != 2 and server_args.speculative_data_path:
-        data_path = server_args.speculative_data_path
-        measured = cost_data_verify_width(data_path)
-        if measured is not None and 2 <= measured < window:
-            window = measured
-            limit = f"the cost data in {data_path} measured widths up to {measured}"
-    return window, limit
 
 
 def validate_server_args(server_args: ServerArgs) -> None:
