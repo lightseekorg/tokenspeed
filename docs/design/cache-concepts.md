@@ -2726,7 +2726,10 @@ rebind repeats resident sizing under the graph-adjusted budget.
 
 The startup allocator uses the resolved target verify width to reserve
 verification workspace. Ordinary decode has width one even when the launch
-arguments include a draft width.
+arguments include a draft width. A model-free `DUMMY` draft adds no cache
+layers but still needs the target's multi-token staging on decode workers.
+Prefill-only workers do not verify. Retained GDN history has a separate
+workspace even at width one.
 
 Backends report recipe-reserved workspace through `fixed_workspace_bytes()`.
 Stateless leaves report zero. Composites sum their children and any owned allocations.

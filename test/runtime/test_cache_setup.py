@@ -661,7 +661,13 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     expected_workspace_bytes: int,
 ) -> None:
     setup, attn_config = _qwen_replay_verify_setup(
-        monkeypatch, replay_enabled, replay_supported, topk, draft_tokens, "float32"
+        monkeypatch,
+        replay_enabled,
+        replay_supported,
+        topk,
+        draft_tokens,
+        "float32",
+        algorithm="MTP",
     )
     if (
         topk > 1
@@ -691,7 +697,7 @@ def test_qwen_recipe_sizes_gdp_replay_payload(
     monkeypatch, topk: int, expected_replay: bool, expected_workspace_bytes: int
 ) -> None:
     setup, attn_config = _qwen_replay_verify_setup(
-        monkeypatch, True, True, topk, 3, "float32", num_householder=3
+        monkeypatch, True, True, topk, 3, "float32", num_householder=3, algorithm="MTP"
     )
     linear_attn = attn_config.component(LinearAttnConfig)
     assert linear_attn.replay_ssm is expected_replay
@@ -713,7 +719,9 @@ def test_qwen_recipe_sizes_tree_node_states_by_ssm_dtype(
     monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES", 6)
     monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16", 3)
     monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MAX_NODES", 32)
-    setup, _ = _qwen_replay_verify_setup(monkeypatch, True, True, 2, 4, mamba_ssm_dtype)
+    setup, _ = _qwen_replay_verify_setup(
+        monkeypatch, True, True, 2, 4, mamba_ssm_dtype, algorithm="MTP"
+    )
     assert setup.fixed_workspace_bytes == expected_workspace_bytes
 
 
@@ -725,11 +733,11 @@ def _qwen_replay_verify_setup(
     draft_tokens: int,
     mamba_ssm_dtype: str,
     num_householder: int = 1,
+    *,
+    algorithm: str,
 ):
-    """Qwen GDN cache setup of a tiny target and MTP draft for verify workspace sizing."""
+    """Qwen GDN staging for a tiny target with an MTP or model-free draft."""
     from math import ceil
-
-    from tokenspeed.runtime.utils.server_args import ServerArgs
 
     # These synthetic shapes measure legacy verify staging on either test device.
     monkeypatch.setattr(
@@ -767,7 +775,7 @@ def _qwen_replay_verify_setup(
         max_total_tokens=None,
         speculative_num_draft_tokens=draft_tokens,
         speculative_eagle_topk=topk,
-        speculative_algorithm="MTP",
+        speculative_algorithm=algorithm,
         speculative_num_steps=(
             draft_tokens - 1
             if topk == 1
@@ -783,14 +791,94 @@ def _qwen_replay_verify_setup(
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
-        draft_model_config=SimpleNamespace(num_attention_layers=1),
-        draft_attn_config=draft_config,
+        draft_model_config=(
+            SimpleNamespace(num_attention_layers=1) if algorithm == "MTP" else None
+        ),
+        draft_attn_config=draft_config if algorithm == "MTP" else None,
         cache_budget_bytes=16_384,
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
     return setup, attn_config
+
+
+@pytest.mark.parametrize(
+    ("replay_enabled", "replay_supported", "expected_workspace_bytes"),
+    [(True, True, 164), (False, True, 128), (True, False, 128)],
+)
+def test_qwen_recipe_sizes_verify_workspace_without_draft_layers(
+    monkeypatch,
+    replay_enabled: bool,
+    replay_supported: bool,
+    expected_workspace_bytes: int,
+) -> None:
+    setup, attn_config = _qwen_replay_verify_setup(
+        monkeypatch,
+        replay_enabled,
+        replay_supported,
+        1,
+        3,
+        "float32",
+        algorithm="DUMMY",
+    )
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+    linear_attn = attn_config.component(LinearAttnConfig)
+    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
+    assert not linear_attn.draft_tree
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_qwen_ordinary_decode_reserves_no_verify_window(monkeypatch, retained):
+    """The draft-token alias is not the target's width without speculation.
+
+    Width 1 does not auto-enable retained history either, so ordinary decode
+    stages nothing whether or not the retained-replay kernel runs here.
+    """
+    monkeypatch.setattr(
+        "tokenspeed_kernel.ops.attention.gdn.gdn_retained_replay_supported",
+        lambda *args, **kwargs: retained,
+    )
+    monkeypatch.setattr(
+        "tokenspeed_kernel.ops.attention.gdn.gdn_replay_commit_supported",
+        lambda dtype: True,
+    )
+    server_args = ServerArgs(model="unused")
+    assert server_args.speculative_algorithm is None
+    assert server_args.speculative_num_draft_tokens > 1
+    target_spec = MHAConfig(
+        backend_name="fa2",
+        num_attention_heads=1,
+        num_kv_heads=1,
+        head_dim=2,
+        attn_tp_size=1,
+        cache_layer_types=(LINEAR_ATTENTION, FULL_ATTENTION),
+    )
+    attn_config = AttnConfig(
+        components=(target_spec, _tiny_linear_attn()),
+        **_model_wide_kwargs(device="cuda"),
+    )
+
+    setup = prepare_cache_setup(
+        family="qwen_gdn",
+        server_args=server_args,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(text_config=SimpleNamespace()),
+            num_attention_layers=2,
+        ),
+        attn_config=attn_config,
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=16_384,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+
+    linear = attn_config.component(LinearAttnConfig)
+    assert linear.history_capacity is None
+    assert not linear.replay_ssm
+    assert setup.fixed_workspace_bytes == 0
 
 
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
