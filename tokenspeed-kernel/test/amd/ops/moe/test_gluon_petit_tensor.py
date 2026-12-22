@@ -22,8 +22,13 @@ import importlib
 
 import pytest
 import torch
+from tokenspeed_kernel import compile_monitor
 from tokenspeed_kernel._triton import gluon as g
-from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
+from tokenspeed_kernel.ops.moe.gluon import (
+    _DSV41_FLASH_PROFILE,
+    _megamoe_config,
+    gluon_petit_capacity,
+)
 from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
 
 petit_kernel = load_petit_kernel()
@@ -333,6 +338,55 @@ def test_tensor_quantization_padding_and_zero_groups(groups):
     )
     expected[1:, groups * 16 : groups * 16 + groups] = 127
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ("warn", "error"))
+def test_petit_compile_monitor(mode):
+    """The server installs the monitor before its first Petit warmup."""
+    mega = importlib.import_module("lib.moe.rocm.mega_moe")
+    config = _megamoe_config(
+        _DSV41_FLASH_PROFILE, world_size=4, max_tokens_per_rank=1024
+    )
+    # These counts share the producer geometry and integer specialization.
+    # Only Stage 1 changes tiles at 480. Only Combine changes for route copies.
+    adapter = mega._MegaMoESolution(config._solution_id_for_tokens(16))
+    # Compile only. The pointers provide types and alignment for one rank.
+    buf = torch.empty(16, dtype=torch.uint8, device="cuda")
+
+    def warm(rows, reduce):
+        params = mega.MegaMoEParams(
+            out=buf.view(torch.bfloat16),
+            output_row_stride=config.model_dim,
+            w13=buf,
+            w2=buf,
+            scales_w13=buf,
+            scales_w2=buf,
+            input_tokens=buf,
+            input_topk_ids=buf.view(torch.int32),
+            input_topk_weights=buf.view(torch.float32),
+            num_tokens=rows,
+            hidden_size=config.compute_model_dim,
+            inter_dim=config.inter_dim,
+            w13_bias=None,
+            w2_bias=None,
+            workspace=buf,
+            rank=0,
+            reduce_routes=reduce,
+        )
+        assert adapter.Invoke(params, compile_only=True) == 0
+        return compile_monitor.compile_stats().startup_compiles
+
+    for kernel in (mega.MegaMoEStage1, mega.MegaMoEStage2, mega.MegaMoECombine):
+        kernel.device_caches.clear()
+    compile_monitor.install_compile_monitor(mode)
+    try:
+        assert warm(16, True) == 3
+        assert warm(480, True) == 4
+        assert warm(480, False) == 5
+        assert warm(496, False) == 5
+        assert warm(16, True) == 5
+    finally:
+        compile_monitor.uninstall_compile_monitor()
 
 
 # The route-copy combine body must keep num_tokens a runtime argument too.

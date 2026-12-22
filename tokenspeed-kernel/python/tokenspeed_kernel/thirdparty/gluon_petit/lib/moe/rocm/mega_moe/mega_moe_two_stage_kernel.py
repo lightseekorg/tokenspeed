@@ -1,5 +1,8 @@
 """Native three-launch MegaMoE: dispatch/stage one, stage two, and combine."""
 
+from functools import cache
+from typing import NamedTuple
+
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
@@ -17,9 +20,14 @@ from lib.moe.rocm.comm.barrier import (
     wait_tensor_signal,
     wave_barrier,
 )
-from lib.moe.rocm.fused_moe import ClearMat
+from lib.moe.rocm.fused_moe import ClearMat, FusedMoESolutionId
 from lib.moe.rocm.mega_moe.scheduler import MegaMoETwoStageScheduler, Work
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
+from lib.moe.rocm.mega_moe_config_selector import (
+    MegaMoEConfigSelector,
+    MegaMoEStage1M64W4Config,
+    MegaMoEStage1M64W8Config,
+)
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
     MegaMoETwoStage2Epilogue,
@@ -614,6 +622,43 @@ def _combine(
     Kernel.Run(out, num_tokens, output_row_stride, base, rank, sm_id, tid)
 
 
+class MegaMoEKernelSpec(NamedTuple):
+    """Primitive constexpr values for Triton's JSON specialization records.
+
+    The solution ID encodes the geometry, capacity and producer count.
+    The source digest invalidates compiled code when a device helper changes.
+    Only Combine has a reduction mode.
+    """
+
+    solution_id: int
+    sources: str
+    m64: bool
+    w8: bool
+    external: bool
+    reduce_routes: bool | None
+
+    @cache
+    def build(self):
+        config = MegaMoEConfigSelector(FusedMoESolutionId.FromRepr(self.solution_id))
+        if self.reduce_routes is not None:
+            return MegaMoECombineKernel(config, self.reduce_routes)
+        if self.w8:
+            config = MegaMoEStage1M64W8Config(config)
+        elif self.m64:
+            config = MegaMoEStage1M64W4Config(config)
+        return MegaMoETwoStageCommComputeKernel(config, self.external)
+
+    def __getattr__(self, name):
+        # Keep the existing descriptor API for direct warmup callers.
+        return getattr(self.build(), name)
+
+
+@g.constexpr_function
+def _kernel(spec):
+    # Triton preloads serialized tuples without their field names.
+    return MegaMoEKernelSpec(*spec).build()
+
+
 def raw_lds_attrs(Kernel):
     """LLVM function attributes reserving a stage's LDS from address 0.
 
@@ -648,17 +693,18 @@ def MegaMoEStage1(
     Kernel.kNumSMs CTAs on every rank, including ranks with num_tokens == 0.
     Results remain in the workspace; stage two must follow on the same stream.
     """
+    stage: l.constexpr = _kernel(Kernel)
     tid = l.arange(
-        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+        0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
     storage = l.allocate_shared_memory(
         l.uint32,
-        [(Kernel.kShmWords + 3) // 4, 4],
+        [(stage.kShmWords + 3) // 4, 4],
         l.SwizzledSharedLayout(1, 1, 1, [0]),
     )
     shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
     _stage1(
-        Kernel,
+        stage,
         w13,
         scales_w13,
         num_tokens,
@@ -684,17 +730,18 @@ def MegaMoEStage2(w2, scales_w2, w2_bias, base, rank, Kernel: l.constexpr):
     with the same symmetric workspace and rank. Every rank participates,
     including empty ranks. Results go to source-rank workspace slots for combine.
     """
+    stage: l.constexpr = _kernel(Kernel)
     tid = l.arange(
-        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+        0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
     storage = l.allocate_shared_memory(
         l.uint32,
-        [(Kernel.kShmWords + 3) // 4, 4],
+        [(stage.kShmWords + 3) // 4, 4],
         l.SwizzledSharedLayout(1, 1, 1, [0]),
     )
     shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
     _stage2(
-        Kernel,
+        stage,
         w2,
         scales_w2,
         w2_bias,
@@ -716,11 +763,12 @@ def MegaMoECombine(out, num_tokens, output_row_stride, base, rank, Kernel: l.con
     Writes out in place with output_row_stride measured in BF16 elements.
     Empty ranks write no output. There is no returned value.
     """
+    stage: l.constexpr = _kernel(Kernel)
     tid = l.arange(
-        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+        0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
     _combine(
-        Kernel,
+        stage,
         out,
         num_tokens,
         output_row_stride,

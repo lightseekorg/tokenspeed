@@ -94,6 +94,15 @@ never read peer-written workspace memory.
 The vendored runtime exposes only MegaMoE and the registered Gluon Petit
 backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 
+## JIT specializations
+
+Triton's compile hooks serialize each launch specialization as JSON. Petit
+passes a tuple of primitive values that identifies the solution, tile, input
+and reduction modes, and vendored source revision. Gluon resolves it to the
+configured device helpers at compile time. This keeps the server's JIT monitor
+enabled during warmup. Changing the Stage 1 tile leaves the Stage 2 and
+Combine specializations unchanged for the same solution.
+
 ## Tensor execution
 
 Dispatch, scheduling, both matrix stages, and combine use distributed Gluon

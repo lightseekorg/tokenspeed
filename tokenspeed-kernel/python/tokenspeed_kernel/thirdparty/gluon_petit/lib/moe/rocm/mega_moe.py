@@ -14,23 +14,21 @@ from lib.moe.rocm.fused_moe import (
 )
 from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
-    MegaMoECombineKernel,
+    MegaMoEKernelSpec,
     MegaMoEStage1,
     MegaMoEStage2,
-    MegaMoETwoStageCommComputeKernel,
     raw_lds_attrs,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
     MegaMoEConfigSelector,
-    MegaMoEStage1M64W4Config,
-    MegaMoEStage1M64W8Config,
     kMegaMoETwoStageMxFp4ClampedSiluSolutionId,
     kMegaMoETwoStageMxFp4KimiSituSolutionId,
     kMegaMoETwoStageMxFp4SiluSolutionId,
     kMegaMoETwoStageMxFp4SolutionId,
 )
 from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
+from lib.tal.device import source_key
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
 
@@ -153,17 +151,31 @@ class MegaMoESolutionAdapter:
 
     @cache
     def Kernels(self, external, m64, w8, reduce_routes):
-        Config = self.Config
-        SelectedStage1 = (
-            MegaMoEStage1M64W8Config(Config)
-            if w8
-            else MegaMoEStage1M64W4Config(Config) if m64 else Config
+        solution = self.Config.kSolution.Repr()
+        sources = source_key()
+        # Stage two is independent of the stage-one tile. Only Combine
+        # specializes on whether the output is reduced.
+        compute = MegaMoEKernelSpec(
+            solution,
+            sources,
+            m64=False,
+            w8=False,
+            external=external,
+            reduce_routes=None,
         )
-        return (
-            MegaMoETwoStageCommComputeKernel(SelectedStage1, external),
-            MegaMoETwoStageCommComputeKernel(Config, external),
-            MegaMoECombineKernel(Config, reduce_routes),
+        combine = MegaMoEKernelSpec(
+            solution,
+            sources,
+            m64=False,
+            w8=False,
+            external=False,
+            reduce_routes=reduce_routes,
         )
+        specs = compute._replace(m64=m64, w8=w8), compute, combine
+        # Validate all configurations when selecting the solution, as before.
+        for spec in specs:
+            spec.build()
+        return specs
 
     def GetWorkspaceInfo(self, rank):
         W, C = self.Workspace, self.Config
@@ -216,9 +228,10 @@ class MegaMoESolutionAdapter:
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
-        stage1, stage2, combine = self.Kernels(
+        spec1, spec2, combine_spec = self.Kernels(
             external_input_count == 3, *self.Stage1Tile(p.num_tokens), p.reduce_routes
         )
+        stage1, stage2, combine = spec1.build(), spec2.build(), combine_spec.build()
         import torch
         from lib.streams import native_stream
 
@@ -240,7 +253,7 @@ class MegaMoESolutionAdapter:
                 p.input_tokens,
                 p.input_topk_ids,
                 p.input_topk_weights,
-                stage1,
+                spec1,
                 num_warps=stage1.kNumWarps,
                 enable_fp_fusion=False,
                 llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -252,7 +265,7 @@ class MegaMoESolutionAdapter:
                 p.w2_bias,
                 p.workspace,
                 p.rank,
-                stage2,
+                spec2,
                 num_warps=stage2.kNumWarps,
                 enable_fp_fusion=False,
                 llvm_fn_attrs=raw_lds_attrs(stage2),
@@ -264,7 +277,7 @@ class MegaMoESolutionAdapter:
                 p.output_row_stride,
                 p.workspace,
                 p.rank,
-                combine,
+                combine_spec,
                 num_warps=combine.kNumWarps,
                 enable_fp_fusion=False,
                 **Grid((combine.kNumSMs,)),
