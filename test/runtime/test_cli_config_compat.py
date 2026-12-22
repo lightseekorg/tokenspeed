@@ -356,6 +356,7 @@ class TestCLIConfigCompat:
             sa.resolve_basic_defaults()
             sa.resolve_parallelism()
             sa.resolve_memory_and_scheduling()
+            assert sa.gpu_memory_reserve_gib == 0.0
             _pytest_first_1 = sa.gpu_memory_utilization
             _pytest_second_2 = 0.95
             _pytest_msg_3 = tp
@@ -369,6 +370,8 @@ class TestCLIConfigCompat:
                     "16",
                     "--gpu-memory-utilization",
                     "0.8",
+                    "--gpu-memory-reserve-gib",
+                    "3.5",
                 ]
             )
         )
@@ -376,6 +379,16 @@ class TestCLIConfigCompat:
         sa.resolve_parallelism()
         sa.resolve_memory_and_scheduling()
         assert (sa.gpu_memory_utilization) == (0.8)
+        assert sa.gpu_memory_reserve_gib == 3.5
+
+    @pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+    def test_invalid_gpu_memory_reserve(self, value):
+        args = self._parse_args(
+            ["--model", "test/model", "--gpu-memory-reserve-gib", value]
+        )
+        sa = self._from_cli_args_no_init(args)
+        with pytest.raises(ValueError, match="--gpu-memory-reserve-gib"):
+            sa.resolve_memory_and_scheduling()
 
     def _resolve_capture_cap(self, extra: list[str]) -> ServerArgs:
         sa = self._from_cli_args_no_init(

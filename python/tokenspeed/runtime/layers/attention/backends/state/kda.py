@@ -196,6 +196,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
     # Eager forwards keep the same metadata contract as replay.
     _capacity_layout_when_uncaptured = True
 
+    def _layer_decay_lower_bound(self, kwargs: dict) -> float | None:
+        # KDA clamps decay per model with the layer's own floor; its config
+        # carries none.
+        return kwargs.get("lower_bound")
+
     def __init__(
         self,
         config: AttnConfig,

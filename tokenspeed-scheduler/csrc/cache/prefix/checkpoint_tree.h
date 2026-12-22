@@ -37,7 +37,6 @@
 #include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/recovery_index.h"
 #include "cache/core/checkpoint_lifecycle.h"
-#include "cache/prefix/prefix_hasher.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -326,19 +325,6 @@ public:
         return segmentAt(nodes_.at(hash), page + 1)->hash;
     }
     bool GdsEnabled() const { return gds_enabled_; }
-    ContentHash PrefixIdentityAt(const ContentHash& hash, std::int32_t tokens) const {
-        const auto& node = nodes_.at(hash);
-        _assert(tokens > 0 && tokens <= node.num_tokens, "preview prefix lies inside its checkpoint");
-        const auto full = tokens / prefix_granularity_;
-        const auto tail = tokens % prefix_granularity_;
-        const auto* prior = segmentAt(node, full);
-        ContentHash seed = prior ? prior->hash : ContentHash{};
-        if (tail == 0) return seed;
-        const auto data = full < node.num_tokens / prefix_granularity_
-                              ? std::span<const std::int32_t>{segmentAt(node, full + 1)->tokens}
-                              : std::span<const std::int32_t>{node.tail};
-        return HashPrefixPage(data.first(tail), seed);
-    }
     double Watermark() const { return watermark_; }
     double HostWatermark() const { return host_watermark_; }
     void CommitHostWatermark(double value) {

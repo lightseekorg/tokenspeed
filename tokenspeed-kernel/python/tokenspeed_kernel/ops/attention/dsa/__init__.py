@@ -20,10 +20,10 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 from dataclasses import dataclass
-from functools import cached_property
 from typing import Callable
 
 import torch
@@ -41,11 +41,23 @@ from tokenspeed_kernel.ops.attention.dsa._workspace import (
     current_dsa_prefill_workspaces,
     dsa_prefill_workspaces,
 )
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import (
+    PlatformInfo,
+    current_platform,
+    pdl_enabled,
+    resolve_enable_pdl,
+)
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
-from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+from tokenspeed_kernel.selection import (
+    KernelPlan,
+    NoKernelFoundError,
+    SelectedKernel,
+    resolve_kernel_override,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import (
+    FormatSignature,
     ScaleFormat,
     dense_tensor_format,
     format_signature,
@@ -92,11 +104,11 @@ MXFP4_INDEX_QUERY_FORMAT = tensor_format(
 )
 
 
-def _index_query_format(q: torch.Tensor):
-    """An index query's format: uint8 is mxfp4, any other dtype dense."""
-    if q.dtype == torch.uint8:
+def _index_query_format(dtype: torch.dtype):
+    """A uint8 index query holds packed MXFP4 codes."""
+    if dtype == torch.uint8:
         return MXFP4_INDEX_QUERY_FORMAT
-    return dense_tensor_format(q.dtype)
+    return dense_tensor_format(dtype)
 
 
 def _index_query_head_dim(q: torch.Tensor) -> int:
@@ -104,9 +116,12 @@ def _index_query_head_dim(q: torch.Tensor) -> int:
     return 2 * q.shape[-1] if q.dtype == torch.uint8 else q.shape[-1]
 
 
-def _index_query_signature(q: torch.Tensor, weights: torch.Tensor):
+@functools.cache
+def _index_query_signature(
+    q_dtype: torch.dtype, weights_dtype: torch.dtype
+) -> FormatSignature:
     return format_signature(
-        q=_index_query_format(q), weights=dense_tensor_format(weights.dtype)
+        q=_index_query_format(q_dtype), weights=dense_tensor_format(weights_dtype)
     )
 
 
@@ -265,13 +280,14 @@ INDEX_CANDIDATE_PAGES_FEATURE = "index_candidate_pages"
 INDEX_CANDIDATE_SCORES_OUT_FEATURE = "index_candidate_scores_out"
 
 
-def _check_logits_dtype(kernel, logits_dtype: torch.dtype) -> None:
+def _check_logits_dtype(kernel, logits_dtype: torch.dtype) -> KernelSpec:
     # Overrides bypass trait matching; precision remains part of the op contract.
     spec = KernelRegistry.get().get_by_name(kernel.name)
     if logits_dtype not in spec.traits.get("logits_dtype", ()):
         raise NoKernelFoundError(
             f"{kernel.name} does not support logits_dtype={logits_dtype}"
         )
+    return spec
 
 
 # Storage of an index-key plane, read off its dtype (README, "Index-K plane
@@ -336,10 +352,7 @@ def _index_k_plane_traits(
 
 
 def _candidate_lens_cpu_kwargs(
-    kernel,
-    candidate_lens_cpu: torch.Tensor | None,
-    *,
-    kernel_plan: KernelPlan | None = None,
+    spec: KernelSpec, candidate_lens_cpu: torch.Tensor | None
 ) -> dict:
     """The ``candidate_lens_cpu`` kwarg for a selected top-k leaf, or nothing.
 
@@ -347,14 +360,7 @@ def _candidate_lens_cpu_kwargs(
     keyword; the decision is the registration's, read here, never a signature
     probe on the forward path.
     """
-    if candidate_lens_cpu is None:
-        return {}
-    spec = (
-        kernel_plan.spec
-        if kernel_plan is not None
-        else KernelRegistry.get().get_by_name(kernel.name)
-    )
-    if spec is None or CANDIDATE_LENS_CPU_FEATURE not in spec.features:
+    if candidate_lens_cpu is None or CANDIDATE_LENS_CPU_FEATURE not in spec.features:
         return {}
     return {"candidate_lens_cpu": candidate_lens_cpu}
 
@@ -520,9 +526,7 @@ def select_dsa_prefill_topk_for_rows(
     return kernel.name
 
 
-def _slot_order_kwargs(
-    kernel, slot_order: str, *, role: str, kernel_plan: KernelPlan | None = None
-) -> dict:
+def _slot_order_kwargs(spec: KernelSpec, slot_order: str, *, role: str) -> dict:
     """The ``slot_order`` kwarg for a selected leaf or core, refusing what it cannot do.
 
     A kernel declaring the trait was already matched on it and takes the
@@ -534,13 +538,7 @@ def _slot_order_kwargs(
         raise ValueError(
             f"slot_order must be one of {list(SLOT_ORDERS)}, got {slot_order!r}"
         )
-    spec = (
-        kernel_plan.spec
-        if kernel_plan is not None
-        else KernelRegistry.get().get_by_name(kernel.name)
-    )
-    declared = None if spec is None else spec.traits.get("slot_order")
-    if declared is None:
+    if "slot_order" not in spec.traits:
         if slot_order == "sorted":
             what = (
                 "emits its selection in its own order"
@@ -548,7 +546,7 @@ def _slot_order_kwargs(
                 else "reduces the selected slots in the top-k leaf's order"
             )
             raise ValueError(
-                f"DSA kernel {kernel.name!r} does not declare the slot_order "
+                f"DSA kernel {spec.name!r} does not declare the slot_order "
                 f"trait: it {what} and cannot promise slot_order='sorted'; "
                 "select a kernel declaring the trait through solution="
             )
@@ -661,7 +659,7 @@ def dsa_decode(
             solution=solution,
             override=override,
         )
-        kernel = kernel_plan.kernel
+        kernel, spec = kernel_plan.kernel, kernel_plan.spec
     else:
         kernel = select_kernel(
             "attention",
@@ -671,9 +669,8 @@ def dsa_decode(
             solution=solution,
             override=override,
         )
-    slot_order_kwargs = _slot_order_kwargs(
-        kernel, slot_order, role="core", kernel_plan=kernel_plan
-    )
+        spec = KernelRegistry.get().get_by_name(kernel.name)
+    slot_order_kwargs = _slot_order_kwargs(spec, slot_order, role="core")
     shape_params = {
         "batch_size": batch_size,
         "q_len": q_len,
@@ -874,7 +871,9 @@ def dsa_decode_projected_value(
         },
         solution=solution,
     )
-    slot_order_kwargs = _slot_order_kwargs(kernel, slot_order, role="core")
+    slot_order_kwargs = _slot_order_kwargs(
+        KernelRegistry.get().get_by_name(kernel.name), slot_order, role="core"
+    )
     shape_params = {
         "tokens": tokens,
         "num_heads": num_heads,
@@ -1004,7 +1003,7 @@ def dsa_prefill(
             solution=solution,
             override=override,
         )
-        kernel = kernel_plan.kernel
+        kernel, spec = kernel_plan.kernel, kernel_plan.spec
     else:
         kernel = select_kernel(
             "attention",
@@ -1014,9 +1013,8 @@ def dsa_prefill(
             solution=solution,
             override=override,
         )
-    slot_order_kwargs = _slot_order_kwargs(
-        kernel, slot_order, role="core", kernel_plan=kernel_plan
-    )
+        spec = KernelRegistry.get().get_by_name(kernel.name)
+    slot_order_kwargs = _slot_order_kwargs(spec, slot_order, role="core")
     shape_params = {
         "batch_size": batch_size,
         "q_len": q_len,
@@ -1269,7 +1267,9 @@ def _dsa_dcp_records(
         traits=traits,
         solution=solution,
     )
-    slot_order_kwargs = _slot_order_kwargs(kernel, slot_order, role="core")
+    slot_order_kwargs = _slot_order_kwargs(
+        KernelRegistry.get().get_by_name(kernel.name), slot_order, role="core"
+    )
     shape_params = {
         "degree": degree,
         "tokens": tokens,
@@ -1413,14 +1413,24 @@ def dsa_prefill_dcp_records(
 
 
 @dataclass(frozen=True)
+class DSAIndexCandidatePlan:
+    """KVP scorer, compact page view and schedule for one shared decode tile."""
+
+    kernel_plan: KernelPlan
+    pages: DSAIndexCandidatePages
+    schedule: object | None
+
+
+@dataclass(frozen=True)
 class DSAIndexCandidatePages:
-    """Compact owned Index-K pages planned for one ``dsa_index_candidates`` leaf.
+    """Compact owned Index-K pages shared across the layers of one forward.
 
     Rows in each verify group list the last query's local physical pages
     (``pages``) and logical page columns (``positions``). Each row retains its
     own visible token count (``lengths``, ``[rows, 1]``), as
-    ``compact_index_pages`` lays them out. ``kernel`` names the leaf the pages
-    were planned for; the facade refuses them for any other selection.
+    ``compact_index_pages`` lays them out. A generic candidate plan can
+    restrict the pages to a particular kernel. Full-width decode pages
+    are independent of the scorer.
 
     Pages planned at the table's width hold every owned page and carry no
     ``overflow``. Pages planned narrower (``plan_dsa_index_candidates``'
@@ -1428,34 +1438,52 @@ class DSAIndexCandidatePages:
     left out, zero for a row that fits. A row that overflows keeps its first
     pages and a length that counts only them, so scoring never leaves the
     row, but it scores less than its window.
-
-    Only complete decode batches carry a reusable scoring schedule. Build it
-    on first use because the fused decode scorer consumes the pages directly.
     """
 
-    kernel: str
+    kernel: str | None
     pages: torch.Tensor
     positions: torch.Tensor
     lengths: torch.Tensor
     query_group_size: int
     overflow: torch.Tensor | None = None
-    decode_page_size: int | None = None
 
-    @cached_property
+    @functools.cached_property
     def scoring_lengths(self) -> torch.Tensor:
-        """Nonempty scheduler rows. Selection still uses the true lengths."""
+        """Nonempty rows for DeepGEMM scheduling. Selection uses the true lengths."""
         return self.lengths.clamp_min(1)
 
-    @cached_property
-    def scoring_plan(self) -> object | None:
-        """The selected scorer's schedule for all layers of this forward."""
-        if self.decode_page_size is None:
-            return None
-        spec = KernelRegistry.get().get_by_name(self.kernel)
-        return dsa_plan(
-            page_size=self.decode_page_size,
-            seq_lens_2d=self.scoring_lengths.view(-1, self.query_group_size),
-            solution=spec.solution,
+    @classmethod
+    def for_decode(
+        cls,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        causal_lens: torch.Tensor,
+        *,
+        page_size: int,
+        query_group_size: int,
+    ) -> DSAIndexCandidatePages:
+        """Compact complete request groups with a visible length per query row."""
+        if (
+            local_page_table.ndim != 2
+            or not all(local_page_table.shape)
+            or query_requests.ndim != 1
+            or query_requests.shape != causal_lens.shape
+            or page_size <= 0
+        ):
+            raise ValueError("Invalid page table or query rows for KVP decode")
+        pages, positions, lengths = compact_index_pages(
+            local_page_table,
+            query_requests.contiguous(),
+            causal_lens.contiguous(),
+            page_size,
+            query_group_size=query_group_size,
+        )
+        return cls(
+            None,
+            pages,
+            positions,
+            lengths,
+            query_group_size,
         )
 
     def rows(self, start: int, end: int) -> DSAIndexCandidatePages:
@@ -1502,11 +1530,11 @@ def _select_index_candidates_kernel(
     page_size: int,
     solution: str | None,
     index_k_format: str | None = None,
-):
+) -> tuple[SelectedKernel, KernelSpec]:
     kernel = select_kernel(
         "attention",
         "dsa_index_candidates",
-        _index_query_signature(q, weights),
+        _index_query_signature(q.dtype, weights.dtype),
         traits={
             "logits_dtype": logits_dtype,
             "index_heads": q.shape[1],
@@ -1519,19 +1547,13 @@ def _select_index_candidates_kernel(
         solution=solution,
     )
 
-    _check_logits_dtype(kernel, logits_dtype)
-    return kernel
+    return kernel, _check_logits_dtype(kernel, logits_dtype)
 
 
 def _index_k_format_kwargs(index_k_format: str | None) -> dict:
     """The ``index_k_format`` kwarg for a selected leaf, or nothing: only
     mxfp4 leaves take it, as the dtype of their uint8 plane does not say."""
     return {"index_k_format": "mxfp4"} if index_k_format == "mxfp4" else {}
-
-
-def _declares_index_candidate_pages(kernel) -> bool:
-    spec = KernelRegistry.get().get_by_name(kernel.name)
-    return spec is not None and INDEX_CANDIDATE_PAGES_FEATURE in spec.features
 
 
 def dsa_index_candidates_accepts_pages(
@@ -1552,7 +1574,7 @@ def dsa_index_candidates_accepts_pages(
     than the table. Any other leaf compacts, and sizes its logits by, the
     whole table on every call. Host-only: one cached kernel selection.
     """
-    kernel = _select_index_candidates_kernel(
+    _, spec = _select_index_candidates_kernel(
         q,
         weights,
         index_k_cache,
@@ -1561,7 +1583,7 @@ def dsa_index_candidates_accepts_pages(
         solution=solution,
         index_k_format=index_k_format,
     )
-    return _declares_index_candidate_pages(kernel)
+    return INDEX_CANDIDATE_PAGES_FEATURE in spec.features
 
 
 def plan_dsa_index_candidates(
@@ -1609,7 +1631,7 @@ def plan_dsa_index_candidates(
         )
     if not q.shape[0]:
         return None
-    kernel = _select_index_candidates_kernel(
+    _, spec = _select_index_candidates_kernel(
         q,
         weights,
         index_k_cache,
@@ -1618,7 +1640,7 @@ def plan_dsa_index_candidates(
         solution=solution,
         index_k_format=index_k_format,
     )
-    if not _declares_index_candidate_pages(kernel):
+    if INDEX_CANDIDATE_PAGES_FEATURE not in spec.features:
         return None
     group = 1 if query_group_size is None else query_group_size
     overflow = (
@@ -1638,13 +1660,12 @@ def plan_dsa_index_candidates(
         overflow=overflow,
     )
     return DSAIndexCandidatePages(
-        kernel.name,
+        spec.name,
         pages,
         positions,
         lengths,
         group,
         overflow,
-        decode_page_size=page_size if query_group_size is not None else None,
     )
 
 
@@ -1666,7 +1687,9 @@ def _check_index_candidate_pages(
         )
 
 
-def _index_candidate_pages_kwargs(kernel, pages: DSAIndexCandidatePages | None) -> dict:
+def _index_candidate_pages_kwargs(
+    spec: KernelSpec, pages: DSAIndexCandidatePages | None
+) -> dict:
     """The ``pages`` kwarg for a selected candidate leaf, or nothing.
 
     Pages planned for another leaf are refused. A leaf without
@@ -1675,12 +1698,12 @@ def _index_candidate_pages_kwargs(kernel, pages: DSAIndexCandidatePages | None) 
     """
     if pages is None:
         return {}
-    if pages.kernel != kernel.name:
+    if pages.kernel is not None and pages.kernel != spec.name:
         raise ValueError(
             f"index candidate pages were planned for {pages.kernel!r}, but "
-            f"{kernel.name!r} was selected"
+            f"{spec.name!r} was selected"
         )
-    if not _declares_index_candidate_pages(kernel):
+    if INDEX_CANDIDATE_PAGES_FEATURE not in spec.features:
         return {}
     return {"pages": pages}
 
@@ -1702,9 +1725,10 @@ def dsa_index_candidates(
     solution: str | None,
     pages: DSAIndexCandidatePages | None = None,
     q_scales: torch.Tensor | None = None,
-    query_group_size: int = 1,
+    query_group_size: int | None = None,
     scores_out: torch.Tensor | None = None,
     index_k_format: str | None = None,
+    plan: DSAIndexCandidatePlan | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score a query tile against owned Index-K pages and select local candidates.
 
@@ -1715,10 +1739,11 @@ def dsa_index_candidates(
     logits dtype unless the caller requests an FP32 output. Invalid candidates
     use (-1, -inf), mandatory candidates use +inf scores.
     ``solution=None`` selects the best supported kernel, or force a solution.
-    ``pages`` are this tile's rows of a :func:`plan_dsa_index_candidates`
-    result for the same table, requests and causal lengths, at the table's
-    width or planned narrower (its ``columns``).
+    ``plan`` supplies the scorer, schedule and compact pages for a decode tile.
+    Without a plan, ``pages`` may be a slice returned by
+    :func:`plan_dsa_index_candidates` for the same table and causal lengths.
     ``query_group_size`` consecutive rows belong to one request in causal order.
+    Omit it to use the group size of the compact pages, or 1 without pages.
     ``scores_out`` (FP32 or the logits dtype, ``[rows, topk]`` with contiguous
     rows) receives the scores, -inf for every invalid (-1) offset and NaN
     score. The offsets then come back as their own contiguous matrix.
@@ -1731,11 +1756,12 @@ def dsa_index_candidates(
     if scores_out is not None and (
         scores_out.shape != (q.shape[0], topk)
         or scores_out.dtype not in (torch.float32, logits_dtype)
+        or scores_out.device != q.device
         or scores_out.stride(1) != 1
     ):
         raise ValueError(
             "candidate scores need an FP32 [rows, topk] output "
-            "or one matching the logits dtype"
+            "or one matching the logits dtype, on the query device"
         )
     _check_index_candidate_inputs(
         q, weights, index_k_cache, local_page_table, query_requests, causal_lens
@@ -1753,20 +1779,57 @@ def dsa_index_candidates(
             )
     elif q.dtype in scale_dtypes:
         raise ValueError("quantized candidate queries require explicit per-head scales")
-    if query_group_size < 1:
-        raise ValueError("candidate query group size must be positive")
     query_requests = query_requests.contiguous()
     causal_lens = causal_lens.contiguous()
     if initial_tokens < 0 or local_tokens < 0 or initial_tokens + local_tokens > topk:
         raise ValueError("Forced windows must fit in topk")
+    if plan is not None:
+        if not isinstance(plan, DSAIndexCandidatePlan) or plan.kernel_plan.mode not in (
+            "dsa_decode_index_candidates",
+            "dsa_index_candidates",
+        ):
+            raise TypeError("Expected a KVP candidate plan")
+        if pages is not None:
+            raise ValueError("A KVP candidate plan already includes its pages")
+        pages = plan.pages
     if pages is not None:
         _check_index_candidate_pages(
             pages, rows=q.shape[0], columns=local_page_table.shape[1]
         )
-        if pages.query_group_size != query_group_size:
+        if query_group_size is not None and query_group_size != pages.query_group_size:
             raise ValueError(
                 "candidate pages were planned for another query group size"
             )
+        query_group_size = pages.query_group_size
+    elif query_group_size is None:
+        query_group_size = 1
+    if query_group_size < 1:
+        raise ValueError("candidate query group size must be positive")
+    if plan is not None:
+        binding = plan.kernel_plan
+        decode = binding.mode == "dsa_decode_index_candidates"
+        signature = (
+            format_signature(q=_index_query_format(q.dtype))
+            if decode
+            else _index_query_signature(q.dtype, weights.dtype)
+        )
+        binding.validate(
+            "attention",
+            binding.mode,
+            signature,
+            traits=_candidate_geometry(
+                q,
+                index_k_cache,
+                page_size,
+                topk,
+                query_group_size,
+                logits_dtype,
+                index_k_format,
+            ),
+            features=None,
+            solution=solution,
+            override=None,
+        )
     if not q.shape[0]:
         return (
             torch.empty((0, topk), device=q.device, dtype=torch.int32),
@@ -1776,21 +1839,59 @@ def dsa_index_candidates(
                 else scores_out
             ),
         )
-    kernel = _select_index_candidates_kernel(
-        q,
-        weights,
-        index_k_cache,
-        page_size=page_size,
-        logits_dtype=logits_dtype,
-        solution=solution,
-        index_k_format=index_k_format,
-    )
-    pages_kwargs = _index_candidate_pages_kwargs(kernel, pages)
-    spec = KernelRegistry.get().get_by_name(kernel.name)
+    if plan is None:
+        kernel, spec = _select_index_candidates_kernel(
+            q,
+            weights,
+            index_k_cache,
+            page_size=page_size,
+            logits_dtype=logits_dtype,
+            solution=solution,
+            index_k_format=index_k_format,
+        )
+    else:
+        kernel, spec = binding.kernel, binding.spec
+        if decode:
+            if initial_tokens or local_tokens:
+                raise ValueError(
+                    "Decode candidates cannot force initial or local tokens"
+                )
+            if (
+                not index_k_cache.is_contiguous()
+                or page_size <= 0
+                or index_k_cache.shape[0] % page_size
+            ):
+                raise ValueError("KVP decode requires whole contiguous packed pages")
+            if causal_lens.dtype != torch.int32:
+                raise ValueError("KVP decode requires int32 lengths")
+            if index_k_format == "mxfp4":
+                if q.dtype != torch.uint8:
+                    raise ValueError("MXFP4 candidates require packed queries")
+            elif q_scales is not None:
+                raise ValueError("FP8 decode candidates require unquantized queries")
+            with kernel_scope(
+                "attention", binding.mode, q.dtype, kernel_name=kernel.name
+            ):
+                return kernel(
+                    q,
+                    weights,
+                    index_k_cache,
+                    pages,
+                    row_lengths=causal_lens,
+                    query_group_size=query_group_size,
+                    page_size=page_size,
+                    topk=topk,
+                    softmax_scale=softmax_scale,
+                    scores_out=scores_out,
+                    logits_dtype=logits_dtype,
+                    q_scales=q_scales,
+                    **(
+                        {"schedule": plan.schedule} if plan.schedule is not None else {}
+                    ),
+                )
+    pages_kwargs = _index_candidate_pages_kwargs(spec, pages)
     writes_scores = (
-        scores_out is not None
-        and spec is not None
-        and INDEX_CANDIDATE_SCORES_OUT_FEATURE in spec.features
+        scores_out is not None and INDEX_CANDIDATE_SCORES_OUT_FEATURE in spec.features
     )
     with kernel_scope(
         "attention", "dsa_index_candidates", q.dtype, kernel_name=kernel.name
@@ -1808,6 +1909,11 @@ def dsa_index_candidates(
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
             **pages_kwargs,
+            **(
+                {"schedule": plan.schedule}
+                if plan is not None and plan.schedule is not None
+                else {}
+            ),
             logits_dtype=logits_dtype,
             query_group_size=query_group_size,
             **({"q_scales": q_scales} if q_scales is not None else {}),
@@ -2118,149 +2224,110 @@ def dsa_select_owned_topm(
         )
 
 
-def _decode_candidate_traits(
-    *,
-    requests: int,
-    index_heads: int,
-    head_dim: int,
+@dataclass(frozen=True)
+class ScheduledIndexCandidates:
+    """A registered candidate scorer with a provider-specific schedule builder."""
+
+    plan: Callable
+    score: Callable
+
+    def __call__(self, *args, **kwargs):
+        return self.score(*args, **kwargs)
+
+
+def _candidate_geometry(
+    q: torch.Tensor,
+    index_k_cache: torch.Tensor,
     page_size: int,
     topk: int,
-    query_group_size: int,
-    index_k_format: str,
+    group: int,
+    logits_dtype: torch.dtype,
+    index_k_format: str | None,
 ) -> dict:
-    """:func:`dsa_decode_index_candidates`' selection traits."""
-    return {
-        "requests": int(requests),
-        "index_heads": int(index_heads),
-        "head_dim": int(head_dim),
-        "page_size": int(page_size),
-        "topk": int(topk),
-        "query_group_size": int(query_group_size),
-        "index_k_format": index_k_format,
-        "index_k_layout": "packed",
-    }
-
-
-def dsa_decode_index_candidates_supported(
-    *,
-    requests: int,
-    index_heads: int,
-    head_dim: int,
-    page_size: int,
-    topk: int,
-    query_group_size: int,
-    index_k_format: str,
-    solution: str | None,
-) -> bool:
-    """Return whether the KVP decode candidates op serves these sizes.
-
-    That is :func:`dsa_decode_index_candidates` over BF16 index queries of
-    ``requests`` requests, ``query_group_size`` rows each. Host values only,
-    so every rank of a KVP group decides alike; sizes no leaf takes keep
-    :func:`dsa_index_candidates`.
-    """
-    return _selects(
-        "dsa_decode_index_candidates",
-        format_signature(q=dense_tensor_format(torch.bfloat16)),
-        _decode_candidate_traits(
-            requests=requests,
-            index_heads=index_heads,
-            head_dim=head_dim,
-            page_size=page_size,
-            topk=topk,
-            query_group_size=query_group_size,
-            index_k_format=index_k_format,
-        ),
-        solution,
+    if group < 1 or q.shape[0] % group:
+        raise ValueError("KVP decode rows must match complete query groups")
+    head_dim = _index_query_head_dim(q)
+    return dict(
+        requests=q.shape[0] // group,
+        index_heads=q.shape[1],
+        head_dim=head_dim,
+        page_size=page_size,
+        topk=topk,
+        query_group_size=group,
+        logits_dtype=logits_dtype,
+        **_index_k_plane_traits(index_k_cache, head_dim, index_k_format),
     )
 
 
-def dsa_decode_index_candidates(
+def plan_dsa_decode_index_candidates(
     q: torch.Tensor,
     weights: torch.Tensor,
     index_k_cache: torch.Tensor,
     pages: DSAIndexCandidatePages,
     *,
-    row_lengths: torch.Tensor,
-    query_group_size: int,
     page_size: int,
     topk: int,
-    softmax_scale: float,
-    index_k_format: str,
-    solution: str | None,
-    scores_out: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score and select a KVP decode's local index candidates of every row.
+    logits_dtype: torch.dtype,
+    index_k_format: str | None,
+    solution: str | None = None,
+) -> DSAIndexCandidatePlan:
+    """Select one candidate scorer and prepare its schedule for these rows.
 
-    The rows are scored over this rank's compact owned pages. It serves the
-    decode rows :func:`dsa_index_candidates` serves without mandatory windows
-    (no initial or local tokens), each request's rows consecutive.
-
-    Args:
-        q: BF16 index queries ``[rows, index_heads, head_dim]``, unit inner
-            stride (rows may be strided).
-        weights: Head weights ``[rows, index_heads]``.
-        index_k_cache: This rank's packed ``fp8_scaled`` Index-K plane.
-        pages: The rows' compact owned pages (``plan_dsa_index_candidates``).
-        row_lengths: Int32 ``[rows]`` keys each row sees over every rank.
-        query_group_size: Consecutive rows of one request.
-        page_size: Tokens per Index-K page.
-        topk: Candidates per row.
-        softmax_scale: Score scale.
-        index_k_format: The plane's format.
-        solution: None selects the best supported kernel; a name forces one.
-        scores_out: Optional FP32 ``[rows, topk]`` storage with contiguous
-            rows (a collective's send buffer) for the scores.
-
-    Returns:
-        Int32 ``[rows, topk]`` logical positions and FP32 ``[rows, topk]``
-        scores (``scores_out`` when given), ``-1`` and ``-inf`` for invalid
-        candidates, in an unspecified order: each row's exact local top-k of
-        the FP32 logits ``dsa_index_candidates`` scores. A row whose
-        ``row_lengths`` fit ``topk`` keeps every local key, in key order,
-        scored 0 and unscored: the merged selection takes all of them.
+    The query and cache describe the layer geometry. The returned plan holds
+    the same page view used to build the schedule, shared by all scoring layers.
+    An unsupported decode shape selects the general candidate implementation.
     """
-    rows = q.shape[0]
+    group = pages.query_group_size
     if (
-        rows % query_group_size
-        or pages.lengths.shape[0] != rows
-        or row_lengths.shape != (rows,)
-        or row_lengths.dtype != torch.int32
+        q.ndim != 3
+        or weights.shape != q.shape[:2]
+        or pages.lengths.shape != (q.shape[0], 1)
+        or pages.pages.ndim != 2
+        or pages.pages.shape[0] != q.shape[0]
+        or pages.positions.shape != pages.pages.shape
     ):
-        raise ValueError(
-            f"{rows} decode rows do not group by {query_group_size} or do not "
-            "match their pages and int32 lengths"
-        )
-    kernel = select_kernel(
-        "attention",
-        "dsa_decode_index_candidates",
-        attention_format_signature(q=q),
-        traits=_decode_candidate_traits(
-            requests=rows // query_group_size,
-            index_heads=q.shape[1],
-            head_dim=q.shape[2],
-            page_size=page_size,
-            topk=topk,
-            query_group_size=query_group_size,
-            index_k_format=index_k_format,
-        ),
-        solution=solution,
+        raise ValueError("KVP decode rows must match complete query groups")
+    traits = _candidate_geometry(
+        q,
+        index_k_cache,
+        page_size,
+        topk,
+        group,
+        logits_dtype,
+        index_k_format,
     )
-    with kernel_scope(
-        "attention", "dsa_decode_index_candidates", q.dtype, kernel_name=kernel.name
-    ):
-        return kernel(
-            q,
-            weights,
-            index_k_cache,
-            pages,
-            row_lengths=row_lengths,
-            query_group_size=query_group_size,
-            page_size=page_size,
-            topk=topk,
-            softmax_scale=softmax_scale,
-            scores_out=scores_out,
+    signature = format_signature(q=_index_query_format(q.dtype))
+    mode = "dsa_decode_index_candidates"
+    try:
+        kernel = select_kernel(
+            "attention",
+            mode,
+            signature,
+            traits=traits,
+            solution=solution,
         )
+    except NoKernelFoundError:
+        if (
+            solution is not None
+            or resolve_kernel_override("attention", mode, None) is not None
+        ):
+            raise
+        mode = "dsa_index_candidates"
+        signature = _index_query_signature(q.dtype, weights.dtype)
+        kernel = select_kernel("attention", mode, signature, traits=traits)
+    spec = _check_logits_dtype(kernel, logits_dtype)
+    binding = KernelPlan(
+        "attention",
+        mode,
+        signature,
+        tuple(traits.items()),
+        spec,
+        kernel,
+    )
+    schedule = None
+    if isinstance(kernel.impl, ScheduledIndexCandidates):
+        schedule = kernel.impl.plan(pages, page_size=page_size)
+    return DSAIndexCandidatePlan(binding, pages, schedule)
 
 
 def plan_dsa_topk(
@@ -2281,7 +2348,8 @@ def plan_dsa_topk(
 ) -> KernelPlan:
     """Bind a batch-invariant indexer using static model/cache geometry.
 
-    q_lens is the supported decode width domain; prefill uses an empty domain.
+    Pass the result to dsa_plan for decode or dsa_prefill_topk for prefill.
+    q_lens is the supported decode width domain. Prefill uses an empty domain.
     workspace_rows requires prefill support for gathered index keys in addition
     to a paged plane. Request counts and history lengths never choose a provider.
     """
@@ -2308,6 +2376,7 @@ def plan_dsa_topk(
     )
     if q_lens:
         traits["q_len"] = q_lens
+        traits["deterministic_logits_dtype"] = logits_dtype
     return KernelPlan.select(
         "attention",
         mode,
@@ -2541,7 +2610,7 @@ def dsa_prefill_topk(
         required_features.add(INDEX_K_WORKSPACE_ROWS_FEATURE)
     if row_starts_cpu is not None:
         required_features.add(ROW_STARTS_CPU_FEATURE)
-    signature = _index_query_signature(q, weights)
+    signature = _index_query_signature(q.dtype, weights.dtype)
     if kernel_plan is None:
         kernel = select_kernel(
             "attention",
@@ -2552,7 +2621,7 @@ def dsa_prefill_topk(
             solution=solution,
             override=override,
         )
-        _check_logits_dtype(kernel, logits_dtype)
+        spec = _check_logits_dtype(kernel, logits_dtype)
     else:
         traits["slot_order"] = slot_order
         kernel_plan.validate(
@@ -2564,19 +2633,15 @@ def dsa_prefill_topk(
             solution=solution,
             override=override,
         )
-        kernel = kernel_plan.kernel
-    candidate_lens_cpu_kwargs = _candidate_lens_cpu_kwargs(
-        kernel, candidate_lens_cpu, kernel_plan=kernel_plan
-    )
+        kernel, spec = kernel_plan.kernel, kernel_plan.spec
+    candidate_lens_cpu_kwargs = _candidate_lens_cpu_kwargs(spec, candidate_lens_cpu)
     index_k_rows_kwargs = _index_k_rows_kwargs(
         kernel,
         index_k_fp8=index_k_fp8,
         index_k_scale=index_k_scale,
         index_k_bf16=index_k_bf16,
     )
-    slot_order_kwargs = _slot_order_kwargs(
-        kernel, slot_order, role="top-k", kernel_plan=kernel_plan
-    )
+    slot_order_kwargs = _slot_order_kwargs(spec, slot_order, role="top-k")
     shape_params = {
         "tokens": q.shape[0],
         "workspace_rows": kv_workspace_slots.numel(),
@@ -2647,6 +2712,8 @@ def dsa_paged_score(
     page_size: int,
     q_len_per_req: int,
     out: torch.Tensor | None = None,
+    *,
+    enable_pdl: bool | None = None,
 ) -> torch.Tensor:
     """Compute FP32 DSA scores in logical token order over paged BF16 keys.
 
@@ -2662,6 +2729,8 @@ def dsa_paged_score(
         q_len_per_req: Consecutive queries per request, 1 for plain decode.
             Query row r uses block_table[r // q_len_per_req].
         out: Optional contiguous FP32 output [tokens, max_seq_len].
+        enable_pdl: Signal dependent launches early. None uses the process
+            default. A dependent kernel must wait before reading the scores.
 
     Returns:
         FP32 scores computed as sum_h(weights[h] * relu(dot(q[h], k))).
@@ -2695,7 +2764,157 @@ def dsa_paged_score(
         page_size=page_size,
         q_len_per_req=q_len_per_req,
         out=out,
+        enable_pdl=resolve_enable_pdl(enable_pdl),
     )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DSADecodeTopKConfig:
+    """Decode indexer settings shared across steps of different query widths.
+
+    Query and weight dtypes describe the inputs before optional FP8 folding.
+    The plan fixes page size, top-k, cache layout, logit precision, slot order
+    and the use of deterministic selection or forced windows. Each layer
+    checks its actual inputs against that plan.
+    """
+
+    page_size: int
+    index_heads: int
+    head_dim: int
+    topk: int
+    q_dtype: torch.dtype
+    weights_dtype: torch.dtype
+    logits_dtype: torch.dtype
+    slot_order: str
+    batch_invariant: bool
+    forced_initial_local: bool
+    topk_layout: str
+    index_k_format: str
+    index_k_layout: str
+
+    def traits_and_features(self, q_len: int) -> tuple[dict, frozenset[str]]:
+        traits = dict(
+            page_size=self.page_size,
+            index_heads=self.index_heads,
+            head_dim=self.head_dim,
+            topk=self.topk,
+            q_len=q_len,
+            logits_dtype=self.logits_dtype,
+            slot_order=self.slot_order,
+            index_k_format=self.index_k_format,
+            index_k_layout=self.index_k_layout,
+        )
+        if self.batch_invariant or self.slot_order == "sorted":
+            traits["deterministic_logits_dtype"] = self.logits_dtype
+        features = set()
+        if self.topk_layout == "logical_offsets":
+            features.add("logical_offsets")
+        elif self.topk_layout != "global_slots":
+            raise ValueError(
+                f"Unsupported DSA decode top-k layout {self.topk_layout!r}"
+            )
+        if self.forced_initial_local:
+            features.add("forced_initial_local")
+        if self.batch_invariant:
+            features.add("batch_invariant")
+        return traits, frozenset(features)
+
+
+@dataclass
+class DSADecodePlan:
+    """The selected scorer, decode configuration and optional GPU schedule."""
+
+    kernel: SelectedKernel
+    spec: KernelSpec
+    shape: tuple[int, int]
+    schedule: torch.Tensor | None
+    config: DSADecodeTopKConfig
+    accepts_folded_fp8: bool
+    pinned_signature: FormatSignature | None
+
+    @property
+    def solution(self) -> str:
+        return self.spec.solution
+
+    def _validate_inputs(
+        self,
+        q: torch.Tensor,
+        signature: FormatSignature,
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        index_k_cache: torch.Tensor,
+    ) -> None:
+        """Check the layer's tensors against the scorer chosen for this forward."""
+        requests, width = self.shape
+        if (
+            seq_lens.numel() != requests
+            or q.shape[0] != requests * width
+            or block_table.shape[0] < requests
+        ):
+            raise ValueError("DSA decode batch shape does not match its plan")
+        config = self.config
+        if (
+            q.shape[1] != config.index_heads
+            or _index_query_head_dim(q) != config.head_dim
+        ):
+            raise ValueError("DSA query heads do not match the decode plan")
+        plane = _index_k_plane_traits(
+            index_k_cache, config.head_dim, config.index_k_format
+        )
+        if (
+            plane["index_k_format"] != config.index_k_format
+            or plane["index_k_layout"] != config.index_k_layout
+        ):
+            raise ValueError(
+                "DSA index-K format or layout does not match the decode plan"
+            )
+
+        if self.pinned_signature is not None:
+            if signature != self.pinned_signature:
+                raise ValueError(
+                    f"Input contract changed for planned kernel {self.kernel.name}"
+                )
+        elif not self.spec.supports_format_signature(signature):
+            raise NoKernelFoundError(f"{self.spec.name} cannot consume {signature}")
+
+
+def _select_decode_topk_kernel(
+    signature: FormatSignature,
+    traits: dict,
+    *,
+    features: frozenset[str],
+    kernel_plan: KernelPlan | None,
+    solution: str | None,
+    override: str | None,
+    platform: PlatformInfo | None = None,
+) -> tuple[SelectedKernel, KernelSpec]:
+    """Use the initialization-time scorer when pinned, otherwise select for this width."""
+    if kernel_plan is not None:
+        kernel_plan.validate(
+            "attention",
+            "dsa_decode_topk",
+            signature,
+            traits=traits,
+            features=features,
+            solution=solution,
+            override=override,
+        )
+        return kernel_plan.kernel, kernel_plan.spec
+
+    kernel = select_kernel(
+        "attention",
+        "dsa_decode_topk",
+        signature,
+        traits=traits,
+        features=features or None,
+        solution=solution,
+        override=override,
+        platform=platform,
+    )
+    spec = _check_logits_dtype(kernel, traits["logits_dtype"])
+    if solution is not None and spec.solution != solution:
+        raise NoKernelFoundError(f"{spec.name} conflicts with solution {solution!r}")
+    return kernel, spec
 
 
 def dsa_decode_topk(
@@ -2704,126 +2923,74 @@ def dsa_decode_topk(
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
     *,
-    logits_dtype: torch.dtype,
-    page_size: int,
-    topk: int,
+    plan: DSADecodePlan,
     softmax_scale: float,
-    batch_invariant: bool,
-    q_len_per_req: int = 1,
-    topk_layout: str = "global_slots",
-    block_table_base_offsets: torch.Tensor | None = None,
-    index_k_cache: torch.Tensor | None = None,
+    index_k_cache: torch.Tensor,
     q_scales: torch.Tensor | None = None,
     seq_lens_2d: torch.Tensor | None = None,
-    plan: object | None = None,
+    block_table_base_offsets: torch.Tensor | None = None,
     initial_tokens: int = 0,
     local_tokens: int = 0,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
-    slot_order: str,
-    override: str | None = None,
-    solution: str | None = None,
-    kernel_plan: KernelPlan | None = None,
-    index_k_format: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute DSA decode top-k over a paged KV cache.
+    """Run the scorer selected by :func:`dsa_plan` on one layer's paged KV cache.
 
     Args:
-        logits_dtype: FP32 or BF16 head-weight reduction and score storage.
-        q: BF16 or FP8 E4M3 indexer query with shape
-            [tokens, index_heads, head_dim], or mxfp4 uint8 E2M1 codes
-            [tokens, index_heads, head_dim / 2] (``MXFP4_INDEX_QUERY_FORMAT``)
-            for an ``mxfp4`` plane. FP8 queries take q_scales, or unit scales
-            where a leaf accepts them (see q_scales); mxfp4 queries require
-            them.
-        weights: Per-token/head weights with shape [tokens, index_heads],
-            FP32 or raw BF16 (implementations upcast on the fly).
-        seq_lens: Per-request full KV length, shape [num_reqs] (= tokens /
-            q_len_per_req). Each query token's causal bound
-            seq_lens[req] - (q_len_per_req - 1) + j is derived in-kernel.
-        block_table: Paged KV block table with one row per request,
-            shape [num_reqs, max_pages].
-        page_size: Number of tokens per KV page.
-        topk: Number of KV candidates to select.
-        softmax_scale: Score scale. Each candidate score is exactly
-            ``softmax_scale * sum_h(weights[h] * relu(dot(dequant(q[h]), dequant(k))))``.
-            BF16 queries are already in their compute representation.
-        batch_invariant: Require the selection to be a function of each
-            token's own row only: equal scores resolve toward the lowest
-            candidate, whatever else the batch holds. Only implementations
-            declaring the ``batch_invariant`` feature are eligible.
-        q_len_per_req: Query rows per request (spec-verify next_n). Plain
-            decode uses 1, where per-request is equivalent to per-token.
-        topk_layout: Return physical cache slots when ``global_slots`` or
-            absolute logical row offsets when ``logical_offsets``.
-        block_table_base_offsets: Optional compact-table base page per request.
-            Used only with ``topk_layout="logical_offsets"``.
-        index_k_cache: Index-K plane. Its dtype selects the ``index_k_format``
-            trait unless ``index_k_format`` names it: uint8 is FP8 with
-            scales (``"fp8_scaled"``, packed or page-planar; page-planar
-            caches may have a padded outer page stride), bfloat16 is the
-            unquantized ``[slots, head_dim]`` plane (``"bf16"``, packed). A
-            named ``"mxfp4"`` uint8 plane holds page-planar 68-byte rows of
-            E2M1 codes and UE8M0 scales.
-        q_scales: Optional positive FP32 scale per token/head for FP8 queries,
-            defining ``dequant(q[token, head]) = q[token, head].float() *
-            q_scales[token, head]``. None gives FP8 queries unit scales, for
-            weights that already carry the query scales and the score scale
-            (``quantize_index_query_weights``' output, ``softmax_scale=1``).
-            For mxfp4 queries, int32 [tokens, index_heads] words of each
-            head's four UE8M0 scales.
-        seq_lens_2d: Optional per-token rows of the request's full KV length
-            (``[tokens, 1]``, every row of a request carrying ``seq_lens[req]``),
-            the scoring extent the ``plan`` was built from (:func:`dsa_plan`).
-            It carries no per-row causal bound: a leaf derives that from
-            ``seq_lens`` and ``q_len_per_req`` as under ``seq_lens`` above,
-            never from these rows, so a verify or draft row never selects its
-            window's later rows.
-        plan: Optional opaque backend-specific plan.
-        out: Optional contiguous int32 output buffer on q's device with shape
-            [tokens, topk].
-        lens_out: Optional contiguous int32 output buffer on q's device with
-            shape [tokens].
-        slot_order: The order the leaf emits each row's selection in, as for
-            :func:`dsa_prefill_topk`. Required keyword.
-        override: Optional exact kernel override name.
-        kernel_plan: Optional initialization-time provider, validated without reselection.
-        solution: Optional kernel solution to force through normal selection.
-        index_k_format: The plane's format: ``"fp8_scaled"``, ``"bf16"`` or
-            ``"mxfp4"``. None reads it off ``index_k_cache``'s dtype as above;
-            an ``mxfp4`` plane, uint8 too, must be named.
-
-    Implementations may accept a strided outer weight dimension, including the
-    fused model projection view. q, seq_lens, and block_table must be contiguous
-    on q's device. index_k_cache may be a contiguous packed slot matrix or a
-    page-planar matrix with contiguous bytes within each page. seq_lens and
-    block_table must be int32.
+        q: BF16 or E4M3 queries [tokens, index_heads, head_dim], or packed
+            MXFP4 uint8 queries with half as many bytes per head.
+        weights: Per-token, per-head weights in FP32 or BF16. The outer
+            dimension may be strided, as in a fused projection.
+        seq_lens: Full KV length of each request, int32 [requests]. For a
+            verify window of width k, row j sees seq_lens[req] - k + 1 + j keys.
+        block_table: Int32 KV pages [requests, max_pages].
+        plan: This forward's scorer, configuration and optional GPU schedule.
+        softmax_scale: Multiply each weighted sum of rectified dot products by
+            this scale. Use 1.0 when the writer folded it into the weights.
+        index_k_cache: The layer's index-K plane in the planned format and layout.
+        q_scales: Per-head FP32 scales for E4M3 queries, or int32 UE8M0 scale
+            words for MXFP4. Folded E4M3 queries carry their scales in weights.
+        seq_lens_2d: Per-token scoring lengths [tokens, 1] for scorers that
+            need them. Each row of a request carries its full KV length.
+        block_table_base_offsets: Base pages for a compact logical-offset table.
+        initial_tokens: Number of positions to keep at the start of each request.
+        local_tokens: Number of positions to keep at the end of each causal window.
+        out: Optional int32 [tokens, topk] slot buffer with unit column stride.
+        lens_out: Optional contiguous int32 [tokens] count buffer.
 
     Returns:
-        Tuple of selected indices and valid counts. Indices are global KV slots
-        or absolute logical offsets according to ``topk_layout``; invalid
-        entries are -1.
+        Selected physical slots or logical offsets according to the plan,
+        padded with -1, and the number of valid entries in each row.
     """
-    if out is not None and out.shape != (q.shape[0], int(topk)):
-        raise ValueError(
-            f"out must have shape {(q.shape[0], int(topk))}, got {tuple(out.shape)}"
+    if not isinstance(plan, DSADecodePlan):
+        raise TypeError("DSA decode requires the plan returned by dsa_plan")
+    signature = _index_query_signature(q.dtype, weights.dtype)
+    plan._validate_inputs(q, signature, seq_lens, block_table, index_k_cache)
+    config = plan.config
+    q_len_per_req = plan.shape[1]
+    initial_tokens = int(initial_tokens)
+    local_tokens = int(local_tokens)
+    if config.forced_initial_local != bool(initial_tokens or local_tokens):
+        raise ValueError("forced_initial_local conflicts with the DSA decode plan")
+    if (
+        q.dtype == torch.float8_e4m3fn
+        and q_scales is None
+        and not plan.accepts_folded_fp8
+    ):
+        raise NoKernelFoundError(
+            f"{plan.kernel.name} cannot consume folded FP8 queries"
         )
-    if topk_layout not in ("global_slots", "logical_offsets"):
+    if out is not None and out.shape != (q.shape[0], config.topk):
         raise ValueError(
-            "topk_layout must be 'global_slots' or 'logical_offsets', got "
-            f"{topk_layout!r}"
+            f"out must have shape {(q.shape[0], config.topk)}, got {tuple(out.shape)}"
         )
-    if q_len_per_req < 1 or q.shape[0] % int(q_len_per_req) != 0:
-        raise ValueError(
-            f"q_len_per_req={q_len_per_req} must divide tokens={q.shape[0]}"
-        )
-    if block_table_base_offsets is not None and topk_layout != "logical_offsets":
+    if block_table_base_offsets is not None and config.topk_layout != "logical_offsets":
         raise ValueError(
             "block_table_base_offsets requires topk_layout='logical_offsets'"
         )
     kernel_seq_lens = seq_lens
     if block_table_base_offsets is not None:
-        num_reqs = q.shape[0] // int(q_len_per_req)
+        num_reqs = q.shape[0] // q_len_per_req
         if (
             block_table_base_offsets.ndim != 1
             or block_table_base_offsets.numel() < num_reqs
@@ -2836,73 +3003,25 @@ def dsa_decode_topk(
         kernel_seq_lens = (
             (
                 seq_lens.to(torch.int64)
-                - block_table_base_offsets[:num_reqs].to(torch.int64) * int(page_size)
+                - block_table_base_offsets[:num_reqs].to(torch.int64) * config.page_size
             )
-            .clamp(0, int(block_table.shape[1]) * int(page_size))
+            .clamp(0, int(block_table.shape[1]) * config.page_size)
             .to(torch.int32)
         )
     if lens_out is not None and lens_out.shape != (q.shape[0],):
         raise ValueError(
             f"lens_out must have shape {(q.shape[0],)}, got {tuple(lens_out.shape)}"
         )
-    traits = {
-        "logits_dtype": logits_dtype,
-        "q_len": int(q_len_per_req),
-        "index_heads": q.shape[1],
-        "head_dim": _index_query_head_dim(q),
-        "page_size": int(page_size),
-        "topk": int(topk),
-    }
-    if index_k_cache is not None:
-        traits.update(
-            _index_k_plane_traits(
-                index_k_cache, _index_query_head_dim(q), index_k_format
-            )
-        )
-    initial_tokens = int(initial_tokens)
-    local_tokens = int(local_tokens)
-    required_features = set()
-    if topk_layout == "logical_offsets":
-        required_features.add("logical_offsets")
-    if initial_tokens or local_tokens:
-        required_features.add("forced_initial_local")
-    if batch_invariant:
-        required_features.add("batch_invariant")
-    signature = _index_query_signature(q, weights)
-    if kernel_plan is None:
-        kernel = select_kernel(
-            "attention",
-            "dsa_decode_topk",
-            signature,
-            traits=traits,
-            features=frozenset(required_features) if required_features else None,
-            solution=solution,
-            override=override,
-        )
-        _check_logits_dtype(kernel, logits_dtype)
-    else:
-        traits["slot_order"] = slot_order
-        kernel_plan.validate(
-            "attention",
-            "dsa_decode_topk",
-            signature,
-            traits=traits,
-            features=frozenset(required_features),
-            solution=solution,
-            override=override,
-        )
-        kernel = kernel_plan.kernel
-    slot_order_kwargs = _slot_order_kwargs(
-        kernel, slot_order, role="top-k", kernel_plan=kernel_plan
-    )
+    kernel = plan.kernel
+    slot_order_kwargs = _slot_order_kwargs(plan.spec, config.slot_order, role="top-k")
     shape_params = {
         "tokens": q.shape[0],
         "max_pages": block_table.shape[1],
-        "index_heads": q.shape[1],
-        "head_dim": _index_query_head_dim(q),
-        "page_size": int(page_size),
-        "topk": int(topk),
-        "q_len_per_req": int(q_len_per_req),
+        "index_heads": config.index_heads,
+        "head_dim": config.head_dim,
+        "page_size": config.page_size,
+        "topk": config.topk,
+        "q_len_per_req": q_len_per_req,
     }
     ShapeCapture.get().record(
         "attention", "dsa_decode_topk", kernel.name, q.dtype, shape_params
@@ -2919,89 +3038,182 @@ def dsa_decode_topk(
             "weights": weights,
             "seq_lens": kernel_seq_lens,
             "block_table": block_table,
-            "page_size": page_size,
-            "topk": topk,
+            "page_size": config.page_size,
+            "topk": config.topk,
             "softmax_scale": softmax_scale,
             "q_len_per_req": q_len_per_req,
             "index_k_cache": index_k_cache,
             "seq_lens_2d": seq_lens_2d,
-            "plan": plan,
+            "plan": plan.schedule,
             "out": out,
             "lens_out": lens_out,
             **slot_order_kwargs,
-            "logits_dtype": logits_dtype,
-            **_index_k_format_kwargs(index_k_format),
+            "logits_dtype": config.logits_dtype,
+            **_index_k_format_kwargs(config.index_k_format),
         }
-        if topk_layout == "logical_offsets":
-            kernel_kwargs["topk_layout"] = topk_layout
+        if config.topk_layout == "logical_offsets":
+            kernel_kwargs["topk_layout"] = config.topk_layout
             kernel_kwargs["block_table_base_offsets"] = block_table_base_offsets
         if q_scales is not None:
             kernel_kwargs["q_scales"] = q_scales
-        if initial_tokens or local_tokens:
+        if plan.schedule is not None or config.forced_initial_local:
             kernel_kwargs["initial_tokens"] = initial_tokens
             kernel_kwargs["local_tokens"] = local_tokens
-        if batch_invariant:
-            kernel_kwargs["batch_invariant"] = True
+        if plan.schedule is not None or config.batch_invariant:
+            kernel_kwargs["batch_invariant"] = config.batch_invariant
         return kernel(**kernel_kwargs)
+
+
+def _decode_schedule(
+    spec: KernelSpec,
+    seq_lens_2d: torch.Tensor,
+    *,
+    config: DSADecodeTopKConfig,
+    traits: dict,
+    out: torch.Tensor | None,
+    platform: PlatformInfo | None,
+) -> torch.Tensor | None:
+    """Build the selected scorer's GPU schedule only when it needs one."""
+    forced = resolve_kernel_override("attention", "dsa_plan", None)
+    if "requires_dsa_schedule" not in spec.features:
+        if forced:
+            raise ValueError(f"{spec.name} does not use a DSA schedule")
+        return None
+
+    kernel = select_kernel(
+        "attention",
+        "dsa_plan",
+        format_signature(),
+        traits=traits,
+        solution=spec.solution,
+        platform=platform,
+    )
+    if forced:
+        planner = KernelRegistry.get().get_by_name(kernel.name)
+        if planner.solution != spec.solution:
+            raise ValueError(
+                f"{kernel.name} cannot build a {spec.solution} DSA schedule"
+            )
+
+    page_size = traits["page_size"]
+    if seq_lens_2d.dtype != torch.int32:
+        seq_lens_2d = seq_lens_2d.to(torch.int32)
+    params = dict(
+        batch_size=seq_lens_2d.shape[0], tokens=seq_lens_2d.numel(), page_size=page_size
+    )
+    ShapeCapture.get().record(
+        "attention", "dsa_plan", kernel.name, seq_lens_2d.dtype, params
+    )
+    with kernel_scope(
+        "attention", "dsa_plan", seq_lens_2d.dtype, kernel_name=kernel.name, **params
+    ):
+        schedule = kernel(
+            seq_lens_2d=seq_lens_2d,
+            config=config,
+            out=out,
+        )
+    if schedule is None or (out is not None and schedule is not out):
+        raise RuntimeError(f"{kernel.name} must refresh the DSA schedule in place")
+    return schedule
 
 
 def dsa_plan(
     *,
-    page_size: int,
+    config: DSADecodeTopKConfig,
     seq_lens_2d: torch.Tensor,
-    out: object | None = None,
-    override: str | None = None,
+    kernel_plan: KernelPlan | None = None,
+    out: DSADecodePlan | None = None,
     solution: str | None = None,
-) -> object | None:
-    """Build or refresh an opaque plan for DSA decode top-k.
+    override: str | None = None,
+    platform: PlatformInfo | None = None,
+) -> DSADecodePlan:
+    """Bind the scorer for [requests, q_len] and prepare its optional schedule.
 
     Args:
-        page_size: KV cache page size.
-        seq_lens_2d: Prebuilt [num_reqs, next_n] context_lens (last column =
-            full per-request KV length), built once per forward by the caller.
-        out: Optional previously allocated plan object to refresh in place.
-        override: Optional exact kernel override name.
-        solution: Optional kernel solution to force through normal selection.
+        config: Static indexer geometry, input formats and numerical policy.
+        seq_lens_2d: Context lengths [requests, q_len] for this step.
+        kernel_plan: Optional initialization-time scorer from :func:`plan_dsa_topk`.
+            Without a pin, choose a scorer for the current query width.
+        out: Previous forward plan and schedule buffer to refresh in place.
+        solution: Restrict the scorer to a provider.
+        override: Explicit scorer override. A pin must agree with it.
+        platform: Target platform for registry selection.
 
     Returns:
-        Opaque backend-owned plan object, or None when no selected backend needs
-        an explicit plan.
+        A plan shared by all layers of this forward. Its schedule is None
+        when the scorer needs no GPU scheduling metadata.
     """
-    if seq_lens_2d.dtype != torch.int32:
-        seq_lens_2d = seq_lens_2d.to(torch.int32)
-    traits = {"page_size": int(page_size)}
-    try:
-        kernel = select_kernel(
-            "attention",
-            "dsa_plan",
-            format_signature(),
-            traits=traits,
-            solution=solution,
-            override=override,
+    if seq_lens_2d.ndim != 2 or seq_lens_2d.shape[1] < 1:
+        raise ValueError(
+            "DSA decode lengths must have shape [requests, q_len] with q_len >= 1"
         )
-    except NoKernelFoundError:
-        return None
-
-    shape_params = {
-        "batch_size": int(seq_lens_2d.shape[0]),
-        "tokens": int(seq_lens_2d.numel()),
-        "page_size": int(page_size),
-    }
-    ShapeCapture.get().record(
-        "attention", "dsa_plan", kernel.name, seq_lens_2d.dtype, shape_params
+    shape = tuple(seq_lens_2d.shape)
+    traits, features = config.traits_and_features(shape[1])
+    score, spec = _select_decode_topk_kernel(
+        _index_query_signature(config.q_dtype, config.weights_dtype),
+        traits,
+        features=features,
+        kernel_plan=kernel_plan,
+        solution=solution,
+        override=override,
+        platform=platform,
     )
-    with kernel_scope(
-        "attention",
-        "dsa_plan",
-        seq_lens_2d.dtype,
-        kernel_name=kernel.name,
-        **shape_params,
-    ):
-        return kernel(
-            seq_lens_2d=seq_lens_2d,
-            page_size=page_size,
-            out=out,
+    _slot_order_kwargs(spec, config.slot_order, role="top-k")
+    previous = None
+    if out is not None:
+        if not isinstance(out, DSADecodePlan):
+            raise TypeError("A DSA plan refresh requires the plan returned by dsa_plan")
+        if (
+            out.config.slot_order != config.slot_order
+            or out.config.batch_invariant != config.batch_invariant
+        ):
+            raise ValueError(
+                "Cannot refresh a DSA plan with a different numerical policy"
+            )
+        # Only a retained GPU buffer ties a refresh to its scheduler.
+        previous = out.schedule
+        if previous is not None and (
+            out.solution != spec.solution
+            or "requires_dsa_schedule" not in spec.features
+        ):
+            raise ValueError(
+                "Cannot refresh a DSA schedule with a different scorer backend"
+            )
+    schedule = _decode_schedule(
+        spec,
+        seq_lens_2d,
+        config=config,
+        traits=traits,
+        out=previous,
+        platform=platform,
+    )
+    # A fixed numerical plan pins the exact input format, including the
+    # writer's choice of whether to fold query scales into the weights.
+    pinned_signature = None if kernel_plan is None else kernel_plan.signature
+    folded_signature = _index_query_signature(torch.float8_e4m3fn, config.logits_dtype)
+    folded = (
+        pinned_signature in (None, folded_signature)
+        and "folded_query_weights" in spec.features
+        and spec.supports_format_signature(folded_signature)
+    )
+    if out is None:
+        return DSADecodePlan(
+            kernel=score,
+            spec=spec,
+            shape=shape,
+            schedule=schedule,
+            config=config,
+            accepts_folded_fp8=folded,
+            pinned_signature=pinned_signature,
         )
+    out.kernel = score
+    out.spec = spec
+    out.config = config
+    out.schedule = schedule
+    out.shape = shape
+    out.accepts_folded_fp8 = folded
+    out.pinned_signature = pinned_signature
+    return out
 
 
 # Backend registration (side-effect imports)
@@ -3009,6 +3221,7 @@ def dsa_plan(
 import tokenspeed_kernel.ops.attention.dsv41  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.flashinfer  # noqa: E402,F401
 from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import (  # noqa: E402
@@ -3042,7 +3255,10 @@ __all__ = [
     "MXFP4_INDEX_QUERY_FORMAT",
     "ROW_STARTS_CPU_FEATURE",
     "SLOT_ORDERS",
+    "DSADecodePlan",
+    "DSADecodeTopKConfig",
     "DSAIndexCandidatePages",
+    "DSAIndexCandidatePlan",
     "DSAResources",
     "prepare_dsa_resources",
     "dsa_decode",
@@ -3051,8 +3267,6 @@ __all__ = [
     "dsa_decode_dcp_records_workspace_bytes",
     "dsa_decode_projected_value",
     "dsa_decode_projected_value_supported",
-    "dsa_decode_index_candidates",
-    "dsa_decode_index_candidates_supported",
     "dsa_index_candidates_accepts_pages",
     "dsa_interleave_rope",
     "dsa_paged_score",
@@ -3065,6 +3279,7 @@ __all__ = [
     "dsa_plan",
     "dsa_quantize_index_query_mxfp4",
     "plan_dsa_index_candidates",
+    "plan_dsa_decode_index_candidates",
     "plan_dsa_topk",
     "select_dsa_prefill_topk_for_rows",
 ]

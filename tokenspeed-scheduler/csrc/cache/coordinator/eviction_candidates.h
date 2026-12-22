@@ -21,7 +21,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -49,10 +48,10 @@ public:
     enum class BoundaryTier { kUncached, kProbationary, kEstablished, kClosedPrefix, kSink };
 
     struct Candidate {
-        std::uint64_t last_access_epoch;
+        std::uint64_t last_access_epoch{0};
         std::int64_t position_rank{0};
         CacheBlockLocation location;
-        std::uint32_t group_id;
+        std::uint32_t group_id{0};
         BoundaryTier boundary_tier{BoundaryTier::kUncached};
         // The epoch the candidate ranks at, and its distance when aged.
         std::uint64_t rank_epoch{0};
@@ -638,17 +637,17 @@ private:
         }
         scratch.resize(candidates.size());
         const int width = std::bit_width(highest - lowest);
-        std::array<std::size_t, (1U << kDigitBits) + 1> starts;
+        std::size_t starts[(1U << kDigitBits) + 1];
         for (int shift = 0; shift < width; shift += kDigitBits) {
             const std::uint64_t mask = (std::uint64_t{1} << std::min(kDigitBits, width - shift)) - 1;
             const auto digit = [&](const Candidate& candidate) {
                 return static_cast<std::size_t>((rank_key(candidate) - lowest) >> shift & mask);
             };
-            std::fill_n(starts.begin(), mask + 2, 0);
+            std::fill_n(starts, mask + 2, 0);
             for (const Candidate& candidate : candidates) {
                 ++starts[digit(candidate) + 1];
             }
-            std::partial_sum(starts.begin(), starts.begin() + static_cast<std::ptrdiff_t>(mask + 2), starts.begin());
+            std::partial_sum(starts, starts + static_cast<std::ptrdiff_t>(mask + 2), starts);
             for (const Candidate& candidate : candidates) {
                 scratch[starts[digit(candidate)]++] = candidate;
             }

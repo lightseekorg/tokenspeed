@@ -550,9 +550,9 @@ public:
     enum class DemotionCause { kPeerHandoff, kSupersededCheckpoint };
     struct DemotionEvent {
         CacheKey key;
-        CacheTier tier;
+        CacheTier tier{CacheTier::kDevice};
         CacheBlockLocation location;
-        DemotionCause cause;
+        DemotionCause cause{DemotionCause::kPeerHandoff};
     };
     std::vector<DemotionEvent> DemoteEntriesWithEvents(std::span<const CacheKey> keys, DemotionCause cause);
     std::int32_t DemoteEntries(std::span<const CacheKey> keys, DemotionCause cause);
@@ -665,7 +665,6 @@ private:
     };
     template <bool TrackStats>
     std::vector<ContentHash> refreshBoundaryRoutesImpl(bool disk_enabled, BoundaryRouteRefreshStats* stats);
-    std::vector<ContentHash> refreshBoundaryRoutesForTest(bool disk_enabled, BoundaryRouteRefreshStats& stats);
 
     struct AcquiredPrefix {
         CoordinatorMatch device;

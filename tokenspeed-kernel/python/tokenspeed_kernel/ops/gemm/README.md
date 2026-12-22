@@ -102,6 +102,16 @@ and registry both use the `("gemm", "mv")` operation. The gfx950 row-CTA GEMV
 declares its minimum N and K through the shared shape traits, and takes more
 than one row only for measured shapes, through its `mnk_problem_filter`.
 
+`mv` and `mm`'s `mv` branch take contiguous activations, and row-strided ones
+(unit inner stride, rows a multiple of 16 elements apart and the furthest
+element within 2^30, such as a column slice of a wider projection's rows)
+only on a kernel whose registration declares the `x_row_strided` trait: such
+an `x` takes the kernel a contiguous `x` of its shape would select when that
+kernel declares it, and otherwise the path it took before. The gfx950 decode
+GEMV (`gluon_gemv_a16w16_gfx950`) declares it; its row stride is a runtime
+argument, and a stride that is a multiple of 16 keeps a contiguous `K`'s
+specialization, so no stride compiles a binary of its own.
+
 On CDNA4, ordinary GEMM dispatch admits the measured single-row
 `[1,8192] @ [4608,8192].T` projection alongside the multirow cases.
 The gfx950 skinny GEMM, `gluon_mm_a16w16_skinny_gfx950`, is an `mv` kernel
@@ -608,3 +618,16 @@ the block decoder plus planned BF16 GEMM, including partial blocks.
 This compatibility choice does not depend on the serving batch size; an
 explicit unavailable kernel override still fails. Both paths read canonical
 codes and scales on every forward, including after in-place weight updates.
+
+### Low-row MXFP8 grouped output projection
+
+Blackwell uses split-K for grouped projections with BF16 or quantized output
+for up to 64 rows, 2,048 total output channels and 65,536 output elements.
+This admits 64 rows at 1,024 channels and 32 rows at 2,048 channels.
+K is 4,096. Read-only weights and packed 32-channel scales must have the
+prepared DeepGEMM layout. Each CTA computes 128 output channels over one
+of 16 slices of 256 input channels. Both outputs use the same FP32 sum
+of partials rounded to BF16. The FP8 epilogue quantizes that BF16 result
+and packs its UE8M0 scales. The per-call temporary
+has one FP32 entry per split and output in the rounded row bucket.
+The different FP32 addition order can change rounding near an FP8 boundary.

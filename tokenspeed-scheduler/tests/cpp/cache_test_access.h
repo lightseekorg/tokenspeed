@@ -124,7 +124,8 @@ struct CacheCoordinatorTestAccess {
     using BoundaryRouteRefreshStats = CacheCoordinator::BoundaryRouteRefreshStats;
     static std::vector<ContentHash> RefreshBoundaryRoutesWithStats(CacheCoordinator& coordinator, bool disk_enabled,
                                                                    BoundaryRouteRefreshStats& stats) {
-        return coordinator.refreshBoundaryRoutesForTest(disk_enabled, stats);
+        stats = {};
+        return coordinator.refreshBoundaryRoutesImpl<true>(disk_enabled, &stats);
     }
 
     static auto NodeEntries(const CacheCoordinator& coordinator, const BlockPool& pool, const ContentHash& hash) {
@@ -333,7 +334,8 @@ struct KvEventPrefixViewTestAccess {
     using ApplyStats = KvEventPrefixView::ApplyStats;
     static KvEventBatch ApplyMutationsWithStats(KvEventPrefixView& view, std::span<const KvEventMutation> mutations,
                                                 ApplyStats& stats) {
-        return view.applyMutationsForTest(mutations, stats);
+        stats = {};
+        return view.applyMutationsImpl<true>(mutations, &stats);
     }
 };
 

@@ -42,6 +42,9 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import DpForwardMetadata
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.logits_processor_output import (
     LogitsProcessorOutput as Output,
@@ -626,6 +629,7 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
         bs=4,
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
+        adaptive_verify_layout=None,
         decode_query_indptr=None,
         graph_state_commit=None,
     )
@@ -871,6 +875,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         "__call__",
         owner="ForwardStepRunner",
         nullcontext=nullcontext,
+        BatchBlockTables=BatchBlockTables,
         live_graph_outputs=load_symbol(
             RUNTIME + "execution/forward_step.py", "live_graph_outputs"
         ),
@@ -905,7 +910,10 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         _padded_bs=lambda *args: padded_bs,
         _prepare_request_token_history_graph_inputs=lambda **kwargs: None,
         _prepare_decode_metadata=prepare_metadata,
-        _cuda_graph_key=lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs),
+        _cuda_graph_key=lambda bs, *, verify_layout=None: (
+            CUDA_GRAPH_VARIANT_DEFAULT,
+            bs,
+        ),
         _graph_debug=False,
         _expert_load_rows=None,
         moe_source_rows=(),

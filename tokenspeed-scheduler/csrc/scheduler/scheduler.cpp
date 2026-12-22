@@ -103,8 +103,8 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
       decode_slots_{config_.role == Role::kD ? config_.max_batch_size : 0},
       snapshot_slots_{config_.max_retracted_requests},
       block_pool_{config_.device_allocator.NumUsableBlocks(), slotsPerParentByGroup(config_)},
-      host_pool_{hostPoolBlocks(config_), config_.host_group_packing},
-      snapshot_pool_{snapshotPoolBlocks(config_), config_.host_group_packing},
+      host_pool_{hostPoolBlocks(config_), config_.host_group_packing, config_.host_tails},
+      snapshot_pool_{snapshotPoolBlocks(config_), config_.SnapshotGroupPacking()},
       disk_pool_{diskPoolBlocks(config_), config_.host_group_packing},
       coordinator_{MakeCoordinator(
           MakeSpecsFromConfig(config_), config_.prefix_granularity, block_pool_, config_.enable_l3_storage,
@@ -748,7 +748,9 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     }
 
     submitted_requests_ = submitted_requests_ || !pending_requests.empty();
-    requests_.reserve(requests_.size() + pending_requests.size());
+    if (const std::size_t needed = requests_.size() + pending_requests.size(); needed > requests_.capacity()) {
+        requests_.reserve(std::max(needed, std::size_t{2} * requests_.capacity()));
+    }
     for (std::size_t i = 0; i < request_specs.size(); ++i) {
         const bool inserted = requests_by_id_.emplace(request_specs[i].request_id, pending_requests[i].get()).second;
         FatalCheck(inserted, "validated request id became duplicate before insertion");

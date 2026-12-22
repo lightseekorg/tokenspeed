@@ -18,17 +18,59 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Bind the production greedy proposal sampler without loading model weights."""
+"""Build block drafters and bind their proposal samplers for runtime tests."""
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import torch
 
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+from tokenspeed.runtime.sampling.backends.base import (
+    SamplingBackend,
+    SamplingBackendConfig,
+)
 from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+
+def make_v41_drafter(adapter, sampler: SamplingBackend, saver: TorchMemorySaverAdapter):
+    """Bind the V4.1 draft head and allocate its buffers as the executor does."""
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+
+    config = sampler.config
+    rows, width = config.max_bs, config.max_draft_tokens_per_req
+    pool, vocab, device = config.max_req_pool_size, config.vocab_size, config.device
+    with saver.named_region("executor_inputs"):
+        buffers = InputBuffers(rows, rows * width, pool, device=device)
+    with saver.named_region("runtime_states"):
+        states = RuntimeStates(pool, vocab, vocab, width, device=device)
+        if isinstance(sampler, GreedySamplingBackend):
+            states.init_point_proposals(width)
+        else:
+            states.init_draft_probs(
+                spec_num_tokens=width, reject_threshold=DRAFT_REJECT_THRESHOLD
+            )
+        drafter = DeepseekV41DSpark(
+            spec_num_tokens=width,
+            spec_num_steps=width - 1,
+            draft_model_runner=SimpleNamespace(model=adapter, device=device),
+            attn_backend=None,
+            token_to_kv_pool=None,
+            runtime_states=states,
+            input_buffers=buffers,
+            vocab_size=vocab,
+        )
+        drafter.bind_memory_saver_adapter(saver)
+        drafter.wire_target(adapter)
+        drafter.bind_sampling_backend(sampler)
+    return drafter
 
 
 def bind_greedy_block(

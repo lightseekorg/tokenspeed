@@ -44,8 +44,23 @@ __all__ = [
     "RNG_TAG_REJECT",
     "RNG_TAG_TARGET",
     "sample_probs",
+    "proposal_row_maxima",
     "verify_packed_chain",
 ]
+
+
+def proposal_row_maxima(q, slots, tokens=None):
+    """Return [B,W-1] maxima from selected FP32 [slots,W,V] proposal rows.
+
+    The final native bonus column has no proposal and is excluded.
+    If tokens [B,W-1] is supplied, also return their sampled probabilities.
+    """
+    kernel = select_kernel(
+        "sampling",
+        "proposal_row_maxima",
+        format_signature(q=dense_tensor_format(q.dtype)),
+    )
+    return kernel(q, slots, tokens)
 
 
 def _check_tensor(tensor, shape, dtype, device, name):

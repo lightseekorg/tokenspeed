@@ -31,6 +31,7 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.tuning import (
+    autotune,
     get_autotune_max_num_tokens,
     is_autotuning,
     is_warming_up,
@@ -2443,6 +2444,8 @@ if platform.is_nvidia:
         )
         return output if do_finalize else result
 
+    _SWIGLU_ROUTING_MAX_ROWS = 32
+
     # FP16 shared-expert output cannot use the BF16-only common finalizer.
     @register_kernel(
         "moe",
@@ -2523,7 +2526,35 @@ if platform.is_nvidia:
             "flashinfer_trtllm_moe_precision",
             getattr(w, "flashinfer_trtllm_moe_precision", "default"),
         )
-        if precision == "bf16":
+        # Both routes use the same FlashInfer GEMMs and the same autotuner
+        # key. Only the producer of the permuted rows and CTA map changes.
+        can_plan_routes = (
+            precision == "default"
+            and x.dtype == torch.bfloat16
+            and hidden_padded % 32 == 0
+            and not do_finalize
+            and topk_ids is not None
+            and topk_weights is not None
+            and x.shape[1] == hidden_padded
+            and x.is_contiguous()
+        )
+        routing = None
+        if (
+            can_plan_routes
+            and x.size(0) <= _SWIGLU_ROUTING_MAX_ROWS
+            and not is_autotuning()
+        ):
+            topk_ids = topk_ids.to(torch.int32).contiguous()
+            topk_weights = topk_weights.to(torch.bfloat16).contiguous()
+            routing = _mxfp4_routing_slot(
+                w, x, topk_ids, topk_weights, None, False, ActivationType.Swiglu
+            )
+        if routing is not None:
+            x_quant, scales = _quantize_routed_input(
+                w, x, topk_ids, routing, enable_pdl
+            )
+            x_scale = scales.view(torch.float8_e4m3fn)
+        elif precision == "bf16":
             if x.dtype != torch.bfloat16:
                 raise TypeError("FlashInfer MXFP4 bf16 precision requires bf16 input")
             x_quant = x
@@ -2587,8 +2618,14 @@ if platform.is_nvidia:
                 x_scale,
                 do_finalize,
                 ActivationType.Swiglu,
-                None,
+                routing,
             )
+            if (
+                can_plan_routes
+                and is_warming_up()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                _warm_swiglu_routes(w, x, topk_ids.shape[1], enable_pdl)
         else:
             result = _call_mxfp4_moe(
                 w, router_logits, x_quant, x_scale, output, enable_pdl, do_finalize
@@ -3039,13 +3076,14 @@ if platform.is_nvidia:
             return _normalize_kernel_routing_deferred_result(result)
         return output
 
-    def _mxfp4_situ_routing_slot(
+    def _mxfp4_routing_slot(
         w: torch.nn.Module,
         x: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         output: torch.Tensor | None,
         do_finalize: bool,
+        activation_type: int,
     ) -> TrtllmMoERoutingMetadataSlot | None:
         """A routing slot the MXFP8 quantize can fill for these routes.
 
@@ -3069,7 +3107,7 @@ if platform.is_nvidia:
             getattr(w, "intermediate_size_per_partition"),
             local_experts,
             do_finalize=do_finalize,
-            activation_type=ActivationType.Situ,
+            activation_type=activation_type,
             tune_max_num_tokens=get_autotune_max_num_tokens(),
             output=output,
         )
@@ -3078,6 +3116,61 @@ if platform.is_nvidia:
         return allocate_routing_slot(
             topk_ids, topk_weights, num_experts=num_experts, tile_n=tile
         )
+
+    def _quantize_routed_input(w, x, topk_ids, routing, enable_pdl):
+        num_experts, local_experts, local_expert_offset = _local_expert_range(w)
+        quantize_routing = select_kernel(
+            "moe",
+            "mxfp8_quantize_routing",
+            format_signature(x=dense_tensor_format(x.dtype)),
+        )
+        return quantize_routing(
+            x,
+            topk_ids,
+            num_experts=num_experts,
+            local_expert_offset=local_expert_offset,
+            num_local_experts=local_experts,
+            routing=routing,
+            enable_pdl=enable_pdl,
+        )
+
+    _warmed_swiglu_routes: set[tuple] = set()
+
+    def _warm_swiglu_routes(w, x, top_k, enable_pdl):
+        """Warm the small routing kernels after FlashInfer has selected its tactics."""
+        key = (
+            x.device,
+            x.shape[1],
+            top_k,
+            _local_expert_range(w),
+            w.intermediate_size_per_partition,
+            get_autotune_max_num_tokens(),
+            enable_pdl,
+        )
+        if key in _warmed_swiglu_routes:
+            return
+        # A large startup batch never enters the small-row path. Look up the
+        # serving tile for each size without profiling or running expert GEMMs.
+        limit = min(_SWIGLU_ROUTING_MAX_ROWS, MXFP8_ROUTING_MAX_ROUTES // top_k)
+        values = x.new_zeros((limit, x.shape[1]))
+        ids = x.new_full((limit, top_k), -1, dtype=torch.int32)
+        weights = x.new_zeros((limit, top_k))
+        with autotune(tune_mode=False, tuning_buckets=None, round_up=None):
+            for rows in range(1, limit + 1):
+                slot = _mxfp4_routing_slot(
+                    w,
+                    values[:rows],
+                    ids[:rows],
+                    weights[:rows],
+                    None,
+                    False,
+                    ActivationType.Swiglu,
+                )
+                if slot is not None:
+                    _quantize_routed_input(
+                        w, values[:rows], ids[:rows], slot, enable_pdl
+                    )
+        _warmed_swiglu_routes.add(key)
 
     def _autotune_mxfp4_situ_moe(
         *,
@@ -3235,8 +3328,8 @@ if platform.is_nvidia:
         if use_precomputed_topk and not is_autotuning():
             topk_ids = topk_ids.to(torch.int32).contiguous()
             topk_weights = topk_weights.to(torch.bfloat16).contiguous()
-            routing = _mxfp4_situ_routing_slot(
-                w, x, topk_ids, topk_weights, output, do_finalize
+            routing = _mxfp4_routing_slot(
+                w, x, topk_ids, topk_weights, output, do_finalize, ActivationType.Situ
             )
         if routing is None:
             # cute-dsl wins under CUDA-graph replay.
@@ -3248,21 +3341,7 @@ if platform.is_nvidia:
                 backend="cute-dsl",
             )
         else:
-            num_experts, local_experts, local_expert_offset = _local_expert_range(w)
-            quantize_routing = select_kernel(
-                "moe",
-                "mxfp8_quantize_routing",
-                format_signature(x=dense_tensor_format(x.dtype)),
-            )
-            x, x_scale = quantize_routing(
-                x,
-                topk_ids,
-                num_experts=num_experts,
-                local_expert_offset=local_expert_offset,
-                num_local_experts=local_experts,
-                routing=routing,
-                enable_pdl=enable_pdl,
-            )
+            x, x_scale = _quantize_routed_input(w, x, topk_ids, routing, enable_pdl)
         hidden_states_scale = x_scale.view(torch.float8_e4m3fn).reshape(x.shape[0], -1)
 
         if is_autotuning():

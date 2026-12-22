@@ -383,7 +383,9 @@ def test_noncontiguous_inputs_skip_the_registry(
 
     monkeypatch.setattr(gemm_api, "_select_mv", registry_lookup)
     generator = torch.Generator().manual_seed(2)
-    x = torch.randn(24, 2 * 512, generator=generator).to(x_dtype)
+    # x's rows sit 1032 elements apart, off the multiple of 16 that lets a
+    # column slice reach the registry (gemm_api._mv_row_strided).
+    x = torch.randn(24, 2 * 512 + 8, generator=generator).to(x_dtype)
     weight = torch.randn(2 * 64, 512, generator=generator).to(weight_dtype)
     x = x[:, :512] if strided == "x" else x[:, :512].contiguous()
     weight = weight[::2] if strided == "weight" else weight[:64]
