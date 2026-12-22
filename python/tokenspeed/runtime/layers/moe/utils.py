@@ -258,8 +258,9 @@ class MoeLiveRequests:
 
     Attributes:
         apply_kernel_name: The registered MoE apply kernel that reads ``pair``.
-        pair: The device's int32 ``(live, padded)`` request counts, shape
-            ``[2]``; ``(1, 1)`` routes every row.
+        pair: The device's int32 ``(live, padded)`` counts, shape ``[2]``:
+            requests in a padded decode replay, token rows in a prefill
+            stage; ``(1, 1)`` routes every row.
     """
 
     apply_kernel_name: str
@@ -279,12 +280,14 @@ def moe_live_requests(
     around a padded decode replay, and PrefillGraph around each stage of a
     narrowed attention-DP prefill replay (``dp_prefill_graph_live_counts``).
 
-    The share is exactly the live rows only when every model calling the
-    kernel passes it its attention-DP group's whole padded batch,
-    request-major, with the same number of rows for every request and the
-    filler requests last. ForwardStepRunner arms the pair only under such
-    layouts (``mega_moe_stages_whole_batches``) and unpacked queries; a model
-    that reorders or slices those rows before the MoE would lose live rows.
+    A prefill stage writes token-row counts, one row per token with its live
+    rows first. A padded decode replay writes request counts, so its share is
+    exactly the live rows only when every model calling the kernel passes it
+    its attention-DP group's whole padded batch, request-major, with the same
+    number of rows for every request and the filler requests last.
+    ForwardStepRunner arms the pair only under such layouts
+    (``mega_moe_stages_whole_batches``) and unpacked queries; a model that
+    reorders or slices those rows before the MoE would lose live rows.
 
     Args:
         backend: The configured MoE backend.
