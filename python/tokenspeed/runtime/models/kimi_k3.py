@@ -1101,10 +1101,6 @@ class _GatedProjectionReduce:
         return self.result[1]
 
 
-# Below this, the replicated AttnRes mix costs too little to shard by rows.
-_K3_SHARDED_RESIDUAL_MIN_TOKENS = 1024
-
-
 class _ShardedResidualStream:
     """Per-forward state of a TP8 residual stream kept row-sharded across layers.
 
@@ -4291,7 +4287,7 @@ class KimiLinearMoE(nn.Module):
                     )
                 if num_tokens <= K3_SHARED_RS_MAX_TOKENS:
                     shared_shard = self.comm.shared_rs(shared_partial)
-                elif prefix_is_sharded and self.comm.row_columns_ready:
+                elif prefix_is_sharded and self.comm.row_columns_ready(num_tokens):
                     self.comm.inject_row_residual(shared_partial)
                     prefix_sum = None
                 elif not prefix_is_sharded and self.mapping.moe.tp_ep_size > 1:
@@ -4892,14 +4888,17 @@ class KimiLinearDecoderLayer(nn.Module):
             self.self_attn.o_proj,
         )
         mixes_for_moe = (
-            projection_out is not None
+            (
+                projection_out is not None
+                or (stream is not None and K3AttnComm.owns_rows(h.shape[0]))
+            )
             and self.is_moe_layer
             and isinstance(self.block_sparse_moe, KimiLinearMoE)
             and self.block_sparse_moe.native_latent_moe is None
             and moe_takes_owned_rows(self.mapping)
         )
-        # The MoE's input mix takes the projection's row windows as they land.
-        if mixes_for_moe:
+        # The MoE's input mix takes the projection's row windows as they land; the owned-row junction takes it whole.
+        if mixes_for_moe and not K3AttnComm.owns_rows(h.shape[0]):
             windows = self.k3_comm.row_windows(
                 projection_out,
                 self.prev_valid_blocks + int(self.is_block_write_layer) + 1,
@@ -5702,13 +5701,10 @@ class KimiLinearModel(nn.Module):
     def _sharded_residual_stream(
         self, hidden_states: torch.Tensor
     ) -> _ShardedResidualStream | None:
-        """Let prefill MoE tails keep the residual row-sharded between layers."""
+        """Let MoE tails keep the residual row-sharded between layers, in
+        prefill and, where the owned-row junctions serve, captured decode."""
         rows = hidden_states.shape[0]
-        if (
-            rows < _K3_SHARDED_RESIDUAL_MIN_TOKENS
-            or get_is_capture_mode()
-            or not K3AttnComm.keeps_rows_sharded(rows)
-        ):
+        if not K3AttnComm.keeps_rows_sharded(rows, capturing=get_is_capture_mode()):
             return None
         mapping = self.mapping
         if (
