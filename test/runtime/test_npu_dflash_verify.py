@@ -1147,3 +1147,53 @@ def test_feedback_recapture_uses_runtime_and_graph_regions(
                 assert "tag" not in options
         drafter.release_round_graphs()
         assert provider._feedback_graph is None
+
+
+def test_ascend_full_output_logprobs_skips_packed_capture_and_profile(
+    provider, monkeypatch
+):
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.utils import env as env_mod
+
+    monkeypatch.delenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", raising=False)
+    monkeypatch.delenv("TOKENSPEED_VERIFY_FEEDBACK_GRAPH", raising=False)
+    monkeypatch.setitem(env_mod.global_server_args_dict, "enable_adaptive_verify", True)
+
+    backend = AscendFullSamplingBackend.__new__(AscendFullSamplingBackend)
+    backend.config = SimpleNamespace(enable_output_logprobs=False)
+    assert backend.packed_profile_variants(8) == ("default",)
+
+    drafter = _adaptive_drafter(provider)
+    drafter._adaptive_sampler = backend
+    runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.device = "npu"
+    runner.disable = False
+    runner.dp_local_graph = False
+    runner.dp_size = 1
+    runner.capture_bs = (1, 2, 4, 8)
+    runner.max_tokens_per_req = 8
+    runner.sampling_backend = backend
+    runner.drafter = drafter
+    runner.attn_backend = SimpleNamespace(
+        decode_graph_capture_variants=lambda variant, bs, q: (variant,)
+    )
+
+    assert [p.query_tokens for p in runner._cuda_graph_capture_plans(4)] == [
+        32,
+        24,
+        16,
+    ]
+
+    backend.config = SimpleNamespace(enable_output_logprobs=True)
+    assert backend.packed_profile_variants(8) == ()
+    assert drafter.decode_graph_query_variant_supported("default") is False
+    assert [p.query_tokens for p in runner._cuda_graph_capture_plans(4)] == [32]
+
+    profiled = []
+    monkeypatch.setattr(
+        provider, "_profile_variant", lambda *args: profiled.append(args)
+    )
+    drafter.profile_startup(SimpleNamespace(forward_step=runner))
+    assert profiled == []

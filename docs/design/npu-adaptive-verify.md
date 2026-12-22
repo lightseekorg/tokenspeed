@@ -37,7 +37,10 @@ BS1 bypasses agreement only after the global graph shape has been proven.
 `TOKENSPEED_VERIFY_DIAG_PACKED_FULL=1` adds the full-width `packed_full` diagnostic capture variant.
 `TOKENSPEED_VERIFY_DENSE_BUCKETS=1` enables the dense step-`bs` capacity ladder at BS4/8.
 `TOKENSPEED_VERIFY_FEEDBACK_GRAPH=1` captures the NPU online calibration feedback step in an ACLGraph.
-Set these before capture, identically across ranks. `AdaptiveVerifyLayout.scatter_rows`
+`TOKENSPEED_VERIFY_EARLY_NATIVE=1` (default `0`) extends the global-graph native short-circuit beyond BS1 to any batch size whose profiled packed tiers cannot beat native verification by `min_gain` across all contexts and variants; startup verifies this setting and the profiled cost signature across all ranks and rejects mismatches.
+Set these before capture, identically across ranks.
+On attention TP1, `TOKENSPEED_VERIFY_OVERLAP` (default `1`) overlaps host budget agreement on a background CPU worker thread with decode metadata preparation; single-node local transport uses it by default, while two-node `hierarchical` transport leaves background overlap off unless `TOKENSPEED_VERIFY_HIERARCHICAL_OVERLAP=1` (default `0`) is also set.
+`AdaptiveVerifyLayout.scatter_rows`
 publishes the inverse packed-to-fixed-width row map once inside the graph so
 downstream Ascend operators can share it without recomputation. Tail entries may
 alias row zero in the input map; cache writers must always mask those entries

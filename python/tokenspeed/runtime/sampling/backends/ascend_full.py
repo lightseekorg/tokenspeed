@@ -93,6 +93,8 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         return frozenset(("dense",))
 
     def packed_profile_variants(self, verify_width):
+        if self.config.enable_output_logprobs:
+            return ()
         # packed_full is only a numerical reference, never a policy tier.
         return ("default",)
 
