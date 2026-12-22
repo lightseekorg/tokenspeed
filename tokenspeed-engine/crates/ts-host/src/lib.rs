@@ -440,6 +440,8 @@ struct HostConfig {
     /// any_interval)` in rounds plus `--prefill-single-round`, when
     /// `--prefill-attempt-interval` is set.
     prefill_delay: Option<PrefillDelay>,
+    prefill_delay_min_tokens: i32,
+    prefill_delay_release_window: u64,
 }
 
 /// `rust_host.HostConfig.eplb`.
@@ -795,39 +797,24 @@ impl HostConfig {
                              {attempt_interval} and {any_interval}"
                         )));
                     }
-                    // Older Python bootstraps use the same delay tuple without peer fields.
-                    let include_local = config
-                        .getattr_opt("prefill_delay_include_local")?
-                        .map(|v| v.extract::<bool>())
-                        .transpose()?
-                        .unwrap_or_default();
-                    let max_early_tokens = config
-                        .getattr_opt("peer_prefill_max_tokens")?
-                        .map(|v| v.extract::<i32>())
-                        .transpose()?
-                        .unwrap_or_default();
-                    let release_window = config
-                        .getattr_opt("peer_prefill_grace_rounds")?
-                        .map(|v| v.extract::<u64>())
-                        .transpose()?
-                        .unwrap_or_default();
-                    if max_early_tokens < 0
-                        || (max_early_tokens > 0 && release_window >= any_interval)
-                    {
-                        return Err(pyo3::exceptions::PyValueError::new_err(
-                            "invalid prefill delay token limit or release window",
-                        ));
-                    }
                     Some(PrefillDelay {
-                        max_early_tokens,
-                        include_local,
-                        release_window,
                         attempt_interval,
                         any_interval,
                         single_round,
                     })
                 }
             },
+            // Earlier bootstraps have only the ordinary gate tuple.
+            prefill_delay_min_tokens: config
+                .getattr_opt("prefill_delay_min_tokens")?
+                .map(|v| v.extract())
+                .transpose()?
+                .unwrap_or_default(),
+            prefill_delay_release_window: config
+                .getattr_opt("prefill_delay_release_window")?
+                .map(|v| v.extract())
+                .transpose()?
+                .unwrap_or_default(),
             batch_log: BatchLogConfig {
                 enabled: config.getattr("batch_log")?.extract()?,
                 decode_log_interval: config.getattr("decode_log_interval")?.extract()?,
@@ -1325,7 +1312,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             disk,
             peer,
         },
-    );
+    )
+    .with_short_prefill(
+        config.prefill_delay_min_tokens,
+        config.prefill_delay_release_window,
+    )?;
     // The engine registers only once its own requests ran: no client
     // request can reach it before then.
     let registered = (|| -> Result<bool, HostError> {

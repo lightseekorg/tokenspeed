@@ -742,12 +742,6 @@ pub struct PrefillDelay {
     /// the next ALL point is `attempt_interval` rounds later. An idle engine
     /// still admits at once.
     pub single_round: bool,
-    /// Inclusive suffix limit for an early window. Zero disables it.
-    pub max_early_tokens: i32,
-    /// Older launchers only opted in to confirmed peer landings.
-    pub include_local: bool,
-    /// Decode ticks to allow a late vote after an empty ANY point.
-    pub release_window: u64,
 }
 
 mod short_prefill;
@@ -929,6 +923,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// prefill work to schedule, and whether it would decode this round.
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
+    short_policy: Option<short_prefill::Policy>,
     short_prefill: short_prefill::Window,
     /// Some receiving rank had a handed slot awaiting its copy out at the
     /// last round: its release is what the next item leases.
@@ -1072,9 +1067,46 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
+            short_policy: None,
             short_prefill,
             epd_copies_pending: false,
         }
+    }
+
+    /// Opt in to supplemental prefill votes on fused attention DP. A zero
+    /// threshold leaves the ordinary gate unchanged. The window counts
+    /// scheduling rounds after an empty ANY point.
+    pub fn with_short_prefill(
+        mut self,
+        min_tokens: i32,
+        release_window: u64,
+    ) -> Result<Self, LoopError> {
+        if min_tokens == 0 && release_window == 0 {
+            self.short_policy = None;
+            return Ok(self);
+        }
+        let gate = self.config.prefill_delay.ok_or_else(|| {
+            LoopError::Control("short prefill requires the ALL and ANY intervals".into())
+        })?;
+        if min_tokens < 2 || release_window >= gate.any_interval {
+            return Err(LoopError::Control("short prefill needs a threshold of at least two tokens and a release window below ANY".into()));
+        }
+        if self
+            .ranks
+            .dp
+            .as_ref()
+            .is_none_or(|world| world.size() <= self.ranks.replica.size())
+        {
+            return Err(LoopError::Control(
+                "short prefill requires attention DP".into(),
+            ));
+        }
+        self.short_policy = Some(short_prefill::Policy {
+            gate,
+            max_early_tokens: min_tokens - 1,
+            release_window,
+        });
+        Ok(self)
     }
 
     /// Run rounds until a stop is requested on the rank that decides for the
@@ -1464,14 +1496,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 let plan = self.scheduler.prepare_prefetch();
                 busy |= self.dispatch_prefetch(&plan)?;
             } else {
-                let allow_prefill = self.prefill_delay_allows_prefill();
-                let (dispatched, depth) = self.plan_and_dispatch(
-                    &mut stop,
-                    &mut events,
-                    &mut outputs,
-                    &mut released,
-                    allow_prefill,
-                )?;
+                let (dispatched, depth) =
+                    self.plan_and_dispatch(&mut stop, &mut events, &mut outputs, &mut released)?;
                 busy |= dispatched;
                 if !async_complete && self.in_flight.len() > depth {
                     relayed_next_inputs = self.commit_after_dispatch(
@@ -1822,12 +1848,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         events: &mut Vec<ForwardEvent>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-        allow_prefill: bool,
     ) -> Result<(bool, usize), LoopError> {
         let _span = profile::span("EventLoop::plan_and_dispatch");
-        let plan = self
-            .scheduler
-            .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
+        let plan = self.plan_with_prefill_delay();
         let has_device_copies = plan.has_pages_to_copy();
         let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
@@ -4716,7 +4739,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         let _span = profile::span("EventLoop::dp_round");
-        let early = self.config.prefill_delay.filter(|d| d.max_early_tokens > 0);
+        let early = self.short_policy;
         let candidate = early
             .filter(|_| {
                 wants_prefill && !has_decode_work && world.size() > self.ranks.replica.size()
@@ -4807,7 +4830,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// each rank interrupting the group's decode rounds on its own schedule.
     ///
     /// This is the group's permission. Whether *this* rank plans prefill is
-    /// [`Self::prefill_delay_allows_prefill`].
+    /// [`Self::plan_with_prefill_delay`].
     fn prefill_allowed(&self) -> bool {
         let Some(delay) = self.config.prefill_delay.as_ref() else {
             return true;
@@ -4861,16 +4884,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// chunk must be able to consume its own reservation above the watermark;
     /// the scheduler independently checks pressure before any new admission
     /// in that window, including after the resident's final chunk.
-    fn prefill_delay_allows_prefill(&self) -> bool {
-        let Some(delay) = self.config.prefill_delay else {
-            return true;
-        };
-        if self.prefill_allowed() || self.short_prefill.due(&self.dp_wants_prefill) {
-            return self.scheduler.probe_prefill_gate().wants_prefill;
+    fn plan_with_prefill_delay(&mut self) -> ExecutionPlan {
+        if self.config.prefill_delay.is_none() {
+            return self.scheduler.next_execution_plan(true, false);
         }
-        // A new request must never inherit another request's early permission.
-        self.short_prefill
-            .permits(|| delay.candidate(&self.scheduler, true))
+        if self.prefill_allowed() || self.short_prefill.due(&self.dp_wants_prefill) {
+            let wants = self.scheduler.probe_prefill_gate().wants_prefill;
+            return self.scheduler.next_execution_plan(wants, true);
+        }
+        // Check identity again. First-chunk admission enforces the actual
+        // suffix limit even if a cached checkpoint can no longer be used.
+        if let Some(policy) = self.short_policy {
+            if self
+                .short_prefill
+                .permits(|| policy.candidate(&self.scheduler, true))
+            {
+                return self.scheduler.plan_short_prefill(policy.max_early_tokens);
+            }
+        }
+        self.scheduler.next_execution_plan(false, true)
     }
 
     /// The pipeline's last stage's results of a forward: only it sampled;
@@ -5724,9 +5756,6 @@ mod tests {
         let delay = |single_round| PrefillDelay {
             attempt_interval: 3,
             any_interval: 6,
-            max_early_tokens: 0,
-            include_local: false,
-            release_window: 0,
             single_round,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {

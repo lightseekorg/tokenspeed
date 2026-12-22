@@ -1049,6 +1049,7 @@ mod ffi {
             scheduler: Pin<&mut Scheduler>,
             allow_prefill: bool,
             apply_prefill_watermark: bool,
+            max_early_tokens: i32,
         ) -> UniquePtr<ExecutionPlan>;
         fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
         fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
@@ -1449,11 +1450,27 @@ impl Scheduler {
         allow_prefill: bool,
         apply_prefill_watermark: bool,
     ) -> ExecutionPlan {
+        self.plan_prefill(allow_prefill, apply_prefill_watermark, 0)
+    }
+
+    /// Spend an extra prefill vote only if the full uncached suffix still fits.
+    pub fn plan_short_prefill(&mut self, max_tokens: i32) -> ExecutionPlan {
+        assert!(max_tokens > 0);
+        self.plan_prefill(true, true, max_tokens)
+    }
+
+    fn plan_prefill(
+        &mut self,
+        allow_prefill: bool,
+        apply_prefill_watermark: bool,
+        max_tokens: i32,
+    ) -> ExecutionPlan {
         let _span = profile::span("Scheduler::next_execution_plan");
         ExecutionPlan(ffi::next_execution_plan(
             self.pinned(),
             allow_prefill,
             apply_prefill_watermark,
+            max_tokens,
         ))
     }
 

@@ -6457,7 +6457,14 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
 
         std::vector<std::int32_t> p2 = p1;
         p2.push_back(77);
-        Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 3});
+        Submit(RequestSpec{.request_id = "r2", .admission_id = 2, .tokens = p2, .max_new_tokens = 3});
+        // The one-token estimate must not authorize a cold 13-token prefill.
+        ASSERT_EQ(scheduler_->SoleLocalPrefill(1, false), 2u);
+        const auto early = scheduler_->NextExecutionPlan(
+            {.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 1});
+        EXPECT_TRUE(early.aborts.empty());
+        if (const auto* batch = FindForwardBatch(early)) EXPECT_TRUE(batch->request_ids.empty());
+        AckWriteBacks(early);
         const ExecutionPlan p2_plan = PlanOnce();
         EXPECT_TRUE(p2_plan.aborts.empty());
         const ForwardBatch* b2 = FindForwardBatch(p2_plan);

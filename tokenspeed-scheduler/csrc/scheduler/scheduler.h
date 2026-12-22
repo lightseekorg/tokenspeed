@@ -151,6 +151,9 @@ public:
         // including after a resident chunk. Resident chunks ignore pressure.
         // False preserves ordinary admission when delay is disabled.
         bool apply_prefill_watermark;
+        // A supplemental vote bounds the entire uncached suffix at admission.
+        // Ordinary plans have no additional limit.
+        std::int32_t max_early_tokens{0};
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
     // Take the writes that can run immediately after feedback. The next
@@ -564,7 +567,7 @@ private:
     FirstChunkOutcome schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback, Request* request,
                                                 std::int32_t remaining, std::int32_t decode_input_tokens,
                                                 std::int64_t kv_token_limit, std::int32_t yield_tokens,
-                                                bool must_complete);
+                                                bool must_complete, std::int32_t max_early_tokens);
     std::optional<fsm::SchedulePrefillEvent> schedulePrefill(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
@@ -933,7 +936,7 @@ private:
     // returns nullopt without reporting a capacity failure. `yield_tokens`
     // and `must_complete` as for schedulePrefillFirstChunk (the yield applies
     // to a resumed chunk too).
-    std::optional<PrefillOperation> schedulePrefillCandidate(ExecutionPlan& plan, AdmissionFeedback& feedback,
+    std::optional<PrefillOperation> schedulePrefillCandidate(PlanBuild& build, AdmissionFeedback& feedback,
                                                              Request* request, std::int32_t token_budget,
                                                              std::int32_t decode_reserve,
                                                              std::vector<LoadBackOperation>& load_backs,

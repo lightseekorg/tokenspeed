@@ -173,8 +173,8 @@ enum class SharedL2LookupState { kNotAsked, kAsked, kAskedProvisional, kProvisio
 struct AdmissionResources {
     TokenContainer* token_container;
     std::int32_t prefix_granularity;
-    // Last usable hit observed by a lookup or probe, for load reporting only;
-    // admission always probes again.
+    // Last observed hit for load reporting and short-prefill votes. The
+    // first-chunk plan rechecks actual coverage before spending a vote.
     std::int32_t cached_prefix_tokens{0};
     bool storage_prepared{false};
     std::optional<StorageReadyHold> storage_hold;

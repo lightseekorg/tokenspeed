@@ -386,10 +386,10 @@ PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler) {
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler, bool allow_prefill,
-                                                            bool apply_prefill_watermark) {
+                                                            bool apply_prefill_watermark, std::int32_t max_early_tokens) {
     return std::make_unique<tokenspeed::ExecutionPlan>(
         scheduler.NextExecutionPlan(tokenspeed::Scheduler::PlanOptions{
-            .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark}));
+            .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark, .max_early_tokens = max_early_tokens}));
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler) {

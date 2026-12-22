@@ -1033,7 +1033,9 @@ std::uint64_t Scheduler::SoleLocalPrefill(std::int32_t max_suffix_tokens, bool r
     if (!submitted || request.AdmissionId() == 0 || request.AwaitsBootstrap() || !belowPrefillWatermark()) return 0;
     const auto& admission = submitted->admission;
     // A peer landing must prove its own live lease, even for a short prompt.
-    if (admission.peer_landing || admission.peer_hit || !request.PeerHolder().empty()) return 0;
+    // A resolved hint (self, local sufficiency or a miss) is a local request.
+    if (admission.peer_landing || admission.peer_hit || (!request.PeerHolder().empty() && !admission.peer_prepared))
+        return 0;
     const auto required = request.PrefillSize() - max_suffix_tokens;
     if (required <= 0) return request.AdmissionId();
     if (config_.disable_prefix_cache || admission.cached_prefix_tokens < required) return 0;

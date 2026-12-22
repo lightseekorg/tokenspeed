@@ -30,16 +30,21 @@ pub(super) enum Candidate {
     Peer(NonZeroU64),
 }
 
-impl PrefillDelay {
+#[derive(Clone, Copy)]
+pub(super) struct Policy {
+    pub(super) gate: PrefillDelay,
+    pub(super) max_early_tokens: i32,
+    pub(super) release_window: u64,
+}
+
+impl Policy {
     pub(super) fn candidate(
         self,
         scheduler: &ts_scheduler::Scheduler,
         recheck: bool,
     ) -> Option<Candidate> {
-        if self.include_local {
-            if let Some(id) = scheduler.sole_local_prefill(self.max_early_tokens, recheck) {
-                return Some(Candidate::Local(id));
-            }
+        if let Some(id) = scheduler.sole_local_prefill(self.max_early_tokens, recheck) {
+            return Some(Candidate::Local(id));
         }
         scheduler
             .sole_peer_prefill(self.max_early_tokens)
@@ -76,13 +81,14 @@ impl Window {
 
     pub(super) fn advance(
         &mut self,
-        delay: PrefillDelay,
+        policy: Policy,
         previous_age: u64,
         age: u64,
         rows: &[Vec<i64>],
         candidate: Option<Candidate>,
         normal_open: bool,
     ) {
+        let delay = policy.gate;
         self.local = None;
         let was_early = std::mem::take(&mut self.early);
         if age == 0 {
@@ -98,18 +104,14 @@ impl Window {
             self.empty_any = rows.iter().all(|r| r[4] == 0);
             return;
         }
-        if normal_open
-            || self.until_any.is_some()
-            || rows.len() <= self.replica_size
-            || delay.max_early_tokens <= 0
-        {
+        if normal_open || self.until_any.is_some() || rows.len() <= self.replica_size {
             return;
         }
         // Don't schedule back-to-back prefill via a saved deadline.
         if delay.single_round && offset == delay.any_interval - 1 {
             return;
         }
-        let late = self.empty_any && offset <= delay.release_window;
+        let late = self.empty_any && offset <= policy.release_window;
         if !late && age % delay.attempt_interval != 0 {
             return;
         }
@@ -133,12 +135,13 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const POLICY: PrefillDelay = PrefillDelay {
-        attempt_interval: 4,
-        any_interval: 8,
-        single_round: false,
+    const POLICY: Policy = Policy {
+        gate: PrefillDelay {
+            attempt_interval: 4,
+            any_interval: 8,
+            single_round: false,
+        },
         max_early_tokens: 512,
-        include_local: false,
         release_window: 2,
     };
     const DECODING: [i64; 7] = [1, 1, 0, 0, 0, 1, 0];
@@ -147,10 +150,7 @@ mod tests {
 
     #[test]
     fn local_and_landed_requests_cannot_inherit_each_others_votes() {
-        let policy = PrefillDelay {
-            include_local: true,
-            ..POLICY
-        };
+        let policy = POLICY;
         let local = Some(Candidate::Local(NonZeroU64::new(42).unwrap()));
         let mut w = Window::new(1);
         let rows = [LANDING.to_vec(), DECODING.to_vec()];
@@ -295,9 +295,12 @@ mod tests {
     #[test]
     fn single_round_does_not_admit_immediately_before_any() {
         for single_round in [true, false] {
-            let policy = PrefillDelay {
-                any_interval: 5,
-                single_round,
+            let policy = Policy {
+                gate: PrefillDelay {
+                    any_interval: 5,
+                    single_round,
+                    ..POLICY.gate
+                },
                 ..POLICY
             };
             let mut w = Window::new(1);

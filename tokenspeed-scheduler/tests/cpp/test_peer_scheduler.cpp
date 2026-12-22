@@ -2614,11 +2614,41 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         }
 
         release_blocker(reader);
+        // The lease still says one token, but the displaced tail makes it two.
+        ASSERT_NE(reader.SolePeerPrefill(1), 0u);
+        const auto early =
+            reader.NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 1});
+        EXPECT_TRUE(early.aborts.empty());
+        EXPECT_TRUE(PrefillRows(early).empty());
         const ExecutionPlan admitted = Plan(reader);
         ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{
                                              {"r-tail", static_cast<std::int32_t>(tail_prefix.size())}}));
         ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
         EXPECT_EQ(admitted.peer_local_choices[0], (std::pair<std::string, std::string>{"r-tail", "landing_evicted"}));
+    }
+}
+
+TEST(PeerSchedulerTest, SettledHolderHintsCanUseTheLocalWindow) {
+    for (const std::string holder : {"reader", "missing", "small"}) {
+        auto cfg = PeerConfigFor("reader");
+        if (holder == "small") cfg.peer_config->min_fetch_tokens = 10 * kP;
+        Scheduler reader{cfg};
+        const auto prompt = MakeAlignedTokens(3, kP);
+        reader.SubmitRequests({RequestSpec{
+            .request_id = "r", .admission_id = 7, .peer_holder = holder, .tokens = prompt, .max_new_tokens = 1}});
+        const auto budget = static_cast<std::int32_t>(prompt.size());
+        EXPECT_EQ(reader.SoleLocalPrefill(budget, false), 0u);
+        reader.NextExecutionPlan({.allow_prefill = false, .apply_prefill_watermark = true});
+        const auto lookups = reader.TakePeerLookups();
+        if (holder == "missing") {
+            ASSERT_EQ(lookups.size(), 1u);
+            EXPECT_EQ(reader.SoleLocalPrefill(budget, false), 0u);
+            Send(reader, cache::PeerLookupAnswered{.lease = lookups[0].lease, .num_tokens = 0});
+        } else {
+            EXPECT_TRUE(lookups.empty());
+        }
+        EXPECT_EQ(reader.SoleLocalPrefill(budget, false), 7u);
+        EXPECT_EQ(reader.SolePeerPrefill(budget), 0u);
     }
 }
 

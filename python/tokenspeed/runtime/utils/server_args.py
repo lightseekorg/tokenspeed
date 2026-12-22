@@ -595,13 +595,7 @@ class ServerArgs:
     # Suffixes strictly below this threshold can use an early window.
     prefill_delay_min_tokens: int = 0
     # Number of scheduling rounds after an empty ANY point that accept a late vote.
-    prefill_delay_release_window: int | None = None
-    # Previous launchers enabled early admission only for a landed peer prompt.
-    prefill_delay_peer_max_tokens: int | None = None
-    prefill_delay_peer_grace_rounds: int | None = None
-    # Legacy launchers use these names. Resolve both spellings at the gate.
-    peer_prefill_max_tokens: int = 0
-    peer_prefill_grace_rounds: int = 0
+    prefill_delay_release_window: int = 0
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -4369,6 +4363,26 @@ class ServerArgs:
 
     def validate_prefill_delay(self) -> None:
         intervals = self.prefill_delay
+        minimum = self.prefill_delay_min_tokens
+        window = self.prefill_delay_release_window
+        if minimum < 0 or window < 0:
+            raise ValueError("Short prefill settings must be non-negative")
+        if minimum or window:
+            if minimum < 2:
+                raise ValueError(
+                    "Short prefill requires --prefill-delay-min-tokens >= 2"
+                )
+            if intervals is None:
+                raise ValueError(
+                    "Short prefill requires --prefill-attempt-interval "
+                    "and --prefill-any-attempt-interval"
+                )
+            if not self.mapping.has_attn_dp:
+                raise ValueError("Short prefill requires attention DP")
+            if window >= intervals[1]:
+                raise ValueError(
+                    "--prefill-delay-release-window must be smaller than the ANY interval"
+                )
         if intervals is None:
             return
         attempt, any_attempt, _ = intervals
@@ -4397,62 +4411,11 @@ class ServerArgs:
                 )
 
     @property
-    def prefill_delay_window(self) -> tuple[int, int]:
-        """Return the early-window suffix limit and late-vote allowance."""
-
-        def resolve(name: str, value: int | None, legacy: int) -> int:
-            if value is None:
-                return legacy
-            if legacy and legacy != value:
-                raise ValueError(
-                    f"--prefill-delay-peer-{name} conflicts with --peer-prefill-{name}"
-                )
-            return value
-
-        tokens = resolve(
-            "max-tokens",
-            self.prefill_delay_peer_max_tokens,
-            self.peer_prefill_max_tokens,
-        )
-        grace = resolve(
-            "grace-rounds",
-            self.prefill_delay_peer_grace_rounds,
-            self.peer_prefill_grace_rounds,
-        )
-        window = self.prefill_delay_release_window
-        if window is None:
-            window = grace
-        elif grace and grace != window:
-            raise ValueError(
-                "--prefill-delay-release-window conflicts with the legacy grace setting"
-            )
-        if min(tokens, grace, window, self.prefill_delay_min_tokens) < 0:
-            raise ValueError("Prefill Delay limits must be non-negative")
-        if self.prefill_delay_min_tokens:
-            if tokens and tokens != self.prefill_delay_min_tokens - 1:
-                raise ValueError(
-                    "--prefill-delay-min-tokens conflicts with the legacy peer token limit"
-                )
-            # Convert once to the inclusive suffix limit used by the scheduler.
-            tokens = self.prefill_delay_min_tokens - 1
-        if (
-            tokens
-            and self.prefill_any_attempt_interval
-            and window >= self.prefill_any_attempt_interval
-        ):
-            raise ValueError(
-                "--prefill-delay-release-window must be smaller than the ANY interval"
-            )
-        return tokens, window
-
-    @property
     def prefill_delay(self) -> tuple[int, int, bool] | None:
         """The gate's (attempt, any, single_round) settings, or None; reject
         an incompletely configured gate."""
         attempt = self.prefill_attempt_interval
         any_attempt = self.prefill_any_attempt_interval
-        # Validate the optional window without enabling the gate by itself.
-        _ = self.prefill_delay_window
         if attempt is None and any_attempt is None:
             if self.prefill_single_round:
                 raise ValueError(
@@ -5346,7 +5309,7 @@ class ServerArgs:
             default=ServerArgs.prefill_delay_min_tokens,
             help="A single idle replica may request early admission when the "
             "uncached prompt suffix is strictly shorter than this threshold. "
-            "Supports ordinary prompts and confirmed peer landings. Zero disables it.",
+            "Requires attention DP and both gate intervals. Set to at least 2 or zero to disable it.",
         )
         delay.add_argument(
             "--prefill-delay-release-window",
@@ -5354,18 +5317,10 @@ class ServerArgs:
             type=int,
             default=ServerArgs.prefill_delay_release_window,
             help="Number of scheduling rounds after an empty ANY point that "
-            "allow a late short-prompt vote. Must be smaller than the ANY "
+            "allow a late short-prompt vote. Requires --prefill-delay-min-tokens. Must be smaller than the ANY "
             "interval. Zero limits extra attempts to ALL points.",
         )
-        for legacy in (
-            "--prefill-delay-peer-max-tokens",
-            "--prefill-delay-peer-grace-rounds",
-            "--peer-prefill-max-tokens",
-            "--peer-prefill-grace-rounds",
-        ):
-            delay.add_argument(
-                legacy, type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS
-            )
+
         # Other runtime options
         parser.add_argument(
             "--stream-interval",

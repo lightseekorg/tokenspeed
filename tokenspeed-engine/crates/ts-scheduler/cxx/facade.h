@@ -80,7 +80,7 @@ void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<Ca
 
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
-                                                               bool allow_prefill, bool apply_prefill_watermark);
+                                                               bool allow_prefill, bool apply_prefill_watermark, std::int32_t max_early_tokens);
 rust::Vec<SharedL2OpView> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler);
 std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler);
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events);

@@ -848,10 +848,8 @@ class HostConfig:
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
     prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
-    # Preserve the two wire names used by peer-only launchers.
-    prefill_delay_include_local: bool = False
-    peer_prefill_max_tokens: int = 0
-    peer_prefill_grace_rounds: int = 0
+    prefill_delay_min_tokens: int = 0
+    prefill_delay_release_window: int = 0
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -2037,7 +2035,6 @@ class HostBootstrap:
                 else None
             )
             # Keep the native bootstrap fields stable across launcher versions.
-            max_early_tokens, release_window = server_args.prefill_delay_window
             self.config = HostConfig(
                 handshake_address=server_args.zmq_handshake_endpoint(),
                 engine_index=server_args.zmq_engine_index + dp_rank,
@@ -2181,9 +2178,8 @@ class HostBootstrap:
                 ),
                 eager_grammar=specs.uses_eager_grammar,
                 prefill_delay=server_args.prefill_delay,
-                prefill_delay_include_local=server_args.prefill_delay_min_tokens > 0,
-                peer_prefill_max_tokens=max_early_tokens,
-                peer_prefill_grace_rounds=release_window,
+                prefill_delay_min_tokens=server_args.prefill_delay_min_tokens,
+                prefill_delay_release_window=server_args.prefill_delay_release_window,
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,
