@@ -262,7 +262,7 @@ def prepare_deepgemm_fp8_weight(
         or platform.arch_version
         in (ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7))
     ):
-        raise ValueError("DeepGEMM dense FP8 requires SM90, SM100 or SM103")
+        raise ValueError("DeepGEMM dense FP8 requires SM90, SM100, SM103 or SM107")
     if weight.dtype != torch.float8_e4m3fn or scales.dtype != torch.float32:
         raise ValueError("DeepGEMM weight preparation requires E4M3 and FP32 scales")
     n, k = weight.shape
@@ -358,7 +358,7 @@ def deepgemm_mm_fp8_blockscale(
         ArchVersion(10, 7),
     )
     if not (platform.is_hopper or packed):
-        raise ValueError("DeepGEMM block FP8 requires SM90, SM100 or SM103")
+        raise ValueError("DeepGEMM block FP8 requires SM90, SM100, SM103 or SM107")
     if alpha is not None or block_size is None or tuple(block_size) != (128, 128):
         raise ValueError("DeepGEMM requires 128x128 block scales and alpha=None")
     if (

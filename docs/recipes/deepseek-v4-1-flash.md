@@ -98,7 +98,12 @@ table:
 The **DSpark, Engram tables in HBM** configuration serves one TP4 engine on a
 Vera Rubin tray with up to 16 running requests, mixed prefill and decode
 batches, and no host KV cache. Its settings are tuned on SWE-smith multi-turn
-sessions with 50,000-token first turns, at 1 to 16 concurrent requests:
+sessions with 50,000-token first turns, at 1 to 16 concurrent requests.
+
+These settings and the comparisons below were measured with a
+`tokenspeed-deepselect` build that supports Vera Rubin. The pinned release
+doesn't, so index selection runs on a slower portable kernel, throughput is
+lower, and the best settings may differ.
 
 - The Engram tables stay in HBM, which is faster than `--engram-host-table`
   at one request.

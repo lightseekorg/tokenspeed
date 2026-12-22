@@ -103,6 +103,11 @@ selected score multisets against the same BF16 input, while model-quality
 checks must assess the precision change separately. The Hopper score producer
 retains FP32 output.
 
+The native DeepGEMM indexer and the DeepSelect selectors stay on SM100 and
+SM103: the pinned `tokenspeed-deepselect` wheel has no SM107 cubins, so raising
+their caps makes serving fail at startup. SM107 scores and selects with the
+portable Triton kernels until a wheel with that target is pinned.
+
 Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
 batching MXFP4 prefill queries across requests. The dense scorer packs each
 request's keys once per batch and passes its own K range for each query.
@@ -315,7 +320,7 @@ E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
 ### Sixteen-head Blackwell decode
 
 Compressed layers with 16 local heads and two FP8 projection groups use
-CuTe DSL on SM100 and SM103 with PTX 9.2 or newer. The fast path budgets
+CuTe DSL on SM100, SM103 and SM107 with PTX 9.2 or newer. The fast path budgets
 two waves of CTAs at ten tiles per row (128 SWA and up to 512 global
 slots). This covers 30 rows on a 152-SM GB200 and 29 on a 148-SM B300.
 The count includes graph padding and never depends on live KV lengths.
