@@ -6463,7 +6463,9 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
         const auto early = scheduler_->NextExecutionPlan(
             {.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 1});
         EXPECT_TRUE(early.aborts.empty());
-        if (const auto* batch = FindForwardBatch(early)) EXPECT_TRUE(batch->request_ids.empty());
+        if (const auto* batch = FindForwardBatch(early)) {
+            EXPECT_TRUE(batch->request_ids.empty());
+        }
         AckWriteBacks(early);
         const ExecutionPlan p2_plan = PlanOnce();
         EXPECT_TRUE(p2_plan.aborts.empty());
