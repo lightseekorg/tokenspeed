@@ -529,10 +529,11 @@ fn is_mid_chunk(batch: &ForwardBatchView, row: usize) -> bool {
         && batch.extend_prefix_lens[row] + batch.input_lengths[row] < batch.prefill_lengths[row]
 }
 
-/// Whether committing `batch` ends `rid` if it was aborted. That commit must
-/// be left to do so: its finish publishes the request's final cache state and
-/// stores the generated pages to the Host, which an abort event would not.
-pub(crate) fn commit_ends_abort(batch: &ForwardBatchView, rid: &str) -> bool {
+/// Whether an aborted `rid` must wait for `batch` to commit. On the fused and
+/// decode roles that commit ends it: its finish publishes the request's final
+/// cache state and stores the generated pages to the Host, which an abort event
+/// would not. On the prefill role the abort event follows the commit.
+pub(crate) fn abort_awaits_commit(batch: &ForwardBatchView, rid: &str) -> bool {
     batch
         .request_ids
         .iter()

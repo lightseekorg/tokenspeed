@@ -942,10 +942,11 @@ scheduler's state advances, and why:
   apply holder exports directly on the peer worker thread without using this
   point.
 
-An abort only marks the request's output state when it arrives. A dispatched
-forward that computes the prompt's end or decodes the request ends it at its
-commit, whose `Finish` publishes its final cache state and stores the
-generated pages to the Host tiers. After the round's
+An abort only marks the request's output state when it arrives. On the fused
+and decode roles, a dispatched forward that computes the prompt's end or
+decodes the request ends it at its commit, whose `Finish` publishes its final
+cache state and stores the generated pages to the Host tiers. On the prefill
+role, the abort waits for that commit, then ends the request. After the round's
 commits and transfer events, `OutputProcessor::end_aborted` ends every other
 aborted request the scheduler holds, with an `Abort` event and its release in
 the same tail. A waiting request, or one whose retraction image or restore

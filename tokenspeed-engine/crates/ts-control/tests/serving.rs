@@ -3526,17 +3526,19 @@ fn duplicate_submissions_preserve_the_original_stream_on_every_rank() {
 fn client_aborts_cover_registration_forward_and_terminal_races() {
     for layout in [Layout::Single, Layout::Tp(2), Layout::Pp(2)] {
         for depth in 0..=2 {
-            for (add_round, abort_round, abort_first, terminal) in [
-                (2, 0, false, false),
-                (0, 0, true, false),
-                (0, 0, false, false),
-                (0, 3, false, false),
-                (0, 10, false, true),
+            for (prompt_len, add_round, abort_round, abort_first, terminal) in [
+                (20, 2, 0, false, false),
+                (20, 0, 0, true, false),
+                (20, 0, 0, false, false),
+                (20, 0, 3, false, false),
+                (20, 0, 10, false, true),
+                // Three chunks, aborted as the second is dispatched.
+                (720, 0, 1, false, false),
             ] {
                 let mut script = vec![Vec::new(); 30];
                 script[add_round].push(EngineRequest::Add(Box::new(request(
                     "victim",
-                    20,
+                    prompt_len,
                     budget(if terminal { 1 } else { 100 }),
                 ))));
                 // Repeated and unknown aborts must neither replace state nor
@@ -3580,6 +3582,10 @@ fn client_aborts_cover_registration_forward_and_terminal_races() {
                         1
                     );
                     assert!(!rank.released.iter().any(|(rid, _)| rid == "unknown"));
+                    if prompt_len == 720 {
+                        let chunks = rank.prefill_prefixes.iter();
+                        assert_eq!(chunks.filter(|(rid, _)| rid == "victim").count(), 2);
+                    }
                     if !terminal {
                         assert!(!rank.finished.iter().any(|(rid, _)| rid == "victim"));
                         assert!(

@@ -87,7 +87,7 @@ use crate::{
     kv_events::KvEventPublisher,
     l3::{L3Error, Tier},
     output::{
-        commit_ends_abort, CommitStats, Committed, ForwardResult, HistoryRows, HistorySeeds,
+        abort_awaits_commit, CommitStats, Committed, ForwardResult, HistoryRows, HistorySeeds,
         InputLogprobPlan, LogprobPlan, NgramWindows, OutputProcessor, StreamedOutput,
     },
     peer::{Peer, PeerError},
@@ -1487,7 +1487,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 scheduler.request_token_size(rid) >= 0
                     && !in_flight
                         .iter()
-                        .any(|forward| commit_ends_abort(&forward.batch, rid))
+                        .any(|forward| abort_awaits_commit(&forward.batch, rid))
             }),
             &mut events,
             &mut outputs,
