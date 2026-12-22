@@ -135,6 +135,8 @@ def _scheduler(ts, make_config, *, in_forward: bool):
             host_group_packing=(),
             max_retracted_requests=0,
             host_write_policy="write_through",
+            host_store_hold_max_plans=None,
+            host_store_hold_max_blocks=None,
             prefill_decode_interval=0,
             prefill_decode_min_interval=0,
             max_consecutive_prefill_rounds=0,
@@ -182,6 +184,8 @@ class TestGdnStateCheckpointInForward:
             num_v_heads=self.H,
             qk_l2norm=True,
             interval_granularity=PAGE,
+            num_householder=1,
+            decay_lower_bound=None,
         ):
             pytest.skip("no GDN prefill kernel stores state checkpoints here")
         self.ts = ts
@@ -687,6 +691,8 @@ def test_startup_refuses_a_state_consumer_that_cannot_store_the_checkpoint(
         num_v_heads=16,
         qk_l2norm=True,
         interval_granularity=64,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
         pytest.skip("no GDN prefill kernel stores state checkpoints here")
     config, spec = _mamba_config_pair(

@@ -456,38 +456,6 @@ class AttentionProgram:
         return cdna5.buffer_load(self.q_ptr, offsets, mask=mask, other=0.0)
 
     @gluon.jit
-    def load_k(self, kv_start):
-        cfg = self.cfg
-        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(1, cfg.k_layout))
-        offs_n = kv_start + gl.arange(
-            0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.k_layout)
-        )
-        if cfg.WIDE_ADDRESSING:
-            offsets = cfg.k_strides.offsets(offs_n[None, :], 0, offs_d[:, None])
-        else:
-            offsets = cfg.k_strides.offsets(
-                self.seq_base + offs_n[None, :], self.kv_head, offs_d[:, None]
-            )
-        mask = offs_n[None, :] < self.seq_len
-        return cdna5.buffer_load(self.k_ptr, offsets, mask=mask, other=0.0)
-
-    @gluon.jit
-    def load_v(self, kv_start):
-        cfg = self.cfg
-        offs_n = kv_start + gl.arange(
-            0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.v_layout)
-        )
-        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.v_layout))
-        if cfg.WIDE_ADDRESSING:
-            offsets = cfg.v_strides.offsets(offs_n[:, None], 0, offs_d[None, :])
-        else:
-            offsets = cfg.v_strides.offsets(
-                self.seq_base + offs_n[:, None], self.kv_head, offs_d[None, :]
-            )
-        mask = offs_n[:, None] < self.seq_len
-        return cdna5.buffer_load(self.v_ptr, offsets, mask=mask, other=0.0)
-
-    @gluon.jit
     def tdm_load_global_to_shared_k(self, kv_start, buffer_index):
         warp_used_hint: gl.constexpr = 0x0F if self.cfg.TDM_WARP_HINT else None
         cdna5.tdm.async_load(

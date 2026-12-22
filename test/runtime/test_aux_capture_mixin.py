@@ -41,7 +41,6 @@ from tokenspeed.runtime.models.deepseek_v3 import (  # noqa: E402
     DeepseekV3ForCausalLM,
     DeepseekV3Model,
 )
-from tokenspeed.runtime.models.dots3_note import Dots3NoteForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.glm5 import GlmMoeDsaForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.llama import (  # noqa: E402
@@ -84,7 +83,6 @@ _FINAL_NORM_TAP = [
     BeamForCausalLM,
     DeepseekV3ForCausalLM,
     GlmMoeDsaForCausalLM,
-    Dots3NoteForCausalLM,
     Qwen3_5ForConditionalGeneration,
     Qwen3_5MoeForConditionalGeneration,
     Qwen3_5MoeForCausalLM,

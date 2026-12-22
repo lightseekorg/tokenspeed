@@ -31,7 +31,9 @@ import enum
 import logging
 
 import torch
+from tokenspeed_kernel.ops.communication import DeferredExpertRows
 from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
+from tokenspeed_kernel.ops.quantization import MXFP8Rows
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend.base import (
@@ -356,21 +358,50 @@ class AutoBackend(CommBackend):
 
     # ---- Token-aware ops ----
 
+    def _direct_token_rsag_state(self, tensor: torch.Tensor, group: Group, rows: int):
+        if (
+            current_platform().is_nvidia
+            and tensor.dtype == torch.bfloat16
+            and tensor.size(-1) % 8 == 0
+            and self.route(Collective.TOKEN_REDUCE_SCATTER, tensor, group)
+            is Route.MULTIMEM
+        ):
+            return self._rsag.token_state(group, tensor.size(-1), rows)
+        return None
+
+    def acquire_token_reduce_scatter_input(
+        self, like: torch.Tensor, group: Group
+    ) -> torch.Tensor | None:
+        state = self._direct_token_rsag_state(like, group, like.size(0))
+        return state.comm_buff[: like.size(0)] if state is not None else None
+
+    def token_add3_all_gather(
+        self,
+        tensor: torch.Tensor,
+        group: Group,
+        scattered_num_tokens: list[int],
+        addends: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        state = self._direct_token_rsag_state(tensor, group, sum(scattered_num_tokens))
+        if state is None:
+            return super().token_add3_all_gather(
+                tensor, group, scattered_num_tokens, addends
+            )
+        from tokenspeed_kernel.ops.communication.triton import nvidia_rsag_all_gather
+
+        return nvidia_rsag_all_gather(
+            state, tensor, token_list_in_group=scattered_num_tokens, addends=addends
+        )
+
     def token_all_gather(
         self,
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
     ) -> torch.Tensor:
         if self.route(Collective.TOKEN_ALL_GATHER, tensor, group) is Route.MULTIMEM:
-            return self._rsag.token_all_gather(
-                tensor, group, scattered_num_tokens, safe=safe
-            )
-        return self._nccl.token_all_gather(
-            tensor, group, scattered_num_tokens, safe=safe
-        )
+            return self._rsag.token_all_gather(tensor, group, scattered_num_tokens)
+        return self._nccl.token_all_gather(tensor, group, scattered_num_tokens)
 
     def token_reduce_scatter(
         self,
@@ -557,19 +588,36 @@ class AutoBackend(CommBackend):
         )
 
     def supports_all_reduce_mhc_norm(
-        self, x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+        self,
+        x: torch.Tensor,
+        norm_weight: torch.Tensor,
+        group: Group,
+        *,
+        routed_top_k: int | None = None,
     ) -> bool:
         return (
             not self._batch_invariant_collectives()
             and not self._force_deterministic_rsag()
-            and self._trtllm_ar.supports_all_reduce_mhc_norm(x, norm_weight, group)
+            and self._trtllm_ar.supports_all_reduce_mhc_norm(
+                x, norm_weight, group, routed_top_k=routed_top_k
+            )
         )
 
     def all_reduce_mhc_norm(
-        self, x, residual, post, comb, pre, weight, eps, group: Group
+        self,
+        x: torch.Tensor | DeferredExpertRows,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        eps,
+        group: Group,
+        *,
+        fp8_out: MXFP8Rows | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self._trtllm_ar.all_reduce_mhc_norm(
-            x, residual, post, comb, pre, weight, eps, group
+            x, residual, post, comb, pre, weight, eps, group, fp8_out=fp8_out
         )
 
     def defers_all_reduce_to_mhc_post(self) -> bool:

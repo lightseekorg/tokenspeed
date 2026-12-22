@@ -30,6 +30,7 @@ import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
 from tokenspeed_kernel.ops._triton_l2 import prefetch_l2
 from tokenspeed_kernel.ops._triton_ptx import mul_rn_f32
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
@@ -42,10 +43,12 @@ _FINALIZE_ROW_PROGRAM_MIN_PROGRAMS_PER_SM = 6
 
 __all__ = [
     "add3",
+    "clamped_relu2",
     "fused_gate_sigmoid_mul_add",
     "fused_swiglu_fp8_ue8m0",
     "fused_swiglu_fp8_ue8m0_masked_packed",
     "moe_finalize_add_shared",
+    "moe_finalize_deferred",
     "moe_finalize_gate_add",
     "relu2",
     "sigmoid_mul",
@@ -169,33 +172,66 @@ def fused_gate_sigmoid_mul_add(
 
 
 @triton.jit
-def _moe_finalize_gate_add_kernel(
+def moe_finalize_gate_add_columns(
     gemm2_out,
     permuted_idx,
     expert_weights,
     hidden_states_ptr,
     gate_weight_ptr,
     shared_output_ptr,
-    out_ptr,
+    token_id,
+    ccols,
     hidden_dim: tl.constexpr,
     gemm2_row_stride: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
-    CHUNK: tl.constexpr,
     TOKEN_ORDER: tl.constexpr,
     GATED: tl.constexpr,
     HAS_SHARED: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
 ):
-    token_id = tl.program_id(0).to(tl.int64)
+    """Return one token's finalized BF16 values at columns ``ccols``.
+
+    The arithmetic of ``moe_finalize_gate_add``. Kernels that fuse the
+    finalize with a consumer call this to reproduce it bit for bit.
+
+    Args:
+        gemm2_out: Pointer to the BF16 ``[routes, >= hidden_dim]`` per-route
+            expert outputs, with unit column stride.
+        permuted_idx: Pointer to the INT32 ``[tokens * TOPK]`` route row map.
+            Entry ``token * TOPK + k`` holds the ``gemm2_out`` row of route
+            ``k``, or -1 when the route is not local. Not read when
+            ``TOKEN_ORDER`` is set.
+        expert_weights: Pointer to the contiguous FP32 or BF16
+            ``[tokens, TOPK]`` route weights.
+        hidden_states_ptr: Pointer to the contiguous BF16
+            ``[tokens, hidden_dim]`` MoE input, the gate's input. Read only
+            when ``GATED`` is set.
+        gate_weight_ptr: Pointer to the BF16 ``[hidden_dim]`` shared-expert
+            gate weight. Read only when ``GATED`` is set.
+        shared_output_ptr: Pointer to the contiguous BF16
+            ``[tokens, hidden_dim]`` shared-expert output. Read only when
+            ``HAS_SHARED`` is set.
+        token_id: The int64 scalar token index.
+        ccols: The int32 vector of output column indices to compute. Columns
+            at or past ``hidden_dim`` are masked.
+        hidden_dim: Output width in elements.
+        gemm2_row_stride: Row stride of ``gemm2_out`` in elements.
+        TOPK: Routes per token.
+        BLOCK: ``hidden_dim`` rounded up to a power of two, the width of the
+            gate dot product.
+        TOKEN_ORDER: Whether row ``token * TOPK + k`` holds route ``k`` and
+            every row is defined, in place of ``permuted_idx``.
+        GATED: Whether to scale the shared output by
+            ``sigmoid(hidden_states . gate_weight)``.
+        HAS_SHARED: Whether to add the shared output.
+
+    Returns:
+        A BF16 vector shaped like ``ccols``. Values at masked columns are
+        undefined.
+    """
     row_offset = token_id * hidden_dim
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden_dim
-
-    if ENABLE_PDL:
-        # Wait for the predecessor's stores; release dependents immediately.
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
 
     if GATED:
         # Same code as _fused_gate_sigmoid_mul_add_kernel, so the same
@@ -208,10 +244,9 @@ def _moe_finalize_gate_add_kernel(
         gate_val = tl.sigmoid(tl.sum(acc, axis=0))
 
     # The TRT-LLM finalize's arithmetic: fp32 sum over k in order, one bf16
-    # rounding; every gather of a CHUNK of columns is issued at once.
-    ccols = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)
+    # rounding; every gather of a chunk of columns is issued at once.
     cmask = ccols < hidden_dim
-    routed = tl.zeros([CHUNK], dtype=tl.float32)
+    routed = tl.zeros(ccols.shape, dtype=tl.float32)
     for k in tl.static_range(TOPK):
         if TOKEN_ORDER:
             # Every route row is defined, at token * TOPK + k.
@@ -236,9 +271,64 @@ def _moe_finalize_gate_add_kernel(
             result = routed.to(tl.float32) + gate_val * s.to(tl.float32)
         else:
             result = routed.to(tl.float32) + s.to(tl.float32)
-        tl.store(out_ptr + row_offset + ccols, result.to(tl.bfloat16), mask=cmask)
-    else:
-        tl.store(out_ptr + row_offset + ccols, routed, mask=cmask)
+        return result.to(tl.bfloat16)
+    return routed
+
+
+@triton.jit
+def _moe_finalize_gate_add_kernel(
+    gemm2_out,
+    permuted_idx,
+    expert_weights,
+    hidden_states_ptr,
+    gate_weight_ptr,
+    shared_output_ptr,
+    out_ptr,
+    hidden_dim: tl.constexpr,
+    gemm2_row_stride: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+    TOKEN_ORDER: tl.constexpr,
+    GATED: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    token_id = tl.program_id(0).to(tl.int64)
+
+    if ENABLE_PDL:
+        # Wait for the predecessor's stores; release dependents immediately.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    ccols = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)
+    out = moe_finalize_gate_add_columns(
+        gemm2_out,
+        permuted_idx,
+        expert_weights,
+        hidden_states_ptr,
+        gate_weight_ptr,
+        shared_output_ptr,
+        token_id,
+        ccols,
+        hidden_dim,
+        gemm2_row_stride,
+        TOPK,
+        BLOCK,
+        TOKEN_ORDER,
+        GATED,
+        HAS_SHARED,
+    )
+    tl.store(out_ptr + token_id * hidden_dim + ccols, out, mask=ccols < hidden_dim)
+
+
+def moe_finalize_num_warps(hidden_dim: int) -> int:
+    """Return the finalize warp count, which fixes the gate reduction order.
+
+    The gate dot's bits depend on that order.
+    """
+    block = triton.next_power_of_2(hidden_dim)
+    return 4 if block <= 2048 else (8 if block <= 4096 else 16)
 
 
 @functools.cache
@@ -291,6 +381,30 @@ def moe_finalize_gate_add(
         shared_output,
         hidden_states=hidden_states,
         gate_weight=gate_weight,
+    )
+
+
+def moe_finalize_deferred(moe_output: DeferredMoEOutput) -> torch.Tensor:
+    """Finalize a deferred MoE block output.
+
+    ``moe_finalize_gate_add`` of the operands that ``moe_output`` holds. That
+    function checks them, so its errors use its parameter names. The fields
+    of ``DeferredMoEOutput`` are in the order of those parameters.
+
+    Args:
+        moe_output: The deferred MoE block output. ``DeferredMoEOutput``
+            gives the shape and dtype of each operand.
+
+    Returns:
+        A new ``[tokens, hidden]`` bf16 tensor, the MoE block output.
+    """
+    return moe_finalize_gate_add(
+        gemm2_out=moe_output.route_outputs,
+        expanded_idx_to_permuted_idx=moe_output.route_rows,
+        expert_weights=moe_output.route_weights,
+        hidden_states=moe_output.moe_input,
+        gate_weight=moe_output.shared_gate_weight,
+        shared_output=moe_output.shared_output,
     )
 
 
@@ -384,7 +498,7 @@ def _moe_finalize(
     expert_weights = expert_weights[:num_tokens].contiguous()
     expanded_idx_to_permuted_idx = expanded_idx_to_permuted_idx.reshape(-1).contiguous()
     BLOCK = triton.next_power_of_2(hidden_dim)
-    num_warps = 4 if BLOCK <= 2048 else (8 if BLOCK <= 4096 else 16)
+    num_warps = moe_finalize_num_warps(hidden_dim)
     columns = triton.cdiv(hidden_dim, 1024)
     floor = _FINALIZE_ROW_PROGRAM_MIN_PROGRAMS_PER_SM * _sm_count(
         gemm2_out.device.index
@@ -2193,6 +2307,109 @@ def relu2(
         num_warps=4,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
+    return out
+
+
+@triton.jit(do_not_specialize=["stride_x", "stride_out", "n_cols"])
+def _clamped_relu2_kernel(
+    x_ptr,
+    out_ptr,
+    stride_x,
+    stride_out,
+    n_cols,
+    clamp_scale,
+    inv_clamp_scale,
+    BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Apply ``relu(clamp_scale * tanh(x / clamp_scale)) ** 2`` in FP32.
+
+    Matches the NemoChonk dense/shared MLP rounding point: keeps FP32 through ``tanh``, ``relu``, and the square, rounding once on the
+    store to ``out_ptr``'s dtype.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    clamped = clamp_scale * libdevice.tanh(x * inv_clamp_scale)
+    # Propagate NaNs: ``NaN < 0.0`` is False so NaNs survive to the square.
+    positive = tl.where(clamped < 0.0, 0.0, clamped)
+    y = positive * positive
+    tl.store(
+        out_ptr + row * stride_out + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def clamped_relu2(
+    x: torch.Tensor,
+    *,
+    clamp_scale: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Tanh-clamped squared ReLU: ``relu(L * tanh(x / L)) ** 2``.
+
+    Evaluates ``tanh``, ``relu``, and the square in FP32 and rounds once on
+    store, matching the NemoChonk dense and shared-expert MLPs.
+
+    Args:
+        x: Floating-point GPU tensor with a contiguous last dimension.
+        clamp_scale: Positive tanh soft-clamp scale ``L`` (e.g. ``16.0``).
+        out: Optional output tensor matching ``x``'s shape, dtype, and device
+            with a contiguous last dimension.
+
+    Returns:
+        Output tensor of ``x``'s shape and dtype (``out`` when supplied).
+    """
+    if isinstance(clamp_scale, bool) or clamp_scale <= 0.0:
+        raise ValueError(f"clamp_scale must be positive, got {clamp_scale!r}")
+    if not x.is_cuda:
+        raise ValueError("clamped_relu2 requires a GPU tensor")
+    if x.ndim == 0 or x.stride(-1) != 1:
+        raise ValueError("clamped_relu2 requires >= 1D input with stride(-1) == 1")
+    if out is None:
+        out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    else:
+        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("out must match x's shape, dtype, and device")
+        if out.stride(-1) != 1:
+            raise ValueError("out must have stride(-1) == 1")
+    if x.numel() == 0:
+        return out
+    cols = x.shape[-1]
+    if x.ndim == 2:
+        flat_x = x
+    else:
+        flat_x = x.contiguous().reshape(-1, cols)
+    kernel_out = (
+        out
+        if out.ndim == 2 or out.is_contiguous()
+        else torch.empty_like(out, memory_format=torch.contiguous_format)
+    )
+    flat_out = kernel_out if kernel_out.ndim == 2 else kernel_out.reshape(-1, cols)
+    rows = flat_x.shape[0]
+    block = 1024
+    enable_pdl = pdl_enabled()
+    inv_cap, cap32 = tanh_softcap_scalars(float(clamp_scale))
+    _clamped_relu2_kernel[(rows, triton.cdiv(cols, block))](
+        flat_x,
+        flat_out,
+        flat_x.stride(0),
+        flat_out.stride(0),
+        cols,
+        cap32,
+        inv_cap,
+        BLOCK=block,
+        ENABLE_PDL=enable_pdl,
+        num_warps=4,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+    if kernel_out is not out:
+        out.copy_(kernel_out)
     return out
 
 

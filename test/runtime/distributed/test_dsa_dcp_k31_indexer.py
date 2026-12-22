@@ -27,17 +27,13 @@ Block ownership is skewed: about 70% of the longest request's blocks live
 on rank 0. Some requests are shorter than the verify window, and every
 window's rows sit in one block, so other ranks hold no local candidates.
 
-Per batch, the one-tile selection with per-forward metadata, the multi-tile
-selection with the same metadata (row slices of the planned pages, one or
-more budget-bounded exchanges), the multi-tile selection that compacts per
-tile and the unsharded selection (degree-1 placement over the whole plane)
-must give equal lengths and equal sets, except that the unsharded selection
+Per batch, the single-tile, multi-tile and unsharded selections must give
+equal lengths and equal sets, except that the unsharded selection
 may keep other tokens of an exact FP32 score tie at the k-th score. They
 must also match the native unsharded decode top-k up to ties (Jaccard >=
-0.99). The inputs come from fixed seeds. At bs 64, a captured metadata
-build read by two selections, as two indexer layers read it (one tile, then
-the budget's tiles), must match eager after the lengths and the table change
-in place.
+0.99). The inputs come from fixed seeds. At bs 64, a captured tiled metadata
+build shared by two indexer layers must match eager after the lengths and
+the table change in place.
 
 A prefill (a long cached prefix with a chunk, and a cold chunk) selects at
 the owned width the host table bounds what it selects at the table's width, with the pages planned once per
@@ -247,7 +243,11 @@ def _assert_same_sets(actual, expected, causal, scorer=None):
 
 
 def _assert_matches_native(selected, lens, q, weights, plane, table, seq_lens):
-    from tokenspeed_kernel.ops.attention.dsa import dsa_decode_topk, dsa_plan
+    from tokenspeed_kernel.ops.attention.dsa import (
+        DSADecodeTopKConfig,
+        dsa_decode_topk,
+        dsa_plan,
+    )
 
     # Native top-k bounds rows by seq_len - 7 + j: only requests holding a full window.
     keep = (seq_lens >= _Q_LEN).nonzero().flatten()
@@ -258,26 +258,34 @@ def _assert_matches_native(selected, lens, q, weights, plane, table, seq_lens):
     kept_lens = seq_lens[keep].to(torch.int32).contiguous()
     kept_table = table[keep].contiguous()
     seq_lens_2d = kept_lens.repeat_interleave(_Q_LEN).unsqueeze(1).contiguous()
+    decode_config = DSADecodeTopKConfig(
+        page_size=_PAGE,
+        index_k_format="fp8_scaled",
+        index_k_layout="packed",
+        index_heads=_HEADS,
+        head_dim=_DIM,
+        topk=_TOPK,
+        logits_dtype=torch.float32,
+        q_dtype=q.dtype,
+        weights_dtype=weights.dtype,
+        slot_order="selection",
+        batch_invariant=False,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+    )
     native, native_lens = dsa_decode_topk(
         q[rows].contiguous(),
         weights[rows].contiguous(),
         kept_lens,
         kept_table,
-        page_size=_PAGE,
-        topk=_TOPK,
         softmax_scale=0.1,
-        batch_invariant=False,
-        q_len_per_req=_Q_LEN,
         index_k_cache=plane,
         seq_lens_2d=seq_lens_2d,
         plan=dsa_plan(
-            page_size=_PAGE,
+            config=decode_config,
             seq_lens_2d=seq_lens_2d.view(-1, _Q_LEN),
             solution="deep_gemm",
         ),
-        solution="deep_gemm",
-        slot_order="selection",
-        logits_dtype=torch.float32,
     )
     offsets = selected[rows]
     requests = rows // _Q_LEN
@@ -353,12 +361,12 @@ def _decode_topk_case(rank, columns):
         kwargs = dict(
             page_size=_PAGE,
             topk=_TOPK,
-            query_group_size=_Q_LEN,
             softmax_scale=0.1,
             initial_tokens=0,
             local_tokens=0,
         )
-        # 15 rows/tile at 1M width, 8 at 512; at bs 64 the budget bounds exchanges too.
+        # Both budgets fit one 8-row window. At 1M width, 15 rows would fit
+        # without window alignment. At bs 64 the budget bounds exchanges too.
         budget = (64 << 20) if columns == _WIDE_COLUMNS else (1 << 20)
         for bs in (1, 7, 64):
             # Every rank derives the same batch from the seed.
@@ -384,75 +392,42 @@ def _decode_topk_case(rank, columns):
             del keys
             requests, causal = _verify_rows(seq_lens)
 
-            metadata = build_dcp_index_metadata(
-                q,
-                weights,
-                local,
-                table,
-                requests,
-                causal,
-                placement=sharded,
-                page_size=_PAGE,
-                logits_dtype=torch.float32,
-                query_group_size=_Q_LEN,
-            )
-            assert metadata.pages is not None
-            assert metadata.pages.kernel == "deep_gemm_dsa_index_candidates"
-            single = select_dsa_topk(
-                q,
-                weights,
-                local,
-                table,
-                metadata.query_requests,
-                metadata.causal_lens,
-                placement=sharded,
-                max_logits_bytes=None,
-                metadata=metadata,
-                **kwargs,
-                logits_dtype=torch.float32,
-            )
-            # The planned pages, row-sliced across a logits budget's tiles.
-            planned_tiled = select_dsa_topk(
-                q,
-                weights,
-                local,
-                table,
-                metadata.query_requests,
-                metadata.causal_lens,
-                placement=sharded,
-                max_logits_bytes=budget,
-                metadata=metadata,
-                **kwargs,
-                logits_dtype=torch.float32,
-            )
-            tiled = select_dsa_topk(
-                q,
-                weights,
-                local,
-                table,
-                requests,
-                causal,
-                placement=sharded,
-                max_logits_bytes=budget,
-                **kwargs,
-                logits_dtype=torch.float32,
-            )
-            reference = select_dsa_topk(
-                q,
-                weights,
-                full,
-                table,
-                requests,
-                causal,
-                placement=unsharded,
-                max_logits_bytes=None,
-                **kwargs,
-                logits_dtype=torch.float32,
-            )
+            def prepare(plane, placement, requests, causal, tile_budget):
+                return build_dcp_index_metadata(
+                    q,
+                    weights,
+                    plane,
+                    table,
+                    requests,
+                    causal,
+                    placement=placement,
+                    page_size=_PAGE,
+                    logits_dtype=torch.float32,
+                    topk=_TOPK,
+                    query_group_size=_Q_LEN,
+                    max_logits_bytes=tile_budget,
+                )
+
+            def select(plane, metadata):
+                return select_dsa_topk(
+                    q,
+                    weights,
+                    plane,
+                    metadata,
+                    row_owner=False,
+                    max_logits_bytes=None,
+                    **kwargs,
+                )
+
+            single = select(local, prepare(local, sharded, requests, causal, None))
+            tiled_metadata = prepare(local, sharded, requests, causal, budget)
+            assert tiled_metadata.tile_rows == _Q_LEN
+            tiled = select(local, tiled_metadata)
+            del tiled_metadata
+            reference = select(full, prepare(full, unsharded, requests, causal, None))
             # ~5% of bs-64 draws tie at the k-th score; the kept tokens may differ.
             scorer = _index_scorer(q, weights, full, table, requests, causal, unsharded)
             _assert_same_sets(single, reference, causal, scorer)
-            _assert_same_sets(planned_tiled, reference, causal, scorer)
             _assert_same_sets(tiled, reference, causal, scorer)
             _assert_matches_native(*single, q, weights, full, table, seq_lens)
             print(
@@ -462,37 +437,11 @@ def _decode_topk_case(rank, columns):
             )
         del full, scorer
 
-        # Capture one build at bs 64 read by two layers: one tile, then budgeted tiles.
+        # Capture one tiled plan at bs 64 and reuse it across two layers.
         def step():
             requests, causal = _verify_rows(seq_lens)
-            metadata = build_dcp_index_metadata(
-                q,
-                weights,
-                local,
-                table,
-                requests,
-                causal,
-                placement=sharded,
-                page_size=_PAGE,
-                logits_dtype=torch.float32,
-                query_group_size=_Q_LEN,
-            )
-            return [
-                select_dsa_topk(
-                    q,
-                    weights,
-                    local,
-                    table,
-                    metadata.query_requests,
-                    metadata.causal_lens,
-                    placement=sharded,
-                    max_logits_bytes=layer_budget,
-                    metadata=metadata,
-                    **kwargs,
-                    logits_dtype=torch.float32,
-                )
-                for layer_budget in (None, budget)
-            ]
+            metadata = prepare(local, sharded, requests, causal, budget)
+            return [select(local, metadata), select(local, metadata)]
 
         for _ in range(2):
             step()
@@ -594,31 +543,34 @@ def _owned_width_case(rank):
         del keys
         requests, causal = _prefill_rows(tuple(zip(prefix_lens, extend_lens)), device)
 
-        full = select_dsa_topk(
-            q,
-            weights,
-            local,
-            table,
-            requests,
-            causal,
-            placement=sharded,
-            max_logits_bytes=budget,
-            **kwargs,
-            logits_dtype=torch.float32,
-        )
-        metadata = build_dcp_index_metadata(
-            q,
-            weights,
-            local,
-            table,
-            requests,
-            causal,
-            placement=sharded,
-            page_size=_PAGE,
-            columns=columns,
-            logits_dtype=torch.float32,
-            query_group_size=None,
-        )
+        def prepare(owned_columns):
+            return build_dcp_index_metadata(
+                q,
+                weights,
+                local,
+                table,
+                requests,
+                causal,
+                placement=sharded,
+                page_size=_PAGE,
+                columns=owned_columns,
+                logits_dtype=torch.float32,
+                query_group_size=None,
+            )
+
+        def select(index, *, row_owner):
+            return select_dsa_topk(
+                q,
+                weights,
+                local,
+                index,
+                row_owner=row_owner,
+                max_logits_bytes=budget,
+                **kwargs,
+            )
+
+        full = select(prepare(None), row_owner=False)
+        metadata = prepare(columns)
         assert metadata.columns == min(columns, width)
         if ownership == "one_owner":
             assert metadata.columns == width
@@ -627,51 +579,10 @@ def _owned_width_case(rank):
         # Within the memory cap: planned once, every row's pages fit.
         assert metadata.pages is not None
         assert not metadata.pages.overflow.any()
-        planned = select_dsa_topk(
-            q,
-            weights,
-            local,
-            table,
-            metadata.query_requests,
-            metadata.causal_lens,
-            placement=sharded,
-            max_logits_bytes=budget,
-            metadata=metadata,
-            **kwargs,
-            logits_dtype=torch.float32,
-        )
-        per_tile = select_dsa_topk(
-            q,
-            weights,
-            local,
-            table,
-            requests,
-            causal,
-            placement=sharded,
-            max_logits_bytes=budget,
-            columns=columns,
-            **kwargs,
-            logits_dtype=torch.float32,
-        )
-        _assert_same_sets(planned, full, causal)
-        _assert_same_sets(per_tile, full, causal)
-        # Owned-width tiles join row-owner exchanges, whose budget sizes them too.
-        for owned in (dict(metadata=metadata), dict(columns=columns)):
-            owner = select_dsa_topk(
-                q,
-                weights,
-                local,
-                table,
-                metadata.query_requests,
-                metadata.causal_lens,
-                placement=sharded,
-                max_logits_bytes=budget,
-                row_owner=True,
-                **owned,
-                **kwargs,
-                logits_dtype=torch.float32,
-            )
-            _assert_same_sets(owner, full, causal)
+        # Without shared pages each tile compacts its own rows, as it does above the cap.
+        for index in (metadata, dataclasses.replace(metadata, pages=None)):
+            for row_owner in (False, True):
+                _assert_same_sets(select(index, row_owner=row_owner), full, causal)
         print(
             f"rank {rank}/{degree}: {ownership} owned width {metadata.columns} "
             f"of {width} pages matched the table's width",
@@ -775,7 +686,7 @@ def _row_owner_case(rank):
         full = _plane(keys, virtual_blocks, unsharded, device)
 
         def select(placement, plane, budget, row_owner):
-            return indexer.select_dsa_topk(
+            metadata = indexer.build_dcp_index_metadata(
                 q,
                 weights,
                 plane,
@@ -784,13 +695,21 @@ def _row_owner_case(rank):
                 causal,
                 placement=placement,
                 page_size=_PAGE,
+                query_group_size=None,
+                logits_dtype=torch.float32,
+            )
+            return indexer.select_dsa_topk(
+                q,
+                weights,
+                plane,
+                metadata,
+                page_size=_PAGE,
                 topk=_TOPK,
                 softmax_scale=0.1,
                 initial_tokens=0,
                 local_tokens=0,
                 max_logits_bytes=budget,
                 row_owner=row_owner,
-                logits_dtype=torch.float32,
             )
 
         reference = select(unsharded, full, None, False)
@@ -815,7 +734,12 @@ def _row_owner_case(rank):
         rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET, logits_dtype=torch.float32
     )
     exchange_rows = indexer._exchange_rows(
-        rows, tile_rows, degree, _TOPK, _PREFILL_BUDGET, row_owner=True
+        rows,
+        tile_rows,
+        degree,
+        _TOPK,
+        _PREFILL_BUDGET,
+        row_owner=True,
     )
     # At least three exchanges; the last spans tiles and splits unevenly over ranks.
     assert rows > 2 * exchange_rows and rows % exchange_rows > tile_rows
@@ -1108,7 +1032,10 @@ def _padded_replay_case(rank):
     )
     capture_causal = _prefill_rows(capture_prefill, device)[1]
     visible = torch.arange(_TOPK, dtype=torch.int32, device=device)
-    every_token = torch.where(visible < capture_causal.unsqueeze(1), visible, -1)
+    capture_slots = _extend_slots(capture_table, capture_prefill).to(
+        device=device, dtype=torch.int32
+    )
+    every_slot = torch.where(visible < capture_causal.unsqueeze(1), capture_slots, -1)
     # Live prefills above the row-owner gate, then below it (merged on every rank).
     batches = (
         (_PREFILL, table, 0),
@@ -1203,8 +1130,8 @@ def _padded_replay_case(rank):
         for record in records:
             torch.testing.assert_close(record.topk_lens, capture_causal, rtol=0, atol=0)
             torch.testing.assert_close(
-                record.workspace_indices.sort(dim=-1).values,
-                every_token.sort(dim=-1).values,
+                record.topk_slots.sort(dim=-1).values,
+                every_slot.sort(dim=-1).values,
                 rtol=0,
                 atol=0,
             )
@@ -1264,8 +1191,8 @@ def _padded_replay_case(rank):
             assert len(replayed) == len(eager) == 2
             for got, expected in zip(replayed, eager, strict=True):
                 _assert_same_sets(
-                    (got.workspace_indices, got.topk_lens),
-                    (expected.workspace_indices, expected.topk_lens),
+                    (got.topk_slots, got.topk_lens),
+                    (expected.topk_slots, expected.topk_lens),
                     causal,
                 )
             torch.testing.assert_close(
@@ -1293,8 +1220,8 @@ def _padded_replay_case(rank):
     for (on_layers, causal), (off_layers, _) in zip(on, off, strict=True):
         for got, expected in zip(on_layers, off_layers, strict=True):
             _assert_same_sets(
-                (got.workspace_indices, got.topk_lens),
-                (expected.workspace_indices, expected.topk_lens),
+                (got.topk_slots, got.topk_lens),
+                (expected.topk_slots, expected.topk_lens),
                 causal,
             )
     torch.cuda.synchronize()

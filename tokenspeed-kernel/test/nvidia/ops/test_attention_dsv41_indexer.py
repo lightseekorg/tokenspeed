@@ -532,7 +532,7 @@ def test_full_score_bf16_producer_masking_and_selection(
         if not prepare_blocks:
             return
     if blocks is not None:
-        assert blocks[0].dtype == torch.float32
+        assert blocks[0].dtype == torch.bfloat16
     expected_blocks = expected.float().reshape(4, -1, 8).amax(dim=-1)
     block_ends = (ends + 7) // 8
     latest = (block_ends - 1).clamp_min(0)
@@ -542,7 +542,12 @@ def test_full_score_bf16_producer_masking_and_selection(
     if blocks is None:
         chosen = select_candidates(scores, ends, 64, 8)
     else:
-        torch.testing.assert_close(blocks[0], expected_blocks, rtol=0, atol=0)
+        torch.testing.assert_close(
+            blocks[0][:, : expected_blocks.shape[1]],
+            expected_blocks.to(torch.bfloat16),
+            rtol=0,
+            atol=0,
+        )
         torch.testing.assert_close(blocks[1], block_ends, rtol=0, atol=0)
         chosen = finish_selection(
             _native_indices(*blocks, 64),
@@ -1091,16 +1096,16 @@ def test_clean_block_max_matches_separate_full_buffers(
         table = table[3:4].expand(4, -1)
     expected_clean = clean_logits(values, lengths, table, columns, capacity, 64)
     expected_blocks, expected_ends = prepare_scores(
-        expected_clean, lengths, 8, alignment // 4, True
+        expected_clean, lengths, 8, alignment // values.element_size(), True
     )
     cleaned, blocks, ends = clean_logits_and_block_max(
         values, lengths, table, columns, capacity, 64, alignment
     )
     torch.testing.assert_close(cleaned, expected_clean, rtol=0, atol=0)
-    torch.testing.assert_close(blocks, expected_blocks, rtol=0, atol=0)
+    torch.testing.assert_close(blocks, expected_blocks.to(dtype), rtol=0, atol=0)
     torch.testing.assert_close(ends, expected_ends, rtol=0, atol=0)
     assert cleaned.is_contiguous() and blocks.is_contiguous() and ends.is_contiguous()
-    assert cleaned.dtype == dtype and blocks.dtype == torch.float32
+    assert cleaned.dtype == dtype and blocks.dtype == dtype
     assert blocks.stride(0) * blocks.element_size() % alignment == 0
 
 
@@ -1126,10 +1131,10 @@ def test_clean_block_max_replay_changes_lengths_pages_and_scores(dtype):
         graph.replay()
         expected_clean = clean_logits(values, lengths, table, 2, capacity, 64)
         expected_blocks, expected_ends = prepare_scores(
-            expected_clean, lengths, 8, 512, True
+            expected_clean, lengths, 8, 2048 // values.element_size(), True
         )
         for actual, expected in zip(
-            outputs, (expected_clean, expected_blocks, expected_ends)
+            outputs, (expected_clean, expected_blocks.to(dtype), expected_ends)
         ):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

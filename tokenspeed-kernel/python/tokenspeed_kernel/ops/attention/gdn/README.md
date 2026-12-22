@@ -21,13 +21,42 @@ also feeds a separate register-side beta multiplication. Applying beta after
 the FP32 accumulation also avoids rounding beta-scaled K back to its storage
 dtype before the dot product.
 
+## Gated DeltaProduct (GDP)
+
+Every runtime-facing GDN op (`gdn_chunk_prefill`, `gdn_decode_step`,
+`gdn_decode_mtp`, `gdn_chain_verify`, `gdn_replay_commit`, and their support
+queries) takes explicit keyword-only `num_householder` and `decay_lower_bound`
+parameters with no defaults (GDN callers pass `1` and `None`).
+
+Per real token `t`, GDP applies one log-decay
+`g_t = max(-exp(A_log) * softplus(a_t + dt_bias), decay_lower_bound)` in FP32
+(`S *= exp(g_t)`), then `n = num_householder` rank-1 delta updates with
+head-major `k [..., H, n, K]`, `v [..., HV, n, V]`, and `b [..., HV, n]`
+(L2-normalized `k`, FP32 `sigmoid(b)`), followed by one L2-normalized query
+readout `o_t = scale * S q_t`. `decay_lower_bound` must be nonpositive (a
+log-decay floor of at most 0): the support queries and ops reject a positive
+one, which chunked prefill could not honor.
+
+- **Triton decode / MTP / replay commit**: decay once, apply all `n` updates
+  with the state tile in registers, then read out once per real token.
+- **Triton prefill**: keeps 64-sub-step chunks (`n = 3` maps 64 real tokens to
+  3 chunks so 64/128-token checkpoints stay aligned on chunk boundaries),
+  expands per-token decays inside `chunk_local_cumsum`, and uses
+  `chunk_fwd_kernel_o_gdp` so `chunk_o` reads only real-token `q` rows and
+  writes only real-token `o` rows. Global offset products across `_triton/*`
+  advance base pointers in int64 before adding tile offsets.
+
 ## CuTe DSL WY verification
 
 `gdn_decode_mtp` selects the output-only TF32 MMA kernel for ReplaySSM through
-the normal registry. It accepts BF16/FP16 Q/K/V with K=V=128, grouped value
-heads, BF16/FP16/FP32 K-last initial states, and 1–16 tokens. Chains and trees
-share the same WY computation; the facade's existing tree workspace contract
-restricts its output-only trees to 8–16 nodes.
+the normal registry. It accepts BF16/FP16 Q/K/V with `K=128`, `V in {64, 128}`,
+`num_householder in {1, 3}`, an optional nonpositive runtime
+`decay_lower_bound` (a log-decay floor), grouped value heads, BF16/FP16/FP32
+K-last initial states, and 1–16 tokens. For
+`num_householder > 1`, warps back-propagate each output query through the `n`
+sub-steps of every ancestor token before multiplying `H0` and `V` via TF32 MMA.
+Chains and trees share the same WY computation; the facade's tree workspace
+contract restricts its output-only trees to 8–16 nodes.
 
 The registration constrains platform, dtype, head dimensions, token count and
 output-only execution; its specialized priority wins over general recurrence
@@ -36,7 +65,7 @@ trait, so chain-only kernels are excluded without forcing a solution. Explicit
 `solution` and `override` requests still apply. Cache-pool capability queries
 use the same execution traits and state dtype when checking for packed
 projection views. Output-only chains use this same registry entry, including
-the Triton chunked-chain candidate described below.
+the Triton chunked-chain candidate described in [Chain verification](#chain-verification).
 
 Automatic BF16 state-writing verify and ordinary decode require the
 `padding_safe` trait, so the selected kernel preserves the reserved null page.
@@ -51,7 +80,7 @@ unsupported WY geometry. It may read the reserved null page for padding, but
 never writes it; padded outputs are ignored.
 
 Decode and verify registrations for Triton, CuTe DSL, Gluon and FlashInfer
-accept `strided_state=True` within their existing execution contracts. The
+accept `strided_state=True` within their execution contracts. The
 operator derives this trait from both state pools, and runtime capability
 queries include the bound input pool's layout. Decode benchmark generators
 allocate contiguous state rows and select with `strided_state=False`, matching
@@ -68,7 +97,7 @@ around every state row without traversing the large gaps.
 The leaf reads the committed state once per value tile, forms the small WY
 output transform and computes every token's output without writing the state
 pool or materializing node states. An optional payload receives exact raw
-`[k | v | a | b]` rows for the existing replay commit. State-writing options
+`[k | v | a | b]` rows for the replay commit. State-writing options
 are rejected. Q/K/V and gates may be strided; state-pool rows may have padding.
 
 Products use native `mma.sync.m16n8k8` with FP32 accumulation. FP32 operands
@@ -194,8 +223,8 @@ Decode and prefill explicitly select FlashInfer's CuTe backend. FlashInfer
 which bypasses the PDL-wrapped device bodies. Regression tests cover both
 power-of-two and other head groupings and reject calls into that alternate path.
 
-FlashInfer 0.7.0 also persists CuTe-DSL kernels to disk. PDL artifacts use a
-separate `tokenspeed_pdl_` module namespace so an ordinary kernel cannot satisfy
+FlashInfer 0.7.0 also persists CuTe DSL kernels to disk. PDL artifacts use a
+separate `tokenspeed_pdl_` module namespace so an ordinary kernel can't satisfy
 a PDL cache lookup, or vice versa. Cache invalidation includes all upstream
 source files plus the local PDL and GDN adapter sources. Installed upstream kernel functions and shared compilation caches remain
 untouched. Reapplying the API decorator registers the private entry point with
@@ -208,7 +237,7 @@ for decode, MTP, BF16 state, and prefill.
 
 ## Rubin FlashInfer
 
-The audited FlashInfer Python/cubin release for these adapters is `0.7.7`.
+The audited FlashInfer Python/cubin release for these adapters is `0.7.8`.
 Registrations live in `flashinfer.py`; the explicit `flashinfer_rubin` decode
 solution requires the audited release.
 
@@ -220,7 +249,7 @@ adapter call reports the compatibility error. Updating the accepted sources
 requires reviewing these contracts and repeating GPU validation.
 
 SM107 prefill uses FlashInfer's Rubin chunked implementation when it is
-installed. The existing K-last state, device sequence bounds and in-forward
+installed. The K-last state, device sequence bounds, and in-forward
 checkpoint contracts are unchanged. The PDL adapter wraps the upstream
 variant table and reapplies the public API decorator, retaining logging, tensor
 dumps, trace generation and the input validation inside the API body.
@@ -240,10 +269,10 @@ dtype. The generic FlashInfer BF16 path is excluded there because its padding
 writes the null page; the masked Rubin decode and portable verify retain the
 ordinary cache arena. Read-only verifies may still select the generic BF16
 path, which only reads the null page for padding (see the padding policy
-above). Explicit legacy `solution="flashinfer"` calls retain their documented
-padding semantics; other named solutions still validate the supplied state
+described earlier). Explicit legacy `solution="flashinfer"` calls retain their
+documented padding semantics; other named solutions still validate the supplied state
 dtype for state-writing calls.
-Missing Rubin APIs leave the existing portable implementations
+Missing Rubin APIs leave the portable implementations
 available. The unmerged Rubin MTP implementation and uGPU-localized allocations
 are not part of this adapter.
 
@@ -291,6 +320,14 @@ one-path mask for 13–16-token chains with at least 24 states. This policy and
 the constant masks belong to the kernel package. The direct `gdn_chain_verify`
 API remains available for callers explicitly requesting its chain contract.
 
+On gfx950, the tree-chunked kernel takes a BF16 state, with BF16 q and k, as raw
+MMA operands: q, k and the state rows enter the four Gram and state products
+unconverted with fp32 accumulation, and the l2norm and scale factors multiply
+the fp32 products. The whole K row loads in one chunk, with one wave per
+64-wide value tile (32-wide while the programs do not fill the CUs). FP32 and
+FP16 states, the retained-history verify and other platforms, other AMD
+architectures included, keep the IEEE fp32 products.
+
 The chain form computes a request's whole window from the committed state in
 one program per (value tile, request, value head), without materializing a
 state: the chain case of the tree-chunked kernel. With
@@ -300,8 +337,8 @@ state: the chain case of the tree-chunked kernel. With
 power-of-two bucket of the chain's length (at least 4); the products with the
 state and the key/query Gram matrices run on tensor cores in the state dtype,
 with the normalized key's rounding residual folded back in; the window algebra
-stays fp32 (dots from 8 rows, outer products below) and decays sum each
-segment's gates directly. Outputs round differently from the step kernels; the
+stays fp32 (dot products for 8 or more rows, explicit outer products below 8 rows) and
+decays sum each segment's gates directly. Outputs round differently from the step kernels; the
 pool is never written. The row count and the gates' layout (alignment, row
 stride) are not specialized, and the launch (value tile, key splits, warps,
 pipeline stages) follows three measured tiers of request-heads per row bucket
@@ -322,7 +359,7 @@ commit under graph replay and no compilation at serving batch sizes.
 
 The Triton L2-normalization fallback uses a runtime token count. The launch
 grid and masked block pointers cover the exact rows, while head width and tile
-size stay compile-time parameters. Consecutive agentic turns therefore reuse
+size stay compile-time parameters. Consecutive turns therefore reuse
 one compiled kernel across different token counts instead of compiling a new
 variant for each length. Tests compare irregular lengths around the usual
 prefill graph buckets against an independent PyTorch result.
@@ -332,6 +369,13 @@ request counts) without allowing new Triton specializations. PLE covers
 transitions between single-request, uniform multi-request, and ragged indexing
 within one compiled kernel. Those selections use runtime values so startup
 warmup also covers batch layouts first seen during serving.
+
+The Triton chunked scan caches its chunk plans (and GDP's sub-step offsets)
+by the identity of the `cu_seqlens` tensor, so every layer of a forward shares
+them. A caller that rewrites a `cu_seqlens` tensor in place for a new forward
+must call `clear_chunk_plan_cache()` (`gdn/triton.py`) first;
+`MambaAttnBackend` does so whenever it plans a forward, and its
+`release_forward_caches` drops the plans before memory release.
 
 ## Accepted-prefix replay
 
@@ -440,44 +484,53 @@ remaining-tile loop for arenas of at most 16 records. The live record count
 is a device input, so batches with different history lengths within an arena
 use the same compiled kernel and CUDA graph.
 
-For aligned BF16 checkpoints with one history tile and a four-row verify
-bucket, the Blackwell kernel reads the checkpoint through a TMA descriptor.
-The descriptor carries the runtime page count and stride.
+For FP32 checkpoints, the Blackwell retained chain uses the four-row solve
+for two to four tokens with dense rows and equal power-of-two head dimensions
+from 64. Splitting each normalization scale into a power of two and an FP32
+gain keeps the scaled 16-bit Q/K significands exact in TF32. Only the FP32
+checkpoint and history keys need a residual term for these projections.
+The history correction uses residuals for both operands. All products
+accumulate in FP32. Other FP32 shapes use the general chunked verify.
 
-The Gluon kernel issues the first checkpoint transfer before computing the
-Gram matrix, history and gates for normalized Q/K with head dimensions from
-64 to 256.
+For Blackwell BF16 and FP32 checkpoints with `K = V = 128`, `2 <= T <= 8`,
+history capacity at most 32, dense chain rows, 16-byte-aligned state rows, and
+8-byte-aligned Q/K rows, `cute_dsl_gdn_decode_mtp_retained` handles the
+retained verify path through the registry. Compile-time static buckets
+`max_tokens in {4, 8}` (`T <= 4` vs `5 <= T <= 8`) and `max_hist in {16, 32}`
+(`cap <= 16` vs `17 <= cap <= 32`) specialize the MMA column groups, shared
+memory buffers, history tile count, and causal WY solve without specializing on
+runtime `T` or `length`. Both state dtypes prefetch Q/K in parallel with
+request metadata and stream `BV = 128` checkpoint slabs through a 32–64 KiB
+shared-memory TMA slab ring (`<= 44 KiB` total shared memory for the `bk = 32`
+tiers, zero local spills) so occupancy is not capped by a monolithic 64 KiB
+FP32 tile:
+- For BF16 checkpoints, up to six CTAs/SM of work (`B * HV <= 6 * sm_count`
+  for `max_tokens = 4, max_hist = 16`, or `5 * sm_count` for larger static buckets)
+  uses `heads_per_cta = 1` with four 8 KiB `K = 32` (`K_SW64`) stages; larger
+  batches use `heads_per_cta = HV // H` with a two-stage 16 KiB `K = 64`
+  (`K_SW128`) ring that overlaps the next value head's checkpoint TMA with the
+  current head's remaining products and WY solve while reusing normalized Q/K,
+  Gram, and split-K prior-key projections.
+- For FP32 checkpoints, up to three CTAs/SM of work (`B * HV <= 3 * sm_count`)
+  uses `heads_per_cta = 1` with two 32 KiB `K = 64` stages; between three and
+  five CTAs/SM (`B * HV <= 5 * sm_count`) uses `heads_per_cta = 1` with the
+  two-stage 16 KiB `K = 32` (`K_SW128`) ring at five resident CTAs/SM; larger
+  batches use `heads_per_cta = HV // H` on the same 16 KiB `K = 32` TF32×2
+  ring (vs three CTAs/SM for a 64 KiB full-head tile).
+Startup warmup compiles every reachable launch tier for the active `(max_tokens, max_hist)`
+bucket so serving batch or runtime token/history changes within the bucket
+trigger no recompilation. Other head dimensions, capacities above 32, and
+non-dense/unaligned layouts fall back to the portable Triton chain kernel
+(`triton_gdn_decode_mtp_retained`).
 
-For K128 and value dimensions divisible by 64, the wide launch tier uses one
-warp per value tile and keeps Q/K in registers. Full V128 tiles share Q/K
-preparation and Gram across both value halves. On SM103, for a resident
-wave of full V128 tiles, two K32 transfers overlap current Q/K loads and
-a K64 transfer overlaps the retained Gram.
-
-The higher-capacity V64 tier reuses a single shared checkpoint buffer for
-both value panels, refilling it after the first panel's checkpoint products.
-The first four retained deltas and decays load while the kernel forms Gram.
-A 16-byte-aligned arena with aligned record rows uses vector key loads and
-vector async delta loads. Unaligned record views use scalar loads.
-
-On SM103, the K128 full-V128 launch reuses V64 checkpoint and retained-delta
-buffers when the head grid exceeds one full-panel wave and fits in one wave
-of the rolling tile. It starts the second transfers during the first half's
-replay and output. For 16-byte-aligned BF16 value rows, the rolling kernel
-prefetches the first V64 values before reading the retained metadata. The
-copy shares the first retained-delta wait. Startup warmup covers both layouts.
-For the rolling tile, a BF16 pair multiply applies exactly representable
-power-of-two scales to the raw Q/K pairs before the MMA. The normalization
-and the remaining gain stay in FP32.
-
-Power-of-two scales combine the query and key projections into a packed BF16
-product. The remaining gains and the direct causal solve use FP32. The wide
-T4 launch tier packs the first four retained keys with the current Gram
-projection and accumulates later records in groups of four. Each group adds
-its weighted corrections to the checkpoint projection with compensated BF16
-contractions and FP32 accumulation. With up to four live records, smaller
-launch tiers apply the weighted corrections directly in FP32. Multi-tile
-histories use the general causal solve.
+Power-of-two scales fold exponent scaling into packed BF16 query and key rows
+while keeping the remaining gains and the direct causal WY solve in FP32. Both
+CuTe DSL kernels project retained keys per 16-record tile with separate high
+and residual products (BF16×2 for BF16 checkpoints, TF32×2 for FP32 checkpoints)
+before applying weighted corrections in eight-record chunks with compensated
+contractions and FP32 accumulation. On the portable Triton BF16 chain kernel,
+histories with up to four live records apply weighted corrections directly in
+FP32, while multi-tile BF16 histories use the general causal solve.
 
 `gdn_retained_commit` uses the same replay arithmetic when the runtime
 folds a prefix. It writes the final state directly to the selected destination
@@ -494,3 +547,31 @@ KDA. GDN seeds an empty execution slot from the dense input page, then
 writes candidate inputs to the ring. Acceptance advances the head by the
 committed prefix length. State writeback copies the accepted ring's trailing
 taps to the destination convolution page.
+
+#### Publishing FlashInfer FP16 retained history
+
+`--gdn-verify-backend flashinfer` selects the retained Rubin verify kernel on
+a BF16 chain with 2–8 positions. The default remains Triton. The backend
+reserves private FP16 state and its history per execution slot when sizing
+the cache. The public checkpoints remain BF16.
+
+`prepare_fp16_history` imports only fresh slots. Each program copies 32
+contiguous rows of a head per iteration, sharing the page lookup across
+those rows. A missing read page seeds zeros. Retained and padded slots
+keep their private state.
+
+`publish_fp16_history` folds accepted K/U/G ring entries
+and writes the final BF16 checkpoint directly to the destination state page.
+It preserves FlashInfer's intermediate FP16 rounding. A row with no history
+copies its private base, and padding leaves the public pool untouched. The
+caller supplies the layer-to-cache-group mapping and owns slot and page
+lifetimes. Stopped and retracted requests publish before the slot is reused.
+
+`verify_fp16_history` compiles the installed FlashInfer Rubin kernel for
+the Q/K/V token pitches of the convolution and the dynamic strides of the
+projection gates. The batch and pool lengths stay dynamic. FlashInfer derives
+the value heads per CTA from the batch size, so the first launch compiles
+every such tier and later batch sizes select among them. It writes directly
+into a caller-owned output, so sequential layers reuse the buffer after
+their consumers finish. The adapter uses round-to-nearest and the
+nonpersistent, single-device launch.

@@ -56,6 +56,7 @@ def peer_weights_controller_for(model: object) -> MoEPeerWeights | None:
 class _LayerWeights:
     module: torch.nn.Module
     names: tuple[str, ...]
+    layout: str
     next_layer: int | None
 
 
@@ -97,7 +98,11 @@ class MoEPeerWeights:
             )
         owned = self.store.publish_layer(layer, prepared.shards, layout=prepared.layout)
         prepared.bind(module, owned)
-        self._layers[layer] = _LayerWeights(module, tuple(owned), None)
+        self._layers[layer] = _LayerWeights(module, tuple(owned), prepared.layout, None)
+
+    def weight_layout(self, layer: int) -> str:
+        """Expose the common full and owned view layout to external model adapters."""
+        return self._layers[layer].layout
 
     def finalize(self) -> None:
         if self._finalized:

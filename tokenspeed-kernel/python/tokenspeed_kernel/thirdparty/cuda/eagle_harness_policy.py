@@ -190,10 +190,12 @@ def eagle_harness_policy_select_verify(
     verify_f64: torch.Tensor,
     tree_depth: int,
     exec_mode: int,
+    seq: torch.Tensor | None = None,
+    verify_host: torch.Tensor | None = None,
 ) -> None:
     """A tree round's cumulative ranked scores and verify width. The scores
     of ``t = top_scores[:live rows, :verify count]`` (fp32, unit column
-    stride, at most 32 rows and 64 columns) are, bit for bit,
+    stride, at most ``max_rows()`` rows and 64 columns) are, bit for bit,
     ``torch.cumsum(t.mean(dim=0), dim=0)``, or ``torch.cumsum(t.view(-1),
     dim=0)`` for a flat round, on the contiguous ``t``. ``published`` (fp32)
     holds the previous round's, which size the verify (this round's in the
@@ -201,7 +203,11 @@ def eagle_harness_policy_select_verify(
     the next before the verify is sized; the width is booked into ``hist``
     and the ``recent`` widths. ``verify_i32`` / ``verify_f64`` hold per batch
     size and interval the tier and the stability thresholds; ``interval_f64``
-    the cost deltas after the stop thresholds."""
+    the cost deltas after the stop thresholds. No host mirror of the width
+    (``verify_host``): CUDA rounds chain on the device, so the host never
+    reads it."""
+    if seq is not None or verify_host is not None:
+        raise ValueError("eagle_harness: no verify_host mirror on CUDA")
     _module().eagle_harness_policy_select_verify(
         state,
         recent,
@@ -215,3 +221,12 @@ def eagle_harness_policy_select_verify(
         tree_depth,
         exec_mode,
     )
+
+
+def _select_verify_max_rows() -> int:
+    """The most live rows ``eagle_harness_policy_select_verify`` ranks, as
+    the extension declares it (``kRankMaxRows``)."""
+    return int(_module().eagle_harness_policy_select_verify_max_rows())
+
+
+eagle_harness_policy_select_verify.max_rows = _select_verify_max_rows

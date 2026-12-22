@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import errno
 import logging
 import mmap
 import os
@@ -38,6 +39,13 @@ HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
 
 _MPOL_BIND = 2
+_MADV_COLLAPSE = 25
+# MADV_COLLAPSE fails with EAGAIN or ENOMEM while no free huge page can be
+# made; the reclaim it starts can free one for a later attempt.
+_COLLAPSE_ATTEMPTS = 10
+_COLLAPSE_RETRY_SECONDS = 1.0
+# x86-64's PMD page, the transparent huge page the launcher's glibc tunable maps.
+_HUGE_PAGE_BYTES = 2 << 20
 # Node mask width passed to the memory-policy calls; covers any host's node ids.
 _NODE_MASK_BITS = 1024
 
@@ -182,23 +190,37 @@ def _prefault_reserve_bytes(total_bytes: int) -> int:
     return min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
 
 
+def _prefault_host_memory_bytes(numa_node: int | None) -> tuple[int, int, str] | None:
+    """Read the same memory scope for sizing and the locked prefault check."""
+    if numa_node is not None:
+        info = _numa_node_memory_bytes(numa_node)
+        if info is None:
+            return None
+        return (*info, f"NUMA node {numa_node}")
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available), "Host"
+    except Exception:
+        return None
+
+
 def host_prefault_share(
-    *, numa_node: int, ranks_on_numa_node: int, nprocs_per_node: int
+    *, numa_node: int | None, ranks_on_numa_node: int, nprocs_per_node: int
 ) -> tuple[int, str] | None:
     """Split each shared limit after setting aside its prefault reserve once."""
     shares = []
-    node = _numa_node_memory_bytes(numa_node)
-    if node is not None:
-        total, available = node
+    host_ranks = ranks_on_numa_node if numa_node is not None else nprocs_per_node
+    for limit, ranks in (
+        (_prefault_host_memory_bytes(numa_node), host_ranks),
+        (_cgroup_hard_memory_bytes(), nprocs_per_node),
+    ):
+        if limit is None:
+            continue
+        total, available, scope = limit
         room = max(0, available - _prefault_reserve_bytes(total))
-        shares.append(
-            (room // ranks_on_numa_node, f"NUMA node {numa_node} prefault budget")
-        )
-    cgroup = _cgroup_hard_memory_bytes()
-    if cgroup is not None:
-        total, available, scope = cgroup
-        room = max(0, available - _prefault_reserve_bytes(total))
-        shares.append((room // nprocs_per_node, f"{scope} prefault budget"))
+        shares.append((room // ranks, f"{scope} prefault budget"))
     return min(shares, default=None)
 
 
@@ -216,23 +238,10 @@ def check_host_memory_available(
     """
     if required_bytes <= 0:
         return
-    checks: list[tuple[int, int, str]] = []
-    if numa_node is not None:
-        info = _numa_node_memory_bytes(numa_node)
-        if info is not None:
-            checks.append((info[0], info[1], f"NUMA node {numa_node}"))
-    else:
-        try:
-            import psutil
-
-            vm = psutil.virtual_memory()
-            checks.append((int(vm.total), int(vm.available), "Host"))
-        except Exception:
-            pass
-    cgroup_info = _cgroup_hard_memory_bytes()
-    if cgroup_info is not None:
-        checks.append(cgroup_info)
-    for total_bytes, available_bytes, scope in checks:
+    for limit in (_prefault_host_memory_bytes(numa_node), _cgroup_hard_memory_bytes()):
+        if limit is None:
+            continue
+        total_bytes, available_bytes, scope = limit
         if total_bytes <= 0:
             continue
         reserve_bytes = _prefault_reserve_bytes(total_bytes)
@@ -296,6 +305,147 @@ def host_register_enabled() -> bool:
     ]
 
 
+def pinned_pages_movable() -> bool:
+    """Whether the PyTorch pinned allocator's buffers are movable host pages.
+
+    True when the allocator page-locks by registration (the ROCm launcher's
+    default, ``ROCM_HOST_REGISTRATION_DEFAULT`` in
+    ``tokenspeed.runtime.utils.launcher``) on a platform whose registered
+    pages the kernel can still migrate.
+    """
+    import torch
+    from tokenspeed_kernel.platform import current_platform
+
+    if (
+        not current_platform().registered_host_pages_movable
+        or torch.cuda.get_allocator_backend() != "native"
+    ):
+        return False
+    settings = torch.cuda.memory._snapshot()["allocator_settings"]
+    return bool(
+        settings.get(
+            "pinned_use_cuda_host_register",
+            settings.get("pinned_use_hip_host_register", False),
+        )
+    )
+
+
+def _mapping_huge_page_bytes(address: int) -> tuple[int, int]:
+    """``(size, AnonHugePages)`` in bytes of the mapping that holds ``address``."""
+    inside, size, huge = False, 0, 0
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            field = line.split()
+            if "-" in field[0] and not field[0].endswith(":"):
+                low, high = (int(bound, 16) for bound in field[0].split("-"))
+                if inside:
+                    break
+                inside, size = low <= address < high, high - low
+            elif inside and field[0] == "AnonHugePages:":
+                huge = int(field[1]) << 10
+    return size, huge
+
+
+def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
+    """Back the 2 MiB-aligned interior of a movable pinned ``buffer`` with
+    transparent huge pages before it serves.
+
+    Compaction migrates movable 4 KiB pages but not huge pages, and each
+    migration of a registered page suspends the rank's GPU queues while the
+    driver revalidates the whole registration: seconds for a large Host
+    cache. The launcher already has glibc map such buffers with huge pages;
+    the pages faulted while the host had no free huge page stay 4 KiB, and
+    ``MADV_COLLAPSE`` (Linux 6.1+) replaces them now. It fails while no free
+    huge page can be made, which the reclaim it starts can change, so it is
+    retried a few times a second apart; a few hundred MiB left in 4 KiB pages
+    still cost their rank a multi-second stall each time compaction moves one.
+
+    Args:
+        buffer: A pinned CPU tensor from the PyTorch allocator, whose pages
+            ``pinned_pages_movable`` says are movable.
+        purpose: Names the buffer in the log.
+
+    A kernel without ``MADV_COLLAPSE`` (before Linux 6.1) only warns: the
+    launcher's registration default needs it, so only an explicitly chosen
+    registration gets here, and its 4 KiB pages stay movable.
+
+    Raises:
+        OSError: ``MADV_COLLAPSE`` failed for a reason other than finding no
+            free huge page (``EAGAIN``, ``ENOMEM``), which is logged instead
+            with the coverage reached.
+    """
+    import time
+
+    # Imported here: tokenspeed.runtime.utils imports this module, so a
+    # module-level import would be circular.
+    from tokenspeed.runtime.utils import launcher
+
+    start = buffer.data_ptr()
+    stop = start + buffer.numel() * buffer.element_size()
+    begin = -(-start // _HUGE_PAGE_BYTES) * _HUGE_PAGE_BYTES
+    end = stop // _HUGE_PAGE_BYTES * _HUGE_PAGE_BYTES
+    if end <= begin:
+        return
+    if not launcher.kernel_supports_madv_collapse(launcher.KERNEL_OSRELEASE):
+        logger.warning(
+            f"{purpose}: this kernel has no MADV_COLLAPSE (Linux 6.1+), so the "
+            "pages faulted without a free huge page stay 4 KiB, and each "
+            "migration of one will stall this rank"
+        )
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    began = time.monotonic()
+    for attempt in range(1, _COLLAPSE_ATTEMPTS + 1):
+        failed = libc.madvise(
+            ctypes.c_void_p(begin), ctypes.c_size_t(end - begin), _MADV_COLLAPSE
+        )
+        error = ctypes.get_errno() if failed else 0
+        if error not in (errno.EAGAIN, errno.ENOMEM) or attempt == _COLLAPSE_ATTEMPTS:
+            break
+        time.sleep(_COLLAPSE_RETRY_SECONDS)
+    size, huge = _mapping_huge_page_bytes(start)
+    coverage = (
+        f"{huge / (1 << 30):.1f} of {size / (1 << 30):.1f} GiB in huge pages "
+        f"after {attempt} MADV_COLLAPSE calls in {time.monotonic() - began:.1f} s"
+    )
+    if error in (errno.EAGAIN, errno.ENOMEM):
+        logger.warning(
+            f"{purpose}: {coverage}; MADV_COLLAPSE found no free huge page for the "
+            f"rest ({os.strerror(error)}), whose migrations will stall this rank"
+        )
+    elif error:
+        raise OSError(error, f"MADV_COLLAPSE of {purpose} failed: {os.strerror(error)}")
+    else:
+        logger.info(f"{purpose}: {coverage}")
+
+
+class HostCacheSleep:
+    """Registered pools owned by one rank, released after its scheduler clears."""
+
+    def __init__(self, numa_node: int | None):
+        self.numa_node = numa_node
+        self._buffers: list[_RegisteredHostBuffer] = []
+
+    def track(self, backing: _RegisteredHostBuffer) -> None:
+        self._buffers.append(backing)
+
+    def release(self) -> None:
+        """The caller must fence the device and all transfers first."""
+        for backing in self._buffers:
+            backing.release(synchronized=True)
+
+    def restore(self) -> None:
+        """Re-pin empty pages at the same addresses before the rank can wake."""
+        restore_registered_host_buffers(
+            [
+                (str(i), buf)
+                for i, buf in enumerate(self._buffers)
+                if buf._state != "pinned"
+            ],
+            numa_node=self.numa_node,
+        )
+
+
 def allocate_host_buffer(
     nbytes: int,
     *,
@@ -306,6 +456,7 @@ def allocate_host_buffer(
     chunk_alignment_bytes: int = mmap.PAGESIZE,
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
+    sleep_buffers: HostCacheSleep | None = None,
 ):
     """Allocate pinned uint8 storage, optionally returning a 4 KiB-aligned view.
 
@@ -317,6 +468,8 @@ def allocate_host_buffer(
     retry, respect ``chunk_alignment_bytes``; the last chunk may be shorter.
     NUMA-bound mappings are prefaulted before pinning. Set ``prefault`` to
     prefault under the current memory policy when no node is specified.
+    Mappings tracked by ``sleep_buffers`` always prefault so each wake checks
+    the current memory budget under the same lock as initial allocation.
     """
     import torch
 
@@ -336,12 +489,20 @@ def allocate_host_buffer(
             numa_node=numa_node,
             chunk_alignment_bytes=chunk_alignment_bytes,
             min_chunk_bytes=min_chunk_bytes,
-            prefault=prefault,
+            prefault=prefault or sleep_buffers is not None,
         )
+        if sleep_buffers is not None:
+            sleep_buffers.track(backing)
         return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
+    if sleep_buffers is not None:
+        raise ValueError("Host cache sleep requires registered buffers")
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
+        if pinned_pages_movable():
+            collapse_to_huge_pages(
+                backing, purpose=f"{nbytes / 1e9:.2f} GB pinned Host buffer"
+            )
     if not align:
         return backing
     offset = (-backing.data_ptr()) % HOST_BUFFER_ALIGNMENT_BYTES
@@ -693,9 +854,7 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
     if numa_node is None:
         yield
         return
-    numa = _load_libnuma()
-    if numa is None:
-        raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
+    numa = _numa_library(numa_node)
     word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
     # The kernel reads and writes maxnode - 1 bits of a mask.
     maxnode = _NODE_MASK_BITS + 1
@@ -703,15 +862,51 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
     saved = (ctypes.c_ulong * (_NODE_MASK_BITS // word_bits))()
     if numa.get_mempolicy(ctypes.byref(mode), saved, maxnode, None, 0):
         raise OSError(ctypes.get_errno(), "get_mempolicy failed")
-    bound = (ctypes.c_ulong * len(saved))()
-    bound[numa_node // word_bits] = 1 << (numa_node % word_bits)
-    if numa.set_mempolicy(_MPOL_BIND, bound, maxnode):
-        raise OSError(ctypes.get_errno(), f"binding to NUMA node {numa_node} failed")
+    _bind_to_node(numa, numa_node)
     try:
         yield
     finally:
         if numa.set_mempolicy(mode.value, saved, maxnode):
             raise OSError(ctypes.get_errno(), "restoring the memory policy failed")
+
+
+def bind_pages_to_node(numa_node: int) -> None:
+    """Bind the pages this thread and the threads it starts later allocate to ``numa_node``.
+
+    A worker binds when it pins its CPUs, before it creates its CUDA context.
+    Unbound, its allocations prefer the node and fall back to the other one
+    once the node's free memory runs out, which weight reads filling the
+    page cache can do at any point of the startup or of serving when the
+    kernel does not reclaim per node (``vm.zone_reclaim_mode`` 0). Bound,
+    the node reclaims its page cache instead.
+    """
+    _bind_to_node(_numa_library(numa_node), numa_node)
+
+
+def numa_binding_available() -> bool:
+    """Whether this process may bind Host memory to a node: libnuma is present and
+    the memory-policy calls are permitted, which a container's default seccomp
+    profile denies without ``CAP_SYS_NICE``."""
+    numa = _load_libnuma()
+    if numa is None:
+        return False
+    mode = ctypes.c_int()
+    return numa.get_mempolicy(ctypes.byref(mode), None, 0, None, 0) == 0
+
+
+def _numa_library(numa_node: int) -> ctypes.CDLL:
+    numa = _load_libnuma()
+    if numa is None:
+        raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
+    return numa
+
+
+def _bind_to_node(numa: ctypes.CDLL, numa_node: int) -> None:
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    bound = (ctypes.c_ulong * (_NODE_MASK_BITS // word_bits))()
+    bound[numa_node // word_bits] = 1 << (numa_node % word_bits)
+    if numa.set_mempolicy(_MPOL_BIND, bound, _NODE_MASK_BITS + 1):
+        raise OSError(ctypes.get_errno(), f"binding to NUMA node {numa_node} failed")
 
 
 def registered_host_bytes(nbytes: int) -> int:
@@ -763,9 +958,17 @@ def _host_register_lock(filename: str = "tokenspeed-host-register.lock"):
     import fcntl
 
     uid = os.getuid()
+    fallback_dir = f"/tmp/tokenspeed-host-register-{uid}"
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    directory = xdg or f"/tmp/tokenspeed-host-register-{uid}"
-    directory_fd = _open_private_lock_dir(directory, uid, allow_subdir=bool(xdg))
+    if xdg:
+        try:
+            directory_fd = _open_private_lock_dir(xdg, uid, allow_subdir=True)
+        except FileNotFoundError:
+            # Containers may inherit a host XDG_RUNTIME_DIR whose parent
+            # directory (for example /run/user) does not exist inside them.
+            directory_fd = _open_private_lock_dir(fallback_dir, uid, allow_subdir=False)
+    else:
+        directory_fd = _open_private_lock_dir(fallback_dir, uid, allow_subdir=False)
     try:
         fd = os.open(
             filename,

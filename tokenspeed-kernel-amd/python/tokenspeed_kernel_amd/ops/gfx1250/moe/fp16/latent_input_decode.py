@@ -39,6 +39,7 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_stores
+from tokenspeed_kernel_amd._scratch import warmed_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16._common import (
     _is_packed_projection_view,
@@ -49,8 +50,6 @@ _ROUTER_N = 896
 _LATENT_N = 3584
 _SHARED_N = 768
 _TOTAL_N = _ROUTER_N + _LATENT_N + 2 * _SHARED_N
-
-_counter_cache: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
 def _decode_launch_metadata(grid, kernel, args):
@@ -498,16 +497,11 @@ def _get_counters(device: torch.device, count: int) -> torch.Tensor:
     including graph replays, can therefore share it; launches on different
     streams may overlap, so each stream gets its own buffer.
     """
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    stream = triton.runtime.driver.active.get_current_stream(index)
-    key = (index, stream, count)
-    counters = _counter_cache.get(key)
-    if counters is None:
-        counters = torch.zeros((count,), dtype=torch.int32, device=device)
-        # Never retain an allocation from a graph-private pool.
-        if not torch.cuda.is_current_stream_capturing():
-            _counter_cache[key] = counters
-    return counters
+    return warmed_stream_scratch(
+        ("latent_input_counters", count),
+        device,
+        lambda: torch.zeros((count,), dtype=torch.int32, device=device),
+    )
 
 
 @dataclass(frozen=True)

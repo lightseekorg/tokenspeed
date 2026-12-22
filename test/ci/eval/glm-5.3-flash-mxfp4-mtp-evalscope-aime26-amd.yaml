@@ -12,7 +12,7 @@ model_sources:
   - python/tokenspeed/runtime/models/glm53_flash.py
 runner:
   labels:
-    - amd-mi35x-4gpu-test
+    - amd-mi350-4gpu
 env:
   CI: "true"
 install:

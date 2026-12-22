@@ -1,10 +1,8 @@
 # Numerics envelopes
 
-`--numerics` names, at launch level, the numerical contract a deployment
-promises. Every capability under it exists as an individual switch; the
-envelope's whole job is to keep the set coherent, because RL rollout
-introduced a class of deployment where one missing switch silently
-invalidates the training signal.
+`--numerics` selects the numerical contract a deployment promises. It keeps
+kernel selection and launch settings consistent across the deployment. A
+missing batch-invariance requirement can change an RL rollout's training signal.
 
 ## The contract
 
@@ -145,7 +143,7 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │                                   route's stochastic kernels resolve them
 │                                   in batch-shape-dependent reduction order;
 │                                   backends without the overlay are refused.
-│                                   Under --enable-speculative-sampling the
+│                                   With chain speculation the
 │                                   draft proposal is one more per-request
 │                                   stream: Gumbel-max noise keyed by the
 │                                   request's seed, the committed frontier
@@ -192,9 +190,12 @@ Every selection point that pins a batch-invariant leaf tests `numerics in
 BITWISE_ENVELOPES`, never the one name, so an envelope added above
 rl-bitwise would inherit every pin.
 
-Unquantized FP16/BF16 MoE on `flashinfer_cutlass` defaults to GEMM2 atomic
-expert combine. `--no-moe-cutlass-fused-finalize` selects a separate finalize
-reduction for both target and draft; `rl-bitwise` forces fusion off. The
+Unquantized FP16/BF16 MoE on `flashinfer_cutlass`, NVFP4 SiTU MoE on
+`flashinfer_cutedsl`, and MXFP4 ClampedRelu2 MoE on `flashinfer_cutedsl` up to
+1024 tokens on SM103 (always below SM103) default to GEMM2 atomic expert
+combine, so the expert sum is not run-to-run reproducible.
+`--no-moe-cutlass-fused-finalize` selects a separate finalize reduction for both
+target and draft; `rl-bitwise` forces fusion off. The
 setting is fixed in each expert plan before warmup and CUDA graph capture.
 
 <a id="alignmenttrainer"></a>
@@ -264,9 +265,10 @@ construction error. The hook receives the resolved launch
 can name the plane its leaves score under `server_args.numerics` and keep
 the FP8 plane under `auto`. The ordinary recipe plans that plane, the
 pool writes keys in the plane's own dtype and never converts between the
-two, and `dsa_decode_topk` / `dsa_prefill_topk` read `index_k_format` and
-`index_k_layout` off the plane's dtype and shape, so a bf16 plane selects
-only a leaf declaring `index_k_format={"bf16"}` (the kernel package's DSA
+two. Decode plans select for the configured format and layout and validate
+the actual plane on each call. Prefill reads both traits from the plane's
+dtype and shape. A bf16 plane selects only a leaf declaring
+`index_k_format={"bf16"}` (the kernel package's DSA
 README has the table); the GLM-5.3-Flash recipe plans pooled `fp8_scaled`
 rows and refuses any other plane. `candidate_lens_cpu` reaches every top-k
 leaf registered with the `candidate_lens_cpu` feature and no other. Index
@@ -469,30 +471,30 @@ provider's declaration covers its internal choices across the varying rows.
 `plan_dsa_topk` and `plan_mla_project_value` offer the same contract for the
 DSA indexer top-k and the MLA value projection: the index-key format, head
 geometry and slot order are static, while request counts and history lengths
-vary without provider selection. These operators run inside the model, so the
-model builds their plans and passes them in (`kernel_plan=` on
-`dsa_prefill_topk` / `dsa_decode_topk`, `plan=` on `mla_project_value`). No
-in-tree model plans them yet, since none is verified under `rl-bitwise` (see
-the [per-model verification criteria](#acceptance)); out-of-tree models that
-are verified are the current callers.
+vary without provider selection. For replicated DSA decode, the backend
+pins one top-k scorer for a batch-invariant indexer during initialization.
+It passes that `KernelPlan` to `dsa_plan` on every forward to validate the
+width and refresh any GPU schedule for the pinned provider. Layers call
+`dsa_decode_topk(plan=...)` with the resulting forward plan. They must use
+the pinned query and weight formats even if the scorer supports others.
+Prefill and MLA value projection retain their model-owned plans
+(`kernel_plan=` on `dsa_prefill_topk`, `plan=` on `mla_project_value`).
+Out-of-tree models using `kernel_plan=` on `dsa_decode_topk` must move the
+pin to `dsa_plan` and pass only the forward plan at execution. Binding a
+scorer alone does not establish a model's `rl-bitwise` verification
+(see the [per-model verification criteria](#acceptance)).
 Plans for different operators or phases still require cross-phase numerical
 acceptance; an individual capability declaration does not establish that.
 
-<a id="draft-forward-batch-invariance---enable-draft-forward-batch-invariant"></a>
-### Draft forward batch invariance (`--enable-draft-forward-batch-invariant`)
+### Draft forward batch invariance
 
-Under `--enable-speculative-sampling` a DFLASH draft's tokens enter the served
-trajectory, so the draft's rows must not move with the batch. Two of its
-operators do, and the flag replaces them. It is off by default, also under
-`rl-bitwise`; with it off the draft keeps the adaptive attention leaf and the
-library GEMM.
-
-**The flag needs a bitwise envelope** (`--numerics rl-bitwise`) and is refused
-under `auto`. It replaces those two operators only. The draft's other GEMMs
-(`fc`, the query side of `qkv_proj`, `o_proj`, the MLP, the head projection)
-plan batch-invariantly under a bitwise envelope alone; under `auto` they use
-the library GEMM, whose row bits follow the batch's row count, so the drafted
-tokens would still depend on the co-batch.
+With `--speculative-algorithm DFLASH`, `--numerics rl-bitwise` requires a
+batch-invariant draft forward on every worker. The draft's sampled tokens and
+proposal probabilities affect the served trajectory. Its decode attention and
+context KV projection therefore follow the same numerical envelope as `fc`,
+`qkv_proj`, `o_proj`, the MLP and the output head. No separate switch is needed.
+Under `auto` the draft keeps adaptive attention and the ordinary GEMM path.
+Both modes record the proposal distribution for rejection sampling.
 
 **A batch-invariant `gemm.mm` leaf must exist for the draft's dtype.** The
 per-layer K|V slice is planned at construction with
@@ -504,29 +506,23 @@ comes from outside the tree; without one the planning fails when the draft
 model is built and the launch stops, as for any other missing provider (see
 [Initialization-time kernel plans](#initialization-time-kernel-plans)).
 
-**Supported and verified: a DFLASH GQA draft whose layers all use a sliding
-window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
-window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops
-the launch when the draft model is built: another speculative algorithm, a
-DFlash2 or DSpark draft, an MLA draft, a draft with a full-attention layer, a
-quantized draft. None of these is verified.
+**Supported draft geometry.** Bitwise DFLASH requires unquantized GQA with
+sliding attention in every layer. The tested H200 configuration has 32 query
+heads, 8 KV heads, head dimension 128, a 1024-token window, a 16-token sink
+and verify width 8. Model construction rejects DFlash2, MLA, full-attention
+layers and quantized draft weights under this contract. DSpark shares the
+model base class and retains its own numerical policy.
 
-**The drafter attention backend must serve the flag.** Only `mha` and `triton`
-do. The MHA leaf reads the flag and passes it to every decode call, but the one
-decode kernel declaring `batch_invariant` is registered under the Triton
-solution, so a leaf pinned to `fa3`, `fa4` or `flashinfer` would fail kernel
-selection at its first draft decode. The leaf declares this as
-`supports_draft_forward_batch_invariance`, narrowed by its pinned solution as
-`supports_layer_window_sink` is, and `DFlash` checks it when it is built.
-`trtllm` and QSA do not read the flag, so their decode would stay
-batch-dependent while the K|V plan and the per-layer write follow it. In each
-case the launch stops. The check names the cause when the drafter's backend came
-from the target's `--attention-backend`, which the drafter takes only when
-`--drafter-attention-backend` is unset.
+**Attention backend.** Select `--drafter-attention-backend mha` or `triton`.
+If omitted, the drafter inherits `--attention-backend`. Only the Triton
+solution declares `batch_invariant` for draft decode. The MHA backend narrows
+`supports_draft_forward_batch_invariance` according to its pinned solution.
+DFlash checks that capability at construction and rejects `fa3`, `fa4`,
+`flashinfer`, `trtllm` and QSA before the first draft decode.
 
-* **Attention.** `mha_decode_with_kvcache` takes a required `batch_invariant`
-  argument, which the draft's `MHAAttnBackend` sets from the flag (the target's
-  backend does not). It selects the `triton_invariant_mha_decode_with_kvcache`
+* **Attention.** For a bitwise DFLASH draft, `MHAAttnBackend` passes
+  `batch_invariant=True` to `mha_decode_with_kvcache`. Target attention keeps
+  its existing policy. The draft selects the `triton_invariant_mha_decode_with_kvcache`
   leaf, which folds each row's keys in index order in one program, in place of
   the adaptive leaf whose key-split count follows the batch and SM count;
   selection fails rather than falling back, and no split schedule is passed.
@@ -536,26 +532,20 @@ from the target's `--attention-backend`, which the drafter takes only when
   128K keys takes 5x to 12x at batch 1 (the
   [invariant decode implementation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/mha/_triton/invariant_decode.py)
   lists the measurements). It takes no logit cap and no q/k/v scales.
-* **Context K|V write.** The write multiplies the round's context rows, a count
-  the accepted lengths and the co-batch decide, by the draft's `qkv_proj`.
-  `DFlashAttention` plans the per-layer slice through
-  `plan_dense_gemm(batch_invariant=True)` at construction, so an unmet flag stops
-  the launch. Every round writes through the per-layer path: the stacked fused
-  write is off under the flag. Without the flag a round takes the fused write
-  when no prefill shares it, and that write rounds K once where the per-layer
-  write rounds it after the norm and again after the rotation. Left on, a
-  request's cache rows would follow whether another request prefills in its
-  round. The fused write needs one GEMM and one kernel launch for all layers;
-  the per-layer write needs a GEMM, a norm, a rotation and a scatter per layer.
-
-The flag changes these two operators only. The draft's other operators get
-their batch invariance from the numerics envelope.
+* **Context KV write.** `DFlashAttention` plans each layer's KV slice of
+  `qkv_proj` with `plan_dense_gemm(batch_invariant=True)`. Compatible layers
+  can share a stacked projection using the same capability. Each layer still
+  applies key normalization and rotation with the same rounding boundaries
+  in mixed and decode-only rounds. The separate decode-only fused write
+  rounds K once and is disabled under bitwise numerics. Otherwise a request's
+  cached keys could change when a prefill joins its batch.
 
 A planned attention leaf that can be recorded into a CUDA graph also declares
 the `cuda_graph` feature. `MLAAttnBackend` and `DSABackend` derive their graph
-support from the leaves they planned (`CudaGraphSupport.from_plans`), so a
-leaf without the feature runs eagerly instead of being captured; startup logs
-which backend disabled which graph.
+support from the leaves they planned (`CudaGraphSupport.from_plans`).
+For DSA decode, both the pinned indexer and the sparse core must allow
+capture. A leaf without the feature runs eagerly. Startup logs which
+backend disabled which graph.
 
 ### Absorbed MLA
 
@@ -769,8 +759,7 @@ roles: run a fixed prompt set under rl-bitwise twice, once plainly and once
 with `--debug-force-retraction-interval N` so every request is retracted at
 least once (several times for the longest), and assert `output_ids` and
 `output_token_logprobs` equal element-wise. The set includes a
-prompt-logprob request, an MTP configuration with
-`--enable-speculative-sampling` at temperature 1 (so the stash and the `q`
+prompt-logprob request, an MTP configuration at temperature 1 (so the stash and the `q`
 path are exercised), a `Prefilling` victim through a negative interval, and
 on PD the decode node forced. An L3 prefetch that lands short is outside
 this oracle and needs none: it happens before the request is admitted, and

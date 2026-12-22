@@ -33,6 +33,7 @@ import itertools
 from dataclasses import dataclass
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.attention.gdn import validate_replay_commit_args
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -115,10 +116,6 @@ def build_mamba2_chunk_metadata(
         last_chunk_indices=upload(last_chunk_indices),
         seq_idx=upload(seq_idx),
     )
-
-
-def _signature(x: torch.Tensor):
-    return format_signature(x=dense_tensor_format(x.dtype))
 
 
 def _check_ssd_operands(
@@ -269,7 +266,7 @@ def mamba2_chunk_scan(
     kernel = select_kernel(
         "attention",
         "mamba2_chunk_scan",
-        _signature(x),
+        attention_format_signature(x=x),
         traits={},
         solution=solution,
         override=override,
@@ -357,7 +354,7 @@ def mamba2_state_update(
     kernel = select_kernel(
         "attention",
         "mamba2_state_update",
-        _signature(x),
+        attention_format_signature(x=x),
         traits={},
         solution=solution,
         override=override,
@@ -489,7 +486,7 @@ def mamba2_verify_scan(
     kernel = select_kernel(
         "attention",
         "mamba2_verify_scan",
-        _signature(x),
+        attention_format_signature(x=x),
         traits={},
         solution=solution,
         override=override,

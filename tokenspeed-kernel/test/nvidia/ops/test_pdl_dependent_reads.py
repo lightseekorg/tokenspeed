@@ -54,8 +54,8 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     gather_index_k_workspace,
     local_topk_to_global_slots,
     mark_forced_initial_local_logits,
+    prefill_topk_to_global_slots,
     quantize_index_query_weights,
-    workspace_topk_to_global_slots,
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     triton_dsa_decode,
@@ -67,9 +67,11 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     dspark_rows,
     dspark_workspace,
     global_rope_scatter,
+    has_rmsnorm_quantize_fp8_group32_swa_scatter,
     index_key_norm_rope,
     index_key_norm_rope_scatter,
     index_query_rope_quant,
+    rmsnorm_quantize_fp8_group32_swa_scatter,
     rope_pad_query,
     rope_quantize_fp8_grouped,
     swa_rope_scatter,
@@ -446,6 +448,42 @@ def _case_dsv41_swa_rope_scatter():
     return real, run
 
 
+def _case_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter():
+    torch.manual_seed(115)
+    tokens = 64
+    real = torch.randn(tokens, 1280 + 512, dtype=torch.bfloat16, device=DEVICE)
+    if not has_rmsnorm_quantize_fp8_group32_swa_scatter(real[:, :1280]):
+        pytest.skip("fused q-norm + SWA scatter kernel is not registered here")
+    q_weight = torch.randn(1280, dtype=torch.bfloat16, device=DEVICE)
+    swa_weight = torch.randn(512, dtype=torch.bfloat16, device=DEVICE)
+    positions = torch.arange(tokens, device=DEVICE)
+    slots = torch.arange(64, 128, dtype=torch.int32, device=DEVICE)
+    cache = _dsv41_cos_sin_cache()
+
+    def run(qkv):
+        qr, swa = qkv.split((1280, 512), dim=-1)
+        field = torch.empty(2, 64, 528, dtype=torch.uint8, device=DEVICE)
+        norm, codes, scales = rmsnorm_quantize_fp8_group32_swa_scatter(
+            qr,
+            q_weight,
+            1e-6,
+            "packed",
+            True,
+            swa,
+            positions,
+            cache,
+            field,
+            slots,
+            "swa",
+            swa_weight,
+            1e-6,
+            None,
+        )
+        return (norm, codes, scales.contiguous(), field[1].contiguous())
+
+    return real, run
+
+
 def _case_dsv41_compressor_pool():
     torch.manual_seed(114)
     tokens = 32
@@ -637,16 +675,18 @@ def _case_dsa_local_topk_to_global_slots():
     return real, run
 
 
-def _case_dsa_workspace_topk_to_global_slots():
+def _case_dsa_prefill_topk_to_global_slots():
     torch.manual_seed(203)
     rows, topk, total_slots = 8, 48, 256
     real = torch.randint(0, total_slots, (rows, topk), dtype=torch.int32, device=DEVICE)
     kv_workspace_slots = torch.arange(total_slots, dtype=torch.int64, device=DEVICE) * 3
+    row_starts = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
 
-    def run(workspace_indices):
+    def run(positions):
         return (
-            workspace_topk_to_global_slots(
-                workspace_indices=workspace_indices,
+            prefill_topk_to_global_slots(
+                positions=positions,
+                row_starts=row_starts,
                 kv_workspace_slots=kv_workspace_slots,
             ),
         )
@@ -654,7 +694,7 @@ def _case_dsa_workspace_topk_to_global_slots():
     return real, run
 
 
-def _case_dsa_workspace_topk_to_paged_slots():
+def _case_dsa_prefill_topk_to_paged_slots():
     torch.manual_seed(204)
     rows, topk, pages, page_size = 8, 64, 8, 64
     real = torch.randint(
@@ -669,10 +709,10 @@ def _case_dsa_workspace_topk_to_paged_slots():
     row_starts = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
     row_requests = torch.arange(rows, dtype=torch.int32, device=DEVICE)
 
-    def run(workspace_indices):
+    def run(positions):
         return (
-            workspace_topk_to_global_slots(
-                workspace_indices=workspace_indices,
+            prefill_topk_to_global_slots(
+                positions=positions,
                 kv_workspace_slots=kv_workspace_slots,
                 page_table=page_table,
                 page_size=page_size,
@@ -1354,6 +1394,168 @@ def _case_kvcache_index_k_layernorm_rope_fp8_scatter():
     return real, run
 
 
+def _case_dsa_trtllm_cutedsl_schedule():
+    from tokenspeed_kernel import platform as ts_platform
+
+    if not (
+        ts_platform.ArchVersion(10, 0)
+        <= ts_platform.current_platform().arch_version
+        <= ts_platform.ArchVersion(10, 7)
+    ):
+        pytest.skip("requires Blackwell/Rubin")
+    from tokenspeed_kernel.thirdparty.cute_dsl import paged_mqa_logits as paged_mqa
+
+    torch.manual_seed(229)
+    real = torch.tensor(
+        [1024, 512, 2048, 777, 0, 128, 3000, 64], dtype=torch.int32, device=DEVICE
+    )
+    arch = f"sm_{ts_platform.current_platform().arch_version.major}{ts_platform.current_platform().arch_version.minor}a"
+    num_sms = ts_platform.current_platform().sm_count
+
+    def run(seq_lens):
+        return (
+            paged_mqa.compute_paged_mqa_schedule(
+                seq_lens,
+                num_sms=num_sms,
+                num_atoms=1,
+                next_n_atom=6,
+                skip_scoring_up_to=0,
+                enable_pdl=True,
+                arch=arch,
+            ),
+        )
+
+    return real, run
+
+
+def _case_dsa_trtllm_cutedsl_fp4_mqa_logits():
+    from tokenspeed_kernel import platform as ts_platform
+
+    if not (
+        ts_platform.ArchVersion(10, 0)
+        <= ts_platform.current_platform().arch_version
+        <= ts_platform.ArchVersion(10, 7)
+    ):
+        pytest.skip("requires Blackwell/Rubin")
+    from tokenspeed_kernel.thirdparty.cute_dsl import paged_mqa_logits as paged_mqa
+
+    torch.manual_seed(230)
+    reqs, q_len, heads, npages = 4, 6, 32, 8
+    pool = reqs * npages
+    real = torch.randint(
+        0, 255, (reqs * q_len, heads, 64), dtype=torch.uint8, device=DEVICE
+    )
+    q_sf = torch.full(
+        (reqs * q_len, heads), 0x7F7F7F7F, dtype=torch.int32, device=DEVICE
+    )
+    kv_pages = torch.cat(
+        [
+            torch.randint(0, 255, (pool, 64 * 64), dtype=torch.uint8, device=DEVICE),
+            torch.full((pool, 64 * 4), 0x7F, dtype=torch.uint8, device=DEVICE),
+        ],
+        dim=1,
+    ).contiguous()
+    weights = torch.randn(reqs * q_len, heads, dtype=torch.bfloat16, device=DEVICE)
+    bt = torch.arange(pool, dtype=torch.int32, device=DEVICE).view(reqs, npages)
+    sl = torch.full((reqs,), npages * 64, dtype=torch.int32, device=DEVICE)
+    arch = f"sm_{ts_platform.current_platform().arch_version.major}{ts_platform.current_platform().arch_version.minor}a"
+    num_sms = ts_platform.current_platform().sm_count
+    sched = paged_mqa.compute_paged_mqa_schedule(
+        sl,
+        num_sms=num_sms,
+        num_atoms=1,
+        next_n_atom=q_len,
+        skip_scoring_up_to=0,
+        enable_pdl=True,
+        arch=arch,
+    )
+
+    def run(q_codes):
+        return (
+            paged_mqa.fp4_paged_mqa_logits(
+                q_codes,
+                q_sf,
+                kv_pages,
+                weights,
+                bt,
+                sl,
+                page_size=64,
+                q_len_per_req=q_len,
+                max_seq_len=npages * 64,
+                logits_dtype=torch.bfloat16,
+                num_sms=num_sms,
+                enable_pdl=True,
+                arch=arch,
+                schedule_meta=sched,
+                num_atoms=1,
+            ),
+        )
+
+    return real, run
+
+
+def _case_dsa_trtllm_cutedsl_fp8_mqa_logits():
+    from tokenspeed_kernel import platform as ts_platform
+
+    if not (
+        ts_platform.ArchVersion(10, 0)
+        <= ts_platform.current_platform().arch_version
+        <= ts_platform.ArchVersion(10, 7)
+    ):
+        pytest.skip("requires Blackwell/Rubin")
+    from tokenspeed_kernel.thirdparty.cute_dsl import paged_mqa_logits as paged_mqa
+
+    torch.manual_seed(231)
+    reqs, q_len, heads, npages = 4, 6, 32, 8
+    pool = reqs * npages
+    real = torch.randn(
+        reqs * q_len, heads, 128, dtype=torch.bfloat16, device=DEVICE
+    ).to(torch.float8_e4m3fn)
+    kv_pages = torch.cat(
+        [
+            torch.randint(0, 255, (pool, 64 * 128), dtype=torch.uint8, device=DEVICE),
+            torch.full((pool, 64 * 4), 0x7F, dtype=torch.uint8, device=DEVICE),
+        ],
+        dim=1,
+    ).contiguous()
+    weights = torch.randn(reqs * q_len, heads, dtype=torch.bfloat16, device=DEVICE)
+    bt = torch.arange(pool, dtype=torch.int32, device=DEVICE).view(reqs, npages)
+    sl = torch.full((reqs,), npages * 64, dtype=torch.int32, device=DEVICE)
+    arch = f"sm_{ts_platform.current_platform().arch_version.major}{ts_platform.current_platform().arch_version.minor}a"
+    num_sms = ts_platform.current_platform().sm_count
+    sched = paged_mqa.compute_paged_mqa_schedule(
+        sl,
+        num_sms=num_sms,
+        num_atoms=1,
+        next_n_atom=q_len,
+        skip_scoring_up_to=0,
+        enable_pdl=True,
+        arch=arch,
+    )
+
+    def run(q_fp8):
+        return (
+            paged_mqa.fp8_paged_mqa_logits(
+                q_fp8,
+                kv_pages,
+                weights,
+                bt,
+                sl,
+                page_size=64,
+                q_len_per_req=q_len,
+                max_seq_len=npages * 64,
+                logits_dtype=torch.bfloat16,
+                kv_scale_is_ue8m0=True,
+                num_sms=num_sms,
+                enable_pdl=True,
+                arch=arch,
+                schedule_meta=sched,
+            ),
+        )
+
+    return real, run
+
+
 _CASES = {
     "mhc_post_hc4": _case_mhc_post,
     "mhc_pre_mix_hc4": _case_mhc_pre_mix,
@@ -1367,6 +1569,9 @@ _CASES = {
     "dsv41_index_query_rope_quant": _case_dsv41_index_query_rope_quant,
     "dsv41_global_rope_scatter": _case_dsv41_global_rope_scatter,
     "dsv41_swa_rope_scatter": _case_dsv41_swa_rope_scatter,
+    "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter": (
+        _case_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter
+    ),
     "dsv41_compressor_pool": _case_dsv41_compressor_pool,
     "dsv41_dspark_rows": _case_dsv41_dspark_rows,
     "dsv41_dspark_workspace": _case_dsv41_dspark_workspace,
@@ -1377,8 +1582,8 @@ _CASES = {
     "dsv41_verify_layout": _case_dsv41_verify_layout,
     "dsa_mark_forced_initial_local_logits": _case_dsa_mark_forced_initial_local_logits,
     "dsa_local_topk_to_global_slots": _case_dsa_local_topk_to_global_slots,
-    "dsa_workspace_topk_to_global_slots": _case_dsa_workspace_topk_to_global_slots,
-    "dsa_workspace_topk_to_paged_slots": _case_dsa_workspace_topk_to_paged_slots,
+    "dsa_prefill_topk_to_global_slots": _case_dsa_prefill_topk_to_global_slots,
+    "dsa_prefill_topk_to_paged_slots": _case_dsa_prefill_topk_to_paged_slots,
     "dsa_gather_index_k_workspace": _case_dsa_gather_index_k_workspace,
     "dsa_quantize_index_query_weights": _case_dsa_quantize_index_query_weights,
     "dsa_combine_topk_weights": _case_dsa_combine_topk_weights,
@@ -1396,6 +1601,9 @@ _CASES = {
     "dsa_cute_dsl_owned_selection": _case_dsa_cute_dsl_owned_selection,
     "dsa_cute_dsl_deep_select": _case_dsa_cute_dsl_deep_select,
     "dsa_cute_dsl_deep_select_cluster": _case_dsa_cute_dsl_deep_select_cluster,
+    "dsa_trtllm_cutedsl_schedule": _case_dsa_trtllm_cutedsl_schedule,
+    "dsa_trtllm_cutedsl_fp4_mqa_logits": _case_dsa_trtllm_cutedsl_fp4_mqa_logits,
+    "dsa_trtllm_cutedsl_fp8_mqa_logits": _case_dsa_trtllm_cutedsl_fp8_mqa_logits,
     "dsa_index_k_write_pack_query": _case_dsa_index_k_write_pack_query,
     "dsa_index_k_write_pack_query_mla": _case_dsa_index_k_write_pack_query_mla,
     "kvcache_index_k_block_split_scatter": _case_kvcache_index_k_block_split_scatter,

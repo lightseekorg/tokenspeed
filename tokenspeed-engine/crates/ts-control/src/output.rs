@@ -23,11 +23,12 @@
 
 use std::sync::Arc;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant, SystemTime},
 };
 
-use ts_metrics::PdPhase;
+use bytes::Bytes;
+use ts_metrics::{PdPhase, TpotSample};
 use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
 
 use ts_wire::{output::FinishDetails, SamplingParams};
@@ -44,8 +45,8 @@ use crate::{
 
 type ClassifiedRequestSample = (ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia);
 
-/// Destinations and output clock for one collected TPOT observation.
-type TpotObservation<'a> = (&'a mut Vec<f64>, &'a mut Vec<ClassifiedRequestSample>, f64);
+/// Destination and output clock for one collected TPOT observation.
+type TpotObservation<'a> = (&'a mut Vec<TpotSample>, f64);
 
 const NUMERICAL_ERROR: &str = "Request terminated: numerical corruption (NaN logits or \
      out-of-vocab sample) detected during generation.";
@@ -105,6 +106,8 @@ pub struct ForwardResult {
     /// bootstrap payload a completed prompt's remote decode carries; `None`
     /// on the other roles.
     pub next_input_ids: Option<Vec<Vec<i32>>>,
+    /// P role: final prefill row index to the encoded DFlash bootstrap state.
+    pub draft_bootstrap_rows: BTreeMap<usize, Bytes>,
     /// The data plane's serving-time kernel compilations and their seconds
     /// so far, when the engine exports metrics; this rank's own, so not
     /// shared across a pipeline.
@@ -174,6 +177,11 @@ impl ForwardResult {
         out.option(self.grammar_terminated_at.as_deref(), Writer::i32s);
         out.option(self.input_token_logprobs.as_deref(), Writer::f64s);
         out.option(self.request_ends.as_deref(), Writer::i32s);
+        out.count(self.draft_bootstrap_rows.len());
+        for (&row, state) in &self.draft_bootstrap_rows {
+            out.count(row);
+            out.bytes(state);
+        }
         out.finish()
     }
 
@@ -192,6 +200,9 @@ impl ForwardResult {
         let grammar_terminated_at = reader.option(Reader::i32s)?;
         let input_token_logprobs = reader.option(Reader::f64s)?;
         let request_ends = reader.option(Reader::i32s)?;
+        let draft_bootstrap_rows = (0..reader.count()?)
+            .map(|_| Some((reader.count()?, Bytes::copy_from_slice(reader.bytes()?))))
+            .collect::<Option<_>>()?;
         reader.finish(Self {
             output_tokens,
             output_lengths,
@@ -201,6 +212,7 @@ impl ForwardResult {
             nan_flags,
             request_ends,
             next_input_ids,
+            draft_bootstrap_rows,
             serving_compiles: None,
             grammar_terminated_at,
             input_token_logprobs,
@@ -619,7 +631,7 @@ pub struct OutputProcessor {
     classified_samples: Vec<ClassifiedRequestSample>,
     request_seconds: Vec<f64>,
     decode_seconds: Vec<f64>,
-    tpot_seconds: Vec<f64>,
+    tpot_samples: Vec<TpotSample>,
     e2e_tpot_seconds: Vec<f64>,
     completion_tokens: u64,
     completion_token_samples: Vec<u64>,
@@ -671,7 +683,7 @@ impl OutputProcessor {
             classified_samples: Vec::new(),
             request_seconds: Vec::new(),
             decode_seconds: Vec::new(),
-            tpot_seconds: Vec::new(),
+            tpot_samples: Vec::new(),
             e2e_tpot_seconds: Vec::new(),
             completion_tokens: 0,
             completion_token_samples: Vec::new(),
@@ -687,7 +699,26 @@ impl OutputProcessor {
 
     /// Per-request latency samples and token totals since the last drain.
     pub fn take_request_metrics(&mut self) -> RequestMetrics {
-        RequestMetrics {
+        let (mut request, samples) = self.take_weighted_request_metrics();
+        request.tpot_seconds.reserve(samples.len());
+        for sample in samples {
+            let seconds = sample.interval_seconds / sample.num_tokens as f64;
+            request.tpot_seconds.push(seconds);
+            if let Some(media) = sample.media {
+                request.classified_samples.push((
+                    ts_metrics::RequestMetricKind::Tpot,
+                    seconds,
+                    media,
+                ));
+            }
+        }
+        request
+    }
+
+    /// Drain TPOT chunks separately so the event loop can report each weight
+    /// once without constructing the scalar or classified per-chunk copies.
+    pub(crate) fn take_weighted_request_metrics(&mut self) -> (RequestMetrics, Vec<TpotSample>) {
+        let request = RequestMetrics {
             pd_phase_seconds: std::mem::take(&mut self.pd_phase_seconds),
             peer_stops: std::mem::take(&mut self.peer_stops),
             peer_local_reasons: std::mem::take(&mut self.peer_local_reasons),
@@ -698,14 +729,15 @@ impl OutputProcessor {
             classified_samples: std::mem::take(&mut self.classified_samples),
             request_seconds: std::mem::take(&mut self.request_seconds),
             decode_seconds: std::mem::take(&mut self.decode_seconds),
-            tpot_seconds: std::mem::take(&mut self.tpot_seconds),
+            tpot_seconds: Vec::new(),
             e2e_tpot_seconds: std::mem::take(&mut self.e2e_tpot_seconds),
             completion_tokens: std::mem::take(&mut self.completion_tokens),
             completion_token_samples: std::mem::take(&mut self.completion_token_samples),
             spec_decode_accept_length_samples: std::mem::take(
                 &mut self.spec_decode_accept_length_samples,
             ),
-        }
+        };
+        (request, std::mem::take(&mut self.tpot_samples))
     }
 
     /// Generated tokens committed since the last drain.
@@ -1076,6 +1108,18 @@ impl OutputProcessor {
         self.states.get(rid)
     }
 
+    /// The most recent identity assigned by this processor, or zero before the first request.
+    pub fn last_admission_id(&self) -> u64 {
+        self.admissions
+    }
+
+    /// An aborted request can still be registered until its resources are released.
+    pub fn active_admission_id(&self, rid: &str) -> Option<u64> {
+        self.state(rid)
+            .filter(|state| !state.to_abort && !state.finished())
+            .map(|state| state.admission)
+    }
+
     pub(crate) fn bootstrapped(&mut self, rid: &str) {
         if let Some(timings) = self.states.get_mut(rid).and_then(|s| s.pd_timings.as_mut()) {
             self.pd_phase_seconds.extend(
@@ -1181,12 +1225,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1305,6 +1344,18 @@ impl OutputProcessor {
         state.check_finished(false);
     }
 
+    /// A terminal anchor needs no proposal. Preserve its finish reason and
+    /// any existing cancellation, even when Prefill sent no draft state.
+    pub(crate) fn reject_missing_draft(&mut self, rid: &str) {
+        if let Some(state) = self.states.get_mut(rid).filter(|state| !state.finished()) {
+            state.abort(
+                "first verify requires matching candidates and full FP32 q from remote prefill",
+                true,
+                None,
+            );
+        }
+    }
+
     /// D role: end a request that needs no decode step after its remote
     /// prefill: the prefill node's
     /// token already finished it, or it was aborted while the KV moved.
@@ -1324,12 +1375,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1376,12 +1422,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1445,12 +1486,7 @@ impl OutputProcessor {
             self.stream_interval,
             self.spec_num_tokens,
             self.metrics_enabled,
-            Self::tpot_observation(
-                self.metrics_enabled,
-                self.role,
-                &mut self.tpot_seconds,
-                &mut self.classified_samples,
-            ),
+            Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
         )
         .into_iter()
         .collect();
@@ -1479,12 +1515,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1518,12 +1549,7 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             )
             .into_iter()
             .collect();
@@ -1554,12 +1580,7 @@ impl OutputProcessor {
                     self.stream_interval,
                     self.spec_num_tokens,
                     self.metrics_enabled,
-                    Self::tpot_observation(
-                        self.metrics_enabled,
-                        self.role,
-                        &mut self.tpot_seconds,
-                        &mut self.classified_samples,
-                    ),
+                    Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
                 ));
             } else if state.abort_notify_client {
                 committed.outputs.extend(Self::stream_state(
@@ -1568,12 +1589,7 @@ impl OutputProcessor {
                     self.stream_interval,
                     self.spec_num_tokens,
                     self.metrics_enabled,
-                    Self::tpot_observation(
-                        self.metrics_enabled,
-                        self.role,
-                        &mut self.tpot_seconds,
-                        &mut self.classified_samples,
-                    ),
+                    Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
                 ));
             }
             self.complete_request(&abort.request_id, &state, &mut committed.outputs);
@@ -1859,7 +1875,11 @@ impl OutputProcessor {
             // sampled one is garbage.
             let mid_chunk = !is_decode
                 && batch.extend_prefix_lens[i] + batch.input_lengths[i] < batch.prefill_lengths[i];
-            let nan_flag = result.nan_flags.as_ref().is_some_and(|flags| flags[i] != 0);
+            let flags = result.nan_flags.as_ref().map_or(0, |flags| flags[i]);
+            let nan_flag = flags != 0;
+            // Bit 1 is set by the executor before verification. The device
+            // completes a padding step for this row to preserve batch shape.
+            let invalid_draft = is_decode && flags & 2 != 0;
             let request_end = result.request_ends.as_ref().map_or(0, |ends| ends[i]);
 
             let Some(state) = self.states.get_mut(rid) else {
@@ -1934,16 +1954,23 @@ impl OutputProcessor {
                     timings.record_decode_step(step, prefilling_others);
                 }
             }
-            if is_decode && self.spec_num_tokens.is_some() {
+            // The scheduler needs the padding step, but it verified no draft.
+            if is_decode && self.spec_num_tokens.is_some() && !invalid_draft {
                 committed.stats.spec_decode_slots += 1;
                 committed.stats.spec_accepted_tokens += output_length as i64 - 1;
+                state.spec_verify_ct += 1;
             }
 
             let nan_detected = nan_flag || state.numerical_error_detected;
             if nan_detected && !state.finished() {
-                committed.stats.nan_aborts += 1;
+                let message = if invalid_draft {
+                    "Request terminated: invalid or missing draft proposal during verification."
+                } else {
+                    committed.stats.nan_aborts += 1;
+                    NUMERICAL_ERROR
+                };
                 state.finished_reason = Some(FinishReason::Abort {
-                    message: NUMERICAL_ERROR.to_owned(),
+                    message: message.to_owned(),
                     err_type: AbortCode::NumericalError,
                     status_code: None,
                 });
@@ -1955,10 +1982,9 @@ impl OutputProcessor {
                 if let Some(probs) = model_cumulative_probs.as_mut() {
                     probs.truncate(1);
                 }
-                tracing::warn!(rid, "request terminated: NaN detected in logits");
+                tracing::warn!(rid, "{message}");
             }
             if is_decode && self.spec_num_tokens.is_some() {
-                state.spec_verify_ct += 1;
                 if let Some(limit) = self.physical_context_len {
                     let total =
                         state.prompt_len + state.output_ids.len() as i64 + output_length as i64;
@@ -1982,7 +2008,11 @@ impl OutputProcessor {
             let before = state.output_ids.len();
             // Prefill may sample a token even with no generation budget.
             // Keep it for scheduler feedback, but omit it from client output.
-            let output_ids = if state.max_new_tokens == 0 {
+            let output_ids = if invalid_draft {
+                // Keep scheduler progress, but never stream a dummy token or
+                // score it, advance the grammar, or publish its cache state.
+                &model_ids[..0]
+            } else if state.max_new_tokens == 0 {
                 state.check_finished(hostfunc);
                 &model_ids[..0]
             } else {
@@ -2207,13 +2237,12 @@ impl OutputProcessor {
     }
 
     /// Pair the sample destination with its output clock, only when collected.
-    fn tpot_observation<'a>(
+    fn tpot_observation(
         metrics_enabled: bool,
         role: Role,
-        samples: &'a mut Vec<f64>,
-        classified: &'a mut Vec<ClassifiedRequestSample>,
-    ) -> Option<TpotObservation<'a>> {
-        (metrics_enabled && role != Role::Prefill).then(|| (samples, classified, wall_seconds()))
+        samples: &mut Vec<TpotSample>,
+    ) -> Option<TpotObservation<'_>> {
+        (metrics_enabled && role != Role::Prefill).then(|| (samples, wall_seconds()))
     }
 
     /// The output due from one request this step, at its stream interval,
@@ -2264,13 +2293,13 @@ impl OutputProcessor {
         state.send_token_offset = state.output_ids.len();
         let n_new = output_ids.len();
         if n_new > 0 {
-            if let Some((samples, classified, now)) = tpot_observation {
+            if let Some((samples, now)) = tpot_observation {
                 if let Some(timing) = &mut state.stream_output_timing {
-                    let seconds = (now - timing.last_output).max(0.0) / n_new as f64;
-                    samples.push(seconds);
-                    if let Some(mm) = state.metric_media {
-                        classified.push((ts_metrics::RequestMetricKind::Tpot, seconds, mm));
-                    }
+                    samples.push(TpotSample {
+                        interval_seconds: (now - timing.last_output).max(0.0),
+                        num_tokens: n_new as i64,
+                        media: state.metric_media,
+                    });
                     timing.last_output = now;
                     timing.output_tokens += n_new;
                 } else {
@@ -2368,12 +2397,7 @@ impl OutputProcessor {
                 interval,
                 spec,
                 metrics_enabled,
-                Self::tpot_observation(
-                    self.metrics_enabled,
-                    self.role,
-                    &mut self.tpot_seconds,
-                    &mut self.classified_samples,
-                ),
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
             ) {
                 outputs.push(output);
             }
@@ -2608,6 +2632,7 @@ mod tests {
             // The device ends no request unless a test says so.
             request_ends: Some(vec![0; lengths.len()]),
             next_input_ids: None,
+            draft_bootstrap_rows: BTreeMap::new(),
             serving_compiles: None,
             grammar_terminated_at: None,
             input_token_logprobs: None,
@@ -3337,37 +3362,30 @@ mod tests {
 
     #[test]
     fn classified_tpot_follows_noninitial_output_chunks() {
-        use ts_metrics::RequestMetricKind;
         for mm in [
             ts_metrics::RequestMedia::Text,
             ts_metrics::RequestMedia::Multimodal,
             ts_metrics::RequestMedia::Video,
         ] {
-            let mut state = RequestState::new(vec![1, 2], 10, BTreeSet::new(), true, None, false);
+            let mut p = processor(None);
+            register(&mut p, "r", 2, 10, &[]);
+            let state = p.states.get_mut("r").unwrap();
             state.metric_media = Some(mm);
-            state.output_ids = vec![7];
-            let mut samples = Vec::new();
-            let mut classified = Vec::new();
-            OutputProcessor::stream_state(
-                "r",
-                &mut state,
-                1,
-                None,
-                true,
-                Some((&mut samples, &mut classified, 10.0)),
+            state.output_ids.push(7);
+            stream_at(&mut p, "r", 10.0).unwrap();
+            p.states.get_mut("r").unwrap().output_ids.extend([8, 9]);
+            stream_at(&mut p, "r", 10.5).unwrap();
+            let (request, samples) = p.take_weighted_request_metrics();
+            assert!(request.tpot_seconds.is_empty());
+            assert!(request.classified_samples.is_empty());
+            assert_eq!(
+                samples,
+                [TpotSample {
+                    interval_seconds: 0.5,
+                    num_tokens: 2,
+                    media: Some(mm)
+                }]
             );
-            assert!(samples.is_empty());
-            state.output_ids.extend([8, 9]);
-            OutputProcessor::stream_state(
-                "r",
-                &mut state,
-                1,
-                None,
-                true,
-                Some((&mut samples, &mut classified, 10.5)),
-            );
-            assert_eq!(samples, vec![0.25]);
-            assert_eq!(classified, vec![(RequestMetricKind::Tpot, 0.25, mm)]);
         }
     }
 
@@ -3446,12 +3464,35 @@ mod tests {
             p.stream_interval,
             p.spec_num_tokens,
             p.metrics_enabled,
-            (p.metrics_enabled && p.role != Role::Prefill).then_some((
-                &mut p.tpot_seconds,
-                &mut p.classified_samples,
-                now,
-            )),
+            (p.metrics_enabled && p.role != Role::Prefill).then_some((&mut p.tpot_samples, now)),
         )
+    }
+
+    #[test]
+    fn public_drain_keeps_per_chunk_means_and_classified_samples() {
+        use ts_metrics::{RequestMedia, RequestMetricKind};
+        let mut p = processor(None);
+        register(&mut p, "r", 4, 20, &[]);
+        let state = p.states.get_mut("r").unwrap();
+        state.metric_media = Some(RequestMedia::Video);
+        state.output_ids.push(1);
+        stream_at(&mut p, "r", 100.0).unwrap();
+        p.states.get_mut("r").unwrap().output_ids.extend([2, 3]);
+        stream_at(&mut p, "r", 101.0).unwrap();
+        p.states.get_mut("r").unwrap().output_ids.push(4);
+        stream_at(&mut p, "r", 103.0).unwrap();
+        let request = p.take_request_metrics();
+        assert_eq!(request.tpot_seconds, [0.5, 2.0]);
+        assert_eq!(
+            request.classified_samples,
+            [
+                (RequestMetricKind::Tpot, 0.5, RequestMedia::Video),
+                (RequestMetricKind::Tpot, 2.0, RequestMedia::Video),
+            ]
+        );
+        let (drained, samples) = p.take_weighted_request_metrics();
+        assert!(samples.is_empty());
+        assert!(drained.classified_samples.is_empty());
     }
 
     #[test]
@@ -3476,8 +3517,22 @@ mod tests {
         assert!(stream_at(&mut p, "r", 118.0).unwrap().output_ids.is_empty());
         let state = p.states.remove("r").unwrap();
         p.collect_stream_end(&state, 118.0);
-        let samples = p.take_request_metrics();
-        assert_eq!(samples.tpot_seconds, [2.0, 3.0]);
+        let (samples, tpot_samples) = p.take_weighted_request_metrics();
+        assert_eq!(
+            tpot_samples,
+            [
+                TpotSample {
+                    interval_seconds: 6.0,
+                    num_tokens: 3,
+                    media: None
+                },
+                TpotSample {
+                    interval_seconds: 6.0,
+                    num_tokens: 2,
+                    media: None
+                },
+            ]
+        );
         assert_eq!(samples.e2e_tpot_seconds, [18.0 / 5.0]);
         let drained = p.take_request_metrics();
         assert!(drained.tpot_seconds.is_empty());
@@ -3531,8 +3586,15 @@ mod tests {
         let before = wall_seconds();
         assert!(p.finish_remote_prefill_only("r").outputs.is_empty());
         let after = wall_seconds();
-        let samples = p.take_request_metrics();
-        assert_eq!(samples.tpot_seconds, [3.0]);
+        let (samples, tpot_samples) = p.take_weighted_request_metrics();
+        assert_eq!(
+            tpot_samples,
+            [TpotSample {
+                interval_seconds: 6.0,
+                num_tokens: 2,
+                media: None
+            }]
+        );
         assert_eq!(samples.e2e_tpot_seconds.len(), 1);
         // Only the two tokens actually sent after the bootstrap count.
         assert!(samples.e2e_tpot_seconds[0] >= (before - 100.0) / 2.0);
@@ -4178,6 +4240,8 @@ mod tests {
     fn prompt_logprobs_accumulate_over_chunks_and_ship_once() {
         let mut p = processor(None);
         register_scored(&mut p, "r", vec![5, 6, 7, 8, 9, 10], 1, 0, true);
+        // A shorter chunk ending at logprob_start_len needs no DP scoring.
+        assert!(p.logprob_plan(&batch(&[("r", 1, 0, 6)], 1)).input.is_none());
         // Two chunks, [0, 3) then [3, 6); positions 1..5 are scored.
         let first = batch(&[("r", 3, 0, 6)], 1);
         let plan = p.logprob_plan(&first).input.unwrap();
@@ -4683,6 +4747,7 @@ mod tests {
             nan_flags: Some(vec![0, 1]),
             request_ends: Some(vec![REQUEST_ENDED, 0]),
             next_input_ids: Some(vec![vec![5, 6], vec![]]),
+            draft_bootstrap_rows: BTreeMap::from([(0, Bytes::from_static(&[0, 0, 0, 0, 63]))]),
             serving_compiles: None,
             grammar_terminated_at: Some(vec![-1, 0]),
             input_token_logprobs: Some(vec![-0.5, -2.0]),
@@ -5165,6 +5230,36 @@ mod tests {
         p.mark_abort("early", false);
         register(&mut p, "early", 2, 10, &[]);
         assert!(p.state("early").unwrap().to_abort);
+    }
+
+    #[test]
+    fn invalid_draft_drops_only_the_failed_verify_row() {
+        for flag in [2, 3] {
+            let mut p = processor(Some(3));
+            for rid in ["bad", "ok"] {
+                register(&mut p, rid, 2, 10, &[]);
+                p.commit(&batch(&[(rid, 2, 0, 2)], 1), None, &result(&[3], &[1]))
+                    .unwrap();
+            }
+            let mut step = result(&[4, 0, 0, 5, 6, 7], &[1, 3]);
+            step.nan_flags = Some(vec![flag, 0]);
+            step.output_logprobs = Some(vec![-0.5; 6]);
+            let c = p
+                .commit(&batch(&[("bad", 3, 0, 2), ("ok", 3, 0, 2)], 0), None, &step)
+                .unwrap();
+            assert_eq!(c.released, ["bad"]);
+            assert_eq!(c.outputs[0].finish_reason, Some("abort"));
+            assert!(c.outputs[0].output_ids.is_empty());
+            assert!(c.outputs[0].output_logprobs.is_empty());
+            assert_eq!(c.outputs[0].completion_tokens, 1);
+            assert_eq!(c.outputs[0].spec.map(|(count, _)| count), Some(0));
+            assert_eq!(c.stats.spec_decode_slots, 1);
+            assert_eq!(c.stats.spec_accepted_tokens, 2);
+            assert_eq!(c.outputs[1].output_ids, [5, 6, 7]);
+            assert_eq!(kinds(&c)[0].2, [4]);
+            assert_eq!(kinds(&c)[1].1, ForwardEventKind::Abort);
+            assert_eq!(p.state("ok").unwrap().spec_verify_ct, 1);
+        }
     }
 
     #[test]

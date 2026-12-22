@@ -25,7 +25,12 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.mha import torch_dense_attention
-from utils import assert_no_triton_compile, is_cdna4, move_pages_past_int32
+from utils import (
+    assert_no_triton_compile,
+    is_cdna4,
+    move_pages_past_int32,
+    recorded_triton_launches,
+)
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -999,10 +1004,13 @@ def test_public_ops_select_the_balanced_path_only_with_a_schedule(tmp_path) -> N
     assert names == ["gluon_mha_decode_gfx950", "gluon_mha_decode_balanced_gfx950"]
 
 
-def test_balanced_grid_past_512_items() -> None:
-    """300 requests of two row blocks take more items than the 512 target:
-    every (request, row block) still gets its split."""
-    cache_lens = [(i % 5) * 9 * PAGE_SIZE + 1 + i for i in range(300)]
+def test_balanced_grid_past_the_target() -> None:
+    """More (request, row block) items than _BALANCED_TARGET_PROGRAMS grow the
+    grid past the target: every item still gets its split."""
+    # One query row per request is one row block per KV head; 44 requests
+    # more put 88 items past the target.
+    requests = decode._BALANCED_TARGET_PROGRAMS // VERIFY_KV_HEADS + 44
+    cache_lens = [(i % 5) * 9 * PAGE_SIZE + 1 + i for i in range(requests)]
     inputs = _verify_inputs(cache_lens, 1, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, 41)
     _check_verify(_balanced(inputs), _verify_reference(inputs, -1, None))
 
@@ -1071,7 +1079,6 @@ def test_output_gate_is_bitwise_to_the_separate_gated_norm(
         mha_decode_with_kvcache,
     )
     from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
-    from torch.profiler import ProfilerActivity, profile
 
     cache_lens = [
         [max_seqlen_q + 3, 40 * PAGE_SIZE + 9, 470 * PAGE_SIZE + 33][i % 3]
@@ -1118,13 +1125,12 @@ def test_output_gate_is_bitwise_to_the_separate_gated_norm(
         1e-6,
         False,
     )
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as launched:
         gated = mha_decode_with_kvcache(
             **common, output_gate=gate, output_gate_eps=1e-6
         )
-        torch.cuda.synchronize()
     assert torch.equal(gated.view(rows, -1), expected)
-    assert not any("gated_sigmoid" in event.name for event in prof.events())
+    assert not any("gated_sigmoid" in name for name in launched)
 
 
 # Per-rank heads of a 128-head model over TP16 / TP8 / TP4 / TP2: the separate

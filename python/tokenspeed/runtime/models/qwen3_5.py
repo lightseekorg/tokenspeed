@@ -1231,6 +1231,8 @@ class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
 
 
 class Qwen3_5ForConditionalGeneration(AuxCaptureCausalLMMixin, BaseCausalLM):
+    supports_packed_verify = True
+
     model_cls = Qwen3_5ForCausalLM
 
     def __init__(

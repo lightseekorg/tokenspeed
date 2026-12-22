@@ -16,6 +16,7 @@
 # SOFTWARE.
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 import torch
@@ -24,6 +25,8 @@ from tokenspeed_kernel.selection import KernelPlan, SelectedKernel, select_kerne
 from tokenspeed_kernel.signature import dense_format_signature
 
 __all__ = [
+    "MXFP8Rows",
+    "mxfp8_swizzled_scale_count",
     "dequantize_fp8_block",
     "quantize_fp8",
     "output_fp8_quant_pack",
@@ -42,6 +45,47 @@ __all__ = [
     "silu_and_mul_quantize_fp8_group128",
     "silu_and_mul_quantize_fp8_group32",
 ]
+
+
+def mxfp8_swizzled_scale_count(rows: int, k: int) -> int:
+    """Number of F8_128x4 bytes for [rows, k] activations, including padding."""
+    return -(-rows // 128) * 128 * -(-k // 128) * 4
+
+
+@dataclass(frozen=True)
+class MXFP8Rows:
+    """Group-32 E4M3 activations with row-addressable or F8_128x4 scales.
+
+    Keep both tensor fields visible to CUDA graph breaks. Row-addressable
+    scales may contain several exponents per word. Swizzled scales cover
+    complete 128-row tiles, including their zero padding.
+    """
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+    layout: Literal["rowwise", "swizzled"]
+
+    @classmethod
+    def empty_swizzled(cls, rows: int, width: int, device: torch.device) -> MXFP8Rows:
+        """Allocate codes and swizzled scale storage for a producer to fill."""
+        if width <= 0 or width % 32:
+            raise ValueError("MXFP8 requires whole groups of 32 channels")
+        count = mxfp8_swizzled_scale_count(rows, width)
+        return cls(
+            torch.empty((rows, width), device=device, dtype=torch.float8_e4m3fn),
+            torch.empty(count, device=device, dtype=torch.uint8),
+            "swizzled",
+        )
+
+    def leading(self, rows: int) -> MXFP8Rows:
+        """Select a live prefix, preserving the interleaved scale bands of exact buckets."""
+        if rows == self.codes.shape[0]:
+            return self
+        if not 0 <= rows < self.codes.shape[0]:
+            raise ValueError("MXFP8 row count exceeds the activation")
+        if self.layout == "swizzled":
+            raise ValueError("Swizzled projection scales require an exact row count")
+        return MXFP8Rows(self.codes[:rows], self.scales[:rows], self.layout)
 
 
 def rmsnorm_mxfp4_quant(
@@ -1167,3 +1211,60 @@ def dequantize_fp8_block(codes: torch.Tensor, scales: torch.Tensor) -> torch.Ten
         solution=None,
     )
     return kernel(codes, scales)
+
+
+def nvfp4_to_mxfp8(
+    packed: torch.Tensor,
+    block_scales: torch.Tensor,
+    decode_scales: torch.Tensor,
+    *,
+    solution: str | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Requantize loaded expert weights through BF16 to MXFP8.
+
+    Args:
+        packed: Contiguous uint8 ``[experts, rows, columns/2]`` E2M1 codes,
+            low nibble first. Columns must be divisible by 32.
+        block_scales: Contiguous E4M3 ``[experts, rows, columns/16]`` scales.
+        decode_scales: Contiguous FP32 ``[experts, shards]`` multipliers,
+            one per equal contiguous row shard. Use two shards for separate
+            gate/up scales and one for down projections. These are decode
+            multipliers, not checkpoint encode multipliers.
+        solution: Explicit provider selection, or None for normal selection.
+
+    Returns:
+        E4M3 ``[experts, rows, columns]`` codes and uint8 UE8M0
+        ``[experts, rows, columns/32]`` scales. No BF16 weight-sized staging
+        allocation is retained. Persistent outputs must be allocated within
+        the caller's memory-saver weights region.
+    """
+    if packed.ndim != 3 or packed.dtype != torch.uint8 or min(packed.shape) <= 0:
+        raise ValueError("NVFP4 payload must be a nonempty uint8 [E, N, K/2] tensor")
+    experts, rows, packed_columns = packed.shape
+    columns = packed_columns * 2
+    if (
+        columns % 32
+        or block_scales.dtype != torch.float8_e4m3fn
+        or block_scales.shape != (experts, rows, columns // 16)
+        or decode_scales.dtype != torch.float32
+        or decode_scales.ndim != 2
+        or decode_scales.shape[0] != experts
+        or decode_scales.shape[1] <= 0
+        or rows % decode_scales.shape[1]
+        or any(
+            tensor.device != packed.device or not tensor.is_contiguous()
+            for tensor in (packed, block_scales, decode_scales)
+        )
+    ):
+        raise ValueError(
+            "Expected canonical NVFP4 block scales and per-shard decode scales"
+        )
+    kernel = select_kernel(
+        "quantization",
+        "nvfp4_to_mxfp8",
+        dense_format_signature(("x",), (packed.dtype,)),
+        traits={},
+        solution=solution,
+        override=None,
+    )
+    return kernel(packed, block_scales, decode_scales)

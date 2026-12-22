@@ -34,7 +34,9 @@ across ranks. The supported configurations are:
 - **Inkling2**: Supports static placement only. It does not expose its expert
   weights to `--enable-eplb`.
 - **Kimi-K3**: Supports static placement with attention data parallelism (DP)
-  and EP-only MoE. Use MegaMoE or all-to-all/all-gather dispatch to the local
+  and EP-only MoE, including local DCP groups. Each attention TP rank maps
+  its own slice of tokens to expert slots before dispatch.
+  Use MegaMoE or all-to-all/all-gather dispatch to the local
   MoE. This path requires static dispatch and supports neither load recording
   nor online rebalancing.
 - **DeepSeek-V4.1-Flash**: Supports static placement and online rebalancing
@@ -48,6 +50,8 @@ Redundant experts require EP, with `ep_size > 1`, because replicas live on
 other ranks. Redundant slots also support an EP size
 that does not divide the routed experts. For example, Kimi-K3's 896 experts
 run at EP20 with `--ep-num-redundant-experts 4`: 900 slots, 45 per rank.
+With twelve DCP4 groups and EP48, use `--ep-num-redundant-experts 16`
+for 912 slots, 19 per rank.
 
 ### Record and apply a static placement
 

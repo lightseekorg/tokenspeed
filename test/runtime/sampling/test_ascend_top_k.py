@@ -46,7 +46,6 @@ def test_finite_top_k_cap_and_disabled_survive_graph_replay(top_p, implicit_cap)
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             npu_sampling_top_p_top_k_cap=implicit_cap,
@@ -126,7 +125,6 @@ def test_sampling_with_nan_detection_is_graph_safe(verify, implicit_cap, top_k):
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             npu_sampling_top_p_top_k_cap=implicit_cap,
@@ -198,11 +196,10 @@ def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify,
     monkeypatch.setattr(ascend_full, "mega_verify_sampling", spy_mega)
 
     vocab = 128
-    width = 4 if verify else 1
+    width = 1
     backend = ascend_full.AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             npu_sampling_top_p_top_k_cap=False,
@@ -256,7 +253,6 @@ def test_graph_logprobs_use_original_logits(width):
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=1,
@@ -280,6 +276,9 @@ def test_graph_logprobs_use_original_logits(width):
         num_tokens_per_req=width,
     )
     info = SamplingBatchInfo(req_pool_indices=torch.tensor([1], device="npu"))
+    if width > 1:
+        info.draft_probs = torch.zeros((2, width, vocab), device="npu")
+        info.draft_probs[1, :-1, target] = 1
     logits = torch.linspace(-2, 2, width * vocab, device="npu").view(width, vocab)
     output = LogitsProcessorOutput(next_token_logits=logits)
     original = logits.clone()
@@ -297,6 +296,9 @@ def test_graph_logprobs_use_original_logits(width):
         tokens, lengths = run()
     for draft in (target + 1, target):
         candidates[:, 1:].fill_(draft)
+        if width > 1:
+            info.draft_probs.zero_()
+            info.draft_probs[1, :-1, draft] = 1
         graph.replay()
         assert lengths.item() == (width if draft == target else 1)
         assert tokens[0].item() == target

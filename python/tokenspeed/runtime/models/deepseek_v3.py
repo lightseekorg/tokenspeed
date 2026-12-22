@@ -444,6 +444,7 @@ class DeepseekV3MoE(MoEBlock):
             correction_bias=gate.e_score_correction_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         super().__init__(
             gate,
@@ -1657,6 +1658,11 @@ class DeepseekV3AttentionMLA(nn.Module):
     ) -> torch.Tensor:
         attn_backend = ctx.attn_backend
         chunk_meta = attn_backend.chunked_prefill_metadata
+        if chunk_meta.chunk_kv_indices_list is None:
+            raise RuntimeError(
+                f"{type(attn_backend).__name__} planned no prefix-chunk loops (a "
+                "sparse leaf's delegate); the dense chunked-prefix path needs them"
+            )
 
         scaling = self.attn_mha.scaling
 

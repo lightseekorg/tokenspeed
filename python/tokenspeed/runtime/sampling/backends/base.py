@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -79,8 +79,7 @@ def padded_sampling_rows(max_bs: int, tp_size: int) -> int:
 @dataclass(frozen=True)
 class SpeculativeSamplingPools:
     """The verifier's pool-indexed per-request scalars a drafter reads
-    to sample its proposals from the request's own distribution
-    (``--enable-speculative-sampling``). Each is ``[max_req_pool_size + 1]``,
+    to sample its proposals from the request's own distribution. Each is ``[max_req_pool_size + 1]``,
     indexed by ``req_pool_idx``; the backend scatters them on admission."""
 
     temperature: torch.Tensor  # fp32
@@ -92,15 +91,6 @@ class SpeculativeSamplingPools:
 @dataclass
 class SamplingBackendConfig:
     synthetic_acceptance_length: float | None
-    # Draft-prob rejection sampling: the FlashInfer backends gather the step
-    # drafters' recorded distributions by pool index into a persistent
-    # [max_pad_bs, N, vocab] fp32 buffer, and the triton backend reads the
-    # recorded distributions or the DFlash2 walk's sparse q
-    # (SamplingBatchInfo.draft_q) in place; both run coin * q(x) < p(x)
-    # instead of the target-only rule. Selects the verify
-    # rule, so it is explicit.
-    enable_speculative_sampling: bool
-
     # Random stream of the FlashInfer backends' sampled rows ("batch" or
     # "per-request", see ServerArgs.sampling_stream). Behaviour-selecting, so
     # it has no default: every constructor names the stream it wants.
@@ -115,12 +105,6 @@ class SamplingBackendConfig:
     # Only ascend_full applies the optional top-p candidate truncation.
     npu_sampling_top_p_top_k_cap: bool = False
 
-    # Sampled draft trees (--enable-speculative-sampling with a draft tree):
-    # verify accepts each tree by recursive rejection against its q table
-    # (TreeVerifyBatch.draft_q). The triton backend sizes its tree scratch by
-    # it; the FlashInfer backends always hold theirs. Off when no tree samples.
-    sampled_draft_trees: bool = False
-
     enable_nan_detection: bool = False
 
     # Optional logprob features — OFF by default. These are checked at server
@@ -131,10 +115,6 @@ class SamplingBackendConfig:
     # existing token and logprob computation and need no diagnostic hooks;
     # they only declare _SUPPORTS_OUTPUT_CUMULATIVE_PROBS.
     enable_output_cumulative_probs: bool = False
-
-    # Recorded draft probabilities above this are the "no proposal yet"
-    # sentinel; only read under enable_speculative_sampling.
-    spec_reject_draft_prob_threshold: float = 2.0
 
     # Sizing for pre-allocated per-backend buffers (e.g. coin buffers for
     # rejection sampling). Required to keep RNG out of the CUDA graph.
@@ -155,6 +135,9 @@ class SamplingBackendConfig:
     # Attention TP group for sampler-output broadcast (rank 0 wins).
     tp_group: tuple[int, ...] | None = None
     enable_tp_sync: bool = True
+
+    # Optional peer role. Standalone samplers have no PD peer.
+    disaggregation_mode: str | None = None
 
     @classmethod
     def from_server_args(
@@ -183,26 +166,17 @@ class SamplingBackendConfig:
             ),
             sampling_stream=server_args.sampling_stream,
             logprob_order=server_args.logprob_order,
+            disaggregation_mode=server_args.disaggregation_mode,
             npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
             enable_nan_detection=server_args.enable_nan_detection,
             enable_output_logprobs=server_args.enable_output_logprobs,
             enable_output_cumulative_probs=server_args.enable_output_cumulative_probs,
-            # Trees verify against their draft q tables, not recorded draft probs.
-            enable_speculative_sampling=(
-                server_args.enable_speculative_sampling
-                and not server_args.speculative_draft_tree
-                and not prefill_only
-            ),
-            sampled_draft_trees=(
-                server_args.enable_speculative_sampling
-                and server_args.speculative_draft_tree
-                and not prefill_only
-            ),
-            spec_reject_draft_prob_threshold=(
-                server_args.spec_reject_draft_prob_threshold
-            ),
             max_bs=max_bs,
-            max_draft_tokens_per_req=max(max_draft_tokens_per_req, 1),
+            # Prefill samples one target token; only its drafter needs the
+            # proposal width. No multi-token verification scratch is needed.
+            max_draft_tokens_per_req=(
+                1 if prefill_only else max(max_draft_tokens_per_req, 1)
+            ),
             draft_tree=server_args.speculative_draft_tree,
             max_req_pool_size=max_req_pool_size,
             vocab_size=vocab_size,
@@ -240,6 +214,7 @@ class SamplingBackend(ABC):
     # Packed target rows use query_start_loc CSR offsets; candidates and
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
+    supports_packed_verify_filters: bool = False
     # Backends that can consume a deferred decode NanGuard logits audit inside
     # their fused verify-sampling kernel.
     supports_deferred_nan_audit: bool = False
@@ -370,6 +345,78 @@ class SamplingBackend(ABC):
         self._accept_length_buf: torch.Tensor = self._output_pack_buf
         self._accept_index_buf: torch.Tensor = self._output_pack_buf
         self._allocate_verify_outputs(config.max_bs, config.max_draft_tokens_per_req)
+
+    @staticmethod
+    def _pack_single_verify_result(
+        tokens: torch.Tensor,
+        *,
+        predict: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_length: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write one output per request into caller-owned verify buffers.
+
+        ``tokens`` and ``predict`` are [bs], ``accept_index`` is [bs, 1], and
+        ``accept_length`` is [bs]. Lengths count emitted tokens, including the
+        sole target token. Explicit destinations also serve DP-local buffers;
+        this adapter performs no sampling, communication or count updates.
+        """
+        predict.copy_(tokens)
+        accept_length.fill_(1)
+        torch.arange(
+            tokens.numel(),
+            dtype=accept_index.dtype,
+            device=accept_index.device,
+            out=accept_index.view(-1),
+        )
+        return predict, accept_length
+
+    def _verify_single(
+        self, logits_output: LogitsProcessorOutput, sampling_info: SamplingBatchInfo
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, _ = self.sample(logits_output, sampling_info)
+        bs = tokens.numel()
+        return self._pack_single_verify_result(
+            tokens,
+            predict=self._predict_buf[:bs],
+            accept_index=self._accept_index_buf[:bs].view(bs, 1),
+            accept_length=self._accept_length_buf[:bs],
+        )
+
+    def _validate_draft_probs(
+        self,
+        draft_probs: torch.Tensor | None,
+        num_tokens_per_req: int,
+        *,
+        shard_columns: int | None = None,
+    ) -> torch.Tensor | None:
+        """Check chain storage before touching RNG, logits or penalty counts."""
+        if num_tokens_per_req == 1:
+            return None
+        if draft_probs is None:
+            raise RuntimeError("Multi-token verify requires recorded FP32 draft_probs")
+        # Include the reserved write slot after all resident request slots.
+        pool_rows = self.config.max_req_pool_size + 1
+        device = self._predict_buf.device
+        expected_geometry = (
+            num_tokens_per_req,
+            shard_columns or self.config.vocab_size,
+        )
+        if (
+            draft_probs.ndim != 3
+            or draft_probs.shape[0] < pool_rows
+            or draft_probs.device != device
+            or draft_probs.dtype != torch.float32
+            or not draft_probs.is_contiguous()
+            or num_tokens_per_req > self.config.max_draft_tokens_per_req
+            or tuple(draft_probs.shape[1:]) != expected_geometry
+        ):
+            raise RuntimeError(
+                f"draft_probs geometry must cover {pool_rows} slots with contiguous "
+                f"FP32 rows of shape {expected_geometry} on {device}, "
+                f"got {tuple(draft_probs.shape)} {draft_probs.dtype} on {draft_probs.device}"
+            )
+        return draft_probs
 
     def _allocate_verify_outputs(self, max_rows: int, max_n: int) -> None:
         """Carve predict / accept_length / accept_index out of one buffer.
@@ -523,7 +570,7 @@ class SamplingBackend(ABC):
     def verifies_vocab_shard_draft_probs(self) -> bool:
         """Whether ``verify`` takes ``draft_probs`` over each rank's vocabulary shard.
 
-        Under ``enable_speculative_sampling`` with sharded target logits, a
+        With sharded target logits, a
         drafter whose head is sharded alike can then record each rank's
         columns of ``q`` only (``[P, N, V / tp]``), and never gather its
         logits. The default reads whole-vocabulary rows.
@@ -563,6 +610,29 @@ class SamplingBackend(ABC):
             "vocab-shard sampling to warm"
         )
 
+    def packed_profile_variants(self, verify_width: int) -> tuple[str, ...]:
+        """Replay variants reachable by packed verification."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    CUDA_GRAPH_VARIANT_DEFAULT,
+                    *self.cuda_graph_capture_variants(verify_width),
+                )
+            )
+        )
+
+    def packed_profile_sampling_parameters(self, variant: str) -> tuple[int, float]:
+        """Representative target filters for startup decode measurements."""
+        return 1 << 30, 1.0
+
+    def packed_verify_kinds(self) -> frozenset[str]:
+        """Supported CSR proposal laws, independent of the legacy packed flag."""
+        return frozenset()
+
+    # Context-only drafters may use a local verifier that owns its own q pool.
+    # A provider returns the FP32 mass for each ID in [batch, steps].
+    local_draft_mass: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+
     def reads_sparse_draft_q(self) -> bool:
         """Whether ``verify`` reads DFlash2's sparse ``RuntimeStates.future_draft_q``
         rather than the dense ``RuntimeStates.draft_probs`` rows."""
@@ -581,20 +651,32 @@ class SamplingBackend(ABC):
         override it to initialize backend-local communication buffers.
         """
 
+    def create_draft_sampler(
+        self, *, runtime_states, input_buffers, spec_num_tokens, vocab_map
+    ):
+        """Pair the proposal writer with the verifier and its random streams."""
+        from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+            DraftProposalSampler,
+        )
+
+        return DraftProposalSampler(
+            pools=self.speculative_sampling_pools(),
+            runtime_states=runtime_states,
+            input_buffers=input_buffers,
+            spec_num_tokens=spec_num_tokens,
+            sampling_stream=self.config.sampling_stream,
+            vocab_map=vocab_map,
+            device=runtime_states.draft_probs.device,
+        )
+
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
         """The pool-indexed scalars a chain drafter samples its proposals with.
 
-        Only backends whose verify runs the draft-prob chain kernel keep
-        them; server-args resolution refuses the flag for the others, so
-        reaching this default is a wiring error, not a request error.
-
         Raises:
-            NotImplementedError: This backend has no draft-prob verify.
+            NotImplementedError: This backend cannot provide proposal parameters.
         """
         raise NotImplementedError(
-            f"{type(self).__name__} has no draft-prob verify; "
-            "--enable-speculative-sampling needs the flashinfer, "
-            "flashinfer_full, sonic or triton sampling backend"
+            f"{type(self).__name__} has no draft probability verifier"
         )
 
     def maybe_broadcast(self, *tensors: torch.Tensor) -> None:

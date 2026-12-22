@@ -214,3 +214,28 @@ def torch_fused_swiglu_fp8_ue8m0(
 def torch_relu2(x: torch.Tensor) -> torch.Tensor:
     """Squared ReLU, rounded once to ``x``'s dtype."""
     return torch.relu(x).square()
+
+
+@register_kernel(
+    "activation",
+    "clamped_relu2",
+    name="torch_clamped_relu2",
+    solution="torch",
+    signatures=format_signatures("x", "dense", _FLOAT_DTYPES),
+    priority=Priority.REFERENCE,
+)
+def torch_clamped_relu2(x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
+    """``relu(L * tanh(x / L)) ** 2`` in FP32, rounded once to ``x``'s dtype.
+
+    The rounding point of the NemoChonk dense and shared-expert MLPs.
+    """
+    clamped = clamp_scale * torch.tanh(x.float() / clamp_scale)
+    return torch.relu(clamped).square().to(x.dtype)
+
+
+def torch_clamped_relu2_round_before_square(
+    x: torch.Tensor, clamp_scale: float
+) -> torch.Tensor:
+    """``relu(bf16(L * tanh(x / L))) ** 2``, the NemoChonk routed-expert rounding."""
+    clamped = (clamp_scale * torch.tanh(x.float() / clamp_scale)).to(x.dtype)
+    return torch.relu(clamped).square()

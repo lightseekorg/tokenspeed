@@ -326,6 +326,7 @@ class GptOssSparseMoeBlock(nn.Module):
             topk_indices_dtype=(
                 torch.int64 if get_all2all_backend().is_deepep() else torch.int32
             ),
+            router_bias_space="score",
         )
 
     def forward(

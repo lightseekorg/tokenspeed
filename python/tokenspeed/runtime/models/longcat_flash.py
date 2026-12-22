@@ -379,6 +379,7 @@ class _RuntimeLongcatMoE(nn.Module):
             zero_expert_num=config.zero_expert_num,
             # DeepEP, the one consumer of int64 ids, is refused above.
             topk_indices_dtype=torch.int32,
+            router_bias_space="score",
         )
         # This layer's view of the placement tables for the router; the
         # dispatch flavour follows the MoE kernel: all-to-all EP routes each

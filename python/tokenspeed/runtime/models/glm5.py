@@ -25,21 +25,24 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
+    PREFILL_THROWAWAY_MAX_KEYS,
+    PREFILL_THROWAWAY_MIN_KEYS,
     dsa_decode_dcp_records_supported,
     dsa_decode_dcp_records_workspace_bytes,
     dsa_decode_topk,
     dsa_prefill_topk,
     dsa_quantize_index_query_mxfp4,
+    warmup_dsa_prefill_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
-    workspace_topk_to_global_slots,
+    prefill_topk_to_global_slots,
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import mla_query_absorb_folds
 from tokenspeed_kernel.ops.attention.mla import (
@@ -98,6 +101,8 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
     resolve_write_slots,
 )
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
+from tokenspeed.runtime.layers.attention.dsa_recovery import observe_prefill_requests
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
@@ -168,27 +173,13 @@ def _select_every_candidate(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Top-k rows with at most ``topk`` candidates: every one, by position.
 
-    Returns the ``[rows, topk]`` int32 workspace indices, ``-1`` past each
+    Returns the ``[rows, topk]`` int32 request positions, ``-1`` past each
     row's candidates, and the per-row lengths, as the scored selection does.
     """
     lens = (row_ends - row_starts).clamp_min(0)
     offsets = torch.arange(topk, dtype=row_starts.dtype, device=row_starts.device)
-    selected = torch.where(
-        offsets < lens.unsqueeze(1), offsets + row_starts.unsqueeze(1), -1
-    )
+    selected = torch.where(offsets < lens.unsqueeze(1), offsets, -1)
     return selected, lens
-
-
-def _prefill_query_requests(
-    seq_lens: torch.Tensor, row_starts: torch.Tensor
-) -> torch.Tensor:
-    """The request of every prefill query row, as int32: the request whose
-    span of the request-major history holds the row's start."""
-    return torch.searchsorted(
-        torch.cumsum(seq_lens.to(device=row_starts.device, dtype=torch.int64), 0),
-        row_starts.long(),
-        right=True,
-    ).to(torch.int32)
 
 
 @functools.cache
@@ -250,6 +241,15 @@ def scorers_take_quantized_index_queries(
     return True
 
 
+class GlmDsaTopKInputs(NamedTuple):
+    """Inputs for top-k scoring. softmax_scale is 1.0 when folded into weights."""
+
+    q: torch.Tensor
+    q_scales: torch.Tensor | None
+    weights: torch.Tensor
+    softmax_scale: float
+
+
 @dataclass
 class GlmDsaIndexerOutput:
     query: torch.Tensor
@@ -262,43 +262,26 @@ class GlmDsaIndexerOutput:
     key_rope: Rotary | None = None
     # When set, query holds input rows and ranks project only their top-k share.
     query_proj: Callable[[torch.Tensor], torch.Tensor] | None = None
-    # When set, the decode rows' E4M3 query and FP32 weights folding its scales and the score scale.
-    quantized_query: tuple[torch.Tensor, torch.Tensor] | None = None
-    # The decode rows' index queries the index-K write quantized, with their
-    # per-(token, head) scales: mxfp4 codes and scale words, or E4M3 and FP32.
-    scaled_query: tuple[torch.Tensor, torch.Tensor] | None = None
-    # Contiguous head weights already multiplied by softmax_scale (in
-    # indexer_logits_dtype) when folded into the mxfp4 query pack or front.
-    folded_weights: torch.Tensor | None = None
+    # Pure decode can reuse inputs from the index-K write. Mixed batches
+    # prepare only the decode window on demand.
+    decode_topk_inputs: GlmDsaTopKInputs | None = None
 
     def query_rows(self, start: int, end: int) -> torch.Tensor:
         rows = self.query[start:end]
         return rows if self.query_proj is None else self.query_proj(rows)
 
 
-@dataclass
-class GlmDsaPrefillTopK:
-    # int32, or int16 holding unsigned 16-bit indices with -1 where empty.
-    workspace_indices: torch.Tensor
-    topk_lens: torch.Tensor
+@dataclass(frozen=True)
+class GlmDsaPrefillTopK(DsaPrefillTopK):
+    """Prefill selection plus the scoring metadata reused by later layers."""
+
     page_table: torch.Tensor
-    seq_lens: torch.Tensor
-    kv_seq_lens: torch.Tensor
-    max_seq_len: int
     kv_workspace_slots: torch.Tensor
-    # The selection as global KV slots (-1 where empty), mapped once for every
-    # layer that shares this top-k.
-    topk_slots: torch.Tensor
-    row_starts: torch.Tensor | None = None
-    row_ends: torch.Tensor | None = None
-    candidate_lens_cpu: torch.Tensor | None = None
-    # DCP index metadata for owned-width tiles, reused by later indexer layers.
-    dcp_index: DCPIndexMetadata | None = None
-    # Each row's request, and the page table and page size kv_workspace_slots
-    # was built from, which the slot conversion reads instead.
-    row_requests: torch.Tensor | None = None
-    slot_page_table: torch.Tensor | None = None
-    slot_page_size: int = 0
+    row_starts: torch.Tensor
+    row_ends: torch.Tensor
+    row_requests: torch.Tensor
+    candidate_lens_cpu: torch.Tensor
+    dcp_index: DCPIndexMetadata | None
 
 
 @dataclass
@@ -538,7 +521,7 @@ class GlmDsaSparseAttentionMixin:
     ``fp8_scaled`` plane take FP8 E4M3 index queries with per-(token, head)
     scales (:meth:`_scorer_index_query`); a host sets it only where the
     platform registers such scorers. With ``index_k_write_rotates`` a decode
-    round quantizes them in the index-K write's launch (``scaled_query``).
+    round quantizes them in the index-K write's launch (``decode_topk_inputs``).
 
     ``index_query_mxfp4`` (default off) makes them take mxfp4 index queries
     instead, as the scorers of an ``mxfp4`` plane require.
@@ -549,14 +532,10 @@ class GlmDsaSparseAttentionMixin:
     host sets it only when no other model, such as an MTP head reusing the
     target's top-k, reads its decode top-k.
 
-    ``decode_topk_solution`` (default None: normal selection) pins the
-    tensor-parallel decode top-k to one ``dsa_decode_topk`` solution; a host
-    sets it only to a solution it validated and that selects on the platform.
-
     ``index_k_write_quantizes_query`` (default off) quantizes a decode round's
     index query in the launch of its index-K write (an ``fp8_scaled`` plane,
     keys with ``key_norm``) and hands the decode top-k E4M3 queries with unit
-    scales; a host sets it only where its ``decode_topk_solution`` takes them.
+    scales and folded weights in the scorer's precision where supported.
 
     A host that hands ``forward_dsa_core`` the index keys and head weights it
     projected itself (``index_key_weights``) gives its indexer
@@ -579,10 +558,10 @@ class GlmDsaSparseAttentionMixin:
     in place (``refresh_group_value_weight``).
     """
 
+    enable_prefill_throwaway: bool = False
     index_query_fp8: bool = False
     index_query_mxfp4: bool = False
     owned_decode_topk: bool = False
-    decode_topk_solution: str | None = None
     index_k_write_quantizes_query: bool = False
     index_k_write_rotates: bool = False
     group_value_weight: torch.Tensor | None = None
@@ -634,7 +613,7 @@ class GlmDsaSparseAttentionMixin:
         q: torch.Tensor,
         weights: torch.Tensor,
         index_k_cache: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, float]:
+    ) -> GlmDsaTopKInputs:
         """Quantize ``q`` for the scorer, folding ``weights * softmax_scale``
         into the mxfp4 query-pack launch when ``index_query_mxfp4`` is active."""
         softmax_scale = self.indexer.weights_softmax_scale
@@ -648,9 +627,13 @@ class GlmDsaSparseAttentionMixin:
                 weights_out=folded,
                 softmax_scale=softmax_scale,
             )
-            return codes, scales, folded, 1.0
+            return GlmDsaTopKInputs(
+                q=codes, q_scales=scales, weights=folded, softmax_scale=1.0
+            )
         q_out, q_scales = self._scorer_index_query(q, index_k_cache)
-        return q_out, q_scales, weights, softmax_scale
+        return GlmDsaTopKInputs(
+            q=q_out, q_scales=q_scales, weights=weights, softmax_scale=softmax_scale
+        )
 
     def _quantizes_fp8_index_query(self) -> bool:
         """Whether the scorers of an ``fp8_scaled`` plane take FP8 E4M3 index
@@ -947,25 +930,28 @@ class GlmDsaSparseAttentionMixin:
         query_rider: torch.Tensor | None = None,
         rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK:
-        quantized = indexer_output.quantized_query
-        if quantized is None:
-            q = indexer_output.query_rows(
-                decode_start, decode_start + num_decode_tokens
-            )
-            weights = indexer_output.weights[
-                decode_start : decode_start + num_decode_tokens
-            ]
-        elif decode_start != 0 or quantized[0].shape[0] != num_decode_tokens:
-            raise RuntimeError(
-                "the index-K write quantized rows [0, "
-                f"{quantized[0].shape[0]}), not the decode window [{decode_start}, "
-                f"{decode_start + num_decode_tokens})"
-            )
-        else:
-            q, weights = quantized
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
         if index_k_cache is None:
             raise RuntimeError("GLM DSA top-k requires an index-K cache.")
+        placement = ctx.attn_backend.cache_placement(self.attn_mqa)
+        decode_end = decode_start + num_decode_tokens
+        if indexer_output.decode_topk_inputs is None:
+            q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
+                indexer_output.query_rows(decode_start, decode_end),
+                indexer_output.weights[decode_start:decode_end],
+                index_k_cache,
+            )
+        else:
+            q, q_scales, weights, softmax_scale = indexer_output.decode_topk_inputs
+            if decode_start != 0 or q.shape[0] != num_decode_tokens:
+                raise RuntimeError(
+                    f"the index-K write quantized rows [0, {q.shape[0]}), "
+                    f"not the decode window [{decode_start}, {decode_end})"
+                )
+            if placement is not None and not self.index_query_mxfp4:
+                raise RuntimeError(
+                    "the KV-parallel FP8 decode top-k quantizes its own index queries"
+                )
 
         # The top-k kernels overwrite the whole workspace when they cover all
         # rows; the sentinel pre-fills are only needed for mixed prefill,
@@ -977,11 +963,11 @@ class GlmDsaSparseAttentionMixin:
             q.device,
             fill_value=None if writes_full_workspace else -1,
         )
-        topk_slice = topk_indices[decode_start : decode_start + num_decode_tokens]
+        topk_slice = topk_indices[decode_start:decode_end]
         topk_lens = self._get_decode_topk_lens_workspace(
             num_tokens, q.device, fill=not writes_full_workspace
         )
-        topk_lens_slice = topk_lens[decode_start : decode_start + num_decode_tokens]
+        topk_lens_slice = topk_lens[decode_start:decode_end]
 
         metadata = ctx.attn_backend.forward_decode_metadata
         # _dsa_seq_lens_2d is per-token ([bs * q_len_per_req, 1]); skip the extend
@@ -991,35 +977,10 @@ class GlmDsaSparseAttentionMixin:
             if q_len_per_req > 1
             else seq_lens.unsqueeze(1)
         )
-        placement = ctx.attn_backend.cache_placement(self.attn_mqa)
         dcp_index = None
         capturing = False
         owned_placement = None
         gathered_query = None
-        if placement is not None and quantized is not None:
-            raise RuntimeError(
-                "the KV-parallel decode top-k quantizes its own index queries"
-            )
-        softmax_scale = self.indexer.weights_softmax_scale
-        if quantized is None and indexer_output.scaled_query is not None:
-            if (
-                decode_start != 0
-                or q.shape[0] != indexer_output.scaled_query[0].shape[0]
-            ):
-                raise RuntimeError(
-                    "the index-K write quantized rows outside the decode window"
-                )
-            q, q_scales = indexer_output.scaled_query
-            if indexer_output.folded_weights is not None:
-                weights = indexer_output.folded_weights
-                softmax_scale = 1.0
-        elif quantized is None:
-            q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
-                q, weights, index_k_cache
-            )
-        else:
-            # Unit query scales: the weights carry them and the score scale.
-            q_scales, softmax_scale = None, 1.0
         if placement is not None:
             page_size = ctx.token_to_kv_pool.index_k_page_size
             capturing = is_current_stream_capturing(q.device)
@@ -1050,6 +1011,7 @@ class GlmDsaSparseAttentionMixin:
                     causal_lens,
                     placement=placement,
                     page_size=page_size,
+                    topk=topk,
                     query_group_size=q_len_per_req,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
                     logits_dtype=self.indexer_logits_dtype,
@@ -1078,7 +1040,6 @@ class GlmDsaSparseAttentionMixin:
                     rider=query_rider,
                     rider_ready=rider_ready,
                     q_scales=q_scales,
-                    query_group_size=q_len_per_req,
                     out=topk_slice,
                     lens_out=topk_lens_slice,
                 )
@@ -1088,21 +1049,15 @@ class GlmDsaSparseAttentionMixin:
                     q,
                     weights,
                     index_k_cache,
-                    page_table,
-                    dcp_index.query_requests,
-                    dcp_index.causal_lens,
-                    placement=placement,
+                    dcp_index,
+                    row_owner=False,
                     page_size=page_size,
                     topk=topk,
                     softmax_scale=softmax_scale,
                     initial_tokens=0,
                     local_tokens=0,
                     max_logits_bytes=None,
-                    metadata=dcp_index,
                     q_scales=q_scales,
-                    query_group_size=q_len_per_req,
-                    index_k_format=ctx.token_to_kv_pool.index_k_format,
-                    logits_dtype=self.indexer_logits_dtype,
                 )
                 local_topk_to_global_slots(
                     local_topk_offsets=offsets,
@@ -1120,21 +1075,13 @@ class GlmDsaSparseAttentionMixin:
                 weights,
                 seq_lens,
                 page_table,
-                page_size=ctx.token_to_kv_pool.index_k_page_size,
-                topk=topk,
                 softmax_scale=softmax_scale,
-                batch_invariant=False,
-                q_len_per_req=q_len_per_req,
                 index_k_cache=index_k_cache,
                 q_scales=q_scales,
                 seq_lens_2d=seq_lens_2d,
                 plan=metadata._dsa_plan,
                 out=topk_slice,
                 lens_out=topk_lens_slice,
-                slot_order=global_server_args_dict["dsa_slot_order"],
-                index_k_format=ctx.token_to_kv_pool.index_k_format,
-                solution=self.decode_topk_solution,
-                logits_dtype=self.indexer_logits_dtype,
             )
         return GlmDsaDecodeTopK(
             topk_indices=topk_indices,
@@ -1193,17 +1140,16 @@ class GlmDsaSparseAttentionMixin:
         indexer_output: GlmDsaIndexerOutput,
         ctx: ForwardContext,
         num_prefill_tokens: int,
-    ) -> GlmDsaPrefillTopK | None:
+    ) -> DsaPrefillTopK | None:
+        placement = ctx.attn_backend.cache_placement(self.attn_mqa)
+        history = None if placement is None else ctx.attn_backend.history_prefill_plan()
         cached = ctx.attn_backend.sparse_topk.prefill
         if (
             isinstance(cached, GlmDsaPrefillTopK)
-            and cached.row_starts is not None
-            and cached.row_ends is not None
-            and cached.candidate_lens_cpu is not None
             and cached.row_starts.numel() == num_prefill_tokens
         ):
             # Every candidate is the selection whatever the layer: the last layer's stands.
-            if ctx.attn_backend.cache_placement(self.attn_mqa) is None and (
+            if placement is None and (
                 num_prefill_tokens == 0
                 or int(cached.candidate_lens_cpu.max()) <= self.index_topk
             ):
@@ -1211,7 +1157,8 @@ class GlmDsaSparseAttentionMixin:
             return self._compute_prefill_topk_indices_portable(
                 indexer_output=indexer_output,
                 ctx=ctx,
-                seq_lens=cached.seq_lens,
+                placement=placement,
+                history=history,
                 page_table=cached.page_table,
                 kv_workspace_slots=cached.kv_workspace_slots,
                 row_starts=cached.row_starts,
@@ -1286,19 +1233,23 @@ class GlmDsaSparseAttentionMixin:
             device=device,
             dtype=torch.int32,
         )
-        kv_workspace_slots = build_prefill_kv_workspace_slots(
-            page_table=page_table,
-            seq_lens=seq_lens,
-            max_seq_len=max_seq_len,
-            page_size=page_size,
-            device=device,
-            num_tokens=int(seq_lens_cpu.sum().item()),
-        )
+        if history is not None:
+            kv_workspace_slots = history.slots
+        else:
+            kv_workspace_slots = build_prefill_kv_workspace_slots(
+                page_table=page_table,
+                seq_lens=seq_lens,
+                max_seq_len=max_seq_len,
+                page_size=page_size,
+                device=device,
+                num_tokens=int(seq_lens_cpu.sum().item()),
+            )
 
         return self._compute_prefill_topk_indices_portable(
             indexer_output=indexer_output,
             ctx=ctx,
-            seq_lens=seq_lens,
+            placement=placement,
+            history=history,
             page_table=page_table,
             kv_workspace_slots=kv_workspace_slots,
             row_starts=row_starts,
@@ -1310,6 +1261,13 @@ class GlmDsaSparseAttentionMixin:
             topk=self.index_topk,
             dcp_index=None,
             row_requests=row_requests,
+        )
+
+    def _split_prefill_index_queries(self, rows: int) -> bool:
+        return (
+            self.prefill_topk_tp_split
+            and self.mapping.attn.tp_size > 1
+            and rows >= _PREFILL_TOPK_TP_SPLIT_MIN_ROWS
         )
 
     def _select_prefill_topk_rows(
@@ -1333,20 +1291,22 @@ class GlmDsaSparseAttentionMixin:
         Without the split (or with too few rows to pay for the gather) every
         rank selects for every row. With it, rank ``r`` selects for rows
         ``[r * per_rank, (r + 1) * per_rank)`` and the ranks all-gather the
-        ``[rows, topk]`` selection and the per-row lengths. A workspace of
-        fewer than 65535 rows gathers the selection as int16 (unsigned 16-bit
-        indices, ``-1`` where empty), which halves the gathered bytes.
+        ``[rows, topk]`` request-relative positions and the per-row lengths.
+        A visible history of at most 65535 tokens fits unsigned 16-bit
+        positions with 0xFFFF reserved for empty entries.
         With ``query_proj`` set, ``q`` holds its input rows and each rank
         projects (and, see :meth:`_scorer_index_query`, quantizes) only the
         rows it selects for. When no row has more than ``topk`` candidates,
         every rank selects all of them by position without scoring.
         """
         # The host lengths are equal on every rank, so all skip the gather together.
-        if q.shape[0] == 0 or int(candidate_lens_cpu.max()) <= topk:
+        max_visible_keys = int(candidate_lens_cpu.max()) if len(q) else 0
+        if max_visible_keys <= topk:
             return _select_every_candidate(row_starts, row_ends, topk)
 
         def select(rows: slice, out=None, lens_out=None):
             return self._score_prefill_topk_rows(
+                max_visible_keys=max_visible_keys,
                 query=q[rows] if query_proj is None else query_proj(q[rows]),
                 weights=weights[rows],
                 kv_workspace_slots=kv_workspace_slots,
@@ -1364,11 +1324,7 @@ class GlmDsaSparseAttentionMixin:
 
         num_rows = q.shape[0]
         tp_size = self.mapping.attn.tp_size
-        if (
-            not self.prefill_topk_tp_split
-            or tp_size == 1
-            or num_rows < _PREFILL_TOPK_TP_SPLIT_MIN_ROWS
-        ):
+        if not self._split_prefill_index_queries(num_rows):
             return select(slice(0, num_rows))
         # 16-row slices stay 64-byte aligned, so Triton never recompiles during serving.
         per_rank = -(-num_rows // (tp_size * _PREFILL_TOPK_ROW_ALIGN)) * (
@@ -1376,9 +1332,7 @@ class GlmDsaSparseAttentionMixin:
         )
         begin = min(num_rows, self.mapping.attn.tp_rank * per_rank)
         end = min(num_rows, begin + per_rank)
-        gather_dtype = (
-            torch.int16 if kv_workspace_slots.numel() < 0xFFFF else torch.int32
-        )
+        gather_dtype = torch.int16 if max_visible_keys <= 0xFFFF else torch.int32
         local = torch.empty((per_rank, topk), dtype=torch.int32, device=q.device)
         local_lens = torch.zeros((per_rank,), dtype=torch.int32, device=q.device)
         if end > begin:
@@ -1396,6 +1350,7 @@ class GlmDsaSparseAttentionMixin:
         self,
         *,
         query: torch.Tensor,
+        max_visible_keys: int,
         weights: torch.Tensor,
         kv_workspace_slots: torch.Tensor,
         row_starts: torch.Tensor,
@@ -1414,12 +1369,19 @@ class GlmDsaSparseAttentionMixin:
         query, q_scales, row_weights, softmax_scale = (
             self._scorer_index_query_and_weights(query, weights, index_k_cache)
         )
+        # Decide before row sharding so every share uses the same scorer.
+        selective = (
+            self.enable_prefill_throwaway
+            and max_visible_keys >= PREFILL_THROWAWAY_MIN_KEYS
+            and len(kv_workspace_slots) <= PREFILL_THROWAWAY_MAX_KEYS
+        )
         return dsa_prefill_topk(
             query,
             row_weights,
             kv_workspace_slots,
             row_starts,
             row_ends,
+            solution="flashinfer_throwaway" if selective else None,
             topk=topk,
             softmax_scale=softmax_scale,
             batch_invariant=False,
@@ -1467,7 +1429,8 @@ class GlmDsaSparseAttentionMixin:
         *,
         indexer_output: GlmDsaIndexerOutput,
         ctx: ForwardContext,
-        seq_lens: torch.Tensor,
+        placement: CachePlacement | None,
+        history: HistoryPrefillPlan | None,
         page_table: torch.Tensor,
         kv_workspace_slots: torch.Tensor,
         row_starts: torch.Tensor,
@@ -1478,11 +1441,10 @@ class GlmDsaSparseAttentionMixin:
         num_prefill_tokens: int,
         topk: int,
         dcp_index: DCPIndexMetadata | None,
-        row_requests: torch.Tensor | None,
+        row_requests: torch.Tensor,
     ) -> GlmDsaPrefillTopK:
         """Prefill top-k of the round's rows. ``dcp_index`` is this forward's
-        previous indexer layer's DCP index metadata, or ``None``;
-        ``row_requests`` each row's request, if known."""
+        previous indexer layer's DCP index metadata, or ``None``."""
         q = indexer_output.query[:num_prefill_tokens].contiguous()
         # Raw BF16 weights view (may be column-split and noncompact); the top-k
         # scorer consumes the row/head strides and upcasts weights in-kernel.
@@ -1494,24 +1456,24 @@ class GlmDsaSparseAttentionMixin:
 
         max_logits_mb = int(global_server_args_dict[_INDEXER_PREFILL_MAX_LOGITS_MB_ARG])
         max_logits_bytes = max(1, max_logits_mb) * 1024 * 1024
-        placement = ctx.attn_backend.cache_placement(self.attn_mqa)
-        history = None if placement is None else ctx.attn_backend.history_prefill_plan()
-        owned_index = None
-        slot_page_table = page_table
         slot_page_size = ctx.token_to_kv_pool.index_k_page_size
-        # The rows the selection covers: every row, or this rank's rows of a row-sharded history plan.
-        slot_rows = slice(None)
+        if self.enable_prefill_throwaway:
+            warmup_dsa_prefill_topk(
+                q.device,
+                self.indexer_logits_dtype,
+                ctx.token_to_kv_pool.index_k_format,
+                page_size=slot_page_size,
+            )
+        owned_index = None
         if history is not None:
-            kv_workspace_slots = history.slots
-            slot_page_table, slot_page_size = history.page_table, history.page_size
-            slot_rows = history.rows
-            workspace_indices, topk_lens = self._select_history_prefill_topk_rows(
+            topk_slots, topk_lens = self._select_history_prefill_topk_slots(
                 ctx,
                 history,
                 q=q,
                 weights=weights,
                 row_starts=row_starts,
                 row_ends=row_ends,
+                row_requests=row_requests,
                 candidate_lens_cpu=candidate_lens_cpu,
                 max_logits_bytes=max_logits_bytes,
                 topk=topk,
@@ -1523,93 +1485,91 @@ class GlmDsaSparseAttentionMixin:
             q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
                 q, weights, index_k_cache
             )
-            # Both gates read host values equal on every KVP rank, so the ranks issue the same collectives.
+            # Every rank uses the same row count and page bound for its collectives.
             row_owner = q.shape[0] >= _KVP_PREFILL_ROW_OWNER_MIN_ROWS
-            global_starts, global_ends = row_starts, row_ends
-            owned_index = self._owned_width_dcp_index(
-                ctx,
+            columns = ctx.attn_backend.prefill_index_columns()
+            if (
+                dcp_index is None
+                or dcp_index.placement != placement
+                or dcp_index.page_table is not page_table
+                or dcp_index.query_requests.shape[0] != q.shape[0]
+            ):
+                dcp_index = build_dcp_index_metadata(
+                    q,
+                    weights,
+                    index_k_cache,
+                    page_table,
+                    row_requests,
+                    kv_seq_lens,
+                    placement=placement,
+                    page_size=slot_page_size,
+                    query_group_size=None,
+                    columns=columns,
+                    index_k_format=ctx.token_to_kv_pool.index_k_format,
+                    logits_dtype=self.indexer_logits_dtype,
+                )
+            # Only the owned-width path retains metadata across prefill layers.
+            if columns is not None:
+                owned_index = dcp_index
+            positions, topk_lens = select_dsa_topk(
+                q,
+                weights,
+                index_k_cache,
                 dcp_index,
-                q,
-                weights,
-                index_k_cache,
-                page_table,
-                seq_lens,
-                row_starts,
-                row_ends,
-                placement=placement,
-            )
-            offsets, topk_lens = select_dsa_topk(
-                q,
-                weights,
-                index_k_cache,
-                page_table,
-                (
-                    _prefill_query_requests(seq_lens, row_starts)
-                    if owned_index is None
-                    else owned_index.query_requests
-                ),
-                (
-                    global_ends - global_starts
-                    if owned_index is None
-                    else owned_index.causal_lens
-                ),
-                placement=placement,
-                page_size=ctx.token_to_kv_pool.index_k_page_size,
+                page_size=slot_page_size,
                 topk=topk,
                 softmax_scale=softmax_scale,
                 initial_tokens=0,
                 local_tokens=0,
                 max_logits_bytes=max_logits_bytes,
-                metadata=owned_index,
                 row_owner=row_owner,
                 q_scales=q_scales,
-                index_k_format=ctx.token_to_kv_pool.index_k_format,
-                logits_dtype=self.indexer_logits_dtype,
             )
-            workspace_indices = torch.where(
-                offsets >= 0, offsets + global_starts.unsqueeze(1), -1
-            ).to(torch.int32)
         else:
-            workspace_indices, topk_lens = self._select_prefill_topk_rows(
-                q=q,
-                weights=weights,
+            with observe_prefill_requests(
+                self,
+                keys=slice(0, len(kv_workspace_slots)),
+                rows_sharded=False,
+                rows=len(q),
+            ):
+                positions, topk_lens = self._select_prefill_topk_rows(
+                    q=q,
+                    weights=weights,
+                    kv_workspace_slots=kv_workspace_slots,
+                    row_starts=row_starts.to(torch.int32).contiguous(),
+                    row_ends=row_ends.to(torch.int32).contiguous(),
+                    candidate_lens_cpu=candidate_lens_cpu,
+                    index_k_cache=index_k_cache,
+                    page_size=slot_page_size,
+                    max_logits_bytes=max_logits_bytes,
+                    topk=topk,
+                    query_proj=indexer_output.query_proj,
+                    index_k_format=ctx.token_to_kv_pool.index_k_format,
+                )
+        if history is None:
+            topk_slots = prefill_topk_to_global_slots(
+                positions=positions,
                 kv_workspace_slots=kv_workspace_slots,
-                row_starts=row_starts.to(torch.int32).contiguous(),
-                row_ends=row_ends.to(torch.int32).contiguous(),
-                candidate_lens_cpu=candidate_lens_cpu,
-                index_k_cache=index_k_cache,
-                page_size=ctx.token_to_kv_pool.index_k_page_size,
-                max_logits_bytes=max_logits_bytes,
-                topk=topk,
-                query_proj=indexer_output.query_proj,
-                index_k_format=ctx.token_to_kv_pool.index_k_format,
+                row_starts=row_starts,
+                page_table=page_table,
+                page_size=slot_page_size,
+                row_requests=row_requests,
             )
         return GlmDsaPrefillTopK(
-            workspace_indices=workspace_indices,
             topk_lens=topk_lens,
             page_table=page_table,
-            seq_lens=seq_lens.to(device=q.device, dtype=torch.int32),
             kv_seq_lens=kv_seq_lens,
             max_seq_len=max_seq_len,
             kv_workspace_slots=kv_workspace_slots,
-            topk_slots=workspace_topk_to_global_slots(
-                workspace_indices=workspace_indices,
-                kv_workspace_slots=kv_workspace_slots,
-                page_table=None if row_requests is None else slot_page_table,
-                page_size=slot_page_size,
-                row_starts=row_starts[slot_rows],
-                row_requests=None if row_requests is None else row_requests[slot_rows],
-            ),
+            topk_slots=topk_slots,
             row_starts=row_starts,
             row_ends=row_ends,
             candidate_lens_cpu=candidate_lens_cpu,
             dcp_index=owned_index,
             row_requests=row_requests,
-            slot_page_table=None if row_requests is None else slot_page_table,
-            slot_page_size=slot_page_size,
         )
 
-    def _select_history_prefill_topk_rows(
+    def _select_history_prefill_topk_slots(
         self,
         ctx: ForwardContext,
         plan: HistoryPrefillPlan,
@@ -1618,6 +1578,7 @@ class GlmDsaSparseAttentionMixin:
         weights: torch.Tensor,
         row_starts: torch.Tensor,
         row_ends: torch.Tensor,
+        row_requests: torch.Tensor,
         candidate_lens_cpu: torch.Tensor,
         max_logits_bytes: int,
         topk: int,
@@ -1630,49 +1591,74 @@ class GlmDsaSparseAttentionMixin:
         pool = ctx.token_to_kv_pool
         row_starts = row_starts.to(torch.int32).contiguous()
         row_ends = row_ends.to(torch.int32).contiguous()
-        indices, lens = [], []
+        slots = torch.empty(
+            (plan.rows.numel(), topk), dtype=torch.int32, device=q.device
+        )
+        lens = []
+        offset = 0
         for group in plan.groups:
             # Every rank joins every group's gather.
             plane = backend.gather_history_index_k_pages(
                 self.attn_mqa.layer_id, pool, group
             )
             rows = group.rows
-            if plan.rows_sharded:
-                selected, selected_lens = self._select_row_share_topk(
-                    group,
-                    q=q,
-                    weights=weights,
-                    kv_workspace_slots=plan.slots,
-                    row_starts=row_starts,
-                    row_ends=row_ends,
-                    candidate_lens_cpu=candidate_lens_cpu,
-                    index_k_cache=plane,
-                    page_size=pool.index_k_page_size,
-                    max_logits_bytes=max_logits_bytes,
-                    topk=topk,
-                    query_proj=query_proj,
-                    index_k_format=pool.index_k_format,
-                )
-            else:
-                selected, selected_lens = self._select_prefill_topk_rows(
-                    q=q[rows],
-                    weights=weights[rows],
-                    kv_workspace_slots=plan.slots,
-                    row_starts=row_starts[rows],
-                    row_ends=row_ends[rows],
-                    candidate_lens_cpu=candidate_lens_cpu[rows],
-                    index_k_cache=plane,
-                    page_size=pool.index_k_page_size,
-                    max_logits_bytes=max_logits_bytes,
-                    topk=topk,
-                    query_proj=query_proj,
-                    index_k_format=pool.index_k_format,
-                )
-            indices.append(selected)
+            # Page numbering restarts in each gather. Only this group's slots address its plane.
+            group_slots = plan.slots[group.keys]
+            starts, ends = row_starts[rows], row_ends[rows]
+            if group.keys.start:
+                starts, ends = starts - group.keys.start, ends - group.keys.start
+            with observe_prefill_requests(
+                self,
+                keys=group.keys,
+                rows_sharded=plan.rows_sharded,
+                rows=len(starts),
+            ):
+                if plan.rows_sharded:
+                    selected, selected_lens = self._select_row_share_topk(
+                        group,
+                        q=q,
+                        weights=weights,
+                        kv_workspace_slots=group_slots,
+                        row_starts=starts,
+                        row_ends=ends,
+                        candidate_lens_cpu=candidate_lens_cpu,
+                        index_k_cache=plane,
+                        page_size=pool.index_k_page_size,
+                        max_logits_bytes=max_logits_bytes,
+                        topk=topk,
+                        query_proj=query_proj,
+                        index_k_format=pool.index_k_format,
+                    )
+                else:
+                    selected, selected_lens = self._select_prefill_topk_rows(
+                        q=q[rows],
+                        weights=weights[rows],
+                        kv_workspace_slots=group_slots,
+                        row_starts=starts,
+                        row_ends=ends,
+                        candidate_lens_cpu=candidate_lens_cpu[rows],
+                        index_k_cache=plane,
+                        page_size=pool.index_k_page_size,
+                        max_logits_bytes=max_logits_bytes,
+                        topk=topk,
+                        query_proj=query_proj,
+                        index_k_format=pool.index_k_format,
+                    )
+            # Map before combining groups: their positions may use different
+            # widths, and promoting an unsigned int16 position would sign-extend it.
+            end = offset + selected.shape[0]
+            prefill_topk_to_global_slots(
+                positions=selected,
+                kv_workspace_slots=plan.slots,
+                row_starts=row_starts[rows],
+                page_table=plan.page_table,
+                page_size=plan.page_size,
+                row_requests=row_requests[rows],
+                out=slots[offset:end],
+            )
+            offset = end
             lens.append(selected_lens)
-        if len(indices) == 1:
-            return indices[0], lens[0]
-        return torch.cat(indices), torch.cat(lens)
+        return slots, lens[0] if len(lens) == 1 else torch.cat(lens)
 
     def _select_row_share_topk(
         self,
@@ -1693,6 +1679,7 @@ class GlmDsaSparseAttentionMixin:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Top-k of this rank's share of a row-sharded group (``group.rows``).
 
+        Bounds cover only this rank’s rows in the group-local key range.
         The shares already split the rows over the group, so no TP row split
         or gather follows, and ranks may skip the scoring independently. Every
         rank projects ``group.row_width`` rows, the widest share, so the
@@ -1702,20 +1689,22 @@ class GlmDsaSparseAttentionMixin:
         """
         rows = group.rows
         # The host lengths are equal on every rank, so all skip the projection together.
-        if int(candidate_lens_cpu[group.query].max()) <= topk:
-            return _select_every_candidate(row_starts[rows], row_ends[rows], topk)
+        max_visible_keys = int(candidate_lens_cpu[group.query].max())
+        if max_visible_keys <= topk:
+            return _select_every_candidate(row_starts, row_ends, topk)
         start = min(rows.start, q.shape[0] - group.row_width)
         window = q[start : start + group.row_width]
         query = window if query_proj is None else query_proj(window)
         query = query[rows.start - start : rows.stop - start]
         if query.shape[0] == 0 or int(candidate_lens_cpu[rows].max()) <= topk:
-            return _select_every_candidate(row_starts[rows], row_ends[rows], topk)
+            return _select_every_candidate(row_starts, row_ends, topk)
         return self._score_prefill_topk_rows(
+            max_visible_keys=max_visible_keys,
             query=query,
             weights=weights[rows],
             kv_workspace_slots=kv_workspace_slots,
-            row_starts=row_starts[rows],
-            row_ends=row_ends[rows],
+            row_starts=row_starts,
+            row_ends=row_ends,
             candidate_lens_cpu=candidate_lens_cpu[rows],
             index_k_cache=index_k_cache,
             page_size=page_size,
@@ -1724,55 +1713,6 @@ class GlmDsaSparseAttentionMixin:
             index_k_format=index_k_format,
             out=None,
             lens_out=None,
-        )
-
-    def _owned_width_dcp_index(
-        self,
-        ctx: ForwardContext,
-        previous: DCPIndexMetadata | None,
-        q: torch.Tensor,
-        weights: torch.Tensor,
-        index_k_cache: torch.Tensor,
-        page_table: torch.Tensor,
-        seq_lens: torch.Tensor,
-        row_starts: torch.Tensor,
-        row_ends: torch.Tensor,
-        *,
-        placement: CachePlacement,
-    ) -> DCPIndexMetadata | None:
-        """This forward's DCP index metadata at the leaf's owned width, or
-        ``None`` to keep the page table's width.
-
-        The leaf plans the width per forward from the host page table, the
-        same on every rank (``prefill_index_columns``). Every indexer layer
-        of a forward scores the same rows against the same page table, so the
-        first builds the local table, the row geometry and, within the memory
-        cap, the owned-width pages; later layers reuse ``previous``, the
-        shared prefill record that every forward's metadata build clears.
-        """
-        columns = ctx.attn_backend.prefill_index_columns()
-        if columns is None:
-            return None
-        if (
-            previous is not None
-            and previous.placement == placement
-            and previous.page_table is page_table
-            and previous.query_requests.shape[0] == q.shape[0]
-        ):
-            return previous
-        return build_dcp_index_metadata(
-            q,
-            weights,
-            index_k_cache,
-            page_table,
-            _prefill_query_requests(seq_lens, row_starts),
-            row_ends - row_starts,
-            placement=placement,
-            page_size=ctx.token_to_kv_pool.index_k_page_size,
-            query_group_size=None,
-            columns=columns,
-            index_k_format=ctx.token_to_kv_pool.index_k_format,
-            logits_dtype=self.indexer_logits_dtype,
         )
 
     def _index_launch_prologue(
@@ -2028,7 +1968,7 @@ class GlmDsaSparseAttentionMixin:
             written_index_query: Optional decode-round quantized index query
                 triple ``(q_quant, q_scales, folded_weights)`` from a launch
                 that also wrote the round's index keys: E4M3 queries, ``None``
-                scales, and FP32 folded weights under
+                scales, and folded weights in the logits dtype under
                 ``index_k_write_quantizes_query``, or MXFP4 codes, int32 UE8M0
                 scale words, and folded weights under ``index_query_mxfp4``.
                 The core then skips its index-K write. Every row must decode,
@@ -2239,36 +2179,46 @@ class GlmDsaSparseAttentionMixin:
             if written_index_query is not None:
                 if num_prefill_tokens > 0:
                     raise RuntimeError("a written index query needs a decode round")
-                q_quant, q_scales, folded_weights = written_index_query
-                if self.index_query_mxfp4:
+                # The KV-parallel FP8 top-k quantizes its own index queries.
+                if self.index_query_mxfp4 or placement is None:
                     indexer_output = replace(
                         indexer_output,
-                        scaled_query=(q_quant, q_scales),
-                        folded_weights=folded_weights,
+                        decode_topk_inputs=GlmDsaTopKInputs(
+                            *written_index_query, softmax_scale=1.0
+                        ),
                     )
-                elif placement is None:
-                    # The KV-parallel FP8 top-k quantizes its own index queries.
-                    indexer_output = replace(
-                        indexer_output, quantized_query=(q_quant, folded_weights)
-                    )
-            # Decode rounds only (every row decodes); the KV-parallel top-k
-            # quantizes its own index queries.
             elif (
                 self.index_k_write_quantizes_query
                 and num_prefill_tokens == 0
                 and placement is None
+                and decode_metadata._dsa_plan is not None
+                and decode_metadata._dsa_plan.accepts_folded_fp8
             ):
-                quantized = ctx.token_to_kv_pool.set_index_k_buffer_and_quantize_query(
-                    self.attn_mqa.layer_id,
-                    index_slots,
-                    indexer_output.key,
-                    write_mask=index_mask,
-                    key_norm=indexer_output.key_norm,
-                    query=indexer_output.query_rows(0, num_attn_tokens),
-                    query_weights=indexer_output.weights,
-                    softmax_scale=self.indexer.weights_softmax_scale,
+                q_fp8, folded_weights = (
+                    ctx.token_to_kv_pool.set_index_k_buffer_and_quantize_query(
+                        self.attn_mqa.layer_id,
+                        index_slots,
+                        indexer_output.key,
+                        write_mask=index_mask,
+                        key_norm=indexer_output.key_norm,
+                        query=indexer_output.query_rows(0, num_attn_tokens),
+                        query_weights=indexer_output.weights,
+                        weights_out=indexer_output.weights.new_empty(
+                            indexer_output.weights.shape,
+                            dtype=self.indexer_logits_dtype,
+                        ),
+                        softmax_scale=self.indexer.weights_softmax_scale,
+                    )
                 )
-                indexer_output = replace(indexer_output, quantized_query=quantized)
+                indexer_output = replace(
+                    indexer_output,
+                    decode_topk_inputs=GlmDsaTopKInputs(
+                        q=q_fp8,
+                        q_scales=None,
+                        weights=folded_weights,
+                        softmax_scale=1.0,
+                    ),
+                )
             elif (
                 self.index_query_mxfp4
                 and num_prefill_tokens == 0
@@ -2311,8 +2261,9 @@ class GlmDsaSparseAttentionMixin:
                 )
                 indexer_output = replace(
                     indexer_output,
-                    scaled_query=packed,
-                    folded_weights=folded_weights,
+                    decode_topk_inputs=GlmDsaTopKInputs(
+                        *packed, weights=folded_weights, softmax_scale=1.0
+                    ),
                 )
             elif indexer_output.key_rope is not None:
                 # The key LayerNorm and the key and query RoPE ride the write.
@@ -2321,8 +2272,7 @@ class GlmDsaSparseAttentionMixin:
                     and num_prefill_tokens == 0
                     and placement is None
                 ):
-                    # A decode round's FP8 index query is quantized there too;
-                    # the decode top-k reads only scaled_query.
+                    # The rotating writer returns per-head scales separately.
                     scaled_query = ctx.token_to_kv_pool.set_index_k_buffer_rotate_and_quantize_query(
                         self.attn_mqa.layer_id,
                         index_slots,
@@ -2334,7 +2284,11 @@ class GlmDsaSparseAttentionMixin:
                     )
                     indexer_output = replace(
                         indexer_output,
-                        scaled_query=scaled_query,
+                        decode_topk_inputs=GlmDsaTopKInputs(
+                            *scaled_query,
+                            weights=indexer_output.weights,
+                            softmax_scale=self.indexer.weights_softmax_scale,
+                        ),
                         key_norm=None,
                         key_rope=None,
                     )
@@ -2512,7 +2466,7 @@ class GlmDsaSparseAttentionMixin:
         out_cache_loc: torch.Tensor,
         output: torch.Tensor,
         *,
-        prefill_topk: GlmDsaPrefillTopK,
+        prefill_topk: DsaPrefillTopK,
         cache_num_tokens: int | None = None,
         output_gate: torch.Tensor | None = None,
         output_fp8: GroupFp8Rows | None = None,

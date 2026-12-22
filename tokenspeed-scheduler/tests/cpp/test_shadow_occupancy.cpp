@@ -44,6 +44,7 @@
 #include "cache/cache_group.h"
 #include "cache/coordinator/admission_candidates.h"
 #include "cache/coordinator/admission_planner.h"
+#include "cache/coordinator/device_eviction_planner.h"
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
@@ -647,26 +648,26 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> cached(1);
     ASSERT_TRUE(AdmitForTest(coordinator, cached, /*num_tokens=*/8));
-    CacheFullBlocksForTest(coordinator, cached, ContentHashesFor({{1, 2, 3, 4}, {5, 6, 7, 8}}));
+    const auto hashes = ContentHashesFor({{1, 2, 3, 4}, {5, 6, 7, 8}});
+    CacheFullBlocksForTest(coordinator, cached, hashes);
     coordinator.Free(cached);
     ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
     std::vector<BlockTable> request(1);
     const PrefixProbe prefix = coordinator.Prober().ProbePrefix({});
     const std::vector<GroupDemand> demands{{.table = &request[0], .extent = DenseGrowth{4}}};
-    const AdmissionPlanner planner{coordinator.Store(),
-                                   CheckpointAging{},
-                                   demands,
-                                   std::nullopt,
-                                   std::nullopt,
-                                   prefix,
-                                   {},
-                                   {},
-                                   /*evicts_segments=*/false,
-                                   nullptr};
+    const AdmissionPlanner planner{coordinator.Store(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
+    const DeviceEvictionPlanner evictions{coordinator.Store(), CheckpointAging{}, /*evicts_segments=*/false};
     std::pmr::monotonic_buffer_resource first_resource;
     std::pmr::monotonic_buffer_resource second_resource;
-    auto first = planner.Plan(&first_resource);
-    auto second = planner.Plan(&second_resource);
+    auto first = planner.Plan(evictions, &first_resource).decisions;
+    // Both cached blocks belong to this probe. The same eviction planner
+    // must protect them here and release that constraint on the next call.
+    const PrefixProbe hits = coordinator.Prober().ProbePrefix(hashes);
+    ASSERT_EQ(hits.device.num_common_tokens, 8);
+    const AdmissionPlanner matched{coordinator.Store(), demands, std::nullopt, std::nullopt, hits, {}, {}, nullptr};
+    std::pmr::monotonic_buffer_resource matched_resource;
+    EXPECT_FALSE(matched.Plan(evictions, &matched_resource).decisions);
+    auto second = planner.Plan(evictions, &second_resource).decisions;
     ASSERT_TRUE(first);
     ASSERT_TRUE(second);
     ASSERT_EQ(first->eviction.victims.size(), 1u);
@@ -913,6 +914,115 @@ TEST(CacheEvictionPlan, SelectionStopsAtTheFirstSelectionAfterWhichTheDemandFits
         }
     }
     EXPECT_GT(stops.size(), 4u) << "the demands stop at many different selections";
+}
+
+TEST(ShadowOccupancy, OnlyRetainedTailsFundNewBlocksAndRestoringVictimsUndoesTheCredit) {
+    const CacheGroupSpec history{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
+    std::vector<CacheGroup> groups;
+    groups.emplace_back(history, std::make_unique<GroupAllocator>(1, 0, 1, 0), MakePrefixMatcher(history));
+    BlockPool host{2, {4}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 6}};
+    const auto blocks = host.AcquireBlocks(0, 3);
+    ASSERT_EQ(blocks.size(), 3);
+    std::vector<std::int32_t> ids;
+    for (const auto& block : blocks) ids.push_back(host.ResolveCacheBlockId(0, block->Location()));
+    const auto& tails = host.HostTails();
+    tails->Report(tails->BeginWrite(ids), {0, 0, 1, 0, 0, 1});
+    tails->Commit(ids);
+    const std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {3}}};
+    CacheEvictionPlan plan{host, groups};
+    EXPECT_FALSE(plan.Fits(demand));
+    std::size_t next = 0;
+    ASSERT_TRUE(plan.SelectUntilFits(demand, [&] {
+        if (next == blocks.size()) return false;
+        plan.Remove(0, blocks[next++]->Location());
+        return true;
+    }));
+    EXPECT_EQ(next, 3);
+    plan.Restore(0, blocks[0]->Location());
+    EXPECT_TRUE(plan.Fits(demand));
+    plan.Restore(0, blocks[1]->Location());
+    EXPECT_FALSE(plan.Fits(demand));
+    EXPECT_EQ(tails->Occupied(), 2);
+}
+
+TEST(ShadowOccupancy, HostPlacementAndTrialAgreeAcrossSpillReuseAndRollback) {
+    const CacheGroupSpec spec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
+    std::vector<CacheGroup> groups;
+    for (std::uint32_t group = 0; group < 2; ++group)
+        groups.emplace_back(spec, std::make_unique<GroupAllocator>(1, group, 1, 0), MakePrefixMatcher(spec));
+    BlockPool pool{4, {3, 1}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 4}};
+    auto kv = pool.AcquireBlocks(0, 3);
+    ASSERT_EQ(kv.size(), 3u);
+    auto other = pool.AcquireBlock(1);
+    ASSERT_TRUE(other);
+    std::vector<std::int32_t> ids;
+    for (const auto& ref : kv) ids.push_back(pool.ResolveCacheBlockId(0, ref->Location()));
+    const auto& tails = pool.HostTails();
+    tails->Report(tails->BeginWrite(ids), {1, 1, 1, 1, 1, 0});
+    tails->Commit(ids);
+    ASSERT_EQ(pool.NumOccupiedBlocks(), 4);
+    ASSERT_EQ(pool.NumOccupiedSlots(), 9);
+
+    // The last KV owns the only spill in the second overflow parent.
+    const std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {1}}, {.blocks_by_bucket = {0}}};
+    const auto victim = kv.back()->Location();
+    ShadowOccupancy shadow{pool, groups};
+    EXPECT_FALSE(shadow.Fits(demand));
+    shadow.Remove(0, victim);
+    EXPECT_TRUE(shadow.Fits(demand));
+    shadow.Restore(0, victim);
+    EXPECT_FALSE(shadow.Fits(demand));
+    const std::array<std::int32_t, 1> bucket{0};
+    EXPECT_TRUE(pool.AcquireBlocksInBuckets(0, bucket).empty());
+    shadow.Remove(0, victim);
+    ASSERT_TRUE(shadow.Fits(demand));
+    kv.pop_back();
+    EXPECT_EQ(pool.NumAvailableSlots(0), 1);
+    auto next = pool.AcquireBlocksInBuckets(0, bucket);
+    ASSERT_EQ(next.size(), 1u);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    EXPECT_EQ(pool.NumOccupiedBlocks(), 4);
+    EXPECT_EQ(tails->Occupied(), 6u);
+}
+
+TEST(ShadowOccupancy, RemovingOneKvCanReleaseSeveralParentsAndUndoAllOfThem) {
+    const CacheGroupSpec history{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
+    std::vector<CacheGroup> groups;
+    groups.emplace_back(history, std::make_unique<GroupAllocator>(1, 0, 1, 0), MakePrefixMatcher(history));
+    BlockPool host{60, {1}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 1}};
+    auto live = host.AcquireBlocks(0, 20);
+    ASSERT_EQ(live.size(), 20);
+    std::vector<std::int32_t> ids;
+    for (const auto& ref : live) ids.push_back(host.ResolveCacheBlockId(0, ref->Location()));
+    const auto& tails = host.HostTails();
+    tails->Report(tails->BeginWrite(ids), std::vector<std::uint8_t>(40, 1));
+    tails->Commit(ids);
+    std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {1}}};
+    ShadowOccupancy shadow{host, groups};
+    EXPECT_EQ(shadow.ParentShortfall(demand), 3);
+    EXPECT_EQ(shadow.RemovalShortfall(demand), 1);
+    shadow.Remove(0, live.front()->Location());
+    EXPECT_TRUE(shadow.Fits(demand));
+
+    CacheEvictionPlan plan{host, groups};
+    std::size_t next = 0;
+    ASSERT_TRUE(plan.SelectUntilFits(demand, [&] {
+        if (next == live.size()) return false;
+        plan.Remove(0, live[next++]->Location());
+        return true;
+    }));
+    EXPECT_EQ(next, 1);
+    for (std::size_t i = next; i < live.size(); ++i) plan.Remove(0, live[i]->Location());
+    demand[0].blocks_by_bucket[0] = 20;
+    EXPECT_TRUE(plan.Fits(demand));
+    for (const auto& ref : live) {
+        plan.Restore(0, ref->Location());
+        EXPECT_FALSE(plan.Fits(demand));
+        --demand[0].blocks_by_bucket[0];
+        EXPECT_TRUE(plan.Fits(demand));
+    }
+    EXPECT_EQ(host.NumEmptyLcmBlocks(), 0);
+    EXPECT_EQ(tails->Occupied(), 40);
 }
 
 TEST(ShadowOccupancy, AReleasedHostParentCannotAlsoLeaveHistorySlotsBehind) {

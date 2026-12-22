@@ -205,6 +205,8 @@ class LlamaModel(BaseTransformerModel):
 
 
 class LlamaForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
+    supports_packed_verify = True
+
     model_cls = LlamaModel
 
     def get_input_embeddings(self) -> nn.Module:

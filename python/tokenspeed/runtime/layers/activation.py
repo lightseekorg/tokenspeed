@@ -27,7 +27,7 @@
 from dataclasses import dataclass
 
 import torch
-from tokenspeed_kernel.ops.activation import silu_and_mul
+from tokenspeed_kernel.ops.activation import clamped_relu2, silu_and_mul
 
 # SwiGLU-OAI has only the portable Triton solution.
 from tokenspeed_kernel.ops.activation.triton import swiglu_oai
@@ -185,6 +185,25 @@ class SwigluOAI(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return swiglu_oai(x, alpha=self.alpha, limit=self.limit)
+
+
+class ClampedRelu2(torch.nn.Module):
+    """Non-gated tanh-clamped squared ReLU: ``relu(L * tanh(x / L)) ** 2``.
+
+    Keeps FP32 through ``tanh``, ``relu``, and the square, rounding once on
+    store, as the NemoChonk dense and shared-expert MLPs do.
+    """
+
+    def __init__(self, *, clamp_scale: float) -> None:
+        super().__init__()
+        if isinstance(clamp_scale, bool) or clamp_scale <= 0.0:
+            raise ValueError(
+                f"ClampedRelu2 clamp_scale must be positive, got {clamp_scale!r}"
+            )
+        self.clamp_scale = float(clamp_scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return clamped_relu2(x, clamp_scale=self.clamp_scale)
 
 
 @triton.jit

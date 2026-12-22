@@ -57,7 +57,9 @@ use ts_control::{
     batch_log::BatchLogConfig,
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, COMMIT_DELAY_FORWARDS},
-    event_loop::{EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems},
+    event_loop::{
+        async_complete_eligible, EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
+    },
     grammar::{GrammarConfig, Grammars, ReasoningGrammar},
     ingress::{IngressLimits, LogprobServability},
     json_framing::{JsonFraming, MessageBoundary},
@@ -90,9 +92,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// to connect.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(600);
 
-// Protocol 3 extends weight-load agreement with replica-wide memory transitions.
+// Protocol 5 adds independent snapshot sleep to the Host L2 guards in v4.
 const WEIGHT_UPDATE_PROTOCOL: u32 = 2;
-const WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL: u32 = 3;
+const SNAPSHOT_SLEEP_PROTOCOL: u32 = 5;
 
 /// Collective group ids. Replicas are disjoint, and so are pipelines, so each
 /// kind shares one id.
@@ -393,6 +395,7 @@ struct HostConfig {
     limits: IngressLimits,
     stream_interval: i64,
     spec_num_tokens: Option<usize>,
+    require_remote_draft_probs: bool,
     ngram_context_len: usize,
     request_token_history: bool,
     request_token_history_lookback: Option<usize>,
@@ -693,7 +696,6 @@ impl HostConfig {
                         full_vocab_top_k: servability.getattr("full_vocab_top_k")?.extract()?,
                         pipeline_parallel: servability.getattr("pipeline_parallel")?.extract()?,
                         disaggregated: servability.getattr("disaggregated")?.extract()?,
-                        lm_head_tp_under_dp: config.getattr("lm_head_tp_under_dp")?.extract()?,
                         // The PD decode role's prefill node returns them.
                         computes_prompt_logprobs: role != Role::Decode,
                     }
@@ -701,6 +703,7 @@ impl HostConfig {
             },
             stream_interval: config.getattr("stream_interval")?.extract()?,
             spec_num_tokens: config.getattr("spec_num_tokens")?.extract()?,
+            require_remote_draft_probs: config.getattr("require_remote_draft_probs")?.extract()?,
             ngram_context_len: config.getattr("ngram_context_len")?.extract()?,
             request_token_history: config.getattr("request_token_history")?.extract()?,
             request_token_history_lookback: config
@@ -738,6 +741,12 @@ impl HostConfig {
                 replica_memory_transitions,
                 memory_regions: config.getattr("memory_regions")?.extract()?,
                 backup_device_kv: config.getattr("backup_device_kv")?.extract()?,
+                release_host_cache_on_sleep: config
+                    .getattr("release_host_cache_on_sleep")?
+                    .extract()?,
+                release_snapshot_on_sleep: config
+                    .getattr("release_snapshot_on_sleep")?
+                    .extract()?,
                 // With L3, its namespace's weight version; peer sharing,
                 // which excludes L3, sets its own in `serve`.
                 shared_weight_version: l3.as_ref().map(|l3| l3.weight_version.clone()),
@@ -878,7 +887,7 @@ fn bootstrap_worker<'py>(
     let prepared = runtime.call_method1("prepare_bootstrap", (control_fd,))?;
     let (replica_memory_transitions, start): (bool, Py<PyAny>) = prepared.extract()?;
     let protocol = if replica_memory_transitions {
-        WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL
+        SNAPSHOT_SLEEP_PROTOCOL
     } else {
         WEIGHT_UPDATE_PROTOCOL
     };
@@ -990,6 +999,23 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                     role,
                     replica_memory_transitions,
                 )?;
+                if let Some(width) = config
+                    .spec_num_tokens
+                    .filter(|&width| config.require_remote_draft_probs && width > 1)
+                {
+                    let k = config.limits.logprobs.full_vocab_top_k;
+                    ts_pd::validate_draft_status(
+                        width,
+                        config.limits.vocab_size as usize,
+                        config.limits.enable_output_logprobs,
+                        if k == 0 {
+                            0
+                        } else {
+                            ts_wire::topk::row_bytes(k)
+                        },
+                    )
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                }
                 if let Some(peer) = &peer_sharing {
                     config.controls.shared_weight_version = Some(peer.weight_version().to_owned());
                 }
@@ -1090,12 +1116,22 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     // when it joined the pool at device build is the loop's; the data plane
     // keeps the handle, for the acknowledgments of the rank's loads.
     let shared_l2_client = shared_l2_handle.get().take_client();
+    // Per-forward completion signals feed only the forward stall check. Keep
+    // them on engines that may commit through async completion; elsewhere the
+    // stream wait and copy behind each forward slow short decode steps.
+    let forward_lane = async_complete_eligible(
+        peer_sharing.is_some(),
+        role,
+        config.dp_ranks.is_some(),
+        config.in_flight_depth,
+    );
     let data_plane = PythonDataPlane::start(
         data_plane,
         peers.streams,
         cache_events,
         replay_retirement,
         shared_l2_handle,
+        forward_lane,
     )
     .map_err(HostError::DataPlane)?;
     let metrics = exporter
@@ -1147,6 +1183,9 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let loop_config = LoopConfig {
         in_flight_depth: config.in_flight_depth,
         limits: config.limits,
+        required_draft_width: config.spec_num_tokens.filter(|&width| {
+            role == Role::Decode && config.require_remote_draft_probs && width > 1
+        }),
         kv_total_pages: config.kv_total_pages,
         kv_token_capacity: config.kv_token_capacity,
         ngram_context_len: config.ngram_context_len,
@@ -1280,6 +1319,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         if speaks {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&config.ready_response)?;
             ready.declare_scheduler();
+            ready.image_shm_claim = event_loop.supports_image_shm();
             *event_loop.frontend_mut() = Some(EngineTransport::connect(
                 &config.handshake_address,
                 config.engine_index,

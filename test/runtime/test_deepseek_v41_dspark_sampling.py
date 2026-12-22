@@ -159,7 +159,6 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     backend = FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="per-request",
             logprob_order="torch",
             max_bs=rows,
@@ -317,7 +316,6 @@ def test_small_vocab_topk1_matches_fused_topk_topp_renorm():
     backend = FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="per-request",
             logprob_order="torch",
             max_bs=rows,

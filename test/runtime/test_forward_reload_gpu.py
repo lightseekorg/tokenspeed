@@ -94,6 +94,9 @@ class Engine:
                 "2048",
                 "--gpu-memory-utilization",
                 "0.3",
+                # The reload does not involve the Host L2; without it the
+                # engine skips pinning a host cache sized from the device KV.
+                "--disable-kvstore",
                 "--cudagraph-capture-sizes",
                 "1",
                 "2",

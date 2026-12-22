@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen3 visual tower and its encode path, shared by Qwen3.5 and Qwen3-Omni."""
+"""Qwen3 visual tower and its encode path, used by Qwen3.5."""
 
 from __future__ import annotations
 

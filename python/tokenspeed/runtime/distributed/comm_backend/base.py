@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import torch
+from tokenspeed_kernel.ops.communication import DeferredExpertRows
+from tokenspeed_kernel.ops.quantization import MXFP8Rows
 
 from tokenspeed.runtime.distributed.mapping import Group
 
@@ -389,13 +391,28 @@ class CommBackend(ABC):
         return tuple(self.all_reduce(value, group, op=op) for value in tensors)
 
     def supports_all_reduce_mhc_norm(
-        self, x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+        self,
+        x: torch.Tensor,
+        norm_weight: torch.Tensor,
+        group: Group,
+        *,
+        routed_top_k: int | None = None,
     ) -> bool:
         """Whether the prepared group can fuse the anticipated output spec of x."""
         return False
 
     def all_reduce_mhc_norm(
-        self, x, residual, post, comb, pre, weight, eps, group: Group
+        self,
+        x: torch.Tensor | DeferredExpertRows,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        eps,
+        group: Group,
+        *,
+        fp8_out: MXFP8Rows | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Execute admitted fusion; return residual/norm outputs or raise."""
         raise NotImplementedError(
@@ -685,15 +702,34 @@ class CommBackend(ABC):
 
     # ---- Token-aware ops (uneven token distribution) ----
 
+    def acquire_token_reduce_scatter_input(
+        self, like: torch.Tensor, group: Group
+    ) -> torch.Tensor | None:
+        """Lend a projection destination until the next token reduce-scatter."""
+        return None
+
+    def token_add3_all_gather(
+        self,
+        tensor: torch.Tensor,
+        group: Group,
+        scattered_num_tokens: list[int],
+        addends: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """Add the three local contributions before gathering the rows."""
+        from tokenspeed_kernel.ops.activation import add3
+
+        return self.token_all_gather(
+            add3(tensor, *addends), group, scattered_num_tokens
+        )
+
     @abstractmethod
     def token_all_gather(
         self,
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
-    ) -> torch.Tensor: ...
+    ) -> torch.Tensor:
+        """Gather token rows in rank order into caller-owned storage."""
 
     @abstractmethod
     def token_reduce_scatter(

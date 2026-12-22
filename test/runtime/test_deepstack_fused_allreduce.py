@@ -24,7 +24,6 @@ import os
 import sys
 from types import SimpleNamespace
 
-import pytest
 import torch
 from torch import nn
 
@@ -35,9 +34,6 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.models.qwen3_5 import Qwen3_5ForCausalLM  # noqa: E402
-from tokenspeed.runtime.models.qwen3_omni import (  # noqa: E402
-    Qwen3OmniMoeForConditionalGeneration,
-)
 
 TP = 2
 HIDDEN = 8
@@ -64,11 +60,8 @@ class _DeferredReduceLayer:
         return self.partial.clone(), stream
 
 
-@pytest.mark.parametrize(
-    "model_cls",
-    [Qwen3_5ForCausalLM, Qwen3OmniMoeForConditionalGeneration.model_cls],
-)
-def test_deepstack_enters_the_reduced_stream_once(model_cls):
+def test_deepstack_enters_the_reduced_stream_once():
+    model_cls = Qwen3_5ForCausalLM
     layers = [_DeferredReduceLayer() for _ in range(NUM_DEEPSTACK + 1)]
     # The backbone without its modules: the forward reads only these.
     model = object.__new__(model_cls)
