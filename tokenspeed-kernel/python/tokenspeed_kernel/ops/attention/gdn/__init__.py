@@ -1230,6 +1230,7 @@ def gdn_decode_mtp(
             "dense_chain_rows": _chain_rows_dense(q, k, v, a, b),
             "aligned_tma_state": (
                 initial_state.data_ptr() % 16 == 0
+                and initial_state.stride(0) >= v.shape[2] * v.shape[3] * head_dim
                 and initial_state.stride(0) * initial_state.element_size() % 16 == 0
             ),
             "aligned_qk": (

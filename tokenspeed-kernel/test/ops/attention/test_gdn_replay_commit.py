@@ -1945,3 +1945,111 @@ def test_gdn_retained_cute_dsl_wide_window_and_cap32_bucketing(
                 rtol=1e-2,
                 atol=5e-4,
             )
+
+
+@pytest.mark.skipif(
+    not kernel_supported("cute_dsl_gdn_decode_mtp_retained"),
+    reason="requires Blackwell CuTe DSL retained GDN kernel",
+)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
+    state_dtype: torch.dtype,
+):
+    """Cover extreme log-gate suffix sums, int64 INT64_MIN padding, and stride-0 state fallback."""
+    B, T, H, HV, D, capacity = 2, 4, 2, 4, 128, 16
+    width = H * D + HV * (D + 1)
+    gen = torch.Generator(device="cuda").manual_seed(2029)
+    q = torch.randn((B, T, H, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    k = torch.randn((B, T, H, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    v = torch.randn((B, T, HV, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    a = torch.randn((B, T, HV), device="cuda", dtype=torch.bfloat16, generator=gen)
+    b = torch.randn((B, T, HV), device="cuda", dtype=torch.bfloat16, generator=gen)
+    A_log = torch.full((HV,), -3.0, device="cuda")
+    dt_bias = torch.zeros_like(A_log)
+    state = (torch.randn((B + 1, HV, D, D), device="cuda", generator=gen) * 0.02).to(
+        state_dtype
+    )
+
+    # 1. Extreme log gates [-1e8, -1.0]: exclusive suffix must give exp(-1.0)
+    #    for record 0 rather than cancelling suf - g_val to 0.0.
+    records = torch.randn((B + 2, capacity, width), device="cuda", generator=gen) * 0.05
+    records[1, 0, -HV:] = -1e8
+    records[1, 1, -HV:] = -1.0
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int64)
+    prev_rows = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    prev_lens = torch.tensor([[2, 0], [0, 0]], device="cuda", dtype=torch.int32)
+
+    # 2. Row 1 uses INT64_MIN (low 32 bits == 0) as a padded int64 page index
+    #    with a live slot; verify must zero its output and leave slot 2 intact.
+    indices = torch.tensor(
+        [1, torch.iinfo(torch.int64).min], device="cuda", dtype=torch.int64
+    )
+    slot2_before = records[2].clone()
+    rep_cute = GdnRetainedReplay(records, slots, prev_rows, prev_lens)
+    rep_triton = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+
+    out_cute = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=indices,
+        tree_ancestors=None,
+        pending_replay=rep_cute,
+    )
+    out_triton = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=indices,
+        tree_ancestors=None,
+        pending_replay=rep_triton,
+        solution="triton",
+    )
+    torch.testing.assert_close(out_cute[0], out_triton[0], rtol=1e-2, atol=2e-4)
+    assert out_cute[1].count_nonzero() == 0
+    assert torch.equal(rep_cute.records[2], slot2_before)
+
+    # 3. Zero-stride expanded read-only state must fall back cleanly to Triton.
+    expanded_state = state[:1].expand(B + 1, HV, D, D)
+    assert expanded_state.stride(0) == 0
+    live_indices = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    rep_exp = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    rep_exp_ref = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    out_exp = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=expanded_state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_exp,
+    )
+    out_exp_ref = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=expanded_state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_exp_ref,
+        solution="triton",
+    )
+    torch.testing.assert_close(out_exp, out_exp_ref, rtol=1e-2, atol=2e-4)

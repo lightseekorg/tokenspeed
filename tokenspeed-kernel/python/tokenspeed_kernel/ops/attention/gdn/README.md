@@ -464,9 +464,10 @@ retained verify path through the registry. Compile-time static buckets
 (`cap <= 16` vs `17 <= cap <= 32`) specialize the MMA column groups, shared
 memory buffers, history tile count, and causal WY solve without specializing on
 runtime `T` or `length`. Both state dtypes prefetch Q/K in parallel with
-request metadata and stream `BV = 128` checkpoint slabs through a 32 KiB
-shared-memory TMA ring buffer (`<= 44 KiB` total shared memory for `bk = 32`,
-zero local spills) so occupancy is not capped by a monolithic 64 KiB FP32 tile:
+request metadata and stream `BV = 128` checkpoint slabs through a 32–64 KiB
+shared-memory TMA slab ring (`<= 44 KiB` total shared memory for the `bk = 32`
+tiers, zero local spills) so occupancy is not capped by a monolithic 64 KiB
+FP32 tile:
 - For BF16 checkpoints, up to six CTAs/SM of work (`B * HV <= 6 * sm_count`
   for `max_tokens = 4, max_hist = 16`, or `5 * sm_count` for larger static buckets)
   uses `heads_per_cta = 1` with four 8 KiB `K = 32` (`K_SW64`) stages; larger

@@ -442,9 +442,35 @@ if _AVAILABLE:
             or not initial_state_indices.is_contiguous()
         ):
             raise ValueError("initial_state_indices must be contiguous int32/int64 [B]")
-        if pending_replay.records.shape[1] > 32:
+        record_width = H * K + HV * (V + 1)
+        if (
+            pending_replay.records.ndim != 3
+            or pending_replay.records.dtype != torch.float32
+            or not pending_replay.records.is_contiguous()
+            or pending_replay.records.shape[1] < T
+            or pending_replay.records.shape[1] > 32
+            or pending_replay.records.shape[2] != record_width
+        ):
             raise ValueError(
-                "CuTe DSL retained GDN verify supports history capacity <= 32"
+                "CuTe DSL retained GDN verify requires contiguous FP32 records with "
+                "T <= capacity <= 32 and width H*K + HV*(V+1)"
+            )
+        if (
+            pending_replay.slots.shape != (B,)
+            or pending_replay.slots.dtype != torch.int64
+            or not pending_replay.slots.is_contiguous()
+            or pending_replay.previous_rows.shape != (B,)
+            or pending_replay.previous_rows.dtype != torch.int32
+            or not pending_replay.previous_rows.is_contiguous()
+            or pending_replay.previous_lengths.ndim != 2
+            or pending_replay.previous_lengths.shape[0] != 2
+            or pending_replay.previous_lengths.shape[1] < B
+            or pending_replay.previous_lengths.dtype != torch.int32
+            or not pending_replay.previous_lengths.is_contiguous()
+        ):
+            raise ValueError(
+                "CuTe DSL retained GDN verify requires contiguous int64 slots, "
+                "int32 previous_rows, and int32 [2, >=B] previous_lengths"
             )
 
         from tokenspeed_kernel.ops.attention.gdn._cute_dsl.retained_chain import (

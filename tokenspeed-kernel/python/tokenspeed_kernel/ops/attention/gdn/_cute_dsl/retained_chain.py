@@ -697,11 +697,11 @@ class GdnRetainedBf16Kernel:
                 _load_gmem_bf16x4_to_f32_pred(row_byte_base + Int64(lane * 8), pred_t)
             )
 
-        idx = Int32(indices_t[i_n])
+        idx_raw = Int64(indices_t[i_n])
         slot = Int64(slots_t[i_n])
         prev = Int64(prev_rows_t[i_n])
 
-        if idx < 0:
+        if idx_raw < Int64(0):
             for gh in cutlass.range_constexpr(self.heads_per_cta):
                 i_hv = first_hv + gh
                 for t in cutlass.range_constexpr(self.max_tokens):
@@ -712,6 +712,7 @@ class GdnRetainedBf16Kernel:
                             + Int64(v_row)
                         ] = cutlass.BFloat16(0.0)
         else:
+            idx = Int32(idx_raw)
             self._run_live(
                 tuple(raw_rows),
                 v_ptr,
@@ -1611,7 +1612,10 @@ class GdnRetainedBf16Kernel:
                             mma_row,
                             mma_col,
                         )
-        if cutlass.const_expr(self.max_tokens > 4):
+        else:
+            # Synchronize the CTA when history is empty: for max_tokens == 4,
+            # s_scratch aliases s_qk_raw which all warps just loaded above; for
+            # max_tokens > 4, warps 1..3 read s_gram written by warp 0.
             cute.arch.sync_threads()
 
         ld_r = lane % 16
@@ -1785,7 +1789,9 @@ class GdnRetainedBf16Kernel:
                     v_s16 = _shfl_down_f32(suf, 16)
                     if lane < 16:
                         suf = suf + v_s16
-                w_lane = cute.math.exp(suf - g_val, fastmath=True)
+                next_suf = _shfl_down_f32(suf, 1)
+                excl_suf = next_suf if lane < (self.max_hist - 1) else Float32(0.0)
+                w_lane = cute.math.exp(excl_suf, fastmath=True)
                 prior_decay = _shfl_idx_f32(cute.math.exp(suf, fastmath=True), 0)
 
                 if prior_decay > Float32(0.0):
@@ -2307,11 +2313,11 @@ class GdnRetainedFp32Kernel:
                 _load_gmem_bf16x4_to_f32_pred(row_byte_base + Int64(lane * 8), pred_t)
             )
 
-        idx = Int32(indices_t[i_n])
+        idx_raw = Int64(indices_t[i_n])
         slot = Int64(slots_t[i_n])
         prev = Int64(prev_rows_t[i_n])
 
-        if idx < 0:
+        if idx_raw < Int64(0):
             for gh in cutlass.range_constexpr(self.heads_per_cta):
                 i_hv = first_hv + gh
                 for t in cutlass.range_constexpr(self.max_tokens):
@@ -2322,6 +2328,7 @@ class GdnRetainedFp32Kernel:
                             + Int64(v_row)
                         ] = cutlass.BFloat16(0.0)
         else:
+            idx = Int32(idx_raw)
             self._run_live(
                 tuple(raw_rows),
                 v_ptr,
@@ -3245,7 +3252,9 @@ class GdnRetainedFp32Kernel:
                     v_s16 = _shfl_down_f32(suf, 16)
                     if lane < 16:
                         suf = suf + v_s16
-                w_lane = cute.math.exp(suf - g_val, fastmath=True)
+                next_suf = _shfl_down_f32(suf, 1)
+                excl_suf = next_suf if lane < (self.max_hist - 1) else Float32(0.0)
+                w_lane = cute.math.exp(excl_suf, fastmath=True)
                 prior_decay = _shfl_idx_f32(cute.math.exp(suf, fastmath=True), 0)
 
                 if prior_decay > Float32(0.0):
