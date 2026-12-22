@@ -219,6 +219,10 @@ WIDE_SLIDING = {"tail": 0, "router": 128, "topk": 128, "pool": 192}
 # before the pool, which xq waits on. In a launch that ends with qnext,
 # qnext's tasks there run after ex2 and wait for out's flags anyway.
 ROWS5_8 = {"xq": 192}
+# At 8 rows a sliding launch's ex2 lane moe_experts.XQ_LANE gives a slot away
+# because its CTAs run the xq tasks (moe_experts._lane_slot): xq's 32 tasks
+# must be that lane's CTAs (ex2 task t on CTA t).
+assert ROWS5_8["xq"] == int(moe_experts.XQ_LANE) * int(moe_experts.NB2)
 
 # Past 8 rows a sliding launch that reads a handed-on projection (no qkvg
 # stage) runs its head tasks after its attention tasks, on CTAs 128 .. 159:
@@ -527,6 +531,10 @@ def layer_plan(
         poll_check=poll_check,
         poll_timeout_shift=poll_timeout_shift,
         standins=standins,
+        # At 8 rows a sliding launch's ex2 lane XQ_LANE gives its last slot
+        # away (moe_experts.XQ_SLOT); a full launch keeps the deal. The
+        # window is a kernel argument, not in the plan, so the plan names it.
+        options=(moe_experts.XQ_SLOT,) if rows == 8 and not full else (),
     )
 
 
@@ -803,13 +811,13 @@ def gluon_muse_spark_layer_gfx950(
     task2, active2 = schedule.stage_task(PLAN, "ex2")
     task2 = gl.where(active2, task2, 0)
     if not schedule.has_stage(PLAN, "slt"):
-        # Up to 8 rows without the K split: no slot table stage. The CTA
-        # builds the slots from the routes itself, and its first tile's
-        # weights go out from them (no first slot of the K split: e1 -1).
+        # Up to 8 rows without the K split: no slot table stage. The CTA builds
+        # the slots from the routes, its first tile's weights from them (e1 -1).
+        R: gl.constexpr = schedule.rows(PLAN)
         union, e2 = moe_experts.ex1_route_slots(mb, task2, active1, "ex1")
         e1 = -1
         loads1 = moe_experts.ex1_issue_items(
-            task1, active1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
+            task1, active1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, R
         )
     elif schedule.has_stage(PLAN, "exr"):
         # The K split: the lane's first slot is the route's, so its weights
@@ -872,6 +880,7 @@ def gluon_muse_spark_layer_gfx950(
             s2_nb,
             RANK,
             "ex2",
+            WIN == 0,
         )
     if schedule.has_stage(PLAN, "warm"):
         task, active = schedule.stage_task(PLAN, "warm")

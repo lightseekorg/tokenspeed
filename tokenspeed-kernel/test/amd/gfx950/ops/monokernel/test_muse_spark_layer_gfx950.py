@@ -1725,10 +1725,15 @@ def test_graph_replays_match_eager_launches():
 # sums of the last launch's rows still set in ffzs, until this launch's
 # comb1 zeroes them.
 _WIDTHS = ((16, 8), (8, 8), (16, 8), (1, 1), (16, 8))
+# Launches of 2 to 8 rows (rz partials) that ex2 pads to a power of two, each
+# padding row then a row of a later launch of up to 8 rows; then 16 rows.
+_PAD_WIDTHS = ((3, 3), (6, 3), (5, 5), (8, 8), (6, 6), (8, 8), (7, 7), (8, 8), (16, 8))
 
 
-def _widths_worker(rank: int, init_method: str, first_full: bool, out: str) -> None:
-    """Run the launches of _WIDTHS twice on every rank: each alone on a
+def _widths_worker(
+    rank: int, init_method: str, first_full: bool, out: str, widths=_WIDTHS
+) -> None:
+    """Run the launches of ``widths`` twice on every rank: each alone on a
     zeroed scratch, with barriers around it; then all back to back on one
     scratch with nothing between them, so a rank may start the next launch
     while its peers still finish the last. Past one row a launch ends with
@@ -1736,7 +1741,9 @@ def _widths_worker(rank: int, init_method: str, first_full: bool, out: str) -> N
     served; a decode row has 16 out tasks a row. Each launch's outputs and
     KV cache writes must match. Saves rank 0's scratch after the back to
     back launches to ``out`` (the stale-sums fault of
-    test_launches_of_every_width_back_to_back_match_fresh_scratch)."""
+    test_launches_of_every_width_back_to_back_match_fresh_scratch).
+    ``widths``: (rows, chain) a launch, _WIDTHS by default. The last has 16
+    rows: the check of the fixed regions after the launches needs them."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
@@ -1749,7 +1756,7 @@ def _widths_worker(rank: int, init_method: str, first_full: bool, out: str) -> N
         dev = torch.device(f"cuda:{rank}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, dev)
-        widest = max(rows for rows, _ in _WIDTHS)
+        widest = max(rows for rows, _ in widths)
         lengths = (3000, 3100)  # request b's length before its rows
         ends = [n + widest - 1 for n in lengths]
         sh = inputs.layer_shared(42, lengths[0], widest)
@@ -1762,7 +1769,7 @@ def _widths_worker(rank: int, init_method: str, first_full: bool, out: str) -> N
         own = slice(rank * OWNED, (rank + 1) * OWNED)
         proj = torch.zeros(2, widest, int(PROJ_WORDS), dtype=torch.int32, device=dev)
         launches = []
-        for i, (rows, chain) in enumerate(_WIDTHS):
+        for i, (rows, chain) in enumerate(widths):
             requests = rows // chain
             g = inputs.layer_shared(100 + i, lengths[0], rows)
             # Request b's pages follow request b - 1's.
@@ -1880,9 +1887,10 @@ def _widths_worker(rank: int, init_method: str, first_full: bool, out: str) -> N
             assert torch.equal(got[i][1], want[i][1]), f"{name}: next input"
             for c in range(2):
                 assert torch.equal(chained_caches[i][c], alone_caches[i][c]), name
-        # The out tasks zeroed every ffz word they read, and the 8-row
-        # launch's comb tasks every rz word (no launch leaves a word of either
-        # set); the last launch's 16 rows of ffzs hold the sums.
+        # The out tasks zeroed every ffz word they read, and the comb tasks of
+        # the launches of 2 to 8 rows every rz word (no launch leaves a word
+        # of either set, not even for the MFMA rows that pad its rows to a
+        # power of two); the last launch's 16 rows of ffzs hold the sums.
         words = scratch.view(torch.int32)
         for region in moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS:
             n = moe_tail.fixed_row_words(region)
@@ -2018,6 +2026,48 @@ def test_launches_of_every_width_back_to_back_match_fresh_scratch(tmp_path, firs
         assert rec["observed"] == 0 and rec["expected"] == launch_tag(7, 6), rec
     lines = stuck.decode(t, lambda lay: [plan] if lay == 6 else [])
     assert all("stage out waited for region ffz word" in line for line in lines)
+
+
+@pytest.mark.parametrize("rows, chain", [(3, 3), (5, 5), (6, 6), (6, 3), (7, 7)])
+@pytest.mark.parametrize(
+    "first_full", [False, True], ids=["sliding_first", "full_first"]
+)
+def test_padded_widths_leave_rz_zero(tmp_path, first_full, rows, chain):
+    """A launch of 2 to 8 rows that are not a power of two (ex2's MFMA rows
+    past them repeat its last row's picks), then one of 16 rows (partials in
+    rr), run by :func:`_widths_worker`: no rz word is set after them. rz holds
+    zero-sentinel words, so a later launch of more rows would take a word
+    left there as its own."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _widths_worker,
+            args=(init_method, first_full, str(tmp_path), ((rows, chain), (16, 8))),
+            nprocs=WORLD,
+            join=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "first_full", [False, True], ids=["sliding_first", "full_first"]
+)
+def test_launches_of_padded_widths_back_to_back_match_fresh_scratch(
+    tmp_path, first_full
+):
+    """The launches of _PAD_WIDTHS, back to back on one scratch, give the
+    bits of each launch alone on a zeroed scratch (:func:`_widths_worker`):
+    a launch of more rows after a padded one finds no rz word set for the
+    padded launch's padding rows."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _widths_worker,
+            args=(init_method, first_full, str(tmp_path), _PAD_WIDTHS),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
 # (warm, own q | k | v, next layer's q | k | v) of the sliding and the full

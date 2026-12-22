@@ -59,8 +59,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 # 48: 8 rows share about 37 of them, as many as a verify's 8 consecutive
 # tokens, so the slot lanes run several slots. Picks of a set number of
 # distinct experts (_picks) cover the slot counts a lane can have past 8
-# rows: up to 64 experts (8 slots a lane, no second ex2 batch), 65 (one lane
-# with 9), and up to 128 (16).
+# rows: up to 64 experts (8 slots a lane, no second ex2 batch), 65 to 76
+# (the slots past 64 dealt by role, moe_experts._deal_past64), and up to
+# 128 (16).
 WORLD, POOLED, INTER, EXPERTS, TOP_K, OWNED = 8, 4096, 512, 128, 8, 512
 RANDOM_EXPERTS = 48
 ALL = tuple(range(WORLD))
@@ -105,10 +106,11 @@ def experts_kernel(
     task2, active2 = schedule.stage_task(PLAN, "ex2")
     task2 = gl.where(active2, task2, 0)
     if not schedule.has_stage(PLAN, "slt"):
+        R: gl.constexpr = schedule.rows(PLAN)
         union, e2 = moe_experts.ex1_route_slots(mb, task2, active1, "ex1")
         e1 = -1
         loads1 = moe_experts.ex1_issue_items(
-            task1, active1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb
+            task1, active1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, R
         )
     elif schedule.has_stage(PLAN, "exr"):
         ids, e1, e2 = moe_experts.ex1_poll_routes(mb, task1, task2, active1, "ex1")
@@ -536,9 +538,12 @@ def _spawn(worker, nprocs: int, *args) -> None:
         # Past 8 rows, by the lanes' slot counts: 1 each (the next tile's
         # experts are -1 from the first), 1 or 2, 7 each (2 tiles on both
         # halves, the second half of the h = 1 CTAs' last tile masked), 8
-        # each (no second ex2 batch), 9 on lane 0 only (its h = 0 CTAs run
-        # one more tile), 9 each, 12 or 13, 16 each (4 tiles, a second slot
-        # past the lane's 16).
+        # each (no second ex2 batch), 12 or 13, 16 each (4 tiles, a second
+        # slot past the lane's 16). From 65 to PAST64_MAX slots the slots past
+        # 64 go by role (moe_experts._deal_past64): one (65: lane 3's h = 0
+        # CTAs run one more tile, lane 4's ex2 a second batch) and eight
+        # (72: tail lanes 3, 7 and 6 with 3, 3 and 2, receivers 4, 1, 0
+        # and 2 with 2 each).
         (16, False, None, None, 8),
         (16, False, None, None, 13),
         (16, False, None, None, 56),
@@ -583,8 +588,10 @@ def test_whole_k_ex1_matches_the_k_split_bitwise(rows: int, distinct: int | None
     tiles of two (56 up to CTA 127, 64). Past 8 rows (dealt by lane) they
     cover lanes with no item on their h = 1 CTAs (8 distinct), odd slot
     counts, where a tile's second half is masked (13; 56: 7 each, the
-    h = 1 CTAs' last tile), lane 0 alone past 8 slots (65: its h = 0 CTAs
-    run one more tile) and 16 slots a lane (128: 4 tiles, the second ex2
+    h = 1 CTAs' last tile), one slot past 64, dealt by role on the whole
+    K and round robin on the K split (moe_experts._deal_past64; 65: lane
+    3's h = 0 CTAs run one more tile on the whole K, lane 0's on the K
+    split) and 16 slots a lane (128: 4 tiles, the second ex2
     batch)."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
@@ -619,3 +626,85 @@ def test_experts_match_the_regular_path_math_on_two_gpus(
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
     _spawn(_worker, 2, rows, split_k, exr, exr_parts, distinct, present)
+
+
+def _past64_deal(count: int) -> tuple[list[list[int]], list[list[int]]]:
+    """Past 8 rows from 65 to PAST64_MAX slots: each lane's slots past 64 whose
+    ex1 it runs (``tail``) and whose ex2 it runs in the second batch
+    (``received``), in its table rows 8, 9, .. (moe_experts._deal_past64).
+    Nibble ``l`` of PAST64_ORDER is lane ``l``'s rank: slot ``64 + j`` runs ex1
+    on the lane of rank ``j % 3`` (lanes 3, 7, 6) and ex2 on the lane of
+    rank ``3 + j % 4`` (lanes 4, 1, 0, 2); rank 7 (lane 5) takes neither."""
+    lanes = int(moe_experts.LANES)
+    first = lanes * int(moe_experts.EX2_GATHER)
+    rank = [(int(moe_experts.PAST64_ORDER) >> (4 * lane)) & 15 for lane in range(lanes)]
+    lane_of = {q: lane for lane, q in enumerate(rank)}
+    tail = [[] for _ in range(lanes)]
+    received = [[] for _ in range(lanes)]
+    for j in range(count - first):
+        tail[lane_of[j % 3]].append(first + j)
+        received[lane_of[3 + j % 4]].append(first + j)
+    return tail, received
+
+
+# Past 8 rows from 65 to PAST64_MAX slots: each lane's tail slot count (ex1) and
+# received slot count (ex2's second batch), lanes 0 .. 7.
+_PAST64_COUNTS = {
+    65: ([0, 0, 0, 1, 0, 0, 0, 0], [0, 0, 0, 0, 1, 0, 0, 0]),
+    66: ([0, 0, 0, 1, 0, 0, 0, 1], [0, 1, 0, 0, 1, 0, 0, 0]),
+    70: ([0, 0, 0, 2, 0, 0, 2, 2], [1, 2, 1, 0, 2, 0, 0, 0]),
+    72: ([0, 0, 0, 3, 0, 0, 2, 3], [2, 2, 2, 0, 2, 0, 0, 0]),
+    76: ([0, 0, 0, 4, 0, 0, 4, 4], [3, 3, 3, 0, 3, 0, 0, 0]),
+}
+
+
+@pytest.mark.parametrize("count", range(65, int(moe_experts.PAST64_MAX) + 1))
+def test_the_slots_past_64_go_by_role(count: int):
+    """Past 8 rows from 65 to PAST64_MAX slots every slot past 64 runs ex1 on one
+    tail lane and ex2 on one receiver (PAST64_ORDER's ranks 0 .. 2 and 3 .. 6;
+    lane 5 neither), and no lane runs both a tail tile and a second batch.
+    Lane ``l``'s table row ``8 + i`` holds its ``i``-th dealt slot and the
+    rows past those a slot at or past the count, which has no owner
+    (moe_experts._past64_slot); its row count is 8 plus its dealt slots
+    (moe_experts._past64_rows). A tail lane's halves run at most one more ex1
+    tile each, and a receiver's second batch holds at most three slots.
+    Host only: the GPU tests run the kernel at 65 and 72 slots."""
+    lanes = int(moe_experts.LANES)
+    gather = int(moe_experts.EX2_GATHER)
+    first = lanes * gather
+    m = count - first
+    rank = [(int(moe_experts.PAST64_ORDER) >> (4 * lane)) & 15 for lane in range(lanes)]
+    assert sorted(rank) == list(range(lanes))
+    tail, received = _past64_deal(count)
+    assert sorted(s for t in tail for s in t) == list(range(first, count))
+    assert sorted(s for r in received for s in r) == list(range(first, count))
+    for lane, q in enumerate(rank):
+        assert not (tail[lane] and received[lane])
+        dealt = tail[lane] + received[lane]
+        rows = [
+            first + q + 3 * i if q < 3 else first - 3 + q + 4 * i if q < 7 else -1
+            for i in range(int(moe_experts.M_DUP) - gather)
+        ]
+        assert rows[: len(dealt)] == dealt
+        assert all(s >= count or s < 0 for s in rows[len(dealt) :])
+        n1 = (m + 2 - q) // 3 if q < 3 else 0
+        n2 = (m + 6 - q) // 4 if 3 <= q < 7 else 0
+        assert (len(tail[lane]), len(received[lane])) == (n1, n2)
+        for h in (0, 1):
+            assert (gather + n1 - h + 3) // 4 <= (gather - h + 3) // 4 + 1
+        assert n2 <= 3
+    if count in _PAST64_COUNTS:
+        assert ([len(t) for t in tail], [len(r) for r in received]) == _PAST64_COUNTS[
+            count
+        ]
+
+
+def test_u64_hi_is_the_last_count_with_one_tail_tile():
+    """At PAST64_MAX + 1 slots the tail lane of rank 0 would hold five slots past
+    64, two more ex1 tiles on its h = 0 CTAs: past PAST64_MAX the slots go round
+    robin again (moe_experts.PAST64_MAX)."""
+    gather = int(moe_experts.EX2_GATHER)
+    tail, _ = _past64_deal(int(moe_experts.PAST64_MAX))
+    assert max(len(t) for t in tail) == 4
+    tail, _ = _past64_deal(int(moe_experts.PAST64_MAX) + 1)
+    assert (gather + max(len(t) for t in tail) + 3) // 4 == (gather + 3) // 4 + 2

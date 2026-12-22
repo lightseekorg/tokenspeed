@@ -217,6 +217,18 @@ EX2_GATHER = gl.constexpr(8)
 # KSPLIT_ROWS rows, exr up to it), so up to 4 slots a lane (32 distinct
 # experts) stream while those finish instead of after the gather.
 EX2_AHEAD = gl.constexpr(4)
+# Past 64 slots up to PAST64_MAX (16 rows), the slots past 64 go by role
+# (:func:`_deal_past64`, :func:`_past64_slot`): nibble ``l`` of PAST64_ORDER is lane
+# ``l``'s rank ``q``. Ranks 0 .. 2 (lanes 3, 7, 6) run those slots' ex1, slot
+# ``64 + q + 3 i`` in table row ``8 + i``, and no second ex2 batch; ranks 3
+# .. 6 (lanes 4, 1, 0, 2) run their ex2, slot ``61 + q + 4 i`` in row ``8 +
+# i``, in the second batch, and no tail tile; rank 7 (lane 5, whose CTAs
+# also run xq) neither. Dealt round robin, a lane with a ninth slot runs a
+# tail tile and then a second batch on the same CTAs, the last ex2 to end.
+# Past PAST64_MAX a tail lane would need two tail tiles: the slots go round
+# robin again.
+PAST64_ORDER = gl.constexpr(0x12730645)
+PAST64_MAX = gl.constexpr(76)
 # From 5 to 8 rows ex1 runs the lone items (slots 32 .. U - 1, slot s on
 # CTAs 16 (s - 32) .. 16 (s - 32) + 15, so on lane (s - 32) // 2; see
 # EX1_SLOTS). Dealt round robin (slot lane + 8 k), those lanes also take the
@@ -225,6 +237,13 @@ EX2_AHEAD = gl.constexpr(4)
 # lone slots instead, and slots 0 .. 31 to the other lanes.
 LONE_MIN = gl.constexpr(33)
 LONE_MAX = gl.constexpr(44)
+# From 5 to 8 rows the xq tasks run on the CTAs of ex2 lane XQ_LANE
+# (layer.ROWS5_8). At 8 rows with LONE_MIN to 38 slots that lane's ex2
+# would end last, so in a launch whose plan names XQ_SLOT (Plan.options: the
+# sliding launches, layer.layer_plan) it gives its last slot to another lane
+# (_lane_slot's XQ_GIVES).
+XQ_LANE = gl.constexpr(6)
+XQ_SLOT = "xq_slot"
 OWNED_OUT = gl.constexpr(POOLED // WORLD)  # output columns a rank reduces
 
 # Group ``g`` of 32 expert CTAs serves lane ``g``: slot i runs on lane
@@ -764,7 +783,7 @@ def _lone_deal_rows(plan):
 
 
 @gluon.jit
-def _lane_slot(lane, k, count):
+def _lane_slot(lane, k, count, XQ_GIVES: gl.constexpr):
     """Ex2 lane ``lane``'s ``k``-th slot (``k`` an integer or a tensor), or a
     value of ``count`` or more past the lane's last slot, as ``lane + 8 k``
     is. From LONE_MIN to LONE_MAX slots (``count``) each of the ``a = (count -
@@ -773,7 +792,15 @@ def _lane_slot(lane, k, count):
     slots 0 .. 31 go round robin over the other ``b = 8 - a`` lanes, up to 8
     a lane, and the rest (``b < 4``) round robin over the lone lanes after
     their lone slots. Otherwise slot ``lane + 8 k``. A permutation of the
-    slots over the lanes, at most 8 a lane (EX2_GATHER)."""
+    slots over the lanes, at most 8 a lane (EX2_GATHER).
+
+    With ``XQ_GIVES`` (at :func:`_xq_slot_rows`), from LONE_MIN to 38 slots (``b``
+    5 to 7), lane XQ_LANE gives its last slot, its ``k = 32 // b - 1``, to
+    lane ``a + 32 % b`` as that lane's slot ``k + 1``: the round robin's
+    first lane of ``32 // b`` slots, not ``32 // b + 1``. Ex2 task ``t``
+    computes column block ``t % NB2`` on every lane, so the slot's results
+    are the same words at the same places. Only slots ``k >= 3`` move:
+    callers of a ``k`` below 3 pass False."""
     k = gl.to_tensor(k)
     on = (count >= LONE_MIN) & (count <= LONE_MAX)
     a = gl.where(on, (count - 31) // 2, 0)  # no lone lanes otherwise
@@ -786,18 +813,61 @@ def _lane_slot(lane, k, count):
     step = gl.where(lone, a, b)
     cap = gl.where(lone, 32, gl.where(on, gl.minimum(8 * b, 32), 1 << 30))
     s = start + k * step
-    return gl.where(lone & (k < 2), 32 + 2 * lane + k, gl.where(s < cap, s, count))
+    past = count
+    if XQ_GIVES:
+        # Slots 0 .. 31 over b >= 5 lanes: lanes a .. a + r - 1 take 32 // b
+        # + 1 of them (r = 32 % b), the others 32 // b. XQ_LANE (not lone,
+        # a <= 3) takes XQ_LANE - a + b k, the last XQ_LANE + 24 - r (a + b
+        # = 8): its cap drops to that slot. Lane a + r's slot k = 32 // b,
+        # r + b k = 32, becomes that slot. As a cap and a value past the
+        # last: two compares of s at every caller spilled more SGPRs at 8
+        # rows.
+        mv = on & (b >= 5)
+        r = gl.where(b == 7, 4, 2)
+        last = XQ_LANE + 24 - r
+        cap = gl.where(mv & (lane == XQ_LANE), last, cap)
+        past = gl.where(s == 32, gl.where(mv & (lane == a + r), last, count), count)
+    return gl.where(lone & (k < 2), 32 + 2 * lane + k, gl.where(s < cap, s, past))
 
 
 @gluon.jit
-def _ex2_slot(lane, k, count, LONE_DEAL: gl.constexpr):
+def _ex2_slot(lane, k, count, LONE_DEAL: gl.constexpr, XQ_GIVES: gl.constexpr):
     """Ex2 lane ``lane``'s ``k``-th slot: :func:`_lane_slot` with ``LONE_DEAL``
-    (:func:`_lone_deal_rows`), else ``lane + 8 k``; past the lane's last slot a
-    value of ``count`` or more (:func:`_slot_expert` gives -1 there)."""
+    (:func:`_lone_deal_rows`) and ``XQ_GIVES`` (:func:`_xq_slot_rows`), else ``lane +
+    8 k``; past the lane's last slot a value of ``count`` or more
+    (:func:`_slot_expert` gives -1 there)."""
     if LONE_DEAL:
-        return _lane_slot(lane, k, count)
+        return _lane_slot(lane, k, count, XQ_GIVES)
     else:
         return lane + k * LANES
+
+
+@gluon.constexpr_function
+def _two_slot_rows(plan):
+    """Whether ex2's lanes with at most two slots (:func:`_two_slots`) run
+    those two alone (:func:`ex2_finish`): the :func:`_lone_deal_rows` launches of 8
+    rows. 5 to 7 rows still run them as S slots."""
+    return plan.plan.rows == 8 and not plan.plan.has_stage("exr")
+
+
+@gluon.constexpr_function
+def _xq_slot_rows(plan):
+    """Whether ex2 lane XQ_LANE gives its last slot away (:func:`_lane_slot`'s
+    ``XQ_GIVES``): the :func:`_two_slot_rows` launches whose plan names XQ_SLOT,
+    the sliding ones (``layer.layer_plan``)."""
+    return _two_slot_rows(plan) and XQ_SLOT in plan.plan.options
+
+
+@gluon.jit
+def _two_slots(lane, count):
+    """Whether ex2 lane ``lane`` has at most two slots, at
+    :func:`_two_slot_rows`: a lane of lone slots (:func:`_lane_slot`) when
+    ``count`` is LONE_MIN to 40, where slots 0 .. 31 fit on the other lanes
+    (its third slot is ``count`` or more; past 40 it holds one of slots 16 ..
+    31). The other lanes have three or more. Below LONE_MIN a lane's third
+    slot, ``lane + 16``, can be past ``count`` too: those lanes run S
+    slots."""
+    return (count >= LONE_MIN) & (_lane_slot(lane, 2, count, False) >= count)
 
 
 @gluon.jit
@@ -1194,9 +1264,9 @@ def ex1_poll_routes(mb, task, task2, active, STAGE: gl.constexpr):
 def ex1_route_slots(mb, task2, active, STAGE: gl.constexpr):
     """Without the slot table stage (:func:`slot_table`: up to 8 rows
     without the K split): every row's picks in one poll of ``route``, a pick
-    a lane, and their slots by :func:`_ballot_slots`, as
-    :func:`slot_table_stage` polls and builds them, so the integers are the
-    ones :func:`union_of` would read from it, in the same layouts. Returns
+    a lane, and their slots by :func:`_ballot_slots` (:func:`_ballot_slots_bits`
+    at 8 rows), as :func:`slot_table_stage` polls and builds them, so the
+    integers are the ones :func:`union_of` would read, in the same layouts. Returns
     ``(union, e2)``: the slots and the expert of ex2 task ``task2``'s first
     slot (slot ``l < LANES`` is row 0's pick ``l``). The first weights can
     stream from here.
@@ -1236,11 +1306,11 @@ def ex1_route_slots(mb, task2, active, STAGE: gl.constexpr):
     # The same row-major words, as rows: index(0) is wave 0's row.
     rows: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     ids = picks.reinterpret(gl.int32, [NW, NP], rows).index(0).load(pl)
-    union = _ballot_slots(ids, RP)
+    union = _ballot_slots_bits(ids) if R == 8 else _ballot_slots(ids, RP)
     if _lone_deal_rows(mb.plan):
-        # The lane's first slot is not row 0's pick ``lane`` on a lane
-        # of lone slots (_lane_slot).
-        e2 = _slot_expert(union, _lane_slot(task2 // NB2, 0, union[3]))
+        # The lane's first slot (not row 0's pick ``lane`` on a lone slot lane).
+        first = _lane_slot(task2 // NB2, 0, union[3], False)
+        e2 = (_slot_expert_ballot if R == 8 else _slot_expert)(union, first)
     else:
         e2 = gl.max(gl.where(pk == task2 // NB2, ids, -1), axis=0)
     return union, e2
@@ -1306,12 +1376,12 @@ def ex1_xq(mb, task, active, STAGE: gl.constexpr):
     # A ds_read_b128 of the MFMA A reads (_mma_rows, _mma_rows_words) reads
     # a 16-byte K column of the 16 rows, 16 lanes a phase. Rows a power of
     # two bytes long put that column of every row in the same 4 of LDS's 64
-    # banks (8-way conflicts). From 5 to 8 rows the rows' 16-byte columns
+    # banks (8-way conflicts). From 5 rows on, the rows' 16-byte columns
     # are swizzled by the row (column ^ row % 8), so a phase's 16 lanes take
     # 8 bank groups: 2-way conflicts. (A period of 16 reads from four bases
     # instead of two and spilled 5 VGPRs at 8 rows. Below 5 rows, which have
     # no lone tile, the swizzle only added SGPR spills.)
-    PH: gl.constexpr = 8 if RP == 8 else 1
+    PH: gl.constexpr = 8 if RP >= 8 else 1
     swz: gl.constexpr = gl.SwizzledSharedLayout(16, 1, PH, [1, 0])
     p_smem = gl.allocate_shared_memory(gl.uint8, [M_DUP, Q * K_SLICE // 2], swz)
     if SPLIT or R > 8:
@@ -1570,15 +1640,15 @@ def ex1_issue_tile0(
 
 @gluon.jit
 def ex1_issue_items(
-    task, active, union, w13, w13s, stride_we, stride_se, stride_slin, stride_snb
+    task, active, union, w13, w13s, stride_we, stride_se, stride_slin, stride_snb, R
 ):
-    """Up to 8 rows without the K split: issue K quarter 0 of ex1 task
-    ``task``'s first tile (:func:`_ex1_items`), item ``task % NB64`` of
-    slots ``task // NB64`` and ``task // NB64 + EX1_SLOTS``. Returns ``(ea,
-    eb, tiles)`` as :func:`ex1_issue_tile0`."""
+    """Up to 8 rows (``R``, constexpr) without the K split: issue K quarter 0
+    of ex1 task ``task``'s first tile (:func:`_ex1_items`), item ``task %
+    NB64`` of slots ``task // NB64`` and ``task // NB64 + EX1_SLOTS``.
+    Returns ``(ea, eb, tiles)`` as :func:`ex1_issue_tile0`."""
     s = task // NB64
-    ea = _slot_expert(union, s)
-    eb = _slot_expert(union, s + EX1_SLOTS)
+    ea = (_slot_expert_ballot if R == 8 else _slot_expert)(union, s)
+    eb = (_slot_expert_ballot if R == 8 else _slot_expert)(union, s + EX1_SLOTS)
     tiles = _load_b2(
         w13,
         w13s,
@@ -1750,10 +1820,14 @@ def lane_slots(union, lane):
 @gluon.jit
 def cta_slots(PLAN: gl.constexpr, union):
     """Past 8 rows, this CTA's :func:`lane_slots`: ex1 and ex2 task ``t``
-    (placed from CTA 0) run on CTA ``t``, lane ``t // 32``. Up to 8 rows the
-    stages look their slots up in ``union`` themselves (a placeholder). It
-    ends in a barrier, so every CTA calls it, outside any task branch."""
-    if schedule.rows(PLAN) > 8:
+    (placed from CTA 0) run on CTA ``t``, lane ``t // 32``. At
+    :func:`_two_slot_rows`, :func:`_two_slot_prep` for this CTA's ex2 task.
+    Up to 8 rows the stages otherwise look their slots up in ``union``
+    themselves (a placeholder). It ends in a barrier, so every CTA calls it,
+    outside any task branch."""
+    if _two_slot_rows(PLAN):
+        table = _two_slot_prep(PLAN, union)
+    elif schedule.rows(PLAN) > 8:
         gl.static_assert(
             schedule.stage_base(PLAN, "ex1") == 0
             and schedule.stage_base(PLAN, "ex2") == 0,
@@ -1772,6 +1846,96 @@ def cta_slots(PLAN: gl.constexpr, union):
 
 
 @gluon.jit
+def _two_slot_prep(PLAN: gl.constexpr, union):
+    """For this CTA's ex2 lane, if it has at most two slots
+    (:func:`_two_slots`): what :func:`_ex2_gather_lane` would compute for
+    those two before its poll, in LDS, here while ex1 waits for its A
+    operand. Returns ``(picks, routed, offsets)``: ``picks`` ``int32 [2,
+    16]``, the picks it keeps (``KEEP_PICKS``); ``routed`` ``int32 [2, 8]``,
+    the same picks without the slot mask (a row is routed where >= 0);
+    ``offsets`` ``int32 [2, 8]``, the pair offset in ``h1`` of the row that
+    each MFMA row polls (:meth:`Mailbox.row_offset` plus the pick's words).
+    Other lanes store nothing. Ends in a barrier."""
+    R: gl.constexpr = schedule.rows(PLAN)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    nw: gl.constexpr = gl.num_warps()
+    gl.static_assert(2 * RP == M_DUP, "the picks past the rows are one block")
+    H1W: gl.constexpr = h1_words(False)  # no K split at these rows
+    task, active = schedule.stage_task(PLAN, "ex2")
+    lane = task // NB2
+    ids, owner, slot, count, table = union
+    plain: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    picks_smem = gl.allocate_shared_memory(gl.int32, [2, M_DUP], plain)
+    routed_smem = gl.allocate_shared_memory(gl.int32, [2, RP], plain)
+    off_smem = gl.allocate_shared_memory(gl.int32, [2, RP], plain)
+    if active & _two_slots(lane, count):
+        # _ex2_gather_lane's reduction (up to 8 rows), mask and first routed
+        # row, for the lane's slots 0 and 1.
+        l3: gl.constexpr = gl.BlockedLayout(
+            [1, 1, RP], [1, 64, 1], [nw, 1, 1], [2, 1, 0]
+        )
+        tl: gl.constexpr = gl.SliceLayout(1, l3)  # [slot, row]
+        pl: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(2, l3))
+        j = gl.arange(0, 2, gl.SliceLayout(1, gl.SliceLayout(2, l3)))[:, None, None]
+        want = _lane_slot(lane, j, count, False)
+        want = gl.where(want < count, want, lane)
+        own = gl.convert_layout(owner, pl)[None, :, None]
+        mine = gl.convert_layout(slot, pl)[None, :, None]
+        t3 = gl.convert_layout(table, gl.SliceLayout(0, l3))[None, :, :]
+        picks = gl.max(gl.where((own > 0) & (mine == want), t3, -1), axis=1)
+        ks = gl.arange(0, 2, gl.SliceLayout(1, tl))[:, None]
+        valid = _lane_slot(lane, ks, count, False) < count
+        picks_smem.slice(0, RP, dim=1).store(gl.where(valid, picks, -1))
+        fill: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [nw, 1], [1, 0])
+        picks_smem.slice(RP, RP, dim=1).store(gl.full([2, RP], -1, gl.int32, fill))
+        r = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
+        routed = picks >= 0
+        first = gl.min(gl.where(routed, r, RP), axis=1)[:, None]
+        first_pick = gl.max(gl.where(r == first, picks, -1), axis=1)[:, None]
+        row = gl.where(routed, r, first)
+        pick = gl.where(routed, picks, first_pick)
+        routed_smem.store(picks)
+        off_smem.store(gl.minimum(row, R - 1) * schedule.row_pairs(PLAN) + pick * H1W)
+    gl.barrier()
+    return picks_smem, routed_smem, off_smem
+
+
+@gluon.jit
+def _ex1_pick_rows(union, s, rows_smem, R: gl.constexpr):
+    """At :func:`_two_slot_rows`: the row picks of the four slots ``s + j
+    EX1_SLOTS`` (``j`` 0 .. 3) of this CTA's ex1 items (:func:`_ex1_items`),
+    into ``rows_smem`` (``int32 [4, M_DUP]``). Row ``j`` is what
+    :func:`_ex1_picks` builds from :func:`_row_picks` of slot ``s + j
+    EX1_SLOTS``'s expert: MFMA row ``m``'s pick, or -1 (a row that did not
+    pick it, a row past the launch's, a slot past the last). One reduction
+    of the slot table for the four slots, :func:`_two_slot_prep`'s with
+    these slots, not one a slot in each epilogue. The integers are the
+    same: an expert has one owner pick, and the owner pick of slot ``i`` is
+    the one :func:`_row_picks` finds for :func:`_slot_expert`'s expert of
+    slot ``i``. A slot past the last has no owner pick, so its row is -1.
+    The caller orders the stores before the loads (:func:`_ex1_items`)."""
+    _, owner, slot, _, table = union
+    NP: gl.constexpr = table.shape[0]
+    RP: gl.constexpr = table.shape[1]
+    J: gl.constexpr = rows_smem.shape[0]
+    nw: gl.constexpr = gl.num_warps()
+    gl.static_assert(NP == 64, "a pick a lane in the reduction")
+    gl.static_assert(R == RP, "the table's rows are the launch's")
+    gl.static_assert(2 * RP == M_DUP, "the picks past the rows are one block")
+    l3: gl.constexpr = gl.BlockedLayout([1, 1, RP], [1, 64, 1], [nw, 1, 1], [2, 1, 0])
+    pl: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(2, l3))
+    j = gl.arange(0, J, gl.SliceLayout(1, gl.SliceLayout(2, l3)))[:, None, None]
+    want = s + j * EX1_SLOTS
+    own = gl.convert_layout(owner, pl)[None, :, None]
+    mine = gl.convert_layout(slot, pl)[None, :, None]
+    t3 = gl.convert_layout(table, gl.SliceLayout(0, l3))[None, :, :]
+    picks = gl.max(gl.where((own > 0) & (mine == want), t3, -1), axis=1)
+    rows_smem.slice(0, RP, dim=1).store(picks)
+    fill: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [nw, 1], [1, 0])
+    rows_smem.slice(RP, RP, dim=1).store(gl.full([J, RP], -1, gl.int32, fill))
+
+
+@gluon.jit
 def lane_slot_expert(experts_smem, k):
     """The expert of the lane's ``k``-th slot (:func:`lane_slots`), or -1
     (past its last slot, ``k`` 16 or more too): every thread loads the whole
@@ -1780,6 +1944,117 @@ def lane_slot_expert(experts_smem, k):
     k = gl.to_tensor(k)
     row = experts_smem.index(gl.minimum(k, M_DUP - 1)).load(whole)
     return gl.where(k < M_DUP, gl.max(row, axis=0), -1)
+
+
+@gluon.jit
+def _ex2_tail_expert(experts_smem, k):
+    """:func:`lane_slot_expert` for ex2's second batch
+    (:func:`_ex2_tail_batch`), through the row's min: a value ``v`` below -1
+    stands for expert ``-2 - v``. So a row can name an expert to this view
+    and -1 to :func:`lane_slot_expert`'s max (ex1's); a row of one value, an
+    expert or -1, reads the same in both."""
+    whole: gl.constexpr = gl.BlockedLayout([M_DUP], [64], [gl.num_warps()], [0])
+    k = gl.to_tensor(k)
+    row = experts_smem.index(gl.minimum(k, M_DUP - 1)).load(whole)
+    v = gl.min(row, axis=0)
+    v = gl.where(v >= -1, v, -2 - v)
+    return gl.where(k < M_DUP, v, -1)
+
+
+@gluon.jit
+def _past64_on(count):
+    """Whether the slots past 64 go by role (PAST64_ORDER) at ``count`` slots:
+    past 64, up to PAST64_MAX."""
+    gl.static_assert(LANES * EX2_GATHER == 64, "the first batch holds 64 slots")
+    return (count > LANES * EX2_GATHER) & (count <= PAST64_MAX)
+
+
+@gluon.jit
+def _wave_count(count):
+    """``count`` (one value in every thread) read once into an SGPR, so a
+    branch on it is a scalar branch, with no EXEC mask to save."""
+    # asm: Gluon has no readfirstlane. The backend adds no wait states inside
+    # the block, so the s_nop covers gfx950's VALU-write-to-readfirstlane
+    # hazard.
+    return gl.inline_asm(
+        "s_nop 4\n\tv_readfirstlane_b32 $0, $1",
+        ("=s", "v"),
+        [count],
+        gl.int32,
+        is_pure=True,
+    )
+
+
+@gluon.jit
+def _past64_rank(lane):
+    """Lane ``lane``'s rank in PAST64_ORDER."""
+    return (PAST64_ORDER >> (4 * lane)) & 7
+
+
+@gluon.jit
+def _past64_slot(lane, i):
+    """Under :func:`_past64_on`, the slot of lane ``lane``'s table row ``8 +
+    i``: ``64 + q + 3 i`` on a tail lane (rank ``q`` 0 .. 2), ``61 + q + 4
+    i`` on a receiver (3 .. 6), and -1, which no slot is, on lane 5 (7). A
+    slot at or past the count has no owner, so its row stays empty."""
+    q = _past64_rank(lane)
+    B: gl.constexpr = LANES * EX2_GATHER
+    return gl.where(q < 3, B + q + 3 * i, gl.where(q < 7, B - 3 + q + 4 * i, -1))
+
+
+@gluon.jit
+def _past64_rows(count, lane, EX1: gl.constexpr):
+    """Under :func:`_past64_on`, how many of lane ``lane``'s table rows hold a
+    slot that its ex1 (``EX1``) or its ex2 runs: 8, plus a tail lane's
+    ``(m + 2 - q) // 3`` of the ``m = count - 64`` slots past 64 for ex1, or
+    a receiver's ``(m + 6 - q) // 4`` for ex2. No default: ``EX1`` picks the
+    stage."""
+    q = _past64_rank(lane)
+    m = count - LANES * EX2_GATHER
+    if EX1:
+        n = gl.where(q < 3, (m + 2 - q) // 3, 0)
+    else:
+        n = gl.where((q >= 3) & (q < 7), (m + 6 - q) >> 2, 0)
+    return EX2_GATHER + n
+
+
+@gluon.jit
+def _deal_past64(mb, lane, count, table):
+    """Past 8 rows, from 65 to PAST64_MAX slots (``count``): rewrite rows 8 ..
+    15 of the CTA's table (``table``, :func:`lane_slots`, lane ``lane``)
+    with the lane's slots past 64 by role (:func:`_past64_slot`). A
+    receiver's experts row holds -1 in columns 0 .. 7 and ``-2 - e`` in
+    columns 8 .. 15 (:func:`_ex2_tail_expert`). The slot table's words load
+    again, so only ``count`` stays in registers past :func:`lane_slots`.
+    Ends in a barrier."""
+    nw: gl.constexpr = gl.num_warps()
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    NP: gl.constexpr = RP * TOP_K
+    TR: gl.constexpr = M_DUP - EX2_GATHER  # rows 8 .. 15
+    gl.static_assert(R > 8 and TR == nw, "past 8 rows: a row a wave")
+    gl.static_assert(NP % 64 == 0, "the picks fill whole lanes")
+    gl.static_assert(RP == M_DUP, "past 8 rows the table has 16 row columns")
+    l2: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [nw, 1], [1, 0])
+    p = gl.arange(0, NP, gl.SliceLayout(0, l2))
+    words = mb.load_words("slt", p)
+    ids = (words & 0xFF)[None, :]
+    slot = ((words >> 8) & 0x7F)[None, :]
+    owner = ((words >> 15) & 1)[None, :]
+    i = gl.arange(0, TR, gl.SliceLayout(1, l2))
+    want = _past64_slot(lane, i)[:, None]
+    expert = gl.max(gl.where((owner > 0) & (slot == want), ids, -1), axis=1)
+    at = gl.where(ids == expert[:, None], p[None, :] % TOP_K, -1)
+    picks = gl.max(gl.reshape(at, [TR, RP, TOP_K]), axis=2)  # [TR, RP]
+    e = expert[:, None] + gl.zeros([TR, M_DUP], gl.int32, l2)
+    col = gl.arange(0, M_DUP, gl.SliceLayout(0, l2))[None, :]
+    e = gl.where(_past64_rank(lane) >= 3, gl.where(col >= M_DUP // 2, -2 - e, -1), e)
+    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    experts_smem = table[0].reinterpret(gl.int32, [M_DUP, M_DUP], flat)
+    picks_smem = table[1].reinterpret(gl.int32, [M_DUP, M_DUP], flat)
+    experts_smem.slice(EX2_GATHER, TR, dim=0).store(e)
+    picks_smem.slice(EX2_GATHER, TR, dim=0).store(picks)
+    gl.barrier()
 
 
 @gluon.jit
@@ -1856,13 +2131,21 @@ def _ex1_item_rows(k):
 
 
 @gluon.jit
-def _ex1_picks(rows, table, R: gl.constexpr, layout: gl.constexpr):
+def _ex1_picks(
+    rows, table, R: gl.constexpr, layout: gl.constexpr, PICKS_IN_LDS: gl.constexpr
+):
     """``[M_DUP]`` in ``layout``: MFMA row ``m``'s pick of a slot's expert
     from ``rows`` (past 8 rows :func:`_ex1_item_rows`, up to 8 the slot's
-    :func:`_row_picks`), or -1 (a row that did not pick it, a row past the
-    launch's, or a slot past the last)."""
+    :func:`_row_picks`; with ``PICKS_IN_LDS``, at :func:`_two_slot_rows`, the slot's
+    row of :func:`_ex1_pick_rows` in LDS), or -1 (a row that did not pick
+    it, a row past the launch's, or a slot past the last)."""
     m = gl.arange(0, M_DUP, layout)
-    if R > 8:
+    if PICKS_IN_LDS:
+        # The row holds the -1s already. The load follows the barrier of
+        # _mxfp4_quantize_lds, which orders the row's stores (_ex1_items).
+        gl.static_assert(R <= 8, "the LDS quantization's barrier orders the rows")
+        picks = rows[0].load(layout)
+    elif R > 8:
         # A slot past the lane's last has a row of -1; past 16 slots (the
         # second half of the last tile, never a slot) none.
         k = rows[0]
@@ -1903,11 +2186,13 @@ def _ex1_epilogue(mb, total, rows_a, rows_b, table, c):
     requantization, put into ``h1`` of every row that picked each half's
     expert: item ``c``'s 4 words at word ``4 c`` and its scale byte at word
     ``INTER // 8 + c`` of the row's pick. ``rows_a`` and ``rows_b``: the two
-    slots' rows for :func:`_ex1_picks`. The math is exr's: the tile's two halves
+    slots' rows for :func:`_ex1_picks` (at :func:`_two_slot_rows`, LDS rows
+    of :func:`_ex1_pick_rows`). The math is exr's: the tile's two halves
     are two whole MXFP4 groups, as exr's block of two items is. Up to 8 rows
     the quantization's relayout goes through padded LDS
     (:func:`_mxfp4_quantize_lds`)."""
     R: gl.constexpr = schedule.rows(mb.plan)
+    PICKS_IN_LDS: gl.constexpr = _two_slot_rows(mb.plan)
     H1W: gl.constexpr = h1_words(schedule.has_stage(mb.plan, "exr"))
     gate, up = gl.split(gl.reshape(total, [M_DUP, BLOCK_N // 2, 2]))
     inter = gate / (1.0 + gl.exp(-gate)) * up
@@ -1922,8 +2207,8 @@ def _ex1_epilogue(mb, total, rows_a, rows_b, table, c):
     w = gl.arange(0, 2 * WI, gl.SliceLayout(0, wl))[None, :]
     pick = gl.where(
         w < WI,
-        _ex1_picks(rows_a, table, R, gl.SliceLayout(1, wl))[:, None],
-        _ex1_picks(rows_b, table, R, gl.SliceLayout(1, wl))[:, None],
+        _ex1_picks(rows_a, table, R, gl.SliceLayout(1, wl), PICKS_IN_LDS)[:, None],
+        _ex1_picks(rows_b, table, R, gl.SliceLayout(1, wl), PICKS_IN_LDS)[:, None],
     )
     puts.put(
         mb,
@@ -1940,8 +2225,8 @@ def _ex1_epilogue(mb, total, rows_a, rows_b, table, c):
     half = gl.arange(0, 2, gl.SliceLayout(0, s2))[None, :]
     pick_s = gl.where(
         half == 0,
-        _ex1_picks(rows_a, table, R, gl.SliceLayout(1, s2))[:, None],
-        _ex1_picks(rows_b, table, R, gl.SliceLayout(1, s2))[:, None],
+        _ex1_picks(rows_a, table, R, gl.SliceLayout(1, s2), PICKS_IN_LDS)[:, None],
+        _ex1_picks(rows_b, table, R, gl.SliceLayout(1, s2), PICKS_IN_LDS)[:, None],
     )
     puts.put(
         mb,
@@ -1996,6 +2281,14 @@ def _ex1_whole(
     h = (task // NB64) % 2
     c = task % NB64
     slots = (union[3] - lane + LANES - 1) // LANES
+    # Past 64 slots up to PAST64_MAX the slots past 64 go by role: the deal
+    # rewrites table rows 8 .. 15 before tile 0 (tile 1's last unit is the
+    # first to read rows 8 + h), and a tail lane's tiles take its slots past
+    # 64. A scalar branch on the count in an SGPR: no EXEC mask is saved
+    # across the deal.
+    if _past64_on(_wave_count(union[3])):
+        _deal_past64(mb, gl.program_id(0) // EX1_LANE_TASKS, union[3], table)
+        slots = _past64_rows(union[3], lane, True)
     tiles = (slots - h + 3) // 4
     ea, eb, cur = first
     p_smem, s_smem = a
@@ -2171,6 +2464,19 @@ def _ex1_items(
     count = union[3]
     ea, eb, cur = first
     p_smem, s_smem = a
+    # At 8 rows the epilogues load their slots' row picks from LDS
+    # (_ex1_pick_rows), not one _row_picks reduction a slot each. The rows
+    # are allocated here, so they never share LDS with tile 0's quarter 1
+    # (pre), which quarter 1's product reads after the barrier below.
+    PICKS_IN_LDS: gl.constexpr = _two_slot_rows(mb.plan)
+    if PICKS_IN_LDS:
+        gl.static_assert(TILE1, "two tiles of two slots: four rows")
+        plain: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+        rows_smem = gl.allocate_shared_memory(gl.int32, [4, M_DUP], plain)
+        # The same row-major words, as rows: index(j) is slot s + j
+        # EX1_SLOTS's row.
+        flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+        slot_rows = rows_smem.reinterpret(gl.int32, [4, M_DUP], flat)
     # Tile 0's K quarter 1 landed in LDS during the A poll (ex1_prefetch), so
     # the wait is free. Every CTA waits, with or without a tile: a masked
     # copy still writes its LDS.
@@ -2215,6 +2521,15 @@ def _ex1_items(
             3 * KT,
             KT,
         )
+        if PICKS_IN_LDS:
+            # The four slots' row picks, while quarter 2's weights land: on
+            # the CTAs with a tile only, not on every CTA before the xq
+            # poll. Visibility: every load of these rows (_ex1_picks) comes
+            # after the barrier in _mxfp4_quantize_lds of the tile-0
+            # epilogue below, which orders these stores before it. Every
+            # wave of the CTA takes this branch (s and count are the CTA's)
+            # and reaches that barrier.
+            _ex1_pick_rows(union, s, rows_smem, R)
         total = total + _mma_quarter(p_smem, s_smem, more, 2)
         if TILE1:
             na = _slot_expert(union, s + 2 * EX1_SLOTS)
@@ -2233,9 +2548,12 @@ def _ex1_items(
                 KT,
             )
         total = total + _mma_quarter(p_smem, s_smem, last, 3)
-        _ex1_epilogue(
-            mb, total, _row_picks(union, ea, R), _row_picks(union, eb, R), 0, c
-        )
+        if PICKS_IN_LDS:
+            _ex1_epilogue(mb, total, (slot_rows.index(0),), (slot_rows.index(1),), 0, c)
+        else:
+            _ex1_epilogue(
+                mb, total, _row_picks(union, ea, R), _row_picks(union, eb, R), 0, c
+            )
         if TILE1:
             if s + 2 * EX1_SLOTS < count:
                 acc = gl.zeros([M_DUP, BLOCK_N], gl.float32, mfma)
@@ -2297,9 +2615,19 @@ def _ex1_items(
                     q3 = _upper_to_lower(_mma_quarter(p_smem, s_smem, t13, 3))
                     acc = acc + _mma_quarter(p_smem, s_smem, t2, 2)
                     acc = acc + q3
-                _ex1_epilogue(
-                    mb, acc, _row_picks(union, na, R), _row_picks(union, nb, R), 0, c
-                )
+                if PICKS_IN_LDS:
+                    _ex1_epilogue(
+                        mb, acc, (slot_rows.index(2),), (slot_rows.index(3),), 0, c
+                    )
+                else:
+                    _ex1_epilogue(
+                        mb,
+                        acc,
+                        _row_picks(union, na, R),
+                        _row_picks(union, nb, R),
+                        0,
+                        c,
+                    )
 
 
 @gluon.jit
@@ -2649,6 +2977,8 @@ def _ex2_gather_lane(
     SPLIT: gl.constexpr = schedule.has_stage(mb.plan, "exr")
     H1W: gl.constexpr = h1_words(SPLIT)
     SW: gl.constexpr = H1W - INTER // 8  # scale words a row: a block's or an item's
+    LONE_DEAL: gl.constexpr = _lone_deal_rows(mb.plan)
+    XQ_GIVES: gl.constexpr = _xq_slot_rows(mb.plan)
     ids, owner, slot, count, table = union
     # [slot, pick, row]: a slot a wave, a pick a lane, the rows in registers.
     l3: gl.constexpr = gl.BlockedLayout([1, 1, RP], [1, 64, 1], [nw, 1, 1], [2, 1, 0])
@@ -2672,7 +3002,7 @@ def _ex2_gather_lane(
         if K0 > 0:
             want = lane + (j + K0) * LANES
         else:
-            want = _ex2_slot(lane, j, count, _lone_deal_rows(mb.plan))
+            want = _ex2_slot(lane, j, count, LONE_DEAL, XQ_GIVES)
         want = gl.where(want < count, want, lane)
         own = gl.convert_layout(owner, pl)[None, :, None]
         mine = gl.convert_layout(slot, pl)[None, :, None]
@@ -2685,7 +3015,7 @@ def _ex2_gather_lane(
         if K0 > 0:
             valid = lane + (ks + K0) * LANES < count
         else:
-            valid = _ex2_slot(lane, ks, count, _lone_deal_rows(mb.plan)) < count
+            valid = _ex2_slot(lane, ks, count, LONE_DEAL, XQ_GIVES) < count
         picks_smem.slice(0, RP, dim=1).store(gl.where(valid, picks, -1))
         # MFMA rows past the launch's rows: no pick. A block's width must be a
         # power of two, so the columns go in blocks [RP, 2 RP), [2 RP, 4 RP),
@@ -2801,60 +3131,187 @@ def _ex2_gather_lane(
 
 
 @gluon.jit
-def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr):
+def _ex2_gather_two(mb, prep):
+    """:func:`_ex2_gather_lane` of a lane with at most two slots
+    (:func:`_two_slots`), from the h1 offsets and routed flags that
+    :func:`_two_slot_prep` (``prep``) put in LDS: the same words polled for
+    each (slot, row), masked the same way, and stored as the same LDS bytes.
+    The flags and offsets load from LDS straight into the poll's layouts.
+    Those put the 8 warps on [slot, row] (2 x 4), so a thread polls 2 rows of
+    one slot (8 in the S-slot gather)."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    nw: gl.constexpr = gl.num_warps()
+    gl.static_assert(not schedule.has_stage(mb.plan, "exr"), "no K split here")
+    gl.static_assert(2 * RP == M_DUP, "the rows past the launch's are one block")
+    S: gl.constexpr = 2
+    SW: gl.constexpr = h1_words(False) - INTER // 8  # an item's scale words a row
+    _, routed_smem, off_smem = prep
+    wl: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 1], [1, 1, 64], [2, nw // 2, 1], [2, 1, 0]
+    )
+    sl: gl.constexpr = gl.BlockedLayout(
+        [1, 1, SW // 4], [1, 16, 4], [2, nw // 2, 1], [2, 1, 0]
+    )
+    v = gl.arange(0, INTER // 8, gl.SliceLayout(0, gl.SliceLayout(1, wl)))
+    b = gl.arange(0, SW, gl.SliceLayout(0, gl.SliceLayout(1, sl)))
+    off_w = off_smem.load(gl.SliceLayout(2, wl))[:, :, None]
+    off_s = off_smem.load(gl.SliceLayout(2, sl))[:, :, None]
+    routed_w = routed_smem.load(gl.SliceLayout(2, wl))[:, :, None] >= 0
+    routed_s = routed_smem.load(gl.SliceLayout(2, sl))[:, :, None] >= 0
+    got, sc = mb.poll_many(
+        ("h1", "h1"),
+        (off_w + v[None, None, :], off_s + INTER // 8 + b[None, None, :]),
+    )
+    got = gl.where(routed_w, got, 0)
+    sc = gl.where(routed_s, sc, 0)
+    # _ex2_gather_lane's scale pack (an item's byte a word, paired first) and
+    # LDS layout (its comments give the reasons): the MFMA must read the same
+    # bytes from both gathers.
+    b0, b1 = gl.split(gl.reshape(sc, [S, RP, NB1, 2]))
+    lo, hi = gl.split(gl.reshape(b0 | (b1 << 8), [S, RP, INTER // 128, 2]))
+    plain3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
+    plain: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    rows3: gl.constexpr = gl.SwizzledSharedLayout(16, 1, RP, [2, 1, 0])
+    p_smem = gl.allocate_shared_memory(gl.uint8, [S, M_DUP, INTER // 2], rows3)
+    s_smem = gl.allocate_shared_memory(gl.uint8, [S, M_DUP, INTER // 32], plain3)
+    p_words = p_smem.reinterpret(
+        gl.int32, [S, M_DUP, INTER // 8], gl.SwizzledSharedLayout(4, 1, RP, [2, 1, 0])
+    )
+    s_words = s_smem.reinterpret(gl.int32, [S, M_DUP, INTER // 128], plain3)
+    p_words.slice(0, RP, dim=1).store(got)
+    s_words.slice(0, RP, dim=1).store(lo | (hi << 16))
+    p_words.slice(RP, RP, dim=1).store(gl.zeros([S, RP, INTER // 8], gl.int32, wl))
+    s_words.slice(RP, RP, dim=1).store(gl.zeros([S, RP, INTER // 128], gl.int32, sl))
+    gl.barrier()
+    return (
+        p_smem.reinterpret(
+            gl.uint8,
+            [S * M_DUP, INTER // 2],
+            gl.SwizzledSharedLayout(16, 1, RP, [1, 0]),
+        ),
+        s_smem.reinterpret(gl.uint8, [S * M_DUP, INTER // 32], plain),
+    )
+
+
+@gluon.jit
+def _ex2_rz(mb, task):
+    """At 8 rows the CTA's base of rz on the owner rank, for every slot of
+    the CTA (:func:`_ex2_compute_picked`), computed after the gather so that
+    it is not live across it; else None."""
+    rz = None
+    if schedule.rows(mb.plan) == 8:
+        owner = ((task % NB2) * BLOCK_N) // OWNED_OUT
+        rz = mb.zs_peer_words("rz", owner)
+    return rz
+
+
+@gluon.jit
+def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr, rz):
     """:func:`_ex2_compute` past one row, with the slot's row picks from LDS
     (``picks_smem`` ``[1, 16]``, kept by :func:`_ex2_gather_lane`): MFMA row ``r`` is
-    row ``r``, as there."""
+    row ``r``, as there. At 8 rows ``rz`` is the CTA's base of rz on the
+    owner rank, from :func:`_ex2_rz`."""
     blk = task % NB2
     p_smem, s_smem = a
-    owner = (blk * BLOCK_N) // OWNED_OUT
-    acc = _mma_rows(p_smem, s_smem, loads)
-    out = gl.reshape(acc.to(gl.bfloat16), [M_DUP, BLOCK_N // 2, 2])
-    word = mx.pack_bf16_pairs(out)
-    rl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [gl.num_warps(), 1], [1, 0])
-    col = (blk * BLOCK_N) % OWNED_OUT
     R: gl.constexpr = schedule.rows(mb.plan)
-    ZS: gl.constexpr = zs_partials(R)
-    if R >= 8:
-        # In the accumulator's layout adjacent lanes hold values two apart
-        # (rz's 4-byte words 8 bytes apart, rr's 8-byte pairs 16 bytes
-        # apart), so each remote store fills half of every segment it
-        # touches. Here lane i holds value i of a row: one store writes a
-        # row's 64 values contiguously (256 bytes of rz, 512 bytes of rr).
-        # The same values go to the same addresses. Below 8 rows the put
-        # keeps the accumulator's layout.
+    if R == 8:
+        # The store's index before the product, from the picks loaded
+        # straight into the store layout (no relayout of the picks), and the
+        # rz base from _ex2_rz: after the relayout's barrier only the words'
+        # read, their encoding, the stores' addresses and the stores remain.
+        # The same words go to the same places as below.
+        gl.static_assert(zs_partials(R), "8 rows put zero-sentinel words")
         cl: gl.constexpr = gl.BlockedLayout(
             [1, 1], [1, 64], [gl.num_warps(), 1], [1, 0]
         )
-        word = gl.convert_layout(word, cl)
         mm = gl.arange(0, M_DUP, gl.SliceLayout(1, cl))[:, None]
         p = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, cl))[None, :]
-        pick_of = gl.convert_layout(
-            gl.reshape(picks_smem.load(rl), [M_DUP]), gl.SliceLayout(1, cl)
-        )[:, None]
+        pick_of = picks_smem.permute([1, 0]).load(cl)
+        col = (blk * BLOCK_N) % OWNED_OUT
+        at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
+        index = mm * RZ_ROW_WORDS + at
+        # A row with no pick gets word 0x20000000: byte offset 0x80000000 is
+        # past the buffer's records, so the store drops it (the store's own
+        # mask selects the same offset). With the select here, before the
+        # product, the compare runs in the MFMAs' shadow and the store takes
+        # no mask.
+        index = gl.where(pick_of >= 0, index, 0x20000000)
+        acc = _mma_rows(p_smem, s_smem, loads)
+        # The index finishes in the MFMAs' shadow: the scheduler would
+        # otherwise sink it past the relayout's barriers to the stores.
+        gl.amd.hint.sched_barrier()
+        out = gl.reshape(acc.to(gl.bfloat16), [M_DUP, BLOCK_N // 2, 2])
+        word = gl.convert_layout(mx.pack_bf16_pairs(out), cl)
+        mb.store_zs_words(rz, index, word)
     else:
-        wl: gl.constexpr = word.type.layout
-        mm = gl.arange(0, M_DUP, gl.SliceLayout(1, wl))[:, None]
-        p = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, wl))[None, :]
-        pick_of = gl.convert_layout(
-            gl.reshape(picks_smem.load(rl), [M_DUP]), gl.SliceLayout(1, wl)
-        )[:, None]
-    at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
-    if ZS:
-        # Zero-sentinel words in rz (zs_partials): the same words at the
-        # same places of row mm, no tag, no wait.
-        mb.store_zs_peer(
-            "rz", owner, mm * RZ_ROW_WORDS + at, word, mask=(pick_of >= 0) & (p >= 0)
+        owner = (blk * BLOCK_N) // OWNED_OUT
+        acc = _mma_rows(p_smem, s_smem, loads)
+        out = gl.reshape(acc.to(gl.bfloat16), [M_DUP, BLOCK_N // 2, 2])
+        word = mx.pack_bf16_pairs(out)
+        rl: gl.constexpr = gl.BlockedLayout(
+            [1, 1], [1, 64], [gl.num_warps(), 1], [1, 0]
         )
-    else:
-        puts.put_peer(
-            mb,
-            "rr",
-            owner,
-            mb.row_offset(mm) + at,
-            word,
-            mask=(pick_of >= 0) & (p >= 0),
-        )
+        col = (blk * BLOCK_N) % OWNED_OUT
+        ZS: gl.constexpr = zs_partials(R)
+        if R >= 8:
+            # In the accumulator's layout adjacent lanes hold values two apart
+            # (rz's 4-byte words 8 bytes apart, rr's 8-byte pairs 16 bytes
+            # apart), so each remote store fills half of every segment it
+            # touches. Here lane i holds value i of a row: one store writes a
+            # row's 64 values contiguously (256 bytes of rz, 512 bytes of rr).
+            # The same values go to the same addresses. Below 8 rows the put
+            # keeps the accumulator's layout.
+            cl: gl.constexpr = gl.BlockedLayout(
+                [1, 1], [1, 64], [gl.num_warps(), 1], [1, 0]
+            )
+            word = gl.convert_layout(word, cl)
+            mm = gl.arange(0, M_DUP, gl.SliceLayout(1, cl))[:, None]
+            p = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, cl))[None, :]
+            pick_of = gl.convert_layout(
+                gl.reshape(picks_smem.load(rl), [M_DUP]), gl.SliceLayout(1, cl)
+            )[:, None]
+        else:
+            wl: gl.constexpr = word.type.layout
+            mm = gl.arange(0, M_DUP, gl.SliceLayout(1, wl))[:, None]
+            p = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, wl))[None, :]
+            pick_of = gl.convert_layout(
+                gl.reshape(picks_smem.load(rl), [M_DUP]), gl.SliceLayout(1, wl)
+            )[:, None]
+        at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
+        if ZS:
+            # Zero-sentinel words in rz (zs_partials): the same words at the
+            # same places of row mm, no tag, no wait. None for MFMA rows
+            # R .. RP - 1 (R not a power of two): they repeat row R - 1's
+            # picks (ex1_route_slots), and no comb task reads or zeroes their
+            # words, so a later launch of more rows would take them as its
+            # own.
+            RP: gl.constexpr = triton.next_power_of_2(R)
+            if R == RP:
+                mb.store_zs_peer(
+                    "rz",
+                    owner,
+                    mm * RZ_ROW_WORDS + at,
+                    word,
+                    mask=(pick_of >= 0) & (p >= 0),
+                )
+            else:
+                mb.store_zs_peer(
+                    "rz",
+                    owner,
+                    mm * RZ_ROW_WORDS + at,
+                    word,
+                    mask=(pick_of >= 0) & (p >= 0) & (mm < R),
+                )
+        else:
+            puts.put_peer(
+                mb,
+                "rr",
+                owner,
+                mb.row_offset(mm) + at,
+                word,
+                mask=(pick_of >= 0) & (p >= 0),
+            )
 
 
 @gluon.jit
@@ -2918,7 +3375,7 @@ def _ex2_tail_batch(
             _ex2_loads(
                 task,
                 True,
-                lane_slot_expert(table[0], S + k),
+                _ex2_tail_expert(table[0], S + k),
                 w2,
                 w2s,
                 stride_we,
@@ -2935,7 +3392,7 @@ def _ex2_tail_batch(
                 _ex2_loads(
                     task,
                     True,
-                    lane_slot_expert(table[0], S + k + A),
+                    _ex2_tail_expert(table[0], S + k + A),
                     w2,
                     w2s,
                     stride_we,
@@ -2950,7 +3407,7 @@ def _ex2_tail_batch(
                 s_smem.slice(k * M_DUP, M_DUP, dim=0),
             )
             _ex2_compute_picked(
-                mb, task, tiles[k], a, picks_smem.slice(k, 1, dim=0), RANK
+                mb, task, tiles[k], a, picks_smem.slice(k, 1, dim=0), RANK, None
             )
 
 
@@ -2969,6 +3426,7 @@ def ex2_finish(
     stride_snb,
     RANK: gl.constexpr,
     STAGE: gl.constexpr,
+    SCALAR_C2: gl.constexpr,
 ):
     """Ex2 task ``task`` after :func:`ex2_issue` (``loads``, of the lane's
     first slot, ``expert``) and :func:`slots` (``union``): the lane's first
@@ -2984,8 +3442,14 @@ def ex2_finish(
     stream at 8 rows. The unrolled slots carry no weights
     across a loop, whose copies would wait for the loads in flight.
 
+    At :func:`_two_slot_rows` a lane with at most two slots
+    (:func:`_two_slots`) runs those two alone (:func:`_ex2_two_slots`): no
+    weights of slots it does not have, and its picks and h1 offsets come from
+    :func:`_two_slot_prep`, computed while ex1 waited.
+
     ``table``: past 8 rows, the CTA's :func:`lane_slots`, which gives the
-    slots' experts with one LDS load each."""
+    slots' experts with one LDS load each; at :func:`_two_slot_rows`, the
+    CTA's :func:`_two_slot_prep`."""
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
     S: gl.constexpr = min(RP, EX2_GATHER)
@@ -2994,16 +3458,25 @@ def ex2_finish(
     count = union[3]
     TABLE: gl.constexpr = R > 8
     LONE_DEAL: gl.constexpr = _lone_deal_rows(mb.plan)
-    tiles = (loads,)
-    for k in gl.static_range(1, A):
-        tiles += (
+    TWO_SLOT: gl.constexpr = _two_slot_rows(mb.plan)
+    XQ_GIVES: gl.constexpr = _xq_slot_rows(mb.plan)
+    # _lane_slot's XQ_GIVES moves no slot k below 3: the unrolled slots take it
+    # from k = 3, so its values are live from there (fewer SGPR spills).
+    # The weights of the first A slots go out before the gather; at
+    # _two_slot_rows every lane issues slot 1's here and the lanes of more
+    # slots the rest below.
+    ahead = (loads,)
+    for k in gl.static_range(1, 2 if TWO_SLOT else A):
+        ahead += (
             _ex2_loads(
                 task,
                 True,
                 (
                     lane_slot_expert(table[0], k)
                     if TABLE
-                    else _slot_expert(union, _ex2_slot(lane, k, count, LONE_DEAL))
+                    else _slot_expert(
+                        union, _ex2_slot(lane, k, count, LONE_DEAL, XQ_GIVES and k >= 3)
+                    )
                 ),
                 w2,
                 w2s,
@@ -3013,31 +3486,31 @@ def ex2_finish(
                 stride_snb,
             ),
         )
-    if R > 1:
-        # Past one row, each slot's row picks come from LDS (kept by the
-        # gather from its one reduction): per slot, the R row scalars of
-        # _row_picks were R cross-lane reductions.
-        p_smem, s_smem, picks_smem = _ex2_gather_lane(
-            mb, union, table[1], lane, S, True, 0
-        )
+    if TWO_SLOT:
+        # Two ifs, the two-slot lane's first: as one if / else the two-slot
+        # code can follow a merge with the other branch's weight loads in
+        # flight, and its first VGPR writes then wait for them.
+        two = _two_slots(lane, count)
+        if two:
+            _ex2_two_slots(mb, task, lane, count, ahead, table, RANK, STAGE)
+        more = not two
     else:
-        p_smem, s_smem = _ex2_gather_lane(mb, union, table[1], lane, S, False, 0)
-    mb.stamp(STAGE, trace.READY)
-    # MFMA row r is row r (rows that did not pick the slot's expert are zero).
-    rows = ()
-    for r in gl.static_range(R):
-        rows += (r,)
-    for k in gl.static_range(S):
-        i = _ex2_slot(lane, k, count, LONE_DEAL)
-        if k + A < S:
+        more = True
+    if more:
+        # A new name: a runtime branch may not change the type of a tuple.
+        tiles = ahead
+        for k in gl.static_range(len(ahead), A):
             tiles += (
                 _ex2_loads(
                     task,
                     True,
                     (
-                        lane_slot_expert(table[0], k + A)
+                        lane_slot_expert(table[0], k)
                         if TABLE
-                        else _slot_expert(union, _ex2_slot(lane, k + A, count, LONE_DEAL))
+                        else _slot_expert(
+                            union,
+                            _ex2_slot(lane, k, count, LONE_DEAL, XQ_GIVES and k >= 3),
+                        )
                     ),
                     w2,
                     w2s,
@@ -3047,41 +3520,285 @@ def ex2_finish(
                     stride_snb,
                 ),
             )
-        if i < count:
+        if R > 1:
+            # Past one row, each slot's row picks come from LDS (kept by the
+            # gather from its one reduction): per slot, the R row scalars of
+            # _row_picks were R cross-lane reductions.
+            p_smem, s_smem, picks_smem = _ex2_gather_lane(
+                mb, union, table[1], lane, S, True, 0
+            )
+        else:
+            p_smem, s_smem = _ex2_gather_lane(mb, union, table[1], lane, S, False, 0)
+        rz = _ex2_rz(mb, task)
+        mb.stamp(STAGE, trace.READY)
+        # MFMA row r is row r (rows that did not pick the slot's expert are zero).
+        rows = ()
+        for r in gl.static_range(R):
+            rows += (r,)
+        for k in gl.static_range(S):
+            i = _ex2_slot(lane, k, count, LONE_DEAL, XQ_GIVES and k >= 3)
+            if k + A < S:
+                tiles += (
+                    _ex2_loads(
+                        task,
+                        True,
+                        (
+                            lane_slot_expert(table[0], k + A)
+                            if TABLE
+                            else _slot_expert(
+                                union,
+                                _ex2_slot(lane, k + A, count, LONE_DEAL, XQ_GIVES),
+                            )
+                        ),
+                        w2,
+                        w2s,
+                        stride_we,
+                        stride_se,
+                        stride_slin,
+                        stride_snb,
+                    ),
+                )
+            if i < count:
+                a = (
+                    p_smem.slice(k * M_DUP, M_DUP, dim=0),
+                    s_smem.slice(k * M_DUP, M_DUP, dim=0),
+                )
+                if R > 1:
+                    _ex2_compute_picked(
+                        mb, task, tiles[k], a, picks_smem.slice(k, 1, dim=0), RANK, rz
+                    )
+                else:
+                    picks = _row_picks(union, _slot_expert(union, i), R)
+                    _ex2_compute(mb, task, tiles[k], (a, picks, rows), RANK)
+        if S < RP:
+            # Past 64 distinct experts (more than S slots a lane, so past 8 rows):
+            # the lane's slots S .. 2 S - 1 in a second batch, one gather of their
+            # intermediates and the same A-ahead weights, instead of a poll round
+            # trip and the weights' latency a slot. A lane has at most 2 S slots.
+            gl.static_assert(
+                TABLE and RP == 2 * S, "the tail batch serves slots S .. 2S-1"
+            )
+            # Past 64 slots up to PAST64_MAX a receiver's second batch is its rows by
+            # role (_deal_past64): c2 reads them as rows of slots lane + 8 k. A
+            # tail lane and lane 5 get lane + 64, so A's guard skips them. With
+            # SCALAR_C2 (the kernel sets it on full layers) a scalar branch on the
+            # count in an SGPR, as in _ex1_whole, skips this up to 64 slots. A
+            # sliding layer keeps the select: there a branch changes its SGPR spills.
+            c2 = count
+            if not schedule.has_stage(mb.plan, "exr"):
+                if SCALAR_C2:
+                    cs = _wave_count(count)
+                    if _past64_on(cs):
+                        c2 = lane + _past64_rows(cs, lane, False) * LANES
+                else:
+                    c2 = gl.where(
+                        _past64_on(count),
+                        lane + _past64_rows(count, lane, False) * LANES,
+                        count,
+                    )
+            if c2 > lane + S * LANES:
+                _ex2_tail_batch(
+                    mb,
+                    task,
+                    (union[0], union[1], union[2], c2, union[4]),
+                    table,
+                    lane,
+                    c2,
+                    w2,
+                    w2s,
+                    stride_we,
+                    stride_se,
+                    stride_slin,
+                    stride_snb,
+                    S,
+                    A,
+                    RANK,
+                )
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _ex2_two_slots(
+    mb, task, lane, count, tiles, prep, RANK: gl.constexpr, STAGE: gl.constexpr
+):
+    """:func:`ex2_finish` of a lane with at most two slots: one gather of
+    both (:func:`_ex2_gather_two`), then each slot's product, its weights
+    (``tiles``) issued before the gather. The same picks, A operand bytes,
+    weights and product a slot as the S-slot path."""
+    p_smem, s_smem = _ex2_gather_two(mb, prep)
+    rz = _ex2_rz(mb, task)
+    mb.stamp(STAGE, trace.READY)
+    for k in gl.static_range(2):
+        if _lane_slot(lane, k, count, False) < count:
             a = (
                 p_smem.slice(k * M_DUP, M_DUP, dim=0),
                 s_smem.slice(k * M_DUP, M_DUP, dim=0),
             )
-            if R > 1:
-                _ex2_compute_picked(
-                    mb, task, tiles[k], a, picks_smem.slice(k, 1, dim=0), RANK
-                )
-            else:
-                picks = _row_picks(union, _slot_expert(union, i), R)
-                _ex2_compute(mb, task, tiles[k], (a, picks, rows), RANK)
-    if S < RP:
-        # Past 64 distinct experts (more than S slots a lane, so past 8 rows):
-        # the lane's slots S .. 2 S - 1 in a second batch, one gather of their
-        # intermediates and the same A-ahead weights, instead of a poll round
-        # trip and the weights' latency a slot. A lane has at most 2 S slots.
-        gl.static_assert(TABLE and RP == 2 * S, "the tail batch serves slots S .. 2S-1")
-        if count > lane + S * LANES:
-            _ex2_tail_batch(
-                mb,
-                task,
-                union,
-                table,
-                lane,
-                count,
-                w2,
-                w2s,
-                stride_we,
-                stride_se,
-                stride_slin,
-                stride_snb,
-                S,
-                A,
-                RANK,
+            _ex2_compute_picked(
+                mb, task, tiles[k], a, prep[0].slice(k, 1, dim=0), RANK, rz
             )
-    mb.stamp(STAGE, trace.COMPUTED)
-    mb.stamp(STAGE, trace.END)
+
+
+@gluon.constexpr_function
+def _slots_bits_asm(outputs, inputs):
+    """The same-id lane masks of 64 picks (8 rows of 8, ids 0 .. 255) from
+    the ids' 8 bits: lane ``p`` holds pick ``p``'s id. For each bit, a
+    ballot (v_cmp to VCC) gives the lanes whose id has it set, and a lane
+    keeps the lanes whose bit is its own (``s & ~(ballot ^ m)``, ``m`` the
+    lane's bit as 0 or -1; one v_bitop3 a half). After the 8 bits
+    ``s_lo | s_hi << 32`` holds the lanes with the lane's id. The bits use
+    VCC alone, no other SGPR. Also ``e = (1 << 8 row) - 1`` (64-bit), the
+    lanes of earlier rows: v_lshl_add_u64 shifts by 0 to 4 only, so a
+    v_lshlrev_b64 of 1 shifts, and the add (at shift 0) subtracts 1."""
+    (s_lo,), (s_hi,), (e,), (m0,), (m1,), (t,) = outputs
+    ((ident,),) = inputs
+    m = (m0, m1)
+    # e from t = 8 row (lane & 0x38): VALUs that fill wait states below.
+    fill = [
+        f"v_mbcnt_lo_u32_b32 {t}, -1, 0",
+        f"v_mbcnt_hi_u32_b32 {t}, -1, {t}",
+        f"v_and_b32 {t}, 0x38, {t}",
+        f"v_lshlrev_b64 {e}, {t}, 1",
+        f"v_lshl_add_u64 {e}, {e}, 0, -1",
+    ]
+    a = [f"v_bfe_i32 {m[0]}, {ident}, 0, 1"]
+    for b in range(8):
+        a += [f"v_cmp_ne_u32_e32 vcc, 0, {m[b % 2]}"]
+        # CDNA4 ISA Table 11: a VALU write of VCC, then a VALU that reads it
+        # as a constant, needs 2 wait states: the next bit's v_bfe and one
+        # of e's VALUs, or an s_nop.
+        if b < 7:
+            a += [f"v_bfe_i32 {m[1 - b % 2]}, {ident}, {b + 1}, 1"]
+            a += [fill.pop(0) if fill else "s_nop 0"]
+        else:
+            a += ["s_nop 1"]
+        # Bit 0 starts the masks (-1 & ~(ballot ^ m)).
+        lo, hi = (s_lo, s_hi) if b else (-1, -1)
+        a += [
+            f"v_bitop3_b32 {s_lo}, {lo}, vcc_lo, {m[b % 2]} bitop3:0x90",
+            f"v_bitop3_b32 {s_hi}, {hi}, vcc_hi, {m[b % 2]} bitop3:0x90",
+        ]
+    return "\n".join(a)
+
+
+@gluon.constexpr_function
+def _slots_owner_asm(outputs, inputs):
+    """:func:`slots` from :func:`_slots_bits_asm`'s masks, in 32-bit halves
+    (``s`` the lanes with the lane's id, ``e`` the lanes of earlier rows): a
+    pick owns its expert unless ``s & e`` has a lane; its slot is the owner
+    picks below it (v_mbcnt of the owners' ballot) and the count all owner
+    picks, as in :func:`_slots_asm`; its row ``r`` pick is the lowest set
+    bit of byte ``r`` of ``s`` (v_ffbl; -1 if none). A row's picks are
+    distinct, so a byte has at most one bit."""
+    (owner,), (slot,), (count,), table = outputs
+    (s_lo,), (s_hi,), (e_lo,), (e_hi,) = inputs
+    ffbl = [
+        f"v_ffbl_b32_sdwa {x}, {(s_lo, s_hi)[r // 4]} dst_sel:DWORD"
+        f" dst_unused:UNUSED_PAD src0_sel:BYTE_{r % 4}"
+        for r, x in enumerate(table)
+    ]
+    a = [
+        f"v_and_b32 {owner}, {s_lo}, {e_lo}",
+        f"v_and_or_b32 {owner}, {s_hi}, {e_hi}, {owner}",
+        # The owner picks' ballot.
+        f"v_cmp_eq_u32_e32 vcc, 0, {owner}",
+    ]
+    # CDNA4 ISA Table 11: a VALU write of VCC, then a VALU that reads it,
+    # needs 2 wait states: two v_ffbl.
+    a += ffbl[:2]
+    a += [
+        f"v_cndmask_b32_e64 {owner}, 0, 1, vcc",
+        f"v_mbcnt_lo_u32_b32 {slot}, vcc_lo, 0",
+        f"v_mbcnt_hi_u32_b32 {slot}, vcc_hi, {slot}",
+    ]
+    a += ffbl[2:]
+    # An SALU last: the caller may read the last v_ffbl's VGPR with a
+    # v_readlane, which needs a wait state after its VALU write.
+    a += [f"s_bcnt1_i32_b64 {count}, vcc"]
+    return "\n".join(a)
+
+
+@gluon.jit
+def _ballot_slots_bits(ids):
+    """:func:`slots` of 64 picks (8 rows, ``ids`` a lane each, 0 .. 255) by
+    same-id lane masks: :func:`_slots_bits_asm` builds each lane's mask from
+    8 id-bit ballots, :func:`_slots_owner_asm` the owners, slots, count and
+    row picks from it, where :func:`_ballot_slots` reads and compares all 64
+    picks. Returns the same ``(ids, owner, slot, count, table)``."""
+    NP: gl.constexpr = ids.shape[0]
+    gl.static_assert(NP == 64, "a pick a lane of 8 rows")
+    nw: gl.constexpr = gl.num_warps()
+    wide: gl.constexpr = gl.distributed_type(gl.int64, [NP], ids.type.layout)
+    tt: gl.constexpr = gl.distributed_type(
+        gl.int32, [NP, 8], _table_lanes_layout(8, nw)
+    )
+    # asm: wave ballots and lane masks, as in _ballot_slots, which no
+    # compiler-visible operation gives.
+    s_lo, s_hi, e, _, _, _ = gl.inline_asm(
+        _slots_bits_asm,
+        ("=&v", "=&v", "=&v", "=&v", "=&v", "=&v", "v,~{vcc}"),
+        [ids],
+        [ids.type, ids.type, wide, ids.type, ids.type, ids.type],
+        is_pure=True,
+    )
+    # A 64-bit asm operand has no halves to name: e's halves are its two
+    # registers (no instruction).
+    out = gl.inline_asm(
+        _slots_owner_asm,
+        ("=&v", "=&v", "=&s", "=&v", "v", "v", "v", "v,~{vcc},~{scc}"),
+        [s_lo, s_hi, e.to(gl.int32), (e >> 32).to(gl.int32)],
+        [ids.type, ids.type, gl.int32, tt],
+        is_pure=True,
+    )
+    return ids, out[0], out[1], out[2], out[3]
+
+
+@gluon.constexpr_function
+def _slot_expert_asm(outputs, inputs):
+    """Slot ``i``'s expert from the picks' keys ``owner * 128 + slot``: the
+    ballot of the lanes whose key is ``i + 128`` holds the owner pick of
+    slot ``i`` alone (a non-owner's key is below 64, an owner's 128 or more,
+    so an ``i`` of -64 or more matches no non-owner); s_ff1 finds its lane
+    and v_readlane reads its id. With no lane (``i`` past the last slot)
+    -1. VCC holds the scratch, and ``e`` is written once every input is
+    read, so it may take ``i``'s SGPR."""
+    ((e,),) = outputs
+    (i,), (key,), (ident,) = inputs
+    return "\n".join(
+        [
+            f"s_add_u32 vcc_lo, {i}, 128",
+            f"v_cmp_eq_u32_e32 vcc, vcc_lo, {key}",
+            # VALU -> SALU is interlocked. s_ff1 leaves SCC.
+            "s_cmp_lg_u64 vcc, 0",
+            "s_ff1_i32_b64 vcc_lo, vcc",
+            # CDNA4 ISA Table 11: a lane select 4 wait states after a VALU
+            # write of it. s_ff1 rewrites vcc_lo, but count from v_cmp's
+            # write of VCC: s_cmp, s_ff1 and the s_nop. A VGPR read 1 wait
+            # state after its VALU write: ident's write is before the block.
+            "s_nop 1",
+            f"v_readlane_b32 {e}, {ident}, vcc_lo",
+            # An SALU last: the caller's loads read e, and a VMEM read of a
+            # VALU-written SGPR needs 5 wait states.
+            f"s_cselect_b32 {e}, {e}, -1",
+        ]
+    )
+
+
+@gluon.jit
+def _slot_expert_ballot(union, i):
+    """:func:`_slot_expert` of a :func:`_ballot_slots_bits` union (8 rows)
+    by a ballot and a lane read (:func:`_slot_expert_asm`), not a max across
+    the wave: the expert of slot ``i`` (a scalar, -64 or more), or -1 past
+    the last slot."""
+    ids, owner, slot, _, _ = union
+    mine = gl.convert_layout(ids, owner.type.layout)
+    # asm: a ballot, s_ff1 and v_readlane, which no compiler-visible
+    # operation gives.
+    return gl.inline_asm(
+        _slot_expert_asm,
+        ("=s", "s", "v", "v,~{vcc},~{scc}"),
+        [i, owner * 128 + slot, mine],
+        gl.int32,
+        is_pure=True,
+    )
