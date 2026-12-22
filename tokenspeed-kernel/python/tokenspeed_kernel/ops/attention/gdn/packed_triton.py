@@ -50,7 +50,14 @@ def _latest_ancestor(ancestors_row, step, valid):
 
 
 @triton.jit(
-    do_not_specialize=["T", "h0_row_stride", "ht_row_stride", "intermediate_row_stride"]
+    do_not_specialize=[
+        "T",
+        "h0_row_stride",
+        "ht_row_stride",
+        "intermediate_row_stride",
+    ],
+    # Match native MTP's Q/K reduction order even for aligned packed inputs.
+    do_not_specialize_on_alignment=["q", "k", "v", "a", "b"],
 )
 def _fused_gdn_decode_update_kernel(
     A_log,

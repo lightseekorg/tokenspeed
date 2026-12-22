@@ -457,3 +457,4 @@ def test_packed_gdn_uniform_layout_matches_native() -> None:
 
     torch.testing.assert_close(packed_out, native_out, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(packed_state, native_state, atol=1e-5, rtol=1e-5)
+    assert torch.equal(packed_state[bases], state_init[bases])
