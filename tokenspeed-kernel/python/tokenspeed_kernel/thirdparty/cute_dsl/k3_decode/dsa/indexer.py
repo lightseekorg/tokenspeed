@@ -63,7 +63,7 @@ LOW_BINS = 1024  # the last digit: bits 9..0
 # Vector maxima of a row kept in shared memory (rows of up to 128K keys; longer
 # rows read the rest from the scorer's scratch).
 TOPS = 16384
-CANDIDATES = 6144  # keys at or above the bound (more: the exact select over the row)
+CANDIDATES = 12288  # keys at or above the bound (more: the exact select over the row)
 HOT = 4096  # vectors holding a candidate (more: the exact select over the row)
 NEG_INF_BITS = 0xFF800000
 NEG_INF_KEY = 0x007FFFFF  # order_key(NEG_INF_BITS)
