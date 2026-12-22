@@ -167,14 +167,20 @@ jobs:
             title="chore(tokenspeed): pin the lanes to the ${VERSION_DATE} nightly"
             reason="TokenSpeed published the ${VERSION_DATE} nightly."
           fi
-          printf '%s\n\n%s\n' "$reason" \
-            "tokenspeed ${version} and tokenspeed-engine ${engine}, built from lightseekorg/tokenspeed@${source_sha} by ${RUN_URL}." > ../body.md
+          source="tokenspeed ${version} and tokenspeed-engine ${engine}, built from lightseekorg/tokenspeed@${source_sha} by ${RUN_URL}."
+          # The headers SMG's pull request template requires.
+          printf '%s\n\n' \
+            '## Description' '### Problem' "$reason" \
+            '### Solution' "Pin ${source}" \
+            '## Changes' '- `.github/versions`: the TokenSpeed ref, nightly and engine pins.' \
+            '## Test Plan' "The TokenSpeed lanes of this pull request." \
+            '## Release note' 'none: CI pins only.' > ../body.md
           # One branch carries the newest offer, so an unmerged older one is superseded.
           branch=bot/tokenspeed-nightly-pin
           git checkout --quiet -B "$branch"
           git -c user.name=lightseek-bot \
             -c user.email=243258330+lightseek-bot@users.noreply.github.com \
-            commit --quiet --all --signoff --message "$title" --message "$(cat ../body.md)"
+            commit --quiet --all --signoff --message "$title" --message "$reason" --message "Pin ${source}"
           git push --quiet --force origin "$branch"
           number=$(gh pr list --repo smg-project/smg --head "$branch" --state open --json number --jq '.[0].number // empty')
           if [ -n "$number" ]; then
