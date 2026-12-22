@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -28,6 +29,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -472,8 +474,8 @@ TEST_P(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreventsASecondPartial
 
 struct PrefillObservation {
     std::int32_t admit_calls{0};
-    std::int32_t has_capacity_calls{0};
-    bool last_has_first_chunk_capacity{true};
+    std::int32_t capacity_blocked_calls{0};
+    bool last_device_capacity_exhausted{false};
 };
 
 class ObservingPrefillContext final : public PrefillSchedulingContext {
@@ -489,14 +491,14 @@ public:
     std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override {
         return inner_.WholePromptTokens(request, resident_holder);
     }
-    bool HasFirstChunkCapacity() const override {
-        ++obs_.has_capacity_calls;
-        obs_.last_has_first_chunk_capacity = inner_.HasFirstChunkCapacity();
-        return obs_.last_has_first_chunk_capacity;
-    }
     PrefillAdmission Admit(const PrefillAllocation& allocation) override {
         ++obs_.admit_calls;
-        return inner_.Admit(allocation);
+        const PrefillAdmission result = inner_.Admit(allocation);
+        if (result.status == PrefillAdmissionStatus::kCapacityBlocked) {
+            ++obs_.capacity_blocked_calls;
+            obs_.last_device_capacity_exhausted = result.device_capacity_exhausted;
+        }
+        return result;
     }
 
 private:
@@ -592,8 +594,8 @@ TEST_P(WaitingQueueCapacityTest, KvFullStopsNewPromptScanAfterFirstCapacityBlock
     EXPECT_EQ(batch->NumExtends(), 0u);
     EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"holder-0", "holder-1"}));
     EXPECT_EQ(obs_.admit_calls, 1) << "kv_full must stop after the first capacity-blocked Submitted candidate";
-    EXPECT_GE(obs_.has_capacity_calls, 1);
-    EXPECT_FALSE(obs_.last_has_first_chunk_capacity);
+    EXPECT_EQ(obs_.capacity_blocked_calls, 1);
+    EXPECT_TRUE(obs_.last_device_capacity_exhausted);
 }
 
 TEST_P(WaitingQueueCapacityTest, KvFullStillRecordsFirstBlockerForRetractionOnFused) {
@@ -664,7 +666,7 @@ TEST_P(WaitingQueueCapacityTest, KvFullStopsNewPromptScanOnPrefillRole) {
     const ForwardBatch* batch = FindForwardBatch(blocked);
     EXPECT_TRUE(batch == nullptr || batch->NumExtends() == 0u);
     EXPECT_EQ(obs_.admit_calls, 1);
-    EXPECT_FALSE(obs_.last_has_first_chunk_capacity);
+    EXPECT_TRUE(obs_.last_device_capacity_exhausted);
 }
 
 TEST_F(SchedulerTestSuite, HeadOfLineBypassStillWorksWithFreeOrEvictablePages) {
@@ -713,7 +715,7 @@ TEST_F(SchedulerTestSuite, HeadOfLineBypassStillWorksWithFreeOrEvictablePages) {
     const ForwardBatch* batch = FindForwardBatch(plan);
     ASSERT_NE(batch, nullptr);
     EXPECT_EQ(obs.admit_calls, 2);
-    EXPECT_TRUE(obs.last_has_first_chunk_capacity);
+    EXPECT_FALSE(obs.last_device_capacity_exhausted);
     EXPECT_EQ(std::ranges::find(batch->request_ids, "big"), batch->request_ids.end());
     EXPECT_NE(std::ranges::find(batch->request_ids, "small"), batch->request_ids.end());
     for (const std::string& rid : batch->request_ids) {
@@ -749,7 +751,7 @@ TEST_F(SchedulerTestSuite, HeadOfLineBypassStillWorksWithFreeOrEvictablePages) {
     const ForwardBatch* evict_batch = FindForwardBatch(evict_plan);
     ASSERT_NE(evict_batch, nullptr);
     EXPECT_EQ(obs.admit_calls, 2);
-    EXPECT_TRUE(obs.last_has_first_chunk_capacity);
+    EXPECT_FALSE(obs.last_device_capacity_exhausted);
     EXPECT_EQ(std::ranges::find(evict_batch->request_ids, "big2"), evict_batch->request_ids.end());
     EXPECT_NE(std::ranges::find(evict_batch->request_ids, "small2"), evict_batch->request_ids.end());
 }
@@ -757,8 +759,8 @@ TEST_F(SchedulerTestSuite, HeadOfLineBypassStillWorksWithFreeOrEvictablePages) {
 TEST_F(SchedulerTestSuite, MultiGroupOneEmptyParentStillStopsWhenTwoSharedGroupsNeedParents) {
     // Two shared groups (Full + SWA) with packing 1. Both groups have 0 free
     // slots in bound parents and 0 evictable entries. A single empty LCM
-    // parent cannot fund >= 1 block in BOTH groups, so HasFirstChunkCapacity()
-    // must return false and stop scanning after the first blocked prompt.
+    // parent cannot fund >= 1 block in BOTH groups, so Admit() must report
+    // device_capacity_exhausted and stop scanning after the first blocked prompt.
     SchedulerConfig cfg{};
     cfg.role = Role::kP;
     cfg.prefix_granularity = 16;
@@ -816,7 +818,7 @@ TEST_F(SchedulerTestSuite, MultiGroupOneEmptyParentStillStopsWhenTwoSharedGroups
     const ForwardBatch* batch = FindForwardBatch(blocked);
     EXPECT_TRUE(batch == nullptr || batch->NumExtends() == 0u);
     EXPECT_EQ(obs.admit_calls, 1);
-    EXPECT_FALSE(obs.last_has_first_chunk_capacity);
+    EXPECT_TRUE(obs.last_device_capacity_exhausted);
 }
 
 TEST_F(SchedulerTestSuite, DecodeRoleStopsWhenKvFullAndPreservesBypassWhenPagesRemain) {
@@ -872,9 +874,9 @@ TEST_F(SchedulerTestSuite, DecodeRoleStopsWhenKvFullAndPreservesBypassWhenPagesR
     // and land, consuming the last 2 free pages.
     submit_bootstrapped("big", 96, 5000);
     submit_bootstrapped("small", 31, 9000);
-    const std::uint64_t bypass_attempts_before = SchedulerTestAccess::RemotePrefillAdmissionAttempts(*scheduler_);
+    EXPECT_FALSE(SchedulerTestAccess::HasPreparedPrefixKeys(*scheduler_, "big"));
     const ExecutionPlan bypass_plan = PlanOnce();
-    EXPECT_EQ(SchedulerTestAccess::RemotePrefillAdmissionAttempts(*scheduler_) - bypass_attempts_before, 2u);
+    EXPECT_TRUE(SchedulerTestAccess::HasPreparedPrefixKeys(*scheduler_, "big"));
     ASSERT_TRUE(bypass_plan.remote_prefill.has_value());
     EXPECT_EQ(bypass_plan.remote_prefill->request_ids, (std::vector<std::string>{"small"}));
     EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0);
@@ -894,15 +896,268 @@ TEST_F(SchedulerTestSuite, DecodeRoleStopsWhenKvFullAndPreservesBypassWhenPagesR
     // admission scan after the first capacity-blocked candidate (`big`).
     for (int i = 0; i < 16; ++i) {
         submit_bootstrapped("extra-" + std::to_string(i), 15, 20000 + i * 64);
+        ASSERT_FALSE(SchedulerTestAccess::HasPreparedPrefixKeys(*scheduler_, "extra-" + std::to_string(i)));
     }
-    const std::uint64_t full_attempts_before = SchedulerTestAccess::RemotePrefillAdmissionAttempts(*scheduler_);
     const ExecutionPlan full_plan = PlanOnce();
-    EXPECT_EQ(SchedulerTestAccess::RemotePrefillAdmissionAttempts(*scheduler_) - full_attempts_before, 1u)
-        << "kv_full on D role must stop after the first capacity-blocked Submitted candidate";
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_FALSE(SchedulerTestAccess::HasPreparedPrefixKeys(*scheduler_, "extra-" + std::to_string(i)))
+            << "kv_full on D role must stop after the first capacity-blocked Submitted candidate";
+    }
     EXPECT_FALSE(full_plan.remote_prefill.has_value());
     const ForwardBatch* db = FindForwardBatch(full_plan);
     ASSERT_NE(db, nullptr);
     EXPECT_EQ(db->request_ids, (std::vector<std::string>{"holder-0", "holder-1", "small"}));
+}
+
+struct PrefillHooks {
+    std::function<void()> before_schedule;
+    std::function<void(Request&)> on_estimate_remaining;
+    std::function<void(const PrefillAllocation&, const PrefillAdmission&)> on_admit;
+};
+
+class HookedPrefillContext final : public PrefillSchedulingContext {
+public:
+    HookedPrefillContext(PrefillSchedulingContext& inner, PrefillHooks& hooks) : inner_{inner}, hooks_{hooks} {}
+
+    std::span<Request* const> Candidates() const override { return inner_.Candidates(); }
+    const SchedulerConfig& Config() const override { return inner_.Config(); }
+    PrefillBudget Budget() const override { return inner_.Budget(); }
+    bool Eligible(const Request& request) const override { return inner_.Eligible(request); }
+    bool PrefillAllowed(const Request& request) const override { return inner_.PrefillAllowed(request); }
+    std::int32_t EstimateRemaining(Request& request) override {
+        const std::int32_t remaining = inner_.EstimateRemaining(request);
+        if (hooks_.on_estimate_remaining) hooks_.on_estimate_remaining(request);
+        return remaining;
+    }
+    std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override {
+        return inner_.WholePromptTokens(request, resident_holder);
+    }
+    PrefillAdmission Admit(const PrefillAllocation& allocation) override {
+        const PrefillAdmission result = inner_.Admit(allocation);
+        if (hooks_.on_admit) hooks_.on_admit(allocation, result);
+        return result;
+    }
+
+private:
+    PrefillSchedulingContext& inner_;
+    PrefillHooks& hooks_;
+};
+
+class HookedPrefillPolicy final : public PrefillPolicy {
+public:
+    HookedPrefillPolicy(std::unique_ptr<PrefillPolicy> inner, PrefillHooks& hooks)
+        : inner_{std::move(inner)}, hooks_{hooks} {}
+
+    void Schedule(PrefillSchedulingContext& context) override {
+        if (hooks_.before_schedule) hooks_.before_schedule();
+        HookedPrefillContext wrapped{context, hooks_};
+        inner_->Schedule(wrapped);
+    }
+
+    void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) override {
+        inner_->FirstAdmissionSucceeded(fifo, admitted);
+    }
+
+private:
+    std::unique_ptr<PrefillPolicy> inner_;
+    PrefillHooks& hooks_;
+};
+
+class WaitTimeMidRoundPromotionTest : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg{};
+        cfg.role = Role::kFused;
+        cfg.prefix_granularity = 16;
+        cfg.device_allocator.total_pages = 32;
+        cfg.disable_l2_cache = true;
+        cfg.enable_mixed_prefill_decode = true;
+        cfg.max_scheduled_tokens = 64;
+        cfg.max_batch_size = 8;
+        cfg.max_resident_requests = 8;
+        cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirst;
+        cfg.short_prefill_aging = ShortPrefillAging::kWaitTime;
+        cfg.short_prefill_wait_seconds = 60;
+        cfg.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "full_attention",
+            .block_granularity = cfg.prefix_granularity,
+            .total_pages = cfg.device_allocator.total_pages,
+            .attn_kind = AttnKind::kFull,
+            .transfer_policy = CacheTransferPolicy::FullSuffix,
+        });
+        SetTestSnapshotPool(cfg);
+        return WithHostPackingFromDevice(cfg);
+    }
+
+    void ResetWithHooks(const SchedulerConfig& cfg, PrefillHooks& hooks) {
+        config_ = cfg;
+        auto policy = MakePrefillPolicy(*cfg.prefill_scheduling_policy, cfg.short_prefill_aging);
+        scheduler_ = std::make_unique<Scheduler>(cfg, std::make_unique<HookedPrefillPolicy>(std::move(policy), hooks));
+    }
+};
+
+TEST_F(WaitTimeMidRoundPromotionTest, PromotesDuringProbingAndBetweenNextPicksWhileExcludingPendingStore) {
+    auto cfg = MakeConfig();
+    cfg.device_allocator.total_pages = 21;
+    cfg.cache_groups.front().total_pages = 21;
+    cfg.disable_l2_cache = false;
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.host_allocator.total_pages = 64;
+    cfg.max_scheduled_tokens = 128;
+    cfg = WithHostPackingFromDevice(cfg);
+
+    PrefillHooks hooks;
+    ResetWithHooks(cfg, hooks);
+
+    // Leave the write-back store unacknowledged so `pending-store` waits on a
+    // pending eviction store (EstimateRemaining == INT32_MAX).
+    const std::vector<std::int32_t> evicted_prefix = MakeTokens(160, 100);
+    Submit(RequestSpec{.request_id = "seed", .tokens = evicted_prefix, .max_new_tokens = 1});
+    {
+        const ExecutionPlan seed_plan = PlanOnce();
+        ASSERT_NE(FindForwardBatch(seed_plan), nullptr);
+        SendForwardDone("seed", {});
+        const ExecutionPlan seed_plan2 = PlanOnce();
+        ASSERT_NE(FindForwardBatch(seed_plan2), nullptr);
+        SendForwardDone("seed", {901});
+        SendFinish("seed");
+    }
+    Submit(RequestSpec{.request_id = "evictor", .tokens = MakeTokens(192, 5000), .max_new_tokens = 1});
+    {
+        const ExecutionPlan evict_plan1 = PlanOnce();
+        ASSERT_NE(FindForwardBatch(evict_plan1), nullptr);
+        bool saw_write_back = !ExtractCacheOpsOfKind<WriteBackBatch>(evict_plan1).empty();
+        SendForwardDone("evictor", {});
+        const ExecutionPlan evict_plan2 = PlanOnce();
+        ASSERT_NE(FindForwardBatch(evict_plan2), nullptr);
+        saw_write_back = saw_write_back || !ExtractCacheOpsOfKind<WriteBackBatch>(evict_plan2).empty();
+        ASSERT_TRUE(saw_write_back);
+        SendForwardDone("evictor", {903});
+        SendFinish("evictor");
+    }
+
+    std::vector<std::int32_t> pending_tokens = evicted_prefix;
+    for (int i = 0; i < 16; ++i) pending_tokens.push_back(9000 + i);
+    Submit(RequestSpec{.request_id = "pending-store", .tokens = pending_tokens, .max_new_tokens = 1});
+    Submit(RequestSpec{.request_id = "long-probe", .tokens = MakeTokens(256, 10000), .max_new_tokens = 1});
+    Submit(RequestSpec{.request_id = "mid", .tokens = MakeTokens(192, 20000), .max_new_tokens = 1});
+
+    std::chrono::steady_clock::time_point probe_deadline{};
+    bool waited_in_probe = false;
+    hooks.before_schedule = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        const auto wait = std::chrono::seconds{cfg.short_prefill_wait_seconds};
+        SchedulerTestAccess::SetSubmissionTime(*scheduler_, "pending-store", now - wait - std::chrono::seconds{10});
+        probe_deadline = now + std::chrono::milliseconds{40};
+        SchedulerTestAccess::SetSubmissionTime(*scheduler_, "long-probe", probe_deadline - wait);
+    };
+    hooks.on_estimate_remaining = [&](Request& req) {
+        if (req.Id() == "mid") {
+            std::this_thread::sleep_until(probe_deadline + std::chrono::milliseconds{2});
+            waited_in_probe = true;
+        }
+    };
+
+    const ExecutionPlan probe_plan = PlanOnce();
+    ASSERT_TRUE(waited_in_probe);
+    const ForwardBatch* probe_batch = FindForwardBatch(probe_plan);
+    ASSERT_NE(probe_batch, nullptr);
+    EXPECT_EQ(probe_batch->request_ids, (std::vector<std::string>{"long-probe"}));
+
+    // Expire both `long-first` and `long-second` during `short-fresh`'s Admit().
+    // `long-second` gets an earlier timestamp to verify submission-order tie-breaking.
+    hooks = {};
+    auto next_cfg = MakeConfig();
+    next_cfg.max_scheduled_tokens = 64;
+    ResetWithHooks(next_cfg, hooks);
+
+    Submit(RequestSpec{.request_id = "long-first", .tokens = MakeTokens(128, 30000), .max_new_tokens = 1});
+    Submit(RequestSpec{.request_id = "long-second", .tokens = MakeTokens(96, 40000), .max_new_tokens = 1});
+    Submit(RequestSpec{.request_id = "mid-fresh", .tokens = MakeTokens(48, 50000), .max_new_tokens = 1});
+    Submit(RequestSpec{.request_id = "short-fresh", .tokens = MakeTokens(16, 60000), .max_new_tokens = 1});
+
+    std::chrono::steady_clock::time_point expire_first{};
+    std::chrono::steady_clock::time_point expire_second{};
+    bool waited_on_short = false;
+    hooks.before_schedule = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        const auto wait = std::chrono::seconds{next_cfg.short_prefill_wait_seconds};
+        expire_second = now + std::chrono::milliseconds{30};
+        expire_first = now + std::chrono::milliseconds{40};
+        SchedulerTestAccess::SetSubmissionTime(*scheduler_, "long-first", expire_first - wait);
+        SchedulerTestAccess::SetSubmissionTime(*scheduler_, "long-second", expire_second - wait);
+    };
+    hooks.on_admit = [&](const PrefillAllocation& alloc, const PrefillAdmission&) {
+        if (alloc.candidate.request->Id() == "short-fresh") {
+            std::this_thread::sleep_until(expire_first + std::chrono::milliseconds{2});
+            waited_on_short = true;
+        }
+    };
+
+    const ExecutionPlan next_plan = PlanOnce();
+    ASSERT_TRUE(waited_on_short);
+    const ForwardBatch* next_batch = FindForwardBatch(next_plan);
+    ASSERT_NE(next_batch, nullptr);
+    EXPECT_EQ(next_batch->request_ids, (std::vector<std::string>{"short-fresh", "long-first"}));
+    EXPECT_EQ(next_batch->input_lengths, (std::vector<std::int32_t>{16, 48}));
+}
+
+TEST_F(WaitTimeMidRoundPromotionTest, PromotesOverduePromptDuringFill) {
+    auto cfg = MakeConfig();
+    cfg.role = Role::kP;
+    cfg.enable_mixed_prefill_decode = false;
+    SetTestSnapshotPool(cfg);
+    cfg.max_scheduled_tokens = 64;
+    cfg.prefill_chunk_yield_tokens = 32;
+    cfg = WithHostPackingFromDevice(cfg);
+
+    PrefillHooks hooks;
+    ResetWithHooks(cfg, hooks);
+
+    auto submit_p = [&](const std::string& id, std::int32_t tokens, std::int32_t first) {
+        Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(tokens, first), .max_new_tokens = 1});
+        ExecutionEvent ev;
+        ev.With(pd::BootstrappedEvent{id});
+        scheduler_->Advance(std::move(ev));
+    };
+
+    submit_p("resident", 320, 100);
+    {
+        const ExecutionPlan p = PlanOnce();
+        ASSERT_NE(FindForwardBatch(p), nullptr);
+        SendForwardDone("resident", {});
+    }
+
+    // `carry` (17) + `resident` yield (32) leave 15 tokens for Fill(); `too-big`
+    // stops carry. `fill-overdue` (8) expires during `fill-first` (4) and must
+    // beat `fill-mid` (6).
+    submit_p("carry", 17, 1000);
+    submit_p("too-big", 20, 2000);
+    submit_p("fill-overdue", 8, 3000);
+    submit_p("fill-mid", 6, 4000);
+    submit_p("fill-first", 4, 5000);
+
+    std::chrono::steady_clock::time_point fill_deadline{};
+    bool waited_in_fill = false;
+    hooks.before_schedule = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        const auto wait = std::chrono::seconds{cfg.short_prefill_wait_seconds};
+        fill_deadline = now + std::chrono::milliseconds{40};
+        SchedulerTestAccess::SetSubmissionTime(*scheduler_, "fill-overdue", fill_deadline - wait);
+    };
+    hooks.on_admit = [&](const PrefillAllocation& alloc, const PrefillAdmission&) {
+        if (alloc.candidate.request->Id() == "fill-first") {
+            std::this_thread::sleep_until(fill_deadline + std::chrono::milliseconds{2});
+            waited_in_fill = true;
+        }
+    };
+
+    const ExecutionPlan plan = PlanOnce();
+    ASSERT_TRUE(waited_in_fill);
+    const ForwardBatch* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"carry", "fill-first", "fill-overdue", "resident"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{17, 4, 8, 32}));
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -57,10 +57,7 @@ struct MaterializedCheckpoint {
     std::shared_ptr<CheckpointLifecycle> lifecycle;
 };
 
-// Owns a request's optional retained input-checkpoint blocks together with its
-// scheduler registration when any retained block resides on Device. Move-only:
-// clearing, replacing, or destroying the hold releases the blocks and drops the
-// registration together.
+// Owns optional retained input-checkpoint blocks and their Device registration.
 class RetainedInputHold {
 public:
     RetainedInputHold() noexcept = default;
@@ -134,11 +131,6 @@ struct CacheProgress {
     // zero without one. Kept after the blocks are let go: the finish reads it
     // (SchedulerConfig::demote_superseded_state_checkpoints).
     std::int32_t published_state_checkpoint_tokens{0};
-    // One aligned input checkpoint and its non-replayable sliding windows.
-    // Kept while the request runs: restricted State cannot publish a decode
-    // frontier to replace it. Admission may release this optional hold for
-    // capacity, and retraction drops it before imaging the request.
-    RetainedInputHold retained_input_checkpoint;
     // The boundary the first admission resumed from (its prefix hit; zero for
     // none). Never changes after the first admission. The pre-tail State
     // checkpoint makes the prompt end dead
@@ -160,27 +152,6 @@ struct CacheProgress {
     // streaming publication. Maintained only with a shared L2 pool; finish
     // skips them so they are not re-queued and pinned as duplicate stores.
     std::int32_t shared_l2_covered_prefix_pages{0};
-
-    // Copies the progress fields needed to project a publication without
-    // retaining or registering the optional input-checkpoint hold.
-    CacheProgress CloneForProjection() const {
-        return CacheProgress{
-            .prefix_hashes = prefix_hashes,
-            .access_epoch = access_epoch,
-            .junction_tokens = junction_tokens,
-            .resumed_tail_hash = resumed_tail_hash,
-            .state_checkpoint_tokens = state_checkpoint_tokens,
-            .state_checkpoint_blocks = state_checkpoint_blocks,
-            .checkpoint_lifecycle = checkpoint_lifecycle,
-            .published_state_checkpoint_blocks = published_state_checkpoint_blocks,
-            .published_checkpoint_lifecycle = published_checkpoint_lifecycle,
-            .published_state_checkpoint_tokens = published_state_checkpoint_tokens,
-            .retained_input_checkpoint = {},
-            .resume_tokens = resume_tokens,
-            .prompt_end_rotated = prompt_end_rotated,
-            .shared_l2_covered_prefix_pages = shared_l2_covered_prefix_pages,
-        };
-    }
 };
 
 inline std::span<const std::int32_t> ComputeShiftedInputIds(const TokenContainer* token_container,
@@ -296,6 +267,12 @@ struct ForwardResources {
     ReqPoolIndex req_pool_index;
     DecodeSlotIndex decode_slot;
     LiveCountGuard page_holder;
+    // One aligned input checkpoint and its non-replayable sliding windows.
+    // Kept while the request holds pages: restricted State cannot publish a
+    // decode frontier to replace it. Admission may release this optional hold
+    // for capacity, and retraction drops it (along with ForwardResources)
+    // before imaging the request.
+    RetainedInputHold retained_input_checkpoint;
     std::vector<BlockTable> block_tables;
     // Per cache group, the copy-in blocks the request holds for its prompt
     // end, which its first decode publishes and keeps writing past: aligned

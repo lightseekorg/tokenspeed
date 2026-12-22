@@ -30,9 +30,7 @@ namespace tokenspeed {
 
 class LiveCountGuard;
 
-// O(1) RAII live-instance counter without per-move rebinding. Use this when
-// callers only query Size()/Empty() and handles move frequently on hot paths.
-// The counter must outlive every LiveCountGuard it issues.
+// O(1) RAII live-instance counter. Must outlive every LiveCountGuard it issues.
 class LiveCounter {
 public:
     LiveCounter() = default;
@@ -53,8 +51,6 @@ private:
     std::size_t count_{0};
 };
 
-// Move-only RAII guard issued by LiveCounter. Moving transfers the pointer
-// without touching the counter; destruction or reset() decrements in O(1).
 class LiveCountGuard {
 public:
     LiveCountGuard() noexcept = default;
@@ -94,10 +90,7 @@ inline LiveCountGuard LiveCounter::Acquire() noexcept {
 
 class LiveHandle;
 
-// Type-erased storage backing LiveRegistry<T>. Keeps registered pointers in a
-// contiguous vector so registration, move-rebinding, and unregistration are all
-// O(1) without hashing or per-node allocations. The registry must outlive every
-// LiveHandle it issues.
+// Contiguous O(1) registry backing LiveRegistry<T>. Must outlive its handles.
 class LiveRegistryBase {
 public:
     LiveRegistryBase() = default;
@@ -145,9 +138,6 @@ protected:
     std::vector<Entry> entries_;
 };
 
-// Move-only RAII registration handle issued by LiveRegistry<T>. Moving updates
-// the registry's owner pointer in O(1); destruction or reset() unregisters in
-// O(1) without allocating or throwing.
 class LiveHandle {
 public:
     LiveHandle() noexcept = default;
@@ -206,8 +196,6 @@ inline void LiveRegistryBase::detach(std::size_t slot) noexcept {
     entries_.pop_back();
 }
 
-// Type-safe registry of live non-null T* pointers whose membership is tied to
-// move-only LiveHandle instances.
 template <typename T>
 class LiveRegistry : private LiveRegistryBase {
 public:
@@ -221,13 +209,11 @@ public:
         return LiveHandle{*this, static_cast<void*>(item)};
     }
 
-    // Registers an item using capacity previously reserved with Reserve().
     [[nodiscard]] LiveHandle RegisterReservedNoExcept(T* item) noexcept {
         FatalCheck(item != nullptr, "LiveRegistry item must not be null");
         return LiveHandle{*this, static_cast<void*>(item), LiveHandle::ReservedTag{}};
     }
 
-    // Returns a snapshot safe to iterate while callers mutate LiveHandles.
     std::vector<T*> Snapshot() const {
         std::vector<T*> out;
         out.reserve(entries_.size());

@@ -867,7 +867,7 @@ std::int32_t Scheduler::ActiveLcmBlocks() const {
             continue;
         }
         request_tables.emplace_back(request->BlockTablesRef());
-        const auto& retained = request->CacheProgress().retained_input_checkpoint;
+        const auto& retained = request->RetainedInputCheckpoint();
         const bool has_device_retained = std::ranges::any_of(
             retained.Blocks(), [this](const CacheBlockRef& block) { return coordinator_.IsDeviceBlock(block); });
         _assert(has_device_retained == retained.HasDeviceRegistration(),

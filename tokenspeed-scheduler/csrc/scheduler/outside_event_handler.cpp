@@ -207,7 +207,7 @@ void Scheduler::publishCompletedPages(Request& request) {
         demoteSupersededCheckpoint(progress);
         recordCheckpointPublication(progress);
     }
-    coordinator_.RefreshRetainedCheckpoint(progress.retained_input_checkpoint.Blocks(), progress.access_epoch);
+    coordinator_.RefreshRetainedCheckpoint(request.RetainedInputCheckpointRef().Blocks(), progress.access_epoch);
     if (!config_.StreamsDeviceCacheToHost()) {
         return;
     }

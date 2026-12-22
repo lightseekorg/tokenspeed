@@ -948,7 +948,6 @@ private:
         bool PrefillAllowed(const Request& request) const override;
         std::int32_t EstimateRemaining(Request& request) override;
         std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override;
-        bool HasFirstChunkCapacity() const override;
         PrefillAdmission Admit(const PrefillAllocation& allocation) override;
 
     private:
@@ -1237,8 +1236,6 @@ private:
     // Decode steps admitted through the coordinator instead of consuming
     // their reserve in place (scheduleDecode). Read by tests only.
     std::uint64_t decode_admissions_{0};
-    // Remote prefill admission attempts in buildDecodeWorkerPlan. Read by tests only.
-    std::uint64_t remote_prefill_admission_attempts_{0};
 };
 
 }  // namespace tokenspeed

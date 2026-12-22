@@ -2129,7 +2129,6 @@ TEST(CacheProgressTest, AnAttemptThatDoesNotCommitRestoresWhatItAdvanced) {
         .state_checkpoint_tokens = 4,
         .state_checkpoint_blocks = {checkpoint},
         .published_state_checkpoint_blocks = {published},
-        .retained_input_checkpoint = fsm::RetainedInputHold{{pool.AcquireBlock(0)}, LiveHandle{}},
     };
     {
         StagedCacheProgress staged{progress};
@@ -2139,11 +2138,9 @@ TEST(CacheProgressTest, AnAttemptThatDoesNotCommitRestoresWhatItAdvanced) {
         progress.published_state_checkpoint_blocks = std::move(progress.state_checkpoint_blocks);
         progress.state_checkpoint_blocks.clear();
         progress.state_checkpoint_tokens = 0;
-        // ...fields no attempt changes today, restored all the same...
+        // ...fields no attempt changes today, restored all the same.
         progress.access_epoch = 8;
         progress.resumed_tail_hash.reset();
-        // ...and admission's release of the optional hold before its retry.
-        progress.retained_input_checkpoint.Clear();
     }
 
     EXPECT_EQ(progress.prefix_hashes, (std::vector<std::string>{"page0", "page1"}));
@@ -2153,8 +2150,7 @@ TEST(CacheProgressTest, AnAttemptThatDoesNotCommitRestoresWhatItAdvanced) {
     EXPECT_EQ(progress.state_checkpoint_tokens, 4);
     EXPECT_EQ(progress.state_checkpoint_blocks, std::vector<CacheBlockRef>{checkpoint});
     EXPECT_EQ(progress.published_state_checkpoint_blocks, std::vector<CacheBlockRef>{published});
-    EXPECT_TRUE(progress.retained_input_checkpoint.empty()) << "a released hold stays released";
-    EXPECT_EQ(pool.NumOccupiedSlots(), 2) << "the released hold's block went back to the pool";
+    EXPECT_EQ(pool.NumOccupiedSlots(), 2);
 }
 
 TEST(CacheProgressTest, ACommittedAttemptKeepsWhatItAdvanced) {

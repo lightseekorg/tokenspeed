@@ -197,8 +197,7 @@ public:
                                    const Request* exclude)
         : coordinator_{coordinator}, holders_{holders} {
         const std::size_t excluded_count =
-            exclude != nullptr && exclude->HoldsPages() &&
-                    exclude->CacheProgress().retained_input_checkpoint.HasDeviceRegistration()
+            exclude != nullptr && exclude->HoldsPages() && exclude->RetainedInputCheckpoint().HasDeviceRegistration()
                 ? std::size_t{1}
                 : std::size_t{0};
         if (holders_.Size() <= excluded_count) {
@@ -214,7 +213,7 @@ public:
                 continue;
             }
             _assert(candidate->HoldsPages(), "a registered retained input-checkpoint holder must hold pages");
-            fsm::RetainedInputHold& hold = candidate->CacheProgressRef().retained_input_checkpoint;
+            fsm::RetainedInputHold& hold = candidate->RetainedInputCheckpointRef();
             if (hold.empty()) {
                 continue;
             }
@@ -272,7 +271,7 @@ public:
                 entry.blocks.push_back(std::move(ref));
             }
             if (all_survived) {
-                entry.request->CacheProgressRef().retained_input_checkpoint =
+                entry.request->RetainedInputCheckpointRef() =
                     fsm::RetainedInputHold{std::move(entry.blocks), holders_.RegisterReservedNoExcept(entry.request)};
             } else {
                 entry.blocks.clear();
@@ -606,10 +605,10 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
                                /*session_id=*/{}, /*cache_group_id=*/{}));
     };
     std::optional<AdmissionResult> admission = attempt();
-    if (!admission && !cache_progress.retained_input_checkpoint.empty()) {
+    if (!admission && !request.RetainedInputCheckpoint().empty()) {
         // Keeping an input for a later turn is optional. It must not stop
         // this request from obtaining the blocks its next forward needs.
-        cache_progress.retained_input_checkpoint.Clear();
+        request.RetainedInputCheckpointRef().Clear();
         feedback.admission_failed = false;
         admission = attempt();
     }
@@ -1066,8 +1065,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             std::make_shared<CheckpointLifecycle>(checkpoint_stats_, coordinator_.NumStateGroups());
         cache_progress.state_checkpoint_blocks = std::move(admission->state_checkpoint_blocks);
     }
+    fsm::RetainedInputHold retained_input_checkpoint;
     if (state_checkpoint > 0 && hit_tokens >= state_checkpoint) {
-        cache_progress.retained_input_checkpoint = makeRetainedInputHold(
+        retained_input_checkpoint = makeRetainedInputHold(
             *request, coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint));
     }
     return FirstChunkOutcome{.state_prefix_cached = admission->state_prefix_cached,
@@ -1086,6 +1086,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                  // remote decode that hands it off carries the bootstrap token.
                                  config_.role == Role::kP,
                                  page_holders_.Acquire(),
+                                 std::move(retained_input_checkpoint),
                              }};
 }
 
@@ -1244,7 +1245,7 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         cache_progress.state_checkpoint_blocks = std::move(admission->state_checkpoint_blocks);
     }
     if (state_checkpoint > 0 && published_state_checkpoint) {
-        cache_progress.retained_input_checkpoint = makeRetainedInputHold(
+        request->RetainedInputCheckpointRef() = makeRetainedInputHold(
             *request, coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint));
     }
     return fsm::SchedulePrefillEvent{prefill_tokens, decode_reserve, config_.role == Role::kP};
@@ -1403,11 +1404,11 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         cache_progress.prompt_end_rotated = true;
     }
 
-    if (first_decode && cache_progress.retained_input_checkpoint.empty()) {
+    if (first_decode && request->RetainedInputCheckpoint().empty()) {
         const std::int32_t checkpoint =
             inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize());
         if (checkpoint > 0) {
-            cache_progress.retained_input_checkpoint = makeRetainedInputHold(
+            request->RetainedInputCheckpointRef() = makeRetainedInputHold(
                 *request, coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, checkpoint));
         }
     }
@@ -1634,7 +1635,7 @@ void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& 
     // A suspended request holds no Device block: the index keeps the
     // in-forward State checkpoint this publication may have just published.
     cache_progress.published_state_checkpoint_blocks.clear();
-    cache_progress.retained_input_checkpoint.Clear();
+    victim.RetainedInputCheckpointRef().Clear();
 }
 
 namespace {
@@ -1729,7 +1730,7 @@ std::optional<ImageShortfall> Scheduler::imageShortfall(const Request& request) 
     // publication can then refuse the image.
     // Nothing is mutated: a candidate that does not fit is left as it was,
     // and so is the Host.
-    fsm::CacheProgress cache_progress = request.CacheProgress().CloneForProjection();
+    fsm::CacheProgress cache_progress = request.CacheProgress();
     const std::int32_t num_computed_tokens = request.NumComputedTokens();
     const RequestProgress progress =
         AdvanceRequestProgress(request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
@@ -2546,7 +2547,6 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                 continue;
             }
             feedback.admission_failed = false;
-            ++remote_prefill_admission_attempts_;
             if (auto admitted = schedulePrefillCandidate(build.plan, feedback, request, request->PrefillSize(),
                                                          config_.decode_input_tokens, build.load_backs,
                                                          build.kv_page_budget, /*yield_tokens=*/0,

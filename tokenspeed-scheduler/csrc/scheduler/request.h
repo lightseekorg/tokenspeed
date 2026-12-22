@@ -373,6 +373,13 @@ public:
         return forwardResources("CopyInBlocksRef").copy_in_blocks;
     }
 
+    const fsm::RetainedInputHold& RetainedInputCheckpoint() const {
+        return forwardResources("RetainedInputCheckpoint").retained_input_checkpoint;
+    }
+    fsm::RetainedInputHold& RetainedInputCheckpointRef() {
+        return forwardResources("RetainedInputCheckpointRef").retained_input_checkpoint;
+    }
+
     const fsm::CacheProgress& CacheProgress() const { return forwardResources("CacheProgress").cache_progress; }
     // Written by the scheduler when an admission succeeds, like the block
     // tables the same admission fills: resources and progress land at

@@ -43,9 +43,10 @@ enum class WaitingQueueMode {
     // first blocked candidate.
     kKvFull,
     // Request slots are open and exactly one free Device page remains while
-    // every waiting prompt requires five pages, so no prompt fits yet the scan
-    // cannot stop early (preserving head-of-line bypass) and must scale
-    // linearly rather than quadratically across the waiting queue.
+    // every waiting prompt requires more pages than that single free page, so
+    // no prompt fits yet the scan cannot stop early (preserving head-of-line
+    // bypass) and must scale linearly rather than quadratically across the
+    // waiting queue.
     kKvOneFreePage,
 };
 

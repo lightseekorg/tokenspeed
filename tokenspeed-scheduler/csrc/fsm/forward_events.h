@@ -60,7 +60,7 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
                                    std::int32_t hit_tokens, CacheProgress cache_progress,
                                    std::vector<std::vector<CacheBlockRef>> copy_in_blocks,
                                    std::vector<BlockTransfer> load_pairs, bool awaits_result,
-                                   LiveCountGuard page_holder)
+                                   LiveCountGuard page_holder, RetainedInputHold retained_input_checkpoint = {})
         : tokens_this_round_{tokens_this_round},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event},
           req_pool_allocator_{req_pool_allocator},
@@ -72,7 +72,8 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
           copy_in_blocks_{std::move(copy_in_blocks)},
           load_pairs_{std::move(load_pairs)},
           awaits_result_{awaits_result},
-          page_holder_{std::move(page_holder)} {}
+          page_holder_{std::move(page_holder)},
+          retained_input_checkpoint_{std::move(retained_input_checkpoint)} {}
 
     std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling> operator()(Submitted&& state);
     std::vector<BlockTransfer> TakeLoadPairs() { return std::exchange(load_pairs_, {}); }
@@ -90,6 +91,7 @@ private:
     std::vector<BlockTransfer> load_pairs_;
     bool awaits_result_{false};
     LiveCountGuard page_holder_;
+    RetainedInputHold retained_input_checkpoint_;
 };
 
 struct SchedulePrefillEvent : InvalidTransitionHandler<SchedulePrefillEvent> {

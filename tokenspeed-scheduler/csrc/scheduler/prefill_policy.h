@@ -72,6 +72,9 @@ struct PrefillAdmission {
     std::int32_t input_tokens{0};
     bool incomplete{false};
     bool chunk_gave_way{false};
+    // True when status == kCapacityBlocked for a Submitted prompt and Device
+    // cannot fit any first chunk.
+    bool device_capacity_exhausted{false};
 };
 
 // Borrowed for one round. Policies choose requests, quotas and stop conditions;
@@ -92,11 +95,6 @@ public:
     virtual bool PrefillAllowed(const Request& request) const = 0;
     virtual std::int32_t EstimateRemaining(Request& request) = 0;
     virtual std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) = 0;
-    // Whether Device KV capacity (including free slots, evictable cache, or
-    // releasable peer holds) could satisfy at least a minimal first-chunk
-    // admission. False lets policies stop scanning further Submitted prompts
-    // after a capacity failure without missing a smaller or prefix-hit prompt.
-    virtual bool HasFirstChunkCapacity() const = 0;
     virtual PrefillAdmission Admit(const PrefillAllocation& allocation) = 0;
 };
 

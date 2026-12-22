@@ -288,8 +288,9 @@ The final argument selects the capacity condition:
   pages, causing queued prompts to hit sustained KV capacity rejection and stop
   scanning after the first capacity-blocked candidate.
 - `kv_one_free_page` leaves request slots open and keeps one free Device page
-  while every waiting prompt needs five pages, so head-of-line bypass cannot
-  stop early and the scan must stay linear across the waiting queue.
+  while every waiting prompt requires more pages than that single free page, so
+  no prompt fits yet head-of-line bypass cannot stop early and the scan must stay
+  linear across the waiting queue.
 
 ## Benchmark prefix hit reacquisition and all-pinned rejection
 

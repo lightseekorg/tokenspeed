@@ -87,10 +87,6 @@ std::optional<std::int32_t> Scheduler::PrefillContext::WholePromptTokens(Request
     return scheduler_.wholePromptTokens(request, resident_holder, has_state_group);
 }
 
-bool Scheduler::PrefillContext::HasFirstChunkCapacity() const {
-    return scheduler_.hasDeviceCapacityForAnyFirstChunk();
-}
-
 PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& allocation) {
     if (!containsCandidate(allocation.candidate)) {
         throw std::invalid_argument("prefill allocation must name a round candidate");
@@ -125,7 +121,10 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
         if (!must_complete) spdlog::debug("[Scheduler] prefill {} blocked on capacity", request.Id());
         feedback_.NoteCapacityBlocked(&request);
         if (!first) blocked_resident_ = &request;
-        return {PrefillAdmissionStatus::kCapacityBlocked};
+        return PrefillAdmission{
+            .status = PrefillAdmissionStatus::kCapacityBlocked,
+            .device_capacity_exhausted = first && !scheduler_.hasDeviceCapacityForAnyFirstChunk(),
+        };
     }
     if (first) scheduler_.prefill_policy_->FirstAdmissionSucceeded(candidates_, request);
     if (!must_complete) {
