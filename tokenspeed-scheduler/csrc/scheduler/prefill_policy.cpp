@@ -21,6 +21,7 @@
 #include "scheduler/prefill_policy.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -178,6 +179,49 @@ private:
         if (a.secondary != b.secondary) return a.secondary > b.secondary;
         return a.pos > b.pos;
     }
+    static HeapEntry makeHeapEntry(ShortPrefillAging aging, const Request& request, std::int32_t remaining,
+                                   std::int32_t chunk, std::chrono::steady_clock::time_point wait_cutoff,
+                                   std::size_t pos) {
+        switch (aging) {
+            case ShortPrefillAging::kDisabled:
+                return HeapEntry{.primary = remaining, .secondary = 0, .pos = pos};
+            case ShortPrefillAging::kWaitRounds: {
+                const std::int64_t age = request.GetIf<fsm::Submitted>()->admission.short_prefill_age;
+                const bool aged = age >= kPrefillAgeRounds && remaining != std::numeric_limits<std::int32_t>::max();
+                const std::int32_t work = aged ? std::min(remaining, chunk) : remaining;
+                return HeapEntry{.primary = work, .secondary = aged ? -age : std::int64_t{0}, .pos = pos};
+            }
+            case ShortPrefillAging::kBypass: {
+                const bool aged = request.GetIf<fsm::Submitted>()->admission.short_prefill_age >= kMaxPrefillBypasses;
+                return HeapEntry{
+                    .primary = aged ? 0 : 1,
+                    .secondary = aged ? std::int64_t{0} : std::int64_t{remaining},
+                    .pos = pos,
+                };
+            }
+            case ShortPrefillAging::kWaitTime: {
+                const bool aged =
+                    request.SubmittedAt() <= wait_cutoff && remaining != std::numeric_limits<std::int32_t>::max();
+                return HeapEntry{
+                    .primary = aged ? 0 : 1,
+                    .secondary = aged ? std::int64_t{0} : std::int64_t{remaining},
+                    .pos = pos,
+                };
+            }
+        }
+        throw std::invalid_argument("Scheduler: unhandled ShortPrefillAging mode");
+    }
+    bool exceedsBudget(const HeapEntry& top, std::int32_t max_remaining_tokens) const {
+        switch (aging_) {
+            case ShortPrefillAging::kDisabled:
+            case ShortPrefillAging::kWaitRounds:
+                return top.primary > max_remaining_tokens;
+            case ShortPrefillAging::kBypass:
+            case ShortPrefillAging::kWaitTime:
+                return top.primary != 0 && top.secondary > max_remaining_tokens;
+        }
+        throw std::invalid_argument("Scheduler: unhandled ShortPrefillAging mode");
+    }
     static bool isFillEligible(const Candidate& candidate, const PrefillSchedulingContext& context,
                                std::int32_t max_remaining_tokens) {
         return candidate.request->Is<fsm::Submitted>() && context.Eligible(*candidate.request) &&
@@ -212,14 +256,8 @@ private:
             }
         }
         while (!rank_heap_.empty()) {
-            if (check_eligible) {
-                const HeapEntry& top = rank_heap_.front();
-                const bool exceeds_budget = aging_ == ShortPrefillAging::kBypass
-                                                ? (top.primary != 0 && top.secondary > max_remaining_tokens)
-                                                : (top.primary > max_remaining_tokens);
-                if (exceeds_budget) {
-                    return std::nullopt;
-                }
+            if (check_eligible && exceedsBudget(rank_heap_.front(), max_remaining_tokens)) {
+                return std::nullopt;
             }
             std::pop_heap(rank_heap_.begin(), rank_heap_.end(), worseRank);
             const HeapEntry entry = rank_heap_.back();
@@ -241,6 +279,10 @@ private:
         const auto& config = context.Config();
         aging_ = config.short_prefill_aging;
         const std::int32_t chunk = config.max_scheduled_tokens;
+        const auto wait_cutoff =
+            aging_ == ShortPrefillAging::kWaitTime
+                ? std::chrono::steady_clock::now() - std::chrono::seconds{config.short_prefill_wait_seconds}
+                : std::chrono::steady_clock::time_point{};
         const auto candidates = context.Candidates();
         candidates_.reserve(candidates.size());
         rank_heap_.reserve(candidates.size());
@@ -250,22 +292,7 @@ private:
             const std::size_t pos = candidates_.size();
             const std::int32_t remaining = context.EstimateRemaining(*request);
             candidates_.push_back(Candidate{.request = request, .index = index, .remaining_tokens = remaining});
-            if (aging_ == ShortPrefillAging::kDisabled) {
-                rank_heap_.push_back(HeapEntry{.primary = remaining, .secondary = 0, .pos = pos});
-            } else if (aging_ == ShortPrefillAging::kWaitRounds) {
-                const std::int64_t age = request->GetIf<fsm::Submitted>()->admission.short_prefill_age;
-                const bool aged = age >= kPrefillAgeRounds && remaining != std::numeric_limits<std::int32_t>::max();
-                const std::int32_t work = aged ? std::min(remaining, chunk) : remaining;
-                rank_heap_.push_back(
-                    HeapEntry{.primary = work, .secondary = aged ? -age : std::int64_t{0}, .pos = pos});
-            } else {
-                const bool aged = request->GetIf<fsm::Submitted>()->admission.short_prefill_age >= kMaxPrefillBypasses;
-                rank_heap_.push_back(HeapEntry{
-                    .primary = aged ? 0 : 1,
-                    .secondary = aged ? std::int64_t{0} : std::int64_t{remaining},
-                    .pos = pos,
-                });
-            }
+            rank_heap_.push_back(makeHeapEntry(aging_, *request, remaining, chunk, wait_cutoff, pos));
         }
         active_.assign(candidates_.size(), 1);
         std::make_heap(rank_heap_.begin(), rank_heap_.end(), worseRank);

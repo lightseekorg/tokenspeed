@@ -46,6 +46,7 @@ dependencies = [
     "einops",
     "fastapi",
     "hf_transfer",
+    "httpx",
     "huggingface_hub",
     "modelscope",
     "msgspec",

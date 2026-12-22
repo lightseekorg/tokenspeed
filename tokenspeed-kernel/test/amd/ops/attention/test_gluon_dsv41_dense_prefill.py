@@ -453,14 +453,17 @@ def test_gluon_dsv41_dense_prefill_reads_kv_past_2gib(
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
-# The generic kernel and the sparse one.
-@pytest.mark.parametrize("heads, width", [(16, 128), (64, 640)])
+# The generic kernel, and the sparse kernel's 64- and 32-row tiles.
+@pytest.mark.parametrize(
+    "heads, width, tokens", [(16, 128, 64), (64, 640, 64), (64, 640, 300)]
+)
 def test_gluon_dsv41_dense_prefill_kv_slice_does_not_recompile(
-    kv_past_2gib: torch.Tensor, heads: int, width: int
+    kv_past_2gib: torch.Tensor, heads: int, width: int, tokens: int
 ) -> None:
     """A short slice of a workspace past 2 GiB reuses the full slice's kernel.
 
-    Serving passes each batch the leading rows of one workspace. Rows past the
+    Serving passes each batch the leading rows of one workspace; this slice's
+    row count, unlike the workspace's, is not a multiple of 16. Rows past the
     slice but still inside the workspace are out of range for that batch.
     """
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill import (
@@ -473,7 +476,7 @@ def test_gluon_dsv41_dense_prefill_kv_slice_does_not_recompile(
 
     device = kv_past_2gib.device
     generator = torch.Generator(device=device).manual_seed(53)
-    tokens, short_rows = 64, 4096
+    short_rows = 4095
     q = torch.randn(
         (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=generator
     )
@@ -702,3 +705,26 @@ def test_gluon_dsv41_dense_prefill_does_not_recompile() -> None:
                 override=None,
                 solution=None,
             )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
+def test_gluon_dsv41_dense_prefill_sparse_does_not_recompile() -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse import (
+        gluon_dsv41_dense_prefill_sparse_k32_gfx950,
+        gluon_dsv41_dense_prefill_sparse_k64_gfx950,
+    )
+
+    scale = 512**-0.5
+    # 64 heads at width 640 take the sparse kernel: 64-row tiles up to 256
+    # tokens, 32-row tiles above. Token counts, kv rows, and lengths vary per
+    # batch; none may specialize.
+    for tokens in (17, 300):
+        _dense_prefill(*_serving_case(tokens, 33, 2, 64, seed=0), scale)
+    with assert_no_triton_compile(
+        gluon_dsv41_dense_prefill_sparse_k64_gfx950,
+        gluon_dsv41_dense_prefill_sparse_k32_gfx950,
+    ):
+        for tokens, start in ((1, 0), (16, 64), (32, 160), (129, 7000), (640, 0)):
+            q, kv, indices, lens, sink = _serving_case(tokens, start, 2, 64, seed=1)
+            lens[::3] = 17
+            _dense_prefill(q, kv, indices, lens, sink, scale)

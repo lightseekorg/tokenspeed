@@ -414,6 +414,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         query: torch.Tensor,
         query_weights: torch.Tensor,
         softmax_scale: float,
+        weights_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Write pre-norm index keys and quantize the same rows' queries in one launch.
 
@@ -432,11 +433,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
             query: ``[rows, heads, index_head_dim]`` BF16 index queries.
             query_weights: ``[rows, heads]`` head weights.
             softmax_scale: The score scale folded into the head weights.
+            weights_out: Optional contiguous BF16 or FP32 output for folded weights.
 
         Returns:
             ``[rows, heads, index_head_dim]`` E4M3 queries and ``[rows,
-            heads]`` FP32 head weights carrying each query's scale and
-            ``softmax_scale``.
+            heads]`` folded weights in the supplied buffer, or FP32 if omitted.
         """
         buf = self.get_index_k_buffer(layer_id)
         if self.index_k_format == "mxfp4":
@@ -454,6 +455,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             loc,
             query,
             query_weights,
+            weights_out=weights_out,
             eps=key_norm.variance_epsilon,
             page_size=self.index_k_page_size,
             group_size=_INDEX_K_FP8_GROUP_SIZE,

@@ -94,7 +94,9 @@ def _make_backend(
     draft_tree=False,
     draft_tokens=DRAFT_TOKENS,
 ):
-    if replay and not gdn_replay_commit_supported(torch.bfloat16):
+    if replay and not gdn_replay_commit_supported(
+        torch.bfloat16, num_householder=1, decay_lower_bound=None
+    ):
         pytest.skip("GDN ReplaySSM kernel unavailable on this platform")
     pool = _ContractPool({0: ("linear_attention", conv_state, recurrent_state)})
     backend = MambaAttnBackend(
@@ -781,7 +783,9 @@ def test_qwen_replay_commits_all_layers_with_one_kernel_call(monkeypatch):
                 )
             },
         )
-        if replay and not gdn_replay_commit_supported(torch.bfloat16):
+        if replay and not gdn_replay_commit_supported(
+            torch.bfloat16, num_householder=1, decay_lower_bound=None
+        ):
             pytest.skip("GDN ReplaySSM kernel unavailable on this platform")
         backend = MambaAttnBackend(*_config(replay=replay))
         backend.set_kv_pool(pool)

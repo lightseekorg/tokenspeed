@@ -58,7 +58,7 @@ def _mark_forced_initial_local_logits_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
     cols = block * BLOCK + tl.arange(0, BLOCK)
     causal_len = tl.load(causal_lens_ptr + row).to(tl.int32)
@@ -1102,6 +1102,7 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
     group_size: int,
     write_mask: torch.Tensor | None,
     softmax_scale: float,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Write index keys and quantize the same rows' index queries in one launch.
 
@@ -1128,11 +1129,12 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
         write_mask: Optional bool ``[tokens]`` ownership mask; False rows'
             keys are not written. None writes every row.
         softmax_scale: Score scale folded into the head weights.
+        weights_out: Optional contiguous BF16 or FP32 output for the scaled weights.
 
     Returns:
         ``[tokens, heads, 128]`` contiguous E4M3 queries and ``[tokens,
-        heads]`` contiguous FP32 head weights carrying each query's scale and
-        ``softmax_scale``; ``buf`` is written in place.
+        heads]`` folded weights in ``weights_out``'s dtype, or FP32 when omitted.
+        The index keys are written to ``buf`` in place.
     """
     key_args, key_constexprs = _index_k_layernorm_fp8_scatter_args(
         buf,
@@ -1145,8 +1147,17 @@ def index_k_layernorm_fp8_scatter_and_quantize_query(
         group_size=group_size,
         write_mask=write_mask,
     )
+    if weights_out is not None and (
+        weights_out.shape != q.shape[:2]
+        or weights_out.device != q.device
+        or weights_out.dtype not in (torch.bfloat16, torch.float32)
+        or not weights_out.is_contiguous()
+    ):
+        raise ValueError(
+            "weights_out must be contiguous BF16 or FP32 [tokens, heads] on the query device"
+        )
     query_args, q_fp8, folded = _quantize_index_query_weights_args(
-        q, head_weights, softmax_scale
+        q, head_weights, softmax_scale, weights_out
     )
     tokens, heads = q.shape[:2]
     if index_k.shape[0] != tokens:
@@ -1194,6 +1205,26 @@ def _combine_topk_weights_kernel(
     if q_scale_ptr is not None:
         q_scale = tl.load(q_scale_ptr + offs, mask=mask)
     tl.store(out_ptr + offs, w * q_scale * softmax_scale, mask=mask)
+
+
+def mxfp4_scoring_weights(
+    weights: torch.Tensor,
+    softmax_scale: float,
+    logits_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return contiguous MXFP4 head weights with the softmax scale applied."""
+    if (
+        softmax_scale == 1.0
+        and weights.dtype == logits_dtype
+        and weights.is_contiguous()
+    ):
+        return weights
+    return combine_topk_weights(
+        weights,
+        None,
+        softmax_scale,
+        out=torch.empty(weights.shape, dtype=logits_dtype, device=weights.device),
+    )
 
 
 def combine_topk_weights(
@@ -2254,16 +2285,6 @@ def dsa_prefill_topk_fp8(
     return out, lens_out
 
 
-def _triton_dsa_plan_impl(
-    *,
-    page_size: int,
-    seq_lens_2d: torch.Tensor,
-    out: object | None = None,
-) -> torch.Tensor:
-    # plan is unused
-    return object() if out is None else out
-
-
 def _triton_dsa_decode_topk_fp8_impl(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -2342,6 +2363,7 @@ def _triton_dsa_prefill_topk_fp8_impl(
 
 __all__ = [
     "combine_topk_weights",
+    "mxfp4_scoring_weights",
     "dsa_decode_topk_fp8",
     "dsa_prefill_topk_fp8",
     "gather_fp8_index_k_workspace",

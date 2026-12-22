@@ -266,6 +266,8 @@ def _backend(
         head_k_dim=d_state,
         head_v_dim=head_dim,
         conv_kernel_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
         layer_ids=(0,),
         tp_size=1,
         chunk_size=128,
@@ -451,6 +453,8 @@ def _super_attn_config(tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device
                 head_k_dim=128,
                 head_v_dim=64,
                 conv_kernel_size=4,
+                num_householder=1,
+                decay_lower_bound=None,
                 layer_ids=state_ids,
                 tp_size=tp,
                 chunk_size=128,
@@ -929,6 +933,7 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
         "silu",
         conv_state_indices=indices,
         parent_indices=None,
+        ready_history_row_step=None,
     )
     strided = causal_conv1d_update(
         view,
@@ -938,6 +943,7 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
         "silu",
         conv_state_indices=indices,
         parent_indices=None,
+        ready_history_row_step=None,
     )
     assert strided.data_ptr() == view.data_ptr()
     assert torch.equal(strided, compact)

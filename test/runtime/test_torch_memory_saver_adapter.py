@@ -1489,6 +1489,8 @@ def _check_gdn_prefill_state_pages_on_cuda():
                 output_final_state=True,
                 output_h=False,
                 state_checkpoints=None,
+                num_householder=1,
+                decay_lower_bound=None,
             ).out
 
         expected_out, expected_states = scan().cpu(), states.cpu()
@@ -1531,9 +1533,84 @@ def test_gdn_prefill_state_pages_survive_sleep_with_zero_ordinary_bytes():
         num_v_heads=2,
         qk_l2norm=True,
         state_checkpoints=False,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
         pytest.skip("requires a GDN prefill scan with indexed state")
     _run_with_cuda_memory_saver(_check_gdn_prefill_state_pages_on_cuda)
+
+
+def _check_gdp_prefill_chunk_plans_on_cuda():
+    from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
+
+    from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+        MambaAttnBackend,
+    )
+
+    # What DeviceHandle.release_weights calls (test_device_handle covers that
+    # call); this backend holds no cache pool.
+    backend = MambaAttnBackend.__new__(MambaAttnBackend)
+    backend._init_pool_binding()
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    heads, key_dim, value_dim, n = 2, 128, 64, 3
+    with saver.named_region("executor_inputs"):
+        q = torch.full(
+            (1, 96, heads, key_dim), 0.125, device="cuda", dtype=torch.bfloat16
+        )
+        k = torch.full(
+            (1, 96, heads, n, key_dim), 0.0625, device="cuda", dtype=torch.bfloat16
+        )
+        v = torch.full(
+            (1, 96, heads, n, value_dim), 0.25, device="cuda", dtype=torch.bfloat16
+        )
+        gate = torch.full((1, 96, heads), -0.1, device="cuda")
+        beta = torch.full((1, 96, heads, n), 0.5, device="cuda")
+    with saver.named_region("attention_state"):
+        offsets = torch.tensor([0, 40, 96], dtype=torch.int32, device="cuda")
+        state = torch.zeros(2, heads, value_dim, key_dim, device="cuda")
+
+    def forward():
+        # Two GDP layers over the same offsets share one chunk plan.
+        return [
+            gdn_chunk_prefill(
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                scale=key_dim**-0.5,
+                initial_state=state,
+                cu_seqlens=offsets,
+                qk_l2norm=True,
+                output_final_state=False,
+                num_householder=n,
+                decay_lower_bound=None,
+            ).out.cpu()
+            for _ in range(2)
+        ]
+
+    expected = forward()
+    torch.testing.assert_close(expected[1], expected[0], rtol=0, atol=0)
+    address = offsets.data_ptr()
+    for _ in range(2):
+        torch.cuda.synchronize()
+        backend.release_forward_caches()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        ordinary_bytes = _ordinary_cuda_bytes()
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume(tag="weights")
+        assert offsets.data_ptr() == address
+        for actual, reference in zip(forward(), expected, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_gdp_prefill_chunk_plans_leave_zero_ordinary_bytes_after_release():
+    _run_with_cuda_memory_saver(_check_gdp_prefill_chunk_plans_on_cuda)
 
 
 def _check_gated_residual_workspace_on_cuda():

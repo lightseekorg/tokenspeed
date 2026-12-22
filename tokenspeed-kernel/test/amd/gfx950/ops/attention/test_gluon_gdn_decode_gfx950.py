@@ -156,6 +156,8 @@ def test_decode_step_bf16_pool_far_rows():
         q=q, k=k, v=v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
         initial_state=pool, initial_state_indices=reads,
         output_state_indices=writes,
+        num_householder=1,
+        decay_lower_bound=None,
     )  # fmt: skip
     expected, states = _reference(q, k, v, a, b, A_log, dt_bias, initial)
     torch.testing.assert_close(out.double(), expected, rtol=4e-3, atol=2e-5)
@@ -185,6 +187,8 @@ def test_verify_reads_committed_pool_and_stages_scratch():
         output_state=scratch, tree_ancestors=None,
 
               pending_replay=None,
+              num_householder=1,
+              decay_lower_bound=None,
           )  # fmt: skip
     expected, states = _reference(q, k, v, a, b, A_log, dt_bias, pool[reads.long()])
     torch.testing.assert_close(out.double(), expected, rtol=2e-2, atol=1e-2)
@@ -207,6 +211,8 @@ def test_decode_and_verify_compile_once_across_batch_sizes():
             q=q, k=k, v=v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
             initial_state=pool, initial_state_indices=reads,
             output_state_indices=reads + 40,
+            num_householder=1,
+            decay_lower_bound=None,
         )  # fmt: skip
         q, k, v, a, b, A_log, dt_bias = _packed_inputs(batch, 4)
         rows = torch.arange(batch * 4, device=DEVICE, dtype=torch.int32).view(batch, 4)
@@ -217,6 +223,8 @@ def test_decode_and_verify_compile_once_across_batch_sizes():
             output_state=scratch, tree_ancestors=None,
 
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )  # fmt: skip
         gdn_decode_mtp(
             q=q, k=k, v=v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
@@ -224,6 +232,8 @@ def test_decode_and_verify_compile_once_across_batch_sizes():
             disable_state_update=True, tree_ancestors=None,
 
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )  # fmt: skip
 
     run(1)
@@ -254,6 +264,8 @@ def test_output_only_verify_reads_bf16_pool(tokens):
         q=q, k=k, v=v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
         initial_state=pool, initial_state_indices=reads,
         disable_state_update=True, tree_ancestors=None, pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )  # fmt: skip
     initial = pool[reads.clamp(min=0).long()].double()
     initial[reads < 0] = 0
@@ -278,6 +290,8 @@ def test_output_only_verify_far_pool_rows():
         q=q, k=k, v=v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
         initial_state=pool, initial_state_indices=reads,
         disable_state_update=True, tree_ancestors=None, pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )  # fmt: skip
     expected, _ = _reference(q, k, v, a, b, A_log, dt_bias, pool[reads.long()].double())
     torch.testing.assert_close(out.double(), expected, rtol=4e-3, atol=2e-5)
@@ -296,6 +310,8 @@ def test_verify_compiles_once_per_token_bucket():
                 batch, device=DEVICE, dtype=torch.int32
             ),
             disable_state_update=True, tree_ancestors=None, pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )  # fmt: skip
 
     run(1, 4)
@@ -339,6 +355,8 @@ def test_output_only_verify_fuses_gated_output_norm():
         initial_state=pool, initial_state_indices=reads,
         disable_state_update=True, tree_ancestors=None, pending_replay=None,
         output_norm=KdaOutputNorm(gate, weight, eps),
+        num_householder=1,
+        decay_lower_bound=None,
     )  # fmt: skip
     initial = pool[reads.clamp(min=0).long()].double()
     initial[reads < 0] = 0
