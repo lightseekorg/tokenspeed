@@ -25,6 +25,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import textwrap
+from dataclasses import replace
 
 import pytest
 import torch
@@ -1030,3 +1031,22 @@ if is_cdna4():
         want[plan.offset("f") + 1] = pairs(torch.ones(1, dtype=torch.int32))
         assert torch.equal(got[False], want)
         assert torch.equal(got[True], want)
+
+    def test_a_branch_free_put_past_its_reach_does_not_compile():
+        """A region whose last pair a branch-free put's descriptor does not
+        reach (here 2**28 pairs, one past PUT_RECORD_BYTES) fails at compile
+        time instead of dropping that pair's stores."""
+        plan = replace(_branch_free_plan(), regions=(("pad", 3), ("a", 2**28),
+                       ("b", 64), ("c", 64), ("f", 4)))  # fmt: skip
+        assert not plan.put_reach_fits("a")
+        scratch = torch.zeros(64, dtype=torch.int64, device="cuda")
+        step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
+        with pytest.raises(Exception) as err:
+            _branch_free_kernel[(1,)](
+                scratch, step, True, plan.key, num_warps=4, **extern_compile_options()
+            )
+        chain, e = [], err.value
+        while e is not None:
+            chain.append(str(e))
+            e = e.__cause__ or e.__context__
+        assert any("a branch-free put reaches" in m for m in chain), chain

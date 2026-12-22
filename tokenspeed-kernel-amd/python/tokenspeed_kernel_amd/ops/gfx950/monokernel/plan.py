@@ -263,6 +263,14 @@ class Plan:
                 f"fixed regions at pair {self.fixed_base} overlap the rows' "
                 f"{self.rows * self.row_pairs} pairs"
             )
+        # Mailbox.poll_mixed addresses a fixed region's 32-bit words with
+        # int32 offsets from the buffer start, which keeps its polls in
+        # 32-bit address math.
+        if 2 * self._fixed_end > 2**31:
+            raise ValueError(
+                f"fixed regions end at pair {self._fixed_end}: their words "
+                "pass an int32 offset"
+            )
         fixed_flags = [r for r in self.flags if r in fixed]
         if fixed_flags:
             raise ValueError(
@@ -468,6 +476,11 @@ class Plan:
         if self.is_fixed(region):
             return 8 * dict(self.fixed)[region]
         return 8 * ((self.rows - 1) * self.row_pairs + dict(self.regions)[region])
+
+    def put_reach_fits(self, region: str) -> bool:
+        """Whether a branch-free put reaches every pair of ``region``:
+        ``put_reach`` within ``PUT_RECORD_BYTES``."""
+        return self.put_reach(region) <= PUT_RECORD_BYTES
 
     @property
     def scratch_pairs(self) -> int:
