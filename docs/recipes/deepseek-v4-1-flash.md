@@ -143,6 +143,19 @@ concurrent sessions:
 The command samples greedily, the AMD default, so requests' `temperature`,
 `top_p`, and `top_k` are ignored.
 
+### FP8 prefill attention on MI355X
+
+On MI355X, a rank that holds 64 or 128 query heads, as each rank does with
+attention data parallelism, runs prefill attention with FP8 matrix multiplies:
+it keeps an E4M3 copy of its prefill KV workspace, rounds each query head and
+the softmax weights to E4M3, and accumulates in FP32. At a 32,768-token prefill
+step of 8 requests, the attention takes 0.61 of the BF16 attention's time on
+compressed layers and 0.52 on window-only layers. The copy adds half the BF16
+workspace's bytes, 2 GiB per GPU at a 1,048,576-token context with 8,192-token
+prefill chunks, which the KV cache gives up. Ranks with fewer heads, such as
+the TP4 configuration above with 16, keep BF16. To keep BF16 attention and
+drop the copy, set `TOKENSPEED_DSV41_PREFILL_FP8=0`.
+
 ## Prefix replay and prefill graphs
 
 DeepSeek-V4.1 runs on its own FlatKV attention backend with a four-group KV
