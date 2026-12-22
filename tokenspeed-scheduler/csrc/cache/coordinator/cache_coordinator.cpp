@@ -840,8 +840,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
     // State checkpoint or tail paired with a Host KV suffix (split_tokens == 0);
     // the Host suffix's hits follow them in the table.
     const bool device_claims = !probe.device.per_group.empty();
-    out.access_epoch = history_.IssueAccessEpoch();
-    AcquiredPrefix acquired = acquirePrefix(std::move(probe), out.access_epoch);
+    AcquiredPrefix acquired = acquirePrefix(std::move(probe), history_.IssueAccessEpoch());
     const auto exported = [&](std::size_t i, std::int32_t slot, CacheTier tier, CacheBlockRef block) {
         const BlockPool* pool = tier == CacheTier::kDevice ? &store_.DevicePool() : store_.HostPool();
         FatalCheck(pool != nullptr, "an exported Host block has no Host pool");
@@ -890,7 +889,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportListing(const PrefixProbe
     if (out.num_tokens == 0) {
         return out;
     }
-    out.access_epoch = history_.IssueAccessEpoch();
+    const auto access_epoch = history_.IssueAccessEpoch();
     for (const PrefixProber::ListedPage& page : listing.pages) {
         const BlockPool* pool = page.tier == CacheTier::kDevice ? &store_.DevicePool()
                                 : page.tier == CacheTier::kHost ? store_.HostPool()
@@ -900,50 +899,12 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportListing(const PrefixProbe
         CacheBlockRef block = index.Find(*pool, page.key);
         FatalCheck(static_cast<bool>(block), "a listed page is still indexed when it is exported");
         index.RecordUseExisting(*pool, page.key);
-        index.TouchExisting(*pool, std::span{&page.key, 1}, std::span{&block, 1}, out.access_epoch,
-                            SessionForAccess(out.access_epoch));
+        index.TouchExisting(*pool, std::span{&page.key, 1}, std::span{&block, 1}, access_epoch,
+                            SessionForAccess(access_epoch));
         out.blocks.push_back(
             ExportedBlock{.key = page.key, .slot = page.slot, .tier = page.tier, .block = std::move(block)});
     }
     return out;
-}
-
-std::int32_t CacheCoordinator::DemoteExportedChain(std::span<const CacheKey> keys, std::uint64_t access_epoch) {
-    std::unordered_map<ContentHash, std::vector<CacheKey>> by_boundary;
-    const BoundaryTree::Node* deepest = nullptr;
-    for (const CacheKey& key : keys) {
-        by_boundary[key.content_hash].push_back(key);
-        const BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
-        if (node != nullptr && (deepest == nullptr || node->boundary_tokens > deepest->boundary_tokens)) {
-            deepest = node;
-        }
-    }
-    const auto accessed_since = [&](const CacheKey& key) {
-        for (const BlockPool* pool : std::array<const BlockPool*, 2>{&store_.DevicePool(), store_.HostPool()}) {
-            if (pool == nullptr) {
-                continue;
-            }
-            const auto entry = store_.Groups()[key.group_id].Index().Inspect(*pool, key);
-            if (entry && entry->metadata.eviction.last_access_epoch > access_epoch) {
-                return true;
-            }
-        }
-        return false;
-    };
-    std::vector<CacheKey> chain;
-    const BoundaryTree::Node* below = nullptr;
-    for (const BoundaryTree::Node* node = deepest; node != nullptr; below = node, node = node->parent) {
-        bool branches = false;
-        for (const BoundaryTree::Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
-            branches |= child != below;
-        }
-        const auto exported = by_boundary.find(node->hash);
-        if (branches || exported == by_boundary.end() || std::ranges::any_of(exported->second, accessed_since)) {
-            break;
-        }
-        chain.insert(chain.end(), exported->second.begin(), exported->second.end());
-    }
-    return DemoteEntries(chain, DemotionCause::kPeerHandoff);
 }
 
 // A full-pool census, and deliberately so: whether a parent is reclaimable
@@ -1507,26 +1468,17 @@ std::vector<CacheKey> CacheCoordinator::BoundaryCheckpointKeys(std::span<const s
     return keys;
 }
 
-std::int32_t CacheCoordinator::DemoteEntries(std::span<const CacheKey> keys, DemotionCause cause) {
-    return CheckedInt32(DemoteEntriesWithEvents(keys, cause).size());
-}
-
-std::vector<CacheCoordinator::DemotionEvent> CacheCoordinator::DemoteEntriesWithEvents(std::span<const CacheKey> keys,
-                                                                                       DemotionCause cause) {
-    if (store_.UsesGds() && cause == DemotionCause::kSupersededCheckpoint) return {};
-    std::vector<DemotionEvent> demoted;
+std::int32_t CacheCoordinator::DemoteEntries(std::span<const CacheKey> keys) {
+    if (store_.UsesGds()) return 0;
+    std::int64_t demoted = 0;
     for (const CacheKey& key : keys) {
         PrefixCacheIndex& index = store_.Groups()[key.group_id].Index();
-        if (index.Demote(store_.DevicePool(), key, CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0))
-            demoted.push_back(
-                {key, CacheTier::kDevice, *store_.LocationOf(store_.DevicePool(), key.group_id, key), cause});
+        demoted += index.Demote(store_.DevicePool(), key, CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0);
         if (store_.HostPool() != nullptr) {
-            if (index.Demote(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0))
-                demoted.push_back(
-                    {key, CacheTier::kHost, *store_.LocationOf(*store_.HostPool(), key.group_id, key), cause});
+            demoted += index.Demote(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0);
         }
     }
-    return demoted;
+    return CheckedInt32(demoted);
 }
 
 std::uint64_t CacheCoordinator::LatestStateAccessEpoch(const ContentHash& hash) const {

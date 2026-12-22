@@ -933,14 +933,11 @@ scheduler's state advances, and why:
   updates (`advance_peer`), cache acknowledgments (`advance_head`),
   provisional lookup replies (`prepare_provisional_lookups`) and completed
   PD transfers (`advance`).
-* **Peer holder synchronization** — in coordinated mode, after a lock-release
-  window where `ts-peer-servicer` may have answered `Lookup`/`Pin`/`Release`
-  RPCs (`warm_up`, `gate()` when single-member with no in-flight forward or
-  unconfirmed device copy batch, and `finish_drain`), `sync_peer_holder_changes`
-  drains queued holder events and applies them through `advance_peer` before
-  the next plan or cache clear runs. Single-member replicas in autonomous mode
-  apply holder exports directly on the peer worker thread without using this
-  point.
+* **Peer holder synchronization** — the control loop and peer worker hold
+  the scheduler lock while applying `pin_peer_offer` and `close_peer_offer`.
+  Each member holds the source pages until the protocol allows close.
+  `advance_peer` advances the reader clock and applies reader feedback in
+  the agreed order.
 
 Anything that produces scheduler events (a new transfer backend, a new async
 op kind) either returns events into one of these points or adds a new
@@ -2653,8 +2650,7 @@ entries separately. Pinned entries are a subset of cached entries; one parent
 can contain many entries, so entry counts may exceed physical block capacity.
 Neither metric reports process RSS or host-memory residency. These four values
 are sampled together at most once per second, including while idle; each group
-maintains its pinned-entry count in O(1) on `CacheBlockControl` (including
-entries with a deferred peer release pending on the scheduler thread), so
+maintains its pinned-entry count in O(1) on `CacheBlockControl`, so
 sampling sums per-group counts without walking the Host index. They may be up
 to one second old.
 Shared-L2 clients do not export these gauges: their local Host allocators hold

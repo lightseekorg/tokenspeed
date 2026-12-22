@@ -333,7 +333,6 @@ impl Offers {
                     max_tokens: bound,
                     num_tokens: 0,
                     pages: Vec::new(),
-                    demote: false,
                     checkpoint: event.checkpoint.clone(),
                 };
                 let candidate = query_answer(&probe, can_push_disk);
@@ -1080,9 +1079,7 @@ mod verification {
             }
             PeerAnswerView {
                 lease: candidate.lease.clone(),
-                kind: ts_scheduler::PeerAnswerKind::Lookup,
                 num_tokens: candidate.max_tokens,
-                held: false,
                 pages,
             }
         };
@@ -1102,9 +1099,7 @@ mod verification {
             1_000_000,
             |candidate, _| PeerAnswerView {
                 lease: candidate.lease.clone(),
-                kind: ts_scheduler::PeerAnswerKind::Lookup,
                 num_tokens: candidate.max_tokens,
-                held: false,
                 pages: vec![PeerPageView {
                     group_id: 99,
                     slot: 0,
