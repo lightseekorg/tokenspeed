@@ -65,7 +65,8 @@ DEFAULT_POLL_TIMEOUT_SHIFT = 29
 # Bytes that a branch-free put's buffer descriptor covers from a region's
 # base (``mailbox._put_branch_free``): the largest multiple of 8 below 2**31.
 # A buffer offset is 32 bits, and a store at or past this bound is dropped,
-# so every pair of a plan's scratch buffer must lie below it.
+# so a region that branch-free puts write must end below it
+# (``Plan.put_reach``).
 PUT_RECORD_BYTES = 0x7FFFFFF8
 
 
@@ -261,11 +262,6 @@ class Plan:
             raise ValueError(
                 f"fixed regions at pair {self.fixed_base} overlap the rows' "
                 f"{self.rows * self.row_pairs} pairs"
-            )
-        if 8 * self.scratch_pairs > PUT_RECORD_BYTES:
-            raise ValueError(
-                f"{self.scratch_pairs} scratch pairs pass the "
-                f"{PUT_RECORD_BYTES} bytes a branch-free put reaches"
             )
         fixed_flags = [r for r in self.flags if r in fixed]
         if fixed_flags:
@@ -464,6 +460,14 @@ class Plan:
         if self.is_fixed(region):
             raise ValueError(f"{region} is a fixed peer region: one copy")
         return _aligned(dict(self.regions)[region])
+
+    def put_reach(self, region: str) -> int:
+        """Bytes from the base of ``region``'s copy that a put to it can
+        reach: through the 8-byte pair of its last row (one row for a fixed
+        region). A branch-free put needs it within ``PUT_RECORD_BYTES``."""
+        if self.is_fixed(region):
+            return 8 * dict(self.fixed)[region]
+        return 8 * ((self.rows - 1) * self.row_pairs + dict(self.regions)[region])
 
     @property
     def scratch_pairs(self) -> int:

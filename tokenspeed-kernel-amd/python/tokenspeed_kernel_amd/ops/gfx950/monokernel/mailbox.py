@@ -1716,8 +1716,19 @@ class Mailbox:
 
 
 @gluon.jit
+def _check_put_reach(mb, region: gl.constexpr):
+    """The branch-free puts' buffer descriptor covers every pair of
+    ``region`` from its base (``Plan.put_reach``)."""
+    gl.static_assert(
+        schedule.put_reach_fits(mb.plan, region),
+        "region passes the 2 GB a branch-free put reaches: use put",
+    )
+
+
+@gluon.jit
 def put_branch_free(mb, region: gl.constexpr, index, payload, mask=None):
     """:meth:`Mailbox.put` with no branch around its store."""
+    _check_put_reach(mb, region)
     _put_branch_free(
         mb.scratch + mb._base(region),
         index,
@@ -1736,6 +1747,7 @@ def put_peer_branch_free(mb, region: gl.constexpr, peer, index, payload, mask=No
         not schedule.is_fixed(mb.plan, region),
         "a fixed peer region has one copy: use store_zs_peer",
     )
+    _check_put_reach(mb, region)
     mb._check_world()
     base = mb.peers.translate(mb.scratch + mb._base(region), peer)
     _put_branch_free(base, index, payload, mb.tag, mask, "sys")
@@ -1744,6 +1756,7 @@ def put_peer_branch_free(mb, region: gl.constexpr, peer, index, payload, mask=No
 @gluon.jit
 def raise_flag_branch_free(mb, region: gl.constexpr, index):
     """:meth:`Mailbox.raise_flag` with no branch around the flag's store."""
+    _check_put_reach(mb, region)
     gl.static_assert(
         not schedule.is_peer(mb.plan, region),
         "raise_flag is local: use raise_flag_peers",
@@ -1765,6 +1778,7 @@ def raise_flag_branch_free(mb, region: gl.constexpr, index):
 @gluon.jit
 def raise_flags_branch_free(mb, region: gl.constexpr, indices, mask):
     """:meth:`Mailbox.raise_flags` with no branch around the flags' stores."""
+    _check_put_reach(mb, region)
     gl.static_assert(
         not schedule.is_peer(mb.plan, region),
         "raise_flags is local: use raise_flag_peers",
@@ -1784,7 +1798,7 @@ def raise_flags_branch_free(mb, region: gl.constexpr, indices, mask):
 
 
 # Bytes that a branch-free put's buffer descriptor covers from the region's
-# base; ``Plan`` keeps every scratch pair below it.
+# base; :func:`_check_put_reach` keeps every pair of the region below it.
 _PUT_RECORDS = gl.constexpr(PUT_RECORD_BYTES)
 
 

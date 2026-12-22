@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import PUT_RECORD_BYTES
 
 
 @gluon.constexpr_function
@@ -124,6 +125,13 @@ def is_fixed(plan, name):
 def peer_copy(plan, name):
     """Pairs between the two copies of peer region ``name``."""
     return plan.plan.peer_copy(name)
+
+
+@gluon.constexpr_function
+def put_reach_fits(plan, name):
+    """Whether a branch-free put reaches every pair of region ``name``
+    (``Plan.put_reach``)."""
+    return plan.plan.put_reach(name) <= PUT_RECORD_BYTES
 
 
 @gluon.constexpr_function
