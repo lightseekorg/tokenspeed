@@ -143,10 +143,10 @@ inline void CheckCheckpointTreeDistances(const CacheCoordinator& coordinator, st
             continue;
         }
         const CheckpointTree::Residency residency = boundaries.CheckpointResidency(*bnode);
-        const bool present =
-            std::ranges::any_of(residency.complete, std::identity{}) || residency.pending_host_store;
-        nodes.emplace(point.hash,
-                      Info{.parent = point.parent, .residency = residency, .present = present, .epoch = ckpt->access_epoch});
+        const bool present = std::ranges::any_of(residency.complete, std::identity{}) || residency.pending_host_store;
+        nodes.emplace(
+            point.hash,
+            Info{.parent = point.parent, .residency = residency, .present = present, .epoch = ckpt->access_epoch});
     }
     for (const auto& point : points) {
         if (point.parent && nodes.contains(*point.parent)) {
@@ -312,8 +312,8 @@ inline std::vector<std::string> ClearedCacheViolations(const Scheduler& schedule
     const std::array<const char*, 4> names{"Device", "Host", "Disk", "Snapshot"};
     for (std::size_t i = 0; i < pools.size(); ++i) {
         if (pools[i] != nullptr && pools[i]->NumOccupiedSlots() != 0) {
-            violations.push_back(std::string{names[i]} + " pool holds " +
-                                 std::to_string(pools[i]->NumOccupiedSlots()) + " slots");
+            violations.push_back(std::string{names[i]} + " pool holds " + std::to_string(pools[i]->NumOccupiedSlots()) +
+                                 " slots");
         }
     }
     if (store.Boundaries().Size() != 0) {
