@@ -517,11 +517,11 @@ def test_indexer_decode_and_prefill_topk_vs_reference(
 
     seq_lens = torch.tensor(seq_lens_list, dtype=torch.int32, device=device)
     seq_lens_2d = seq_lens.unsqueeze(1).expand(-1, q_len_per_req).contiguous()
-    # As the DSA backend plans: the indexer's dtypes before folding, then
-    # folded E4M3 queries with FP32 weights at the call.
+    # As the DSA backend plans for an FP8 indexer: folded E4M3 queries with
+    # FP32 weights, the inputs every call hands over.
     plan = make_dsa_decode_plan(
-        q_bf16,
-        weights,
+        q_fp8,
+        w_scaled,
         seq_lens,
         index_k_cache,
         page_size=page_size,

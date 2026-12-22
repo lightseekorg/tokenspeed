@@ -623,14 +623,22 @@ class DSABackend(PagedAttentionBackend):
         self.indexer_kernel_plan: KernelPlan | None = None
         if len(self.kvp_group) <= 1 and self.kpool_runtime is None and self.index_topk:
             mxfp4 = self.index_k_format == "mxfp4"
+            if mxfp4:
+                q_dtype, weights_dtype = torch.uint8, self.indexer_logits_dtype
+            elif spec.index_query_fp8:
+                # The FP8 indexer always hands over E4M3 queries with their
+                # scales folded into FP32 weights; plan for exactly those.
+                q_dtype, weights_dtype = torch.float8_e4m3fn, torch.float32
+            else:
+                q_dtype = weights_dtype = self.q_data_type
             geometry = dict(
                 page_size=self.kernel_page_size,
                 index_k_format=self.index_k_format,
                 index_heads=self.index_n_heads,
                 head_dim=self.index_head_dim,
                 topk=self.index_topk,
-                q_dtype=torch.uint8 if mxfp4 else self.q_data_type,
-                weights_dtype=self.indexer_logits_dtype if mxfp4 else self.q_data_type,
+                q_dtype=q_dtype,
+                weights_dtype=weights_dtype,
                 slot_order=self.slot_order,
                 forced_initial_local=False,
                 logits_dtype=self.indexer_logits_dtype,

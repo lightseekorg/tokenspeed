@@ -349,6 +349,9 @@ class DSAConfig(MLAConfig):
     sparse_mqa: bool = False
     # Floor on unrounded per-128 scale for packed FP8 rows (0.0 on NemoChonk).
     fp8_kv_cache_scale_floor: float = 0.0
+    # The indexer quantizes its queries to E4M3 and folds their scales into
+    # FP32 weights (a checkpoint's dsa_fp8_indexer); decode plans for those.
+    index_query_fp8: bool = False
 
     def __post_init__(self) -> None:
         # None is a DSA configure-attention hook that named no plane.
@@ -381,6 +384,7 @@ class DSAConfig(MLAConfig):
             ),
             sparse_mqa=is_sparse_mqa,
             fp8_kv_cache_scale_floor=scale_floor,
+            index_query_fp8=bool(getattr(hf_text, "dsa_fp8_indexer", False)),
         )
 
     @classmethod
@@ -416,22 +420,18 @@ class DSAConfig(MLAConfig):
                     "sparse MQA supports --kv-cache-quant-method none only, got "
                     f"{config.kv_cache_quant_method}"
                 )
-            if getattr(hf_text, "dsa_fp8_indexer", False):
-                # The FP8 indexer folds its query scales into FP32 weights.
+            if (
+                getattr(hf_text, "dsa_fp8_indexer", False)
+                and server_args.indexer_logits_dtype != "float32"
+            ):
+                # The FP8 indexer folds its query scales into FP32 weights, and
                 # dsa_plan accepts folded E4M3 queries only with weights in
-                # the logits dtype, and a bitwise envelope pins the decode
-                # scorer to the indexer's unfolded BF16 inputs.
-                if server_args.indexer_logits_dtype != "float32":
-                    raise ValueError(
-                        "sparse MQA with an FP8 indexer requires "
-                        "--indexer-logits-dtype float32, got "
-                        f"{server_args.indexer_logits_dtype}"
-                    )
-                if server_args.numerics in BITWISE_ENVELOPES:
-                    raise ValueError(
-                        "sparse MQA with an FP8 indexer does not support "
-                        f"--numerics {server_args.numerics}"
-                    )
+                # the logits dtype.
+                raise ValueError(
+                    "sparse MQA with an FP8 indexer requires "
+                    "--indexer-logits-dtype float32, got "
+                    f"{server_args.indexer_logits_dtype}"
+                )
             if hf_text.dsa_fp8_kv_cache and requested != "bfloat16":
                 config = replace(
                     config,
