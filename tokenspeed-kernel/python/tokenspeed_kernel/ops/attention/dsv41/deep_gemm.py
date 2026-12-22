@@ -945,8 +945,11 @@ def prepare_index_topk(
     For each query tile, paged Full scoring's sanitized table, lengths and
     schedule, or native sparse scoring's normalized candidates and schedule,
     keyed in index_metadata exactly as index_topk looks them up, from the
-    same kernels on the same inputs. Dense (history_rows) scoring keeps no
-    such geometry, and pages index_topk refuses get none.
+    same kernels on the same inputs. Unsupported page layouts are skipped.
+
+    Dense Full (history_rows) skips this preparation. Within index_topk,
+    each tile's geometry is built on demand and cached in index_metadata.dense
+    outside CUDA graph capture.
     """
     n = page_table.shape[0]
     capacity = page_table.shape[1] * 64
