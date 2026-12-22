@@ -322,29 +322,35 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
 
 
-def test_mean_context_len_counts_the_pages_requests_hold(buffers):
-    """The host's estimate of a batch's mean context (EAGLE-Harness W=0
-    rounds and a prefill join's verify cap read it): the pages each request holds in the context group, the
-    forward's tokens included, times the tokens per page."""
+def test_mean_context_len_reads_the_cached_lengths(buffers):
+    """The host's mean cached length of a batch (EAGLE-Harness W=0 rounds and
+    verify caps read it): an extend row's tokens through its chunk, and the
+    decode rows' device lengths of the decode batch staged two forwards
+    before, copied without a wait."""
     ib, runtime = buffers
+    if ib.device == "cpu":
+        pytest.skip("decode rows' lengths come over a device copy")
     assert ib.mean_context_len == 0
-    ib.context_group = ("full_attention", 4)
+    ib.reads_mean_context_len = True
     scheduler = _scheduler(token_budget=32, mixed=False)
     _submit(scheduler, "a", list(range(10)))
     _submit(scheduler, "b", list(range(100, 108)))
     op = scheduler.next_execution_plan().forward[0]
     assert op.num_extends() == 2
     _fill(ib, runtime, op)
-    # A prompt's last chunk also holds its first decode's slot: 10 + 1 tokens
-    # hold 3 pages, 8 + 1 tokens 3.
-    assert op.block_table_spans()["full_attention"][:, 1].tolist() == [3, 3]
-    assert ib.mean_context_len == (3 + 3) * 4 // 2
+    assert ib.mean_context_len == (10 + 8) // 2
     op = scheduler.next_execution_plan().forward[0]
     assert op.num_extends() == 0
-    _fill(ib, runtime, op)
-    # Their decodes: 11 and 9 tokens, 3 pages each.
-    assert op.block_table_spans()["full_attention"][:, 1].tolist() == [3, 3]
-    assert ib.mean_context_len == (3 + 3) * 4 // 2
+    slots = torch.tensor(op.request_pool_indices, device="cuda")
+    means = []
+    for cached in ((40, 60), (41, 61), (42, 62), (43, 63)):
+        runtime.valid_cache_lengths[slots] = torch.tensor(
+            cached, dtype=runtime.valid_cache_lengths.dtype, device="cuda"
+        )
+        _fill(ib, runtime, op)
+        means.append(ib.mean_context_len)
+    # None staged two forwards before the first two decodes.
+    assert means == [0, 0, (40 + 60) // 2, (41 + 61) // 2]
 
 
 def test_tokens_and_extend_facts_land_intact(buffers):

@@ -1019,10 +1019,10 @@ class EagleHarness(Eagle4):
     def _skip_round(self, bs: int, ctx_len: int) -> bool:
         """Whether a round of ``bs`` requests is a W=0 round: the table's
         entry for ``bs`` and the batch's mean context length ``ctx_len`` is
-        W=0. The host's estimate (``InputBuffers.mean_context_len``, from the
-        block tables' pages) rounds the device's mean cached length, the
-        table's context axis, up to whole pages (the cost grows with the
-        batch's K/V; one long request does not make a short batch draft)."""
+        W=0. ``InputBuffers.mean_context_len`` reads the device's mean cached
+        length, the table's context axis, two forwards late without a wait
+        (the cost grows with the batch's K/V; one long request does not make
+        a short batch draft)."""
         return 0 < self._w0_from <= bs and self._verify_caps.w_table.w0(bs, ctx_len)
 
     def _join_round_slots(self, bs: int, num_extends: int) -> None:

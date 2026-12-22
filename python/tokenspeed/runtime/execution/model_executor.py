@@ -83,7 +83,6 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
 )
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.base import (
-    BaseDrafter,
     DrafterExtendCapture,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
@@ -185,9 +184,6 @@ if TYPE_CHECKING:
 
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
-    from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
-        CacheRuntimeContract,
-    )
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
@@ -209,23 +205,6 @@ def _extra_eager_extend_warmup_tokens(
 def _last_packed_token_rows(input_lengths: torch.Tensor) -> torch.Tensor:
     """Locate each request's last row within the scheduler's int32 token budget."""
     return torch.cumsum(input_lengths, dim=0, dtype=torch.int32).sub_(1)
-
-
-def _context_group(
-    contract: CacheRuntimeContract, drafter: BaseDrafter | None
-) -> tuple[str, int] | None:
-    """The cache group whose block table spans estimate a batch's context
-    (``InputBuffers.context_group``): the first with a token span (its pages
-    are absolute, even a sliding window's), and its tokens per page. None:
-    no drafter reads the estimate (``reads_mean_context_len``), so no
-    forward scans the block tables for it, or state groups alone, whose cost
-    does not grow with the context."""
-    if drafter is None or not drafter.reads_mean_context_len:
-        return None
-    for spec in contract.group_specs:
-        if spec.attn_kind != "state":
-            return spec.group_id, spec.page_size
-    return None
 
 
 def _sampling_info_for_requests(
@@ -1070,6 +1049,7 @@ class ModelExecutor:
             self.attn_backend.root_verify_decode_supported()
         )
         self.drafter.bind_tree(self.tree_spec)
+        self.input_buffers.reads_mean_context_len = self.drafter.reads_mean_context_len
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
@@ -1086,11 +1066,7 @@ class ModelExecutor:
         )
 
     def _configure_for_pools(self) -> None:
-        """Publish the bound pools to the backends and the model's layers,
-        and their context group to the input buffers."""
-        self.input_buffers.context_group = _context_group(
-            self._cache_runtime_contract, self.drafter
-        )
+        """Publish the bound pools to the backends and the model's layers."""
         with self.memory_saver_adapter.named_region("attention_state"):
             self.attn_backend.configure_runtime(
                 request_slot_capacity=self.config.max_req_pool_size + 1,

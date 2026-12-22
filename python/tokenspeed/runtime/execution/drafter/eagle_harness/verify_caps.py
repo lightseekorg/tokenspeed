@@ -88,8 +88,7 @@ class WTable:
     An entry of 0 is W=0: rounds of that batch size and context draft
     nothing and verify each request's root alone (:meth:`w0`; ``[0]``: at
     every context). The host decides W=0 before the round, from its batch's
-    mean context length estimated from the block tables' pages (the
-    drafter). Where a round drafts at a W=0 entry
+    mean cached length (the drafter). Where a round drafts at a W=0 entry
     (device-chained rounds, full-window-only verifies, or a batch the host
     put in a drafting round), it reads the nearest lower row's entry there
     (no cap below the first).
