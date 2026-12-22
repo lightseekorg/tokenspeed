@@ -420,14 +420,10 @@ def resolve_verify_caps(
     run_dir: str = "",
 ) -> VerifyCaps:
     """The verify width table of ``target`` (:func:`target_key`) at verify
-    ``window`` on ``arch`` with cost data in ``run_dir``: the environment's,
-    else none while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates,
-    else the run directory's (that window's, else the window-free one), else
-    the shipped one, else the run directory's of another window, else none.
-
-    A table of another verify window runs with its caps limited to the
-    narrower window (:func:`_fit_window`); the run directory's tables of
-    other windows (``w_table_h<W'>.json``) come after the shipped table.
+    ``window`` on ``arch`` with cost data in ``run_dir``: the first that
+    applies in the module docstring's order. A table of another verify
+    window runs with its caps limited to the narrower window
+    (:func:`_fit_window`).
 
     Raises:
         ValueError: A table (the environment's or the run directory's,

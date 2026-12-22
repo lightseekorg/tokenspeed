@@ -45,12 +45,12 @@ times under the ``mha`` attention backend (``root_llm``), else, on cost data
 without it, the cost data's width 1 (timed on the batch's narrowest verify).
 Every logged batch size is priced so, whether the server runs it on a decode
 graph (a one-row graph for W=0) or eagerly past its capture sizes: the
-logged times are the served ones. A
-context bucket is W=0 (entry 0) from the smallest batch size from which
-W=0 wins that bucket at every logged batch size whose cost data times a
-root verify (a full-window batch, below, keeps its widths); no other batch
-size bounds it. At large batches W=0 wins short contexts only: the root
-verify's attention grows with the context, while acceptance does not.
+logged times are the served ones. A context bucket is W=0 (entry 0) from the
+smallest batch size from which W=0 wins that bucket at every logged batch
+size whose cost data times a root verify (a full-window batch, below, keeps
+its widths); no other batch size bounds it. At large batches W=0 wins short
+contexts only: the root verify's attention grows with the context, while
+acceptance does not.
 
 Calibrate, then build::
 
@@ -215,28 +215,20 @@ def build_w_table(
     """Per batch size with cost data and acceptance curves and per context
     bucket of ``step`` tokens up to the one holding ``max_context`` (0: the
     cost data's last interval start, so every interval is scored): the verify
-    graph width (of the graphs the cost data's widths verify on) with the
-    most accepted tokens per round time (module docstring).
+    graph width (of the graphs the cost data's widths verify on), or W=0,
+    with the most accepted tokens per round time (module docstring).
 
     The curve is the widest well-measured verify's (``min_rounds``), with
-    widths past it from wider verifies; a round at width ``W`` takes the
-    logged time at ``W`` when well measured, else at the widest well-measured
-    width ``R`` with a cost, plus ``cost(W, L) - cost(R, 0)``. A graph
-    width the cost data did not measure takes the cost of the widest
-    measured width timed on that graph: width 1's for a batch's 4-row
+    widths past it from wider verifies; the reference width ``R`` also needs
+    a cost. A graph width the cost data did not measure takes the cost of the
+    widest measured width timed on that graph: width 1's for a batch's 4-row
     graph, and the widest measured width's for the narrowest graph holding
     it. A window below the widest measured width interpolates its cost
     instead (the widths past it ran on wider graphs). A batch in
     ``full_window`` (the batch sizes the cost data measured at the full
     window) forwards the full window at every width, so it scores the full
-    window alone, and its row caps nothing (also when its curve does not
-    reach ``verify_num``).
-    A W=0 round (logged at width 1, well measured) accepts the root alone in
-    its logged time plus ``root(L) - root(0)``, the one-row root decode's
-    cost (``BatchCost.root_decode``; ``cost(1, L) - cost(1, 0)`` on cost
-    data without it); each bucket is W=0 (0) from the smallest batch size
-    from which W=0 wins it in every row not in ``full_window`` (whose cost data times no root verify: they keep their
-    widths).
+    window alone, its row caps nothing (also when its curve does not reach
+    ``verify_num``), and it bounds no W=0 bucket.
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's

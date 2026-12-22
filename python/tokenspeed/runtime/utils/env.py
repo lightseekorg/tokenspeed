@@ -359,12 +359,8 @@ class Envs:
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
     # EAGLE-Harness verify width table (the Verify CAP matrix): caps per (live batch
     # size, mean cached length bucket), inline JSON or a JSON file's path ("": none,
-    # uncapped verifies, as the acceptance calibration runs). Unset: none while
-    # TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS is on, else the run directory's
-    # w_table_h<verify window>.json (built offline by python -m
-    # tokenspeed.runtime.execution.drafter.eagle_harness.offline_w build), else its
-    # w_table.json, else the target's shipped table, else the run directory's table
-    # of another window, else none (eagle_harness/verify_caps.py resolve_verify_caps).
+    # uncapped verifies). Unset: the run directory's or the target's shipped table
+    # (the lookup order: eagle_harness/verify_caps.py).
     TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     # On, the drafter runs no verify width table unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
