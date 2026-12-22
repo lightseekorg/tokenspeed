@@ -131,12 +131,14 @@ def test_prefill_context_write_does_not_require_decode_window():
         _write_native_cache=lambda h, p, loc, **kw: writes.append((h, p, loc, kw)),
     )
     drafter._context_cache_locations = partial(DFlash._context_cache_locations, drafter)
+    drafter._target_positions = partial(DFlash._target_positions, drafter)
     # No decode accessor: pure prefill must use the draft router's span.
     drafter.attn_backend = SimpleNamespace(
         group_ids=("draft_swa",),
         extend_span_locations=lambda: slots,
     )
     ctx = SimpleNamespace(
+        adaptive_verify_layout=None,
         bs=1,
         num_extends=1,
         input_num_tokens=5,

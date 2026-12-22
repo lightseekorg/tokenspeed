@@ -113,8 +113,9 @@ the fixed candidate width: `accept_length` includes the final token;
 and -1 after it, while unused `predicts` entries are zero.
 
 The NVIDIA CuTe leaf uses one 256-thread CTA per request. Threads sum the
-vocabulary cooperatively and scan 1024-token tiles until the inverse CDF
-crosses the draw. It selects the first strict `CDF > u * total_mass` crossing,
+vocabulary cooperatively, retaining the 1024-token tile masses in shared
+memory. The inverse CDF uses those masses in the same FP32 order and only
+rereads tiles containing a possible crossing. It selects the first strict `CDF > u * total_mass` crossing,
 with the lowest-index argmax of the sampled weights as a roundoff fallback.
 A genuinely zero residual mass falls back to the target's lowest argmax.
 Proposal rows are read from the request-slot pool using `draft_pool_indices`;
@@ -238,10 +239,34 @@ width counts as the width. One Triton program writes one row, so a captured
 step pays one launch for the override; the CPU path is the torch reference.
 
 For sampled verification, `sample_synthetic_targets` reads each request's
-target probabilities at `L - 1` directly. vLLM-derived position-keyed Gumbel
-sampling reduces candidates per vocabulary block, then selects the winner.
-Its two launches use temporary block-sized scratch rather than a full CDF;
-the ordinary verifier still runs before the synthetic output override.
+target probabilities at `L - 1` directly. Position-keyed exponential-race
+sampling (`argmax_i p_i / E_i`, `E_i = -log(1 - u_i)`, equivalent to Gumbel-max
+without log-probabilities) skips all-zero tiles, reduces candidates per
+vocabulary block, then selects the winner. Its two launches use temporary
+block-sized scratch rather than a full CDF; the ordinary verifier still runs
+before the synthetic output override.
+
+## Large-vocabulary softmax (`triton_large_vocab_softmax`)
+
+For vocabularies of at least 24,576 tokens,
+`tokenspeed_kernel.ops.sampling.flashinfer.softmax` dispatches through the
+kernel registry (`("sampling", "large_vocab_softmax")`) to
+`triton_large_vocab_softmax` (`ops/sampling/triton/large_vocab_softmax.py`):
+pass 1 computes per-tile `(max, sum_exp)` partials across `BLOCK = 2048` tiles,
+and pass 2 reduces the tile partials per row and writes normalized FP32
+probabilities (returning `NaN` on all-`-inf` or nonfinite rows, matching Torch
+and CUDA softmax). On SM103 GPUs, the two-pass Triton kernel is faster than the
+single-CTA CUDA `OnlineSoftmaxFusedKernel` (and its map-reduce tier) across
+measured vocabularies from 32,768 through 129,280 and batch sizes from 16 to
+640 rows (SM90 and SM100 shared-memory-cached rows at 32k–49k with >128 rows
+were not separately benchmarked). Partial `[rows, tiles]` buffers are freshly
+allocated per call (graph-owned during CUDA graph capture), so concurrent
+streams never alias scratch and no device memory is retained after release.
+Because every row reduces over fixed tiles independently of batch size, the
+large-vocabulary path is natively batch-invariant across all row counts,
+supports `skip_greedy_top_ks`, and honors PDL (`gdc_wait` before reading
+temperatures, skip flags, or logits). Smaller vocabularies stay on the vendored
+CUDA `OnlineSoftmaxFusedKernel` wrapper (`thirdparty/cuda/flashinfer_softmax.py`).
 
 ## Vocabulary-parallel top-k
 
@@ -330,6 +355,14 @@ selected scores in the packing kernel. `FullVocabScores.logprobs` materializes
 a head for inspection; normal packing avoids that launch and allocation.
 Explicitly supplied head values still retain their original bits.
 
+
+### Packed chain verification
+
+The Triton CSR chain writer consumes native per-row decisions. The output
+stays in request-major candidate-width storage; empty intervals produce zero
+accepted length and the final live row always emits a bonus token. Dense
+proposal feedback reduces only the selected request slots, using tiled
+vocabulary maxima rather than materializing a second copy of the distributions.
 
 ## Packed chain verification with Sonic
 

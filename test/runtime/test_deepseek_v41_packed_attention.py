@@ -335,6 +335,7 @@ def test_startup_profile_restores_real_decode_metadata(fail_measurement):
     )
     runner.attn_backend = backend
     runner.draft_attn_backend = None
+    runner.drafter = None
     runner.sampling_backend = None
     runner.deepep_adapter = DeepEPCudaGraphRunnerAdapter()
     tables = _tables("cuda")

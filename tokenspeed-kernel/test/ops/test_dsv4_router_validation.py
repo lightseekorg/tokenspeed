@@ -158,6 +158,7 @@ def test_unified_router_preserves_override_and_output_dtypes(
         renormalize=renormalize,
         routed_scaling_factor=2.5,
         correction_bias=bias,
+        bias_space="score" if score_function == "sigmoid" else None,
         logical_to_physical_map=expert_map,
         topk_indices_dtype=torch.int64,
         topk_weights_dtype=torch.float64,

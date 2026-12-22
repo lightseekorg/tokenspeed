@@ -286,6 +286,20 @@ class GdnAttnBackend(CapacityPrefillBackend):
         # qkv_split launch.
         return self._num_householder > 1
 
+    @property
+    def supports_packed_verify(self) -> bool:
+        # Packed verification assumes one update per token and unclamped decay.
+        return (
+            self.state_paging_active
+            and self._num_householder == 1
+            and self._decay_lower_bound is None
+            and not self.is_draft
+            and not self.draft_tree
+            and self.deferred_state_commit
+            and self._history_capacity is None
+            and not self._defer_recurrent_state
+        )
+
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable
 

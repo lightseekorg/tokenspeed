@@ -119,9 +119,10 @@ class QwenGDNRecipe(CacheRecipe):
         When ``configured`` is ``None``, automatically selects
         ``DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY`` (16) on supported CUDA
         ReplaySSM chain-verify configurations whose verify width is above 1
-        and fits in the default capacity; returns ``None`` for unsupported
-        recipes, non-CUDA devices, disabled ReplaySSM, single-round deferred
-        mode (``--enable-deferred-gdn-state``), prefill-only disaggregation,
+        and fits in the default capacity; returns ``None`` for adaptive
+        verification, unsupported recipes, non-CUDA devices, disabled
+        ReplaySSM, single-round deferred mode
+        (``--enable-deferred-gdn-state``), prefill-only disaggregation,
         verify width 1 (ordinary decode or MTP with
         ``--speculative-num-steps 0``, where no candidates are replayed),
         verify widths wider than the default, or unsupported kernel/runtime
@@ -159,6 +160,7 @@ class QwenGDNRecipe(CacheRecipe):
         if configured is None and (
             device != "cuda"
             or not args.enable_replay_ssm
+            or args.enable_adaptive_verify
             or args.enable_deferred_gdn_state
             or width > DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
         ):

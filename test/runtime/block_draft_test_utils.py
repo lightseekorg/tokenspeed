@@ -51,9 +51,12 @@ def make_v41_drafter(adapter, sampler: SamplingBackend, saver: TorchMemorySaverA
         buffers = InputBuffers(rows, rows * width, pool, device=device)
     with saver.named_region("runtime_states"):
         states = RuntimeStates(pool, vocab, vocab, width, device=device)
-        states.init_draft_probs(
-            spec_num_tokens=width, reject_threshold=DRAFT_REJECT_THRESHOLD
-        )
+        if isinstance(sampler, GreedySamplingBackend):
+            states.init_point_proposals(width)
+        else:
+            states.init_draft_probs(
+                spec_num_tokens=width, reject_threshold=DRAFT_REJECT_THRESHOLD
+            )
         drafter = DeepseekV41DSpark(
             spec_num_tokens=width,
             spec_num_steps=width - 1,
