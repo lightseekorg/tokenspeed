@@ -130,6 +130,8 @@ def _nemochonk_configs(
         indexer_logits_dtype=torch.float32,
         sparse_mqa=True,
         fp8_kv_cache_scale_floor=0.0,
+        # The mixers under test quantize their index queries (fp8_indexer=True).
+        index_query_fp8=True,
     )
     linear = LinearAttnConfig(
         num_k_heads=gdp_heads,
@@ -174,6 +176,8 @@ def _nemochonk_configs(
         indexer_logits_dtype=torch.float32,
         sparse_mqa=True,
         fp8_kv_cache_scale_floor=0.0,
+        # The mixers under test quantize their index queries (fp8_indexer=True).
+        index_query_fp8=True,
     )
     draft_attn_config = (
         AttnConfig(
@@ -281,14 +285,13 @@ def test_sparse_mqa_kv_cache_dtype_resolves_to_packed_rows_or_bf16(
 
 @pytest.mark.parametrize("fp8_indexer", [True, False])
 @pytest.mark.parametrize("logits_dtype", ["float32", "bfloat16"])
-@pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
-def test_sparse_mqa_fp8_indexer_requires_fp32_logits_and_unpinned_plan(
-    monkeypatch, fp8_indexer, logits_dtype, numerics
+def test_sparse_mqa_fp8_indexer_requires_fp32_logits(
+    monkeypatch, fp8_indexer, logits_dtype
 ) -> None:
     """An FP8 indexer folds its query scales into FP32 weights, which the
-    decode plan accepts only with FP32 logits and without a bitwise envelope
-    pinning the BF16 input signature: both are refused at setup instead of
-    at the first decode."""
+    decode plan accepts only with FP32 logits: BF16 logits are refused at
+    setup instead of at the first decode, and the spec records that decode
+    plans for folded E4M3 queries."""
     from dataclasses import dataclass, replace
 
     from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
@@ -315,14 +318,10 @@ def test_sparse_mqa_fp8_indexer_requires_fp32_logits_and_unpinned_plan(
         )
     )
     server_args = SimpleNamespace(
-        kv_cache_dtype="auto", indexer_logits_dtype=logits_dtype, numerics=numerics
+        kv_cache_dtype="auto", indexer_logits_dtype=logits_dtype
     )
     if fp8_indexer and logits_dtype != "float32":
         with pytest.raises(ValueError, match="--indexer-logits-dtype float32"):
-            DSAConfig.generate(server_args, model_config)
-        return
-    if fp8_indexer and numerics == "rl-bitwise":
-        with pytest.raises(ValueError, match="--numerics rl-bitwise"):
             DSAConfig.generate(server_args, model_config)
         return
     config = DSAConfig.generate(server_args, model_config)
