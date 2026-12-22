@@ -58,6 +58,20 @@ def poll_timeout_shift(plan):
 
 
 @gluon.constexpr_function
+def flag_poll_loop(plan):
+    """Whether ``Mailbox.poll_flags`` waits in the tagged polls' asm loop
+    (``Plan.flag_poll_loop``), else in ``gl.atomic_poll``."""
+    return plan.plan.flag_poll_loop
+
+
+@gluon.constexpr_function
+def standins(plan):
+    """The ranks the host stands in for (``Plan.standins``) as a bit mask,
+    bit ``r`` for rank ``r``: 0 in serving."""
+    return sum(1 << r for r in plan.plan.standins)
+
+
+@gluon.constexpr_function
 def chain(plan):
     """Consecutive rows that are one request's tokens (``Plan.chain``)."""
     return plan.plan.chain
@@ -97,6 +111,13 @@ def is_peer(plan, name):
 def is_flag(plan, name):
     """Whether peer region ``name`` holds flags (``Plan.flags``)."""
     return plan.plan.is_flag(name)
+
+
+@gluon.constexpr_function
+def is_fixed(plan, name):
+    """Whether mailbox region ``name`` is fixed (``Plan.fixed``): one copy at
+    the same pair offset for every row count."""
+    return plan.plan.is_fixed(name)
 
 
 @gluon.constexpr_function

@@ -234,6 +234,232 @@ def test_plan_dims_are_part_of_the_key_and_kept_by_slices():
     assert narrow.only(("b",)).dims == _Dims(8)
 
 
+def _fixed_plan(rows=2) -> Plan:
+    # Stage w writes row region x and fixed region z; stage r reads both.
+    return Plan(
+        grid=8,
+        stages=(
+            Stage("w", 1, 0, writes=("x", "z")),
+            Stage("r", 1, 1, reads=("x", "z")),
+        ),
+        regions=(("x", 40),),
+        rows=rows,
+        chain=1,
+        fixed=(("z", 100),),
+        fixed_base=1024,
+    )
+
+
+def test_plan_fixed_regions_keep_one_offset_for_every_row_count():
+    """A fixed region (Plan.fixed) is one copy from fixed_base on, at the
+    same pair offset for every row count; the scratch covers it, and a
+    slice keeps it."""
+    two, four = _fixed_plan(rows=2), _fixed_plan(rows=4)
+    assert two.is_fixed("z") and not two.is_fixed("x")
+    assert two.offset("z") == four.offset("z") == 1024
+    # The rows' regions do not make room for it.
+    assert two.row_pairs == four.row_pairs == 64
+    # One copy of 100 pairs, padded to whole lines.
+    assert two.scratch_pairs == four.scratch_pairs == 1024 + 128
+    sliced = two.only(("w", "r"))
+    assert (sliced.fixed, sliced.fixed_base) == (two.fixed, 1024)
+    assert sliced.offset("z") == 1024 and sliced.key == two.key
+
+
+def test_plan_fixed_regions_are_in_the_key_only_when_present():
+    """A plan without fixed regions keeps the key it had before they
+    existed; fixed regions and their base tell keys apart."""
+    plain = Plan(
+        grid=8,
+        stages=(Stage("w", 1, 0, writes=("x",)), Stage("r", 1, 1, reads=("x",))),
+        regions=(("x", 40),),
+        rows=2,
+        chain=1,
+    )
+    assert not {"fixed", "fixed_base"} & set(json.loads(plain.key))
+    fields = json.loads(_fixed_plan().key)
+    assert (fields["fixed"], fields["fixed_base"]) == ([["z", 100]], 1024)
+    assert replace(_fixed_plan(), fixed_base=2048).key != _fixed_plan().key
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        # The rows' 2 * 64 pairs reach past the base.
+        (dict(fixed_base=100), "overlap the rows"),
+        (dict(fixed_base=-128), "negative base"),
+        (dict(fixed=(("x", 8),)), "duplicate mailbox region"),
+        # A fixed peer region's writer must wait for a peer region.
+        (dict(world=2, peers=("z",)), "reads no peer region"),
+    ],
+)
+def test_plan_rejects_misplaced_fixed_regions(change, match):
+    with pytest.raises(ValueError, match=match):
+        replace(_fixed_plan(), **change)
+
+
+def test_plan_rejects_a_base_without_fixed_regions():
+    with pytest.raises(ValueError, match="fixed_base places fixed regions"):
+        Plan(grid=1, stages=(), regions=(), rows=1, chain=1, fixed_base=1024)
+
+
+def test_plan_rejects_a_fixed_region_no_later_stage_reads():
+    """The reader of a fixed region's words zeroes them: a region written
+    after its last reader would stay set into the next launch."""
+    with pytest.raises(ValueError, match=r"fixed regions \['z'\] are written"):
+        replace(
+            _fixed_plan(),
+            stages=(
+                Stage("w", 1, 0, writes=("x", "z")),
+                Stage("r", 1, 1, reads=("x", "z")),
+                Stage("again", 1, 2, writes=("z",)),
+            ),
+        )
+
+
+def _peer_fixed_plan(stages=None, **change) -> Plan:
+    # A fixed peer region z: "first" re-arms its words that several tasks
+    # read, then puts into peer region a; "second" polls a and puts into
+    # peer region b; "store" polls b and stores z on every rank; "read"
+    # polls z.
+    fields = dict(
+        grid=8,
+        stages=stages
+        or (
+            Stage("first", 1, 0, writes=("a",), rearms=("z",)),
+            Stage("second", 1, 1, reads=("a",), writes=("b",)),
+            Stage("store", 1, 2, reads=("b",), writes=("z",)),
+            Stage("read", 1, 3, reads=("z",)),
+        ),
+        regions=(("a", 8), ("b", 8), ("c", 8)),
+        rows=2,
+        chain=1,
+        world=2,
+        peers=("a", "b", "z"),
+        fixed=(("z", 100),),
+        fixed_base=1024,
+    )
+    fields.update(change)
+    return Plan(**fields)
+
+
+def test_plan_fixed_peer_regions_hold_one_copy():
+    """A fixed region that is also a peer region has one copy at the fixed
+    base, like any fixed region: no parity copy."""
+    plan = _peer_fixed_plan()
+    assert plan.is_peer("z") and plan.is_fixed("z")
+    assert plan.offset("z") == 1024
+    assert plan.scratch_pairs == 1024 + 128
+    assert plan.peer_copy("a") == 32
+    with pytest.raises(ValueError, match="fixed peer region: one copy"):
+        plan.peer_copy("z")
+
+
+def test_plan_rearms_are_in_the_key_only_when_present():
+    """A stage that re-arms names its regions in the key; every other stage
+    keeps the fields it had before Stage.rearms existed, so every plan
+    without re-arms keeps its key."""
+    plan = _peer_fixed_plan()
+    stages = json.loads(plan.key)["stages"]
+    assert stages[0]["rearms"] == ["z"]
+    for stage in stages[1:]:
+        assert set(stage) == {"name", "tasks", "base", "reads", "writes"}
+    plain = replace(
+        plan, stages=(replace(plan.stages[0], rearms=()),) + plan.stages[1:]
+    )
+    assert "rearms" not in json.loads(plain.key)["stages"][0]
+    assert plain.key != plan.key
+    assert plan.only(("first", "second", "store", "read")).key == plan.key
+
+
+def test_plan_takes_a_local_fixed_region_rearmed_before_its_writer():
+    """A re-armed local fixed region needs its writer to wait for the
+    re-arming stage, through any region."""
+    plan = Plan(
+        grid=8,
+        stages=(
+            Stage("first", 1, 0, writes=("c",), rearms=("z",)),
+            Stage("store", 1, 1, reads=("c",), writes=("z",)),
+            Stage("read", 2, 2, reads=("z",)),
+        ),
+        regions=(("c", 8),),
+        rows=1,
+        chain=1,
+        fixed=(("z", 100),),
+        fixed_base=1024,
+    )
+    assert plan.stage("first").rearms == ("z",)
+
+
+@pytest.mark.parametrize(
+    "stages,change,match",
+    [
+        # Flags are tagged pairs; a fixed region holds zero-sentinel words.
+        (None, dict(flags=("z",)), "not flags"),
+        # The writer of a fixed peer region waits for no peer region.
+        (
+            (
+                Stage("local", 1, 0, writes=("c",)),
+                Stage("store", 1, 2, reads=("c",), writes=("z",)),
+                Stage("read", 1, 3, reads=("z",)),
+            ),
+            {},
+            "'store' stores into fixed peer region 'z' but reads no peer region",
+        ),
+        # Only fixed regions are re-armed.
+        (
+            (
+                Stage("first", 1, 0, writes=("a",), rearms=("a",)),
+                Stage("store", 1, 2, reads=("a",), writes=("z",)),
+                Stage("read", 1, 3, reads=("z",)),
+            ),
+            {},
+            "re-arms 'a', which is not a fixed region",
+        ),
+        # A re-arm after the launch's writer would zero its words.
+        (
+            (
+                Stage("first", 1, 0, writes=("a",)),
+                Stage("store", 1, 2, reads=("a",), writes=("z",)),
+                Stage("late", 1, 4, rearms=("z",)),
+                Stage("read", 1, 3, reads=("z",)),
+            ),
+            {},
+            "re-arms 'z' after it is written",
+        ),
+        # The writer does not wait for the re-arming stage at all.
+        (
+            (
+                Stage("first", 1, 0, rearms=("z",)),
+                Stage("go", 1, 1, writes=("a",)),
+                Stage("store", 1, 2, reads=("a",), writes=("z",)),
+                Stage("read", 1, 3, reads=("z",)),
+            ),
+            {},
+            "does not wait through a peer region for stage 'first'",
+        ),
+        # It waits for it only through a local region: on its own rank.
+        (
+            (
+                Stage("go", 1, 1, writes=("a",)),
+                Stage("first", 1, 0, writes=("c",), rearms=("z",)),
+                Stage("store", 1, 2, reads=("a", "c"), writes=("z",)),
+                Stage("read", 1, 3, reads=("z",)),
+            ),
+            {},
+            "does not wait through a peer region for stage 'first'",
+        ),
+    ],
+    ids=["flags", "no-peer", "not-fixed", "late-rearm", "no-wait", "local-wait"],
+)
+def test_plan_rejects_unordered_fixed_peer_region_writers(stages, change, match):
+    """Every rank stores into a fixed peer region's one copy: a writer waits
+    for a peer region, and for every stage that re-arms the region through
+    a peer region, so the zeros of every rank land before its stores."""
+    with pytest.raises(ValueError, match=match):
+        _peer_fixed_plan(stages, **change)
+
+
 @pytest.mark.parametrize(
     "poll_check,poll_timeout_shift", [(64, 29), (4096, 10), (64, 10)]
 )
@@ -261,6 +487,85 @@ def test_poll_bound_changes_the_key_without_changing_layout(
     assert sliced.poll_check == poll_check
     assert sliced.poll_timeout_shift == poll_timeout_shift
     assert sliced.key == short.key
+
+
+def test_plan_flag_poll_loop_is_in_the_key_only_when_on():
+    """The flag-poll choice is part of the key only off its default, so the
+    default plans keep their keys; it changes no layout, and slices and row
+    parts keep it."""
+    atomic = Plan(
+        grid=2,
+        stages=(Stage("s", 1, 0, writes=("a",)),),
+        regions=(("a", 33),),
+        rows=2,
+        chain=1,
+    )
+    loop = replace(atomic, flag_poll_loop=True)
+    assert atomic.flag_poll_loop is False
+    assert "flag_poll_loop" not in json.loads(atomic.key)
+    assert json.loads(loop.key)["flag_poll_loop"] is True
+    assert loop.key != atomic.key
+    assert loop.offset("a") == atomic.offset("a")
+    assert loop.scratch_pairs == atomic.scratch_pairs
+    assert loop.only(("s",)).flag_poll_loop is True
+    assert loop.only(("s",)).key == loop.key
+    assert loop.with_rows(1).flag_poll_loop is True
+
+
+def test_plan_standins_are_in_the_key_only_when_set():
+    """The ranks a test or bench stands in for are part of the key only when
+    set, so serving's plans (every rank runs) keep their keys; they change
+    no layout, and slices and row parts keep them."""
+    served = _peer_fixed_plan(world=8)
+    two = replace(served, standins=tuple(range(2, 8)))
+    assert served.standins == ()
+    assert "standins" not in json.loads(served.key)
+    assert json.loads(two.key)["standins"] == list(range(2, 8))
+    assert two.key != served.key
+    for name in ("a", "z"):
+        assert two.offset(name) == served.offset(name)
+    assert two.scratch_pairs == served.scratch_pairs
+    assert two.only(("first", "second", "store", "read")).standins == two.standins
+    assert two.with_rows(1).standins == two.standins
+
+
+# Not sorted, repeated, outside the world, or every rank.
+@pytest.mark.parametrize("standins", [(3, 2), (2, 2), (8,), (-1,), tuple(range(8))])
+def test_plan_rejects_standins_that_are_not_some_of_the_ranks(standins):
+    with pytest.raises(ValueError, match="standins"):
+        _peer_fixed_plan(world=8, standins=standins)
+
+
+def test_plan_options_are_in_the_key_only_when_set():
+    """Named compile-time choices (Plan.options) are part of the key only
+    when set, so the plans without them keep their keys; they reach the
+    compile-time helpers, change no layout, and slices and row parts keep
+    them."""
+    plain = Plan(
+        grid=2,
+        stages=(Stage("s", 1, 0, writes=("a",)),),
+        regions=(("a", 33),),
+        rows=2,
+        chain=1,
+    )
+    named = replace(plain, options=("deal",))
+    assert plain.options == ()
+    assert "options" not in json.loads(plain.key)
+    assert json.loads(named.key)["options"] == ["deal"]
+    assert named.key != plain.key
+    assert named.key.plan.options == ("deal",)
+    assert named.offset("a") == plain.offset("a")
+    assert named.scratch_pairs == plain.scratch_pairs
+    assert named.only(("s",)).options == ("deal",)
+    assert named.only(("s",)).key == named.key
+    assert named.with_rows(1).options == ("deal",)
+
+
+# Not sorted, or repeated.
+@pytest.mark.parametrize("options", [("b", "a"), ("a", "a")])
+def test_plan_rejects_options_that_are_not_sorted_distinct_names(options):
+    with pytest.raises(ValueError, match="options"):
+        Plan(grid=1, stages=(), regions=(), rows=1, chain=1, options=options)
 
 
 # Bounds past what the kernel's poll counters hold.

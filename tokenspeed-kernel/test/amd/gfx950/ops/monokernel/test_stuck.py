@@ -142,3 +142,38 @@ def test_invalid_header_wave_count_is_rejected():
     t[-1, 4] = 3
     with pytest.raises(ValueError, match="wave count"):
         stuck.records(t)
+
+
+def test_a_wait_on_a_zero_sentinel_word_names_the_word():
+    """A record of a zero-sentinel word (a fixed region's) names the word,
+    which may be a pair's second half, at the same place for any row count;
+    the pairs between the rows and the fixed regions are outside the
+    layout."""
+    plan = Plan(
+        grid=GRID,
+        stages=(
+            Stage("a", 2, 0, writes=("x", "z")),
+            Stage("b", 4, 2, reads=("x", "z")),
+        ),
+        regions=(("x", 64),),
+        rows=2,
+        chain=1,
+        fixed=(("z", 64),),
+        fixed_base=1024,
+    )
+    t = _buffer(plan, [])
+    for cta, word in ((2, 7), (3, 10)):
+        slot = cta * WAVES
+        t[slot, 0] = launch_tag(5, 3)
+        t[slot, 2] = SCRATCH + 8 * plan.offset("z") + 4 * word
+        t[slot, 3] = 100 + cta
+        t[slot, 4] = 100 + cta + 60 * stuck.TICKS_PER_SECOND
+    assert stuck.locate(plan, plan.offset("z") + 3) == ("z", 0, 3, 0)
+    assert stuck.locate(plan, 2 * plan.row_pairs) is None
+    lines = stuck.summarize(t, lambda layer: [plan])
+    assert len(lines) == 2
+    assert lines[0].startswith(
+        "rank 0 CTA 2 wave 0: stage b waited for region z word 7: expected tag"
+    )
+    assert "saw 0 (not stored in this launch)" in lines[0]
+    assert lines[1].startswith("  2 waves on 2 CTAs in all (2-3) on words 7, 10")

@@ -930,6 +930,13 @@ INLINE_ASM = {
         "reuses the tagged poll's lane selection and ordered stuck-record stores",
         "a Gluon ballot (wave vote) op that links no extern library",
     ),
+    "_poll_mixed": (
+        _MONO + "mailbox:_poll_mixed",
+        "a loop of uncached loads of tagged pairs and zero-sentinel words that"
+        " retries only the late lanes",
+        "a volatile load that a loop keeps, a Gluon ballot (wave vote) op, and"
+        " a not-equal poll",
+    ),
     "code_pointer": (
         _MONO + "code_warm:code_pointer",
         "reads the program counter (s_getpc_b64)",

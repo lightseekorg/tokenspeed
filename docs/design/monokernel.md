@@ -148,7 +148,7 @@ one single-copy-atomic 64-bit access that no non-coherent cache serves. The
 step counter is a device tensor that changes once per forward, inside the
 CUDA graph, after the forward's last fused layer. So no write from an earlier
 layer or step can satisfy a poll. All layers share the scratch buffer, and
-nothing clears it.
+nothing clears it but the readers of zero-sentinel words (below).
 
 **A tensor-parallel group runs one plan.** In a plan of several ranks, every
 rank runs the same stages, and a stage can put into another rank's copy of a
@@ -172,6 +172,26 @@ caches. The tag still guards reuse: a word is read only after this launch's
 flag. The choice is a stage's: plain words halve the bytes a consumer
 reads, and the producer waits for its stores to land before the flag.
 
+**A word can be its own flag.** A zero-sentinel word holds its 32-bit value
+complemented, so a stored word is never 0 (all ones, a NaN, is stored as
+another NaN). The producer stores the words past the caches and moves on: no
+wait for its stores and no flag. The consumer polls the words themselves,
+in the same spin as its tagged pairs, until none is 0, so the data comes
+back with the poll instead of one round trip after a flag. Tags cannot
+guard these words, so zeros do. They live in a fixed region, one copy at the
+same offset for every row count, zero when the buffer is made. A word with
+one reader in a launch is stored 0 by that reader after its last use, and
+the plan refuses a fixed region that no later stage reads. A word that
+several tasks read is stored 0 in the next launch by a stage that the
+plan names as its re-arm, before that launch's writers store it; its
+readers poll it only after words of this launch, so they never take the
+last launch's value. Launches on one rank run in stream order. A peer's
+next launch may start before this rank's launch ends, so a fixed region
+that peers write (one copy on each rank) needs a wait: a writer stores into
+a rank's copy only after it waited, through a peer region, for that rank's
+part of the same launch, and a stage that re-arms the region lets its
+zeros land before the puts that the writers wait for.
+
 **A step starts and ends in the model.** One step is one forward. The model
 calls `start_step()` on its monokernel state before its layers and
 `finish_step()` after them. The values that cross layers within a step live in
@@ -191,9 +211,11 @@ poll sees its last pairs one round trip after they land.
 Flag polls wait in one atomic poll instruction, with the same time bound and
 fail-stop. They wait for the whole pair, `(tag << 32) | 1`, not the tag alone,
 so the plan names its peer flag regions, and a host that stands in for absent
-ranks (in a single-GPU bench) writes those pairs as raised flags. A stage that
-waits for a flag together with data pairs keeps one tagged poll for both: two
-polls in a row cost a round trip on its critical path.
+ranks (in a single-GPU bench) writes those pairs as raised flags. Such a host
+also writes the absent ranks' words of a fixed peer region, and the plan names
+those ranks, so that a stage that re-arms the region leaves their words. A
+stage that waits for a flag together with data pairs keeps one tagged poll for
+both: two polls in a row cost a round trip on its critical path.
 
 **A stuck poll stops the process.** A poll stops the kernel with an error
 after a bounded wait, which is far longer than a launch. A deadlock or a

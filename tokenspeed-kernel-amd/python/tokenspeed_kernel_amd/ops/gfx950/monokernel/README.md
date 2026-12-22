@@ -90,10 +90,12 @@ read the outputs with `payloads`.
 - The launch has `Plan.grid` CTAs, and all of them must be resident at the
   same time. Thus each CU holds one CTA, the kernel has no spills, and no
   other kernel runs on the GPU during the launch.
-- `scratch` is int64, at least `Plan.scratch_pairs` pairs. Every launch uses
-  the same buffer, and nothing clears it. Launches that share a buffer must
-  share one region layout: the peer regions' two copies keep a rank a
-  launch ahead off the copy a slower rank reads only within one layout.
+- `scratch` is int64, at least `Plan.scratch_pairs` pairs, zero when it is
+  made. Every launch uses the same buffer, and nothing clears it: only the
+  reader of a zero-sentinel word zeroes it again (fixed regions, below).
+  Launches that share a buffer must share one region layout: the peer
+  regions' two copies keep a rank a launch ahead off the copy a slower rank
+  reads only within one layout.
 - `step` is an int32 `[1]` device counter. The caller changes it before each
   step, inside the CUDA graph. The launch tag is
   `step * LAYER_SLOTS + layer + 1`, so `layer < LAYER_SLOTS` (64).
@@ -107,16 +109,39 @@ read the outputs with `payloads`.
 
 A `Plan` lists the stages in execution order and the mailbox regions.
 
-- **Stages.** `Stage(name, tasks, base, reads, writes)`. Task `t` runs on CTA
-  `(base + t) % grid`. A stage with more tasks than CTAs runs in rounds: task
-  `t + grid` runs on the CTA of task `t`, after it. Each CTA runs its tasks
-  of each stage in plan order.
+- **Stages.** `Stage(name, tasks, base, reads, writes, rearms)`. Task `t`
+  runs on CTA `(base + t) % grid`. A stage with more tasks than CTAs runs in
+  rounds: task `t + grid` runs on the CTA of task `t`, after it. Each CTA
+  runs its tasks of each stage in plan order. `rearms` names the fixed
+  regions whose words the stage zeroes before the launch's writers store
+  them (below).
 - **The deadlock rule.** A stage reads only regions that an earlier stage
   writes. `Plan` checks this rule when you construct it. The rule needs every
   CTA to be resident.
 - **Regions.** `(name, pairs)` gives the pairs of one row. Each row has its
   own copy of every region, `Plan.row_pairs` pairs after the previous row.
   Each region starts at a multiple of 32 pairs (`REGION_ALIGN_PAIRS`).
+- **Fixed regions.** `Plan(fixed=((name, pairs), ...), fixed_base=...)`
+  places regions that do not move with the rows: one copy each from
+  `fixed_base` on, past the rows' regions of every plan that shares the
+  buffer, so every row count finds them at the same offset. They hold
+  zero-sentinel words (below). `Plan` refuses a fixed region that a stage
+  writes and no later stage reads: its reader zeroes the words. A word that
+  several tasks read is zeroed instead by an earlier stage of the next
+  launch that names the region in `Stage.rearms`; `Plan` refuses a writer
+  that does not wait for that stage through the regions it reads.
+- **Fixed peer regions.** A fixed region in `peers` has one copy too, which
+  every rank's writers store into (`store_zs_peer`). `Plan` refuses one that
+  holds flags, a writer that reads no peer region, and a writer that waits
+  for a stage that re-arms the region only through local regions. The
+  writer's code must wait, through a peer region, for every rank that it
+  stores into: that rank's part of this launch starts after its last launch
+  ended.
+- **Stand-ins.** `Plan(standins=(...))` names the ranks that do not run, in
+  a test or bench on fewer GPUs: the host writes their part of every peer
+  region before each launch. A stage that re-arms a fixed peer region
+  leaves their words as the host wrote them. Serving leaves it empty, and
+  only a plan that sets it has it in its key.
 - **Rows and chain.** `rows` is the number of token rows in the launch.
   `chain` is the number of consecutive rows that are one request's tokens: 1
   for decode, `k + 1` for a speculative verify of `k` draft tokens. Row `r`
@@ -189,6 +214,26 @@ Memory rules on gfx950 (coarse-grained VRAM):
   past the caches. Other plain stores of a launch are never read in it: the
   current token's K and V come from mailboxes, not from the KV cache that
   another CTA writes in the same launch.
+- A zero-sentinel word is its own flag (`store_zs`, `poll_mixed`,
+  `rearm_zs`). The producer stores the 32-bit value complemented
+  write-through, never 0 (all ones, an FP32 NaN, becomes the NaN
+  `SENT_NAN`), and neither waits for its stores nor raises a flag. The
+  consumer polls the word past the caches until it is not 0, in the same
+  spin as its tagged pairs, so the data comes back with the poll. Tags do
+  not guard these words: zeros do. The words live in a fixed region. A
+  word with one reader in a launch is stored 0 by that reader after its
+  last use. A word that several tasks read is stored 0 by a stage that
+  re-arms the region (`Stage.rearms`) in the next launch, before its
+  writers store it; its readers poll it only after words that this launch's
+  writers stored, so they never take the last launch's value. Launches on
+  one rank run in stream order. A peer's next launch may start before this
+  one ends, so a writer stores into a rank's copy of a fixed peer region
+  (`store_zs_peer`) only after it waited, through a peer region, for that
+  rank's part of the launch. A stage that re-arms a fixed peer region waits
+  for its zeros to land (`vmcnt(0)`) before the puts that the writers wait
+  for. The re-arm stores, the zero-sentinel stores and the polls all bypass
+  the caches (`sc0 sc1`), so no cache holds a zero that a peer's later
+  store lands behind.
 - Data that a later launch reads from another GPU follows the same rule
   without a flag: the writer stores write-through (`.wt`) and the reader
   loads past the caches (`.cv`), since a peer's store does not update the
@@ -232,6 +277,10 @@ record buffer; both default to none):
 | `raise_flag_peers(region, index)` | Waits for the CTA's `store_words_peer`, then puts the flag on every rank. |
 | `poll_flags(region, indices)` | Waits for flag pairs; traps on timeout. |
 | `load_words(region, index)` | Loads flag-published words past the caches. |
+| `store_zs(region, index, values, mask)` | Stores zero-sentinel words of a fixed region write-through, with no flag. |
+| `store_zs_peer(region, peer, index, values, mask)` | `store_zs` into another rank's copy of a fixed peer region. |
+| `poll_mixed(regions, indices)` | Waits in one spin for local tagged pairs, if any, and then fixed-region zero-sentinel words (four index tensors at most); returns the payloads and decoded words. |
+| `rearm_zs(region, index, mask)` | Zeroes zero-sentinel words after their one reader's last use, or before the launch's writers (`Stage.rearms`). |
 | `check_parity(parity)` | Traps unless the peer copy alternates from the last launch (tests, benches). |
 
 `mx.load_mxfp4_rows` polls the MXFP4 rows of a GEMV input in one round trip.

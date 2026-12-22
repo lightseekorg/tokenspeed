@@ -78,6 +78,11 @@ class Stage:
         base: CTA that runs task 0.
         reads: Mailbox regions the stage polls.
         writes: Mailbox regions the stage fills.
+        rearms: Fixed regions whose zero-sentinel words the stage zeroes
+            before this launch's writers store them: words that more than
+            one task reads, so no reader can zero them (``Plan.fixed``).
+            Every writer of such a region comes after the stage and waits
+            for it, through a peer region for a fixed peer region.
     """
 
     name: str
@@ -85,6 +90,7 @@ class Stage:
     base: int
     reads: tuple[str, ...] = ()
     writes: tuple[str, ...] = ()
+    rearms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -111,18 +117,54 @@ class Plan:
             region holds two copies that alternate by launch: a rank can
             start its next launch while another rank still reads this one,
             but it cannot get two launches ahead, because finishing the next
-            launch needs every rank's part of it.
+            launch needs every rank's part of it. A fixed peer region (also
+            in ``fixed``) holds one copy instead (see ``fixed``).
         flags: The peer regions whose pairs are flags
             (``Mailbox.raise_flag_peers``: exactly ``(tag << 32) | 1``).
             ``raise_flag_peers`` and ``Mailbox.poll_flags`` on a peer region
             require it, so a host that stands in for absent ranks (the layer
             bench) knows which pairs to write with that payload.
+        fixed: ``(name, pairs)`` of the regions that do not move with the
+            rows: one copy each, from ``fixed_base`` on, at the same address
+            for every row count. Zero-sentinel words (``Mailbox.store_zs``)
+            need one: a word that a launch of another row count left set
+            would read as ready. A stage that writes a fixed region must have
+            a later stage that reads it. A word with one reader is zeroed by
+            that reader after its last use, so the launch leaves it as it
+            found it. A word that several tasks read is zeroed by an earlier
+            stage of the next launch that names the region in
+            ``Stage.rearms``, before that launch's writers store it.
+            A fixed region in ``peers`` (a fixed peer region) also has one
+            copy, which every rank's writers store into
+            (``Mailbox.store_zs_peer``), so a writer must not store into a
+            rank's copy before that rank's last launch is done with it:
+            each of its writers waits, through a peer region, for every rank
+            it stores into in the same launch, which starts after that
+            rank's last launch ended. The plan checks that every writer
+            reads a peer region, directly or through the stages it waits
+            for, and that every writer waits for each stage that re-arms the
+            region through a peer region; that the wait covers every rank is
+            the writer's code.
+        fixed_base: Pair offset of the first fixed region: past
+            ``rows * row_pairs`` of every plan that shares the buffer.
         poll_check: Retries between realtime clock checks in tagged polls.
             Omission selects the production interval (4096 retries).
         poll_timeout_shift: Poll timeout in 100 MHz ticks is
             ``POLL_TIMEOUT_MANTISSA << shift``.
             Omission selects the production bound (29, about 59 seconds).
             Both bounds are compile-time choices included in the plan key.
+        flag_poll_loop: With True, ``Mailbox.poll_flags`` waits in the
+            tagged polls' asm loop; by default in ``gl.atomic_poll``. A
+            compile-time choice; the key holds it only when True.
+        standins: Ranks of ``world`` that do not run (a test or bench on
+            fewer GPUs): before each launch the host writes their part of
+            every peer region, as they would have put it. A stage that
+            re-arms a fixed peer region leaves their part as the host wrote
+            it. Empty in serving; the key holds it only when set.
+        options: Names of compile-time choices that the stages and regions
+            do not show, sorted and distinct: a model's compile-time helpers
+            read them (for example, a deal of work that only some launches
+            of a row count take). The key holds them only when set.
         dims: The model's dimensions that the stages read at compile time
             (``schedule.dims``), a frozen dataclass that is part of the plan
             key; None for a model whose stages hold them as constants.
@@ -137,13 +179,20 @@ class Plan:
     world: int = 1
     peers: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
+    fixed: tuple[tuple[str, int], ...] = ()
+    fixed_base: int = 0
     poll_check: int = DEFAULT_POLL_CHECK
     poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT
     dims: Any = None
+    flag_poll_loop: bool = False
+    standins: tuple[int, ...] = ()
+    options: tuple[str, ...] = ()
     # __post_init__ derives these fields: the pairs of one row of every
     # region, and the pair offset of each region in row 0.
     row_pairs: int = field(init=False)
     _offsets: dict = field(init=False, compare=False, hash=False, repr=False)
+    # And the pair offset past the fixed regions (fixed_base with none).
+    _fixed_end: int = field(init=False, compare=False, hash=False, repr=False)
 
     def __post_init__(self) -> None:
         offsets, offset = {}, 0
@@ -153,8 +202,15 @@ class Plan:
             offsets[name] = offset
             copies = 2 if name in self.peers else 1
             offset += copies * _aligned(pairs)
+        fixed_end = self.fixed_base
+        for name, pairs in self.fixed:
+            if name in offsets:
+                raise ValueError(f"duplicate mailbox region {name!r}")
+            offsets[name] = fixed_end
+            fixed_end += _aligned(pairs)
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "row_pairs", offset)
+        object.__setattr__(self, "_fixed_end", fixed_end)
         self._check()
 
     def _check(self) -> None:
@@ -175,11 +231,48 @@ class Plan:
             raise ValueError(f"unknown peer regions {unknown}")
         if self.peers and self.world == 1:
             raise ValueError("peer regions need a plan of more than one rank")
+        if (
+            list(self.standins) != sorted(set(self.standins))
+            or not all(0 <= r < self.world for r in self.standins)
+            or len(self.standins) >= self.world
+        ):
+            raise ValueError(
+                f"standins {self.standins}: sorted distinct ranks of the "
+                f"{self.world}, not all of them"
+            )
+        if list(self.options) != sorted(set(self.options)):
+            raise ValueError(f"options {self.options}: sorted distinct names")
         not_peers = [r for r in self.flags if r not in self.peers]
         if not_peers:
             raise ValueError(f"flag regions {not_peers} are not peer regions")
+        fixed = dict(self.fixed)
+        if self.fixed_base < 0 or (self.fixed_base and not fixed):
+            raise ValueError(
+                "fixed_base places fixed regions: none, or a negative base"
+            )
+        if fixed and self.rows * self.row_pairs > self.fixed_base:
+            raise ValueError(
+                f"fixed regions at pair {self.fixed_base} overlap the rows' "
+                f"{self.rows * self.row_pairs} pairs"
+            )
+        fixed_flags = [r for r in self.flags if r in fixed]
+        if fixed_flags:
+            raise ValueError(
+                f"fixed regions {fixed_flags} hold zero-sentinel words, not flags"
+            )
         written = set(self.external)
         names = set()
+        # Fixed regions a stage wrote that no later stage has read yet.
+        unread = {}
+        # The earlier stages that wrote each region, and for each stage the
+        # stages it waits for through the regions it reads: True when the
+        # chain crosses a peer region, so the wait holds on every rank.
+        writers, waits = {}, {}
+        # Whether a stage reads a peer region, directly or through the
+        # stages it waits for.
+        on_peers = {}
+        # The stages that re-arm each fixed region, before its writers.
+        rearmers = {}
         for stage in self.stages:
             if stage.name in names:
                 raise ValueError(f"duplicate stage {stage.name!r}")
@@ -189,7 +282,7 @@ class Plan:
                     f"stage {stage.name!r}: {stage.tasks} tasks at base "
                     f"{stage.base} do not fit a grid of {self.grid}"
                 )
-            for region in stage.reads + stage.writes:
+            for region in stage.reads + stage.writes + stage.rearms:
                 if region not in self._offsets:
                     raise ValueError(f"stage {stage.name!r}: unknown region {region!r}")
             # The deadlock-freedom rule: inputs come from earlier stages.
@@ -199,7 +292,79 @@ class Plan:
                     f"stage {stage.name!r} reads {late} before any earlier stage "
                     "writes them"
                 )
+            mine, peer = {}, False
+            for region in stage.reads:
+                crossed = region in self.peers
+                peer = peer or crossed
+                for writer in writers.get(region, ()):
+                    peer = peer or on_peers[writer]
+                    mine[writer] = mine.get(writer, False) or crossed
+                    for name, through in waits[writer].items():
+                        mine[name] = mine.get(name, False) or through or crossed
+            waits[stage.name], on_peers[stage.name] = mine, peer
+            self._check_rearms(stage, fixed, written)
+            for region in stage.writes:
+                if region in fixed:
+                    self._check_fixed_writer(stage, region, rearmers, mine, peer)
+            for region in stage.rearms:
+                rearmers.setdefault(region, []).append(stage.name)
+            for region in stage.reads:
+                unread.pop(region, None)
             written.update(stage.writes)
+            for region in stage.writes:
+                writers.setdefault(region, []).append(stage.name)
+            unread.update((r, stage.name) for r in stage.writes if r in fixed)
+        if unread:
+            # The reader zeroes a fixed region's words: without one, the next
+            # launch would find them set.
+            raise ValueError(
+                f"fixed regions {sorted(unread)} are written but no later stage "
+                "reads them"
+            )
+
+    def _check_rearms(self, stage: Stage, fixed: dict, written: set) -> None:
+        """``stage`` re-arms only fixed regions, and before any stage (or the
+        host) writes them in the launch."""
+        for region in stage.rearms:
+            if region not in fixed:
+                raise ValueError(
+                    f"stage {stage.name!r} re-arms {region!r}, which is not a "
+                    "fixed region"
+                )
+            if region in written or region in stage.writes:
+                raise ValueError(
+                    f"stage {stage.name!r} re-arms {region!r} after it is written "
+                    "in the launch"
+                )
+
+    def _check_fixed_writer(
+        self,
+        stage: Stage,
+        region: str,
+        rearmers: dict,
+        waits: dict,
+        on_peers: bool,
+    ) -> None:
+        """``stage``, a writer of fixed region ``region``, waits for what its
+        one copy needs. A fixed peer region's writer reads a peer region
+        (``on_peers``), so that it can wait for every rank it stores into.
+        Every writer waits (``waits``: the stages ``stage`` waits for) for
+        each stage that re-arms the region, through a peer region when the
+        region is a peer region: the re-arm of every rank's copy comes
+        first."""
+        peer = region in self.peers
+        if peer and not on_peers:
+            raise ValueError(
+                f"stage {stage.name!r} stores into fixed peer region {region!r} "
+                "but reads no peer region"
+            )
+        for name in rearmers.get(region, ()):
+            if name not in waits or (peer and not waits[name]):
+                through = " through a peer region" if peer else ""
+                raise ValueError(
+                    f"stage {stage.name!r} writes {region!r} but does not wait"
+                    f"{through} for stage {name!r}, which re-arms it"
+                )
 
     def only(self, names: tuple[str, ...]) -> Plan:
         """This plan with only the stages ``names`` (for example, to test a
@@ -223,9 +388,14 @@ class Plan:
             world=self.world,
             peers=self.peers,
             flags=self.flags,
+            fixed=self.fixed,
+            fixed_base=self.fixed_base,
             poll_check=self.poll_check,
             poll_timeout_shift=self.poll_timeout_shift,
             dims=self.dims,
+            flag_poll_loop=self.flag_poll_loop,
+            standins=self.standins,
+            options=self.options,
         )
 
     def with_rows(self, rows: int) -> Plan:
@@ -249,7 +419,7 @@ class Plan:
 
     def offset(self, region: str) -> int:
         """Pair offset of row 0 of ``region`` in the scratch buffer (copy 0
-        of a peer region)."""
+        of a peer region; the one copy of a fixed region)."""
         return self._offsets[region]
 
     def is_peer(self, region: str) -> bool:
@@ -260,23 +430,31 @@ class Plan:
         """Whether peer region ``region`` holds flags (``flags``)."""
         return region in self.flags
 
+    def is_fixed(self, region: str) -> bool:
+        """Whether ``region`` is a fixed region (``fixed``): one copy that
+        does not move with the rows."""
+        return region in dict(self.fixed)
+
     def peer_copy(self, region: str) -> int:
-        """Pairs between the two copies of peer region ``region``."""
+        """Pairs between the two copies of peer region ``region``. A fixed
+        peer region has one copy."""
         if region not in self.peers:
             raise ValueError(f"{region} is not a peer region")
+        if self.is_fixed(region):
+            raise ValueError(f"{region} is a fixed peer region: one copy")
         return _aligned(dict(self.regions)[region])
 
     @property
     def scratch_pairs(self) -> int:
         """Pairs of the scratch buffer this plan needs."""
-        return self.rows * self.row_pairs
+        return max(self.rows * self.row_pairs, self._fixed_end)
 
     @property
     def key(self) -> PlanKey:
         """Canonical JSON of the plan, the form a kernel takes it in."""
         fields = {
             "grid": self.grid,
-            "stages": [asdict(stage) for stage in self.stages],
+            "stages": [_stage_fields(stage) for stage in self.stages],
             "regions": self.regions,
             "rows": self.rows,
             "chain": self.chain,
@@ -287,14 +465,34 @@ class Plan:
             "poll_check": self.poll_check,
             "poll_timeout_shift": self.poll_timeout_shift,
         }
+        # Only a plan with fixed regions names them, so every other plan
+        # keeps its key.
+        if self.fixed:
+            fields["fixed"] = self.fixed
+            fields["fixed_base"] = self.fixed_base
         if self.dims is not None:
             fields["dims"] = asdict(self.dims)
+        if self.flag_poll_loop:
+            fields["flag_poll_loop"] = True
+        if self.standins:
+            fields["standins"] = self.standins
+        if self.options:
+            fields["options"] = self.options
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
 
 
 @functools.cache
 def _with_rows(plan: Plan, rows: int) -> Plan:
     return replace(plan, rows=rows, chain=1)
+
+
+def _stage_fields(stage: Stage) -> dict:
+    """``stage``'s fields in the plan key. Only a stage that re-arms names
+    ``rearms``, so every other plan keeps its key."""
+    fields = asdict(stage)
+    if not stage.rearms:
+        del fields["rearms"]
+    return fields
 
 
 class PlanKey(str):

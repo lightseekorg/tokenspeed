@@ -23,7 +23,8 @@
 Every rank runs the same two-stage plan in one persistent launch:
 
 * ``push``: task ``t`` puts its slice of this rank's partial into every
-  rank's copy of peer region ``part`` (``Mailbox.put_peer``).
+  rank's copy of peer region ``part`` (``Mailbox.put_peer``, or
+  ``mailbox.put_peer_branch_free``).
 * ``sum``: task ``t`` polls the slices of all ranks from its own copy and
   adds them in rank order, so every rank gets the same bits.
 
@@ -31,20 +32,34 @@ Launches follow each other without a host sync, with new inputs each time, so
 a rank can start its next launch while a slower rank still reads this one: the
 two copies of the peer region (by launch parity) must keep them apart.
 
+A fixed peer region has one copy instead, of zero-sentinel words
+(``Mailbox.store_zs_peer``). Its three-stage plan:
+
+* ``first``: zeroes the words that every ``sum`` task reads (``Stage.rearms``),
+  waits for the zeros to land, and announces this rank's launch in every
+  rank's ``go``.
+* ``store``: once every rank's ``go`` is in, stores its slice of this rank's
+  values, and task 0 this rank's offset, into every rank's copy of ``z``.
+* ``sum``: polls its slice of every rank's values, zeroes them (their one
+  reader), then polls every rank's offset, and adds them all.
+
+A rank's stores into another rank's copy thus follow that rank's last launch
+and its re-arm of this launch, and a ``sum`` polls the offsets only after
+words that this launch stored, so it never takes the last launch's offsets.
+
 The group has 2 or 8 ranks: the exchange is the same at any world size, so
 the 2-rank case runs where 8 GPUs are not available.
 """
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -53,6 +68,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
 )
+from tokenspeed_kernel_amd import _extern  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage  # noqa: E402
@@ -81,7 +97,14 @@ def peer_plan(world: int) -> Plan:
 
 @gluon.jit
 def peer_sum_kernel(
-    scratch, step, bases, x, out, PLAN: gl.constexpr, RANK: gl.constexpr
+    scratch,
+    step,
+    bases,
+    x,
+    out,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+    BRANCH_FREE: gl.constexpr,
 ):
     W: gl.constexpr = schedule.world(PLAN)
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, W)
@@ -92,7 +115,10 @@ def peer_sum_kernel(
         e = task * SLICE + gl.arange(0, SLICE, lanes)
         value = gl.load(x + e)
         for p in gl.static_range(W):
-            mb.put_peer("part", p, RANK * N + e, value)
+            if BRANCH_FREE:
+                mailbox.put_peer_branch_free(mb, "part", p, RANK * N + e, value)
+            else:
+                mb.put_peer("part", p, RANK * N + e, value)
     task, active = schedule.stage_task(PLAN, "sum")
     if active:
         e = task * SLICE + gl.arange(0, SLICE, lanes)
@@ -112,11 +138,11 @@ def _inputs(rank: int, launch: int) -> torch.Tensor:
     return torch.randn(int(N), generator=g)
 
 
-def _worker(rank: int, port: int, world: int) -> None:
+def _worker(rank: int, init_method: str, world: int, branch_free: bool) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world,
         timeout=timedelta(seconds=300),
@@ -144,6 +170,7 @@ def _worker(rank: int, port: int, world: int) -> None:
                 outs[k],
                 plan.key,
                 rank,
+                branch_free,
                 num_warps=1,
             )
         torch.cuda.synchronize()
@@ -156,12 +183,161 @@ def _worker(rank: int, port: int, world: int) -> None:
         dist.destroy_process_group()
 
 
-# ut-tokenspeed-kernel-amd-2gpu selects the world2 case by this id.
+# ut-tokenspeed-kernel-amd-2gpu selects the world2 cases by this id.
+@pytest.mark.parametrize("branch_free", [False, True], ids=["put", "branch_free"])
 @pytest.mark.parametrize("world", [2, 8], ids=["world2", "world8"])
-def test_peer_regions_sum_every_ranks_slices_across_launches(world: int):
+def test_peer_regions_sum_every_ranks_slices_across_launches(
+    world: int, branch_free: bool
+):
+    _spawn(_worker, world, branch_free)
+
+
+def _spawn(worker, world: int, *args) -> None:
     if torch.cuda.device_count() < world:
         pytest.skip(f"requires {world} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, world), nprocs=world, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(worker, args=(init_method, world, *args), nprocs=world, join=True)
+
+
+def fixed_peer_plan(world: int) -> Plan:
+    # "sum" on CTAs of its own, so it polls while peers store.
+    return Plan(
+        grid=2 * TASKS,
+        stages=(
+            Stage("first", 1, 0, writes=("go",), rearms=("z",)),
+            Stage("store", TASKS, 0, reads=("go",), writes=("z",)),
+            Stage("sum", TASKS, TASKS, reads=("z",)),
+        ),
+        regions=(("go", world),),
+        rows=1,
+        chain=1,
+        world=world,
+        peers=("go", "z"),
+        # Every rank's values, then every rank's offset.
+        fixed=(("z", (world * int(N) + world + 1) // 2),),
+        fixed_base=64,
+    )
+
+
+@gluon.jit
+def fixed_peer_kernel(
+    scratch, step, bases, x, offset, out, PLAN: gl.constexpr, RANK: gl.constexpr
+):
+    W: gl.constexpr = schedule.world(PLAN)
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, W)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    lanes: gl.constexpr = mailbox.lane_layout(gl.num_warps())
+    i = gl.arange(0, SLICE, lanes)
+    task, active = schedule.stage_task(PLAN, "first")
+    if active:
+        # Every rank's offset word, which every sum task reads: zero, and
+        # landed before this rank's go lets any rank store this launch's.
+        mb.rearm_zs("z", W * N + gl.minimum(i, W - 1))
+        _extern.release_wait_vmem()
+        gl.barrier()
+        for p in gl.static_range(W):
+            mb.put_peer("go", p, RANK + i * 0, i * 0 + 1, i == 0)
+    task, active = schedule.stage_task(PLAN, "store")
+    if active:
+        mb.poll("go", gl.minimum(i, W - 1))
+        e = task * SLICE + i
+        value = gl.load(x + e)
+        for p in gl.static_range(W):
+            mb.store_zs_peer("z", p, RANK * N + e, value)
+        if task == 0:
+            add = gl.load(offset + i * 0)
+            for p in gl.static_range(W):
+                mb.store_zs_peer("z", p, W * N + RANK + i * 0, add, i == 0)
+    task, active = schedule.stage_task(PLAN, "sum")
+    if active:
+        L2: gl.constexpr = gl.BlockedLayout(
+            [W, 1], [1, 64], [1, gl.num_warps()], [1, 0]
+        )
+        src = gl.arange(0, W, gl.SliceLayout(1, L2))[:, None]
+        col = gl.arange(0, SLICE, gl.SliceLayout(0, L2))[None, :]
+        at = src * N + task * SLICE + col
+        values = mb.poll_mixed(("z",), (at,))[0]
+        mb.rearm_zs("z", at)
+        # Only now the offsets: these words were stored after this rank's
+        # first re-armed them in this launch.
+        adds = mb.poll_mixed(("z",), (W * N + src + col * 0,))[0]
+        total = gl.sum(values + adds, axis=0)
+        gl.store(out + task * SLICE + gl.arange(0, SLICE, gl.SliceLayout(0, L2)), total)
+
+
+def _values(rank: int, launch: int) -> tuple[torch.Tensor, int]:
+    # Never all ones, which a zero-sentinel word stores as another NaN, and
+    # small enough that 8 ranks' sums fit an int32.
+    g = torch.Generator().manual_seed(1000 * launch + rank)
+    x = torch.randint(-(2**27), 2**27, (int(N),), generator=g, dtype=torch.int32)
+    offset = int(torch.randint(1, 2**20, (1,), generator=g))
+    return x, offset
+
+
+def _fixed_worker(rank: int, init_method: str, world: int) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(seconds=300),
+    )
+    try:
+        device = torch.device(f"cuda:{rank}")
+        ctx = get_or_create_context(heap_size=256 << 20)
+        group = IrisGroup(ctx, dist.group.WORLD, rank, device)
+        plan = fixed_peer_plan(world)
+        # Zero-sentinel words need a zero buffer; nothing clears it later.
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        inputs = [_values(rank, k) for k in range(LAUNCHES)]
+        xs = [x.to(device) for x, _ in inputs]
+        offsets = [
+            torch.full((1,), a, dtype=torch.int32, device=device) for _, a in inputs
+        ]
+        outs = [
+            torch.empty(int(N), dtype=torch.int32, device=device)
+            for _ in range(LAUNCHES)
+        ]
+        steps = [
+            torch.full((1,), k + 1, dtype=torch.int32, device=device)
+            for k in range(LAUNCHES)
+        ]
+        group.finish_prepare()
+        for k in range(LAUNCHES):
+            fixed_peer_kernel[(plan.grid,)](
+                scratch,
+                steps[k],
+                group.bases,
+                xs[k],
+                offsets[k],
+                outs[k],
+                plan.key,
+                rank,
+                num_warps=1,
+                **_extern.extern_compile_options(),
+            )
+        torch.cuda.synchronize()
+        for k in range(LAUNCHES):
+            want = torch.zeros(int(N), dtype=torch.int32)
+            for r in range(world):
+                x, a = _values(r, k)
+                want += x + a
+            assert torch.equal(outs[k].cpu(), want), f"launch {k}"
+        # The values' readers zeroed them; the offsets wait for the next
+        # launch's first, which zeroes them before any rank stores them.
+        words = scratch.view(torch.int32).cpu()
+        z = 2 * plan.offset("z")
+        assert not words[z : z + world * int(N)].any()
+        last = torch.tensor([_values(r, LAUNCHES - 1)[1] for r in range(world)])
+        got = words[z + world * int(N) : z + world * int(N) + world]
+        assert torch.equal(got, ~last.to(torch.int32))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world", [2, 8], ids=["world2", "world8"])
+def test_a_fixed_peer_region_hands_off_once_a_launch_across_launches(world: int):
+    """Back-to-back launches with new values each time: every launch's sums
+    are its own, with one copy of the zero-sentinel words on each rank."""
+    _spawn(_fixed_worker, world)
