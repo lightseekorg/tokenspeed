@@ -145,3 +145,10 @@ only set the launch grid; `eps` and `max_forget` are runtime scalars
 (`do_not_specialize`), and row strides are specialized only on their
 16-alignment, which keeps row bases vectorizable. Varying batch sizes never
 trigger Triton recompilation.
+
+## Hy4-flash Identity Hyper-Connections (iHC)
+
+`ihc.py` implements Hy4-flash's Identity Hyper-Connections (`ihc_pre`, `ihc_post`,
+`ihc_head`) over `hc_mult` parallel residual streams without Sinkhorn mixing,
+keeping RMS normalization and stream weighting in FP32 and token counts as
+runtime `int64` scalars.

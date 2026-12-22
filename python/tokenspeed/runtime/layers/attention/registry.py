@@ -29,6 +29,10 @@ import torch
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.configs.hy4_flash_config import (
+    HYV4FlashConfig,
+    HYV4FlashTextConfig,
+)
 from tokenspeed.runtime.configs.model_config import (
     AttentionArch,
     is_qwen4_exp,
@@ -47,6 +51,9 @@ from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import (
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_kvp_history_prefill,
+)
+from tokenspeed.runtime.layers.attention.configs.hy4_flash import (
+    Hy4FlashAttentionConfig,
 )
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (
     LinearAttnConfig,
@@ -330,6 +337,7 @@ _INKLING_ARCHITECTURES = {
 }
 
 _DSPARK_DRAFT_ARCHITECTURES = frozenset({"DeepseekV41ForCausalLMDSpark"})
+_DFLY_DRAFT_ARCHITECTURES = frozenset({"HYV4FlashForCausalLMDFly"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -356,6 +364,7 @@ class _AttnSideProfile:
     is_qsa: bool
     is_inkling: bool
     is_dspark: bool
+    is_dfly: bool
     # The model's own profile, when it declares one; the facts above are then
     # all False and the profile answers for the model.
     model_profile: ModelProfile | None
@@ -387,6 +396,7 @@ def _resolve_attn_side(
 ) -> _AttnSideProfile:
     hf_config = model_config.hf_config
     architectures = getattr(hf_config, "architectures", None) or []
+    is_dfly = any(a in _DFLY_DRAFT_ARCHITECTURES for a in architectures)
     if model_config.model_profile is not None:
         return _AttnSideProfile(
             architectures=tuple(architectures),
@@ -400,6 +410,7 @@ def _resolve_attn_side(
             is_qsa=False,
             is_inkling=False,
             is_dspark=any(a in _DSPARK_DRAFT_ARCHITECTURES for a in architectures),
+            is_dfly=is_dfly,
             model_profile=model_config.model_profile,
         )
     text_config = getattr(hf_config, "text_config", hf_config)
@@ -423,6 +434,7 @@ def _resolve_attn_side(
         is_qsa=qwen4_exp and getattr(text_config, "indexer_n_heads", None) is not None,
         is_inkling=any(a in _INKLING_ARCHITECTURES for a in architectures),
         is_dspark=is_dspark,
+        is_dfly=is_dfly,
         model_profile=None,
     )
 
@@ -558,6 +570,8 @@ def _resolve_cache_family(
     """The one dispatch from family facts (plus built config) to the recipe."""
     if profile.model_profile is not None and profile.model_profile.cache_family:
         return profile.model_profile.cache_family
+    if config.component(Hy4FlashAttentionConfig) is not None:
+        return "hy4_flash"
     if config.component(DeepseekV41Config) is not None:
         return "deepseek_v41"
     # PLE and QSA are cache consumers even in a view without GDN layers.
@@ -642,6 +656,14 @@ def create_paged_router(
     )
 
     spec = config.component(SoftmaxAttnConfig)
+    if isinstance(spec, Hy4FlashAttentionConfig):
+        from tokenspeed.runtime.layers.attention.backends.hy4_flash import (
+            create_hy4_flash_router,
+        )
+
+        if backend_name not in (None, "dsa"):
+            raise ValueError("Hy4-flash requires the DSA/SWA paged router")
+        return create_hy4_flash_router(config)
     name = backend_name if backend_name is not None else spec.backend_name
     if name == "hybrid_linear_attn":
         # The composite sentinel _apply_backend_overrides writes into
@@ -776,7 +798,9 @@ def _create_attn_config(
                 "composition to the runtime"
             )
     else:
-        if is_deepseek_v41_config(model_config.hf_config):
+        if isinstance(model_config.hf_config, (HYV4FlashConfig, HYV4FlashTextConfig)):
+            config_cls = Hy4FlashAttentionConfig
+        elif is_deepseek_v41_config(model_config.hf_config):
             config_cls = DeepseekV41Config
         else:
             config_cls = _CONFIG_CLS[arch]
@@ -1452,7 +1476,7 @@ def create_attn_components(
         softmax_attn = resolved_softmax
     draft_attn_config = (
         _create_attn_config(server_args, draft_model_config, is_draft=True)
-        if draft is not None and not draft.is_dspark
+        if draft is not None and not draft.is_dspark and not draft.is_dfly
         else None
     )
     draft_softmax_attn = (

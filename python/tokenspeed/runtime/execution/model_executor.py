@@ -580,7 +580,16 @@ class ModelExecutorConfig:
             else 1
         )
         rope_parameters = get_rope_parameters(model_config.hf_text_config)
-        model_is_mrope = bool(rope_parameters and "mrope_section" in rope_parameters)
+        model_is_mrope = bool(
+            rope_parameters
+            and (
+                "mrope_section" in rope_parameters
+                or any(
+                    isinstance(v, dict) and "mrope_section" in v
+                    for v in rope_parameters.values()
+                )
+            )
+        )
 
         warn_past_rope_table(
             model,
@@ -851,6 +860,11 @@ class ModelExecutor:
                 )
                 self.drafter.bind_memory_saver_adapter(self.memory_saver_adapter)
             self.drafter.wire_target(self.model_runner.model)
+            target_index_layers = getattr(self.drafter, "target_index_layers", None)
+            if target_index_layers is not None and hasattr(
+                self.attn_backend, "enable_shared_topk_for_layers"
+            ):
+                self.attn_backend.enable_shared_topk_for_layers(target_index_layers)
             MultimodalRuntime.wire_drafter(
                 self.input_buffers, self.model_runner.model_config
             )
@@ -993,11 +1007,11 @@ class ModelExecutor:
             self._sentinel_neg1 = torch.tensor(
                 -1, device=self.device, dtype=torch.int64
             )
-        self.mm_runtime = MultimodalRuntime(
-            model_is_mrope=config.model_is_mrope,
-            input_buffers=self.input_buffers,
-            device=self.device,
-        )
+            self.mm_runtime = MultimodalRuntime(
+                model_is_mrope=config.model_is_mrope,
+                input_buffers=self.input_buffers,
+                device=self.device,
+            )
 
         logger.info("ModelExecutor initialized")
 

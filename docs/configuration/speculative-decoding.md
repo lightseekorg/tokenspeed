@@ -5,7 +5,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | Parameter | Purpose |
 | --- | --- |
 | `--speculative-config` | JSON speculative decoding configuration. |
-| `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
+| `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, `DFLY`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
@@ -398,8 +398,9 @@ rejection. `--sampling-backend triton` (the ROCm path) runs it too. Because
 block verification needs whole target rows, the Triton backend skips its
 vocabulary-shard candidate selection and, unless the batch's top-k bounds the
 candidates, sorts whole rows. The JSON key is `rejection_sample_method`.
-Block verification supports `DSPARK`, `EAGLE3` with `--speculative-eagle-topk 1`
-and `DFLASH` chains. EAGLE3 records its hot-token distribution
+Block verification supports `DSPARK`, `DFLY`, `EAGLE3` with
+`--speculative-eagle-topk 1` and `DFLASH` chains. EAGLE3 records its hot-token
+distribution
 over the full vocabulary with zeros outside the draft vocabulary. Every
 `DFLASH` draft records a dense, whole-vocabulary `q` here; a DFlash2 walk's is
 zero outside each step's `K` edges and a Domino corrector's outside its
